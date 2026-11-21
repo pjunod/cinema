@@ -747,9 +747,8 @@ fn every_settings_view_read_and_its_callers_are_pinned_by_function() {
     }
 }
 
-/// The helpers that take the create's plan (D3b, contract §4.2): each takes
-/// `plan: Option<&StartPlan>` as its last argument, and `None` reads the
-/// Store exactly as before.
+/// The helpers that take the create's plan (D3b, contract §4.2).
+/// `None` reads the Store exactly as before.
 const PLANNED_HELPERS: &[&str] = &[
     "cluster_playlist_is_typeless",
     "create_cluster_session",
@@ -843,13 +842,13 @@ const PLAN_CALLS: &[(&str, &str, &str, &str)] = &[
     ("transcode/manager/start.rs", "start_with_audio_offset", "rolling_start_inputs", "plan"),
 ];
 
-/// The last top-level argument of the call whose `(` is at `open`, with its
+/// The plan argument of the call whose `(` is at `open`, with its
 /// whitespace collapsed.
-fn last_argument(text: &str, open: usize) -> String {
+fn plan_argument(text: &str, open: usize, helper: &str) -> String {
     let bytes = text.as_bytes();
     let mut depth = 0_i32;
     let mut start = open + 1;
-    let mut last = String::new();
+    let mut arguments = Vec::new();
     for (index, byte) in bytes.iter().enumerate().skip(open) {
         match byte {
             b'(' | b'[' | b'{' => depth += 1,
@@ -858,7 +857,7 @@ fn last_argument(text: &str, open: usize) -> String {
                 if depth == 0 {
                     let arg = text[start..index].trim();
                     if !arg.is_empty() {
-                        last = arg.to_owned();
+                        arguments.push(arg);
                     }
                     break;
                 }
@@ -866,14 +865,32 @@ fn last_argument(text: &str, open: usize) -> String {
             b',' if depth == 1 => {
                 let arg = text[start..index].trim();
                 if !arg.is_empty() {
-                    last = arg.to_owned();
+                    arguments.push(arg);
                 }
                 start = index + 1;
             }
             _ => {}
         }
     }
-    last.split_whitespace().collect::<Vec<_>>().join("")
+    // The rolling FEL entry points append a Linux-only preparation permit
+    // after the plan. Its presence does not change the plan's position.
+    let position = match helper {
+        "start_live_recovery_session" => Some((7, 9)),
+        "start_copy_with_audio_offset" => Some((16, 18)),
+        _ => None,
+    };
+    let plan = if let Some((index, count)) = position {
+        assert_eq!(
+            arguments.len(),
+            count,
+            "{helper} changed its source argument count"
+        );
+        arguments.get(index)
+    } else {
+        arguments.last()
+    }
+    .expect("planned helper call has a plan argument");
+    plan.split_whitespace().collect::<Vec<_>>().join("")
 }
 
 #[test]
@@ -901,7 +918,7 @@ fn every_plan_argument_is_pinned_by_call() {
                     path.clone(),
                     enclosing(&text, pos),
                     (*helper).to_owned(),
-                    last_argument(&text, open),
+                    plan_argument(&text, open, helper),
                 ));
             }
         }
