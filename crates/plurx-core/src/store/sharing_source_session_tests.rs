@@ -3358,7 +3358,9 @@ async fn preparation_members(store: &SqliteStore) -> SourceAdmissionMembers {
     )
     .expect("timestamp-accurate fixture observation")
 }
-async fn preparation_seed(store: &SqliteStore) -> (SourceSessionWriteAuthority, CredentialKey) {
+async fn preparation_reservation(
+    store: &SqliteStore,
+) -> (SourceBindingHandle, SourceSessionIntent, CredentialKey) {
     let (grant, credential) = setup(store).await;
     let request = intent(store, grant, &credential, "preparation-heartbeat").await;
     let SourceClaimOutcome::Acquired(binding) = store
@@ -3368,6 +3370,10 @@ async fn preparation_seed(store: &SqliteStore) -> (SourceSessionWriteAuthority, 
     else {
         panic!("Source reservation")
     };
+    (binding, request, credential)
+}
+async fn preparation_seed(store: &SqliteStore) -> (SourceSessionWriteAuthority, CredentialKey) {
+    let (binding, _, credential) = preparation_reservation(store).await;
     let assignment = store
         .assign_source_dispatch(&binding, &credential, &proof())
         .await
@@ -3456,8 +3462,26 @@ async fn sharing_source_preparation_refresh_refuses_changed_scope_and_generation
     let _clock = super::super::sharing::LogicalClock::install();
     for changed in 0..6 {
         let store = SqliteStore::open_in_memory().expect("memory");
-        let (authority, credential) = preparation_seed(&store).await;
-        let mut seed = authority.clone();
+        let (mut seed, credential) = if changed == 5 {
+            let (binding, intent, credential) = preparation_reservation(&store).await;
+            // Negative input only: the real reservation has never been assigned.
+            // It cannot furnish valid preparation authority; the helper must
+            // reject its generation-zero scope before any ownership operation.
+            (
+                SourceSessionWriteAuthority {
+                    assignment: SourceDispatchAssignment {
+                        binding,
+                        owner_node_id: "voter".into(),
+                        dispatch_generation: 0,
+                        members: proof(),
+                    },
+                    intent: Box::new(intent),
+                },
+                credential,
+            )
+        } else {
+            preparation_seed(&store).await
+        };
         match changed {
             0 => seed.assignment.owner_node_id = "other-owner".into(),
             1 => seed.intent.request.claim_expires_at_ms += 1,
@@ -3472,30 +3496,20 @@ async fn sharing_source_preparation_refresh_refuses_changed_scope_and_generation
                 )
                 .expect("changed roster")
             }
-            5 => {
-                // Recreate an unassigned retained binding. The refresh helper
-                // must refuse it without executing ownership UPDATEs.
-                store
-                    .sharing_txn(vec![
-                        (
-                            "UPDATE sharing_source_session_bindings SET dispatch_generation=0"
-                                .into(),
-                            vec![],
-                        ),
-                        (
-                            "UPDATE media_session_requests SET owner_node_id=NULL".into(),
-                            vec![],
-                        ),
-                    ])
-                    .await
-                    .expect("generation-zero fixture");
-            }
+            5 => {}
             _ => unreachable!(),
         }
         let mut refresh = seed.preparation_scope().refresh();
+        let observed = PreparationInterleavedStore {
+            store: &store,
+            at: usize::MAX,
+            repeat: false,
+            action: PreparationInterleave::StoreError,
+            assertions: std::sync::atomic::AtomicUsize::new(0),
+        };
         assert!(matches!(
             prepare_media_authority(
-                &store,
+                &observed,
                 &mut refresh,
                 &credential,
                 &preparation_members(&store).await
@@ -3505,8 +3519,15 @@ async fn sharing_source_preparation_refresh_refuses_changed_scope_and_generation
             SourcePreparationAuthorityRead::Unavailable
         ));
         if changed == 5 {
-            let rows = store.sharing_read("SELECT json_quote(dispatch_generation) AS payload FROM sharing_source_session_bindings", vec![]).await.expect("unchanged binding");
-            assert_eq!(rows, ["0"]);
+            assert_eq!(
+                observed
+                    .assertions
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "an unassigned reservation executes no refresh transaction"
+            );
+            let rows = store.sharing_read("SELECT json_array(b.dispatch_generation,r.owner_node_id) AS payload FROM sharing_source_session_bindings b JOIN media_session_requests r ON r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id", vec![]).await.expect("unchanged unassigned reservation");
+            assert_eq!(rows, ["[0,null]"]);
         }
         assert_preparation_unadmitted(&store).await;
     }
