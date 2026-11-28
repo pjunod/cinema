@@ -282,6 +282,62 @@ function fullOpenHarness() {
   ].join("\n"))(policy);
 }
 
+test("shared HDR10 Auto encodes only after a proved HEVC copy refusal", async () => {
+  const run = new Function("scenario", `
+    ${shippedSource("attachPlayRoute")}
+    const PLAYER={capsSnapshot:{v:2},aoffset:80,method:"remux"};
+    const calls=[], released=[], attached=[], failures=[];
+    const refusal=Object.assign(new Error("HEVC copy refused"),{
+      code:scenario.code||"hevc_configuration_unsupported"
+    });
+    const fileContext={source_ref:{kind:scenario.kind||"shared"}};
+    const attempt={fileContext,video:{},openAttempt:{},
+      preparation:{run:fn=>fn(null)},
+      failPreparation:error=>failures.push(error.code)};
+    const prepared={nativeHls:false,startSec:12,applied:{textSub:0},retireOutgoing(){}};
+    const decided={decision:{delivered_dynamic_range:"hdr10"}};
+    const PLAY_OPEN_GATE={acceptResource:()=>true};
+    const qualityForce=()=>scenario.quality||"auto";
+    const playbackFileContext=context=>context;
+    const raisePlaybackSurface=()=>{};
+    const startCopyHls=async()=>{calls.push("copy");throw refusal;};
+    const askDecision=async(context,force,selection)=>{
+      calls.push({context,force,selection});
+      return {method:"transcode",delivered_dynamic_range:scenario.preview||"hdr10"};
+    };
+    const transcodeOpts=(start,audio)=>({start,audio});
+    const playbackCreateRetryContext=()=>"start";
+    const openSessionRetryingNotYet=async(context,options)=>{
+      calls.push({context,options});
+      return {session_id:"encoded",delivered_dynamic_range:scenario.actual||"hdr10"};
+    };
+    const releaseSession=id=>released.push(id);
+    const attachSession=(_video,player,info)=>attached.push([player.method,info.session_id]);
+    const armStall=()=>{};
+    return attachPlayRoute(attempt,decided,prepared,PLAYER,()=>true,3,"copy_hls")
+      .then(started=>({started,calls,released,attached,failures,hdr:PLAYER.requestHdr10}));
+  `);
+  const opened=await run({});
+  assert.equal(opened.started,true);
+  assert.deepEqual(opened.calls[1].selection,{audio:3,subtitle:0,audio_offset_ms:80});
+  assert.equal(opened.calls[1].force,"transcode");
+  assert.deepEqual(opened.calls[2].options,{start:12,audio:3,hdr10:true,overrides:{force:"transcode"}});
+  assert.deepEqual(opened.attached,[["transcode","encoded"]]);
+  assert.equal(opened.hdr,true);
+  for(const scenario of [{quality:"original"},{kind:"local"},{code:"sharing_start_unavailable"}]){
+    const refused=await run(scenario);
+    assert.equal(refused.started,false);
+    assert.deepEqual(refused.calls,["copy"]);
+  }
+  const unsupported=await run({preview:"sdr"});
+  assert.equal(unsupported.started,false);
+  assert.equal(unsupported.calls.length,2,"an SDR decision opens no replacement");
+  const downgraded=await run({actual:"sdr"});
+  assert.equal(downgraded.started,false);
+  assert.deepEqual(downgraded.released,["encoded"]);
+  assert.deepEqual(downgraded.attached,[]);
+});
+
 function bootstrap() {
   return {
     protocol: control.PROTOCOL,

@@ -1351,18 +1351,40 @@ function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,in
   const {fileId,video,openAttempt,preparation,failPreparation}=attempt;
   const {startSec,retireOutgoing}=prepared;
   const nativeHls=prepared.nativeHls;
-  if(initialRoute==='transcode_hls') return (async()=>{
+  const openTranscode=async(copyRefusal=null)=>{
     // Transcode: start an HLS session (server re-encodes + tone-maps).
     // Read from PLAYER, not the decision: they hold the same array on the
     // ordinary path, and on the forced-burn path above PLAYER is the one that
     // knows a burn is why this is a transcode at all.
-    raisePlaybackSurface("client_preparing",{context:"start",
-      title:"Starting the transcoder…",detail:transcodeReason(PLAYER)});
-    const options=transcodeOpts(startSec,initialAudio);
-    const retryContext=playbackCreateRetryContext();
-    let info; try{info=await preparation.run(
-      signal=>openSessionRetryingNotYet(attempt.fileContext||fileId,options,signal,{context:retryContext,preparation}),
-      late=>releaseSession(late&&late.session_id));}catch(e){
+    let info;
+    try{
+      if(copyRefusal){
+        // The Source has proved this file cannot satisfy immutable copy.
+        // Auto can choose a different recipe if the same Source and client
+        // negotiate HDR10 encoding for this selection.
+        const selection={audio:initialAudio,subtitle:prepared.applied.textSub,
+          audio_offset_ms:openedPlayer.aoffset};
+        const encoded=await preparation.run(signal=>askDecision(attempt.fileContext,
+          "transcode",selection,signal,{capsSnapshot:openedPlayer.capsSnapshot}));
+        if(!openIsAttached()) return false;
+        if(encoded.method!=='transcode'||encoded.delivered_dynamic_range!=='hdr10') throw copyRefusal;
+        openedPlayer.capsSnapshot=encoded._capsSnapshot||openedPlayer.capsSnapshot;
+      }
+      raisePlaybackSurface("client_preparing",{context:"start",
+        title:"Starting the transcoder…",detail:copyRefusal
+          ?"Encoding in HDR10 because the source changes HEVC settings"
+          :transcodeReason(PLAYER)});
+      const options=transcodeOpts(startSec,initialAudio);
+      if(copyRefusal) Object.assign(options,{hdr10:true,overrides:{force:"transcode"}});
+      const retryContext=playbackCreateRetryContext();
+      info=await preparation.run(
+        signal=>openSessionRetryingNotYet(attempt.fileContext||fileId,options,signal,{context:retryContext,preparation}),
+        late=>releaseSession(late&&late.session_id));
+      if(copyRefusal&&info.delivered_dynamic_range!=='hdr10'){
+        releaseSession(info.session_id);
+        throw copyRefusal;
+      }
+    }catch(e){
       if(openIsAttached())failPreparation(e,attempt);
       return false;
     }
@@ -1372,13 +1394,19 @@ function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,in
       return false;
     }
     retireOutgoing();
+    if(copyRefusal){
+      openedPlayer.method='transcode';
+      openedPlayer.requestHdr10=true;
+      openedPlayer.rescuedNote="The Source encoded this stream in HDR10 because its HEVC settings change.";
+    }
     const from=attachSession(video, openedPlayer, info, startSec);
     raisePlaybackSurface("client_preparing",{context:"start",title:"Preparing the stream…",
       detail:(PLAYER.encoder?("encoder: "+PLAYER.encoder+" — "):"")+
         (PLAYER.vod?"already transcoded — playing from the cache":"buffering the first segments")});
     armStall(from);
     return true;
-  })();
+  };
+  if(initialRoute==='transcode_hls') return openTranscode();
   if(initialRoute==='shared_direct') return (async()=>{
     // The B session is the byte URL's binding, not a producer: no playlist,
     // status poll or control exchange follows it, exactly as Local direct.
@@ -1418,6 +1446,11 @@ function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,in
                 : "remuxing to HLS — keeping the original video"});
     try{ if(!await startCopyHls(video,startSec,openIsAttached,openAttempt,preparation,retireOutgoing)) return false; }
     catch(e){
+      if(openIsAttached()&&e?.code==="hevc_configuration_unsupported"
+        &&qualityForce()==='auto'&&decision.delivered_dynamic_range==='hdr10'
+        &&attempt.fileContext&&playbackFileContext(attempt.fileContext).source_ref.kind!=="local"){
+        return openTranscode(e);
+      }
       if(openIsAttached())failPreparation(e,attempt);
       return false;
     }
