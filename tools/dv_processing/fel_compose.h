@@ -445,16 +445,16 @@ static const char fel_compose_glsl_chroma[] =
   "color = vec4(fc_out(vb, fc_nlq(1, fc_el_at(1, q))), fc_out(vr, fc_nlq(2, fc_el_at(2, q))), 0.0, 1.0);\n";
 
 #ifndef FEL_COMPOSE_CPU_ONLY
-// Each workgroup writes 32 by 8 pixels. Its 16 EL columns and seven halo
+// Each workgroup writes 64 by 8 pixels. Its 32 EL columns and seven halo
 // columns fit in a row of shared memory. Reuse the source rows for vertical
 // filtering, and clip that intermediate result before the horizontal taps.
 enum {
-  FC_TILE_X = 16,
+  FC_TILE_X = 32,
   FC_TILE_Y = 8,
   FC_TILE_SHARED_BYTES = 2 * FC_TILE_Y * (FC_TILE_X + 7) * sizeof(uint32_t),
 };
 static const char fel_compose_glsl_tile_header[] =
-  "shared uint tile[8][23], raw_tile[8][23];\n"
+  "shared uint tile[8][39], raw_tile[8][39];\n"
   "int fc_shared_v(int c, int x, int local_y) {\n"
   "  int k = (local_y >> 1) + 2;\n"
   "  uint part = c <= 1 ? 0u : 16u;\n"
@@ -491,10 +491,10 @@ static const char fel_compose_glsl_tile_luma[] =
   "int x = g.x - 3;\n"
   "int y0 = int(gl_WorkGroupID.y) * 4 + local.y - 2;\n"
   "raw_tile[local.y][local.x] = uint(fc_el(0, ivec2(clamp(x, 0, last), y0)));\n"
-  "if (local.x < 7) raw_tile[local.y][local.x + 16] = uint(fc_el(0, ivec2(clamp(x + 16, 0, last), y0)));\n"
+  "if (local.x < 7) raw_tile[local.y][local.x + 32] = uint(fc_el(0, ivec2(clamp(x + 32, 0, last), y0)));\n"
   "barrier();\n"
   "tile[local.y][local.x] = uint(fc_shared_v(0, local.x, local.y));\n"
-  "if (local.x < 7) tile[local.y][local.x + 16] = uint(fc_shared_v(0, local.x + 16, local.y));\n"
+  "if (local.x < 7) tile[local.y][local.x + 32] = uint(fc_shared_v(0, local.x + 32, local.y));\n"
   "barrier();\n"
   "ivec2 q = ivec2(2 * g.x, g.y);\n"
   "if (all(lessThan(q, imageSize(fc_target)))) {\n"
@@ -513,10 +513,10 @@ static const char fel_compose_glsl_tile_chroma[] =
   "int x = g.x - 3;\n"
   "int y0 = int(gl_WorkGroupID.y) * 4 + local.y - 2;\n"
   "raw_tile[local.y][local.x] = fc_tile_chroma_in(clamp(x, 0, last), y0);\n"
-  "if (local.x < 7) raw_tile[local.y][local.x + 16] = fc_tile_chroma_in(clamp(x + 16, 0, last), y0);\n"
+  "if (local.x < 7) raw_tile[local.y][local.x + 32] = fc_tile_chroma_in(clamp(x + 32, 0, last), y0);\n"
   "barrier();\n"
   "tile[local.y][local.x] = fc_tile_chroma_v(local.x, local.y);\n"
-  "if (local.x < 7) tile[local.y][local.x + 16] = fc_tile_chroma_v(local.x + 16, local.y);\n"
+  "if (local.x < 7) tile[local.y][local.x + 32] = fc_tile_chroma_v(local.x + 32, local.y);\n"
   "barrier();\n"
   "ivec2 q = ivec2(2 * g.x, g.y);\n"
   "if (all(lessThan(q, imageSize(fc_target)))) {\n"
@@ -542,6 +542,8 @@ static struct {
   pl_tex luma, chroma, v_luma, v_chroma, unused, table;
   int32_t u[FC_U_SIZE][4];
   int32_t table_data[FEL_COMPOSE_TABLE_ROWS][FEL_COMPOSE_TABLE_WIDTH][2];
+  struct fel_compose_params table_params;
+  bool table_valid;
   // Controls only: when set, each pass's GPU time (ns, from the previous
   // frames; 0 until the GPU reports it) accumulates in timing_ns.
   bool timing;
@@ -665,10 +667,19 @@ static inline const char *fel_compose_render(pl_log log, pl_gpu gpu,
       fel_compose_gpu.table = pl_tex_create(gpu, pl_tex_params(.w = FEL_COMPOSE_TABLE_WIDTH, .h = FEL_COMPOSE_TABLE_ROWS, .format = fmt,
                                                                 .sampleable = true, .host_writable = true));
   }
-  fel_compose_table(p, fel_compose_gpu.table_data);
-  if (!fel_compose_gpu.table ||
-      !pl_tex_upload(gpu, pl_tex_transfer_params(.tex = fel_compose_gpu.table, .ptr = fel_compose_gpu.table_data)))
-    return "CCM 001 composition: mapping table upload";
+  if (!fel_compose_gpu.table)
+    return "CCM 001 composition: mapping table";
+  // The same composition parameters can accompany different per-frame
+  // display metadata. Reuse the table only on an exact parameter match.
+  if (!fel_compose_gpu.table_valid ||
+      memcmp(&fel_compose_gpu.table_params, p, sizeof(*p)) != 0) {
+    fel_compose_table(p, fel_compose_gpu.table_data);
+    if (!pl_tex_upload(gpu, pl_tex_transfer_params(.tex = fel_compose_gpu.table,
+                                                    .ptr = fel_compose_gpu.table_data)))
+      return "CCM 001 composition: mapping table upload";
+    memcpy(&fel_compose_gpu.table_params, p, sizeof(*p));
+    fel_compose_gpu.table_valid = true;
+  }
   fel_compose_pack(p, scale, bl->channel, el->channel, fel_compose_gpu.u);
   bool mmr = fel_compose_chroma_has_mmr(p);
   // Both output planes must have an even width for adjacent-pixel writes.
@@ -725,6 +736,7 @@ static inline void fel_compose_destroy(pl_gpu gpu) {
   pl_tex_destroy(gpu, &fel_compose_gpu.v_chroma);
   pl_tex_destroy(gpu, &fel_compose_gpu.unused);
   pl_tex_destroy(gpu, &fel_compose_gpu.table);
+  fel_compose_gpu.table_valid = false;
   for (int i = 0; i < 4; i++) pl_timer_destroy(gpu, &fel_compose_gpu.timer[i]);
   pl_dispatch_destroy(&fel_compose_gpu.dispatch);
 }

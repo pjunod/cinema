@@ -108,6 +108,15 @@ int main(int argc, char **argv) {
   const char *repeat = getenv("FEL_COMPOSE_TIMING");
   int timing = repeat ? atoi(repeat) : 0;
   fel_compose_gpu.timing = timing > 0;
+  if (!timing && !fel_compose_check(&p)) {
+    // Populate the per-frame cache with a different mapping. The oracle
+    // comparison below must see the requested table, not this warm-up.
+    struct fel_compose_params previous = p;
+    previous.map[0].coef[0][0] =
+        p.map[0].coef[0][0] == 0 ? INT64_C(1) << p.coefficient_log2_denom : 0;
+    const char *why = fel_compose_render(log, gpu, &previous, &bll, &ell, w, h, ew, eh, &luma, &chroma);
+    if (why) fail(why);
+  }
   const char *why = fel_compose_render(log, gpu, &p, &bll, &ell, w, h, ew, eh, &luma, &chroma);
   for (int i = 0; i < timing && !why; i++)
     why = fel_compose_render(log, gpu, &p, &bll, &ell, w, h, ew, eh, &luma, &chroma);
