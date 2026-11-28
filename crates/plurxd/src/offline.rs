@@ -1674,20 +1674,20 @@ mod tests {
             .await
             .expect("replace package");
 
-        let task = tokio::spawn(Arc::clone(&fixture.manager).run(voter_authority()));
-        let failed = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let package = stored_package(&fixture, "changed-source").await;
-                if package.state == "failed" {
-                    return package;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
-        task.abort();
-        let _ = task.await;
-        let failed = failed.expect("the offline worker records the changed source as failed");
+        assert_eq!(
+            stored_package(&fixture, "changed-source").await.state,
+            "queued"
+        );
+        // One queue pass awaits both the claim and the durable failure write.
+        fixture
+            .manager
+            .claim_pass(
+                &mut OfflineClaimPolicy::new(),
+                voter_authority().as_ref(),
+                fixture.store.as_ref(),
+            )
+            .await;
+        let failed = stored_package(&fixture, "changed-source").await;
         assert_eq!(failed.state, "failed");
         assert_eq!(failed.phase, "waiting_for_source");
         assert_eq!(failed.error_code.as_deref(), Some("source_unavailable"));
