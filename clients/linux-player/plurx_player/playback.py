@@ -162,10 +162,8 @@ class Playback:
         self.route = self.routes.current if self.routes is not None else NO_ROUTE
         try:
             self.mpv.set("audio-spdif", self.route.mpv_audio_spdif)
-            return True
         except MpvError as error:
             self.log(f"audio-spdif: {error}")
-            return False
 
     def follow_audio_route(self):
         """Reopen the local decoder when the encoded formats change."""
@@ -177,16 +175,9 @@ class Playback:
         if current.mpv_audio_spdif == self.route.mpv_audio_spdif:
             self.route = current
             return
-        if not self.apply_audio_route():
-            return
-        try:
-            # mpv reads audio-spdif when it creates the decoder.
-            aid = _track(self.mpv.get("aid"))
-            if aid is not None:
-                self.mpv.set("aid", "no")
-                self.mpv.set("aid", aid)
-        except MpvError as error:
-            self.log(f"audio reselect after output change: {error}")
+        # Setting audio-spdif updates mpv's selected decoder. Reselecting the
+        # track would flush audio and can trigger a refresh seek on HLS.
+        self.apply_audio_route()
 
     def decide(self):
         force = self.quality if self.quality in ("auto", "original") else "transcode"
@@ -478,10 +469,9 @@ class Playback:
             return  # inside the session: mpv seeks within the playlist
         self.recreate(self.origin_ms + target_local)
 
-    def recreate(self, target_ms, *, paused=False, reason=None):
-        """A fresh session that starts at the target: a seek outside the
-        available range, or an audio output the session was not planned for."""
-        self.log(reason or f"seek to {target_ms} ms is outside the session; re-creating it")
+    def recreate(self, target_ms, *, paused=False):
+        """Outside the available range: a fresh session that starts at the target."""
+        self.log(f"seek to {target_ms} ms is outside the session; re-creating it")
         try:
             self.mpv.set("pause", True)
         except MpvError:

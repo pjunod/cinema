@@ -125,7 +125,7 @@ class Playback(LauncherCase):
         self.assertFalse(any(s["passthrough"] for s in caps["audio_sinks"]))
         self.assertEqual(self.spdif_before_loads(), [""])
 
-    def test_direct_play_reselects_audio_when_the_output_changes(self):
+    def test_direct_play_follows_output_without_reselecting_audio(self):
         self.direct()
         routes = support.FakeRoutes(RECEIVER)
         self.mpv.state.setdefault("props", {})["aid"] = 1
@@ -135,11 +135,10 @@ class Playback(LauncherCase):
         self.assertEqual(self.run_launcher(routes=routes), 0)
         commands = [c for c in self.mpv.commands() if c[0] != "get_property"]
         change = next(i for i, c in enumerate(commands) if c == ["set_property", "audio-spdif", ""])
-        self.assertEqual(commands[change + 1:change + 3],
-                         [["set_property", "aid", "no"], ["set_property", "aid", 1]])
+        self.assertFalse(any(c[:2] == ["set_property", "aid"] for c in commands[change + 1:]))
         self.assertEqual(sum(1 for c in commands if c[0] == "loadfile"), 1, "no reload for direct play")
 
-    def test_hls_reselects_audio_without_recreating_the_session(self):
+    def test_hls_follows_output_without_reselecting_audio_or_recreating_session(self):
         routes = support.FakeRoutes(SPEAKERS)
         self.mpv.state.setdefault("props", {})["aid"] = 2
         self.mpv._write_state()
@@ -154,8 +153,7 @@ class Playback(LauncherCase):
         self.assertEqual(self.spdif_before_loads(), [""])
         commands = [c for c in self.mpv.commands() if c[0] != "get_property"]
         change = commands.index(["set_property", "audio-spdif", RECEIVER.mpv_audio_spdif])
-        self.assertEqual(commands[change + 1:change + 3],
-                         [["set_property", "aid", "no"], ["set_property", "aid", 2]])
+        self.assertFalse(any(c[:2] == ["set_property", "aid"] for c in commands[change + 1:]))
 
 
 if __name__ == "__main__":
