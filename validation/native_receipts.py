@@ -547,23 +547,29 @@ def case_input_compatibility(commit, current):
             for source in (commit, current))
         require(pair in allowed[path], 'Unreviewed native input transition: ' + path)
         changed_fixture |= path in FIXTURE_TRANSITIONS
-    # Every build specification retains its independently reviewed boundary.
     for source, tree in zip((commit, current), (old, now)):
-        for path in FAMILY_SPECS['tv_navigation']:
-            data = subprocess.check_output(['git', 'show', source + ':' + path], timeout=10)
-            if path == runner_path:
-                digest = hashlib.sha256(data).hexdigest()
-                require((CASE_TRANSCRIPT in tree) == (digest == CASE_RUNNER_SHA256),
-                        'Native transcript parser and runner do not match')
-                if digest == CASE_RUNNER_SHA256:
-                    parser = subprocess.check_output(['git', 'show', source + ':' + CASE_TRANSCRIPT], timeout=10)
-                    require(hashlib.sha256(parser).hexdigest() == CASE_TRANSCRIPT_SHA256,
-                            'Unreviewed native transcript parser')
-                    continue
-                if digest == CASE_PRE_TIMEOUT_RUNNER_SHA256:
-                    continue
-            require(reviewed_build_spec(path, data), 'Unreviewed native build specification: ' + path)
+        require((CASE_TRANSCRIPT in tree) == case_build_specs(source),
+                'Native transcript parser and runner do not match')
     return TRANSITION_INVALIDATES if changed_fixture else set()
+
+
+def case_build_specs(commit):
+    """Verify the native producer and report whether it uses the pinned parser."""
+    uses_transcript = False
+    for path in FAMILY_SPECS['tv_navigation']:
+        data = subprocess.check_output(['git', 'show', commit + ':' + path], timeout=10)
+        if path == 'scripts/apple-tv-navigation-test':
+            digest = hashlib.sha256(data).hexdigest()
+            if digest == CASE_RUNNER_SHA256:
+                parser = subprocess.check_output(['git', 'show', commit + ':' + CASE_TRANSCRIPT], timeout=10)
+                require(hashlib.sha256(parser).hexdigest() == CASE_TRANSCRIPT_SHA256,
+                        'Unreviewed native transcript parser')
+                uses_transcript = True
+                continue
+            if digest == CASE_PRE_TIMEOUT_RUNNER_SHA256:
+                continue
+        require(reviewed_build_spec(path, data), 'Unreviewed native build specification: ' + path)
+    return uses_transcript
 
 
 def case_outcomes(log, selected):
@@ -606,6 +612,7 @@ def verify_tv_cases(receipt, log, commit):
                     'sha': commit, 'dirty': False, 'tree_sha256': receipt['source_tree_sha256']},
                 'Native case end-source proof unavailable')
     outcomes, timeouts = case_outcomes(log, selected)
+    require(receipt['schema'] == 2 or not timeouts, 'Legacy native receipt cannot prove a named timeout')
     summary = receipt.get('test_summary', {})
     require(all(type(summary.get(field)) is int and summary[field] == list(outcomes.values()).count(value)
                 for field, value in (('passedTests', 'passed'), ('failedTests', 'failed'), ('skippedTests', 'skipped'))),

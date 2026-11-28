@@ -178,6 +178,15 @@ class CatalogCase(unittest.TestCase):
         self.assertIn("apple-simulators", check_ids)
         self.assertNotIn("web-layout", check_ids)
 
+    def test_native_tv_transcript_selects_apple_navigation(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        path = "validation/native_tv_transcript.py"
+        self.assertTrue(scope_for_paths(catalog, (path,))["apple"])
+        selection = select_points(catalog, (path,))
+        self.assertIn("apple.client", selection.point_ids)
+        checks = {check.id for check in selected_checks(catalog, selection, profile="ci")}
+        self.assertIn("apple-tv-navigation", checks)
+
     def test_bundled_ios_reader_assets_select_apple_compile_and_client_catalog(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         for asset in ("reader.js", "offline-reader.js", "offline-reader.html"):

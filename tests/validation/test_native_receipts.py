@@ -407,6 +407,10 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 show.return_value = b'different producer'
                 with self.assertRaises(ReceiptError):
                     native.verify_tv_cases(legacy, log, 'a' * 40)
+            with patch.object(native.subprocess, 'check_output', return_value=producer), \
+                    patch.dict(native.BUILD_SPECS, {'scripts/apple-tv-navigation-test': hashlib.sha256(producer).hexdigest()}):
+                with self.assertRaisesRegex(ReceiptError, 'Legacy native receipt cannot prove a named timeout'):
+                    native.verify_tv_cases({**receipt, 'schema': 1}, log, 'a' * 40)
 
     def test_legacy_failed_source_requires_the_exact_reviewed_full_producer(self):
         receipt = self.receipt()
