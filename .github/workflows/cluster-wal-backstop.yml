@@ -1,0 +1,69 @@
+name: Replicated WAL recovery backstop
+
+on:
+  workflow_dispatch:
+
+jobs:
+  cluster_wal:
+    name: replicated WAL recovery contracts
+    if: ${{ github.server_url != 'https://github.com' && (github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main') }}
+    # Retained outcomes still require compiling the large current native targets.
+    runs-on: [ci-fleet-plurx-wal-v1]
+    # Run 5447 passed 213 commands; the next feature target was still compiling
+    # at 30 minutes. Full completion time remains unmeasured.
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - name: Put the host-mode Cargo cache on scratch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(stat -c %d "$HOME")" = "$(stat -c %d /var/lib/ci-scratch)"
+          mkdir -p "$HOME/ci-tool-cache"
+          printf 'RUNNER_TOOL_CACHE=%s\nRUNNER_NAME=ci-fleet-wal-host\n' "$HOME/ci-tool-cache" >> "$GITHUB_ENV"
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: cluster-wal
+      - name: Run exact Hiqlite and WAL recovery regressions
+        run: make cluster-wal-check
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+

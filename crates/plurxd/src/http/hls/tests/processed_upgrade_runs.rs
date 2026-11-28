@@ -4,6 +4,111 @@
 // renderer is needed.
 
 #[tokio::test]
+async fn remote_owned_original_arms_on_publication_and_waits_for_its_rendering_exchange() {
+    use super::processed_upgrade::{
+        is_waiting, register_confirmed_remote, take_on_first_frame, take_on_rendering,
+        RemoteUpgrade, RemoteUpgradeStart,
+    };
+    use plurx_core::{
+        domain::CredentialGeneration,
+        store::{PlaybackPlanningSnapshot, ViewSource},
+        transcode::OutputGrade,
+    };
+
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("remote-original-upgrade");
+    let session = uuid::Uuid::new_v4().to_string();
+    let fixture = HlsDeliveryFixture::publish(dir.path(), &session).await;
+    let (fixture, session, mut route) =
+        staging_route_with_recovery_on(fixture, session, &playback, None, true).await;
+    let user_id = route.principal.local_user_id().expect("local viewer");
+    let mut user = fixture
+        .store
+        .get_user(user_id)
+        .await
+        .expect("read the staging user")
+        .expect("staging user exists");
+    let mut file = fixture
+        .store
+        .get_file(fixture.file_id())
+        .await
+        .expect("read the staging source")
+        .expect("staging source exists");
+    file.height = Some(2160);
+    let plan = super::start_plan::StartPlan::new(
+        PlaybackPlanningSnapshot {
+            file: file.clone(),
+            probe_json: None,
+            settings: Default::default(),
+            capacity: plurx_core::store::PlanningCapacity::unverified(&Default::default()),
+            generation: 1,
+            item_title: None,
+        },
+        ViewSource::Authority,
+    );
+    let mut start: RemoteStartRequest =
+        serde_json::from_str(&route.recipe_json).expect("decode the ordinary route recipe");
+    let caps = caps_v2(r#"{"v":2,"video":[{"codec":"hevc","dv_profiles":[8],"present":["pq"]}],"transports":["hls"],"dv_transport":"hls"}"#);
+    start.request.accepted_processed_ask = Some(Box::new(crate::transcode::ProcessedUpgradeAsk::accepted(
+        caps.clone(),
+        2160,
+        OutputGrade::Sdr,
+        true,
+        crate::media_pool::QualityCatalogRequest {
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            caps,
+            audio_index: None,
+            audio_offset_ms: 0,
+            audio_claim: None,
+            audio_delivery: None,
+            subtitle_burn: None,
+            presentation: start.request.presentation,
+            copy_contract: Some((false, true, true)),
+        },
+    )));
+    let generation = CredentialGeneration::derive(user.id, user.created_at, &user.password_hash);
+    let network = crate::telemetry::NetworkIdentity {
+        client_class: "android".to_owned(),
+        network_fingerprint: "192.0.2.0/24".to_owned(),
+        credential_generation: Some(generation.clone()),
+        user_id: Some(user_id),
+    };
+    let upgrade = RemoteUpgrade::from_ingress(&start.request, false, false, Some(&network), None, None)
+        .expect("ingress keeps the accepted Original upgrade");
+    let wire = serde_json::to_string(&RemoteUpgradeStart { start: &start, upgrade })
+        .expect("encode the signed START body");
+    assert!(!wire.contains(generation.as_str()), "worker derives the actual credential key");
+    assert!(!route.recipe_json.contains(&network.network_fingerprint));
+    let decoded: RemoteUpgradeStart =
+        serde_json::from_str(&wire).expect("decode the signed START body");
+    assert!(decoded.start.request.processed_upgrade_ask().is_none(), "legacy START omits the ask");
+    let mut pending = Some(decoded.upgrade.clone().for_owner(&decoded.start, &plan, &user, &session)
+        .expect("owner restores the bound ask before confirming the route"));
+    user.password_hash.push_str("-replaced");
+    assert!(decoded.upgrade.for_owner(&decoded.start, &plan, &user, &session).is_none());
+    let owner = fixture.state.node_id.clone();
+    route.publication_ready_at_ms = plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED;
+    register_confirmed_remote(&mut pending, &route, &owner);
+    assert!(pending.is_some() && !is_waiting(&session));
+    route.publication_ready_at_ms = 0;
+    register_confirmed_remote(&mut pending, &route, "another-owner");
+    assert!(pending.is_some() && !is_waiting(&session));
+    register_confirmed_remote(&mut pending, &route, &owner);
+    assert!(pending.is_none() && is_waiting(&session));
+    assert!(take_on_first_frame(user_id, &session).is_none(), "an ingress TTFF is not owner presentation");
+    assert!(take_on_rendering(user_id, &session, "stale").is_none());
+    let (intent, run) = take_on_rendering(user_id, &session, &route.incarnation_id)
+        .expect("exact owner rendering takes the Original upgrade");
+    assert_eq!(intent.request.processed_ask_target_height(), Some(2160));
+    assert_eq!(intent.network.as_ref(), Some(&network));
+    register_confirmed_remote(&mut pending, &route, &owner);
+    assert!(take_on_rendering(user_id, &session, &route.incarnation_id).is_none());
+    drop(run);
+}
+
+#[tokio::test]
 async fn original_processed_upgrade_reads_bound_recovery_without_an_incumbent_candidate() {
     use super::candidate_recovery::{
         incumbent, processed_candidate_recovery_evidence, ProcessedRecoveryEvidence,

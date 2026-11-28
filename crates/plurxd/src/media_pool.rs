@@ -289,6 +289,8 @@ fn media_io_observation() -> MediaIoObservation {
 pub(crate) struct MediaNodeSnapshot {
     #[serde(default)]
     pub retained_output_receipts: bool,
+    #[serde(default)]
+    pub remote_processed_upgrades: bool,
     /// This node answers an authenticated PREPARE of a pending VOD successor
     /// by sealing its first-preparation output capture. A peer that predates
     /// capture (absent field, read as false) primes a full uncaptured
@@ -1944,6 +1946,19 @@ impl MediaPool {
             })
     }
 
+    pub(crate) async fn remote_processed_upgrade_receiver(&self, node_id: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        self.snapshots
+            .read()
+            .await
+            .get(node_id)
+            .is_some_and(|cached| {
+                now <= cached.expires_at
+                    && cached.snapshot.protocol_version == PROTOCOL_VERSION
+                    && cached.snapshot.remote_processed_upgrades
+            })
+    }
+
     /// A remote successor owner seals first-preparation output capture only
     /// when its fresh, same-protocol advertisement says so — the same
     /// negotiation as [`Self::retained_output_receiver`], and a capture
@@ -3209,6 +3224,7 @@ pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
     let io_pressure = MediaIoPressure::local();
     MediaNodeSnapshot {
         retained_output_receipts: true,
+        remote_processed_upgrades: true,
         prepared_output_capture: true,
         node_id: state.node_id.clone(),
         observed_at_unix_ms: unix_ms(),
@@ -4377,11 +4393,15 @@ mod tests {
             crate::cluster::Directory::new(MembershipManager::unavailable()),
         );
         assert!(!pool.retained_output_receiver("worker").await);
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
         let legacy = snapshot("worker", &["h264"], 1080);
         let mut wire = serde_json::to_value(&legacy).expect("snapshot");
         wire.as_object_mut()
             .expect("snapshot object")
             .remove("retained_output_receipts");
+        wire.as_object_mut()
+            .expect("snapshot object")
+            .remove("remote_processed_upgrades");
         let restored: MediaNodeSnapshot = serde_json::from_value(wire).expect("old advertisement");
         assert!(!restored.retained_output_receipts);
         assert_eq!(restored.adaptive_worker_quote, None);
@@ -4394,14 +4414,15 @@ mod tests {
             },
         );
         assert!(!pool.retained_output_receiver("worker").await);
-        pool.snapshots
-            .write()
-            .await
-            .get_mut("worker")
-            .expect("cached peer")
-            .snapshot
-            .retained_output_receipts = true;
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
+        {
+            let mut snapshots = pool.snapshots.write().await;
+            let cached = snapshots.get_mut("worker").expect("cached peer");
+            cached.snapshot.retained_output_receipts = true;
+            cached.snapshot.remote_processed_upgrades = true;
+        }
         assert!(pool.retained_output_receiver("worker").await);
+        assert!(pool.remote_processed_upgrade_receiver("worker").await);
         pool.snapshots
             .write()
             .await
@@ -4409,17 +4430,20 @@ mod tests {
             .expect("cached peer")
             .expires_at = now - Duration::from_secs(1);
         assert!(!pool.retained_output_receiver("worker").await);
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
         let mut snapshots = pool.snapshots.write().await;
         let cached = snapshots.get_mut("worker").expect("cached peer");
         cached.expires_at = now + Duration::from_secs(15);
         cached.snapshot.protocol_version = PROTOCOL_VERSION - 1;
         drop(snapshots);
         assert!(!pool.retained_output_receiver("worker").await);
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
     }
 
     fn snapshot(node: &str, decoders: &[&str], max_height: i64) -> MediaNodeSnapshot {
         MediaNodeSnapshot {
             retained_output_receipts: false,
+            remote_processed_upgrades: false,
             prepared_output_capture: false,
             node_id: node.to_owned(),
             observed_at_unix_ms: unix_ms(),
@@ -5755,6 +5779,7 @@ mod tests {
             CachedSnapshot {
                 snapshot: MediaNodeSnapshot {
                     retained_output_receipts: false,
+                    remote_processed_upgrades: false,
                     prepared_output_capture: false,
                     node_id: "peer".to_owned(),
                     observed_at_unix_ms: 1,

@@ -3127,6 +3127,7 @@ mod adaptive_outage_http_regressions {
 fn placement_test_snapshot(node_id: &str) -> crate::media_pool::MediaNodeSnapshot {
     use crate::media_pool::{EncoderOfferCapability, MediaIoObservation, MediaNodeSnapshot};
     MediaNodeSnapshot {
+        remote_processed_upgrades: false,
         retained_output_receipts: false,
         prepared_output_capture: false,
         node_id: node_id.to_owned(),

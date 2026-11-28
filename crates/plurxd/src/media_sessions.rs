@@ -5101,18 +5101,35 @@ impl MediaSessionCoordinator {
         &self,
         owner_node_id: &str,
         request: &RemoteStartRequest,
+        upgrade: Option<&crate::http::hls::processed_upgrade::RemoteUpgrade>,
         deadline: tokio::time::Instant,
         initial_hardware_cutoff: Option<i64>,
         may_dispatch: impl FnOnce() -> Result<(), RemoteStartFailure>,
     ) -> Result<RemoteSessionStart, RemoteStartFailure> {
-        let body = match initial_hardware_cutoff {
-            Some(cutoff_unix_ms) => serde_json::to_vec(&InitialHardwareRemoteStart {
+        let upgraded_body = upgrade
+            .filter(|_| initial_hardware_cutoff.is_none())
+            .and_then(|upgrade| {
+                serde_json::to_vec(&crate::http::hls::processed_upgrade::RemoteUpgradeStart {
+                    start: request,
+                    upgrade: upgrade.clone(),
+                })
+                .ok()
+            })
+            .filter(|body| body.len() <= MAX_CONTROL_REQUEST_BYTES);
+        let used_upgrade_envelope = upgraded_body.is_some();
+        let legacy_body =
+            || serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse);
+        let body = match (initial_hardware_cutoff, upgraded_body) {
+            (Some(cutoff_unix_ms), _) => serde_json::to_vec(&InitialHardwareRemoteStart {
                 cutoff_unix_ms,
                 start: request,
-            }),
-            None => serde_json::to_vec(request),
-        }
-        .map_err(|_| PeerTransportError::InvalidResponse)?;
+            })
+            .map_err(|_| PeerTransportError::InvalidResponse)?,
+            (None, Some(body)) => body,
+            // The optional part must not turn a valid ordinary START into a
+            // capacity or envelope refusal.
+            (None, None) => legacy_body()?,
+        };
         if body.len() > MAX_CONTROL_REQUEST_BYTES {
             return Err(PeerTransportError::InvalidResponse.into());
         }
@@ -5121,9 +5138,8 @@ impl MediaSessionCoordinator {
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
         may_dispatch()?;
-        let response = self
-            .transport
-            .request_with_static_header(
+        let send = |body| {
+            self.transport.request_with_static_header(
                 owner_node_id,
                 &base,
                 reqwest::Method::POST,
@@ -5134,7 +5150,14 @@ impl MediaSessionCoordinator {
                 PeerAuthMode::ExactRequest,
                 (REMOTE_START_OWNERSHIP_HEADER, REMOTE_START_OWNERSHIP_V1),
             )
-            .await?;
+        };
+        let mut response = send(body).await?;
+        // A recently advertised worker can restart into an older binary.
+        // START's 400 is before producer allocation; a missing or ambiguous
+        // reply still follows the usual exact-incarnation retry.
+        if used_upgrade_envelope && response.status == reqwest::StatusCode::BAD_REQUEST {
+            response = send(legacy_body()?).await?;
+        }
         // The worker's own word that it cannot take this start now: the
         // status its start route answers for a capacity refusal, a serving
         // fence or start infrastructure, each of which a retry can outlive.

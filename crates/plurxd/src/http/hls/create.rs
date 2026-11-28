@@ -2825,7 +2825,7 @@ pub(super) async fn burn_would_discard_this_session_hdr(
 
 /// The grade an ordinary start delivers, by the same rule its Start reports
 /// as `delivered_dynamic_range`: HDR10 only when that is what it sends.
-fn ordinary_delivered_grade(
+pub(super) fn ordinary_delivered_grade(
     source: Option<&MediaFile>,
     request: &crate::transcode::SessionRequest,
 ) -> plurx_core::transcode::OutputGrade {
@@ -2845,7 +2845,7 @@ fn ordinary_delivered_grade(
 /// The height of the rendition an ordinary start runs. A copy runs the
 /// source raster, whatever fallback rung planning resolved for it; a
 /// transcode runs its rung.
-fn ordinary_rendition_height(
+pub(super) fn ordinary_rendition_height(
     source: Option<&MediaFile>,
     request: &crate::transcode::SessionRequest,
 ) -> Option<u32> {
@@ -6565,6 +6565,24 @@ async fn create_with_purpose_attempt(
                 .retained_output_receiver(&candidate)
                 .await
                 .then_some(1);
+            let remote_upgrade = if processed_upgrade_applies
+                && library_channel.is_none()
+                && state
+                    .media_pool
+                    .remote_processed_upgrade_receiver(&candidate)
+                    .await
+            {
+                super::processed_upgrade::RemoteUpgrade::from_ingress(
+                    &request,
+                    hdr10_requested,
+                    candidate_auto_policy,
+                    identity.as_ref(),
+                    network_prior.as_ref(),
+                    link_receipts::requested_receipt(&headers),
+                )
+            } else {
+                None
+            };
             let remote_start = if let Some((cutoff, start)) = initial_hardware.as_ref() {
                 if !ingress_serving_authority.is_current(ingress_serving_generation) {
                     last_error = Some(create_owner_transition(HARDWARE_INGRESS_LOST));
@@ -6581,6 +6599,7 @@ async fn create_with_purpose_attempt(
                     .start_remote(
                         &candidate,
                         &remote_request,
+                        None,
                         placement_deadline,
                         Some(*cutoff),
                         || {
@@ -6605,6 +6624,7 @@ async fn create_with_purpose_attempt(
                         state.media_sessions.start_remote(
                             &candidate,
                             &remote_request,
+                            remote_upgrade.as_ref(),
                             placement_deadline,
                             None,
                             || Ok(()),

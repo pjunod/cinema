@@ -40,6 +40,8 @@ static VALIDATION_APPLY_PAUSE_OBSERVED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "validation-test-helpers")]
 static VALIDATION_APPLY_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 #[cfg(feature = "validation-test-helpers")]
+static VALIDATION_APPLY_OBSERVED_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+#[cfg(feature = "validation-test-helpers")]
 static VALIDATION_APPLIED_BLANK: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "validation-test-helpers")]
@@ -65,6 +67,20 @@ pub fn validation_pause_apply() {
 #[cfg(feature = "validation-test-helpers")]
 pub fn validation_apply_pause_observed() -> bool {
     VALIDATION_APPLY_PAUSE_OBSERVED.load(Ordering::Acquire)
+}
+
+/// Await the existing validation pause without timer-based observation.
+#[cfg(feature = "validation-test-helpers")]
+pub async fn validation_wait_until_apply_paused() {
+    loop {
+        let observed = VALIDATION_APPLY_OBSERVED_NOTIFY.notified();
+        tokio::pin!(observed);
+        observed.as_mut().enable();
+        if VALIDATION_APPLY_PAUSE_OBSERVED.load(Ordering::Acquire) {
+            return;
+        }
+        observed.await;
+    }
 }
 
 /// Counts of Raft entries this process's SQLite state machine has applied,
@@ -168,6 +184,7 @@ async fn validation_wait_for_apply() {
         tokio::pin!(notified);
         notified.as_mut().enable();
         VALIDATION_APPLY_PAUSE_OBSERVED.store(true, Ordering::Release);
+        VALIDATION_APPLY_OBSERVED_NOTIFY.notify_waiters();
         if !VALIDATION_APPLY_PAUSED.load(Ordering::Acquire) {
             break;
         }
@@ -312,6 +329,9 @@ pub struct StateMachineSqlite {
 
     pub(crate) read_pool: SqlitePool,
     pub(crate) write_tx: flume::Sender<WriterRequest>,
+    // Fields drop in declaration order: retire only after owned pools and
+    // descriptors have finished their destructors.
+    pub(crate) storage_owner: crate::startup_cleanup::SqliteStorageOwner,
 }
 
 fn enforce_read_pool_contract(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
@@ -454,6 +474,7 @@ impl StateMachineSqlite {
             s3_config,
             read_pool,
             write_tx,
+            storage_owner: Default::default(),
         };
 
         slf.initialize_snapshot_pointer(db_exists).await?;
@@ -563,8 +584,11 @@ impl StateMachineSqlite {
         }
     }
 
-    pub(crate) fn remove_lock_file(path: &str) {
-        let _ = std::fs::remove_file(path);
+    pub(crate) fn remove_lock_file(path: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
 
     pub async fn connect(
@@ -1414,6 +1438,7 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
         // TODO clean up possibly existing restore files inside snapshot builder upon success
 
         SQLiteSnapshotBuilder {
+            _storage_owner: self.storage_owner.clone(),
             #[cfg(feature = "backup")]
             path_backups: self.path_backups.clone(),
             path_snapshots: self.path_snapshots.clone(),
@@ -1536,6 +1561,7 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
         let path_snapshots = self.path_snapshots.clone();
         let snapshot_recovery_pending = self.snapshot_recovery_pending.clone();
         let applied_mark = Arc::clone(&self.applied_mark);
+        let storage_owner = self.storage_owner.clone();
         #[cfg(feature = "backup")]
         let path_backups = self.path_backups.clone();
         snapshot_recovery_pending.store(true, Ordering::Release);
@@ -1588,6 +1614,7 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
                 #[cfg(feature = "backup")]
                 path_backups,
                 snapshot_files,
+                storage_owner,
             ));
             Ok::<(), StorageError<NodeId>>(())
         })

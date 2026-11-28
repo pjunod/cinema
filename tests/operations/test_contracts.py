@@ -3712,6 +3712,22 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--test store_contract -- --test-threads=1", makefile)
         self.assertIn("--features cluster-read-cost-validation,hiqlite-contract-tests", makefile)
 
+    def test_official_rust_matrix_preserves_the_legacy_job_identity(self):
+        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
+        matrices = [json.loads(value) for value in re.findall(r"rust_matrix=([^']+)", scope)]
+        self.assertEqual(matrices, [{"partition": ["core", "store", "daemon"]}, {"include": [{}]}])
+        check = jobs["check"]
+        self.assertIn("name: Rust unit and SQLite contracts", check)
+        self.assertIn("matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}", check)
+        steps = workflow_step_blocks(check)
+        self.assertIn("!matrix.partition && inputs.workspace_rust_evidence == ''",
+                      steps["Run format, Clippy, unit, and SQLite contracts"])
+        self.assertIn("!matrix.partition || matrix.partition == 'core'",
+                      steps["Validate HDR measurement colour conversion"])
+        self.assertEqual(workflow_step_scalar(steps["Run an official Rust partition"], "if"),
+                         "matrix.partition")
+
     def test_official_store_verdict_requires_shard_union_and_full_lineage(self):
         jobs = workflow_job_blocks(".github/workflows/ci.yml")
         shard_jobs = workflow_job_blocks(".github/workflows/store-shards.yml")
@@ -5267,6 +5283,13 @@ assert.equal(context.ACT_TIMER, null);
                         # main that takes inputs, with no content pin or switch.
                         self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
                         self.assertRegex(workflow, r"(?m)^on:\n  workflow_dispatch:\n    inputs:\n")
+                        self.assertNotRegex(workflow, r"(?m)^  (push|pull_request|pull_request_target|schedule|workflow_call):")
+                        self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [f"${{{{ {main_only} }}}}"])
+                    elif profile.get("trust") == "content":
+                        # An unconditional production route still needs
+                        # CI Fleet's reviewed content policy and the main ref.
+                        self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
+                        self.assertRegex(workflow, r"(?m)^on:\n  workflow_dispatch:\n\njobs:\n")
                         self.assertNotRegex(workflow, r"(?m)^  (push|pull_request|pull_request_target|schedule|workflow_call):")
                         self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [f"${{{{ {main_only} }}}}"])
                     else:

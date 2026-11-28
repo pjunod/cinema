@@ -264,7 +264,7 @@ RETIRED_ROOT_RECOVERY_STEP = (
 
 
 # Reviewed check job with three official-only Rust partitions.
-OFFICIAL_RUST_CHECK_SHA256 = 'a92db659030cfeba6cd9a886dc853debb66fa8eff8df6f880b3e0f7ccbbaa2b0'
+OFFICIAL_RUST_CHECK_SHA256 = 'fec3b7b6826a2eed20fe84a9571db3713b47c59fda7e77d00e203a4e9104e462'
 
 
 def continuation_preflight_recipe(raw):

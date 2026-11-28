@@ -8,6 +8,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
+use super::hls::processed_upgrade::{self, RemoteUpgradeStart};
 use super::peer_transport::exact_auth_from_headers;
 use crate::media_sessions::{
     unix_ms, DurableRouteResolution, RelayRequest, RelayResource, RemoteAbortRequest,
@@ -696,20 +697,28 @@ pub(crate) async fn start(
         .ok_or(RemoteStartError::RestartDrain)?;
     let (serving_authority, admitted_serving_generation) =
         admit_remote_start_serving_authority(&state)?;
-    let (mut request, hardware_cutoff) = serde_json::from_slice::<RemoteStartRequest>(&body)
-        .map(|request| (request, None))
-        .or_else(|_| {
-            serde_json::from_slice::<
-                crate::media_sessions::InitialHardwareRemoteStart<RemoteStartRequest>,
-            >(&body)
-            .map(|request| (request.start, Some(request.cutoff_unix_ms)))
-        })
-        .ok()
-        .filter(|(request, cutoff)| {
-            request.is_valid()
-                && cutoff.is_none_or(|cutoff| cutoff > 0 && request.initial_hardware_start_shape())
-        })
-        .ok_or(StatusCode::BAD_REQUEST)?;
+    let (mut request, hardware_cutoff, remote_upgrade) =
+        if let Ok(envelope) = serde_json::from_slice::<RemoteUpgradeStart>(&body) {
+            (envelope.start, None, Some(envelope.upgrade))
+        } else if let Ok(envelope) = serde_json::from_slice::<
+            crate::media_sessions::InitialHardwareRemoteStart<RemoteStartRequest>,
+        >(&body)
+        {
+            (envelope.start, Some(envelope.cutoff_unix_ms), None)
+        } else {
+            (
+                serde_json::from_slice::<RemoteStartRequest>(&body)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?,
+                None,
+                None,
+            )
+        };
+    if !request.is_valid()
+        || hardware_cutoff
+            .is_some_and(|cutoff| cutoff <= 0 || !request.initial_hardware_start_shape())
+    {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
     let initial_hardware = hardware_cutoff
         .map(|cutoff| {
             // The inherited wall ceiling is usable only under the existing
@@ -948,6 +957,28 @@ pub(crate) async fn start(
             let confirmation_state = start_state.clone();
             let confirmation_incarnation = request.incarnation_id.clone();
             let confirmation_session = response.session_id.clone();
+            // A recovered START joins the original worker and watcher. It
+            // must never re-arm an upgrade that has already been consumed.
+            let mut pending_upgrade = if created {
+                remote_upgrade
+                    .zip(plan.as_ref())
+                    .and_then(|(upgrade, plan)| {
+                        upgrade
+                            .for_owner(&request, plan, &user, &confirmation_session)
+                            .filter(|intent| {
+                                matches!(
+                                    crate::transcode::TranscodeManager::processed_upgrade_gates(
+                                        &intent.request,
+                                        &plan.snapshot,
+                                        intent.hdr10_intent,
+                                    ),
+                                    Ok(Some(_))
+                                )
+                            })
+                    })
+            } else {
+                None
+            };
             tokio::spawn(async move {
                 // Ownership crosses into this cancellation-independent watcher
                 // before the start task returns its response.
@@ -975,6 +1006,11 @@ pub(crate) async fn start(
                             if !serving_authority.is_current(admitted_serving_generation) {
                                 break;
                             }
+                            processed_upgrade::register_confirmed_remote(
+                                &mut pending_upgrade,
+                                &route,
+                                &confirmation_state.node_id,
+                            );
                             if confirmed_lease.is_some_and(|lease_expires_at_ms| {
                                 route.lease_expires_at_ms > lease_expires_at_ms
                             }) {
@@ -1348,6 +1384,7 @@ pub(super) async fn settle_remote_abort(state: AppState, request: RemoteAbortReq
         else {
             return false;
         };
+        processed_upgrade::cancel_for_session(&request.session_id);
         state
             .transcode
             .begin_session_terminal(&request.session_id, terminal, reason)
