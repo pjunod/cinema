@@ -244,9 +244,14 @@ impl SourceInputRangeReader {
         Ok(bytes.len())
     }
 }
+/// Foreground custody held until this Input's descriptor reads join.
+enum InputCustody {
+    Owned(Box<SourceCustody>),
+    Lent(Arc<SourceCustody>),
+}
 struct InputState {
     source: std::sync::Mutex<Option<crate::fragment_index_cluster::SourceFence>>,
-    custody: std::sync::Mutex<Option<SourceCustody>>,
+    custody: std::sync::Mutex<Option<InputCustody>>,
     observer: Option<SourceObserver>,
     purpose_budget: Option<Arc<dyn SourceInputByteBudget>>,
     background_budget: Option<Arc<dyn SourceInputByteBudget>>,
@@ -393,7 +398,7 @@ impl SourceInput {
         }
         let state = Arc::new(InputState {
             source: std::sync::Mutex::new(Some(source)),
-            custody: std::sync::Mutex::new(Some(custody)),
+            custody: std::sync::Mutex::new(Some(InputCustody::Owned(Box::new(custody)))),
             observer: Some(observer),
             purpose_budget,
             background_budget: None,
@@ -457,7 +462,72 @@ impl SourceInput {
             .object_version(source.object_version())
             .register(attempt)
             .await?;
-        let observer = custody.observer();
+        Self::open_held_with_custody(source, mime, len, InputCustody::Owned(Box::new(custody)))
+            .await
+    }
+    /// Open a foreground Input under a custody its owner registered and keeps,
+    /// for an owner that reads one held object through several Inputs one
+    /// after the other and is charged for one read. Closing this Input joins
+    /// its reads and keeps the custody; the owner hands it on or releases it.
+    pub(crate) async fn open_foreground_lent(
+        custody: &Arc<SourceCustody>,
+        source: crate::fragment_index_cluster::SourceFence,
+        path: &std::path::Path,
+    ) -> Result<Self, String> {
+        let len = Self::custody_holds(custody, &source)?;
+        Self::open_held_with_custody(
+            source,
+            crate::http::stream::file_content_type(path),
+            len,
+            InputCustody::Lent(Arc::clone(custody)),
+        )
+        .await
+    }
+    /// Open a foreground Input that takes over a custody its owner
+    /// registered, so the owner's last Input releases it as any Input does.
+    pub(crate) async fn open_foreground_with_custody(
+        custody: SourceCustody,
+        source: crate::fragment_index_cluster::SourceFence,
+        path: &std::path::Path,
+    ) -> Result<Self, String> {
+        let len = Self::custody_holds(&custody, &source)?;
+        Self::open_held_with_custody(
+            source,
+            crate::http::stream::file_content_type(path),
+            len,
+            InputCustody::Owned(Box::new(custody)),
+        )
+        .await
+    }
+    /// A custody covers only the object it was registered for, and only
+    /// while it still has the source domain's authority.
+    fn custody_holds(
+        custody: &SourceCustody,
+        source: &crate::fragment_index_cluster::SourceFence,
+    ) -> Result<u64, String> {
+        use sha2::{Digest, Sha256};
+        if custody.token().owner.source_generation
+            != hex::encode(Sha256::digest(source.object_version().as_bytes()))
+        {
+            return Err("source custody covers another object".into());
+        }
+        if !custody.observer().has_authority() {
+            return Err("source authority lost".into());
+        }
+        plurx_core::media_io::fstat(&source.handle)
+            .map(|metadata| metadata.len())
+            .map_err(|error| error.to_string())
+    }
+    async fn open_held_with_custody(
+        source: crate::fragment_index_cluster::SourceFence,
+        mime: &'static str,
+        len: u64,
+        custody: InputCustody,
+    ) -> Result<Self, String> {
+        let observer = match &custody {
+            InputCustody::Owned(custody) => custody.observer(),
+            InputCustody::Lent(custody) => custody.observer(),
+        };
         observer.mediate_reads();
         let state = Arc::new(InputState {
             source: std::sync::Mutex::new(Some(source)),
@@ -790,7 +860,11 @@ impl SourceInput {
         drop(self.observer_publication.take());
         self.revoke_broker();
         self.close.cancel();
-        if let Some(observer) = &self.state.observer {
+        let lent = matches!(
+            *self.state.custody.lock().expect("source custody"),
+            Some(InputCustody::Lent(_))
+        );
+        if let Some(observer) = self.state.observer.as_ref().filter(|_| !lent) {
             observer.mark_cleanup_pending();
         }
         let server = { self.server.lock().expect("source input server").take() };
@@ -817,8 +891,11 @@ impl SourceInput {
         drop(self.observer_publication.take());
         self.revoke_broker();
         self.close.cancel();
-        if let Some(custody) = self.state.custody.lock().expect("source custody").take() {
-            custody.cleanup_pending();
+        if let Some(custody) = self.state.custody.lock().expect("source custody").as_ref() {
+            match custody {
+                InputCustody::Owned(custody) => custody.cleanup_pending(),
+                InputCustody::Lent(custody) => custody.cleanup_pending(),
+            }
         }
     }
 }

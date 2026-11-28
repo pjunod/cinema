@@ -1,6 +1,5 @@
 //! One-input observed copy runtime shared by Source playback, Analysis gap
-//! fills and local playback, whose owner of a range and of a generation
-//! exists but which no local session uses yet. Whole-source attestation and
+//! fills and local playback, whose range no local session attaches yet. Whole-source attestation and
 //! publication remain Analysis work.
 #[cfg(unix)]
 mod census;
@@ -34,13 +33,17 @@ mod fill;
 #[cfg(unix)]
 pub(crate) use fill::{fill_copy_gap, CopyGapFill, CopyGapFillError};
 #[cfg(unix)]
+mod local;
+#[cfg(unix)]
+pub(crate) use local::reap_range_manifests;
+#[cfg(unix)]
 mod meter;
 #[cfg(unix)]
 mod production;
 #[cfg(unix)]
 pub(crate) use observed::admission_charge;
 #[cfg(unix)]
-pub(crate) use production::{CommitWaiter, CopyRangeProduction, DeadlineEnd};
+pub(crate) use production::{CommitWaiter, CopyRangeProduction, DeadlineEnd, ReadBankRule};
 
 /// The source read a sparse-cue title lands within before its landing is
 /// verified, unchanged from before copies were charged by what they hold.

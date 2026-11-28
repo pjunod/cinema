@@ -361,6 +361,16 @@ pub(crate) async fn a_source_owner_through_its_real_binding(assignment: &SourceD
         let owners = crate::source_generation::SourceRenditionOwners::default();
         let _source_owner = owners.attach(assignment).expect("a Source viewer attaches");
         let local = viewer(7);
+        let pool = crate::admission::CopyMemoryPool::with_ceiling(64 << 20, 64 << 20);
+        let memory = Arc::new(
+            pool.acquire(
+                64 << 20,
+                crate::admission::CopyPriority::Live,
+                tokio::time::Instant::now(),
+            )
+            .await
+            .expect("local copy memory"),
+        );
         let (input, _held) =
             crate::source_input::SourceInput::qualification_fixture(b"source").await;
         let cache = crate::test_tempdir().expect("runtime cache");
@@ -373,7 +383,7 @@ pub(crate) async fn a_source_owner_through_its_real_binding(assignment: &SourceD
                 owners: &owners,
                 dispatch: owners.begin_generation().expect("a dispatch"),
                 viewer: &local,
-                permit: None,
+                memory: &memory,
             },
             Arc::new(crate::prodrun::ProducerSlot::new()),
         )
@@ -611,6 +621,18 @@ mod engine {
         // ledger, which no Source assignment is attached to.
         let viewer = viewer(7);
         let owners = SourceRenditionOwners::default();
+        let tracks = recipe.tracks(&file);
+        let charge = crate::copyrange::admission_charge(
+            file.size,
+            file.duration_ms,
+            tracks.audio_bits_per_second,
+        );
+        let pool = CopyMemoryPool::with_ceiling(1 << 30, 1 << 30);
+        let memory = Arc::new(
+            pool.acquire(charge, CopyPriority::Live, tokio::time::Instant::now())
+                .await
+                .map_err(|refusal| format!("copy memory: {refusal:?}"))?,
+        );
         let mut held = Vec::new();
 
         let (input, keep) = SourceInput::qualification_fixture(&bytes).await;
@@ -624,7 +646,7 @@ mod engine {
                 owners: &owners,
                 dispatch: owners.begin_generation().map_err(str::to_owned)?,
                 viewer: &viewer,
-                permit: None,
+                memory: &memory,
             },
             Arc::new(ProducerSlot::new()),
             cache.path(),
@@ -642,26 +664,14 @@ mod engine {
             )
             .map_err(|error| format!("head contract: {error}"))?,
         );
-        let tracks = recipe.tracks(&file);
-        let charge = crate::copyrange::admission_charge(
-            file.size,
-            file.duration_ms,
-            tracks.audio_bits_per_second,
-        );
-        let pool = CopyMemoryPool::with_ceiling(1 << 30, 1 << 30);
-        let memory = Arc::new(
-            pool.acquire(charge, CopyPriority::Live, tokio::time::Instant::now())
-                .await
-                .map_err(|refusal| format!("copy memory: {refusal:?}"))?,
-        );
         let mut mux = ObservedCopyMux::new(
             Arc::clone(&contract),
             census.first_dts,
             0,
             tracks,
-            recipe.video.retains_hevc_parameter_sets(),
+            recipe.video,
             true,
-            memory,
+            Arc::clone(&memory),
         )?;
 
         let session = uuid::Uuid::new_v4().to_string();
@@ -709,7 +719,7 @@ mod engine {
                 owners: &owners,
                 dispatch: owners.begin_generation().map_err(str::to_owned)?,
                 viewer: &viewer,
-                permit: None,
+                memory: &memory,
             },
             Arc::new(ProducerSlot::new()),
         )
