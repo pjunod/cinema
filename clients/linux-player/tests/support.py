@@ -23,11 +23,30 @@ PACKAGE_ROOT = os.path.dirname(HERE)
 if PACKAGE_ROOT not in sys.path:
     sys.path.insert(0, PACKAGE_ROOT)
 
+from plurx_player.audio_route import NO_ROUTE  # noqa: E402
 from plurx_player.launcher import Deps, main, socket_fits  # noqa: E402
 from plurx_player.playback import Timing  # noqa: E402
 from plurx_player.trust import TrustStore  # noqa: E402
 
 FAKE_MPV = os.path.join(HERE, "fake_mpv.py")
+
+
+class FakeRoutes:
+    """Stands in for audio_route.RouteMonitor: no PipeWire is read in tests.
+
+    A test sets ``current`` (at start or later) as PipeWire would report it.
+    """
+
+    def __init__(self, current=NO_ROUTE):
+        self.current = current
+        self.started = self.stopped = False
+
+    def start(self):
+        self.started = True
+        return True
+
+    def stop(self):
+        self.stopped = True
 TOKEN = "tok-SECRET-5f2b9c1e7a"
 CODE = "Q2xhdWRlLWhhbmRvZmYtY29kZS0zMi1ieXRlcy1sb25n"
 FILE_ID = 7
@@ -368,11 +387,13 @@ class LauncherCase(unittest.TestCase):
         return False
 
     def run_launcher(self, url=None, confirm=None, extra=(), timing=None, error=None,
-                     session_environment=""):
+                     session_environment="", routes=None):
+        self.routes = routes or getattr(self, "routes", None) or FakeRoutes()
         deps = Deps(confirm=confirm or self.refuse, error=error or self.errors.append, clock=self.clock,
                     sleep=self.clock.sleep, timing=timing or Timing(), config_dir=self.config,
                     runtime_dir=self.runtime, install_signals=False,
-                    session_environment=lambda: session_environment)
+                    session_environment=lambda: session_environment,
+                    audio_routes=lambda: self.routes)
         return main([url or self.server.url(), "--mpv", self.wrapper, *extra], deps)
 
     def close_at(self, when):

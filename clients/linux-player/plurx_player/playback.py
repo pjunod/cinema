@@ -16,6 +16,7 @@ from concurrent.futures import Future
 from threading import Thread
 
 from .caps import control_capabilities
+from .audio_route import NO_ROUTE
 from .api import ApiError, error_text
 from .mpv import CLOSED, MpvError
 from .badges import NATIVE_MAPPER, video_facts
@@ -78,10 +79,17 @@ def _float(text):
 
 
 class Playback:
-    def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None):
+    def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None,
+                 caps_for=None, routes=None):
         self.http = http
         self.mpv = mpv
         self.caps = caps
+        # The audio output decides what may pass as a bitstream, and it can
+        # change mid-title (audio_route). caps_for(route) rebuilds the claims;
+        # routes.current is the latest answer from PipeWire.
+        self.caps_for = caps_for
+        self.routes = routes
+        self.route = routes.current if routes is not None else NO_ROUTE
         self.clock = clock
         self.sleep = sleep
         self.timing = timing or Timing()
@@ -153,6 +161,49 @@ class Playback:
             raise ServerStop("Signed out of plurx: playback stopped")
         return status, payload
 
+    def current_caps(self):
+        """The claims for the route in effect, rebuilt when a builder is given."""
+        if self.caps_for is not None:
+            if self.routes is not None:
+                self.route = self.routes.current
+            self.caps = self.caps_for(self.route)
+        return self.caps
+
+    def apply_audio_route(self):
+        """Give mpv passthrough for exactly the current output's formats.
+
+        Never more: WirePlumber would move an encoded stream to another sink
+        that takes it, and mpv does not decode instead when none does.
+        """
+        try:
+            self.mpv.set("audio-spdif", self.route.mpv_audio_spdif)
+        except MpvError as error:
+            self.log(f"audio-spdif: {error}")
+
+    def follow_audio_route(self):
+        """Apply a route change that happened during playback."""
+        if self.routes is None or self.routes.current == self.route or not self.started:
+            return
+        previous, self.route = self.route, self.routes.current
+        self.log(f"audio output changed: {previous!r} -> {self.route!r}")
+        self.current_caps()
+        if self.session is not None and previous.passthrough_codecs != self.route.passthrough_codecs:
+            # The session's audio was planned for the old output's claims.
+            position = self.position_ms()
+            self.recreate(position, paused=bool(self.mpv.get("pause", self.paused)),
+                          reason=f"re-creating the session at {position} ms for the new audio output")
+            return
+        self.apply_audio_route()
+        try:
+            # mpv applies audio-spdif when it creates the audio decoder, so
+            # reselect the current track to re-create it for the new output.
+            aid = self.mpv.get("aid")
+            if aid not in (None, False, "no"):
+                self.mpv.set("aid", "no")
+                self.mpv.set("aid", aid)
+        except MpvError as error:
+            self.log(f"audio reselect after output change: {error}")
+
     def decide(self):
         force = self.quality if self.quality in ("auto", "original") else "transcode"
         query = [f"force={force}"]
@@ -162,7 +213,7 @@ class Playback:
             query.append(f"subtitle={self.subtitle}")
         try:
             status, body = self._call("POST", f"/api/v1/files/{self.file_id}/decision?{'&'.join(query)}",
-                                      {"caps": self.caps})
+                                      {"caps": self.current_caps()})
         except ApiError as error:
             raise PlaybackError(f"Could not reach plurx: {error}") from None
         if status != 200 or not isinstance(body, dict) or not isinstance(body.get("delivery"), dict):
@@ -221,7 +272,7 @@ class Playback:
 
     def create_session(self, start_ms):
         # Every session opened by this controller is consumed by the selected mpv.
-        body = {"playback_id": self.playback_id, "request_id": str(uuid.uuid4()), "caps": self.caps,
+        body = {"playback_id": self.playback_id, "request_id": str(uuid.uuid4()), "caps": self.current_caps(),
                 "start": round(max(0, start_ms) / 1000, 3), "presentation": "vod",
                 "transport": "mpv"}
         if self.requested_audio is not None:
@@ -302,6 +353,7 @@ class Playback:
             self.mpv.set("http-header-fields", [f"Authorization: Bearer {self.http.token}"])
             self._auth_header = True
         self.loading = True
+        self.apply_audio_route()
         self.mpv.set("start", f"{max(0.0, start_local_s):.3f}")
         self.mpv.command("loadfile", url, "replace")
 
@@ -442,9 +494,10 @@ class Playback:
             return  # inside the session: mpv seeks within the playlist
         self.recreate(self.origin_ms + target_local)
 
-    def recreate(self, target_ms, *, paused=False):
-        """Outside the available range: a fresh session that starts at the target."""
-        self.log(f"seek to {target_ms} ms is outside the session; re-creating it")
+    def recreate(self, target_ms, *, paused=False, reason=None):
+        """A fresh session that starts at the target: a seek outside the
+        available range, or an audio output the session was not planned for."""
+        self.log(reason or f"seek to {target_ms} ms is outside the session; re-creating it")
         try:
             self.mpv.set("pause", True)
         except MpvError:
@@ -1008,6 +1061,7 @@ class Playback:
                     return
             if self.mpv.closed:
                 return
+            self.follow_audio_route()
             self.refresh_tone_mapping(start_probe=False)
             now = self.clock()
             if self.pending_quality is not None and now >= self.pending_quality["deadline"]:

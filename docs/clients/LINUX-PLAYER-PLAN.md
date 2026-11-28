@@ -128,7 +128,7 @@ this table says otherwise.
 | `display` | `{hdr:true, dolby_vision:true}`, no `max_nits` | On the preserved route the player maps locally, so the server never needs the peak. Sending none means Unknown, so the server never display-targets this client. Sending a guess would be the over-claim the peak contract forbids. |
 | `hls_hevc_sample_entries` | `["hvc1","hev1"]` | The P8.1 route uses `hvc1` plus `dvvC`, and mpv's demuxer reads `dvvC`. |
 | `dv_transport` | `"hls"` | The same as Apple. |
-| audio / sinks | every codec mpv decodes, `passthrough:false`, `max_channels:8` | mpv decodes and downmixes to the real sink. Reading the PipeWire channel count needs more than the standard library, and passthrough is out of scope. |
+| audio / sinks | every codec mpv decodes, `max_channels:8`; `passthrough:true` for exactly the codecs the current output accepts as bitstreams, rebuilt for every decision and session (`audio_route.py`) | mpv passes the source's layout and the system audio graph downmixes for the route. The output's encoded formats come from the default PipeWire sink (`pw-dump`, standard library only). mpv's `audio-spdif` is set to the same codecs before every load: never more, because WirePlumber moves an encoded stream to another sink that accepts it, and mpv does not decode instead when none does (rog_audio `docs/MEDIA_AUDIO.md` §14.3). A change of output mid-title reselects the audio track (direct play) or re-creates the session (HLS). |
 | `subtitle_overlays` | `[]` in v1 | Text subtitles load as sidecar tracks. PGS is in §6. |
 
 ### 3.3 Profile 7 FEL in v1 — composed in the player
@@ -517,7 +517,8 @@ whole delivery project.
 
 - **No browsing UI in the player.** The web app is the browser, and a second
   library UI would drift from it.
-- **No HDMI passthrough or bitstreaming,** of either audio or DV. The laptop
+- **No Dolby Vision bitstreaming over HDMI.** (Audio passthrough was added
+  on 2026-11-27 at the owner's request: §3.2.) The laptop
   panel is the target, and compositor-managed HDR is the only correct
   output path.
 - **No PGS overlays.** Image subtitles use the server's existing burn route.

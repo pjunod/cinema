@@ -20,6 +20,7 @@ from typing import Callable, Optional
 
 from . import DEVICE_NAME, VERSION
 from .api import ApiError, Http, error_text
+from .audio_route import RouteMonitor
 from .caps import device_caps
 from .handoff import HandoffUrlError, normalize_origin, parse_handoff_url
 from .mpv import Mpv, MpvError, native_dovi_capable, resolve_binary
@@ -89,6 +90,9 @@ class Deps:
     runtime_dir: Optional[str] = None
     install_signals: bool = True
     session_environment: Callable[[], str] = systemd_user_environment
+    # The audio output follower (audio_route.RouteMonitor): what the current
+    # output accepts decides passthrough claims and mpv's audio-spdif.
+    audio_routes: Callable[[], object] = lambda: RouteMonitor(lambda route: None)
 
 
 class Terminated(BaseException):
@@ -198,6 +202,7 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         return EXIT_REDEEM
     runtime = mpv = playback = None
     failure = None
+    routes = None
     try:
         # Stored inside the region whose finally revokes it; a signal that
         # arrived while redeeming is raised by arm(), after this line.
@@ -207,7 +212,10 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         binary = resolve_binary(args.mpv)
         if not binary:
             raise PlaybackError("mpv is not installed")
-        caps = device_caps(VERSION, native_dovi=native_dovi_capable(binary))
+        native_dovi = native_dovi_capable(binary)
+        caps = device_caps(VERSION, native_dovi=native_dovi)
+        routes = deps.audio_routes()
+        routes.start()  # Reads the output once, then follows it.
         runtime = tempfile.mkdtemp(prefix=RUNTIME_PREFIX, dir=_runtime_base(deps))
         mpv = Mpv(binary, os.path.join(runtime, SOCKET_NAME),
                   config_dir=os.path.join(deps.config_dir or default_config_dir(), "mpv"))
@@ -216,7 +224,10 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         preferences = Preferences(deps.config_dir or default_config_dir())
         while True:
             playback = Playback(http, mpv, redeemed, caps, deps.clock, deps.sleep,
-                                deps.timing, log, preferences)
+                                deps.timing, log, preferences,
+                                caps_for=lambda route: device_caps(VERSION, native_dovi=native_dovi,
+                                                                   route=route),
+                                routes=routes)
             code = playback.run()
             if playback.next_handoff is None or mpv.closed:
                 break
@@ -232,6 +243,8 @@ def _redeem_and_play(args, deps, handoff, http, gate):
             playback.failure = f"plurx Player crashed: {type(error).__name__}"
         raise
     finally:
+        if routes is not None:
+            routes.stop()
         _teardown(http, playback, mpv, runtime, deps)
     # After the release: a dialog waits for the viewer, and the session and
     # token must not wait with it.
