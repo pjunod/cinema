@@ -306,7 +306,7 @@ class NativeSpecBoundaryTests(unittest.TestCase):
 class NativeCaseReceiptTests(unittest.TestCase):
     def test_current_case_specs_match_reviewed_boundary_and_refuse_extensions(self):
         root = Path(__file__).resolve().parents[2]
-        specs = native.FAMILY_SPECS['tv_navigation']
+        specs = [*native.FAMILY_SPECS['tv_navigation'], native.CASE_TRANSCRIPT]
         source = {path: (root / path).read_bytes() for path in specs}
         tree = ''.join('100644 blob ' + 'a' * 40 + '\t' + path + '\0' for path in specs)
         extended_path = 'clients/apple/project.yml'
@@ -334,6 +334,9 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 with self.subTest(path=extended_path, extension=extension), self.assertRaisesRegex(
                         ReceiptError, '^Unreviewed native build specification: ' + extended_path.replace('.', '[.]') + '$'):
                     native.case_input_compatibility('original', 'current')
+            extended_path, extension = native.CASE_TRANSCRIPT, b'\n# unreviewed parser change\n'
+            with self.assertRaisesRegex(ReceiptError, 'Unreviewed native transcript parser'):
+                native.case_input_compatibility('original', 'current')
 
     def receipt(self):
         selected = ['Suite/testOne', 'Suite/testTwo']
@@ -371,6 +374,39 @@ class NativeCaseReceiptTests(unittest.TestCase):
                     self.log().replace('passed (1.234 seconds).', 'passed without a native duration')]:
             with self.subTest(log=log[:100]), self.assertRaises(ReceiptError):
                 native.case_outcomes(log, selected)
+
+    def test_named_xctest_timeout_retains_only_reconciled_passes(self):
+        receipt = self.receipt()
+        restart = 'Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.'
+        timeout = (
+            "exceeded execution time allowance of 3 minutes. The test may have hung; "
+            "check Xcode's test report for additional diagnostics. If the test requires additional time, "
+            "use -[XCTestCase executionTimeAllowance] or one of xcodebuild's command-line overrides."
+        )
+        log = self.log().replace('failed (2.345 seconds).', timeout) + restart + '\n'
+        failure = {'targetName': 'plurx-tvOSUITests', 'testIdentifierString': 'Suite/testTwo()',
+                   'failureText': 'Test exceeded execution time allowance of 3 minutes'}
+        receipt['test_summary']['testFailures'] = [failure]
+        with patch.object(native, 'required_tests', return_value=receipt['required_tests']), \
+                patch.object(native, 'full_source_digest', return_value='digest'):
+            self.assertEqual(native.verify_tv_cases(receipt, log, 'a' * 40), {'Suite/testOne'})
+            for broken in (log.replace(restart, ''), restart + '\n' + log, log + self.log()):
+                with self.subTest(log=broken), self.assertRaises(ReceiptError):
+                    native.verify_tv_cases(receipt, broken, 'a' * 40)
+            for changes in ({'testIdentifierString': 'Suite/testOne()'},
+                            {'failureText': 'Test exceeded execution time allowance of 4 minutes'},
+                            {'targetName': 'other'}):
+                wrong = {**receipt['test_summary'], 'testFailures': [{**failure, **changes}]}
+                with self.subTest(changes=changes), self.assertRaises(ReceiptError):
+                    native.verify_tv_cases({**receipt, 'test_summary': wrong}, log, 'a' * 40)
+            legacy = {**receipt, 'case_results': {}, 'error': 'Native named outcomes and result summary disagree'}
+            producer = b'pinned pre-timeout producer'
+            with patch.object(native, 'CASE_PRE_TIMEOUT_RUNNER_SHA256', hashlib.sha256(producer).hexdigest()), \
+                    patch.object(native.subprocess, 'check_output', return_value=producer) as show:
+                self.assertEqual(native.verify_tv_cases(legacy, log, 'a' * 40), {'Suite/testOne'})
+                show.return_value = b'different producer'
+                with self.assertRaises(ReceiptError):
+                    native.verify_tv_cases(legacy, log, 'a' * 40)
 
     def test_legacy_failed_source_requires_the_exact_reviewed_full_producer(self):
         receipt = self.receipt()
