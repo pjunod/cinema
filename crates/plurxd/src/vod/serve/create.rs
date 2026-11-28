@@ -3187,12 +3187,10 @@ impl VodServe {
                 "split media changed before session attachment",
             ));
         }
-        // A private child on this session's own finite rendition (a
-        // continuous family's video role) gets its reader from that
-        // rendition's client lease, charged and released like the primary's.
-        // Prepare each before changing the predecessor graph. A finite child
-        // on any other rendition still has no client-state attachment
-        // contract, and is refused here.
+        // A finite private reader is charged to the rendition that will
+        // serve it. The primary and autonomous companion each hold their
+        // exact reader-table guard. Reserve every reader before changing
+        // the predecessor graph.
         let child_priority = |bootstrap: bool| {
             if bootstrap {
                 crate::admission::Priority::Speculative
@@ -3201,6 +3199,8 @@ impl VodServe {
             }
         };
         let mut child_readers = Vec::with_capacity(replacement.children.len());
+        let mut primary_keys = vec![&session_id];
+        let mut companion_keys = Vec::new();
         for child in &replacement.children {
             #[cfg(target_os = "linux")]
             let finite = child.rendition.finite_client_lease.is_some();
@@ -3210,23 +3210,36 @@ impl VodServe {
                 child_readers.push(None);
                 continue;
             }
-            if !Arc::ptr_eq(&child.rendition, &rendition) {
+            if Arc::ptr_eq(&child.rendition, &rendition) {
+                primary_keys.push(&child.reader_id);
+            } else if companion_rendition
+                .as_ref()
+                .is_some_and(|companion| Arc::ptr_eq(companion, &child.rendition))
+            {
+                companion_keys.push(&child.reader_id);
+            } else {
                 return Err("finite private child has no client-state attachment contract".into());
             }
             let entry = media_entry_containing_ms(
                 &child.rendition.plan,
                 (req.start_seconds.max(0.0) * 1000.0) as i64,
             );
-            child_readers.push(Some(rendition.prepare_client_reader(
+            child_readers.push(Some(child.rendition.prepare_client_reader(
                 &child.reader_id,
                 entry,
                 child_priority(child.companion_bootstrap),
             )?));
         }
-        let mut new_keys = vec![&session_id];
-        new_keys.extend(child_readers.iter().flatten().map(|(key, _)| key));
-        if !replacement_readers.has_room_for_all(&new_keys) {
+        if !replacement_readers.has_room_for_all(&primary_keys) {
             return Err("finite reader table has no remaining slot".into());
+        }
+        if !companion_keys.is_empty()
+            && !companion_readers
+                .as_ref()
+                .or(previous_readers.as_ref())
+                .is_some_and(|readers| readers.has_room_for_all(&companion_keys))
+        {
+            return Err("finite companion reader table has no remaining slot".into());
         }
         let prepared_authority =
             rendition.prepare_client_reader(&session_id, start_entry, admission_priority)?;
@@ -3290,20 +3303,18 @@ impl VodServe {
                 &child.rendition.plan,
                 (req.start_seconds.max(0.0) * 1000.0) as i64,
             );
+            let (key, mut reader) = prepared.unwrap_or_else(|| {
+                (
+                    child.reader_id.clone(),
+                    Reader::with_priority(entry, child_priority(child.companion_bootstrap)),
+                )
+            });
+            reader.nonpreemptive_trial = nonpreemptive_trial;
+            reader.companion_bootstrap = child.companion_bootstrap;
+            reader.authority_only = child.companion_bootstrap;
             if Arc::ptr_eq(&child.rendition, &rendition) {
-                let (key, mut reader) = prepared.unwrap_or_else(|| {
-                    (
-                        child.reader_id.clone(),
-                        Reader::with_priority(entry, child_priority(child.companion_bootstrap)),
-                    )
-                });
                 replacement_readers
-                    .try_insert(key, {
-                        reader.nonpreemptive_trial = nonpreemptive_trial;
-                        reader.companion_bootstrap = child.companion_bootstrap;
-                        reader.authority_only = child.companion_bootstrap;
-                        reader
-                    })
+                    .try_insert(key, reader)
                     .expect("preflighted private-media reader fits its table");
             } else {
                 let split_reader = split_readers
@@ -3326,25 +3337,12 @@ impl VodServe {
                     previous_readers.as_mut()
                 }
                 .expect("private media reader guard");
+                reader.on_demand_only = current_split
+                    && split
+                    && child.rendition.recipe.audio_index != default_soundtrack;
                 readers
-                    .try_insert(child.reader_id.clone(), {
-                        let mut reader = Reader::with_priority(
-                            entry,
-                            if child.companion_bootstrap {
-                                crate::admission::Priority::Speculative
-                            } else {
-                                admission_priority
-                            },
-                        );
-                        reader.nonpreemptive_trial = nonpreemptive_trial;
-                        reader.companion_bootstrap = child.companion_bootstrap;
-                        reader.authority_only = child.companion_bootstrap;
-                        reader.on_demand_only = current_split
-                            && split
-                            && child.rendition.recipe.audio_index != default_soundtrack;
-                        reader
-                    })
-                    .expect("private-media reader uses the legacy table");
+                    .try_insert(key, reader)
+                    .expect("preflighted private-media reader fits its table");
                 *child.rendition.dormant_since.lock().expect("dormant lock") = None;
             }
         }

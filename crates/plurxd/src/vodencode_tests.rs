@@ -1473,6 +1473,15 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
                 &Arc::downgrade(&child.rendition),
                 &retained_companion,
             ));
+            let readers = child.rendition.readers.lock().await;
+            assert!(
+                readers
+                    .get(&child.reader_id)
+                    .expect("exact companion reader")
+                    ._finite_slot
+                    .is_some(),
+                "the retained companion owns its private reader charge"
+            );
         }
         sessions[&parent]
             .children

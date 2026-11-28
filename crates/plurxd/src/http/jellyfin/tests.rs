@@ -591,17 +591,22 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
     ))
     .await
     .expect("native init");
-    let init = init
-        .into_body()
-        .collect()
-        .await
-        .expect("init bytes")
-        .to_bytes();
+    let (init_len, init_suffix) = {
+        let init = init
+            .into_body()
+            .collect()
+            .await
+            .expect("init bytes")
+            .to_bytes();
+        let len = init.len();
+        let suffix: [u8; 3] = init[len - 3..].try_into().expect("init suffix");
+        (len, suffix)
+    };
     let crossing_range = || {
         let mut range = request("GET", segment_url, Some(&f.token), Value::Null);
         range.headers_mut().insert(
             "range",
-            format!("bytes={}-{}", init.len() - 3, init.len() + 4)
+            format!("bytes={}-{}", init_len - 3, init_len + 4)
                 .parse()
                 .expect("range"),
         );
@@ -642,7 +647,7 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         String::from_utf8_lossy(&bytes)
     );
     assert_eq!(bytes.len(), 8);
-    assert_eq!(&bytes[..3], &init[init.len() - 3..]);
+    assert_eq!(&bytes[..3], &init_suffix);
     let fresh = f
         .state
         .store
