@@ -478,6 +478,7 @@ mod engine {
     //! owner. The Input is the loopback bridge over the fixture's bytes; a
     //! local playback's own Input admission is not exercised here.
     use super::*;
+    use crate::admission::{CopyMemoryPool, CopyPriority};
     use crate::copy_analysis::CopyRecipe;
     use crate::copy_normalization::CopyNormalizationContract;
     use crate::copyrange::{
@@ -578,7 +579,9 @@ mod engine {
                 // instead of hanging it.
                 stop.cancel();
                 let settled = tokio::time::timeout(Duration::from_secs(60), &mut run).await;
-                panic!("the local range did not finish in 240 s; cancelled, it settled with {settled:?}");
+                panic!(
+                    "the local range did not finish in 240 s; cancelled, it settled with {settled:?}"
+                );
             }
         }
     }
@@ -639,13 +642,26 @@ mod engine {
             )
             .map_err(|error| format!("head contract: {error}"))?,
         );
+        let tracks = recipe.tracks(&file);
+        let charge = crate::copyrange::admission_charge(
+            file.size,
+            file.duration_ms,
+            tracks.audio_bits_per_second,
+        );
+        let pool = CopyMemoryPool::with_ceiling(1 << 30, 1 << 30);
+        let memory = Arc::new(
+            pool.acquire(charge, CopyPriority::Live, tokio::time::Instant::now())
+                .await
+                .map_err(|refusal| format!("copy memory: {refusal:?}"))?,
+        );
         let mut mux = ObservedCopyMux::new(
             Arc::clone(&contract),
             census.first_dts,
             0,
-            recipe.tracks(&file),
+            tracks,
             recipe.video.retains_hevc_parameter_sets(),
             true,
+            memory,
         )?;
 
         let session = uuid::Uuid::new_v4().to_string();
@@ -698,6 +714,7 @@ mod engine {
             Arc::new(ProducerSlot::new()),
         )
         .await?;
+        let memory_wait = crate::copyrange::meter::HoldMirror::default();
         let observed = async {
             loop {
                 let pipes = running
@@ -709,7 +726,12 @@ mod engine {
                     event=pipes.next()=>event.ok_or("copy_output_readers_lost")?,
                 };
                 let eof = pipes.all_eof();
-                apply(&mut files, mux.feed(event)?, &census, &stop).await?;
+                let (events, _) = mux.step(event, &stop, &memory_wait).await?;
+                let cut = events
+                    .iter()
+                    .any(|event| matches!(event, CopyMuxEvent::Segment(_)));
+                apply(&mut files, events, &census, &stop).await?;
+                mux.after_apply(cut).await;
                 if eof {
                     break;
                 }
