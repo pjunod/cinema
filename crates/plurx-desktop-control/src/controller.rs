@@ -732,19 +732,7 @@ pub fn boot_reconcile(i: &InstallationV1) -> Result<()> {
 pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
     require_owner(i)?;
     let store = TransactionStore::locked(i)?;
-    let mut j = store.load(id)?;
-    if j.installation_id != i.installation_id
-        || store
-            .active()?
-            .as_ref()
-            .map(|active| active.transaction_id.as_str())
-            != Some(id)
-    {
-        return Err(Error::new(
-            ErrorCode::RecoveryRequired,
-            "recovery requires the active transaction for this installation",
-        ));
-    }
+    let mut j = store.recovery_target(i, id)?;
     if j.phase == Phase::ShutdownCommitted {
         if i.current_version != j.old_version {
             return Err(Error::new(
@@ -801,26 +789,11 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
             j.transition(Phase::Committed)?; j.start_permit_expires = None; store.save(&j)
         }
         Phase::Restoring if i.method == InstallMethod::MacosNative && j.operation == Operation::Upgrade => {
-            native::verify_promoted_installation(i, &store, &j)?;
-            let observed = transaction::revalidate_policy(i, &j)?;
-            if !j.initial_running {
-                if !observed.stopped() {
-                    return Err(Error::new(ErrorCode::RecoveryRequired, "candidate must preserve the originally stopped state; recovery held"));
-                }
-            } else {
-                let bound = BoundDaemon::connect(i)?;
-                if !readiness_matches(i, &j, &bound.identity, Some(&i.current_commit)) {
-                    return Err(Error::new(ErrorCode::RecoveryRequired, "candidate did not prove expected build/node/readiness; recovery held"));
-                }
-                bound.revalidate()?;
+            let result = restore_promoted_native(i, &store, &mut j);
+            if let Err(error) = &result {
+                record_failure(&store, &mut j, error)?;
             }
-            transaction::revalidate_policy(i, &j)?;
-            j.transition(Phase::Committed)?;
-            j.start_permit_expires = None;
-            j.detail = None;
-            store.save(&j)?;
-            native::retire_after_commit(i, &store, &mut j);
-            Ok(())
+            result
         }
         Phase::Installing if i.method == InstallMethod::MacosNative && j.rollback == update::Rollback::BinaryCompatible => {
             let _install_lock = crate::launch_lock::acquire(i, true)?;
@@ -835,6 +808,41 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
         }
         _ => Err(Error::new(ErrorCode::RecoveryRequired, format!("transaction at {:?} requires explicit exact package/closure repair and identity verification; no forced stop or automatic DB/Raft restore", j.phase))),
     }
+}
+
+fn restore_promoted_native(
+    i: &InstallationV1,
+    store: &TransactionStore,
+    j: &mut JournalV1,
+) -> Result<()> {
+    native::verify_promoted_installation(i, store, j)?;
+    let observed = transaction::revalidate_policy(i, j)?;
+    let restore_running = native::restore_running(store, j)?;
+    if restore_running.unwrap_or(j.initial_running) {
+        if observed.stopped() {
+            if restore_running.is_none() {
+                return Err(Error::new(
+                    ErrorCode::RecoveryRequired,
+                    "older native transaction has no recorded start request; inspect the restoration before retrying",
+                ));
+            }
+            authorize_start(store, j)?;
+            supervisor::start(i)?;
+        }
+        wait_ready(i, j, Some(&i.current_commit))?;
+    } else if !observed.stopped() {
+        return Err(Error::new(
+            ErrorCode::RecoveryRequired,
+            "candidate must remain stopped according to the recorded restoration policy",
+        ));
+    }
+    transaction::revalidate_policy(i, j)?;
+    j.transition(Phase::Committed)?;
+    j.start_permit_expires = None;
+    j.detail = None;
+    store.save(j)?;
+    native::retire_after_commit(i, store, j);
+    Ok(())
 }
 
 #[cfg(test)]
