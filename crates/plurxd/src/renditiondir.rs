@@ -210,6 +210,12 @@ pub struct RenditionDir {
     dir: PathBuf,
 }
 
+pub(crate) struct StagedSegment {
+    temporary: tempfile::TempPath,
+    index: u32,
+    len: u64,
+}
+
 impl RenditionDir {
     pub fn new(dir: impl Into<PathBuf>) -> RenditionDir {
         RenditionDir { dir: dir.into() }
@@ -272,6 +278,47 @@ impl RenditionDir {
 
     pub async fn has_init(&self) -> bool {
         tokio::fs::metadata(self.dir.join(INIT_NAME)).await.is_ok()
+    }
+
+    /// Write ordinary output without holding the rendition manifest. Dropping
+    /// the staged member removes its temporary, including after cancellation.
+    pub(crate) fn stage_segment(&self, index: u32, bytes: &[u8]) -> io::Result<StagedSegment> {
+        use std::io::Write;
+
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".segment-").suffix(".tmp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Match the mode of an ordinary cache file, subject to umask.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let mut temporary = builder.tempfile_in(&self.dir)?;
+        temporary.write_all(bytes)?;
+        Ok(StagedSegment {
+            temporary: temporary.into_temp_path(),
+            index,
+            len: bytes.len() as u64,
+        })
+    }
+
+    /// Publish only after the caller has revalidated the generation under the
+    /// manifest lock. Never replace a segment the manifest already published.
+    pub(crate) async fn publish_staged_segment(
+        &self,
+        manifest: &mut Manifest,
+        staged: StagedSegment,
+        at_ms: i64,
+    ) -> io::Result<()> {
+        match manifest.state(staged.index) {
+            Some(SegState::Planned) => {}
+            Some(SegState::Materialized { .. }) => return Err(io::ErrorKind::NotFound.into()),
+            None => return Err(io::ErrorKind::InvalidInput.into()),
+        }
+        tokio::fs::rename(&staged.temporary, self.segment_path(staged.index)).await?;
+        manifest.materialize(staged.index, staged.len, at_ms);
+        Ok(())
     }
 
     /// Put one segment on disk and then claim it in the manifest.

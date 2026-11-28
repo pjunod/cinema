@@ -2470,7 +2470,7 @@ impl RenditionSink {
             false
         }
     }
-    async fn materialize_observed(&self, entry: u32, bytes: Vec<u8>) -> io::Result<bool> {
+    async fn materialize_observed(&self, entry: u32, mut bytes: Vec<u8>) -> io::Result<bool> {
         let resume_work = self.rendition.resume_preparation_for_epoch(self.epoch);
         if let Some(work) = resume_work.as_ref() {
             if !work.permits_entry(entry)
@@ -2654,6 +2654,24 @@ impl RenditionSink {
             .await?
             .identity
             .clone();
+        let (staged, reservation) = if self.rendition.private_storage.is_none() {
+            // Readers of earlier entries share this manifest. The bulk write
+            // can proceed on its own before the generation's final publish.
+            self.shared.hooks.get().before_ordinary_materialize().await;
+            let rendition = Arc::clone(&self.rendition);
+            let bytes = std::mem::take(&mut bytes);
+            // Keep the disk reservation until the write finishes, even if
+            // the async caller is cancelled while the worker is writing.
+            let (staged, reservation) = tokio::task::spawn_blocking(move || {
+                let staged = rendition.dir.stage_segment(entry, &bytes)?;
+                Ok::<_, io::Error>((staged, reservation))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            (Some(staged), reservation)
+        } else {
+            (None, reservation)
+        };
         {
             // The attachment path takes the reader lock before the
             // manifest. Recheck the exact consumer before publication.
@@ -2666,7 +2684,7 @@ impl RenditionSink {
                 .publication_lock(self.rendition.manifest.lock())
                 .await?;
             // Checked under the manifest lock, so a driver bumping the epoch
-            // cannot interleave between the check and the write.
+            // cannot interleave between the check and publication.
             if self.rendition.gen_epoch.load(Relaxed) != self.epoch {
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             }
@@ -2703,15 +2721,18 @@ impl RenditionSink {
             } else {
                 None
             };
-            if pending.is_some() {
-                self.shared.hooks.get().before_private_materialize().await;
+            if let Some(staged) = staged {
+                self.rendition
+                    .dir
+                    .publish_staged_segment(&mut manifest, staged, now_ms())
+                    .await?;
             } else {
-                self.shared.hooks.get().before_ordinary_materialize().await;
+                self.shared.hooks.get().before_private_materialize().await;
+                self.rendition
+                    .dir
+                    .materialize(&mut manifest, entry, &bytes, now_ms())
+                    .await?;
             }
-            self.rendition
-                .dir
-                .materialize(&mut manifest, entry, &bytes, now_ms())
-                .await?;
             if let Some(reservation) = reservation {
                 reservation.commit(len);
             }
@@ -2783,6 +2804,64 @@ impl RenditionSink {
 
 #[cfg(test)]
 mod writer_supervision_tests {
+    #[tokio::test]
+    async fn ordinary_staging_keeps_cached_reads_open_and_discards_a_retired_write() {
+        use super::*;
+
+        let base = crate::test_tempdir().expect("ordinary staging fixture");
+        let serve = super::super::tests::bare_serve(base.path());
+        let rendition = super::super::tests::synthetic_rendition(base.path()).await;
+        let sink = RenditionSink {
+            shared: Arc::clone(&serve.shared),
+            rendition: Arc::clone(&rendition),
+            epoch: 0,
+            retirement: tokio_util::sync::CancellationToken::new(),
+        };
+        let cached = b"previously published member";
+        sink.materialize_observed(0, cached.to_vec())
+            .await
+            .expect("cached member");
+        let pause = serve
+            .shared
+            .test_hooks()
+            .ordinary_materialize
+            .arm("continuation has not written its segment yet");
+        let continuation =
+            tokio::spawn(async move { sink.materialize_observed(1, vec![1; 4096]).await });
+        let writer = pause.reached().await;
+        {
+            let manifest = rendition
+                .manifest
+                .try_lock()
+                .expect("the bulk write must not lock out ready readers");
+            assert!(manifest.state(0).expect("cached entry").is_materialized());
+            assert_eq!(
+                tokio::fs::read(rendition.dir.path().join(segment_name(0)))
+                    .await
+                    .expect("read cached member"),
+                cached
+            );
+            rendition.gen_epoch.fetch_add(1, Relaxed);
+        }
+        writer.release();
+        let error = continuation
+            .await
+            .expect("continuation task")
+            .expect_err("retired generation must not publish");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let manifest = rendition.manifest.lock().await;
+        assert!(!manifest
+            .state(1)
+            .expect("unpublished entry")
+            .is_materialized());
+        let mut files = tokio::fs::read_dir(rendition.dir.path())
+            .await
+            .expect("rendition files");
+        while let Some(file) = files.next_entry().await.expect("directory entry") {
+            assert_eq!(file.file_name(), std::ffi::OsStr::new(&segment_name(0)));
+        }
+    }
+
     #[tokio::test]
     async fn retained_replay_pins_presence_across_working_set_pressure() {
         use super::*;
