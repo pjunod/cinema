@@ -1552,7 +1552,8 @@ assert.equal(context.ACT_TIMER, null);
         dockerfile = read("Dockerfile")
         build = dockerfile.split(" AS build\n", 1)[1].split("\nFROM ", 1)[0]
         copy_toolchain = build.index("COPY rust-toolchain.toml ./")
-        install = build.index("RUN rustup toolchain install --profile minimal")
+        toolchain_install = "RUN rustup toolchain install --profile minimal --no-self-update"
+        install = build.index(toolchain_install)
         no_auto = build.index("ENV RUSTUP_AUTO_INSTALL=0")
         copy_source = build.index("\nCOPY . .\n")
         self.assertLess(copy_toolchain, install)
@@ -1587,6 +1588,7 @@ assert.equal(context.ACT_TIMER, null);
             derived = output.read_text()
         self.assertIn("RUSTUP_AUTO_INSTALL=0", derived)
         self.assertIn("COPY rust-toolchain.toml ./", derived)
+        self.assertIn(toolchain_install, derived)
 
     def test_base_image_pin_drift_is_reported_weekly_and_gates_nothing(self):
         # A pin nobody looks at is a stale pin. The weekly dependency audit is
