@@ -184,7 +184,7 @@ function catalogToggleLibs(e){
 }
 // The search field is the sidebar's, which on a phone is the header's. The tab
 // puts the caret in it rather than routing anywhere, so there is exactly one
-// #q in the document and getQ()/the debounce wiring keep working untouched.
+// #q in the document and getQ()/the search wiring keep working untouched.
 function catalogFocusSearch(e){
   if(e){ e.preventDefault(); }
   const shell=document.getElementById("pxshell");
@@ -264,7 +264,7 @@ function catalogChrome(active, inner){
      <aside class="px-side">
        <div class="px-head">
          <div class="px-brand"><a href="#/" class="logo">${APP_NAME}</a></div>
-         <input class="search" id="q" type="search" name="q" autocomplete="off" placeholder="Search…" aria-label="Search ${APP_NAME}" value="${esc(getQ())}">
+         ${headerSearchHtml()}
        </div>
        <div class="px-scroll" id="pxnav">
          <button class="ghost sm px-sheetx" type="button" aria-label="Close libraries" onclick="catalogToggleLibs(event)">✕</button>
