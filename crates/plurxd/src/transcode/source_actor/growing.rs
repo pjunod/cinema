@@ -736,7 +736,7 @@ impl TranscodeManager {
             census.first_dts,
             0,
             recipe.tracks(&file),
-            video.retains_hevc_parameter_sets(),
+            video,
             file.video_codec.as_deref() == Some("hevc"),
             memory,
         )
@@ -947,6 +947,7 @@ impl TranscodeManager {
             startup_stage = "growing.source_height";
             let facts = StartInfo {
                 vod_copy_layout: None,
+                rolling_hls_layout: None,
                 processed_dv_profile: None,
                 processed_fel: None,
                 degraded_processing: None,
