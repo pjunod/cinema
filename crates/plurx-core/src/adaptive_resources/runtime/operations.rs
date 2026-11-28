@@ -770,24 +770,42 @@ impl NodeResourceRuntime {
                                     .lock()
                                     .map_err(|_| OperationError::State)?;
                                 ledger.entries.get(&binding.reservation).is_some_and(|entry| {
+                                    // The rebound charge covers the successor's own demand.
+                                    let resources_fit = matches!(
+                                        role.demand.resources,
+                                        crate::process::observation::Metric::Known(resources)
+                                            if crate::adaptive_resources::retained::componentwise_le(
+                                                resources,
+                                                entry.resources,
+                                            )
+                                    );
+                                    let claims_match = claims.is_some_and(|claims| {
+                                        claims == [entry.memory_claim].as_slice()
+                                    });
+                                    if !resources_fit || !claims_match {
+                                        let normalized = claims.and_then(|claims| {
+                                            let [claim] = claims else {
+                                                return None;
+                                            };
+                                            ledger.producer_claims(role.demand, *claim, contained).ok()
+                                        });
+                                        tracing::warn!(
+                                            wanted_resources = ?role.demand.resources,
+                                            admitted_resources = ?entry.resources,
+                                            wanted_claims = ?claims,
+                                            normalized_claims = ?normalized,
+                                            admitted_memory_claim = ?entry.memory_claim,
+                                            admitted_task_claim = ?entry.task_claim,
+                                            "finite successor demand does not match its rebound charge"
+                                        );
+                                    }
                                     entry.binding == binding
                                         && entry.durable.is_none()
                                         && entry.state == crate::adaptive_resources::ReservationState::Reserved
                                         && entry.family_role
                                             == Some((family.identity, FamilyRole::Video))
-                                        // The rebound charge covers the
-                                        // successor's own computed demand.
-                                        && matches!(
-                                            role.demand.resources,
-                                            crate::process::observation::Metric::Known(resources)
-                                                if crate::adaptive_resources::retained::componentwise_le(
-                                                    resources,
-                                                    entry.resources,
-                                                )
-                                        )
-                                        && claims.is_some_and(|claims| {
-                                            claims == [entry.memory_claim].as_slice()
-                                        })
+                                        && resources_fit
+                                        && claims_match
                                 })
                             };
                             if missing != 1

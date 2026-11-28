@@ -290,6 +290,20 @@ impl NodeResourceRuntime {
             self.release_settled_recovered_preparation(owner.id)?;
         }
 
+        // A successor that cannot reuse the old charge must pass ordinary
+        // admission. Refresh the real observation as late as possible, outside
+        // the bundle and accounting locks. A failed refresh does not block the
+        // known close: the ledger still checks freshness if it must admit.
+        let refresh_capacity = successor.is_some()
+            && self
+                .ledger
+                .inner
+                .lock()
+                .is_ok_and(|state| state.capacity_observed_at.is_some());
+        if refresh_capacity {
+            let _ = self.refresh_admission_capacity(deadline).await;
+        }
+
         self.affected_owners
             .with_runtime_mutation(|inventory| {
                 // All validation and arithmetic precede the one-shot drop of the

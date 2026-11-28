@@ -1126,18 +1126,49 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         item_title: "paired continuous attachment",
         supersession_user: "test",
     };
+    let rendition_keys = async || {
+        serve
+            .shared
+            .renditions
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let refund_refused_family = async |previous: &std::collections::HashSet<String>| {
+        let current = rendition_keys().await;
+        let new_keys = current.difference(previous).collect::<Vec<_>>();
+        // A finite rendition can finish building before family admission
+        // refuses. Collect those dormant builds while the unrelated credit
+        // remains live, and wait for their original close owners to refund.
+        wait_until(
+            "refused family returns its finite compatibility credits",
+            Duration::from_secs(5),
+            async || {
+                for key in &new_keys {
+                    serve.shared.purge_if_dormant(key, Duration::ZERO).await;
+                }
+                encoding.admissions.software_in_use() == 1
+            },
+        )
+        .await;
+    };
     // Idle exclusive-family admission is legal; refusal requires real
     // unrelated work, while retaining the original one-thread-short budget.
     let unrelated_live = encoding
         .admissions
         .try_admit_software(budget - 1, 1, crate::admission::Priority::Live)
         .expect("unrelated live CPU credit");
+    assert_eq!(encoding.admissions.software_in_use(), 1);
+    let previous = rendition_keys().await;
     assert!(serve
         .try_create(attach(), &file, &settings(), attribution, parent.clone())
         .await
         .is_err());
     assert!(!serve.shared.sessions.lock().await.contains_key(&parent));
     assert!(soundtrack.readers.lock().await.is_empty());
+    refund_refused_family(&previous).await;
     drop(unrelated_live);
     assert_eq!(
         encoding.admissions.software_in_use(),
@@ -1335,6 +1366,8 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         .admissions
         .try_admit_software(family_budget - 1, 1, crate::admission::Priority::Live)
         .expect("unrelated live CPU credit for autonomous refusal");
+    assert_eq!(encoding.admissions.software_in_use(), 1);
+    let previous = rendition_keys().await;
     assert!(serve
         .try_create(
             autonomous(),
@@ -1345,13 +1378,15 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         )
         .await
         .is_err());
+    assert!(!serve.shared.sessions.lock().await.contains_key(&parent));
+    assert!(soundtrack.readers.lock().await.is_empty());
+    refund_refused_family(&previous).await;
     drop(unrelated_live);
     assert_eq!(
         encoding.admissions.software_in_use(),
         0,
         "three-role refusal is atomic"
     );
-    assert!(soundtrack.readers.lock().await.is_empty());
     encoding
         .store
         .put_setting(
@@ -4632,6 +4667,9 @@ async fn assert_encoded_restarts(
     let (serve, _serve_runtime) = bare_serve_with_runtime(&base.join("renditions")).await;
     let mut init = None;
     let mut key = None;
+    let purge_restart_rendition = async |key: &str| {
+        serve.shared.purge_if_dormant(key, Duration::ZERO).await;
+    };
     for (ordinal, target) in [0.0, 90.09, 3.0].into_iter().enumerate() {
         let session = format!("encoded-{ordinal}");
         let mut req = request(&session, target);
@@ -4674,6 +4712,11 @@ async fn assert_encoded_restarts(
             key = Some(rendition.key.clone());
         }
         let entry = entry_containing(&rendition.plan, target);
+        let expected = rendition.plan.entry(entry).expect("entry");
+        let (start_ticks, duration_ticks) = (expected.start_ticks, expected.duration_ticks);
+        let timescale = rendition.plan.timescale;
+        // The GET can replace this generation and needs its rich owner to drain.
+        drop(rendition);
         let media = fetched_bytes(&serve, &session, &segment_name(u64::from(entry))).await;
         let head = fetched_bytes(&serve, &session, "init.mp4").await;
         if let Some(init) = &init {
@@ -4717,15 +4760,14 @@ async fn assert_encoded_restarts(
                 }
                 Unit::Fragment(fragment) => {
                     if let Some(video) = video_id.and_then(|id| fragment.track(id)) {
-                        let expected = rendition.plan.entry(entry).expect("entry");
-                        assert_eq!(video.base_decode_time, expected.start_ticks);
-                        assert_eq!(video.duration(), expected.duration_ticks);
+                        assert_eq!(video.base_decode_time, start_ticks);
+                        assert_eq!(video.duration(), duration_ticks);
                         plurx_core::fmp4::validate_encoded_grid(
                             &fragment,
                             parsed_init.as_ref().expect("init before media"),
-                            rendition.plan.timescale,
-                            expected.start_ticks,
-                            expected.duration_ticks,
+                            timescale,
+                            start_ticks,
+                            duration_ticks,
                             encoding.grid.denominator,
                         )
                         .expect("served fragment owns the exact presentation grid");
@@ -4736,9 +4778,7 @@ async fn assert_encoded_restarts(
                         );
                     }
                     if let Some(audio) = audio_id.and_then(|id| fragment.track(id)) {
-                        let expected = rendition.plan.entry(entry).expect("entry");
-                        let boundary =
-                            expected.start_ticks * 48000 / u64::from(rendition.plan.timescale);
+                        let boundary = start_ticks * 48000 / u64::from(timescale);
                         assert_eq!(
                             audio.base_decode_time,
                             boundary.div_ceil(1024) * 1024,
@@ -4760,8 +4800,7 @@ async fn assert_encoded_restarts(
         // legitimately choose a preceding source frame for that boundary.
         // Inspect the frame at the actual seek target so this assertion tests
         // destination content rather than the segment's leading preroll.
-        let entry_start_seconds = rendition.plan.entry(entry).expect("entry").start_ticks as f64
-            / f64::from(rendition.plan.timescale);
+        let entry_start_seconds = start_ticks as f64 / f64::from(timescale);
         let marker_offset = (target - entry_start_seconds).max(0.0);
         let marker_filter = format!("select='gte(t,{marker_offset:.9})',crop=2:2:8:8,format=rgb24");
         let pixel = tokio::process::Command::new(ffmpeg_bin())
@@ -4818,10 +4857,28 @@ async fn assert_encoded_restarts(
             distinct.len() >= encoding.grid.frames_per_segment as usize / 3,
             "encoder preroll must not appear as duplicated/frozen video: {checksums}"
         );
+        let rendition = rendition_of(&serve, &session).await;
         assert!(rendition.failure().is_none(), "{:?}", rendition.failure());
         // Cancel/reap the in-flight producer, then evict materialized media so
         // the same immutable URI must be regenerated on the following seek.
-        serve.end(&session, Terminal::Deleted).await;
+        assert!(serve.end(&session, Terminal::Deleted).await);
+        #[cfg(target_os = "linux")]
+        if rendition.dir.is_finite() {
+            let restart_key = rendition.key.clone();
+            drop(rendition);
+            wait_until(
+                "the exact finite rendition closes before the next restart",
+                Duration::from_secs(30),
+                async || {
+                    purge_restart_rendition(&restart_key).await;
+                    let published = serve.shared.renditions.lock().await.contains_key(&restart_key);
+                    let closing = serve.shared.finite_closing.lock().await.contains_key(&restart_key);
+                    !published && !closing && encoding.admissions.software_in_use() == 0
+                },
+            )
+            .await;
+            continue;
+        }
         rendition.gen_epoch.fetch_add(1, Relaxed);
         let _ = rendition
             .slot
@@ -4840,13 +4897,7 @@ async fn assert_encoded_restarts(
             .expect("evict after reader detach");
         sub_saturating(&serve.shared.working_set, freed.bytes);
     }
-    // A finite rendition outlives its last session as a dormant owner of its
-    // admitted claim; the daemon's dormant purge is what retires it and
-    // returns capacity, after its native producer is reaped.
-    serve
-        .shared
-        .purge_if_dormant(key.as_deref().expect("restart rendition key"), Duration::ZERO)
-        .await;
+    purge_restart_rendition(key.as_deref().expect("restart rendition key")).await;
     wait_until(
         "the dormant rendition retires its encoder",
         Duration::from_secs(30),

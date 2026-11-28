@@ -1216,11 +1216,18 @@ async fn build_inner(
             .checked_sub(moved)
             .ok_or("collected finite memory partition is inconsistent")?;
     }
-    let cache_grant = match handover_cache {
-        Some(cache_grant) => cache_grant,
-        None => crate::playback_cache::FiniteCacheReservation::enter(
-            reserved_cache.expect("reserved unless handed over"),
-        ),
+    // Compatibility, quota and the cleanup slot can each take longer than
+    // the capacity sample remains valid. Preserve the epoch used to compile
+    // this request and leave both pre-entry claims droppable until admission.
+    let refresh_compiled_epoch = || async {
+        use plurx_core::adaptive_resources::AdmissionRefusal;
+        let refreshed = runtime
+            .refresh_admission_capacity(admission_deadline)
+            .await?;
+        if refreshed != epoch {
+            return Err(AdmissionRefusal::StaleEpoch);
+        }
+        Ok(())
     };
     let trial = async {
         if successor_generation {
@@ -1242,6 +1249,9 @@ async fn build_inner(
         build_slot
             .collector_slot()
             .ok_or("no collected cleanup slot")?;
+        refresh_compiled_epoch()
+            .await
+            .map_err(|refusal| format!("refreshing finite trial admission: {refusal:?}"))?;
         let permit = runtime
             .allocate_local_finite_trial(&request, original, Instant::now())
             .map_err(|refusal| format!("core refused: {refusal:?}"))?
@@ -1265,6 +1275,20 @@ async fn build_inner(
         );
     })
     .ok();
+    if trial.is_none() && !successor_generation {
+        refresh_compiled_epoch().await.map_err(|refusal| {
+            crate::transcode::vod_refusal_error(
+                "vod_family_capacity",
+                format!("finite software admission refused: {refusal:?}"),
+            )
+        })?;
+    }
+    let cache_grant = match handover_cache {
+        Some(cache_grant) => cache_grant,
+        None => crate::playback_cache::FiniteCacheReservation::enter(
+            reserved_cache.expect("reserved unless handed over"),
+        ),
+    };
     let trial_run = trial.as_ref().map(|(permit, stop)| FiniteTrialRun {
         allocation: permit.allocation(),
         startup_by: permit.startup_by(),
