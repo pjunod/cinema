@@ -1,13 +1,14 @@
 'use strict';
-const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const {test}=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm');
 const {shellSource} = require("./shell-source.js");
 const html=shellSource().bodyScript;
 function source(name){let at=html.indexOf(`async function ${name}(`);if(at<0)at=html.indexOf(`function ${name}(`);assert.ok(at>=0);return html.slice(at,html.indexOf('\n}',at)+2);}
 
 function headerSearch(layout){
  const timers=new Map(),listeners=new Map();let nextTimer=0;
- const q={value:'',isConnected:true,addEventListener:(name,fn)=>listeners.set(name,fn)};
- const app={innerHTML:''},location={hash:'#/settings/metadata'};
+ const capture=(name,fn)=>listeners.set(name,fn);
+ const q={value:'',isConnected:true,form:{addEventListener:capture},addEventListener:capture,focus(){document.activeElement=q;}};
+ const app={innerHTML:''},location={hash:'#/settings/integrations'};
  const document={activeElement:null,getElementById:id=>id==='q'?q:id==='app'?app:null};
  const noop=()=>{};
  const c=vm.createContext({mountLayoutFrame:markup=>{app.innerHTML=markup;},LAYOUT_RECOMPOSING:false,SEARCH_INPUTS:new WeakSet(),document,location,ME:{is_admin:true,username:'cinema-admin'},APP_NAME:'Cinema',
@@ -15,39 +16,48 @@ function headerSearch(layout){
   navKeyboardWireOnce:noop,theaterWireOnce:noop,catalogWireOnce:noop,pollActivity:noop,
   theaterNavHtml:()=>'',catalogIcon:()=>'',catalogTabsHtml:()=>'',catalogFillNav:noop,
   classicNavHtml:()=>'',catalogMainNavHtml:()=>'',catalogHomeOn:()=>false,
+  meridianProfile:noop,meridianPrimary:()=>'',meridianNavHtml:()=>'',meridianWireOnce:noop,MERIDIAN_COMPACT:false,
   setTimeout:fn=>{timers.set(++nextTimer,fn);return nextTimer;},clearTimeout:id=>timers.delete(id)});
  // Execute each shipped renderer, including its real search listener.
- vm.runInContext(source('wireSearchInput')+'\n'+source(layout),c);c[layout]('settings','Metadata');
+ vm.runInContext(source('headerSearchHtml')+'\n'+source('wireSearchInput')+'\n'+source(layout),c);c[layout]('settings','Integrations');
  return {q,app,document,location,input:value=>{q.value=value;listeners.get('input')();},
+  submit:()=>listeners.get('submit')({preventDefault:()=>{}}),
   flush:()=>{const pending=[...timers.values()];timers.clear();pending.forEach(fn=>fn());}};
 }
 
-test('saved-login autofill cannot redirect Metadata to a username search in any layout',()=>{
- for(const layout of ['classicChrome','catalogChrome','theaterChrome']){
+for(const layout of ['classicChrome','catalogChrome','theaterChrome','meridianChrome']){
+ test(`${layout}: saved-login autofill cannot redirect Integrations, even with focus`,()=>{
   const h=headerSearch(layout);
   h.input('cinema-admin');h.flush();
-  assert.equal(h.location.hash,'#/settings/metadata');
+  assert.equal(h.location.hash,'#/settings/integrations');
+  h.document.activeElement=h.q;
+  h.input('cinema-admin');h.flush();
+  assert.equal(h.location.hash,'#/settings/integrations');
+  assert.match(h.app.innerHTML,/<form\b[^>]*role="search"[^>]*>[\s\S]*id="q"[\s\S]*type="submit"[\s\S]*<\/form>/);
   const field=h.app.innerHTML.match(/<input\b[^>]*\bid="q"[^>]*>/)[0];
   assert.match(field,/type="search"/);assert.match(field,/autocomplete="off"/);
- }
-});
-for(const layout of ['classicChrome','catalogChrome','theaterChrome']){
- test(`${layout}: focused search still debounces typing, paste and clearing`,()=>{
+ });
+ test(`${layout}: submit starts search and results still update as you type`,()=>{
   const h=headerSearch(layout);h.document.activeElement=h.q;
-  h.input('Dune');h.input('Dune / Part Two');
-  assert.equal(h.location.hash,'#/settings/metadata');h.flush();
+  h.submit();assert.equal(h.location.hash,'#/settings/integrations');
+  h.input('Dune');h.flush();
+  assert.equal(h.location.hash,'#/settings/integrations');
+  h.submit();assert.equal(h.location.hash,'#/search/Dune');
+  h.input('Dune / Part');h.input('Dune / Part Two');h.flush();
   assert.equal(h.location.hash,'#/search/Dune%20%2F%20Part%20Two');
   h.input('');h.flush();assert.equal(h.location.hash,'#/');
  });
- test(`${layout}: pending search cannot override navigation or a replaced header`,()=>{
-  const h=headerSearch(layout);h.document.activeElement=h.q;h.input('Dune');
+ test(`${layout}: pending live updates belong to their original route and field`,()=>{
+  const h=headerSearch(layout);h.document.activeElement=h.q;
+  h.location.hash='#/search/Dune';h.input('Alien');
   h.location.hash='#/settings/libraries';h.flush();assert.equal(h.location.hash,'#/settings/libraries');
-  h.input('Alien');h.q.isConnected=false;h.flush();assert.equal(h.location.hash,'#/settings/libraries');
- });
- test(`${layout}: later background autofill cancels a pending search`,()=>{
-  const h=headerSearch(layout);h.document.activeElement=h.q;h.input('Dune');
+  h.location.hash='#/search/Dune';h.input('Arrival');h.document.activeElement=null;
+  h.flush();assert.equal(h.location.hash,'#/search/Arrival');
+  h.location.hash='#/search/Dune';h.document.activeElement=h.q;h.input('Alien');
   h.document.activeElement=null;h.input('cinema-admin');h.flush();
-  assert.equal(h.location.hash,'#/settings/metadata');
+  assert.equal(h.location.hash,'#/search/Dune');
+  h.document.activeElement=h.q;h.input('Alien');h.q.isConnected=false;
+  h.flush();assert.equal(h.location.hash,'#/search/Dune');
  });
 }
 
