@@ -651,7 +651,7 @@ fn perform_update(i: &InstallationV1, store: &TransactionStore, j: &mut JournalV
     drop(install_lock);
     if j.initial_running {
         authorize_start(store, j)?;
-        supervisor::start(&installed)?;
+        supervisor::request_start(&installed)?;
         wait_ready(&installed, j, Some(&candidate.manifest().source_commit))?;
     } else if !supervisor::observe(&installed)?.stopped() {
         return Err(Error::new(
@@ -827,7 +827,7 @@ fn restore_promoted_native(
                 ));
             }
             authorize_start(store, j)?;
-            supervisor::start(i)?;
+            supervisor::request_start(i)?;
         }
         wait_ready(i, j, Some(&i.current_commit))?;
     } else if !observed.stopped() {

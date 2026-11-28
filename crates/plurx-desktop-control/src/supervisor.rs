@@ -425,9 +425,24 @@ fn observe_launchd(i: &InstallationV1) -> Result<Observation> {
     })
 }
 pub fn start(i: &InstallationV1) -> Result<Observation> {
-    let before = observe(i)?;
+    match submit_start(observe(i)?, || launch(i))? {
+        Some(running) => Ok(running),
+        None => observe(i),
+    }
+}
+
+/// Submit the start for a caller that will confirm readiness and identity.
+/// A launchd wrapper can exit between kickstart and a single process lookup.
+pub(crate) fn request_start(i: &InstallationV1) -> Result<()> {
+    submit_start(observe(i)?, || launch(i)).map(drop)
+}
+
+fn submit_start(
+    before: Observation,
+    launch: impl FnOnce() -> Result<()>,
+) -> Result<Option<Observation>> {
     if before.process.is_some() {
-        return Ok(before);
+        return Ok(Some(before));
     }
     if !before.stopped() {
         return Err(Error::new(
@@ -444,6 +459,11 @@ pub fn start(i: &InstallationV1) -> Result<Observation> {
             "external service policy requires explicit enable/repair",
         ));
     }
+    launch()?;
+    Ok(None)
+}
+
+fn launch(i: &InstallationV1) -> Result<()> {
     if i.method == InstallMethod::MacosNative {
         let canonical =
             i.paths.canonical_plist.as_ref().ok_or_else(|| {
@@ -473,7 +493,7 @@ pub fn start(i: &InstallationV1) -> Result<Observation> {
     } else {
         fixed(SYSTEMCTL, &s(&["start", SYSTEM_UNIT]))?;
     }
-    observe(i)
+    Ok(())
 }
 pub fn set_startup(i: &InstallationV1, enabled: bool) -> Result<Observation> {
     let before = observe(i)?;
@@ -528,5 +548,42 @@ pub fn logs(i: &InstallationV1, lines: usize) -> Result<(Vec<String>, bool)> {
             ));
         }
         Ok((text.lines().map(str::to_string).collect(), true))
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use crate::protocol::SupervisorKind;
+
+    #[test]
+    fn start_submission_leaves_process_confirmation_to_the_caller() {
+        let mut observation = Observation {
+            state: ServiceState::Stopped,
+            startup: StartupStateV1::new(StartupState::Enabled),
+            process: None,
+            supervisor: SupervisorIdentityV1 {
+                kind: SupervisorKind::Launchd,
+                name: "fixture".into(),
+                invocation_id: String::new(),
+            },
+            policy_revision: "unchanged".into(),
+        };
+        let mut submissions = 0;
+        assert!(submit_start(observation.clone(), || {
+            submissions += 1;
+            Ok(())
+        })
+        .expect("launch accepted without having a daemon PID yet")
+        .is_none());
+        assert_eq!(submissions, 1);
+        observation.state = ServiceState::Unknown;
+        assert!(submit_start(observation.clone(), || panic!(
+            "unknown process state cannot launch"
+        ))
+        .is_err());
+        observation.state = ServiceState::Stopped;
+        observation.startup = StartupStateV1::new(StartupState::PolicyManaged);
+        assert!(submit_start(observation, || panic!("external policy cannot launch")).is_err());
     }
 }

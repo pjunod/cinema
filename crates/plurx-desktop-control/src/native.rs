@@ -183,7 +183,7 @@ fn bootstrap_package_with_origin(
             drop(install_lock);
             if restore_running {
                 crate::controller::authorize_start(&store, &mut j)?;
-                supervisor::start(&installed)?;
+                supervisor::request_start(&installed)?;
                 crate::controller::wait_ready(&installed, &j, Some(&installed.current_commit))?;
             }
             j.transition(crate::transaction::Phase::Committed)?;
