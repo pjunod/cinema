@@ -203,11 +203,20 @@ pub async fn output_command_captured(
     work: super::ChildWork,
 ) -> io::Result<Output> {
     if command.as_std().get_current_dir().is_none() {
-        if let Some(cwd) = super::source_lifetime::owned_working_directory() {
-            command.current_dir(cwd);
-        }
+        super::source_lifetime::configure_brokered_cwd(command.as_std_mut());
     }
     let manifest = super::source_lifetime::captured_stdio_manifest()?;
+    output_command_with_descriptors(command, wall_time, max_output_bytes, work, manifest).await
+}
+
+/// A bounded service child with a descriptor manifest bound at launch.
+pub async fn output_command_with_descriptors(
+    command: &mut Command,
+    wall_time: Duration,
+    max_output_bytes: usize,
+    work: super::ChildWork,
+    manifest: std::sync::Arc<super::source_lifetime::DescriptorManifest>,
+) -> io::Result<Output> {
     output_command_environment(
         command,
         wall_time,

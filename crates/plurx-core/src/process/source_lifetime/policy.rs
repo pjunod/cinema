@@ -87,6 +87,16 @@ pub fn set_daemon_roots(owned: &[PathBuf], tools: &[PathBuf]) -> io::Result<()> 
         }
     }
 }
+/// Use the daemon's canonical working directory for a brokered child that
+/// needs no inherited directories or relative inputs.
+pub fn configure_brokered_cwd(command: &mut std::process::Command) {
+    if let Ok(state) = STATE.lock() {
+        if let Some(cwd) = state.roots.as_ref().and_then(|roots| roots.owned.first()) {
+            command.current_dir(cwd);
+        }
+    }
+}
+
 /// Prepare only an audited no-input candidate. Unqualified tools retain the
 /// caller's program resolution and working directory; setup grants no proof.
 pub fn configure_no_input_probe(command: &mut std::process::Command) {
@@ -94,12 +104,7 @@ pub fn configure_no_input_probe(command: &mut std::process::Command) {
         configure_no_input_probe_in(&state, command);
     }
 }
-/// The daemon-owned directory a declared child without a working directory of
-/// its own runs in. A child never inherits the daemon's own working directory,
-/// which lies outside every root the verifier accepts.
-pub fn owned_working_directory() -> Option<PathBuf> {
-    STATE.lock().ok()?.roots.as_ref()?.owned.first().cloned()
-}
+
 fn configure_no_input_probe_in(state: &State, command: &mut std::process::Command) {
     let Some(roots) = state.roots.as_ref() else {
         return;
