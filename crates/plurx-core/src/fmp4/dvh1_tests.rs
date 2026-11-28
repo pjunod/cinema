@@ -39,7 +39,9 @@ fn dvh1_main10_depth_repair_requires_matching_opening_sps() {
     let sps = hex::decode("420101022000000300b00000030000030096a001e020021c4d94")
         .expect("Main 10 SPS");
     let (mut init, opening) = dvh1_incomplete_fixture_with_sps(&sps);
-    let location = locate_hvcc(&init.bytes).unwrap().unwrap();
+    let location = locate_hvcc(&init.bytes)
+        .expect("valid fixture boxes")
+        .expect("fixture hvcC");
     let at = location.payload.start;
     init.bytes[at + 1] = (init.bytes[at + 1] & !31) | 2;
     init.bytes[at + 16] = 0xfd;
