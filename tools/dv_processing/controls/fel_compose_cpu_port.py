@@ -39,14 +39,17 @@ typedef unsigned uint;
 struct ivec2 { int x, y; ivec2() : x(0), y(0) {} explicit ivec2(int v) : x(v), y(v) {} ivec2(int a, int b) : x(a), y(b) {} };
 struct vec2 { float x, y; };
 struct vec4 {
-  union { struct { float x, y, z, w; }; struct { float r, g, b, a; }; vec2 rg; vec2 xy; };
-  vec4() : x(0), y(0), z(0), w(0) {}
-  vec4(float a_, float b_, float c_, float d_) : x(a_), y(b_), z(c_), w(d_) {}
-  float operator[](int i) const { return i == 0 ? x : i == 1 ? y : i == 2 ? z : w; }
+  float r, g, b, a;
+  vec4() : r(0), g(0), b(0), a(0) {}
+  vec4(float r_, float g_, float b_, float a_) : r(r_), g(g_), b(b_), a(a_) {}
+  vec2 rg() const { return {r, g}; }
+  vec2 xy() const { return rg(); }
+  float operator[](int i) const { return i == 0 ? r : i == 1 ? g : i == 2 ? b : a; }
 };
 struct ivec4 {
-  union { struct { int x, y, z, w; }; struct { ivec2 xy, zw; }; };
-  ivec4() : x(0), y(0), z(0), w(0) {}
+  int x = 0, y = 0, z = 0, w = 0;
+  ivec2 xy() const { return {x, y}; }
+  ivec2 zw() const { return {z, w}; }
   int operator[](int i) const { return i == 0 ? x : i == 1 ? y : i == 2 ? z : w; }
 };
 struct uvec3 { uint x, y, z; uvec3() : x(0), y(0), z(0) {} explicit uvec3(uint v) : x(v), y(v), z(v) {}
@@ -183,6 +186,7 @@ def to_cpp(code):
     code = code.replace('inout uvec3 a', 'uvec3 &a')
     code = re.sub(r'int\[8\]\(([^)]*)\)', r'{\1}', code)
     code = code.replace('ivec2(gl_FragCoord.xy)', 'ivec2_of(gl_FragCoord.xy)')
+    code = re.sub(r'\.(xy|zw|rg)\b', r'.\1()', code)
     return re.sub(r'\bround\(', 'round_(', code)
 
 
@@ -211,8 +215,7 @@ def build(out, cxx='c++', mutation=None):
         (src.parent / HEADER.name).write_text(text)
         src.write_text(source(text))
         subprocess.run([cxx, '-std=c++20', '-O2', '-fwrapv', '-Wall', '-Wno-unused-function',
-                        '-Wno-missing-field-initializers', '-Wno-gnu-anonymous-struct', '-Wno-nested-anon-types',
-                        '-Wno-pedantic', '-I', str(HERE.parent), str(src), '-o', str(out)], check=True, timeout=300)
+                        '-Wno-missing-field-initializers', '-I', str(HERE.parent), str(src), '-o', str(out)], check=True, timeout=300)
     return Path(out)
 
 
