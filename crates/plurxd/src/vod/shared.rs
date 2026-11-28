@@ -3336,7 +3336,12 @@ impl Shared {
         };
         // Without a daemon envelope there is no permit or grant to hand over.
         let successor = if closing.is_none() {
-            super::succession::settle_successor_handover(None, None, successor);
+            super::succession::settle_successor_handover(
+                self.resource_runtime.as_ref(),
+                None,
+                None,
+                successor,
+            );
             None
         } else {
             successor
@@ -3346,6 +3351,7 @@ impl Shared {
         // until its outer reference drops the actual Arc/header completely.
         if let Some(closing) = closing.as_ref() {
             super::succession::settle_successor_handover(
+                self.resource_runtime.as_ref(),
                 closing
                     .compatibility
                     .lock()
@@ -3566,6 +3572,7 @@ impl Shared {
                 }
             };
             super::succession::settle_successor_handover(
+                self.resource_runtime.as_ref(),
                 closing
                     .compatibility
                     .lock()

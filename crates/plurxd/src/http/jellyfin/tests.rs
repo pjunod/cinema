@@ -535,6 +535,8 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         .await
         .expect("root-mounted child");
     assert_eq!(child.status(), StatusCode::OK, "{}", root_children[0]);
+    // Release the manifest response owner before asking the rendition to retire.
+    drop(child);
     if encoded {
         assert!(
             !master.contains("#EXT-X-MEDIA") && !master.contains("SUBTITLES="),

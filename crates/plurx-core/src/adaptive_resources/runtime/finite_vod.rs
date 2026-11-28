@@ -628,6 +628,12 @@ pub struct SoftwareVodControl {
     _app_guard: Arc<super::finite_lifetime::FiniteAppGuard>,
 }
 impl SoftwareVodControl {
+    /// The CPU budget the original finite request compiled and reserved.
+    pub fn original_cpu_budget(&self) -> Option<u64> {
+        self.original_resources
+            .map(|resources| resources.cpu_ns_per_second)
+    }
+
     /// Request the original producer's charge for a new family while its
     /// owner may still be running or retiring. The demand holds no grant.
     pub fn successor_demand(&self) -> Result<FiniteSuccessorDemand, FiniteVodError> {
@@ -1898,15 +1904,42 @@ impl NodeResourceRuntime {
         Ok((owner, output))
     }
 
+    /// Freeze the successor's actual compiled demand before closing its
+    /// predecessor. This registers an empty family without admitting a role.
+    #[cfg(target_os = "linux")]
+    pub fn price_software_vod_successor(
+        &self,
+        request: &SoftwareVodRequest,
+    ) -> Result<FiniteSuccessorDemand, FiniteVodError> {
+        if request.demand.trial || request.rebound.is_some() {
+            return Err(invalid());
+        }
+        let contained = match request.native_plan.as_ref() {
+            Some(plan) if plan.matches(self, &request.command) => {
+                self.contained_producer_bound(plan)
+            }
+            None if self.finite_native_plan(&request.command).is_none() => None,
+            _ => return Err(invalid()),
+        };
+        Ok(FiniteSuccessorDemand {
+            family: self.new_family()?,
+            demand: request.demand,
+            contained,
+        })
+    }
+
     /// Synchronous whole-role preparation before selected-path native IO. The
     /// daemon supplies real current demand/settings; unknown capacity refuses
     /// through the SAME ledger, with no legacy-admission fallback in this API.
     pub fn prepare_software_vod(
         self: &Arc<Self>,
-        request: SoftwareVodRequest,
+        mut request: SoftwareVodRequest,
         deadline: Instant,
     ) -> Result<SoftwareVodOwner, FiniteVodError> {
         if self.ledger.finalization_support_present() {
+            if let Some(grant) = request.rebound.take() {
+                self.abandon_finite_successor_grant(grant);
+            }
             return Err(OperationError::BeforeReservation(
                 super::operations::PreReservationRefusal::Admission(
                     crate::adaptive_resources::AdmissionRefusal::InsufficientEvidence,
@@ -1914,8 +1947,7 @@ impl NodeResourceRuntime {
             )
             .into());
         }
-        self.prepare_software_vod_with_naming(request, deadline, false, None, false, |_| Ok(()))
-            .map(|(owner, ())| owner)
+        self.prepare_ordinary_software_vod(request, deadline, None)
     }
 
     /// Reserve ordinary R only through the same live collector slot/generation.
@@ -1925,12 +1957,34 @@ impl NodeResourceRuntime {
         slot: &super::ordinary_finite_collector::OrdinarySlot,
         deadline: Instant,
     ) -> Result<SoftwareVodOwner, FiniteVodError> {
-        let result = self
-            .prepare_software_vod_with_naming(request, deadline, false, Some(slot), false, |_| {
-                Ok(())
-            })
-            .map(|(owner, ())| owner);
+        let result = self.prepare_ordinary_software_vod(request, deadline, Some(slot));
         slot.wake_failure();
+        result
+    }
+
+    fn prepare_ordinary_software_vod(
+        self: &Arc<Self>,
+        request: SoftwareVodRequest,
+        deadline: Instant,
+        collector: Option<&super::ordinary_finite_collector::OrdinarySlot>,
+    ) -> Result<SoftwareVodOwner, FiniteVodError> {
+        let rebound_family = request.rebound.as_ref().map(|grant| grant.family);
+        let result = self
+            .prepare_software_vod_with_naming(
+                request,
+                deadline,
+                false,
+                collector,
+                false,
+                |_| Ok(()),
+            )
+            .map(|(owner, ())| owner);
+        if let (Err(_), Some(family)) = (&result, rebound_family) {
+            // Early validation can have dropped the unopened reservation
+            // before preparation registered a family user. A registered
+            // owner still owns its family and is left to exact cleanup.
+            let _ = self.remove_unused_family(family);
+        }
         result
     }
 

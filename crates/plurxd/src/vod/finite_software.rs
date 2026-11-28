@@ -215,17 +215,6 @@ impl FiniteSoftwareProducer {
     pub(crate) fn generation_epoch(&self) -> u64 {
         self.generation_epoch
     }
-    /// The demand a successor generation of this producer asks for: the
-    /// charge its own role holds, in a fresh family.
-    pub(super) fn successor_demand(
-        &self,
-    ) -> Result<plurx_core::adaptive_resources::runtime::finite_vod::FiniteSuccessorDemand, String>
-    {
-        self.control
-            .successor_demand()
-            .map_err(|error| format!("finite successor demand: {error}"))
-    }
-
     /// The first entry this producer writes; nonzero for a suffix.
     pub(crate) fn start_entry(&self) -> u32 {
         self.start_entry
@@ -925,6 +914,120 @@ pub(super) async fn build_attempt(
     ))
 }
 
+async fn software_pool_threads(shared: &Shared) -> Result<u64, String> {
+    // Read coherent saved intent before acquisition. Automatic/absent retain
+    // the conservative local default until actual learning authorizes a plan;
+    // this does not rewrite numeric rollback values or provenance.
+    let (_, software) = plurx_core::resource_settings::admission_pair(shared.store.as_ref())
+        .await
+        .map_err(|error| format!("reading finite software pool policy: {error}"))?;
+    Ok(software
+        .as_deref()
+        .map(str::trim)
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|_| "finite software pool policy is invalid".to_owned())?
+        .unwrap_or_else(|| crate::admission::software_budget() as u64))
+}
+
+fn use_ordinary_collector_partition(
+    key: &str,
+    request: &mut plurx_core::adaptive_resources::runtime::finite_vod::SoftwareVodRequest,
+) -> Result<(), String> {
+    // Only ordinary cleanup really executes in the independently paid
+    // service. Builder/producer-driver and adaptive allowances stay R/S.
+    let moved = finite_metadata::closing_owner_heap_bytes(key.len())
+        .and_then(|bytes| bytes.checked_add(super::shared::finite_closing_frame_bytes()))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or("collected finite metadata partition overflowed")?;
+    request.output.retained_metadata_bytes = request
+        .output
+        .retained_metadata_bytes
+        .checked_sub(moved)
+        .ok_or("collected finite metadata partition is inconsistent")?;
+    let plurx_core::process::observation::Metric::Known(resources) = &mut request.demand.resources
+    else {
+        return Err("collected finite memory request is unknown".into());
+    };
+    resources.peak_memory_bytes = resources
+        .peak_memory_bytes
+        .checked_sub(moved)
+        .ok_or("collected finite memory partition is inconsistent")?;
+    Ok(())
+}
+
+/// Only the scalar inputs needed to rebuild the exact priced successor.
+/// The first compilation is dropped before any reader parks or close waits.
+pub(super) struct SuccessorProfile {
+    epoch: u64,
+    cpu_ns_per_second: u64,
+    software_pool_threads: u64,
+    collected_ordinary: bool,
+}
+
+impl SuccessorProfile {
+    pub(super) async fn price(
+        shared: &Shared,
+        producer: &FiniteSoftwareProducer,
+        key: &str,
+        recipe: &Recipe,
+        index: Option<&FragmentIndex>,
+        plan: &SegmentPlan,
+        start_seconds: f64,
+    ) -> Result<
+        (
+            Self,
+            plurx_core::adaptive_resources::runtime::finite_vod::FiniteSuccessorDemand,
+        ),
+        String,
+    > {
+        let runtime = shared
+            .resource_runtime
+            .as_ref()
+            .ok_or("finite resource runtime unavailable")?;
+        let software_pool_threads = software_pool_threads(shared).await?;
+        let profile = Self {
+            epoch: runtime
+                .accounting()
+                .map_err(|error| format!("reading finite successor admission: {error:?}"))?
+                .limit_epoch,
+            cpu_ns_per_second: producer
+                .control
+                .original_cpu_budget()
+                .ok_or("original finite producer has no CPU budget")?,
+            software_pool_threads,
+            collected_ordinary: producer.collector_slot().is_some(),
+        };
+        let (mut request, _) = finite_profile::compile(
+            shared,
+            key,
+            recipe,
+            index,
+            plan,
+            profile.epoch,
+            profile.capacity(),
+            profile.software_pool_threads,
+            start_seconds,
+        )?;
+        if profile.collected_ordinary {
+            use_ordinary_collector_partition(key, &mut request)?;
+        }
+        let demand = runtime
+            .price_software_vod_successor(&request)
+            .map_err(|error| format!("pricing finite successor demand: {error}"))?;
+        Ok((profile, demand))
+    }
+
+    fn capacity(&self) -> plurx_core::adaptive_resources::ResourceCapacity {
+        plurx_core::adaptive_resources::ResourceCapacity {
+            cpu_ns_per_second: plurx_core::process::observation::Metric::Known(
+                self.cpu_ns_per_second,
+            ),
+            ..Default::default()
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The fixed recipe, immutable plan and original failed-attempt cleanup selector share one admitted construction frame without a new heap request."
@@ -1046,38 +1149,33 @@ async fn build_inner(
         }
         None => started,
     };
-    // Read coherent saved intent before acquisition. Automatic/absent retain
-    // the conservative local default until actual learning authorizes a plan;
-    // this does not rewrite numeric rollback values or provenance.
-    let (_, software) = plurx_core::resource_settings::admission_pair(shared.store.as_ref())
-        .await
-        .map_err(|error| format!("reading finite software pool policy: {error}"))?;
-    let software_pool_threads = software
-        .as_deref()
-        .map(str::trim)
-        .map(str::parse::<u64>)
-        .transpose()
-        .map_err(|_| "finite software pool policy is invalid".to_owned())?
-        .unwrap_or_else(|| crate::admission::software_budget() as u64);
-    let epoch = runtime
-        .refresh_admission_capacity(admission_deadline)
-        .await
-        .map_err(|error| format!("observing finite admission: {error:?}"))?;
-    let accounting = runtime
-        .accounting()
-        .map_err(|error| format!("reading finite admission: {error:?}"))?;
-    // Retained/shared execution domains keep their own commitments. Plan
-    // encoder work against the unspent hard CPU budget; reservation rechecks
-    // this under the ledger lock, so concurrent preparation cannot overspend
-    // the same headroom. This is not an idle-CPU or history prediction.
-    let mut capacity = accounting.capacity;
-    capacity.cpu_ns_per_second = match capacity.cpu_ns_per_second {
-        plurx_core::process::observation::Metric::Known(cpu) => {
-            plurx_core::process::observation::Metric::Known(
+    let successor_profile = admission.successor.as_ref().map(|build| &build.profile);
+    let (software_pool_threads, epoch, capacity) = if let Some(profile) = successor_profile {
+        // This charge is already reserved by the predecessor's close. Use
+        // the exact compile policy that priced it, including its own CPU.
+        (
+            profile.software_pool_threads,
+            profile.epoch,
+            profile.capacity(),
+        )
+    } else {
+        let software_pool_threads = software_pool_threads(shared).await?;
+        let epoch = runtime
+            .refresh_admission_capacity(admission_deadline)
+            .await
+            .map_err(|error| format!("observing finite admission: {error:?}"))?;
+        let accounting = runtime
+            .accounting()
+            .map_err(|error| format!("reading finite admission: {error:?}"))?;
+        // Retained/shared execution domains keep their own commitments.
+        // Plan against unspent hard CPU, which reservation rechecks.
+        let mut capacity = accounting.capacity;
+        if let plurx_core::process::observation::Metric::Known(cpu) = capacity.cpu_ns_per_second {
+            capacity.cpu_ns_per_second = plurx_core::process::observation::Metric::Known(
                 cpu.saturating_sub(accounting.used.cpu_ns_per_second),
-            )
+            );
         }
-        unknown => unknown,
+        (software_pool_threads, epoch, capacity)
     };
     if matches!(
         capacity.cpu_ns_per_second,
@@ -1114,58 +1212,63 @@ async fn build_inner(
     request.continuous_entry_deadline = continuous_entry_deadline;
     // A successor generation inherits its predecessor's compatibility share,
     // cache grant and (rebound) R instead of admitting new ones.
-    let handover = admission.successor.as_ref().and_then(|slot| {
-        slot.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    });
-    let (handover_compatibility, handover_cache, handover_grant) = match handover {
-        Some(handover) => (
-            handover.compatibility,
-            handover.cache_grant,
-            Some(handover.grant),
-        ),
-        None => (None, None, None),
-    };
-    let successor_generation = handover_grant.is_some();
-    request.rebound = handover_grant;
-    // This aliases the same selected request for legacy compatibility only.
-    // The core CPU demand above came from hard total capacity; do not subtract
-    // this thread-pool claim again or add it as another physical core role.
-    let mut compatibility = if let Some(compatibility) = handover_compatibility {
-        compatibility
+    let mut handover = admission
+        .successor
+        .as_ref()
+        .map(|build| {
+            build
+                .handover
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or("finite successor handover was already consumed")
+        })
+        .transpose()?;
+    let successor_generation = handover.is_some();
+    // Keep the handed-over parts under their known-closed guard across
+    // anything that can refuse or cancel before the new role enters.
+    let mut compatibility = if handover
+        .as_ref()
+        .is_some_and(|handover| handover.compatibility.is_some())
+    {
+        None
     } else {
-        recipe
-            .encoding
-            .as_ref()
-            .expect("selected finite encoding")
-            .admit_finite_compatibility(
-                software_pool_threads,
-                finalized_encoder_threads,
-                admission,
-                admission_deadline,
-                request.continuous_entry_deadline.as_ref(),
-            )
-            .await
-            .map_err(|error| {
-                if application_owner_bytes.is_some()
-                    && matches!(
-                        error,
-                        crate::vodencode::FiniteCompatibilityRefusal::Capacity
-                    )
-                {
-                    *failed_attempt_trial_refusal = Some(runtime.finite_trial_refusal(
-                        &request,
-                        original_policy_cutoff,
-                        Instant::now(),
-                    ));
-                }
-                crate::transcode::vod_refusal_error("vod_family_capacity", error.to_string())
-            })?
+        Some(
+            recipe
+                .encoding
+                .as_ref()
+                .expect("selected finite encoding")
+                .admit_finite_compatibility(
+                    software_pool_threads,
+                    finalized_encoder_threads,
+                    admission,
+                    admission_deadline,
+                    request.continuous_entry_deadline.as_ref(),
+                )
+                .await
+                .map_err(|error| {
+                    if application_owner_bytes.is_some()
+                        && matches!(
+                            error,
+                            crate::vodencode::FiniteCompatibilityRefusal::Capacity
+                        )
+                    {
+                        *failed_attempt_trial_refusal = Some(runtime.finite_trial_refusal(
+                            &request,
+                            original_policy_cutoff,
+                            Instant::now(),
+                        ));
+                    }
+                    crate::transcode::vod_refusal_error("vod_family_capacity", error.to_string())
+                })?,
+        )
     };
     // Reserve before the cleanup-map lock: global pressure calls back into
     // owners. No R/output IO exists while this borrowed await is pending.
-    let reserved_cache = if handover_cache.is_some() {
+    let reserved_cache = if handover
+        .as_ref()
+        .is_some_and(|handover| handover.cache_grant.is_some())
+    {
         None
     } else {
         Some(
@@ -1194,27 +1297,13 @@ async fn build_inner(
     .map_err(|_| "finite build cleanup slot deadline elapsed".to_owned())??;
     let collected_ordinary =
         application_owner_bytes.is_none() && build_slot.collector_slot().is_some();
+    if let Some(profile) = successor_profile {
+        if profile.collected_ordinary != collected_ordinary {
+            return Err("finite successor collector mode changed after pricing".into());
+        }
+    }
     if collected_ordinary {
-        // Only ordinary cleanup really executes in the independently paid
-        // service. Builder/producer-driver and adaptive allowances stay R/S.
-        let moved = finite_metadata::closing_owner_heap_bytes(key.len())
-            .and_then(|bytes| bytes.checked_add(super::shared::finite_closing_frame_bytes()))
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or("collected finite metadata partition overflowed")?;
-        request.output.retained_metadata_bytes = request
-            .output
-            .retained_metadata_bytes
-            .checked_sub(moved)
-            .ok_or("collected finite metadata partition is inconsistent")?;
-        let plurx_core::process::observation::Metric::Known(resources) =
-            &mut request.demand.resources
-        else {
-            return Err("collected finite memory request is unknown".into());
-        };
-        resources.peak_memory_bytes = resources
-            .peak_memory_bytes
-            .checked_sub(moved)
-            .ok_or("collected finite memory partition is inconsistent")?;
+        use_ordinary_collector_partition(key, &mut request)?;
     }
     // Compatibility, quota and the cleanup slot can each take longer than
     // the capacity sample remains valid. Preserve the epoch used to compile
@@ -1261,6 +1350,8 @@ async fn build_inner(
             .await
             .ok_or("capture exclusion unavailable before startup cutoff")?;
         let stop = compatibility
+            .as_mut()
+            .expect("ordinary trial has its own pre-entry compatibility")
             .try_acquire_trial_lane(capture)
             .ok_or("playback trial lane unavailable")?;
         Ok((permit, stop))
@@ -1283,12 +1374,21 @@ async fn build_inner(
             )
         })?;
     }
-    let cache_grant = match handover_cache {
-        Some(cache_grant) => cache_grant,
-        None => crate::playback_cache::FiniteCacheReservation::enter(
+    let handover_cache = handover
+        .as_mut()
+        .and_then(|handover| handover.cache_grant.take());
+    let cache_grant = handover_cache.unwrap_or_else(|| {
+        crate::playback_cache::FiniteCacheReservation::enter(
             reserved_cache.expect("reserved unless handed over"),
-        ),
-    };
+        )
+    });
+    let handover_compatibility = handover
+        .as_mut()
+        .and_then(|handover| handover.compatibility.take());
+    let compatibility = handover_compatibility
+        .or(compatibility)
+        .expect("claimed unless handed over");
+    request.rebound = handover.and_then(|mut handover| handover.grant.take());
     let trial_run = trial.as_ref().map(|(permit, stop)| FiniteTrialRun {
         allocation: permit.allocation(),
         startup_by: permit.startup_by(),

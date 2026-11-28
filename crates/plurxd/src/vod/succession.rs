@@ -25,14 +25,36 @@ pub(super) struct PendingSuccessor {
 
 /// What a predecessor's close hands to its successor generation.
 pub(crate) struct SuccessorHandover {
-    pub(super) grant: FiniteSuccessorGrant,
+    runtime: Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>,
+    pub(super) grant: Option<FiniteSuccessorGrant>,
     pub(super) compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
     pub(super) cache_grant: Option<crate::playback_cache::FiniteCacheReservation>,
 }
 
-impl std::fmt::Debug for SuccessorHandover {
+impl Drop for SuccessorHandover {
+    fn drop(&mut self) {
+        // Handover exists only after predecessor close. An unused part has
+        // never entered the successor and can return its original claim.
+        if let Some(grant) = self.grant.take() {
+            self.runtime.abandon_finite_successor_grant(grant);
+        }
+        if let Some(compatibility) = self.compatibility.take() {
+            compatibility.known_retired();
+        }
+        if let Some(cache_grant) = self.cache_grant.take() {
+            cache_grant.known_closed();
+        }
+    }
+}
+
+pub(crate) struct SuccessorBuild {
+    pub(super) profile: super::finite_software::SuccessorProfile,
+    pub(super) handover: std::sync::Mutex<Option<SuccessorHandover>>,
+}
+
+impl std::fmt::Debug for SuccessorBuild {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SuccessorHandover").finish_non_exhaustive()
+        f.debug_struct("SuccessorBuild").finish_non_exhaustive()
     }
 }
 
@@ -219,8 +241,6 @@ impl Shared {
             .dir
             .finite_producer()
             .ok_or("finite rendition has no producer to succeed")?;
-        let demand = producer.successor_demand()?;
-        drop(producer);
         let start = super::plan::video_entry_at_or_before(&old.plan, entry);
         let start_seconds = old
             .plan
@@ -230,6 +250,17 @@ impl Shared {
         let recipe = old.recipe.clone();
         let plan = old.plan.clone();
         let index = old.index.clone();
+        let (profile, demand) = super::finite_software::SuccessorProfile::price(
+            self,
+            &producer,
+            &key,
+            &recipe,
+            index.as_ref(),
+            &plan,
+            start_seconds,
+        )
+        .await?;
+        drop(producer);
 
         // 1. Park every attachment, so the predecessor can drain.
         let parked = self.park_for_succession(&old).await;
@@ -277,7 +308,10 @@ impl Shared {
             priority: crate::admission::Priority::Live,
             prepared: None,
             start_seconds,
-            successor: Some(Arc::new(std::sync::Mutex::new(Some(handover)))),
+            successor: Some(Arc::new(SuccessorBuild {
+                profile,
+                handover: std::sync::Mutex::new(Some(handover)),
+            })),
         };
         let built = async {
             let gate = self.rendition_build_gate(&key)?.lock_owned().await;
@@ -578,6 +612,7 @@ pub(super) type SuccessorOutcome = (
 /// ordinary close does. A successor that stopped waiting gets nothing; its
 /// grant drops as a clean refund and the parts retire.
 pub(super) fn settle_successor_handover(
+    runtime: Option<&Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
     cache_grant: Option<crate::playback_cache::FiniteCacheReservation>,
     outcome: Option<SuccessorOutcome>,
@@ -594,13 +629,12 @@ pub(super) fn settle_successor_handover(
         };
     match outcome {
         Some((Ok(grant), reply)) => {
-            if let Err(Ok(returned)) = reply.send(Ok(SuccessorHandover {
-                grant,
+            let _ = reply.send(Ok(SuccessorHandover {
+                runtime: Arc::clone(runtime.expect("finite successor has a resource runtime")),
+                grant: Some(grant),
                 compatibility,
                 cache_grant,
-            })) {
-                retire(returned.compatibility, returned.cache_grant);
-            }
+            }));
         }
         Some((Err(refusal), reply)) => {
             retire(compatibility, cache_grant);

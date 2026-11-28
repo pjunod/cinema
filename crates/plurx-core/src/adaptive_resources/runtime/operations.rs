@@ -769,6 +769,13 @@ impl NodeResourceRuntime {
                                     .inner
                                     .lock()
                                     .map_err(|_| OperationError::State)?;
+                                if role.demand.limit_epoch != ledger.epoch
+                                    || role.demand.limit_epoch != binding.allocation_epoch
+                                {
+                                    return Err(OperationError::BeforeReservation(
+                                        PreReservationRefusal::Admission(AdmissionRefusal::StaleEpoch),
+                                    ));
+                                }
                                 ledger.entries.get(&binding.reservation).is_some_and(|entry| {
                                     // The rebound charge covers the successor's own demand.
                                     let resources_fit = matches!(

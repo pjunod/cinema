@@ -122,6 +122,16 @@ impl NodeResourceRuntime {
         let _ = self.remove_unused_family(successor.family);
     }
 
+    /// Return a successor's still-unopened reservation and unregister its
+    /// unused family when the handover ends before preparation.
+    pub fn abandon_finite_successor_grant(&self, grant: FiniteSuccessorGrant) {
+        let family = grant.family;
+        drop(grant);
+        if family.ledger == self.ledger.id {
+            let _ = self.remove_unused_family(family);
+        }
+    }
+
     pub(in crate::adaptive_resources::runtime) async fn finish_finite_close_into_successor(
         &self,
         selection: &mut Option<OwnedPreparation>,

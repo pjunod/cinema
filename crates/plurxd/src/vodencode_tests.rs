@@ -1075,6 +1075,12 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         })
         .cloned()
         .expect("cached real soundtrack");
+    wait_until(
+        "cached soundtrack releases the fixture reader's encoder credit",
+        Duration::from_secs(5),
+        async || encoding.admissions.software_in_use() == 0,
+    )
+    .await;
     let parent = uuid::Uuid::new_v4().to_string();
     let other = uuid::Uuid::new_v4().to_string();
     let mut video = encoding
@@ -1136,7 +1142,10 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             .cloned()
             .collect::<std::collections::HashSet<_>>()
     };
-    let refund_refused_family = async |previous: &std::collections::HashSet<String>| {
+    let refund_refused_family = async |
+        previous: &std::collections::HashSet<String>,
+        unrelated_threads: usize,
+    | {
         let current = rendition_keys().await;
         let new_keys = current.difference(previous).collect::<Vec<_>>();
         // A finite rendition can finish building before family admission
@@ -1149,7 +1158,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
                 for key in &new_keys {
                     serve.shared.purge_if_dormant(key, Duration::ZERO).await;
                 }
-                encoding.admissions.software_in_use() == 1
+                encoding.admissions.software_in_use() == unrelated_threads
             },
         )
         .await;
@@ -1160,7 +1169,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         .admissions
         .try_admit_software(budget - 1, 1, crate::admission::Priority::Live)
         .expect("unrelated live CPU credit");
-    assert_eq!(encoding.admissions.software_in_use(), 1);
+    assert_eq!(encoding.admissions.software_in_use(), unrelated_live.threads());
     let previous = rendition_keys().await;
     assert!(serve
         .try_create(attach(), &file, &settings(), attribution, parent.clone())
@@ -1168,7 +1177,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         .is_err());
     assert!(!serve.shared.sessions.lock().await.contains_key(&parent));
     assert!(soundtrack.readers.lock().await.is_empty());
-    refund_refused_family(&previous).await;
+    refund_refused_family(&previous, unrelated_live.threads()).await;
     drop(unrelated_live);
     assert_eq!(
         encoding.admissions.software_in_use(),
@@ -1352,6 +1361,47 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         soundtrack: Some(Arc::clone(&encoding)),
         companion: Some((companion_request.clone(), Arc::clone(&companion))),
     };
+    #[cfg(target_os = "linux")]
+    let retained_companion = {
+        // Resolve the same video recipe as a single reader. A finished,
+        // retained companion can attach to the family while a new primary
+        // owns the node's one unprofiled producer slot.
+        let session = uuid::Uuid::new_v4().to_string();
+        let mut prewarm = companion_request.clone();
+        prewarm.playback_id = session.clone();
+        prewarm.continuous_media = None;
+        serve
+            .try_create(
+                VodRecipeRequest {
+                    encoding: Some(Arc::clone(&companion)),
+                    ..VodRecipeRequest::from(&prewarm)
+                },
+                &file,
+                &settings(),
+                attribution,
+                session.clone(),
+            )
+            .await
+            .expect("companion prewarm attaches");
+        let rendition = rendition_of(&serve, &session).await;
+        let producer = rendition.dir.finite_producer().expect("finite companion");
+        let entries = u64::try_from(rendition.plan.len()).expect("companion entries");
+        let retained = Arc::downgrade(&rendition);
+        drop(rendition);
+        for index in 0..entries {
+            drop(fetch(&serve, &session, &segment_name(index)).await);
+        }
+        wait_until(
+            "the companion finishes and returns its own producer credit",
+            Duration::from_secs(30),
+            async || {
+                producer.retained_without_producer() && encoding.admissions.software_in_use() == 0
+            },
+        )
+        .await;
+        assert!(serve.end(&session, Terminal::Deleted).await);
+        retained
+    };
     encoding
         .store
         .put_setting(
@@ -1366,7 +1416,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         .admissions
         .try_admit_software(family_budget - 1, 1, crate::admission::Priority::Live)
         .expect("unrelated live CPU credit for autonomous refusal");
-    assert_eq!(encoding.admissions.software_in_use(), 1);
+    assert_eq!(encoding.admissions.software_in_use(), unrelated_live.threads());
     let previous = rendition_keys().await;
     assert!(serve
         .try_create(
@@ -1380,7 +1430,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         .is_err());
     assert!(!serve.shared.sessions.lock().await.contains_key(&parent));
     assert!(soundtrack.readers.lock().await.is_empty());
-    refund_refused_family(&previous).await;
+    refund_refused_family(&previous, unrelated_live.threads()).await;
     drop(unrelated_live);
     assert_eq!(
         encoding.admissions.software_in_use(),
@@ -1412,6 +1462,18 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             .children
             .iter()
             .all(|child| child._reservation.is_some()));
+        #[cfg(target_os = "linux")]
+        {
+            let child = sessions[&parent]
+                .children
+                .iter()
+                .find(|child| child.candidate_id == Some(companion_id))
+                .expect("owned companion");
+            assert!(std::sync::Weak::ptr_eq(
+                &Arc::downgrade(&child.rendition),
+                &retained_companion,
+            ));
+        }
         sessions[&parent]
             .children
             .iter()
@@ -1805,7 +1867,9 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             .is_err(),
         "End refuses preparation"
     );
-    for rendition in &owned {
+    drop(master.owner);
+    let mut dormant = Vec::with_capacity(owned.len());
+    for rendition in owned {
         rendition.gen_epoch.fetch_add(1, Relaxed);
         let _ = rendition
             .slot
@@ -1817,22 +1881,22 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             )
             .await;
         assert!(rendition.readers.lock().await.is_empty());
-        // A finite member (Linux: the family's own video rendition) is
-        // retired by the dormant purge, which waits for every client-state
-        // reader it lent, the video role's included, before its claim
-        // returns. A leaked child reader would hold the credit below.
-        serve
-            .shared
-            .purge_if_dormant(&rendition.key, Duration::ZERO)
-            .await;
+        dormant.push((rendition.key.clone(), Arc::downgrade(&rendition)));
     }
     wait_until(
         "autonomous family physically releases its credits",
         Duration::from_secs(30),
-        async || encoding.admissions.software_in_use() == 0,
+        async || {
+            // The collector needs all rich aliases to drain before it can
+            // return the finite producer's original compatibility credit.
+            for (key, _) in &dormant {
+                serve.shared.purge_if_dormant(key, Duration::ZERO).await;
+            }
+            encoding.admissions.software_in_use() == 0
+        },
     )
     .await;
-    for rendition in &owned {
+    for rendition in dormant.iter().filter_map(|(_, rendition)| rendition.upgrade()) {
         assert!(
             rendition.retained_admission.current().is_none(),
             "cache owns no autonomous family credit"
@@ -5733,7 +5797,7 @@ async fn controlled_continuous_companion_case(pool_includes_companion: bool) {
         transaction_id: transaction,
         operation: QualityOperation::Prepare {
             intent_revision: 1,
-            target_rendition_id: primary_key,
+            target_rendition_id: primary_key.clone(),
         },
     };
     let mut request = super::vod_serve_quality::QualityScheduleRequest {
@@ -5773,6 +5837,57 @@ async fn controlled_continuous_companion_case(pool_includes_companion: bool) {
         assert!(
             companion_is_parked().await,
             "append facts alone do not start companion"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // A second unprofiled video cannot start while the primary owns an
+        // unknown native task peak. Keep the primary attached and serve it
+        // through completion so the optional start has real physical headroom.
+        let primary = rendition_of(&serve, &parent).await;
+        let producer = primary.dir.finite_producer().expect("finite primary");
+        let entries = u32::try_from(primary.plan.len()).expect("primary entries");
+        drop(primary);
+        for index in 0..entries {
+            let child = ChildMediaRequest {
+                role: "video".into(),
+                rendition: primary_key.clone(),
+                kind: "segment".into(),
+                object: format!("{index}.m4s"),
+            };
+            wait_until(
+                "primary video fragment is available",
+                Duration::from_secs(30),
+                async || {
+                    let publication = serve
+                        .child_segment_before(&parent, &child, deadline())
+                        .await
+                        .expect("primary parent");
+                    match publication.result {
+                        Ok(Some(_)) => {
+                            assert!(
+                                serve
+                                    .commit_resolved_media(&parent, &publication.owner, Some(index))
+                                    .await
+                            );
+                            true
+                        }
+                        Err(VodError::Pending { .. }) => false,
+                        other => panic!("primary fragment {index}: {:?}", other.map(|_| ())),
+                    }
+                },
+            )
+            .await;
+        }
+        wait_until(
+            "the complete primary retires to retained video",
+            Duration::from_secs(30),
+            async || producer.retained_without_producer(),
+        )
+        .await;
+        assert!(
+            companion_is_parked().await,
+            "completion alone leaves the companion parked"
         );
     }
     transition.sequence += 1;
