@@ -23708,13 +23708,13 @@ async fn a_cancelled_request_reads_failed_cancelled_and_its_replay_answers_it() 
     let live = tokio::time::timeout(std::time::Duration::from_secs(3), read)
         .await
         .expect("the live receipt should settle before the wait expires")
-        .unwrap();
+        .expect("live receipt response");
     assert_eq!(live.status(), StatusCode::OK);
     assert_eq!(live.headers()["x-cinema-scan-wait"], "1");
     let bytes = axum::body::to_bytes(live.into_body(), 64 * 1024)
         .await
-        .unwrap();
-    let live: Value = serde_json::from_slice(&bytes).unwrap();
+        .expect("read live receipt body");
+    let live: Value = serde_json::from_slice(&bytes).expect("decode live receipt");
     assert_eq!(live["status"], "failed");
     assert_eq!(live["code"], "cancelled");
     let (status, record) = call(
