@@ -820,8 +820,15 @@ impl VodServe {
         } else if prepared.encoding.is_some() {
             Ok(None)
         } else if cluster_cache_enabled {
-            self.try_cluster_fragment_index_matching(file, video, viewer, purpose, issued_index)
-                .await
+            self.try_cluster_fragment_index_matching(
+                file,
+                video,
+                viewer,
+                purpose,
+                issued_index,
+                !settings.hevc_unverified_copy,
+            )
+            .await
         } else {
             Ok(None)
         };
@@ -906,7 +913,7 @@ impl VodServe {
                             && Some(proof.source_node_id.as_str())
                                 == self.shared.cluster_node_id.as_deref()
                     })
-                    .and_then(|proof| proof.refusal.as_deref());
+                    .and_then(|proof| proof.current_refusal());
                 let mut preparation = if cluster_cache_enabled {
                     "HEVC copy needs preparation".to_owned()
                 } else {
@@ -1285,16 +1292,15 @@ impl VodServe {
             retained_capture: prepared.retained_capture.clone(),
             ..VodRecipeRequest::from(prepared.request)
         });
-        let started = self
-            .attach_vod_session(
-                prepared,
-                file,
-                settings,
-                attribution,
-                session_id.clone(),
-                &fences,
-            )
-            .await;
+        let started = Box::pin(self.attach_vod_session(
+            prepared,
+            file,
+            settings,
+            attribution,
+            session_id.clone(),
+            &fences,
+        ))
+        .await;
         if let Some(requested) = encoded_split.as_ref() {
             let now = Instant::now();
             let owner_deadline = fences
@@ -1315,9 +1321,15 @@ impl VodServe {
                     remaining
                 })
             });
-            return self
-                .settle_encoded_split(requested, started?, now + budget, &fences)
-                .await;
+            // Keep encoded settlement out of the common create future's stack.
+            return Box::pin(self.settle_encoded_split(
+                requested,
+                started?,
+                now + budget,
+                &fences,
+                false,
+            ))
+            .await;
         }
         let Some(fallback) = fallback else {
             return started;
@@ -1332,9 +1344,15 @@ impl VodServe {
                     %error,
                     "split copy refused before publication; preparing muxed copy"
                 );
-                return self
-                    .attach_vod_session(fallback, file, settings, attribution, session_id, &fences)
-                    .await;
+                return Box::pin(self.attach_vod_session(
+                    fallback,
+                    file,
+                    settings,
+                    attribution,
+                    session_id,
+                    &fences,
+                ))
+                .await;
             }
         }
         started
@@ -2465,6 +2483,7 @@ impl ReservedSourceVodRendition {
         Ok(SourcePendingStartInfo {
             info: crate::transcode::StartInfo {
                 vod_copy_layout: None,
+                rolling_hls_layout: None,
                 processed_dv_profile: self
                     .rendition
                     .recipe
@@ -2482,7 +2501,8 @@ impl ReservedSourceVodRendition {
                 session_id: session_id.into(),
                 // A split copy's entry point is its family master: the
                 // video-only index alone would play without any soundtrack.
-                playlist_url: if self.rendition.recipe.audio_excluded {
+                playlist_url: if self.rendition.recipe.audio_excluded || pending.request.split_audio
+                {
                     format!("/api/v1/hls/{session_id}/master.m3u8")
                 } else {
                     format!("/api/v1/hls/{session_id}/index.m3u8")
@@ -2748,6 +2768,27 @@ impl VodServe {
             pending.processed_reuse_scope,
         ))
         .await
+    }
+
+    pub(crate) async fn settle_source_vod_split(
+        &self,
+        start: VodStart,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let fences = VodCreateFences {
+            release_fence: None,
+            serving_admission: None,
+            viewer: None,
+        };
+        Box::pin(self.settle_encoded_split(
+            &VodCopyLayout::PendingEncodedV1,
+            start,
+            deadline,
+            &fences,
+            true,
+        ))
+        .await
+        .map(|_| ())
     }
 
     /// No codec/FFprobe/burn work is hidden in this copy-only preparation.
@@ -3337,6 +3378,7 @@ impl VodServe {
                 video,
                 fences.viewer.as_ref(),
                 AttachmentPurpose::Playback,
+                !settings.hevc_unverified_copy,
             )
             .await
         } else {
@@ -3411,7 +3453,7 @@ impl VodServe {
                             && Some(proof.source_node_id.as_str())
                                 == self.shared.cluster_node_id.as_deref()
                     })
-                    .and_then(|proof| proof.refusal.as_deref());
+                    .and_then(|proof| proof.current_refusal());
                 let mut preparation = if cluster_cache_enabled {
                     "HEVC copy needs preparation".to_owned()
                 } else {
@@ -3804,6 +3846,7 @@ mod principal_demand_tests {
         let request = SessionRequest {
             split_audio: false,
             vod_copy_layout: None,
+            rolling_hls_layout: None,
             source_telemetry: None,
             quality_catalog: None,
             candidate_context: None,
@@ -3883,6 +3926,7 @@ mod principal_demand_tests {
                 CopyVideoOptions::new(true, false),
                 Some(&viewer),
                 AttachmentPurpose::Playback,
+                true,
             )
             .await
             .expect_err("Shared index needs source admission");

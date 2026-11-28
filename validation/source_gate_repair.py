@@ -86,7 +86,10 @@ WORKFLOW = 'ci.yml'
 # Re-reviewed for the bounded legacy Store deadline (120 -> 150 minutes).
 # Resource bounds, retained evidence and test commands are unchanged.
 # The source-lease workflow uses the consolidated reader and rollout checks.
-WORKFLOW_SHA256 = '8b2a7c90598e13d0bf658f40eac2f5bbf19d571b90dff132a37c22c22d597c9d'
+# Re-reviewed for official image Store validation: exact shards and lineage
+# are required on direct main dispatches. Promotion source evidence stays serial.
+# Official Rust target partitions preserve the reviewed legacy continuation recipe.
+WORKFLOW_SHA256 = '67942cbb14e5716a5a9b752d290403d661e87337b436bfc7c8ac53a2c8e0a2ed'
 
 
 def prior_run(api, value, binding, repository, *, current_run=None):
