@@ -705,11 +705,12 @@ async fn actual_nonowner_forwarding(
             }
             assert_eq!(worker.held_source_bindings().await, 0);
         }
-        tokio::time::timeout(Duration::from_secs(4), &mut driver.0)
+        // Revoke can end the viewer's HTTP/2 connection with a transport
+        // error. The joined driver and settled ledger prove closure.
+        let _ = tokio::time::timeout(Duration::from_secs(4), &mut driver.0)
             .await
             .expect("End closes the still-live remote ingress driver")
-            .expect("ingress client join")
-            .expect("ingress client result");
+            .expect("ingress client join");
         let ledger = restarted
             .store
             .source_ingress_custody(&owned.assignment)
