@@ -1012,12 +1012,9 @@ pub(super) async fn retire_custody_with_mode(
                         .media_sessions
                         .close_sharing_ingress(&slot.node_id, &request)
                         .await
-                        .map_err(|_| {
+                        .map_err(|_error| {
                             #[cfg(test)]
-                            eprintln!(
-                                "Source retirement actual close refused local={}",
-                                slot.node_id == state.node_id
-                            );
+                            eprintln!("Source retirement remote driver close refused: {_error:?}");
                             unavailable()
                         })
                 }
