@@ -2377,7 +2377,7 @@ impl super::super::sharing::Backend for RenewingBetweenReads<'_> {
         sql: &str,
         values: Vec<super::super::sharing::Value>,
     ) -> Result<Vec<String>, StoreError> {
-        if sql.starts_with("SELECT json_quote(CASE WHEN")
+        if sql.starts_with("SELECT json_object('ready',CASE WHEN")
             && self
                 .renewals
                 .fetch_update(

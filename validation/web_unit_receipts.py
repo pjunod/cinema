@@ -31,9 +31,10 @@ COMMANDS = {
 }
 LEGACY_JOB_SHA256 = '438b7d51e99d364e7f7ba1c2ea287d1872b9f18d2b0732d1e9eba04a7071f793'
 WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa8722194f3'
-# Reviewed pinned-image/Bash producer; original markers remain mandatory.
-CURRENT_JOB_SHA256 = 'fe2c06e2f7313d1bd2471420c201d051ccb1dba8ab9ffb3c3639c4ee539ee641'
-MAKEFILE_SHA256 = 'a7b767c0bc813c46c2fedd64fe465cc44748fb660f088c78a13e30d9a528440b'
+# Reviewed Main ff74993e3 web inventory and requested-lane producer. The
+# full shared-workflow and original-execution checks still bind receipt reuse.
+CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
+MAKEFILE_SHA256 = '1d14c5e0154a310699dfad422cc04f1d3c0070df9237ec59cda47b3855b43ec1'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

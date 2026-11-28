@@ -1099,10 +1099,10 @@ async fn prepare_publication_route<T: Backend>(
                 SourceRouteUnavailable::MembershipStale,
             ));
         }
-        if authority.lease_expires_at_ms <= completed_at_ms {
-            return Ok(refused);
-        }
-        if snapshot.ready != 1 {
+        // An exact route can expire while the read is in flight. If the
+        // lease revision advanced too, re-observe the current owner's route
+        // before treating the expiration as terminal.
+        if snapshot.ready != 1 || authority.lease_expires_at_ms <= completed_at_ms {
             attempts += 1;
             let moved =
                 lease_revision_moved(backend, binding.incarnation_id, authority.lease_revision)

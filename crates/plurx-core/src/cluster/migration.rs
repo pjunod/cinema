@@ -656,18 +656,24 @@ async fn select_daemon_store_inner(
     observer: Option<&dyn StartupClockObserver>,
     listeners: Option<StartupListeners>,
 ) -> Result<SelectedStore, StoreError> {
+    const UNSUPPORTED_SINGLETON_LISTENERS: &str =
+        "fresh singleton import requires owned Raft and API listeners on loopback; its temporary voter must not serve cleartext on a wildcard or non-loopback interface";
+    let owned_non_loopback = listeners.is_some()
+        && (!config.cluster.raft_bind.ip().is_loopback()
+            || !config.cluster.api_bind.ip().is_loopback());
     if let Some(listeners) = &listeners {
         listeners.validate(config)?;
-        let imports_singleton = config.cluster.join_token_file.as_os_str().is_empty()
-            && !path_exists(&config.storage.data_dir.join(HIQLITE_ACTIVE_DIRNAME))?;
-        if imports_singleton
-            && (!config.cluster.raft_bind.ip().is_loopback()
-                || !config.cluster.api_bind.ip().is_loopback())
-        {
-            return Err(StoreError::Migration(
-                "fresh singleton import requires owned Raft and API listeners on loopback; its temporary voter must not serve cleartext on a wildcard or non-loopback interface".into(),
-            ));
-        }
+    }
+    let data_dir = &config.storage.data_dir;
+    let active = data_dir.join(HIQLITE_ACTIVE_DIRNAME);
+    if owned_non_loopback
+        && config.cluster.join_token_file.as_os_str().is_empty()
+        && !path_exists(&active)?
+        && !path_exists(&data_dir.join(HIQLITE_READDRESS_MARKER_FILENAME))?
+    {
+        return Err(StoreError::Migration(
+            UNSUPPORTED_SINGLETON_LISTENERS.into(),
+        ));
     }
     install_default_crypto_provider();
     std::fs::create_dir_all(&config.storage.data_dir)
@@ -675,7 +681,6 @@ async fn select_daemon_store_inner(
     let daemon_lock = acquire_daemon_lock(&config.storage.data_dir).await?;
     recover_interrupted_readdress(&config.storage.data_dir)?;
 
-    let active = config.storage.data_dir.join(HIQLITE_ACTIVE_DIRNAME);
     if path_exists(&active)? {
         let pending_join = !config.cluster.join_token_file.as_os_str().is_empty()
             && path_exists(&config.cluster.join_token_file)?
@@ -728,6 +733,13 @@ async fn select_daemon_store_inner(
         return Box::pin(join_fresh_store(config, daemon_lock, observer, listeners)).await;
     }
 
+    // The preflight keeps fresh refusals side-effect free. Recheck here
+    // after locked recovery has determined that this really is an import.
+    if owned_non_loopback {
+        return Err(StoreError::Migration(
+            UNSUPPORTED_SINGLETON_LISTENERS.into(),
+        ));
+    }
     ensure_sqlite_source(&config.storage.data_dir)?;
     // Future-schema refusal must precede cleanup or attempt-marker writes.
     inspect_sqlite_source(&config.storage.data_dir.join(SQLITE_FILENAME))?;

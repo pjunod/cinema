@@ -98,10 +98,21 @@ class WebUnitReceiptTests(unittest.TestCase):
 
     def test_exact_pre_migration_originals_remain_compatible(self):
         prior = 'd2a28aba4b66449865c53c0f44a92251585cdbe2'
-        current = web.git('rev-parse', 'HEAD')
+        current = '44d9e4c0b78eb347070c1ce851af5ca6218c127f'
+        # Check the known historical pair with its original reviewed pins.
+        # Actual requested-lane heads must pass the current pins and cannot
+        # adopt this old workflow or Makefile inventory.
+        pins = patch.multiple(
+            web,
+            CURRENT_JOB_SHA256='fe2c06e2f7313d1bd2471420c201d051ccb1dba8ab9ffb3c3639c4ee539ee641',
+            MAKEFILE_SHA256='a7b767c0bc813c46c2fedd64fe465cc44748fb660f088c78a13e30d9a528440b',
+        )
+        self.addCleanup(pins.stop)
+        with self.assertRaises(ReceiptError):
+            web.producer(prior, web.git('rev-parse', 'HEAD'))
+        self.assertRaises(ReceiptError, web.unchanged_inputs, prior, prior)
+        pins.start()
         self.assertEqual(web.producer(prior, current), 'wrapped')
-        # Freeze the original inventory check without requiring unrelated
-        # future source edits to remain compatible with this historical run.
         self.assertEqual(web.unchanged_inputs(prior, prior)['reviewed_transitions'], [])
 
         original_git = web.git

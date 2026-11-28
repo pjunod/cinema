@@ -6317,3 +6317,60 @@ fn cancelled_pre_client_startup_keeps_root_lease_until_actual_storage_drains() {
         drop(probe);
     });
 }
+
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn owned_non_loopback_listeners_allow_interrupted_readdress_recovery() {
+    let data = tempfile::tempdir().expect("readdress recovery directory");
+    let raft = tokio::net::TcpListener::bind("0.0.0.0:0")
+        .await
+        .expect("reserve wildcard Raft listener");
+    let api = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve loopback API listener");
+    let mut config = Config::default();
+    config.storage.data_dir = data.path().to_owned();
+    config.cluster.raft_bind = raft.local_addr().expect("Raft address");
+    config.cluster.api_bind = api.local_addr().expect("API address");
+    let backup = data.path().join(HIQLITE_READDRESS_BACKUP_DIRNAME);
+    std::fs::create_dir(&backup).expect("authoritative backup");
+    std::fs::write(backup.join("preserved"), b"old target").expect("old target contents");
+    let incoming = data.path().join(HIQLITE_INCOMING_DIRNAME);
+    std::fs::create_dir(&incoming).expect("prepared target");
+    write_readdress_record(
+        data.path(),
+        &LocalMembership {
+            version: 1,
+            cluster_id: "cluster-a".into(),
+            node_id: "node-a".into(),
+            raft_id: 1,
+            local: ClusterPeer {
+                raft_id: 1,
+                raft_address: config.cluster.raft_bind.to_string(),
+                api_address: config.cluster.api_bind.to_string(),
+            },
+            bootstrap: vec![],
+            join_token_digest: None,
+            role: ClusterRole::Voter,
+        },
+    )
+    .expect("readdress marker");
+
+    let listeners = StartupListeners::new(raft, api).expect("owned listener pair");
+    assert!(
+        Box::pin(select_daemon_store_observing_with_listeners(
+            &config, None, listeners,
+        ))
+        .await
+        .is_err(),
+        "fixture has no real database to open after directory recovery"
+    );
+    assert_eq!(
+        std::fs::read(data.path().join(HIQLITE_ACTIVE_DIRNAME).join("preserved"))
+            .expect("authoritative target restored"),
+        b"old target"
+    );
+    assert!(!backup.exists());
+    assert!(!incoming.exists());
+    assert!(!data.path().join(HIQLITE_READDRESS_MARKER_FILENAME).exists());
+}

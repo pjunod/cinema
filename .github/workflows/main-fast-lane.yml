@@ -575,8 +575,8 @@ jobs:
 
   # The Rust unit tests this change can affect, each at most once per set of
   # inputs, fanned out over idle runners: docs/ci/RUST-UNIT-FANOUT.md. Its own
-  # gate job is the stage's one result; a failure that also fails at the
-  # merge-base is reported there and does not block.
+  # gate is the stage's one result. Every due case requires a positive pass.
+  # The merge-base check classifies failures for diagnosis.
   rust_units:
     name: Rust unit tests
     needs: [scope, preflight]
