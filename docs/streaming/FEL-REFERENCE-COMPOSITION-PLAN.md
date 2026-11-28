@@ -353,14 +353,16 @@ a matching verdict is available. Stage qualification before rollout.
 
 **Design.** Exact integers throughout, on the 4:2:0 grids:
 
-- A vertical pass runs Annex B.3's EL filters once per EL sample (half-size
-  EL only); the luma and chroma passes finish with the horizontal filter.
-- Polynomial pieces come from a per-frame table of every BL code, computed
-  exactly on the CPU (clause 5.4.2.2–5.4.2.3.2). MMR runs in the shader with
-  a 96-bit accumulator built from `umulExtended`/`imulExtended`, exact
-  across clause 5.3.3's ranges; it needs no optional 64-bit shader support.
-- LINEAR_DZ with the `vdr_in_max` clamp and clause 5.4.3.3's rounding
-  produce the 12-bit 4:2:0 picture. libplacebo then gets it as a Dolby
+- For half-size EL and polynomial chroma, compute workgroups reuse
+  neighboring EL samples for Annex B's vertical and horizontal filters.
+  The separable passes cover MMR and devices without the needed storage
+  image or workgroup support.
+- A signed integer table maps polynomial BL codes and applies LINEAR_DZ
+  with `vdr_in_max` on each possible filtered EL code. Identical composition
+  parameters reuse the table. MMR retains the shader's exact 96-bit
+  accumulation across the clause 5.3.3 coefficient ranges.
+- Clause 5.4.3.3's rounding produces the 12-bit 4:2:0 picture. libplacebo
+  then gets it as a Dolby
   Vision frame with no pivots, no NLQ and no enhancement layer, so it does
   only chroma up-sampling and the RPU matrices (5.2's display path).
 - Parameters come from FFmpeg's `AVDOVIMetadata` at admission; the stage
@@ -411,9 +413,25 @@ elapsed time from `gpu_ready` to `rendered` per frame.
 | `pq-bilinear-rgb48-v1` | 146.301 | 93.530 | 119.916 |
 | `pq-ccm001-rgb48-v1` | 115.451 | 105.063 | 110.257 |
 
-The CCM 001 median was 8.05% lower, within the allowed 10% increase.
-Individual timings varied across the two pairs. The worker benchmark
-receipt is `EV-87777bd41f` in effort `E-9D8E2CE6D2`.
+The initial median was 8.05% lower (`EV-87777bd41f`). Five warmed
+pairs then exceeded the 10% limit by 0.45 percentage points on RGB48
+and 29.92 points on YUV420P10 (`EV-d31895cd34`). GPU profiling identified
+the extra EL filter and composition passes as the largest added cost.
+
+The corrected helper at `789272ec3` reused filter samples and integer
+tables. The worker used the same VA-API and RADV path with the source
+and test sidecars in memory, alternating each pair after a warm-up run
+per identity and format. Time still covers `gpu_ready` through `rendered`.
+
+| Export format | Bilinear median (ms/frame) | CCM 001 median (ms/frame) | Change |
+|---|---:|---:|---:|
+| RGB48 | 101.429 | 81.250 | −19.89% |
+| YUV420P10 | 8.882 | 9.637 | +8.50% |
+
+Both medians pass the 10% allowance. Individual RGB48 pairs varied
+substantially, and individual YUV420P10 increases ranged from 7.52% to
+10.72%. The full records are in effort `E-9D8E2CE6D2`. Phase 5.5 still
+owns requalification before deployment.
 
 **Also found.** libplacebo refuses a pass that binds one texture twice and
 says so only in its log, so a mapped P010 surface (Cb and Cr in one
