@@ -5,11 +5,13 @@ import json
 import subprocess
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import support
 from support import FILE_ID, LauncherCase, transcode_decision
 from plurx_player.audio_route import NO_ROUTE, Route, RouteMonitor, read_route, route_from_dump
 from plurx_player.caps import device_caps
+from plurx_player.mpv import Mpv, MpvError
 
 RAW_2 = {"mediaType": "audio", "mediaSubtype": "raw", "channels": 2, "position": ["FL", "FR"]}
 RAW_8 = {"mediaType": "audio", "mediaSubtype": "raw", "channels": 8}
@@ -84,8 +86,21 @@ class RouteReading(unittest.TestCase):
         monitor = RouteMonitor(seen.append, popen=lambda *a, **k: Proc(), run=once)
         self.assertTrue(monitor.start())
         monitor.stop()
-        self.assertEqual(seen, [SPEAKERS, RECEIVER])
-        self.assertEqual(monitor.current, RECEIVER)
+        self.assertEqual(seen, [SPEAKERS, RECEIVER, NO_ROUTE])
+        self.assertIs(monitor.current, NO_ROUTE)
+
+    def test_monitor_launch_failure_discards_snapshot(self):
+        objects = [metadata("hdmi"), sink(6, "hdmi", [RAW_8, IEC])]
+
+        def missing(*args, **kwargs):
+            raise FileNotFoundError("pw-dump")
+
+        def read(*args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, json.dumps(objects), "")
+
+        monitor = RouteMonitor(self.fail, popen=missing, run=read)
+        self.assertFalse(monitor.start())
+        self.assertIs(monitor.current, NO_ROUTE)
 
 
 class Claims(unittest.TestCase):
@@ -137,6 +152,36 @@ class Playback(LauncherCase):
         change = next(i for i, c in enumerate(commands) if c == ["set_property", "audio-spdif", ""])
         self.assertFalse(any(c[:2] == ["set_property", "aid"] for c in commands[change + 1:]))
         self.assertEqual(sum(1 for c in commands if c[0] == "loadfile"), 1, "no reload for direct play")
+
+    def test_audio_policy_retries_after_ipc_failure(self):
+        routes = support.FakeRoutes(RECEIVER)
+        attempts = []
+        original = Mpv.set
+
+        def set_property(mpv, name, value):
+            if name == "audio-spdif" and value == "":
+                attempts.append(value)
+                if len(attempts) == 1:
+                    raise MpvError("brief IPC failure")
+            return original(mpv, name, value)
+
+        self.clock.at(4, lambda: setattr(routes, "current", SPEAKERS))
+        self.close_at(8)
+        with patch.object(Mpv, "set", set_property):
+            self.assertEqual(self.run_launcher(routes=routes), 0)
+        self.assertEqual(attempts, ["", ""])
+        self.assertFalse(any(c[:3] == ["set_property", "aid", "no"] for c in self.mpv.commands()))
+
+    def test_monitor_stop_failure_still_releases_session_and_token(self):
+        class FailingStop(support.FakeRoutes):
+            def stop(self):
+                raise RuntimeError("monitor stop")
+
+        self.close_at(6)
+        with self.assertRaisesRegex(RuntimeError, "monitor stop"):
+            self.run_launcher(routes=FailingStop(RECEIVER))
+        self.assertTrue(self.server.calls("DELETE", "/api/v1/hls/"))
+        self.assertTrue(self.server.revoked)
 
     def test_hls_follows_output_without_reselecting_audio_or_recreating_session(self):
         routes = support.FakeRoutes(SPEAKERS)

@@ -241,9 +241,11 @@ def _redeem_and_play(args, deps, handoff, http, gate):
             playback.failure = f"plurx Player crashed: {type(error).__name__}"
         raise
     finally:
-        if routes is not None:
-            routes.stop()
-        _teardown(http, playback, mpv, runtime, deps)
+        try:
+            if routes is not None:
+                routes.stop()
+        finally:
+            _teardown(http, playback, mpv, runtime, deps)
     # After the release: a dialog waits for the viewer, and the session and
     # token must not wait with it.
     if failure:

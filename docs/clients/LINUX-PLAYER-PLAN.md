@@ -128,7 +128,7 @@ this table says otherwise.
 | `display` | `{hdr:true, dolby_vision:true}`, no `max_nits` | On the preserved route the player maps locally, so the server never needs the peak. Sending none means Unknown, so the server never display-targets this client. Sending a guess would be the over-claim the peak contract forbids. |
 | `hls_hevc_sample_entries` | `["hvc1","hev1"]` | The P8.1 route uses `hvc1` plus `dvvC`, and mpv's demuxer reads `dvvC`. |
 | `dv_transport` | `"hls"` | The same as Apple. |
-| audio / sinks | every codec mpv decodes, `max_channels:8` and `passthrough:false` | The server plans delivery against stable decoder claims. The default PipeWire sink’s effective encoded formats set mpv’s local `audio-spdif` before load. When that list changes, mpv reselects the current track within the existing direct or HLS playback. The distro project mpv PCM fallback is a release dependency. |
+| audio / sinks | every codec mpv decodes, `max_channels:8` and `passthrough:false` | The server plans delivery against stable decoder claims. The default PipeWire sink’s effective encoded formats set mpv’s local `audio-spdif` before load. When the list changes, mpv updates its audio decoder within the existing direct or HLS playback. The launcher uses PCM if the PipeWire route monitor becomes unavailable. The distro project mpv PCM fallback is a release dependency. |
 | `subtitle_overlays` | `[]` in v1 | Text subtitles load as sidecar tracks. PGS is in §6. |
 
 ### 3.3 Profile 7 FEL in v1 — composed in the player

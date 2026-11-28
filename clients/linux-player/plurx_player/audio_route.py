@@ -154,38 +154,47 @@ class RouteMonitor:
             self._proc = self._popen([self._pw_dump, "--monitor", "--no-colors"],
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         except OSError:
+            self.current = NO_ROUTE
             return False
         self._thread = threading.Thread(target=self._run, name="audio-route", daemon=True)
         self._thread.start()
         return True
 
+    def _publish(self, route):
+        if route != self.current:
+            self.current = route
+            self.on_change(route)
+
     def _run(self):
         decoder = json.JSONDecoder()
         state = {}
         buffer = ""
-        for line in iter(self._proc.stdout.readline, ""):
-            buffer += line
-            while True:
-                text = buffer.lstrip()
-                if not text:
-                    buffer = ""
-                    break
-                try:
-                    update, end = decoder.raw_decode(text)
-                except ValueError:
-                    break
-                buffer = text[end:]
-                for obj in update if isinstance(update, list) else [update]:
-                    if not isinstance(obj, dict) or "id" not in obj:
-                        continue
-                    if obj.get("info") is None and "metadata" not in obj:
-                        state.pop(obj["id"], None)
-                    else:
-                        state[obj["id"]] = _merge(state.get(obj["id"]), obj)
-                route = route_from_dump(list(state.values()))
-                if route != self.current:
-                    self.current = route
-                    self.on_change(route)
+        try:
+            for line in iter(self._proc.stdout.readline, ""):
+                buffer += line
+                while True:
+                    text = buffer.lstrip()
+                    if not text:
+                        buffer = ""
+                        break
+                    try:
+                        update, end = decoder.raw_decode(text)
+                    except ValueError:
+                        break
+                    buffer = text[end:]
+                    for obj in update if isinstance(update, list) else [update]:
+                        if not isinstance(obj, dict) or "id" not in obj:
+                            continue
+                        if obj.get("info") is None and "metadata" not in obj:
+                            state.pop(obj["id"], None)
+                        else:
+                            state[obj["id"]] = _merge(state.get(obj["id"]), obj)
+                    self._publish(route_from_dump(list(state.values())))
+        except (OSError, ValueError, AttributeError, TypeError):
+            # The last route is no longer trustworthy if monitoring fails.
+            pass
+        finally:
+            self._publish(NO_ROUTE)
 
     def stop(self):
         if self._proc is not None and self._proc.poll() is None:
@@ -195,5 +204,5 @@ class RouteMonitor:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait()
-        if self._thread is not None:
+        if self._thread is not None and self._thread.ident is not None:
             self._thread.join(timeout=5)

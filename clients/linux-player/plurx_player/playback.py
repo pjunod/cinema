@@ -85,7 +85,7 @@ class Playback:
         self.mpv = mpv
         self.caps = caps
         self.routes = routes
-        self.route = routes.current if routes is not None else NO_ROUTE
+        self.audio_spdif = None
         self.clock = clock
         self.sleep = sleep
         self.timing = timing or Timing()
@@ -157,27 +157,25 @@ class Playback:
             raise ServerStop("Signed out of plurx: playback stopped")
         return status, payload
 
-    def apply_audio_route(self):
-        """Set mpv's local passthrough codecs for the latest PipeWire route."""
-        self.route = self.routes.current if self.routes is not None else NO_ROUTE
+    def apply_audio_route(self, route):
+        """Set mpv's local codec policy and remember it after acknowledgment."""
+        codecs = route.mpv_audio_spdif
         try:
-            self.mpv.set("audio-spdif", self.route.mpv_audio_spdif)
+            self.mpv.set("audio-spdif", codecs)
         except MpvError as error:
             self.log(f"audio-spdif: {error}")
+        else:
+            self.audio_spdif = codecs
 
     def follow_audio_route(self):
-        """Reopen the local decoder when the encoded formats change."""
+        """Follow the current route while retaining the playing track."""
         if self.routes is None or not self.started or self.loading:
             return
         current = self.routes.current
-        if current == self.route:
-            return
-        if current.mpv_audio_spdif == self.route.mpv_audio_spdif:
-            self.route = current
-            return
-        # Setting audio-spdif updates mpv's selected decoder. Reselecting the
-        # track would flush audio and can trigger a refresh seek on HLS.
-        self.apply_audio_route()
+        if current.mpv_audio_spdif != self.audio_spdif:
+            # mpv updates its decoder from this option. Reselecting the track
+            # would flush audio and can trigger an HLS refresh seek.
+            self.apply_audio_route(current)
 
     def decide(self):
         force = self.quality if self.quality in ("auto", "original") else "transcode"
@@ -328,7 +326,7 @@ class Playback:
             self.mpv.set("http-header-fields", [f"Authorization: Bearer {self.http.token}"])
             self._auth_header = True
         self.loading = True
-        self.apply_audio_route()
+        self.apply_audio_route(self.routes.current if self.routes is not None else NO_ROUTE)
         self.mpv.set("start", f"{max(0.0, start_local_s):.3f}")
         self.mpv.command("loadfile", url, "replace")
 
