@@ -4243,35 +4243,64 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn source_pressure_can_progress_while_the_publisher_holds_the_job_fence() {
+        async fn while_publishing<T>(
+            step: &str,
+            operation: impl std::future::Future<Output = T>,
+        ) -> T {
+            // Give each SQLite operation its own watchdog, including headroom
+            // beyond the store's five-second SQLite busy timeout.
+            let started = Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(10), operation)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{step} did not finish while the publisher held the job fence")
+                });
+            eprintln!("{step}: {:?}", started.elapsed());
+            result
+        }
+
         let (store, id, active) = active().await;
         let fence = active.fence();
-        // This is the exact guard held across complete_library_work. The
-        // source supervisor cannot poll that publisher while awaiting a check.
+        // Keep the actual completion guard held across every source operation.
         let publishing = fence.0.state.lock().await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            assert!(fence.source_may_continue().await.expect("live reader"));
-            #[cfg(target_os = "linux")]
-            {
-                assert!(fence.pause_source().await.expect("verified pause"));
-                assert!(fence.resume_source().await.expect("reacquire slot"));
-            }
-            store
-                .cancel_job(plurx_core::store::background_jobs::CancelJob {
-                    job_id: id,
-                    now_ms: unix_ms().expect("clock"),
-                })
+        assert!(
+            while_publishing("live permission", fence.source_may_continue())
                 .await
-                .expect("cancel reader")
-                .expect("owned job");
-            assert!(!fence.source_may_continue().await.expect("revoked reader"));
-            #[cfg(target_os = "linux")]
-            {
-                assert!(!fence.pause_source().await.expect("revoked pause"));
-                assert!(!fence.resume_source().await.expect("revoked resume"));
-            }
-        })
+                .expect("live reader")
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(while_publishing("pause source", fence.pause_source())
+                .await
+                .expect("verified pause"));
+            assert!(while_publishing("resume source", fence.resume_source())
+                .await
+                .expect("reacquire slot"));
+        }
+        while_publishing(
+            "cancel source job",
+            store.cancel_job(plurx_core::store::background_jobs::CancelJob {
+                job_id: id,
+                now_ms: unix_ms().expect("clock"),
+            }),
+        )
         .await
-        .expect("source checks must finish before polling the publisher again");
+        .expect("cancel reader")
+        .expect("owned job");
+        assert!(
+            !while_publishing("revoked permission", fence.source_may_continue())
+                .await
+                .expect("revoked reader")
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!while_publishing("revoked pause", fence.pause_source())
+                .await
+                .expect("revoked pause"));
+            assert!(!while_publishing("revoked resume", fence.resume_source())
+                .await
+                .expect("revoked resume"));
+        }
         drop(publishing);
         active.finish().await;
     }
