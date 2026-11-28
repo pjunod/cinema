@@ -347,6 +347,8 @@ async fn superseded_incarnations<T: Backend>(
            AND json_extract(c.custody_json,'$.source_routing.owner_node_id')=$1
            AND json_extract(c.custody_json,'$.source_routing.registry_boot_id')<>$2
            AND EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities k ON k.node_id=n.node_id AND k.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND k.capability='sharing_ingress_boot_v1:'||$2)
+           AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities k WHERE k.node_id=$1
+             AND k.capability='sharing_ingress_boot_v1:'||json_extract(c.custody_json,'$.source_routing.registry_boot_id'))
          ORDER BY b.incarnation_id LIMIT {limit}"
             ),
             vec![owner.to_owned().into(), current_boot.to_string().into()],

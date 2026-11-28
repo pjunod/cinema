@@ -117,7 +117,9 @@ pub fn applied_mark_tables() -> impl Iterator<Item = &'static str> {
     let tables = tables.chain(crate::cluster::membership::directory::ROSTER_TABLES.iter());
     let tables = tables.chain(WORK_WATCH_TABLES);
     #[cfg(feature = "hiqlite-store")]
-    let tables = tables.chain(PEER_AUTH_WATCH_TABLES);
+    let tables = tables
+        .chain(PEER_AUTH_WATCH_TABLES)
+        .chain(&["cluster_node_capabilities"]);
     tables.copied()
 }
 
@@ -1718,12 +1720,13 @@ mod tests {
         );
         #[cfg(feature = "hiqlite-store")]
         {
-            assert_eq!(tables.len(), 20);
+            assert_eq!(tables.len(), 21);
             assert_eq!(
                 &tables[17..19],
                 &["offline_source_probes", "offline_packages"]
             );
             assert_eq!(tables[19], "cluster_node_activity_keys");
+            assert_eq!(tables[20], "cluster_node_capabilities");
         }
         assert!(tables.len() <= 32, "fork applied mark slot capacity");
         assert!(

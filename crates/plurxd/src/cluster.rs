@@ -990,6 +990,13 @@ impl Cluster {
         plurx_core::store::TableWatch::from_applied_mark(self.mark.as_ref(), tables)
     }
 
+    /// Wake on a local membership-capability apply or image replacement.
+    /// A remote-only Store has no applied event to subscribe to.
+    pub(crate) fn ingress_boot_watch(&self) -> Option<hiqlite::AppliedWatch> {
+        let mark = self.mark.as_ref()?;
+        Some(mark.watch(&[mark.slot("cluster_node_capabilities")?]))
+    }
+
     /// Change notification over the same local applied membership as role().
     pub(crate) fn standing_watch(&self) -> StandingWatch {
         // Subscribe before sampling so a transition cannot fall between them.

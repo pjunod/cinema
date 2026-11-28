@@ -642,41 +642,22 @@ async fn actual_nonowner_forwarding(
             1,
             "the ordinary status refusal leaves the old binding held"
         );
-        restarted
+        let initial = restarted
             .store
-            .seal_source_ingress_custody(&owned.assignment)
+            .source_ingress_custody(&owned.assignment)
             .await
-            .expect("establish the sealed cleanup state without an End");
-        let mut other = recipe.clone();
-        other["control_epoch"] = json!(epoch + 1);
-        assert_eq!(
-            request_with_body("status", serde_json::to_vec(&other).expect("other lineage"))
-                .await
-                .status(),
-            StatusCode::CONFLICT,
-        );
-        let status = request("status").await;
-        assert_eq!(status.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(status.into_body(), 128 * 1024)
-            .await
-            .expect("signed cleanup Status through the ingress");
-        let status: Value = serde_json::from_slice(&bytes).expect("cleanup Status body");
-        assert_eq!(status["state"], "unresolved");
-        assert_eq!(status["session_id"], json!(decoded.response().session_id));
-        assert_eq!(status["control_epoch"], json!(epoch));
-        assert_eq!(worker.held_source_bindings().await, 1);
+            .expect("exact initial ledger")
+            .expect("registered ingress");
+        assert!(!initial.state.is_sealed());
         assert!(
             !driver.0.is_finished(),
             "the ingress connection is still live"
         );
-
-        if !cfg!(any(target_os = "linux", windows)) {
-            assert_eq!(
-                request("end").await.status(),
-                StatusCode::SERVICE_UNAVAILABLE
-            );
-            assert_eq!(worker.held_source_bindings().await, 1);
-        } else {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ack =
+            forwarding::test_ack_after_driver_join(&ingress, decoded.incarnation_id(), deadline);
+        let can_settle = cfg!(any(target_os = "linux", windows));
+        if can_settle {
             let mut receipt = None;
             for _ in 0..2 {
                 let end = tokio::time::timeout(Duration::from_secs(25), async {
@@ -704,9 +685,61 @@ async fn actual_nonowner_forwarding(
                 receipt = Some(settled);
             }
             assert_eq!(worker.held_source_bindings().await, 0);
+        } else {
+            assert_eq!(
+                request("end").await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(worker.held_source_bindings().await, 1);
+            let refused = restarted
+                .store
+                .source_ingress_custody(&owned.assignment)
+                .await
+                .expect("exact refused ledger")
+                .expect("registered ingress");
+            assert!(
+                !refused.state.is_sealed(),
+                "ineligible recovery cannot seal custody"
+            );
+            assert!(
+                !driver.0.is_finished(),
+                "ineligible recovery cannot drain the ingress"
+            );
+            // Qualify authenticated close and ACK independently of HLS writer
+            // lifetime on macOS. Linux exercises the unsealed End path above.
+            super::ingress::retire_custody(&restarted, &owned.assignment, deadline)
+                .await
+                .expect("Ops peer closes the fenced but live ingress");
         }
-        // Revoke can end the viewer's HTTP/2 connection with a transport
-        // error. The joined driver and settled ledger prove closure.
+        assert!(matches!(
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ack)
+                .await
+                .expect("driver joins before forwarding its ACK")
+                .expect("authenticated ACK at the replacement owner"),
+            forwarding::CustodyReply::Acknowledged
+        ));
+        let mut other = recipe.clone();
+        other["control_epoch"] = json!(epoch + 1);
+        assert_eq!(
+            request_with_body("status", serde_json::to_vec(&other).expect("other lineage"))
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+        );
+        let status = request("status").await;
+        assert_eq!(status.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(status.into_body(), 128 * 1024)
+            .await
+            .expect("signed cleanup Status through the ingress");
+        let status: Value = serde_json::from_slice(&bytes).expect("cleanup Status body");
+        assert_eq!(
+            status["state"],
+            if can_settle { "settled" } else { "unresolved" }
+        );
+        assert_eq!(status["session_id"], json!(decoded.response().session_id));
+        assert_eq!(status["control_epoch"], json!(epoch));
+
+        // The joined driver and settled ledger prove transport closure.
         let _ = tokio::time::timeout(Duration::from_secs(4), &mut driver.0)
             .await
             .expect("End closes the still-live remote ingress driver")

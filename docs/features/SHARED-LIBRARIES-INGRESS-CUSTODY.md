@@ -97,15 +97,18 @@ which identifies delivery without a media writer. A missing or ended media
 route leaves writer custody unresolved. Some writers start before route
 activation, and the terminal row alone cannot attest to their shutdown.
 
-`crates/plurxd/src/http/shared_source_superseded.rs` settles eligible
-incarnations on End or from the owner reconciliation loop.
+`crates/plurxd/src/http/shared_source_superseded.rs` observes pending
+incarnations at startup and on a change to applied ingress boot markers.
+A signed ACK can finish settlement after the last live ingress closes.
+Only an explicit End may request a graceful drain of an active connection.
 
-1. Seal the ledger.
-2. Close live ingress drivers through the close exchange and record their
-   actual closure receipts.
-3. Record supersession for a slot whose old boot is gone. The Store checks
-   the fresh replacement marker in the same compare-and-swap write.
-4. End the exact media route once its writer lifetime is accounted for.
+1. Check the exact media owner and writer lifetime before changing custody.
+2. Seal the ledger and record supersession for slots whose old boots are
+   gone. The Store checks the fresh replacement marker in the same
+   compare-and-swap write.
+3. Wait for natural close acknowledgements or drain the live ingress on
+   explicit End. Record actual closure receipts from the close exchange.
+4. End the exact media route after custody settles.
 5. Release through the guarded Store write. A dispatched End returns the
    same confirmation on replay across owner boots for receipts originating
    with this implementation.

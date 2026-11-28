@@ -4879,14 +4879,14 @@ async fn actual_source_end_after_owner_restart() {
             known.clone(),
         ))
         .await;
-        assert_eq!(status.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(status.into_body(), 128 * 1024)
+        assert_eq!(status.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let ledger = restarted
+            .store
+            .source_ingress_custody(found.assignment())
             .await
-            .expect("local cleanup Status body");
-        let facts: Value = serde_json::from_slice(&bytes).expect("local cleanup Status");
-        assert_eq!(facts["state"], "unresolved");
-        assert_eq!(facts["session_id"], json!(decoded.response().session_id));
-        assert_eq!(facts["control_epoch"], json!(control_epoch));
+            .expect("refused local cleanup ledger")
+            .expect("exact Source ledger");
+        assert!(!ledger.state.is_sealed());
     } else {
         let mut receipts = Vec::new();
         // The receiver keeps retrying End. Before the fix every attempt was 503.
@@ -4958,7 +4958,7 @@ async fn actual_source_end_after_owner_restart() {
         serde_json::to_vec(&unknown).expect("unknown request"),
     ))
     .await;
-    assert_ne!(refused.status(), StatusCode::OK);
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
     let _ = stop.send(());
     let _ = server.await;
     drop(restarted);

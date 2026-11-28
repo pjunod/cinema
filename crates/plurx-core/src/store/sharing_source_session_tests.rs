@@ -653,6 +653,97 @@ async fn sharing_source_ingress_supersession_requires_a_current_replacement_hear
 }
 
 #[tokio::test]
+async fn sharing_source_superseded_lookup_requires_exact_durable_owner_and_replacement_boot() {
+    let store = SqliteStore::open_in_memory().expect("actual Store");
+    let (grant, credential) = setup(&store).await;
+    install_fixture_ingress_context(&store).await;
+    let planned = intent(&store, grant, &credential, "superseded-owner").await;
+    let SourceClaimOutcome::Acquired(binding) = store
+        .claim_source_media_session(&planned, &proof())
+        .await
+        .expect("claim")
+    else {
+        panic!("fresh claim");
+    };
+    let assignment = store
+        .assign_source_dispatch(&binding, &credential, &proof())
+        .await
+        .expect("assignment")
+        .expect("exact owner");
+    let incarnation = binding.incarnation_id();
+    let old = planned.request.ingress_registry_boot_id;
+    let current = Uuid::new_v4();
+    let now = now_ms().expect("current heartbeat");
+    store
+        .sharing_txn(vec![
+            (
+                "UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(),
+                vec![now.into()],
+            ),
+            (
+                "UPDATE cluster_node_capabilities SET last_seen_at=$1 WHERE node_id='voter'".into(),
+                vec![now.into()],
+            ),
+            (
+                "DELETE FROM cluster_node_capabilities WHERE node_id='voter' AND capability GLOB 'sharing_ingress_boot_v1:*'".into(),
+                vec![],
+            ),
+            (
+                "INSERT INTO cluster_node_capabilities VALUES('voter',$1,$2)".into(),
+                vec![
+                    format!("sharing_ingress_boot_v1:{current}").into(),
+                    now.into(),
+                ],
+            ),
+        ])
+        .await
+        .expect("certified replacement heartbeat");
+    for (owner, boot, exact) in [
+        ("another", current, incarnation),
+        ("voter", old, incarnation),
+        ("voter", Uuid::new_v4(), incarnation),
+        ("voter", current, Uuid::new_v4()),
+    ] {
+        assert!(store
+            .superseded_source_incarnations(owner, boot, Some(exact), None, &proof(), 1)
+            .await
+            .expect("read exact lookup")
+            .is_empty());
+    }
+    let rows = store
+        .superseded_source_incarnations("voter", current, Some(incarnation), None, &proof(), 1)
+        .await
+        .expect("read certified replacement");
+    let [found] = rows.as_slice() else {
+        panic!("one exact record")
+    };
+    assert_eq!(found.dead_boot(), old);
+    assert_eq!(
+        found.assignment().custody_identity(),
+        assignment.custody_identity()
+    );
+    assert!(found.credential_matches(&"b".repeat(64)));
+    assert!(!found.released());
+    let rows = store
+        .superseded_source_incarnations("voter", current, None, Some(incarnation), &proof(), 1)
+        .await
+        .expect("page after incarnation");
+    assert!(rows.is_empty());
+    store
+        .sharing_txn(vec![(
+            "INSERT OR REPLACE INTO cluster_node_capabilities VALUES('voter',$1,$2)".into(),
+            vec![format!("sharing_ingress_boot_v1:{old}").into(), now.into()],
+        )])
+        .await
+        .expect("ambiguous boot markers");
+    assert!(store
+        .superseded_source_incarnations("voter", current, Some(incarnation), None, &proof(), 1)
+        .await
+        .expect("refuse the ambiguous marker")
+        .is_empty());
+}
+
+#[tokio::test]
 async fn sharing_source_ingress_ack_retries_seal_race_without_losing_actual_receipt() {
     use crate::sharing_ingress_custody::IngressRegistration;
     use crate::store::sharing_source_ingress_custody::SourceCustodyWrite;

@@ -549,6 +549,53 @@ async fn direct_end_across_restart(end_before_restart: bool) {
     fixture.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_owner_restart_reconciles_on_applied_boot_change() {
+    Box::pin(direct_reconcile_on_boot_change()).await;
+}
+
+async fn direct_reconcile_on_boot_change() {
+    let fixture = Box::pin(stable_direct_fixture()).await;
+    let _session = Box::pin(started(&fixture)).await;
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    let membership = restarted.cluster.test_membership();
+    let old_boot = fixture.state.sharing.accepted_drivers.boot_id();
+    let new_boot = restarted.sharing.accepted_drivers.boot_id();
+    // Restore the old marker while the replacement waits for its real
+    // publication. Do not manually seal the ledger or send End.
+    membership.set_ingress_custody_boot(Some(old_boot));
+    membership
+        .publish_ingress_custody_boot()
+        .await
+        .expect("old marker");
+    let watch = restarted
+        .cluster
+        .ingress_boot_watch()
+        .expect("real applied watch");
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let recovery = tokio::spawn(super::super::superseded::reconcile_loop(
+        (*restarted).clone(),
+        shutdown.clone(),
+    ));
+    assert_eq!(fixture.held_source_bindings().await, 1);
+    membership.set_ingress_custody_boot(Some(new_boot));
+    membership
+        .publish_ingress_custody_boot()
+        .await
+        .expect("replacement marker");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        watch.changed().await;
+        while fixture.held_source_bindings().await != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the applied boot event reclaims direct custody without an End");
+    shutdown.cancel();
+    recovery.await.expect("recovery owner joined");
+    fixture.shutdown().await;
+}
+
 // Creating a symlink is a Unix fixture step (Windows needs a privilege).
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

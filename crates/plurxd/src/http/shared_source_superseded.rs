@@ -25,9 +25,6 @@ use plurx_core::sharing_source_sessions::SupersededSourceIncarnation;
 use plurx_core::store::sharing_source_ingress_custody::SourceCustodyWrite;
 use std::time::{Duration, Instant};
 
-/// Settlement attempts from the reconciliation loop get this long each.
-const RECONCILE_BUDGET: Duration = Duration::from_secs(60);
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 const RECONCILE_BATCH: usize = 16;
 
 /// Dispatched incarnations this node routed under a superseded boot.
@@ -158,65 +155,35 @@ pub(super) fn confirmation(
     uuid::Builder::from_random_bytes(random).into_uuid()
 }
 
-/// Bring the dead incarnation to the state the guarded release accepts and
-/// release it. Every step is an exact, replayable store write, so concurrent
-/// attempts (an End and the reconciliation loop) converge or one retries.
+/// Bring the dead incarnation to the state the guarded release accepts.
+/// Background recovery leaves live ingress drivers alone. An explicit End
+/// may use the same graceful drain as a live owner's End.
 pub(super) async fn settle(
     state: &crate::state::AppState,
     found: &SupersededSourceIncarnation,
-    deadline: Instant,
+    drain_deadline: Option<Instant>,
 ) -> Result<Uuid, SourceStartFailure> {
     let assignment = found.assignment();
     if found.released() {
         return Ok(confirmation(assignment));
     }
-    // Seal, then take actual closure receipts from every ingress driver that
-    // is still alive. Drivers of a superseded boot refuse here (no registry
-    // closes another boot's driver) and are recorded as superseded below.
-    let _ = ingress::retire_custody_with_mode(
-        state,
-        assignment,
-        deadline,
-        crate::sharing_connection_custody::DriverCloseMode::Revoke,
-    )
-    .await;
     let unresolved = |_| SourceStartFailure::Unresolved;
-    let ledger = state
-        .store
-        .source_ingress_custody(assignment)
-        .await
-        .map_err(unresolved)?
-        .ok_or(SourceStartFailure::Unresolved)?;
-    if !ledger.state.is_sealed() {
-        return Err(SourceStartFailure::Unresolved);
-    }
-    for slot in ledger.state.open().cloned().collect::<Vec<_>>() {
-        // A slot whose node still publishes its boot is refused by the
-        // store's guard and keeps the ledger open: that custody is real.
-        let _ = state
-            .store
-            .supersede_source_ingress_custody(assignment, &slot)
-            .await;
-    }
-    let ledger = state
-        .store
-        .source_ingress_custody(assignment)
-        .await
-        .map_err(unresolved)?
-        .ok_or(SourceStartFailure::Unresolved)?;
-    if !ledger.state.settled() {
-        return Err(SourceStartFailure::Unresolved);
-    }
     let incarnation = assignment.binding().incarnation_id().to_string();
     let route = state
         .store
         .media_session_route_by_incarnation(&incarnation)
         .await
         .map_err(unresolved)?;
-    // A media child can start before its route is activated, and a terminal
-    // route does not itself attest to physical shutdown. Linux and Windows
-    // tie child lifetime to the daemon. Elsewhere, require the exact direct
-    // response shape, which identifies delivery that has no media child.
+    if route.as_ref().is_some_and(|route| {
+        route.owner_epoch != 1
+            || route.owner_node_id != assignment.owner_node_id()
+            || route.principal != *assignment.binding().principal()
+    }) {
+        return Err(SourceStartFailure::Unresolved);
+    }
+    // A child can start before route activation, and an ended route does
+    // not attest to physical shutdown. Outside Linux and Windows, require
+    // the exact direct response, which identifies delivery without a child.
     if !cfg!(any(target_os = "linux", windows))
         && !route.as_ref().is_some_and(|route| {
             serde_json::from_str::<SourceDirectStart>(&route.response_json)
@@ -225,14 +192,44 @@ pub(super) async fn settle(
     {
         return Err(SourceStartFailure::Unresolved);
     }
+    if !matches!(
+        state
+            .store
+            .seal_source_ingress_custody(assignment)
+            .await
+            .map_err(unresolved)?,
+        SourceCustodyWrite::Applied | SourceCustodyWrite::ExactReplay
+    ) {
+        return Err(SourceStartFailure::Unresolved);
+    }
+    let ledger = state
+        .store
+        .source_ingress_custody(assignment)
+        .await
+        .map_err(unresolved)?
+        .ok_or(SourceStartFailure::Unresolved)?;
+    for slot in ledger.state.open().cloned().collect::<Vec<_>>() {
+        // The Store refuses slots without a fresh replacement boot.
+        state
+            .store
+            .supersede_source_ingress_custody(assignment, &slot)
+            .await
+            .map_err(unresolved)?;
+    }
+    let ledger = state
+        .store
+        .source_ingress_custody(assignment)
+        .await
+        .map_err(unresolved)?
+        .ok_or(SourceStartFailure::Unresolved)?;
+    if !ledger.state.settled() {
+        let deadline = drain_deadline.ok_or(SourceStartFailure::Unresolved)?;
+        ingress::retire_custody(state, assignment, deadline)
+            .await
+            .map_err(|_| SourceStartFailure::Unresolved)?;
+    }
     let outcome = match route {
         Some(route) => {
-            if route.owner_epoch != 1
-                || route.owner_node_id != assignment.owner_node_id()
-                || route.principal != *assignment.binding().principal()
-            {
-                return Err(SourceStartFailure::Unresolved);
-            }
             let terminal = if route.state == "ended" {
                 route
             } else {
@@ -298,9 +295,13 @@ pub(super) async fn end(
     };
     validate_known(&found, known)?;
     let published = found.published();
-    let confirmation_id = settle(state, &found, headers.deadline(Duration::from_secs(9)))
-        .await
-        .map_err(SourceStartFailure::response)?;
+    let confirmation_id = settle(
+        state,
+        &found,
+        Some(headers.deadline(Duration::from_secs(9))),
+    )
+    .await
+    .map_err(SourceStartFailure::response)?;
     Ok(SourceEndReceipt {
         reference: input.reference.clone(),
         request_id: input.request_id,
@@ -363,47 +364,60 @@ pub(super) async fn acknowledge(
     registration: &plurx_core::sharing_ingress_custody::IngressRegistration,
     confirmation: &str,
 ) -> Result<SourceCustodyWrite, ApiError> {
-    state
+    let outcome = state
         .store
         .acknowledge_source_ingress_custody(found.assignment(), registration, confirmation)
         .await
-        .map_err(|_| unavailable())
+        .map_err(|_| unavailable())?;
+    if matches!(
+        outcome,
+        SourceCustodyWrite::Applied | SourceCustodyWrite::ExactReplay
+    ) {
+        // A natural ingress close can supply the last outstanding receipt.
+        let _ = settle(state, found, None).await;
+    }
+    Ok(outcome)
 }
 
-/// Reconcile what earlier boots of this node left behind. New ones appear
-/// only at a restart, or when an ingress that held a slot restarts later.
+/// Recover at startup and when the applied view observes a new ingress
+/// registry boot. An ordinary heartbeat with the same boots has no work.
 pub(crate) async fn reconcile_loop(
     state: crate::state::AppState,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    // Page past incarnations that cannot settle yet, so a batch of them
-    // never hides one that can.
-    let mut after = None;
+    let mut observed = None;
     loop {
+        let watch = state.cluster.ingress_boot_watch();
+        if let Ok(boots) = state.store.observed_source_ingress_boots().await {
+            if observed.as_ref() != Some(&boots) {
+                let result = tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    result = reconcile_boots(&state) => result,
+                };
+                if result.is_ok() {
+                    observed = Some(boots);
+                }
+            }
+        }
+        let Some(watch) = watch else { return };
         tokio::select! {
             () = shutdown.cancelled() => return,
-            () = tokio::time::sleep(RECONCILE_INTERVAL) => {}
+            () = watch.changed() => {}
         }
-        let Ok(found) = lookup(&state, None, after, RECONCILE_BATCH).await else {
-            continue;
-        };
-        after = (found.len() == RECONCILE_BATCH)
-            .then(|| {
-                found
-                    .last()
-                    .map(|found| found.assignment().binding().incarnation_id())
-            })
-            .flatten();
-        for found in found {
-            if let Err(failure) = settle(&state, &found, Instant::now() + RECONCILE_BUDGET).await {
-                tracing::debug!(
-                    target: "plurx::sharing",
-                    stage = "source_superseded.pending",
-                    incarnation_id = %found.assignment().binding().incarnation_id(),
-                    ?failure,
-                    "Source incarnation of a superseded owner boot still has open custody"
-                );
-            }
+    }
+}
+
+async fn reconcile_boots(state: &crate::state::AppState) -> Result<(), ApiError> {
+    let mut after = None;
+    loop {
+        let batch = lookup(state, None, after, RECONCILE_BATCH).await?;
+        let more = batch.len() == RECONCILE_BATCH;
+        for found in batch {
+            after = Some(found.assignment().binding().incarnation_id());
+            let _ = settle(state, &found, None).await;
+        }
+        if !more {
+            return Ok(());
         }
     }
 }

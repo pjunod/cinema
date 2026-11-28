@@ -3003,6 +3003,7 @@ impl RealSourceStartFixture {
             self.selected.identity.node_id.clone(),
         ));
         let restarted = std::sync::Arc::get_mut(&mut state).expect("sole restarted State");
+        restarted.applied = self.selected.applied_view();
         restarted.replace_membership(self.selected.membership_manager());
         restarted.clock_observer =
             crate::clock_offset::ClockObserver::new(restarted.cluster.operations().clock());

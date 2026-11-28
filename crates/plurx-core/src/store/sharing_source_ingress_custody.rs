@@ -485,6 +485,9 @@ pub trait SharingSourceIngressCustodyStore: Send + Sync {
         assignment: &SourceDispatchAssignment,
         registration: &IngressRegistration,
     ) -> Result<SourceCustodyWrite, StoreError>;
+    /// Fresh registered boot markers used as a change signal. Settlement
+    /// independently checks each exact owner and slot in the Store.
+    async fn observed_source_ingress_boots(&self) -> Result<Vec<(String, String)>, StoreError>;
     async fn current_source_ingress_owner(
         &self,
         incarnation: Uuid,
@@ -731,6 +734,30 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
             }
         }
         Err(invalid())
+    }
+    async fn observed_source_ingress_boots(&self) -> Result<Vec<(String, String)>, StoreError> {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+            let observed_at = super::sharing::wall_clock_ms()?;
+            let cutoff = observed_at.saturating_sub(NODE_REACHABLE_WINDOW_MS);
+            self.sharing_read(
+                "SELECT json_array(n.node_id,c.capability) AS payload
+                     FROM cluster_nodes n JOIN cluster_node_capabilities c
+                       ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at
+                     WHERE n.removed_at IS NULL AND n.last_seen_at>0
+                       AND n.last_seen_at BETWEEN $1 AND $2
+                       AND c.capability GLOB 'sharing_ingress_boot_v1:*'
+                     ORDER BY n.node_id,c.capability",
+                vec![cutoff.into(), observed_at.into()],
+            )
+            .await?
+            .iter()
+            .map(|row| serde_json::from_str(row).map_err(|_| invalid()))
+            .collect()
+        }
+        #[cfg(not(feature = "hiqlite-store"))]
+        Ok(Vec::new())
     }
     async fn current_source_ingress_owner(
         &self,

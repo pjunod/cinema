@@ -4381,9 +4381,12 @@ impl MediaSessionCoordinator {
         // An ingress can retain an accepted driver while ineligible for
         // media placement. The close endpoint independently verifies the
         // signed owner, exact registration, and live driver.
-        let base = self
-            .peer_base_for(ingress_node, deadline, crate::cluster::Purpose::Operations)
-            .await?;
+        let purpose = if request.principal_kind == "source" {
+            crate::cluster::Purpose::Operations
+        } else {
+            crate::cluster::Purpose::MediaWorkers
+        };
+        let base = self.peer_base_for(ingress_node, deadline, purpose).await?;
         let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
         let response = self
             .transport
