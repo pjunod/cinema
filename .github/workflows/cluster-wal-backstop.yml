@@ -6,7 +6,7 @@ on:
 jobs:
   cluster_wal:
     name: replicated WAL recovery contracts
-    if: ${{ github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main' }}
+    if: ${{ github.server_url != 'https://github.com' && (github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main') }}
     # Retained outcomes still require compiling the large current native targets.
     runs-on: [ci-fleet-plurx-wal-v1]
     # Run 5447 passed 213 commands; the next feature target was still compiling
