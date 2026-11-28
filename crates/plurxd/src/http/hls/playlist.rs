@@ -203,7 +203,7 @@ pub(super) async fn master_playlist_response_local_before(
             .transcode
             .vod_file_for_owner(&owner)
             .ok_or_else(vod_resurrection_unavailable)?;
-        let bytes = split_master_with_subtitles(bytes, &file, query.subtitle)
+        let bytes = split_master_with_subtitles(bytes, &file, query.subtitle, None)
             .map_err(ApiError::Internal)?;
         return complete_buffered_response_before(
             state,
@@ -236,7 +236,7 @@ pub(super) async fn master_playlist_response_local_before(
     let deadline = response_publication_deadline_before(request_deadline);
     if let Some((ids, audio_index)) = native_split {
         let presentation = native_split_presentation(&file, &context, &ids, audio_index);
-        match split_master_with_subtitles(presentation, &file, query.subtitle) {
+        match split_master_with_subtitles(presentation, &file, query.subtitle, None) {
             Ok(bytes) => {
                 return complete_buffered_response_before(
                     state,

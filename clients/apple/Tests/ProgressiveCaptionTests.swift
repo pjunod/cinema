@@ -446,14 +446,17 @@ final class ProgressiveCaptionTests: XCTestCase {
         let tracks = [
             SubtitleTrack(index: 0, codec: "subrip", language: "en", title: "English",
                           default: false, forced: false, text: true, native: true),
-            SubtitleTrack(index: 1, codec: "webvtt", language: "en", title: "English",
+            SubtitleTrack(index: 1, codec: "subrip", language: "en", title: "English (2)",
+                          default: false, forced: false, text: true, native: true),
+            SubtitleTrack(index: 2, codec: "webvtt", language: "en", title: "English",
                           default: false, forced: false, text: true, native: true,
                           downloadedSubtitleId: fixture.asset),
         ]
         let original = SubtitleRenditionOption(languageTag: "en", displayName: "English · English")
-        let stored = SubtitleRenditionOption(languageTag: "en", displayName: "English · English (2)")
-        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 1, tracks: tracks, options: [original], exact: true))
-        XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 1, tracks: tracks, options: [original, stored], exact: true), 1)
+        let numbered = SubtitleRenditionOption(languageTag: "en", displayName: "English · English (2)")
+        let stored = SubtitleRenditionOption(languageTag: "en", displayName: "English · English (3)")
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original, numbered], exact: true))
+        XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original, numbered, stored], exact: true), 2)
     }
 
     func testDownloadRouteHandsOffWithoutStartingAViewerLoop() async throws {

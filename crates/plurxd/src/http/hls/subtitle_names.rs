@@ -150,16 +150,22 @@ pub(super) fn unique_subtitle_names(
     file: &MediaFile,
     native: &[(usize, &SubtitleStream)],
 ) -> Vec<String> {
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let mut emitted = std::collections::HashSet::new();
     native
         .iter()
         .map(|(index, track)| {
-            let base = subtitle_name(file, track, *index);
-            let count = seen.entry(base.clone()).or_insert(0);
-            *count += 1;
-            match *count {
-                1 => base,
-                n => format!("{base} ({n})"),
+            let base = quoted(&subtitle_name(file, track, *index));
+            let count = seen.entry(base.clone()).or_default();
+            loop {
+                *count += 1;
+                let candidate = match *count {
+                    1 => base.clone(),
+                    n => format!("{base} ({n})"),
+                };
+                if emitted.insert(candidate.clone()) {
+                    break candidate;
+                }
             }
         })
         .collect()

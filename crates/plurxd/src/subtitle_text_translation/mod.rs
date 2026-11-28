@@ -238,7 +238,7 @@ mod tests {
     async fn text_artifact_input_holds_verified_bounded_bytes_without_media() {
         let directory = tempfile::tempdir().expect("artifact fixture");
         let path = directory.path().join("absent-media.mkv");
-        let file = MediaFile {
+        let mut file = MediaFile {
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,
@@ -316,6 +316,39 @@ mod tests {
                 .err()
                 .as_deref(),
             Some("subtitle_invalid")
+        );
+        let current = "WEBVTT\n\n00:00.000 --> 00:01.000\nGuten Tag\n";
+        std::fs::write(&sidecar, bytes).expect("warm sidecar for the old ordinal");
+        file.downloaded_subtitles
+            .push(plurx_core::domain::DownloadedSubtitle {
+                source_size: file.size,
+                source_mtime: file.mtime,
+                provider_file_id: 22,
+                transcription: None,
+                text_translation: None,
+                language: "de".into(),
+                title: "German".into(),
+                hearing_impaired: false,
+                forced: false,
+                vtt: current.into(),
+            });
+        let selected = crate::subtitles::ensure_vtt_bytes_with_store(
+            &cache,
+            &file,
+            0,
+            &stored,
+            crate::process_control::ChildWork::background("verify downloaded caption"),
+        )
+        .await
+        .expect("selected catalog caption");
+        assert_eq!(selected, current.as_bytes());
+        let current_digest = hex::encode(Sha256::digest(&selected));
+        assert_eq!(
+            artifact_input_bytes(&cache, &file, 0, &stored, &current_digest)
+                .await
+                .expect("worker reads the same caption")
+                .0,
+            selected,
         );
     }
 

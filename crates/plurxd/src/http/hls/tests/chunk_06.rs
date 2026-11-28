@@ -2301,7 +2301,7 @@ fn split_master_renders_verified_variants_with_one_common_subtitle_group() {
     };
     let bare = presentation.master_text().expect("bare master");
     let master = String::from_utf8(
-        split_master_with_subtitles(presentation.clone(), &file, Some(1)).expect("caption family"),
+        split_master_with_subtitles(presentation.clone(), &file, Some(1), None).expect("caption family"),
     )
     .expect("UTF-8");
     assert_eq!(master.matches("TYPE=AUDIO").count(), 1);
@@ -2320,9 +2320,24 @@ fn split_master_renders_verified_variants_with_one_common_subtitle_group() {
     {
         assert!(master.lines().any(|candidate| candidate == line));
     }
+    let mut siblings = file.clone();
+    for (index, track) in siblings.subtitle_streams.iter_mut().enumerate() {
+        track.index = index as i64;
+        track.title = Some("English".into());
+    }
+    let admitted = String::from_utf8(
+        source_split_master(presentation.clone(), &siblings, Some(1), &[1_u16].into_iter().collect())
+            .expect("single admitted caption"),
+    )
+    .expect("UTF-8");
+    assert_eq!(admitted.matches("TYPE=SUBTITLES").count(), 1);
+    assert!(admitted.contains("NAME=\"English · English (2)\""), "{admitted}");
+    assert!(admitted.contains("URI=\"subs/1/index.m3u8\""), "{admitted}");
+    assert!(!admitted.contains("subs/0/"), "{admitted}");
+
     let none = hls_file(vec![]);
     assert_eq!(
-        split_master_with_subtitles(presentation, &none, None).expect("no native captions"),
+        split_master_with_subtitles(presentation, &none, None, None).expect("no native captions"),
         bare.as_bytes()
     );
 }
@@ -4020,9 +4035,12 @@ fn stored_ai_rendition_uses_the_playback_catalog_title() {
 
     let mut file = hls_file(vec![
         sub("subrip", "eng", "English", false, false),
+        sub("subrip", "eng", "English (2)", false, false),
         sub("webvtt", "en", "English · translated from de", false, false),
     ]);
-    file.subtitle_streams[1].index = 1;
+    for (index, track) in file.subtitle_streams.iter_mut().enumerate() {
+        track.index = index as i64;
+    }
     file.downloaded_subtitles.push(DownloadedSubtitle {
         source_size: file.size,
         source_mtime: file.mtime,
@@ -4046,15 +4064,15 @@ fn stored_ai_rendition_uses_the_playback_catalog_title() {
         forced: false,
         vtt: "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCaption\n".into(),
     });
-    assert_eq!(playback_subtitle_title(&file, 1), Some("English"));
+    assert_eq!(playback_subtitle_title(&file, 2), Some("English"));
 
-    let master = master_playlist_with(&file, Some(1), &sdr_context(), MasterRungs::default());
+    let master = master_playlist_with(&file, Some(2), &sdr_context(), MasterRungs::default());
     let stored = master
         .lines()
-        .find(|line| line.contains("URI=\"subs/1/index.m3u8\""))
+        .find(|line| line.contains("URI=\"subs/2/index.m3u8\""))
         .expect("stored AI rendition");
     assert!(
-        stored.contains("NAME=\"English · English (2)\""),
+        stored.contains("NAME=\"English · English (3)\""),
         "{stored}"
     );
     assert!(!stored.contains("translated from"), "{stored}");

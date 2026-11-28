@@ -27,6 +27,8 @@ pub(crate) struct CreateRequest {
     model_id: String,
     #[serde(skip)]
     expected_input_sha256: Option<String>,
+    #[serde(skip)]
+    from_ai_intent: bool,
 }
 impl CreateRequest {
     pub(crate) fn ai_start(
@@ -44,6 +46,7 @@ impl CreateRequest {
             target_language: "en".into(),
             model_id: MODEL_ID.into(),
             expected_input_sha256,
+            from_ai_intent: true,
         }
     }
 }
@@ -104,6 +107,22 @@ pub(crate) async fn create(
         .ok_or(ApiError::NotFound("file"))?;
     if input.source_size != file.size.to_string() || input.source_mtime != file.mtime.to_string() {
         return Err(conflict("source_changed", "The media source changed"));
+    }
+    // Pre-upgrade intents had no input digest. An embedded ordinal is
+    // stable within the media revision, but a downloaded ordinal is not.
+    // This is the same file snapshot submission consumes, after receipt replay.
+    if input.from_ai_intent
+        && input.expected_input_sha256.is_none()
+        && (file.downloaded_subtitle(index).is_some()
+            || usize::try_from(index)
+                .ok()
+                .and_then(|i| file.subtitle_streams.get(i))
+                .is_none())
+    {
+        return Err(conflict(
+            "subtitle_changed",
+            "The selected subtitle track needs a new request",
+        ));
     }
     submit(
         &state,

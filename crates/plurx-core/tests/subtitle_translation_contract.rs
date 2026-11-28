@@ -1036,7 +1036,7 @@ async fn four_hour_caption_over_the_inline_cap_retains_a_stored_track() {
             now_ms: 90_001_000,
             query: TranslationQuery::CompletedVtt {
                 asset_id: recipe.asset_id.clone(),
-                source: recipe.source,
+                source: recipe.source.clone(),
             },
         })
         .await

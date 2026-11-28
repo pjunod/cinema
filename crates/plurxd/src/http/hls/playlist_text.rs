@@ -297,8 +297,9 @@ pub(super) fn split_master_with_subtitles(
     mut presentation: plurx_core::transcode::split_master::SplitPresentation,
     file: &MediaFile,
     selected: Option<i64>,
+    admitted: Option<&std::collections::BTreeSet<u16>>,
 ) -> Result<Vec<u8>, String> {
-    presentation.subtitles = native_subtitle_media(file, selected, MasterRungs::active(), None);
+    presentation.subtitles = native_subtitle_media(file, selected, MasterRungs::active(), admitted);
     presentation
         .master_text()
         .map(String::into_bytes)
@@ -659,11 +660,7 @@ pub(crate) fn source_split_master(
     selected: Option<i64>,
     admitted: &std::collections::BTreeSet<u16>,
 ) -> Result<Vec<u8>, String> {
-    let mut admitted_file = file.clone();
-    admitted_file
-        .subtitle_streams
-        .retain(|track| u16::try_from(track.index).is_ok_and(|index| admitted.contains(&index)));
-    split_master_with_subtitles(presentation, &admitted_file, selected)
+    split_master_with_subtitles(presentation, file, selected, Some(admitted))
 }
 pub(crate) fn source_native_playlist(video: &[u8]) -> Vec<u8> {
     subtitle_media_playlist(video).into_bytes()

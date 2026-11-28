@@ -8647,12 +8647,18 @@ final class PlayerController: ObservableObject {
     /// matching replaced.
     static func subtitleRenditionNames(_ tracks: [SubtitleTrack]) -> [String] {
         var seen: [String: Int] = [:]
+        var emitted: Set<String> = []
         var names: [String] = []
         for (position, track) in tracks.enumerated() where track.isNativeHLS {
-            let base = subtitleRenditionName(track, position: position)
-            let count = (seen[base] ?? 0) + 1
+            let base = quotedAttributeValue(subtitleRenditionName(track, position: position))
+            var count = seen[base] ?? 0
+            var candidate: String
+            repeat {
+                count += 1
+                candidate = count == 1 ? base : "\(base) (\(count))"
+            } while !emitted.insert(candidate).inserted
             seen[base] = count
-            names.append(count == 1 ? base : "\(base) (\(count))")
+            names.append(candidate)
         }
         return names
     }
@@ -8661,11 +8667,11 @@ final class PlayerController: ObservableObject {
     /// characters that cannot appear in one are rewritten before emission and
     /// a title containing them reaches AVFoundation already rewritten.
     static func quotedAttributeValue(_ value: String) -> String {
-        String(value.map { character -> Character in
+        String(value.unicodeScalars.map { character -> Character in
             switch character {
             case "\"": return "'"
             case "\r", "\n": return " "
-            default: return character
+            default: return Character(character)
             }
         })
     }

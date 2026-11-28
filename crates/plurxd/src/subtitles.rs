@@ -1384,6 +1384,11 @@ pub(crate) async fn ensure_vtt_bytes_with_store(
     if let Some(bytes) = read_completed_vtt(file, index, stored).await? {
         return Ok(bytes);
     }
+    // Downloaded ordinals can shift without a new media revision. The
+    // catalog's bytes are authoritative even if an older sidecar is warm.
+    if let Some(track) = file.downloaded_subtitle(index) {
+        return Ok(track.vtt.as_bytes().to_vec());
+    }
     let path = ensure_vtt_with_store(dir, file, index, stored, work).await?;
     read_vtt_path(&path, MAX_SIDECAR_BYTES)
         .await?

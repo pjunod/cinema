@@ -260,14 +260,6 @@ pub(crate) async fn start(
                 return Ok(Json(operation(&state, &user, &file, &intent).await?));
             }
             IntentRoute::Text => {
-                if intent.text_input_sha256.is_none()
-                    && file.downloaded_subtitle(intent.track_index).is_some()
-                {
-                    return Err(conflict(
-                        "subtitle_changed",
-                        "The selected subtitle track needs a new request",
-                    ));
-                }
                 let language = intent
                     .language
                     .clone()
