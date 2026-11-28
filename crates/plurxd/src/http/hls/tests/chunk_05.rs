@@ -44,6 +44,7 @@ async fn started_session_guard_holds_replacement_gate_until_cleanup_settles() {
     let request = crate::transcode::SessionRequest {
         split_audio: false,
         vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
@@ -214,6 +215,7 @@ async fn started_session_cleanup_shipped_shape() {
     let request = crate::transcode::SessionRequest {
         split_audio: false,
         vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
@@ -764,6 +766,7 @@ async fn vod_ready_metered(
         delivery,
         retained_lease: None,
         cache_pin: None,
+        projection_scratch: None,
         file: tokio::fs::File::open(path)
             .await
             .expect("open VOD response object"),
@@ -2160,9 +2163,8 @@ async fn every_capacity_refusal_class_carries_its_code() {
     }
 }
 
-/// The caps token asks for a split copy; the legacy flag still does; and
-/// `split_audio: false` is the explicit muxed request that outranks the token
-/// (the web player's capacity retry). Neither asks anything of a transcode.
+/// The caps token and legacy flag ask for split VOD. An explicit muxed
+/// request also overrides a token on the transcode path.
 #[test]
 fn split_copy_request_follows_the_token_and_the_explicit_opt_out() {
     let request = |body: serde_json::Value| {
@@ -2177,7 +2179,9 @@ fn split_copy_request_follows_the_token_and_the_explicit_opt_out() {
     assert!(!request(serde_json::json!({"playback_id":"p","copy":true,"split_audio":false,"caps":token})));
     assert!(!request(serde_json::json!({"playback_id":"p","copy":true,"caps":plain})));
     assert!(!request(serde_json::json!({"playback_id":"p","copy":true})));
-    assert!(!request(serde_json::json!({"playback_id":"p","caps":token})));
+    assert!(request(serde_json::json!({"playback_id":"p","caps":token})));
+    assert!(!request(serde_json::json!({"playback_id":"p","split_audio":false,"caps":token})));
+    assert!(!request(serde_json::json!({"playback_id":"p","caps":plain})));
 }
 
 /// The owner's admission and the ingress's placement prediction share this
@@ -2216,6 +2220,7 @@ fn split_copy_eligibility_is_one_rule_for_owner_and_ingress() {
 
     let legacy = crate::transcode::SessionRequest {
         vod_copy_layout: None,
+        rolling_hls_layout: None,
         ..split.clone()
     };
     assert!(eligible(&legacy, &file));
