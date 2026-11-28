@@ -5,8 +5,8 @@ re-land (PR #546); device qualification pending · **Written:** 2026-09-26 ·
 **Builds on:** [HEVC-COLOR-CORRUPTION-RCA-AND-FIX.md](HEVC-COLOR-CORRUPTION-RCA-AND-FIX.md)
 
 Companion to [STUTTER-4K.md](STUTTER-4K.md), whose parameter-set deletion this
-narrows. Read §1 for the cause, §3 for the fix, and §5 for what is still
-unproven.
+narrows. Read §1 for the cause, §3 for the fix, §5 for what is still
+unproven, and §6 for the live copy trace (2026-11-27).
 
 ## 1. Finding — the copy path deletes definitions the pictures need
 
@@ -64,7 +64,27 @@ plays and background index discovery do not measure, so the library is never
 swept. A run in which any sample failed or overran can record a disagreement
 it saw but never agreement; otherwise it records nothing and the copy keeps
 the historical behaviour. The record is not a source fact, so the held-source
-probe comparison ignores it.
+probe comparison ignores it, and so does the shared-library file revision
+(`FILE_REVISION_PROJECTION_SQL` projects the probe without it).
+
+**Shared (Source) starts.** A receiver's copy of a shared title is cut on the
+Source, which must not move the file revision the grant was witnessed against
+and must not start children outside its owner. Both now hold: the Source
+actor measures the census itself (`hevc_census::ensure_source_census`), under
+its preparation authority and on a held fence of the file, before its growing
+copy or cold index reads the probe, and recording it leaves the revision
+standing. Before this, the Source read the stored probe as it stood, so the
+first play of an uncensused title anywhere, if it was a shared one, copied it
+with the in-band sets deleted: the copy's HEVC trace refused the change
+(`hevc_configuration_unsupported`) and the title could not be copied from that
+Source until a local play or an index pass measured it.
+
+Taking the census out of the revision re-keys, once, every shared file that
+already carries one (and any whose stored probe is not SQLite's canonical
+text; scans store canonical serde text). While a cluster runs both builds,
+old and new nodes compute different revisions for those files, so a Source
+start of one may be refused until every node runs the new build; receivers
+re-resolve it as any other revision change.
 
 **The decision.** `CopyVideoOptions::from_probe` reads the record, beside the
 `extradata_size` fact that already drives empty-`hvcC` promotion, so every
@@ -114,7 +134,9 @@ source repeats them at every keyframe.
 
 Regressions: `crates/plurxd/src/hevc_census.rs::a_redefined_pps_is_measured_retained_and_decodes_to_the_source_pixels`,
 `::a_retained_film_still_indexes_as_vod_presentable`,
-`::an_unreadable_file_records_nothing_and_is_not_retried_at_once`.
+`::an_unreadable_file_records_nothing_and_is_not_retried_at_once`,
+`crates/plurxd/src/transcode/tests/source_actor.rs::source_first_copy_of_an_uncensused_varying_hevc_title_keeps_its_parameter_sets`,
+`crates/plurx-core/src/store/sharing_catalogue_details.rs::recording_the_hevc_census_keeps_the_shared_file_revision`.
 
 ## 5. Open — what is not yet proven
 
@@ -132,3 +154,63 @@ Regressions: `crates/plurxd/src/hevc_census.rs::a_redefined_pps_is_measured_reta
 - **Coverage of the census.** Seven keyframes catch a film that redefines its
   parameter sets throughout. A film that redefines them only in a short
   stretch between samples is still copied the historical way.
+
+## 6. The live copy trace — Avatar and 3 Body Problem (2026-11-27)
+
+The pre-filter trace that proves a copy's parameter sets (`hevc_configuration::Trace`)
+refused two shared titles that copy safely. Fixed by #1996.
+
+### 6.1 Finding — three faults, one message
+
+On 2026-11-27 two shared titles stopped at once with "The sharing host could
+not confirm playback preparation", while an H.264 title played. The copy owner
+(FFmpeg 8.1) refused both with `hevc_configuration_unsupported`:
+
+- **Avatar: Fire and Ash** (DV Profile 7, converted to 8.1) —
+  `HEVC parameter sets change; immutable copy is unsafe`. Its full-source
+  index says the sets never change, and they do not. The live copy transcodes
+  TrueHD, and FFmpeg writes that output's header dump once the encoder opens,
+  in pieces, from another thread. A `trace_headers` line printed between two
+  pieces loses its `[trace_headers @ …]` prefix and is glued onto the piece
+  (`    title           : 2742        scaling_list_delta_coeff[2][0][54] …`).
+  The parser ignored prefix-less lines, so the next repetition of the SPS
+  lacked a field and read as a change. Reproduced on the owner node in two of
+  three runs; the index pass (`-an`) never hits it.
+- **3 Body Problem S01E01** (WEB-DL, 23-byte `hvcC`) — `source extradata
+  lacks a complete decoder configuration`. Its copy promotes its parameter
+  sets (`hevc_mp4toannexb,extract_extradata` writes the decoder record from
+  the first packet), but the trace demanded them in extradata before the
+  first packet. The same run also lost a `Slice Segment Header` line to the
+  dump.
+- **The viewer's server** stored the Source's typed 422 and woke its waiter,
+  then began the retirement that cancels the start; the waiter read the
+  cancellation first and answered `sharing_start_unresolved` instead of the
+  refusal the player turns into "Convert it to play".
+
+### 6.2 Fix
+
+- `hevc_configuration::Trace` reads a prefix-less line that ends in a trace
+  field by CBS's own layout (`%-10d  %s%*s = %d`: the position fills the
+  twelve columns before the name), and only when it is later in its unit than
+  the field before it. A unit whose header line was lost is rebuilt from its
+  `nal_unit_type`; a glued `Packet:` line is read by its exact form. Anything
+  else trace-like fails the inspection (`trace line lost its prefix`, `trace
+  unit header lost`), never the source's configuration; so does a change
+  that a recovered field accounts for, since text the file controls (a
+  title in the dump) can take a field's form.
+- `Trace::for_copy(promotes)`: a promoting copy takes its sets from the first
+  packet, before its first slice; later changes are still refused. Observed
+  copies and index passes pass their recipe's promotion.
+- `ReceiverStartActor::wait_ready` reads a stored result before a stop.
+
+### 6.3 Open
+
+- Index proofs written before this fix kept their refusals: on the Source
+  node, 35 `extradata lacks …` and 83 `parameter sets change`. A node now
+  records the reader generation on its refusals (`Proof::parser`,
+  `hevc_configuration::PARSER = 2`). An older refusal requires a fresh
+  analysis. Verified VOD falls back to the local index when a portable copy
+  index contains an unstamped refusal. Until the local proof is ready, VOD
+  answers `hevc_configuration_unverified`. Existing permits remain valid,
+  and portable index bytes and identity retain their existing encoding.
+- Replay Avatar and 3 Body Problem S01E01 on the M4 Air after deploy.

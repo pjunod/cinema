@@ -19,14 +19,6 @@ pub(crate) struct ReadGate {
     changed: std::sync::Condvar,
 }
 impl ReadGate {
-    #[cfg(target_os = "linux")]
-    pub(super) fn new(reached: tokio::sync::oneshot::Sender<()>) -> Self {
-        Self {
-            reached: std::sync::Mutex::new(Some(reached)),
-            released: std::sync::Mutex::new(false),
-            changed: std::sync::Condvar::new(),
-        }
-    }
     pub(super) fn park(&self) -> std::io::Result<()> {
         if let Some(reached) = self.reached.lock().expect("read gate").take() {
             let _ = reached.send(());
@@ -80,7 +72,6 @@ async fn input_with_observer(
     let allocator = Arc::new(UnlimitedBudget(AtomicU64::new(0)));
     let state = Arc::new(InputState {
         source: std::sync::Mutex::new(Some(source)),
-        _background_holder: None,
         custody: std::sync::Mutex::new(None),
         observer,
         purpose_budget: None,
@@ -160,7 +151,6 @@ async fn companion_read_window_tracks_selected_purpose_at_physical_read() {
     });
     let state = Arc::new(InputState {
         source: std::sync::Mutex::new(Some(source)),
-        _background_holder: None,
         custody: std::sync::Mutex::new(None),
         observer: None,
         purpose_budget: Some(budget.clone()),
@@ -582,6 +572,7 @@ async fn verified_seek_bootstrap_unlocks_only_its_fresh_primary_input() {
         .expect("source input fixture");
     assert!(!token.is_verified());
     assert!(primary.seal_seek_bootstrap_limit(u64::MAX).is_err());
+    assert!(!token.refused_read());
     assert_eq!(
         read_source(&primary.state, 0, bytes.len() as u64)
             .await
@@ -594,12 +585,15 @@ async fn verified_seek_bootstrap_unlocks_only_its_fresh_primary_input() {
             .await
             .is_err()
     );
+    assert!(token.refused_read());
     let (other, _other_file, _other_budget) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
     let other_token = other
         .seal_seek_bootstrap_limit(SOURCE_HTTP_CHUNK as u64)
         .expect("source input fixture");
     token.verified_landing();
     assert!(token.is_verified());
+    assert!(!token.refused_read());
+    assert!(!other_token.refused_read());
     assert!(!other_token.is_verified());
     assert_eq!(
         read_source(&primary.state, SOURCE_HTTP_CHUNK as u64, bytes.len() as u64)

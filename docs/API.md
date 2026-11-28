@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-24, plurx has 446 routes declared by the ordinary listener's
+As of 2026-11-24, plurx has 449 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 446 routes across the registered routers.
+plurx has 449 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -498,6 +498,8 @@ of never storing it.
 |---|---|---|---|
 | GET | `/api/v1/settings` | admin | Full settings snapshot, from one store read |
 | PUT | `/api/v1/settings` | admin | Partial update; returns the new full snapshot |
+
+Source readers (source-lease plan step 4) are configured per library root. `source_readers_per_root` (1–16, default 2) is the cluster-wide default maintenance budget for each root, plus one separate slot for live demand; playback is not counted. `source_readers_root_overrides` maps canonical `library_id/UPPERCASE_HEX_UTF8_ROOT_PATH` IDs to 1–16 or null (restore default). Numeric overrides name configured roots; null can clear a removed root. `storage_domain_source_readers` maps domain IDs to optional aggregate limits (1–16 or null); unset is unlimited, so merely mapping roots to one NAS does not serialize them. Lowering a limit saves without stopping existing readers; new admissions wait. `GET /api/v1/analysis/summary` reports `source_capacity` with `per_root`, `roots` (root ID, library/name/path, effective readers, override flag, occupancy and waiting-to-apply), informational `nodes` occupancy, and optional `domains` caps. `source_io_holders` identifies each lease/key, node, priority and live demand; `counts_against` is `root`, `domain`, `unrooted` or `none`. Current-root projection keeps existing readers and playback visible after root edits while retaining admitted physical scopes until they close.
 | GET | `/api/v1/system` | admin | Environment diagnostics and counters |
 | PUT | `/api/v1/system/transcoder` | admin | Saves this node's backend preference for its next restart |
 | POST | `/api/v1/system/transcoder` | admin | Starts an idle-node capability check and benchmark |
@@ -514,7 +516,7 @@ of never storing it.
 | POST | `/api/v1/system/tone-map/census/stop` | admin | Stops a queued or running census, killing its child |
 | GET | `/api/v1/system/tone-map/census/stills/{name}` | admin | One PNG still from the stored census result |
 | POST | `/api/v1/system/search-index/rebuild` | admin | Rebuilds the derived search index on every voter |
-| GET | `/api/v1/developer/source-recovery` | admin | Node-local reader support, bounded launch attempts and first-poisoning purposes, plus `roots_configured` and, when false, `roots_unconfigured_reason` (launches then run unverified; nothing is blocked). Diagnostic only; no field authorizes settlement. `poisoned: null` or `error` means unavailable, never a healthy zero. |
+| GET | `/api/v1/developer/source-launch` | admin | Node-local launch verification: `node_name`, bounded launch-attempt counts (`launches`), plus `roots_configured` and, when false, `roots_unconfigured_reason` (launches then run unverified; nothing is blocked). Diagnostic only. |
 | GET | `/api/v1/developer/readiness` | admin | Reports advisory observations for Playback, Analysis, Maintenance, Cluster and Developer settings; never gates controls |
 | GET | `/api/v1/developer/dv-refit/spool` | admin | Lists this node's F+ statistics spool (`entries`: `key`, `complete`, `bytes`, `modified_ms`; total `bytes`). Node-local; never replicated |
 | DELETE | `/api/v1/developer/dv-refit/spool` | admin | Deletes this node's F+ statistics spool and returns `removed`; stored curve tables are unaffected, and a later fit of a title decodes it again |
@@ -1710,7 +1712,8 @@ qualification; the design is
   `display_aware_auto_protocol`, `quality_candidate_id` and
   `quality_candidates` (`QualityCandidate`,
   `crates/plurx-core/src/playback/candidate.rs`); all three are omitted when
-  absent. Create sets the protocol only when a quality owner was negotiated
+  absent. `quality_candidates` lists each candidate ID once, however many
+  workers offer that recipe. Create sets the protocol only when a quality owner was negotiated
   (`crates/plurxd/src/http/hls/create.rs`). An optional candidate
   `planned_codec` describes its actual immutable output contract, such as
   `h264` or `hevc`; it is not selection authority. Absent values preserve
@@ -3409,8 +3412,10 @@ process-local.
 | GET | `/api/v1/live-tv/guide/readiness` | admin | Advisory: what has to be true for the configured source to work, and whether it is |
 | POST | `/api/v1/live-tv/channels/{channel}/intents` | bearer | Persist a protocol 5 start intent before tuner admission; returns its ID, expiry and configuration generation |
 | POST | `/api/v1/live-tv/channels/{channel}/sessions` | bearer | Two-phase start; issues the capability |
-| GET | `/api/v1/live-tv/sessions/{capability}/master.m3u8` | **capability** | Caption-advertising master playlist returned by start and resume |
-| GET | `/api/v1/live-tv/sessions/{capability}/index.m3u8` | **capability** | Live media playlist referenced by the master |
+| GET | `/api/v1/live-tv/sessions/{capability}/master.m3u8` | **capability** | Live master returned for split audio and video or native captions |
+| GET | `/api/v1/live-tv/sessions/{capability}/index.m3u8` | **capability** | Muxed live media playlist |
+| GET | `/api/v1/live-tv/sessions/{capability}/{role}/{rendition}/index.m3u8` | **capability** | Issued live video or audio rendition playlist |
+| GET | `/api/v1/live-tv/sessions/{capability}/{role}/{rendition}/{kind}/{object}` | **capability** | Issued rendition init or media fragment |
 | GET | `/api/v1/live-tv/sessions/{capability}/{segment}` | **capability** | One MPEG-TS segment |
 | GET | `/api/v1/live-tv/sessions/{capability}/status` | **capability** | Session state |
 | PUT | `/api/v1/live-tv/sessions/{capability}/keepalive` | **capability** | 204; renews the idle timer and nothing else |
@@ -3883,7 +3888,7 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 |---|---|---|---|
 | POST | `/api/v1/cluster/join-tokens` | admin | Mints one single-use **voter** join token |
 | POST | `/api/v1/cluster/learner-join-tokens` | admin | The same, wire-distinct, for a **learner** |
-| GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`; two readers per domain and two library workers per provider |
+| GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`; each domain's background source readers are a setting (`storage_domain_source_readers` on `/api/v1/settings`, default 1, plus one for live demand) and two library workers per provider |
 | PUT | `/api/v1/cluster/work/storage-domains` | admin | Array of `{library_id, root_path, domain_id}` saves the desired revision immediately, at most 256 roots / 64 KiB. Empty IDs are omitted for the global fallback. Returns 200 with `saved`, `revision`, `applied`, latest `pending`, `waiting_on` and `waiting_total`; 400 for invalid input or a stale library root. Eligible nodes apply atomically when affected jobs and disturbed-domain readers no longer depend on the previous mapping. [Apply status](server/STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md) |
 | GET | `/api/v1/cluster/jobs` | admin | Optional `state`, `kind`, `node_id`, `limit` (1–100; default 100), and `cursor` query parameters; owner/destination filtering precedes pagination; at most 100 durable job summaries, bounded counts, next cursor and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
 | GET | `/api/v1/cluster/jobs/{id}` | admin | Durable summary, latest 16 attempts and first 100 interests. `more_waiters` identifies truncation. Add `?explain=true` to sample the first blocking store claim predicate on the serving node. An empty block with `evaluated=true` means these predicates passed. Placement, physical capability and turn arbitration are checked separately. |
@@ -4282,7 +4287,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | POST | `/internal/media/subtitle-range` | Range identity (file ID, stamp, ordinal, anchor, span and sampled source attestation) | Produces one indexed Matroska text playback window. Exact signed request and response; 4 KiB request body, 8 MiB VTT bound, two workers per node and one per requesting peer, 25 s worker deadline. Source is resolved from the catalog and checked before and after extraction. Partial ranges never become whole-track publications. |
 | POST | `/_internal/v1/live-tv/snapshot` | 16 KiB | Tuner readiness and lineup for the current generation |
 | POST | `/_internal/v1/live-tv/guide` | 16 KiB | The owner's cached programme guide, relayed verbatim. Deliberately not gated on the Live TV protocol capability: an owner that predates the guide answers 404 and the ingress renders "no guide yet" rather than taking Live TV down across a mixed fleet |
-| POST | `/_internal/v1/live-tv/start`, `/_internal/v2/live-tv/start`, `/_internal/v1/live-tv/activate` | 16 KiB | Starts and activates a tuner session on the owner; v2 carries the exact signed live playback envelope |
+| POST | `/_internal/v1/live-tv/start`, `/_internal/v2/live-tv/start`, `/_internal/v2/live-tv/start-split`, `/_internal/v1/live-tv/activate` | 16 KiB | Starts and activates a tuner session on the owner. The signed v2 split route affirms ingress support for split child URLs. |
 | POST | `/_internal/v1/live-tv/resource` | 16 KiB | Fetches a playlist, segment or status for an owned capability |
 | POST | `/_internal/v1/live-tv/stop` | 16 KiB | Releases a capability. (The single-owner model's generation drain beside it was removed on 2026-10-04: since #537 nothing sent it.) |
 | POST | `/_internal/v1/live-tv/retire`, `/_internal/v1/live-tv/resume`, `/_internal/v1/live-tv/start-state` | 1 KiB | Retires a viewer's public start id on the owner, hands back the session it still owns, or reports what became of it. Three paths rather than one with a mode flag: `resume` selects a session, cancels the others and fences an id it has never seen, and a status read may do none of that. New paths rather than new fields on the signed start bodies: an owner that predates them answers 404, which an ingress renders as a typed answer that proves nothing about the tuner |

@@ -561,11 +561,11 @@ async fn resurrect_vod_before(
         tokio::time::Instant::from_std(deadline),
         state.transcode.vod_resurrect_before(
             &route.recipe_json,
+            &route.response_json,
             session,
             local_user_id,
             adoption,
             deadline,
-            false,
         ),
     )
     .await
@@ -1064,6 +1064,7 @@ async fn vod_segment_response_before(
     let delivery = std::sync::Arc::clone(&ready.delivery);
     let retained_lease = ready.retained_lease;
     let cache_pin = ready.cache_pin;
+    let projection_scratch = ready.projection_scratch;
     let observed_media_duration_ms = ready.observed_media_duration_ms;
     let reader = tokio_util::io::ReaderStream::with_capacity(
         tokio::io::AsyncReadExt::take(ready.file, len),
@@ -1123,6 +1124,7 @@ async fn vod_segment_response_before(
         move || {
             let _retained_lease = retained_lease;
             let _cache_pin = cache_pin;
+            let _projection_scratch = projection_scratch;
             let (manager, session, authorization, complete_object, permit) = completion;
             settle_streamed_response_completion(
                 manager,

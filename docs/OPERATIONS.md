@@ -3362,33 +3362,31 @@ with a newly issued token. Never copy the removed directory back into service.
 
 ## Rolling upgrades
 
-Settings → Cluster reports each node's build, media protocol
-(`PROTOCOL_VERSION` in `crates/plurxd/src/media_pool.rs`), and eligible-owner
-status. Placement requires a fresh, exact-protocol advertisement, available
-egress and an encoder; the card explains refusals. Different protocols form
-separate placement cohorts. Build skew alone does not prevent placement.
+Settings → Cluster reports each node's build, media protocol and owner
+eligibility. Placement requires a fresh, exact-protocol advertisement, an
+available encoder and egress. Build skew alone permits placement.
 
-1. Upgrade one node at a time. Confirm ready, the new build/protocol and
-   eligible-owner status before proceeding.
-2. Keep an eligible owner in each protocol cohort while its ingress serves
-   requests. Without one, old ingress can only start locally.
-3. Drain old ingress and finish or move its sessions before upgrading the
-   last old node: new-protocol workers cannot accept old placement.
+1. Upgrade one node at a time. Confirm readiness, the reported protocol and
+   owner eligibility.
+2. Keep an eligible owner in each active ingress cohort.
+3. Drain old ingress and its sessions before upgrading the last old node.
 
-Strict media-pool envelope changes require a protocol bump and dated note
-here (`make paperwork` checks this). Newest first:
+Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
+here. Newest first:
 
+- 2026-11-28: protocol 16 — rolling HLS layout, child IDs and takeover
+  sequence epochs. Drain by cohort.
+- 2026-11-28: protocol 15 — sealed encoded VOD layout and projected child IDs.
+  [Contract](streaming/SPLIT-HLS-RENDITION-CONTRACT.md).
+- 2026-11-27: protocol 14 — sealed VOD copy layout and soundtrack URLs.
+- 2026-11-27: protocol 13 — the `hls-split-fmp4-v1` copy offer omits its
+  soundtrack so languages reuse video. [Detail](streaming/SPLIT-HLS-RENDITION-CONTRACT.md#4-the-offer-names-its-artifact-protocol-13).
 - 2026-11-22: protocol 12 — `split_audio` on the strict `SessionRequest`
-  media-worker envelope: a copy session whose client selects soundtracks
-  itself is served one shared video with every soundtrack as an alternate.
-  A protocol-11 worker refuses the field, so drain with the cohort procedure
-  above before web clients reach a mixed fleet. Detail:
-  [SHARED-VIDEO-MULTILINGUAL-VOD.md](streaming/SHARED-VIDEO-MULTILINGUAL-VOD.md).
+  (one shared video, soundtracks as alternates); protocol 11 refuses it, so
+  drain by cohort. [Detail](streaming/SHARED-VIDEO-MULTILINGUAL-VOD.md).
 - 2026-11-13: protocol 11 — a server-selected F+ curve digest on the strict
-  `SessionRequest` media-worker envelope, combined with protocol 10 catalog
-  provenance. Use the cohort/drain procedure above; clients send no new
-  platform signal. Detail:
-  [FEL-RPU-REFIT-BUILD.md](streaming/FEL-RPU-REFIT-BUILD.md).
+  `SessionRequest`, with protocol 10 catalog provenance; drain by cohort.
+  [Detail](streaming/FEL-RPU-REFIT-BUILD.md).
 
 - 2026-11-13: protocol 10 — retain validated source, track and full-capability
   catalog-query provenance in `CandidateCatalogContext` so processed commits
@@ -4613,8 +4611,9 @@ generations. It does not encode them. The generation identity includes the
 requested encoder and rate-control policy plus normalized audio language,
 subtitle language, and subtitle mode. Every eligible voter or ready learner with a configured local
 cache then competes for a compatible durable artifact job. Whole-title preparation and
-fragment indexing share one ownership queue, one heavy worker per node and two
-reader slots per shared storage domain. Unmapped roots use one global domain. Spare nodes can prepare different titles
+fragment indexing share one ownership queue, one heavy worker per node and its
+background source readers ([source leases](server/SOURCE-LEASES-OPERATIONS.md)).
+Spare nodes can prepare different titles
 without duplicating the same computation or multiplying NAS reads by node count.
 
 Settings → Libraries → Shared storage budgets assigns the same domain name to
@@ -5819,6 +5818,10 @@ detail.
 | `GET /metrics` | Prometheus text: process, playback, storage, Raft progress, and cached cluster-membership health |
 | `GET /api/v1/system/playback-events` | Admin-only node-local playback rows; filter by unix-ms `since`, exact `event`, and capped `limit` |
 
+`plurx_shared_source_start_refusals_total{stage,code}` counts peer Start
+refusals. Query its increase by stage. `code` uses HTTP status when the
+ingress has no recognized typed code.
+
 The image's `HEALTHCHECK` runs `plurxd healthcheck`, which probes `/readyz`.
 Docker therefore marks a process with no leader or usable replicated store
 unhealthy instead of accepting the shallower `/healthz` liveness answer. Keep
@@ -6038,8 +6041,7 @@ sample.
 
 A node no longer stops indexing because one of its encoders is in use. The
 analysis worker claims requests one after another for as long as the claim's
-source-capacity rule admits one (two readers per storage domain; without a live
-viewer, a background read takes only a domain no other reader holds), and the
+source-capacity rule admits one ([source leases](server/SOURCE-LEASES-OPERATIONS.md)), and the
 rule is asked again before the read starts, while it reads (every 2 s; the
 node-local "viewer queuing" check every 0.5 s) and before the result is
 submitted — a foreground stream that takes the source in between makes

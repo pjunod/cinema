@@ -711,6 +711,10 @@ pub enum SourceTelemetry {
     Unknown,
 }
 
+pub(crate) use plurx_core::transcode::{
+    VodCopyLayout, VodSoundtrackIdentity, VodSplitVideoIdentity,
+};
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionRequest {
@@ -802,6 +806,11 @@ pub struct SessionRequest {
     /// only for indexed copy; any other route keeps the muxed presentation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split_audio: bool,
+    /// Absent on P49 recipes, which use the original AAC grid on recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vod_copy_layout: Option<VodCopyLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rolling_hls_layout: Option<RollingHlsLayout>,
     /// The client asked for the HDR10 re-encode grade rather than the SDR
     /// ladder: it decodes and presents HEVC Main10 PQ (`hdr10t=1` at
     /// `/decision`, `CreateSession::hdr10` here).
@@ -1118,6 +1127,61 @@ impl SessionKind {
 }
 
 impl SessionRequest {
+    /// Negotiate a private split attempt for a fresh finite VOD request.
+    pub(crate) fn prepare_vod_copy_layout(&mut self) {
+        self.vod_copy_layout = if self.split_audio
+            && self.presentation == Presentation::Vod
+            && self.continuous_media.is_none()
+        {
+            match self.kind {
+                SessionKind::Copy {
+                    preserve_dolby_vision: false,
+                    convert_dolby_vision: false,
+                    ..
+                } if self.subtitle_burn.is_none() => Some(VodCopyLayout::PendingV1),
+                SessionKind::Transcode { .. } => Some(VodCopyLayout::PendingEncodedV1),
+                SessionKind::Copy { .. } => None,
+            }
+        } else {
+            None
+        };
+    }
+
+    pub(crate) fn vod_copy_layout_valid(&self) -> bool {
+        self.vod_copy_layout.as_ref().is_none_or(|layout| {
+            self.presentation == Presentation::Vod
+                && layout.encoded() == matches!(self.kind, SessionKind::Transcode { .. })
+                && self.continuous_media.is_none()
+                && (layout.encoded() || self.subtitle_burn.is_none())
+                && self.split_audio == (layout.pending() || layout.split())
+                && layout.valid()
+        })
+    }
+
+    /// Freeze the owner's verdict for first activation or replay it exactly.
+    pub(crate) fn seal_vod_copy_layout(
+        &mut self,
+        issued: Option<VodCopyLayout>,
+        matching_vod: bool,
+    ) -> bool {
+        if let Some(pending) = self
+            .vod_copy_layout
+            .as_ref()
+            .filter(|layout| layout.pending())
+        {
+            let valid = match issued.as_ref() {
+                Some(layout) => matching_vod && pending.accepts(layout),
+                None => !matching_vod,
+            };
+            if valid {
+                self.split_audio = issued.as_ref().is_some_and(VodCopyLayout::split);
+                self.vod_copy_layout = issued;
+            }
+            return valid;
+        }
+        self.vod_copy_layout == issued
+    }
+
     /// The one processed-upgrade ask for this request: its Auto candidate's,
     /// or the accepted ask of a start that has none. `None` only for a start
     /// that reported no capabilities, which no processed route can serve.
@@ -1370,7 +1434,60 @@ impl SessionRequest {
     }
 }
 
+/// The writer's first committed rolling presentation. Split identities are
+/// frozen across ownership changes, while media sequence ranges advance.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "layout", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum RollingHlsLayout {
+    FragmentedMuxedV1,
+    SplitV1 {
+        video: String,
+        audio: String,
+        audio_index: i64,
+    },
+}
+
+impl RollingHlsLayout {
+    pub(crate) fn valid(&self) -> bool {
+        fn valid_id(id: &str) -> bool {
+            id.len() == 64
+                && id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        match self {
+            Self::FragmentedMuxedV1 => true,
+            Self::SplitV1 {
+                video,
+                audio,
+                audio_index,
+            } => *audio_index >= 0 && video != audio && valid_id(video) && valid_id(audio),
+        }
+    }
+
+    pub(crate) fn split(&self) -> bool {
+        matches!(self, Self::SplitV1 { .. })
+    }
+
+    pub(crate) fn audio_index(&self) -> Option<i64> {
+        match self {
+            Self::SplitV1 { audio_index, .. } => Some(*audio_index),
+            Self::FragmentedMuxedV1 => None,
+        }
+    }
+
+    pub(crate) fn playlist_filename(&self) -> &'static str {
+        if self.split() {
+            "master.m3u8"
+        } else {
+            "index.m3u8"
+        }
+    }
+}
+
 pub struct StartInfo {
+    pub(crate) vod_copy_layout: Option<VodCopyLayout>,
+    pub(crate) rolling_hls_layout: Option<RollingHlsLayout>,
     /// Profile of an admitted, prepared processed presentation. Independent
     /// of the physical transcode kind and its PQ base grade; never source tags.
     pub(crate) processed_dv_profile: Option<u8>,

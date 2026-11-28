@@ -2339,6 +2339,7 @@ async fn an_operator_removes_a_killed_follower_from_three_voters() {
 /// One parsed `create startup read budget finished` line.
 #[derive(Debug)]
 struct CreateBudgetLine {
+    local_catalog_resolver_calls: u64,
     authority_reads: u64,
     local_reads: u64,
     mutations: u64,
@@ -2396,6 +2397,7 @@ fn create_budget_lines(log: &str) -> Vec<CreateBudgetLine> {
                     .unwrap_or_else(|| panic!("`{key}` missing from create budget line: {line}"))
             };
             CreateBudgetLine {
+                local_catalog_resolver_calls: number("local_catalog_resolver_calls"),
                 authority_reads: number("authority_reads"),
                 local_reads: number("local_reads"),
                 mutations: number("mutations"),
@@ -2411,7 +2413,7 @@ fn create_budget_lines(log: &str) -> Vec<CreateBudgetLine> {
 #[test]
 fn create_budget_line_parser_reads_the_corrected_fields() {
     let log = "2026-10-04T00:00:00Z  INFO plurxd::http::hls: create startup read budget \
-               finished \x1b[3mfile_id\x1b[0m=7 catalog_calls=0 authority_reads=21 \
+               finished \x1b[3mfile_id\x1b[0m=7 catalog_calls=1 local_catalog_resolver_calls=2 authority_reads=21 \
                local_reads=2 mutations=6 store_ms=48 elapsed_ms=90 \
                phases=lookup:3ms/1a/0l/0w,tail:0ms/0a/0l/0w \
                methods=get_user=1/0/0,claim_media_session_request=0/0/1,get_file=1/1/0\n\
@@ -2419,6 +2421,7 @@ fn create_budget_line_parser_reads_the_corrected_fields() {
     let lines = create_budget_lines(log);
     assert_eq!(lines.len(), 1);
     let line = &lines[0];
+    assert_eq!(line.local_catalog_resolver_calls, 2);
     assert_eq!(
         (line.authority_reads, line.local_reads, line.mutations),
         (21, 2, 6)
@@ -2864,18 +2867,23 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         with_intent["vod"], true,
         "a caps-v2 Auto create is a VOD session: {with_intent}"
     );
+    assert_eq!(
+        line.local_catalog_resolver_calls, 1,
+        "caps-v2 Auto must resolve the ingress catalog once: {line:?}"
+    );
     measured.push(("caps-v2 Auto, intent", line));
 
     let table = measured
         .iter()
         .map(|(shape, line)| {
             format!(
-                "{shape}: authority={} local={} writes={} handler_ms={} store_ms={} phases={}",
+                "{shape}: authority={} local={} writes={} handler_ms={} store_ms={} local_catalog_resolver_calls={} phases={}",
                 line.authority_reads,
                 line.local_reads,
                 line.mutations,
                 line.elapsed_ms,
                 line.store_ms,
+                line.local_catalog_resolver_calls,
                 line.phases
             )
         })
@@ -2932,12 +2940,16 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     //   answers before that read, so those reads are gone again and the
     //   shape's 21 -> 19 is #1827's two reads above.
     // Layout reads exist only on this fixture's Legacy layout (see below).
+    // - Source leases: the playback lease is written once, by
+    //   `register_foreground_source`; the separate
+    //   `activate_foreground_source_custody` write is gone from the three
+    //   shapes that read source (8/9/8 -> 7/8/7 writes).
     let expected: [(&str, (u64, u64, u64)); 5] = [
         ("first play, VOD index", (21, 1, 6)),
         ("reopen, new position", (30, 1, 8)),
-        ("Auto encode, VOD", (17, 1, 8)),
-        ("index miss, rolling copy", (18, 1, 9)),
-        ("caps-v2 Auto, intent", (19, 1, 8)),
+        ("Auto encode, VOD", (17, 1, 7)),
+        ("index miss, rolling copy", (18, 1, 8)),
+        ("caps-v2 Auto, intent", (19, 1, 7)),
     ];
     let observed = measured
         .iter()
@@ -2991,9 +3003,9 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     // The queue bridge now carries the Store method its create-path callers
     // name (D3b, D3a review S5): the copy-index consumer's two reads are
     // `copy_index_v3_variant` and `copy_index_source_attestation`, and the
-    // writes `queue_sql` used to hide are `register_foreground_source`,
-    // `activate_foreground_source_custody` and, on the rolling fallback,
-    // `suspend_playback_analysis_interest`. Any other queue statement keeps
+    // writes `queue_sql` used to hide are `register_foreground_source` and,
+    // on the rolling fallback, `suspend_playback_analysis_interest` (the
+    // source-lease build removed the separate activation write). Any other queue statement keeps
     // the label `queue_sql`, and none is on this path.
     // Layout reads: `session_layout` is its own label. Its reads (the
     // `cluster_meta` marker and guard reads) are paid only by a store whose
@@ -3050,7 +3062,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         (
             "Auto encode, VOD",
             &[
-                ("activate_foreground_source_custody", (0, 0, 1)),
                 ("activate_media_session", (2, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
@@ -3067,7 +3078,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         (
             "index miss, rolling copy",
             &[
-                ("activate_foreground_source_custody", (0, 0, 1)),
                 ("activate_media_session", (2, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
@@ -3087,7 +3097,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         (
             "caps-v2 Auto, intent",
             &[
-                ("activate_foreground_source_custody", (0, 0, 1)),
                 ("activate_media_session", (2, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 // The claim's one transaction carries the ask (D3c); its

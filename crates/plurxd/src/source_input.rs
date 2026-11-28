@@ -25,10 +25,18 @@ pub(crate) struct SourceSeekBootstrap(Arc<SourceSeekBootstrapState>);
 struct SourceSeekBootstrapState {
     bytes: u64,
     verified: std::sync::atomic::AtomicBool,
+    refused_read: std::sync::atomic::AtomicBool,
 }
 impl SourceSeekBootstrap {
+    #[cfg(test)]
     pub(crate) fn is_verified(&self) -> bool {
         self.0.verified.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub(crate) fn refused_read(&self) -> bool {
+        self.0
+            .refused_read
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && !self.0.verified.load(std::sync::atomic::Ordering::SeqCst)
     }
     pub(crate) fn verified_landing(&self) {
         self.0
@@ -237,10 +245,8 @@ impl SourceInputRangeReader {
     }
 }
 struct InputState {
-    // Drop the original capability before its exact ledger guard.
     source: std::sync::Mutex<Option<crate::fragment_index_cluster::SourceFence>>,
     custody: std::sync::Mutex<Option<SourceCustody>>,
-    _background_holder: Option<crate::background_jobs::SourceHolder>,
     observer: Option<SourceObserver>,
     purpose_budget: Option<Arc<dyn SourceInputByteBudget>>,
     background_budget: Option<Arc<dyn SourceInputByteBudget>>,
@@ -387,7 +393,6 @@ impl SourceInput {
         }
         let state = Arc::new(InputState {
             source: std::sync::Mutex::new(Some(source)),
-            _background_holder: None,
             custody: std::sync::Mutex::new(Some(custody)),
             observer: Some(observer),
             purpose_budget,
@@ -456,7 +461,6 @@ impl SourceInput {
         observer.mediate_reads();
         let state = Arc::new(InputState {
             source: std::sync::Mutex::new(Some(source)),
-            _background_holder: None,
             custody: std::sync::Mutex::new(Some(custody)),
             observer: Some(observer),
             purpose_budget: None,
@@ -497,56 +501,11 @@ impl SourceInput {
         let (input, file, _) = tests::input(bytes, SOURCE_HTTP_CHUNK, None).await;
         (input, file)
     }
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) async fn completion_read_fixture(
-        file: &Arc<std::fs::File>,
-        owner: &Arc<crate::background_jobs::SourceReadBudget>,
-    ) -> (
-        Self,
-        tokio::sync::oneshot::Receiver<()>,
-        Arc<tests::ReadGate>,
-    ) {
-        let source = crate::fragment_index_cluster::SourceFence::clone_current_held(file)
-            .expect("fixture source");
-        let holder = owner.source_holder().expect("registered physical source");
-        let (reached, parked) = tokio::sync::oneshot::channel();
-        let gate = Arc::new(tests::ReadGate::new(reached));
-        let len = file.metadata().expect("source metadata").len();
-        let state = Arc::new(InputState {
-            source: std::sync::Mutex::new(Some(source)),
-            custody: std::sync::Mutex::new(None),
-            _background_holder: holder,
-            observer: None,
-            purpose_budget: None,
-            background_budget: Some(Arc::new(tests::UnlimitedBudget::default())),
-            pause: None,
-            budget: tokio::sync::Mutex::new(ByteBudget::default()),
-            close: tokio_util::sync::CancellationToken::new(),
-            read_slot: Arc::new(tokio::sync::Semaphore::new(1)),
-            len,
-            mime: "application/octet-stream",
-            window_bytes: std::sync::atomic::AtomicUsize::new(SOURCE_WINDOW_MAX),
-            source_bytes: std::sync::atomic::AtomicU64::new(0),
-            cache_hits: std::sync::atomic::AtomicU64::new(0),
-            read_failed: std::sync::atomic::AtomicBool::new(false),
-            physical_read_failed: std::sync::atomic::AtomicBool::new(false),
-            cached_bytes: std::sync::atomic::AtomicUsize::new(0),
-            read_gate: Some(Arc::clone(&gate)),
-            read_ceiling: std::sync::atomic::AtomicU64::new(u64::MAX),
-            seek_bootstrap: std::sync::OnceLock::new(),
-        });
-        (
-            Self::launch(state).await.expect("real input bridge"),
-            parked,
-            gate,
-        )
-    }
     pub(crate) async fn open_background_held(
         source: crate::fragment_index_cluster::SourceFence,
         mime: &'static str,
         budget: Arc<crate::background_jobs::SourceReadBudget>,
     ) -> Result<Self, String> {
-        let holder = budget.source_holder()?;
         if !source.unchanged().await {
             return Err("held source changed before input bridge".into());
         }
@@ -555,7 +514,6 @@ impl SourceInput {
             .len();
         let state = Arc::new(InputState {
             source: std::sync::Mutex::new(Some(source)),
-            _background_holder: holder,
             custody: std::sync::Mutex::new(None),
             observer: None,
             purpose_budget: None,
@@ -680,6 +638,7 @@ impl SourceInput {
         let state = Arc::new(SourceSeekBootstrapState {
             bytes,
             verified: std::sync::atomic::AtomicBool::new(false),
+            refused_read: std::sync::atomic::AtomicBool::new(false),
         });
         self.state
             .seek_bootstrap
@@ -1006,11 +965,11 @@ async fn read_source(
     state
         .cached_bytes
         .store(0, std::sync::atomic::Ordering::SeqCst);
-    let seek_ceiling = state
+    let seek_bootstrap = state
         .seek_bootstrap
         .get()
-        .filter(|bootstrap| !bootstrap.verified.load(std::sync::atomic::Ordering::SeqCst))
-        .map_or(u64::MAX, |bootstrap| bootstrap.bytes);
+        .filter(|bootstrap| !bootstrap.verified.load(std::sync::atomic::Ordering::SeqCst));
+    let seek_ceiling = seek_bootstrap.map_or(u64::MAX, |bootstrap| bootstrap.bytes);
     let wanted = remaining
         .min(state.len.saturating_sub(offset))
         .min(state.window_bytes.load(std::sync::atomic::Ordering::SeqCst) as u64)
@@ -1022,6 +981,12 @@ async fn read_source(
                 .saturating_sub(budget.operation_used),
         );
     if wanted == 0 {
+        if let Some(bootstrap) = seek_bootstrap.filter(|limit| budget.operation_used >= limit.bytes)
+        {
+            bootstrap
+                .refused_read
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         return Err(std::io::Error::other(
             "source census byte ceiling exhausted",
         ));

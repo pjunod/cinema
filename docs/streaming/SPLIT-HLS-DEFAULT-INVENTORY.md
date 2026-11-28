@@ -1,6 +1,7 @@
 # Split HLS as the default — inventory, client matrix and baseline method
 
-**Status:** open — S1 of P62 (metrics, first copy-HLS baseline) built; S2–S8 not started ·
+**Status:** open — S1 of P62 (metrics, first copy-HLS baseline) merged; S2
+([contract](SPLIT-HLS-RENDITION-CONTRACT.md)) built; S3 merged; S4 and S5 in verification; S6–S8 pending ·
 **Owner:** Claude Opus 5.5 · **Effort:** `E-5F2C2E9EA4` ·
 **Written:** 2026-11-26 against `main` @ `8724851ba`
 
@@ -90,11 +91,11 @@ play a split presentation.
 
 | Surface | Producer today | Split candidate |
 |---|---|---|
-| VOD copy | Indexed fMP4 copy, muxed or P49 | S3 |
-| VOD transcode, processed DV windows | Encoded fMP4, muxed | S4 |
-| Rolling copy | `copyseg` fMP4, or legacy ffmpeg HLS on takeover | S5 |
-| Rolling transcode | ffmpeg HLS MPEG-TS | S5 (fMP4 where split) |
-| Rolling recovery, reopen, takeover | Splits disabled | S5 |
+| VOD copy | Verified split indexed fMP4, with muxed fallback | S3 |
+| VOD transcode, processed DV windows | Verified split encoded fMP4, with muxed fallback | S4 |
+| Rolling copy | `copyseg` fMP4 or FFmpeg HLS. Eligible split uses the same source windows for video and audio | S5 |
+| Rolling transcode | FFmpeg HLS with paired fMP4 renditions when proved. Muxed remains available on refusal | S5 |
+| Rolling recovery, reopen, takeover | Sealed layout and child IDs survive routed takeover. A new sequence epoch distinguishes regenerated objects | S5 |
 | Live TV | ffmpeg HLS, TS or fMP4 | S6 |
 | DVR | VOD of the recording | With S3/S4 |
 | Shared playback | Relayed Source sessions, closed grammar | S6 |
@@ -106,16 +107,16 @@ Each slice is one batched pull request into `main`.
 | # | Slice | Acceptance |
 |---|---|---|
 | S1 | Metrics and muxed baselines (§5), this document | Baseline half of the capacity criterion; the matrix |
-| S2 | One rendition contract and a caps v2 split capability; media-pool protocol bump; all masters generated from it | Contract, identity |
-| S3 | VOD copy split by default: audio copied or projected when decodable, AAC otherwise; lifts the 2–3 limit; atomic group publication; muxed admission fallback before exposure | Capacity, identity |
+| S2 | One rendition contract and one writer for every split master; caps v2 token `hls-split-av-v1` with `split_audio: false` as the muxed opt-out; one split eligibility predicate; protocol 13: a split copy offer names its audio-free video ([contract](SPLIT-HLS-RENDITION-CONTRACT.md)) | Contract, identity |
+| S3 | VOD copy split by default: audio copied or projected when decodable, AAC otherwise; AC-3/E-AC-3 init facts; audio cuts on the packet nearest each video boundary (moved from S2); lifts the 2–3 limit; atomic group publication; muxed admission fallback before exposure | Capacity, identity |
 | S4 | VOD transcode and processed DV/HDR windows on the contract | Contract |
 | S5 | Rolling copy and transcode, recovery, reopen, takeover, cross-node relay; seek and reopen onto the native splice | Identity, recovery |
 | S6 | Live TV, sharing and Jellyfin | Matrix |
 | S7 | Apple, Android, web native Safari and Linux clients; diagnostics name the audio rendition | Player matrix |
 | S8 | Qualification on physical devices, failure paths, rolling upgrade, capacity against S1, then the default | All |
 
-S2 and S3 start after P49's pull request #1888 lands, because it changes the
-split video key.
+S2 and S3 started after P49's pull request #1888 landed (2026-11-27), because
+it changed the split video key.
 
 ## 5. How the baseline is measured
 
@@ -177,5 +178,6 @@ measured yet, because the lab host lacks the pinned media runtime.
 The bytes are equal. The split costs about 2.6× the requests, because its AAC
 segments are about 2 s against copy video segments of up to 6 s, and it adds
 an encoder per soundtrack. S2's contract should align audio segment
-boundaries with the video plan. S3's audio copy or projection removes the
-encoders. Both claims are checked against this reading.
+boundaries with the video plan; it is a producer change, so S3 carries it with
+the audio copy or projection that removes the encoders. Both claims are checked
+against this reading.

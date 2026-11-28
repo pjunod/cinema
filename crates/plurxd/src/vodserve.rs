@@ -553,6 +553,7 @@ pub struct ReopenFacts {
 /// subtitle master without pretending it is a live transcode session.
 #[derive(Debug, Clone)]
 pub struct VodHlsFacts {
+    pub(crate) vod_copy_layout: Option<crate::transcode::VodCopyLayout>,
     pub file: MediaFile,
     pub audio_index: Option<i64>,
     pub aac: bool,
@@ -576,6 +577,7 @@ pub(crate) struct ResponseOwner {
     /// Frozen parent shape; a response-only scalar hint cannot stand in for
     /// a continuous family's independently owned child playlist.
     scalar_playlist: bool,
+    encoded_split_only: bool,
     retained_output: Option<Arc<retained::RetainedVodArtifact>>,
     lifecycle: Arc<Mutex<()>>,
     incarnation: Arc<()>,
@@ -971,8 +973,11 @@ pub struct VodDeliveryInfo {
 /// this request.
 #[derive(Debug)]
 pub struct VodStart {
+    pub(super) incarnation: Arc<()>,
     pub session_id: String,
     pub duration_ms: i64,
+    pub(crate) split: bool,
+    pub(crate) vod_copy_layout: Option<crate::transcode::VodCopyLayout>,
 }
 
 /// Actual init-verified media and exact catalog provenance for one parent.
@@ -982,6 +987,9 @@ pub(crate) struct VerifiedContinuousFamily {
     pub family: plurx_core::transcode::VodPresentationFamily,
     pub video_budgets: Vec<plurx_core::transcode::VodRenditionBandwidth>,
     pub audio_budget: Option<plurx_core::transcode::VodRenditionBandwidth>,
+    /// The source stream behind the shared soundtrack, for its NAME,
+    /// LANGUAGE and stable rendition id.
+    pub audio_source: Option<plurx_core::transcode::split_master::SplitAudioSource>,
     pub candidates: HashMap<String, plurx_core::playback::candidate::CandidateId>,
 }
 
@@ -1308,6 +1316,7 @@ impl VodServingAdmission {
 pub(crate) struct VodReleaseFence<'a> {
     transition: Arc<tokio::sync::Mutex<()>>,
     released: &'a AtomicBool,
+    deadline: Option<Instant>,
     attachment_owner: Option<&'a StdMutex<Option<ResponseOwner>>>,
 }
 
@@ -1316,8 +1325,14 @@ impl<'a> VodReleaseFence<'a> {
         Self {
             transition,
             released,
+            deadline: None,
             attachment_owner: None,
         }
+    }
+
+    pub(crate) fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 
     /// First-preparation cleanup is armed with registry commit, before any
@@ -1386,6 +1401,7 @@ pub struct SegmentReady {
     pub delivery: Arc<crate::meter::Meter>,
     pub(crate) retained_lease: Option<Arc<retained::RetainedVodArtifact>>,
     pub(crate) cache_pin: Option<crate::playback_cache::CachePin>,
+    pub(crate) projection_scratch: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 // split: begin vod-reader
@@ -1455,6 +1471,9 @@ struct Shared {
     pool: WaitPool,
     /// Node-wide un-admitted materialized bytes — `prodsched`'s working set.
     working_set: AtomicU64,
+    /// One foreground pressure sweep at a time; ordinary production never waits for it.
+    working_set_reclaim: Arc<Mutex<()>>,
+    working_set_requests: StdMutex<HashMap<String, u64>>,
     /// Private media, never ordinary playback pressure, until physical cleanup.
     preparation_media: AtomicU64,
     preparation_storage: preparation_storage::StorageRegistry,
@@ -1762,6 +1781,8 @@ pub(crate) use vod_serve_create::AdmittedSourceVodRendition;
 pub(crate) use vod_serve_create::ReservedSourceVodRendition;
 #[path = "vod/serve/delivery.rs"]
 mod vod_serve_delivery;
+#[path = "vod/serve/encoded_split.rs"]
+mod vod_serve_encoded_split;
 #[path = "vod/serve/end.rs"]
 mod vod_serve_end;
 #[path = "vod/serve/serve.rs"]
