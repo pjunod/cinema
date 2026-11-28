@@ -31,10 +31,11 @@ COMMANDS = {
 }
 LEGACY_JOB_SHA256 = '438b7d51e99d364e7f7ba1c2ea287d1872b9f18d2b0732d1e9eba04a7071f793'
 WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa8722194f3'
-# Reviewed Main ff74993e3 web inventory and requested-lane producer. The
-# full shared-workflow and original-execution checks still bind receipt reuse.
+# Reviewed Main ff74993e3 requested-lane producer. The full shared-workflow
+# and original-execution checks still bind receipt reuse.
 CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
-MAKEFILE_SHA256 = '1d14c5e0154a310699dfad422cc04f1d3c0070df9237ec59cda47b3855b43ec1'
+# This inventory requires the unified AI subtitles tests in web-unit-check.
+MAKEFILE_SHA256 = '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
