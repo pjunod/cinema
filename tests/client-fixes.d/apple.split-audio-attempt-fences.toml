@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.split-audio-attempt-fences"
+commits = ["cef8ddf0de4da24901794c85b5dc9f6c75654c04"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "attemptStillCurrent(attempt, fence: .audioReopenAfterControl)"
+test = "clients/apple/Tests/AttemptScopesTests.swift"
+test_anchor = "func testEveryMigratedFenceRefusesAContinuationFromThePreviousTitle()"
