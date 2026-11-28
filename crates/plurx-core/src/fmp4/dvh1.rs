@@ -47,18 +47,27 @@ pub(super) fn capture(
 }
 
 pub(super) fn complete(init: &mut Init, opening: &[Vec<u8>]) -> Result<bool, Fmp4Error> {
+    complete_with_depth(init, opening, false).map(|(completed, _)| completed)
+}
+
+/// Return separately whether array completeness and coded depth changed.
+pub(super) fn complete_with_depth(
+    init: &mut Init,
+    opening: &[Vec<u8>],
+    repair_depth: bool,
+) -> Result<(bool, bool), Fmp4Error> {
     if opening.is_empty() {
-        return Ok(false);
+        return Ok((false, false));
     }
     let Some(location) = locate_hvcc(&init.bytes)? else {
-        return Ok(false);
+        return Ok((false, false));
     };
     if !is_dvh1(&init.bytes, &location) {
-        return Ok(false);
+        return Ok((false, false));
     }
     let record = &init.bytes[location.payload.clone()];
     if hvcc_parameter_set_arrays_complete(record)? {
-        return Ok(false);
+        return Ok((false, false));
     }
     // Validate every array and collect offsets before the first write.
     let mut offsets = Vec::new();
@@ -95,7 +104,7 @@ pub(super) fn complete(init: &mut Init, opening: &[Vec<u8>]) -> Result<bool, Fmp
             .any(|nal| hevc_nal_type(nal) == Some(kind))
     }) {
         // Empty hvcC follows the existing missing-array promotion path.
-        return Ok(false);
+        return Ok((false, false));
     }
     let opening = canonical(opening.iter().cloned());
     if canonical(configured) != opening
@@ -108,7 +117,8 @@ pub(super) fn complete(init: &mut Init, opening: &[Vec<u8>]) -> Result<bool, Fmp
     // A Main 10 source may carry the default 8-bit fields in its hvcC.
     // Promote them only when every SPS in the identical configured/opening
     // tuple independently declares 10-bit 4:2:0, as in the Air P5 capture.
-    let repair_depth = record[1] & 0x1f == 2
+    let repair_depth = repair_depth
+        && record[1] & 0x1f == 2
         && record[16] & 3 == 1
         && record[17] & 7 == 0
         && record[18] & 7 == 0
@@ -123,7 +133,7 @@ pub(super) fn complete(init: &mut Init, opening: &[Vec<u8>]) -> Result<bool, Fmp
         init.bytes[location.payload.start + 17] |= 2;
         init.bytes[location.payload.start + 18] |= 2;
     }
-    Ok(true)
+    Ok((true, repair_depth))
 }
 
 /// Prove that removing in-band definitions from this rolling fragment loses

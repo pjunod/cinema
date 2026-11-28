@@ -50,19 +50,45 @@ fn dvh1_main10_depth_repair_requires_matching_opening_sps() {
 
     let original = init.clone();
     let mut inputs = PromotionInputs::from_fragment(&opening, &init);
+    let legacy = serde_json::to_value(&inputs).expect("legacy promotion inputs");
+    assert!(legacy.get("repair_dvh1_depth").is_none());
+    let mut legacy_init = original.clone();
+    assert!(promote_from(&mut legacy_init, &inputs).expect("legacy completeness repair"));
+    assert_eq!(legacy_init.bytes[at + 17..at + 19], [0xf8, 0xf8]);
+
+    inputs.prove_dvh1_depth_repair(&init).expect("matching Main 10 proof");
+    assert!(inputs.repair_dvh1_depth);
+    let stored = serde_json::to_value(&inputs).expect("store proof");
+    let restored: PromotionInputs = serde_json::from_value(stored).expect("reload proof");
     let mut expected = init.bytes.clone();
     for offset in dvh1_array_offsets(&init) {
         expected[offset] |= 0x80;
     }
     expected[at + 17] = 0xfa;
     expected[at + 18] = 0xfa;
-    assert!(promote_from(&mut init, &inputs).expect("matching M4 Air repair"));
+    assert!(promote_from(&mut init, &restored).expect("matching M4 Air repair"));
     assert_eq!(init.bytes, expected);
+    assert_ne!(
+        copy_video_init_contract_sha256(&legacy_init).expect("legacy init contract"),
+        copy_video_init_contract_sha256(&init).expect("repaired init contract"),
+    );
     assert!(!promote_from(&mut init, &inputs).expect("idempotent repair"));
+
+    let mut already_main10 = original.clone();
+    already_main10.bytes[at + 17..at + 19].copy_from_slice(&[0xfa, 0xfa]);
+    let mut healthy_inputs = PromotionInputs::from_fragment(&opening, &already_main10);
+    healthy_inputs
+        .prove_dvh1_depth_repair(&already_main10)
+        .expect("already valid Main 10 proof");
+    assert!(!healthy_inputs.repair_dvh1_depth);
+    assert!(promote_from(&mut already_main10, &healthy_inputs).expect("completeness only"));
+    assert_eq!(already_main10.bytes, init.bytes);
 
     let mut unchanged = original.clone();
     inputs.dvh1_parameter_sets[1][2] ^= 1;
     assert!(promote_from(&mut unchanged, &inputs).is_err());
+    assert!(inputs.prove_dvh1_depth_repair(&original).is_err());
+    assert!(!inputs.repair_dvh1_depth);
     assert_eq!(unchanged.bytes, original.bytes);
 }
 
@@ -274,11 +300,20 @@ fn captured_dvh1_completeness_preserves_dolby_vision_and_publishes() {
         .expect("valid DV test fixture operation")
         .expect("valid DV test fixture operation");
     assert_eq!(dovi.profile, 5);
-    let inputs = PromotionInputs::from_fragment(&fragments[0], &original);
+    let mut inputs = PromotionInputs::from_fragment(&fragments[0], &original);
     assert_eq!(inputs.dvh1_parameter_sets.len(), 3);
+    inputs
+        .prove_dvh1_depth_repair(&original)
+        .expect("prove depth from the capture");
     let mut init = original.clone();
     promote_from(&mut init, &inputs).expect("valid DV test fixture operation");
     validate_hevc_decoder_configuration(&init).expect("valid DV test fixture operation");
+    if inputs.repair_dvh1_depth {
+        assert_eq!(
+            copy_video_sample_entry_facts(&init).expect("repaired copy facts").bit_depth,
+            10
+        );
+    }
     assert_eq!(
         dolby_vision_record(&init).expect("valid DV test fixture operation"),
         Some(dovi)
