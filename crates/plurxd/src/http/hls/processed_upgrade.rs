@@ -40,6 +40,167 @@ const FIRST_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(1
 /// ever reports a frame for.
 const MAX_INTENTS: usize = 512;
 
+/// The signed START body for a worker that advertises owner-side upgrades.
+/// The extra context is dispatch-only and never becomes a durable route recipe.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoteUpgradeStart<T = RemoteStartRequest> {
+    pub(crate) start: T,
+    pub(crate) upgrade: RemoteUpgrade,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoteUpgrade {
+    accepted_query: Option<crate::media_pool::QualityCatalogRequest>,
+    hdr10_intent: bool,
+    auto_policy: bool,
+    network: Option<RemoteUpgradeNetwork>,
+    link_starvation: Option<(i64, i64)>,
+    incumbent_receipt: Option<String>,
+}
+
+/// Private, inbound-only lookup context. The owner derives the actual
+/// credential generation from its user row; the signed proof prevents
+/// silently moving the lookup to a replacement credential.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteUpgradeNetwork {
+    client_class: String,
+    network_fingerprint: String,
+    generation_proof: [u8; 32],
+}
+
+fn generation_proof(generation: &plurx_core::domain::CredentialGeneration) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(generation.as_str().as_bytes()).into()
+}
+
+impl RemoteUpgrade {
+    pub(super) fn from_ingress(
+        request: &crate::transcode::SessionRequest,
+        hdr10_intent: bool,
+        auto_policy: bool,
+        network: Option<&crate::telemetry::NetworkIdentity>,
+        prior: Option<&plurx_core::domain::NetworkPrior>,
+        incumbent_receipt: Option<&str>,
+    ) -> Option<Self> {
+        let accepted_query = request
+            .accepted_processed_ask
+            .as_ref()
+            .and_then(|ask| ask.catalog_query.clone());
+        if request.candidate_context.is_none() && accepted_query.is_none() {
+            return None;
+        }
+        let network = match network {
+            Some(network) => Some(RemoteUpgradeNetwork {
+                client_class: network.client_class.clone(),
+                network_fingerprint: network.network_fingerprint.clone(),
+                generation_proof: generation_proof(network.credential_generation.as_ref()?),
+            }),
+            None => None,
+        };
+        Some(Self {
+            accepted_query,
+            hdr10_intent,
+            auto_policy,
+            network,
+            link_starvation: prior
+                .and_then(|prior| prior.link_worst_rung_height.zip(prior.link_starved_at_ms)),
+            incumbent_receipt: incumbent_receipt.map(str::to_owned),
+        })
+    }
+
+    pub(in crate::http) fn for_owner(
+        self,
+        start: &RemoteStartRequest,
+        plan: &crate::http::hls::start_plan::StartPlan,
+        user: &plurx_core::domain::User,
+        session_id: &str,
+    ) -> Option<UpgradeIntent> {
+        let source = &plan.snapshot.file;
+        if start.library_channel.is_some()
+            || start.principal.local_user_id() != Some(user.id)
+            || start.request.file_id != source.id
+            || start.source_size != source.size
+            || start.source_mtime != source.mtime
+        {
+            return None;
+        }
+        let mut request = start.request.clone();
+        if let Some(query) = self.accepted_query {
+            // The query describes discovery before normalization of the
+            // ordinary audio/copy route. Retain that provenance.
+            if request.candidate_context.is_some()
+                || query.file_id != source.id
+                || query.source_size != source.size
+                || query.source_mtime != source.mtime
+                || query.presentation != request.presentation
+                || query.validate().is_err()
+            {
+                return None;
+            }
+            let height = super::create::ordinary_rendition_height(Some(source), &request)?;
+            request.accepted_processed_ask =
+                Some(Box::new(crate::transcode::ProcessedUpgradeAsk::accepted(
+                    query.caps.clone(),
+                    height,
+                    super::create::ordinary_delivered_grade(Some(source), &request),
+                    matches!(request.kind, crate::transcode::SessionKind::Copy { .. }),
+                    query,
+                )));
+        }
+        request.processed_ask_target_height()?;
+        let network = match self.network {
+            Some(network) => {
+                let generation = plurx_core::domain::CredentialGeneration::derive(
+                    user.id,
+                    user.created_at,
+                    &user.password_hash,
+                );
+                let prefix = network
+                    .network_fingerprint
+                    .strip_suffix("/24")?
+                    .parse::<std::net::Ipv4Addr>()
+                    .ok()?;
+                if !crate::telemetry::CLIENT_CLASSES.contains(&network.client_class.as_str())
+                    || prefix.octets()[3] != 0
+                    || generation_proof(&generation) != network.generation_proof
+                {
+                    return None;
+                }
+                Some(crate::telemetry::NetworkIdentity {
+                    client_class: network.client_class,
+                    network_fingerprint: network.network_fingerprint,
+                    credential_generation: Some(generation),
+                    user_id: Some(user.id),
+                })
+            }
+            None => None,
+        };
+        Some(UpgradeIntent {
+            user_id: user.id,
+            playback_id: request.playback_id.clone(),
+            session_id: session_id.to_owned(),
+            incarnation_id: start.incarnation_id.clone(),
+            request,
+            hdr10_intent: self.hdr10_intent,
+            auto_policy: self.auto_policy,
+            network,
+            network_prior: self.link_starvation.map(|(height, at)| {
+                plurx_core::domain::NetworkPrior {
+                    link_worst_rung_height: Some(height),
+                    link_starved_at_ms: Some(at),
+                    ..Default::default()
+                }
+            }),
+            incumbent_receipt: self
+                .incumbent_receipt
+                .filter(|value| uuid::Uuid::parse_str(value).is_ok()),
+        })
+    }
+}
+
 /// What the create knew that the upgrade needs, captured once, on the owner.
 #[derive(Clone)]
 pub(in crate::http) struct UpgradeIntent {
@@ -62,6 +223,7 @@ enum Entry {
     Waiting {
         intent: Box<UpgradeIntent>,
         registered: std::time::Instant,
+        remote_owner_epoch: Option<i64>,
     },
     AwaitingQualification(Box<qualification::AwaitingQualification>),
     Skipped {
@@ -158,6 +320,37 @@ static NEXT_CLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 /// Leave an upgrade waiting for `intent.session_id`'s first frame.
 pub(in crate::http) fn register(intent: UpgradeIntent) {
+    register_waiting(intent, None);
+}
+
+/// Bind a worker-created intent to the route that actually published on
+/// that worker. A finite handoff can reach this watcher before the client
+/// gets the response, but only the owner's accepted rendering exchange can
+/// take this entry.
+pub(in crate::http) fn register_confirmed_remote(
+    pending: &mut Option<UpgradeIntent>,
+    route: &MediaSessionRoute,
+    owner: &str,
+) {
+    if pending.as_ref().is_some_and(|intent| {
+        route.session_id == intent.session_id
+            && route.incarnation_id == intent.incarnation_id
+            && route.playback_id == intent.playback_id
+            && route.principal.local_user_id() == Some(intent.user_id)
+            && route.owner_node_id == owner
+            && route.owner_epoch == 1
+            && route.state == "active"
+            && route.publication_ready_at_ms
+                != plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED
+            && route.lease_expires_at_ms > unix_ms()
+    }) {
+        if let Some(intent) = pending.take() {
+            register_waiting(intent, Some(route.owner_epoch));
+        }
+    }
+}
+
+fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
     let now = std::time::Instant::now();
     let mut entries = lock();
     entries.retain(|_, entry| match entry {
@@ -168,6 +361,9 @@ pub(in crate::http) fn register(intent: UpgradeIntent) {
         }
         Entry::Running { .. } => true,
     });
+    if remote_owner_epoch.is_some() && entries.contains_key(&intent.session_id) {
+        return;
+    }
     if entries.len() >= MAX_INTENTS {
         tracing::warn!(target: "plurxd::http::hls",
             session = %crate::transcode::session_log_id(&intent.session_id),
@@ -182,6 +378,7 @@ pub(in crate::http) fn register(intent: UpgradeIntent) {
         Entry::Waiting {
             intent: Box::new(intent),
             registered: now,
+            remote_owner_epoch,
         },
     );
 }
@@ -221,10 +418,16 @@ fn take_waiting(
     incarnation_id: Option<&str>,
 ) -> Option<(Box<UpgradeIntent>, UpgradeRun)> {
     let mut entries = lock();
-    let Some(Entry::Waiting { intent, registered }) = entries.get(session_id) else {
+    let Some(Entry::Waiting {
+        intent,
+        registered,
+        remote_owner_epoch,
+    }) = entries.get(session_id)
+    else {
         return None;
     };
     if intent.user_id != user_id
+        || remote_owner_epoch.is_some() && incarnation_id.is_none()
         || incarnation_id.is_some_and(|incarnation| incarnation != intent.incarnation_id)
     {
         return None;
@@ -233,7 +436,12 @@ fn take_waiting(
         entries.remove(session_id);
         return None;
     }
-    let Some(Entry::Waiting { intent, .. }) = entries.remove(session_id) else {
+    let Some(Entry::Waiting {
+        intent,
+        remote_owner_epoch,
+        ..
+    }) = entries.remove(session_id)
+    else {
         return None;
     };
     let claim = NEXT_CLAIM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -255,7 +463,7 @@ fn take_waiting(
             claim,
             cancelled,
             presented_at: std::time::Instant::now(),
-            expected_owner_epoch: None,
+            expected_owner_epoch: remote_owner_epoch,
         },
     ))
 }
@@ -316,6 +524,7 @@ impl UpgradeRun {
                 Entry::Waiting {
                     intent,
                     registered: std::time::Instant::now(),
+                    remote_owner_epoch: self.expected_owner_epoch,
                 },
             );
         }
@@ -477,7 +686,10 @@ pub(in crate::http) fn hold_while_reconstruction_busy(
     incarnation_id: &str,
 ) -> bool {
     let mut entries = lock();
-    let Some(Entry::Waiting { intent, registered }) = entries.get_mut(session_id) else {
+    let Some(Entry::Waiting {
+        intent, registered, ..
+    }) = entries.get_mut(session_id)
+    else {
         return false;
     };
     if intent.user_id != user_id || intent.incarnation_id != incarnation_id || intent.hdr10_intent {
@@ -631,18 +843,33 @@ pub(in crate::http) fn projected_processed_candidate(
     let ordinary = intent.request.candidate_context.as_ref()?;
     let source_height = source.height.filter(|height| *height > 0)?;
     let height = source_height.min(i64::from(ordinary.selected_candidate.target_height)) & !1;
-    intent
-        .request
-        .quality_catalog
-        .as_deref()?
-        .candidates
-        .iter()
-        .find(|entry| {
-            entry.node_id == state.node_id
-                && entry.candidate.processed_dv
-                && i64::from(entry.candidate.target_height) == height
-        })
-        .map(|entry| entry.candidate.clone())
+    if let Some(catalog) = intent.request.quality_catalog.as_deref() {
+        return catalog
+            .candidates
+            .iter()
+            .find(|entry| {
+                entry.node_id == state.node_id
+                    && entry.candidate.processed_dv
+                    && i64::from(entry.candidate.target_height) == height
+            })
+            .map(|entry| entry.candidate.clone());
+    }
+    // The remote START wire carries the ordinary catalog context, not the
+    // ingress fan-out result. The same worker-local hints supplied its
+    // processed descriptions to that fan-out.
+    let snapshot = ordinary.planning_snapshot.as_deref()?;
+    let query = ordinary.catalog_query.as_ref()?;
+    if snapshot.file.id != source.id
+        || snapshot.file.size != source.size
+        || snapshot.file.mtime != source.mtime
+    {
+        return None;
+    }
+    state
+        .transcode
+        .processed_quality_descriptions(snapshot, query)
+        .into_iter()
+        .find(|candidate| candidate.processed_dv && i64::from(candidate.target_height) == height)
 }
 
 /// How far ahead of the viewer a processed upgrade's successor may begin.

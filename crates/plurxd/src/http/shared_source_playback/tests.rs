@@ -3408,6 +3408,64 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
         fixture.reference.item_id.as_str(),
         fixture.reference.file_id.as_str()
     );
+    if matches!(mode, SourceFixtureMode::NativeEncoded) {
+        // Order a real singleton heartbeat between the native resource's
+        // bound renewal guard and its SQL proposal. The old proposal must
+        // refuse and the same request must still return its actual master.
+        let (bound, propose, refused) =
+            plurx_core::store::HiqliteAuthStore::validation_pause_source_renewal(
+                decoded.incarnation_id(),
+            );
+        recipe["resource"] = json!("master.m3u8?subtitle=0");
+        let request = actual_resource_request(
+            address,
+            true,
+            &url,
+            fixture.headers.clone(),
+            serde_json::to_vec(&recipe).expect("heartbeat collision request"),
+        );
+        let collision = async {
+            let bound = bound.await.expect("actual renewal clock bound");
+            // The guard allows heartbeats committed while a write is in
+            // flight. Cross its exact upper bound before writing a heartbeat.
+            let bound = bound.saturating_add(
+                plurx_core::cluster::timing::membership::SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS,
+            );
+            let remaining = bound
+                .saturating_add(1)
+                .saturating_sub(crate::state::clock_ms());
+            tokio::time::sleep(Duration::from_millis(remaining.max(0) as u64)).await;
+            fixture
+                .state
+                .cluster
+                .test_membership()
+                .validation_force_heartbeat()
+                .await
+                .expect("commit real same-member heartbeat");
+            propose.send(()).expect("release the guarded proposal");
+            refused.await.expect("original bound SQL refuses");
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(25), async {
+            tokio::join!(request, collision)
+        })
+        .await
+        .expect("membership collision and resource fit their existing deadline");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "fresh same-owner renewal"
+        );
+        assert_eq!(
+            response.headers()["cinemashare-resource"],
+            "master.m3u8?subtitle=0"
+        );
+        let playlist = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("real master bytes");
+        assert!(std::str::from_utf8(&playlist)
+            .expect("real master text")
+            .contains("subs/1/index.m3u8"));
+    }
     // An HDR or Dolby Vision session opens on the master even without a
     // selected subtitle: only the master can say VIDEO-RANGE and
     // SUPPLEMENTAL-CODECS.
@@ -3615,6 +3673,50 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
                     serde_json::to_vec(&recipe).expect("native request"),
                 )
                 .await;
+                if response.status() != StatusCode::OK {
+                    let status = response.status();
+                    let body = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        axum::body::to_bytes(response.into_body(), 128 * 1024),
+                    )
+                    .await;
+                    let body = match body {
+                        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                        Ok(Err(error)) => format!("native failure body read failed: {error}"),
+                        Err(_) => "native failure body exceeded the 2s diagnostic bound".to_owned(),
+                    };
+                    let retained = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        fixture
+                            .state
+                            .transcode
+                            .hls_session_status(&decoded.response().session_id),
+                    )
+                    .await;
+                    let retained = match retained {
+                        Ok(value) => {
+                            serde_json::to_value(value).expect("retained native HLS diagnostic")
+                        }
+                        Err(_) => json!({"diagnostic_timeout":"retained_status"}),
+                    };
+                    let task = fixture_start_diagnostic(
+                        &fixture.state,
+                        &fixture.headers,
+                        &fixture.request,
+                        fixture.reference.item_id.as_str(),
+                        fixture.reference.file_id.as_str(),
+                    );
+                    let members = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        fixture.state.cluster.source_members().observe(),
+                    )
+                    .await;
+                    panic!(
+                        "actual native Source resource {resource} h2={h2} refused: {status}; body={}; retained={retained}; task={task}; current_member_floor={:?}",
+                        body,
+                        members.as_ref().map(|value| value.as_ref().map(|observation| observation.is_some())),
+                    );
+                }
                 assert_eq!(response.status(), StatusCode::OK, "native {resource}");
                 assert_eq!(response.headers()["cinemashare-resource"], resource);
                 let mime = response.headers()["content-type"]
@@ -3864,15 +3966,60 @@ async fn actual_vtt_writer_end(
         ))
         .expect("request");
     *request.headers_mut() = fixture.headers.clone();
-    let send = tokio::spawn(async move { sender.send_request(request).await });
+    let mut send = tokio::spawn(async move { sender.send_request(request).await });
     let connection = captured.await.expect("actual accepted VTT connection");
-    tokio::time::timeout(Duration::from_secs(10), async {
+    // Keep the same marker and deadline, but observe the real request instead
+    // of treating every failed response/transport as an unobserved DATA wait.
+    let marker_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut received: Option<hyper::Response<hyper::body::Incoming>> = None;
+    let mut send_completed = false;
+    let marker = tokio::time::timeout_at(marker_deadline, async {
         while !probe.blocked.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
+            tokio::select! {
+                result = &mut send, if !send_completed => {
+                    send_completed = true;
+                    let response = match result {
+                        Ok(Ok(response)) => response,
+                        Ok(Err(error)) => panic!(
+                            "actual VTT request failed before DATA: {error}; task={}; actor_settlement={:?}; connection_closed={}",
+                            fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed(),
+                        ),
+                        Err(error) => panic!(
+                            "actual VTT request task failed before DATA: {error}; task={}; actor_settlement={:?}",
+                            fixture_task_diagnostic(entry), owned.actor.settlement_status(),
+                        ),
+                    };
+                    if response.status() != StatusCode::OK {
+                        let status = response.status();
+                        eprintln!("actual VTT refused before DATA: {status}; task={}", fixture_task_diagnostic(entry));
+                        let body = tokio::time::timeout_at(
+                            marker_deadline,
+                            axum::body::to_bytes(axum::body::Body::new(response.into_body()), 128 * 1024),
+                        ).await;
+                        let body = match body {
+                            Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                            Ok(Err(error)) => format!("body read failed: {error}"),
+                            Err(_) => "body did not finish within the original DATA deadline".to_owned(),
+                        };
+                        panic!(
+                            "actual VTT refused before DATA: {status}; body={body}; task={}; actor_settlement={:?}; connection_closed={}",
+                            fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed(),
+                        );
+                    }
+                    // Retain the actual successful incoming body just as the
+                    // JoinHandle retained its response before diagnostics.
+                    received = Some(response);
+                }
+                () = tokio::task::yield_now() => {}
+            }
         }
-    })
-    .await
-    .expect("actual VTT DATA at blocked accepted writer");
+    }).await;
+    assert!(
+        marker.is_ok(),
+        "actual VTT DATA at blocked accepted writer timed out; response_status={:?}; send_completed={send_completed}; send_finished={}; task={}; actor_settlement={:?}; connection_closed={}; writer_dropped={}",
+        received.as_ref().map(|response| response.status()), send.is_finished(),
+        fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed(), probe.dropped.load(Ordering::SeqCst),
+    );
     assert!(probe.queued_start.load(Ordering::SeqCst));
     assert!(!probe.dropped.load(Ordering::SeqCst));
     assert!(!connection.closed().is_closed());
@@ -3934,8 +4081,11 @@ async fn actual_vtt_writer_end(
         receipt["incarnation_id"],
         owned.assignment.binding().incarnation_id().to_string()
     );
-    send.abort();
-    let _ = send.await;
+    if !send_completed {
+        send.abort();
+        let _ = send.await;
+    }
+    drop(received);
     driver.abort();
     let _ = driver.await;
     let _ = stop.send(());
@@ -6121,40 +6271,44 @@ async fn actual_source_budgeted_start() {
         "local fall-through preserves the ingress clock"
     );
     // Past the viewer's whole window (2 s plus the re-post grace) the
-    // entry is still retained in pure preparation on its own budget. After
-    // this viewer window, release it into the real queue and rejoin only
-    // once its actual owned index child is held after spawn.
+    // same entry is still retained in pure preparation on its own budget.
     tokio::time::sleep_until(tokio::time::Instant::from_std(
         began + Duration::from_millis(4_600),
     ))
     .await;
     let held_preparation = preparation.reached().await;
+    let entry = entry_of(abandoned).expect("the original start is still retained");
+    let planned_incarnation = entry
+        .task
+        .stage
+        .lock()
+        .expect("stage")
+        .incarnation()
+        .expect("the original start has a planned incarnation");
+    // The first answer expired before assignment, so its driver could not
+    // register ingress custody. Repost without an answer clock so the real
+    // driver can register once preparation releases and the factory can run.
+    let mut admission = tokio::spawn(post(body(abandoned), None));
     let viewer_elapsed_before_release = began.elapsed();
     let preparation_released_at = Instant::now();
     held_preparation.release();
     // Free capacity before the actual queue's five-second limit. The next
     // observation is the real owned index child, with permit/fence/authority.
     drop(hold);
-    let entry = entry_of(abandoned).expect("the abandoned start's retained entry");
-    // The first POST answered while pure preparation was held, before any
-    // assignment or ingress registration. Observe this same entry's actual
-    // assignment before rejoining: the factory must see the rejoin driver's
-    // durable ingress custody before it may spawn a source-reading child.
-    let assignment = super::ingress::assigned(
-        &fixture.state,
-        &entry,
-        preparation_released_at + crate::seam_hooks::ASYNC_PAUSE_BOUND,
-    )
-    .await
-    .expect("the retained owner assigns on its preparation budget");
-    // Drive the original clocked rejoin while observing the actual child.
-    // Waiting for the child first would wait for custody that this very POST
-    // has not registered yet. Its original 300 ms answer clock is unchanged.
-    let (held_index, (status, _, bytes)) =
-        tokio::join!(index_pause.reached(), post(body(abandoned), Some(300)));
+    let held_index = tokio::select! {
+        held = index_pause.reached() => held,
+        answer = &mut admission => {
+            let (status, _, bytes) = answer.expect("admission caller joined");
+            panic!(
+                "the admission repost answered before the cold index spawned: {status} {}",
+                String::from_utf8_lossy(&bytes),
+            );
+        }
+    };
     let index_after_preparation_release = preparation_released_at.elapsed();
     // Rejoin while the actual owned index child is held, rather than
     // inferring a live cold-index operation from a planned incarnation.
+    let (status, _, bytes) = post(body(abandoned), Some(300)).await;
     assert_eq!(
         (status, typed(&bytes[..])),
         (
@@ -6164,14 +6318,15 @@ async fn actual_source_budgeted_start() {
         "the viewer's window does not end owned preparation: {}; viewer_elapsed={viewer_elapsed_before_release:?}, index_after_preparation_release={index_after_preparation_release:?}",
         String::from_utf8_lossy(&bytes)
     );
-    let incarnation = entry
-        .task
-        .stage
-        .lock()
-        .expect("stage")
-        .incarnation()
-        .expect("the entry owns its claim");
-    assert_eq!(incarnation, assignment.binding().incarnation_id());
+    assert!(std::sync::Arc::ptr_eq(
+        &entry,
+        &entry_of(abandoned).expect("the abandoned start's entry")
+    ));
+    let incarnation = ingress::actual_assignment(&entry)
+        .expect("the entry owns its assignment")
+        .binding()
+        .incarnation_id();
+    assert_eq!(incarnation, planned_incarnation);
     // Deliver End while this exact owned index child is held after spawn.
     // Its stage cannot complete or its queue expire before End ownership.
     // Releasing the existing seam lets the real index persist and settle.
@@ -6201,13 +6356,13 @@ async fn actual_source_budgeted_start() {
             bytes
         }
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while entry.ending.lock().expect("End").is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the End is owned");
+    let (status, _, bytes) = tokio::time::timeout(Duration::from_secs(5), admission)
+        .await
+        .expect("End retires the admitted Start waiter")
+        .expect("admission caller joined");
+    assert!(entry.ending.lock().expect("End").is_some());
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(typed(&bytes), "sharing_start_unavailable");
     assert!(
         held_index.is_held(),
         "owned index hold expired before End observation"

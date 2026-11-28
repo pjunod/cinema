@@ -84,25 +84,34 @@ The restarted process had no entry for it, so every End was refused as
 retryable and the binding never released (observed on a Source owner,
 2026-11-27, request `4f1f2061`).
 
-**Rule.** A superseded boot marker proves that boot's writers are gone. It
-is recorded as supersession, never as a closure receipt. A node's heartbeat
-replaces its `sharing_ingress_boot_v1:` marker in the same write that
-publishes the new one, and one data directory admits one process. So a live,
-non-removed member whose latest heartbeat names another boot has no writer
-left on the old one.
+**Rule.** A live, non-removed member's fresh heartbeat can prove that an
+older ingress registry boot is gone. The heartbeat replaces its
+`sharing_ingress_boot_v1:` marker in the same write, and one data directory
+admits one daemon. Record this evidence as supersession, with a receipt
+domain distinct from an actual driver close.
 
-`crates/plurxd/src/http/shared_source_superseded.rs` settles such an
-incarnation from durable rows only. That happens on its End, and from a
-reconciliation loop for incarnations no receiver asks about. The steps:
+Media children have a separate lifetime contract. The Linux and Windows
+launchers bind child lifetime to the daemon. On other platforms an
+unreleased assignment needs the exact persisted direct-play response,
+which identifies delivery without a media writer. A missing or ended media
+route leaves writer custody unresolved. Some writers start before route
+activation, and the terminal row alone cannot attest to their shutdown.
+
+`crates/plurxd/src/http/shared_source_superseded.rs` settles eligible
+incarnations on End or from the owner reconciliation loop.
+
 1. Seal the ledger.
-2. Close every slot whose ingress driver is still alive with its actual
-   closure receipt, through the close exchange above.
-3. Close a slot whose own boot is superseded with a supersession record.
-   That record is a hash in its own domain and is CASed on the marker in the
-   same write.
-4. End the media session the dead process owned.
-5. Release through the unchanged guarded SQL, and answer with a settled
-   receipt that replays exactly.
+2. Close live ingress drivers through the close exchange and record their
+   actual closure receipts.
+3. Record supersession for a slot whose old boot is gone. The Store checks
+   the fresh replacement marker in the same compare-and-swap write.
+4. End the exact media route once its writer lifetime is accounted for.
+5. Release through the guarded Store write. A dispatched End returns the
+   same confirmation on replay across owner boots for receipts originating
+   with this implementation.
+
+Cleanup Status verifies the known lineage and reports the durable state. It
+does not settle custody.
 
 **What stays fail-closed.**
 - A slot whose node still publishes the slot's boot, or that has stopped
