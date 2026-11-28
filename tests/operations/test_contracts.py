@@ -5260,6 +5260,13 @@ assert.equal(context.ACT_TIMER, null);
                         self.assertRegex(workflow, r"(?m)^on:\n  workflow_dispatch:\n    inputs:\n")
                         self.assertNotRegex(workflow, r"(?m)^  (push|pull_request|pull_request_target|schedule|workflow_call):")
                         self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [f"${{{{ {main_only} }}}}"])
+                    elif profile.get("trust") == "content":
+                        # An unconditional production route still needs
+                        # CI Fleet's reviewed content policy and the main ref.
+                        self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
+                        self.assertRegex(workflow, r"(?m)^on:\n  workflow_dispatch:\n\njobs:\n")
+                        self.assertNotRegex(workflow, r"(?m)^  (push|pull_request|pull_request_target|schedule|workflow_call):")
+                        self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [f"${{{{ {main_only} }}}}"])
                     else:
                         self.assertNotIn("trust", profile)
                         self.assertRegex(workflow, r"(?m)^on:\n  workflow_dispatch:\n\njobs:\n")
