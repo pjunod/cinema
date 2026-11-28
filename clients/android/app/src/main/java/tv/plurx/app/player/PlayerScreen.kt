@@ -1520,6 +1520,7 @@ private fun PlayerContent(
     // else happened to recompose — in practice the 0.0 s of the wait's start.
     var waitRunwayMs by remember(controller) { mutableLongStateOf(0L) }
     LaunchedEffect(controller) {
+        controller.resumeAISubtitles(onSubtitleChanged)
         while (true) {
             if (pendingMs == null) positionMs = controller.realPosition()
             waitRunwayMs = (controller.player.bufferedPosition - controller.player.currentPosition)

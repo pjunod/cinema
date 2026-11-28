@@ -155,6 +155,7 @@ async fn ai_intent_pins_the_route_and_viewer_release_is_scoped_to_its_playback()
         position_ms: 0,
         issued_at_ms: 20_000,
         producer_id: None,
+        stored_track_id: None,
     };
     let reserved = store
         .ai_subtitle_intent(
@@ -3256,4 +3257,149 @@ async fn non_admin_translation_range_is_claimable_only_when_ai_subtitles_who_is_
         matches!(claimed, ClaimOutcome::Claimed { .. }),
         "{claimed:?}"
     );
+}
+
+#[tokio::test]
+async fn audio_and_text_starts_share_the_same_atomic_viewer_limit() {
+    use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
+
+    let (_dir, store, conn) = fixture();
+    conn.execute(
+        "UPDATE settings SET value=json_set(value,'$.who','everyone') WHERE key='subtitles.ai.v1'",
+        [],
+    )
+    .expect("enable viewer work");
+    let audio = |language: &str| {
+        let mut request = create(1_000);
+        request.user_id = 2;
+        let TranslationAction::Create {
+            spoken_language,
+            finish,
+            ..
+        } = &mut request.action
+        else {
+            unreachable!();
+        };
+        *spoken_language = language.into();
+        *finish = true;
+        request
+    };
+    let first = store
+        .mutate_subtitle_translation(audio("de"))
+        .await
+        .expect("first audio");
+    assert_eq!(first["outcome"], "accepted", "{first}");
+    let text = EnqueueJob {
+        id: uuid::Uuid::new_v4().to_string(),
+        payload: JobPayload::SubtitleTextTranslateArtifact {
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 20,
+            subtitle_index: 0,
+            input_sha256: "a".repeat(64),
+            source_language: "de".into(),
+            target_language: "en".into(),
+            engine_sha256: "e".repeat(64),
+            model_id: "opus-mt-mul-en".into(),
+            model_sha256: "b".repeat(64),
+            adapter_contract: "candle-marian-0.11-v1".into(),
+            target_node_id: "worker".into(),
+            admin_user_id: 2,
+        },
+        dedupe_key: "text-mixed-cap".into(),
+        priority: 1,
+        not_before_ms: 1_000,
+        now_ms: 1_000,
+        request: JobRequest {
+            scope: "subtitle-text-user:2".into(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            request_digest: "d".repeat(64),
+            consumer_kind: "subtitle_text_translation".into(),
+            consumer_ref: "mixed-cap".into(),
+            target_node_id: Some("worker".into()),
+            deadline_ms: Some(11_000),
+            retain_identity: false,
+        },
+    };
+    let (text, audio_result) = tokio::join!(
+        store.enqueue_job(text),
+        store.mutate_subtitle_translation(audio("fr"))
+    );
+    let text = text.expect("text mutation");
+    let audio_result = audio_result.expect("audio mutation");
+    match text {
+        EnqueueOutcome::Accepted { .. } => {
+            assert_eq!(audio_result["outcome"], "demand_quota", "{audio_result}")
+        }
+        EnqueueOutcome::UserQuota => {
+            assert_eq!(audio_result["outcome"], "accepted", "{audio_result}")
+        }
+        other => panic!("unexpected admission {other:?}"),
+    }
+    assert_eq!(
+        store
+            .ai_subtitle_active_work(2, None, 1_000)
+            .await
+            .expect("active count"),
+        2
+    );
+    let joined = store
+        .mutate_subtitle_translation(audio("de"))
+        .await
+        .expect("join at capacity");
+    assert_eq!(joined["outcome"], "accepted", "{joined}");
+    assert_eq!(joined["operation_id"], first["operation_id"]);
+}
+
+#[tokio::test]
+async fn ahead_of_time_admission_reserves_four_finish_slots_for_playback() {
+    let (_dir, store, conn) = fixture();
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('true')) WHERE key='subtitles.ai.v1'", [])
+        .expect("enable ahead of time");
+    let scheduled = |number: i64| {
+        let mut request = create(1_000);
+        request.user_id = 0;
+        let TranslationAction::Create {
+            finish,
+            audio_index,
+            playback_id,
+            ..
+        } = &mut request.action
+        else {
+            unreachable!();
+        };
+        *finish = true;
+        *audio_index = number;
+        playback_id.clear();
+        request
+    };
+    for index in 0..12 {
+        let accepted = store
+            .mutate_subtitle_translation(scheduled(index))
+            .await
+            .expect("schedule");
+        assert_eq!(accepted["outcome"], "accepted", "{accepted}");
+    }
+    let scheduled_full = store
+        .mutate_subtitle_translation(scheduled(12))
+        .await
+        .expect("scheduled quota");
+    assert_eq!(
+        scheduled_full["outcome"], "demand_quota",
+        "{scheduled_full}"
+    );
+
+    for index in 12..16 {
+        let mut viewer = scheduled(index);
+        viewer.user_id = 1;
+        let TranslationAction::Create { playback_id, .. } = &mut viewer.action else {
+            unreachable!();
+        };
+        *playback_id = uuid::Uuid::new_v4().to_string();
+        let accepted = store
+            .mutate_subtitle_translation(viewer)
+            .await
+            .expect("reserved finish slot");
+        assert_eq!(accepted["outcome"], "accepted", "{accepted}");
+    }
 }

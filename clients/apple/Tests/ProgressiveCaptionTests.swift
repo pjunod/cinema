@@ -86,7 +86,7 @@ private final class CaptionFixture: @unchecked Sendable {
         if path == operationPath + "/cues" {
             let from = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "from_ms" })?.value.flatMap(Int.init) ?? 0
-            let cues: [[String: Any]] = !completeOperation && state == "working" && from < 67000
+            let cues: [[String: Any]] = (state == "working" || state == "complete") && from < 67000
                 ? [["start_ms": invalidCue ? -1 : 64000, "end_ms": 67000, "text": "A literal <caption> & source clock"]] : []
             var window: [String: Any] = ["state": state, "track_id": trackID,
                 "ready_from_ms": completeOperation ? 0 : 60000, "ready_to_ms": completeOperation ? 120000 : 90000,
@@ -207,7 +207,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         await configure()
         let visible = expectation(description: "validated partial cue")
         owner.$window.compactMap { $0 }.filter { $0.cues.count == 1 }.prefix(1).sink { _ in visible.fulfill() }.store(in: &subscriptions)
-        XCTAssertTrue(owner.requestAI { _, _ in })
+        XCTAssertTrue(owner.requestAI { _, _ in false })
         await fulfillment(of: [visible], timeout: 2)
         let window = try XCTUnwrap(owner.window), cue = try XCTUnwrap(window.cues.first)
         XCTAssertEqual(CaptionRenderWindow.itemInterval(cue, baseMs: window.baseMs, offsetMs: 0), 4000..<7000)
@@ -230,7 +230,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         var position = 65000, base = 60000
         var rate = 1.0, paused = false
         await configure(now: { (position, base, rate, paused) })
-        XCTAssertTrue(owner.requestAI { _, _ in })
+        XCTAssertTrue(owner.requestAI { _, _ in false })
         try await eventually { self.owner.window?.cues.count == 1 }
         let create = try body(XCTUnwrap(fixture.captured.first { $0.httpMethod == "POST" }))
         let playback = try XCTUnwrap(create["playback_id"] as? String)
@@ -254,7 +254,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         let held = expectation(description: "old viewer update held")
         CaptionFixtureProtocol.holdRequest = (method: "PUT", path: "/api/v1/ai-subtitles/operations/\(fixture.operation)/viewer")
         CaptionFixtureProtocol.onHeld = { held.fulfill() }
-        XCTAssertTrue(owner.requestAI { _, _ in })
+        XCTAssertTrue(owner.requestAI { _, _ in false })
         await fulfillment(of: [held], timeout: 2)
         let first = try body(XCTUnwrap(fixture.captured.first { $0.httpMethod == "PUT" }))
         var showedOldCue = false
@@ -275,7 +275,7 @@ final class ProgressiveCaptionTests: XCTestCase {
 
     func testRetirementThenRestartCreatesANewViewer() async throws {
         await configure()
-        XCTAssertTrue(owner.requestAI { _, _ in })
+        XCTAssertTrue(owner.requestAI { _, _ in false })
         try await eventually { self.owner.window?.cues.count == 1 }
         await owner.retireAndDrain()
         let create = try body(XCTUnwrap(fixture.captured.first { $0.httpMethod == "POST" }))
@@ -283,7 +283,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         let playback = try XCTUnwrap(create["playback_id"] as? String)
         XCTAssertEqual(release.url?.query, "playback_id=" + playback)
         await configure()
-        XCTAssertTrue(owner.requestAI { _, _ in })
+        XCTAssertTrue(owner.requestAI { _, _ in false })
         try await eventually { self.owner.window?.cues.count == 1 }
         let replacement = try body(XCTUnwrap(fixture.captured.last { $0.httpMethod == "POST" }))
         XCTAssertNotEqual(replacement["playback_id"] as? String, playback)
@@ -332,7 +332,7 @@ final class ProgressiveCaptionTests: XCTestCase {
     }
     func testUnifiedRequestUsesExplicitRouteAndLanguageWithServerOwnedModel() async throws {
         await configure()
-        XCTAssertTrue(owner.requestAI(route: "audio", language: "de") { _, _ in })
+        XCTAssertTrue(owner.requestAI(route: "audio", language: "de") { _, _ in true })
         try await eventually { self.owner.window?.cues.count == 1 }
         let request = try XCTUnwrap(fixture.captured.first { $0.httpMethod == "POST" })
         let input = try body(request)
@@ -361,21 +361,21 @@ final class ProgressiveCaptionTests: XCTestCase {
     func testCueWindowCanExceedTheOptionsByteBudget() async throws {
         fixture.largeCueWindow = true
         await configure()
-        XCTAssertTrue(owner.requestAI { _, _ in })
+        XCTAssertTrue(owner.requestAI { _, _ in false })
         try await eventually { self.owner.window?.cues.count == 96 }
     }
 
     func testOutOfBoundsCueNeverPublishesText() async throws {
         fixture.invalidCue = true
         await configure()
-        XCTAssertTrue(owner.requestAI { _, _ in })
+        XCTAssertTrue(owner.requestAI { _, _ in false })
         try await eventually { self.owner.coverageStatus == "Coverage ahead: 25 seconds." }
         XCTAssertTrue(owner.window?.cues.isEmpty == true)
     }
 
     func testDeselectRevokesPresentationAndViewerBeforeSeek() async throws {
         await configure()
-        XCTAssertTrue(owner.requestAI { _, _ in })
+        XCTAssertTrue(owner.requestAI { _, _ in false })
         try await eventually { self.owner.window?.cues.count == 1 }
         owner.deselect()
         owner.mediaChanged(seek: true)
@@ -423,18 +423,22 @@ final class ProgressiveCaptionTests: XCTestCase {
         await fulfillment(of: [rejected], timeout: 2)
         XCTAssertNil(owner.aiOptions)
     }
-    func testTextRouteHandsOffStableStoredTrack() async throws {
+    func testTextRouteKeepsCuesUntilTheStoredTrackAttaches() async throws {
         fixture.offeredRoute = "text"
         fixture.completeOperation = true
         await configure()
-        let completed = expectation(description: "durable text translation result")
+        var attempts = 0
         XCTAssertTrue(owner.requestAI { id, index in
             XCTAssertEqual(id, self.fixture.asset)
             XCTAssertNil(index)
-            completed.fulfill()
+            attempts += 1
+            return attempts == 2
         })
-        await fulfillment(of: [completed], timeout: 2)
-        XCTAssertEqual(owner.aiRoute, "text")
+        try await eventually { attempts == 1 }
+        XCTAssertTrue(owner.selected)
+        XCTAssertEqual(owner.window?.cues.first?.text, "A literal <caption> & source clock")
+        try await eventually { !self.owner.selected }
+        XCTAssertEqual(attempts, 2)
         XCTAssertTrue(fixture.captured.contains { $0.url?.path.hasSuffix("/cues") == true })
     }
 
@@ -447,6 +451,7 @@ final class ProgressiveCaptionTests: XCTestCase {
             XCTAssertEqual(id, self.fixture.asset)
             XCTAssertEqual(index, 100005)
             completed.fulfill()
+            return true
         })
         await fulfillment(of: [completed], timeout: 2)
         await owner.retireAndDrain()
@@ -497,7 +502,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         let held = expectation(description: "start receipt held")
         CaptionFixtureProtocol.holdRequest = (method: "POST", path: "/api/v1/files/7/ai-subtitles")
         CaptionFixtureProtocol.onHeld = { held.fulfill() }
-        XCTAssertTrue(owner.requestAI { _, _ in XCTFail("Superseded work cannot select a track") })
+        XCTAssertTrue(owner.requestAI { _, _ in XCTFail("Superseded work cannot select a track"); return false })
         await fulfillment(of: [held], timeout: 2)
         let create = try body(XCTUnwrap(fixture.captured.first { $0.httpMethod == "POST" }))
         owner.deselect()
@@ -707,7 +712,7 @@ final class ProgressiveCaptionTests: XCTestCase {
 
     func testViewerAccessLossClearsPresentation() async throws {
         await configure()
-        XCTAssertTrue(owner.requestAI { _, _ in XCTFail("An unauthorized viewer cannot select a track") })
+        XCTAssertTrue(owner.requestAI { _, _ in XCTFail("An unauthorized viewer cannot select a track"); return false })
         try await eventually { self.owner.window?.cues.count == 1 }
         CaptionFixtureProtocol.statusOverrides = ["/cues": 403]
         try await eventually { !self.owner.selected }
@@ -717,7 +722,7 @@ final class ProgressiveCaptionTests: XCTestCase {
     func testStoppedOperationEndsPresentationAndReleasesViewer() async throws {
         fixture.terminalState = "stopped"
         await configure()
-        XCTAssertTrue(owner.requestAI { _, _ in XCTFail("A stopped operation cannot select a track") })
+        XCTAssertTrue(owner.requestAI { _, _ in XCTFail("A stopped operation cannot select a track"); return false })
         try await eventually { !self.owner.selected && self.fixture.captured.contains { $0.httpMethod == "DELETE" } }
         XCTAssertNil(owner.window)
         XCTAssertEqual(owner.status, "AI subtitles stopped.")

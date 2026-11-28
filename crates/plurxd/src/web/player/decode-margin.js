@@ -435,6 +435,7 @@ function beginPlaybackMediaAttachment(p,{sourceVideo=false}={}){
   // this player, whatever its route, ends it.
   if(p.sharedDirect)releaseSharedDirect(p);
   const token={id:(p._mediaAttachmentOrdinal||0)+1,audioOrdinal:typeof selectedAudioIndex==="function"?selectedAudioIndex(p):p.audio?.[p.curAudio]?.index,captionPositionReady:false,captionPositionApplied:false,
+    nativeSubtitles:(p.subs||[]).filter(track=>track.native===true),
     qualityRange:sourceVideo?p.sourceVideoRange||null:null};
   p._mediaAttachmentOrdinal=token.id;
   if(p.mediaAttachment?.captionReadyCleanup)p.mediaAttachment.captionReadyCleanup();

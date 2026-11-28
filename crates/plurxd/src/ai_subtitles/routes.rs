@@ -96,7 +96,7 @@ pub(crate) async fn start(
         ));
     }
     let fingerprint = digest(&json!({"file_id":file_id,"request":input}))?;
-    let file = file(&state, file_id).await?;
+    let mut file = file(&state, file_id).await?;
     let mut intent = state
         .store
         .ai_subtitle_intent(
@@ -110,7 +110,15 @@ pub(crate) async fn start(
     if intent.is_none() {
         super::may_start(&state, &user).await?;
         let options = settings::read(&state).await?.settings;
-        if options.download_match && input.route == selection::Route::Auto && language.is_none() {
+        if input.quality.is_some() && input.route != selection::Route::Audio {
+            return Err(ApiError::BadRequest(
+                "Choose the audio route to override AI quality".into(),
+            ));
+        }
+        let matched = if options.download_match
+            && input.route == selection::Route::Auto
+            && language.is_none()
+        {
             if selection::existing_english(&file).is_none() {
                 if let Err(error) =
                     crate::http::subtitle_downloads::try_english_match(&state, file.id).await
@@ -122,67 +130,59 @@ pub(crate) async fn start(
                     );
                 }
             }
-            let latest = state
+            file = state
                 .store
                 .get_file(file.id)
                 .await?
                 .filter(|latest| source(latest) == source(&file))
                 .ok_or_else(|| conflict("source_changed", "The media source changed"))?;
-            if let Some(index) = selection::existing_english(&latest) {
-                let track_id = latest
-                    .downloaded_subtitle(index)
-                    .map(|caption| caption.stable_id());
-                return Ok(Json(json!({
-                    "id":input.request_id, "route":"download", "state":"complete",
-                    "ready_from_ms":0, "ready_to_ms":latest.duration_ms, "duration_ms":latest.duration_ms,
-                    "progress":1.0, "reason":null, "track_index":index, "track_id":track_id, "spoken_language":null
-                })));
-            }
-        }
-        if input.quality.is_some() && input.route != selection::Route::Audio {
-            return Err(ApiError::BadRequest(
-                "Choose the audio route to override AI quality".into(),
-            ));
-        }
-        let requested = if language.is_some() {
-            selection::Route::Audio
+            selection::existing_english(&file)
         } else {
-            input.route
+            None
         };
-        let mut chosen = None;
-        let choices = selection::candidates(&file, requested, input.audio_index);
-        let text_ready = options.translate_text
-            && choices
-                .iter()
-                .any(|candidate| candidate.route() == selection::Route::Text)
-            && crate::subtitle_text_translation::workers(&state)
-                .await?
-                .iter()
-                .any(|worker| worker["status"] == "verified");
-        for choice in choices {
-            match choice {
-                selection::Source::Text(track, language) if text_ready => {
-                    if crate::subtitle_text_translation::input_bytes(&state, &file, track.index)
-                        .await
-                        .is_ok()
-                    {
-                        chosen = Some((IntentRoute::Text, track.index, Some(language)));
+        let (route, track_index, language) = if let Some(index) = matched {
+            (IntentRoute::Download, index, None)
+        } else {
+            let requested = if language.is_some() {
+                selection::Route::Audio
+            } else {
+                input.route
+            };
+            let mut chosen = None;
+            let choices = selection::candidates(&file, requested, input.audio_index);
+            let text_ready = options.translate_text
+                && choices
+                    .iter()
+                    .any(|candidate| candidate.route() == selection::Route::Text)
+                && crate::subtitle_text_translation::workers(&state)
+                    .await?
+                    .iter()
+                    .any(|worker| worker["status"] == "verified");
+            for choice in choices {
+                match choice {
+                    selection::Source::Text(track, language) if text_ready => {
+                        if crate::subtitle_text_translation::input_bytes(&state, &file, track.index)
+                            .await
+                            .is_ok()
+                        {
+                            chosen = Some((IntentRoute::Text, track.index, Some(language)));
+                            break;
+                        }
+                    }
+                    selection::Source::Audio(track, _) if options.from_audio => {
+                        chosen = Some((IntentRoute::Audio, track.index, language.clone()));
                         break;
                     }
+                    _ => {}
                 }
-                selection::Source::Audio(track, _) if options.from_audio => {
-                    chosen = Some((IntentRoute::Audio, track.index, language.clone()));
-                    break;
-                }
-                _ => {}
             }
-        }
-        let (route, track_index, language) = chosen.ok_or_else(|| {
-            conflict(
-                "no_capable_node",
-                "No enabled AI subtitle route can use the available tracks",
-            )
-        })?;
+            chosen.ok_or_else(|| {
+                conflict(
+                    "no_capable_node",
+                    "No enabled AI subtitle route can use the available tracks",
+                )
+            })?
+        };
         let speech_profile_id = if route == IntentRoute::Audio {
             let task = if language.as_deref() == Some("en") {
                 SpeechTask::Transcribe
@@ -221,6 +221,9 @@ pub(crate) async fn start(
                         position_ms: input.position_ms.unwrap_or(0),
                         issued_at_ms,
                         producer_id: None,
+                        stored_track_id: matched
+                            .and_then(|index| file.downloaded_subtitle(index))
+                            .map(|caption| caption.stable_id()),
                     },
                 },
             )
@@ -243,6 +246,9 @@ pub(crate) async fn start(
     }
     if intent.producer_id.is_none() {
         let producer_id = match intent.route {
+            IntentRoute::Download => {
+                return Ok(Json(operation(&state, &user, &file, &intent).await?));
+            }
             IntentRoute::Text => {
                 let language = intent
                     .language
@@ -473,13 +479,39 @@ async fn operation(
     file: &MediaFile,
     intent: &Intent,
 ) -> Result<Value, ApiError> {
-    let producer = intent
-        .producer_id
-        .as_deref()
-        .ok_or(ApiError::NotFound("AI subtitle operation"))?;
+    let producer = || {
+        intent
+            .producer_id
+            .as_deref()
+            .ok_or(ApiError::NotFound("AI subtitle operation"))
+    };
     let (status, track, duration, progress, reason, language) = match intent.route {
+        IntentRoute::Download => {
+            let track = if let Some(id) = &intent.stored_track_id {
+                stored_track(file, id)
+            } else {
+                file.subtitle_streams
+                    .iter()
+                    .find(|track| track.index == intent.track_index)
+                    .filter(|track| file.downloaded_subtitle(track.index).is_none())
+                    .map(|track| track.index)
+            };
+            let (status, reason) = if track.is_some() {
+                ("complete", Value::Null)
+            } else {
+                ("stopped", json!("track_deleted"))
+            };
+            (
+                status,
+                track,
+                file.duration_ms.unwrap_or_default(),
+                0.0,
+                reason,
+                None,
+            )
+        }
         IntentRoute::Audio => {
-            let row = audio_operation(state, user, producer).await?;
+            let row = audio_operation(state, user, producer()?).await?;
             let track = row["asset_id"]
                 .as_str()
                 .and_then(|asset| stored_track(file, asset));
@@ -515,7 +547,7 @@ async fn operation(
             let row = crate::subtitle_text_translation::api::job(
                 AuthUser(user.clone()),
                 State(state.clone()),
-                Path(producer.to_owned()),
+                Path(producer()?.to_owned()),
             )
             .await?
             .0;
@@ -593,6 +625,76 @@ pub(crate) struct CueQuery {
     to_ms: i64,
 }
 
+async fn published_cues(
+    state: &AppState,
+    user: &User,
+    file: &MediaFile,
+    intent: &Intent,
+    index: i64,
+    from: i64,
+    to: i64,
+) -> Result<Vec<Value>, ApiError> {
+    let Some(caption) = file
+        .downloaded_subtitle(index)
+        .filter(|caption| caption.is_ai())
+    else {
+        return Ok(Vec::new());
+    };
+    let offset = super::timing::offset_for_track(state, file, index).await?;
+    let original_from = (from - offset).max(0);
+    let original_to = to - offset;
+    if original_to <= original_from {
+        return Ok(Vec::new());
+    }
+    let mut cues: Vec<_> = if let Some(asset) = caption
+        .transcription
+        .as_ref()
+        .and_then(|origin| origin.progressive_asset_id.as_deref())
+    {
+        let producer = intent
+            .producer_id
+            .as_deref()
+            .ok_or(ApiError::NotFound("audio subtitle operation"))?;
+        let row = audio_operation(state, user, producer).await?;
+        let (cues, _) = crate::subtitle_translation::api::ai_cue_window(
+            state,
+            user.id,
+            asset,
+            row["profile"]["core_ms"].as_i64().unwrap_or(0),
+            original_from,
+            original_to,
+        )
+        .await?;
+        cues.into_iter()
+            .map(|cue| (cue.start_ms, cue.end_ms, cue.text))
+            .collect()
+    } else if caption.vtt.trim() == "WEBVTT" {
+        return Ok(Vec::new());
+    } else {
+        crate::subtitle_text_translation::text::parse(caption.vtt.as_bytes())
+            .map_err(|error| ApiError::Internal(error.into()))?
+            .into_iter()
+            .filter(|cue| cue.start_ms < original_to && cue.end_ms > original_from)
+            .map(|cue| (cue.start_ms, cue.end_ms, cue.text))
+            .collect()
+    };
+    let visible = cues.drain(..).filter_map(|(start, end, text)| {
+        let start = (start + offset).max(0);
+        let end = (end + offset).min(14_400_000);
+        (start < to && end > from && end > start)
+            .then(|| json!({"start_ms":start,"end_ms":end,"text":text}))
+    });
+    // Leave space for the envelope within the native clients' response limit.
+    let mut total = 0;
+    Ok(visible
+        .take(1024)
+        .take_while(|cue| {
+            total += cue.to_string().len() + 1;
+            total <= 240 * 1024
+        })
+        .collect())
+}
+
 pub(crate) async fn cues(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -607,19 +709,28 @@ pub(crate) async fn cues(
     }
     let (intent, file) = resolved_intent(&state, &user, id).await?;
     let summary = operation(&state, &user, &file, &intent).await?;
-    let producer = intent
-        .producer_id
-        .as_deref()
-        .ok_or(ApiError::NotFound("AI subtitle operation"))?;
     let (cues, coverage): (Vec<Value>, Option<(i64, i64)>) = if summary["state"] == "complete" {
+        let cues = match summary["track_index"].as_i64() {
+            Some(index) if intent.route != IntentRoute::Download => {
+                published_cues(&state, &user, &file, &intent, index, from, to).await?
+            }
+            _ => Vec::new(),
+        };
         (
-            Vec::new(),
+            cues,
             Some((0, summary["duration_ms"].as_i64().unwrap_or(0))),
         )
     } else {
+        let producer = || {
+            intent
+                .producer_id
+                .as_deref()
+                .ok_or(ApiError::NotFound("AI subtitle operation"))
+        };
         match intent.route {
+            IntentRoute::Download => (Vec::new(), None),
             IntentRoute::Audio => {
-                let row = audio_operation(&state, &user, producer).await?;
+                let row = audio_operation(&state, &user, producer()?).await?;
                 if let Some(asset) = row["asset_id"].as_str() {
                     let (cues, coverage) = crate::subtitle_translation::api::ai_cue_window(
                         &state,
@@ -638,7 +749,7 @@ pub(crate) async fn cues(
             IntentRoute::Text => {
                 let job = state
                     .store
-                    .background_job(producer)
+                    .background_job(producer()?)
                     .await?
                     .ok_or(ApiError::NotFound("text subtitle operation"))?;
                 let cues = state

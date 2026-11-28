@@ -1595,3 +1595,76 @@ async fn non_admin_create_needs_who_everyone_and_is_bounded_to_two_active_operat
         assert_ne!(error.code(), Some("ai_subtitles_admins_only"), "{error:?}");
     }
 }
+
+#[tokio::test]
+async fn ai_download_match_replays_the_exact_receipt_and_stable_track() {
+    use crate::ai_subtitles::routes;
+    use plurx_core::domain::DownloadedSubtitle;
+
+    let f = fixture().await;
+    for (id, language) in [(11, "fr"), (22, "en")] {
+        assert!(f
+            .state
+            .store
+            .add_downloaded_subtitle(
+                f.file.id,
+                &DownloadedSubtitle {
+                    source_size: f.file.size,
+                    source_mtime: f.file.mtime,
+                    provider_file_id: id,
+                    transcription: None,
+                    text_translation: None,
+                    language: language.into(),
+                    title: language.into(),
+                    hearing_impaired: false,
+                    forced: false,
+                    vtt: "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCaption\n".into(),
+                }
+            )
+            .await
+            .expect("install fixture subtitle"));
+    }
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let input = || {
+        Json(
+            serde_json::from_value(json!({
+                "request_id": request_id, "target": "en", "route": "auto",
+            }))
+            .expect("unified start body"),
+        )
+    };
+    let start = || {
+        routes::start(
+            AuthUser(f.admin.clone()),
+            State(f.state.clone()),
+            Path(f.file.id),
+            input(),
+        )
+    };
+    let (first, second) = tokio::join!(start(), start());
+    let Json(answer) = first.expect("initial start");
+    assert_eq!(second.expect("concurrent replay").0, answer);
+    assert_eq!(answer["route"], "download");
+    assert_eq!(answer["state"], "complete");
+    assert_eq!(answer["track_id"], "provider:22");
+    let id = answer["id"].as_str().expect("operation id").to_owned();
+    assert_eq!(
+        routes::status(
+            AuthUser(f.admin.clone()),
+            State(f.state.clone()),
+            Path(id.clone())
+        )
+        .await
+        .expect("read completed operation")
+        .0,
+        answer
+    );
+    assert!(routes::status(
+        AuthUser(f.other.clone()),
+        State(f.state.clone()),
+        Path(id.clone())
+    )
+    .await
+    .is_err());
+    assert_eq!(start().await.expect("exact replay").0["id"], id);
+}

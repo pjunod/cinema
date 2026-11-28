@@ -1207,6 +1207,49 @@ pub(crate) struct LanguageProbe {
     pub audio_index: i64,
     pub threads: usize,
     pub use_vad: bool,
+    pub playhead_ms: Option<i64>,
+}
+
+#[cfg(unix)]
+fn language_probe_windows(
+    audio_start_ms: i64,
+    duration_ms: i64,
+    playhead_ms: Option<i64>,
+) -> Vec<(i64, i64)> {
+    const WINDOW_MS: i64 = 30_000;
+    let start = audio_start_ms.max(0);
+    let last = (duration_ms - WINDOW_MS).max(start);
+    let later = if last - start < 2 * WINDOW_MS {
+        (start + WINDOW_MS).min(last)
+    } else {
+        start + (last - start) / 2
+    };
+    let tail = if last - start < 3 * WINDOW_MS {
+        (start + 2 * WINDOW_MS).min(last)
+    } else {
+        last
+    };
+    let mut starts = Vec::with_capacity(3);
+    for begin in playhead_ms
+        .map(|position| position.clamp(start, last))
+        .into_iter()
+        .chain([start, later, tail])
+    {
+        if begin < duration_ms
+            && starts
+                .iter()
+                .all(|&prior: &i64| (prior - begin).abs() >= WINDOW_MS / 2)
+        {
+            starts.push(begin);
+        }
+        if starts.len() == 3 {
+            break;
+        }
+    }
+    starts
+        .into_iter()
+        .map(|begin| (begin, (begin + WINDOW_MS).min(duration_ms)))
+        .collect()
 }
 
 #[cfg(unix)]
@@ -1224,6 +1267,7 @@ pub(crate) async fn detect_spoken_language(
         audio_index,
         threads,
         use_vad,
+        playhead_ms,
     } = probe;
     let hint = file
         .audio_streams
@@ -1271,9 +1315,11 @@ pub(crate) async fn detect_spoken_language(
     let invocation =
         crate::subtitle_transcription::engine_invocation(&engine, scratch.path(), cancel).await?;
     let mut best = None;
-    let start = (clock.audio_start_samples / 16).max(0);
-    for begin in (start..clock.duration_ms.min(start.saturating_add(90_000))).step_by(30_000) {
-        let end = (begin + 30_000).min(clock.duration_ms);
+    for (begin, end) in language_probe_windows(
+        clock.audio_start_samples / 16,
+        clock.duration_ms,
+        playhead_ms,
+    ) {
         source.recheck(state, file, cancel).await?;
         phase(fence, SubtitlePhase::Decoding, cancel).await?;
         let decoded = decode_window(
@@ -1322,6 +1368,9 @@ pub(crate) async fn detect_spoken_language(
         }
         crate::subtitle_transcription::managed_artifacts_unchanged(&engine, &model)?;
         source.recheck(state, file, cancel).await?;
+        if vad.is_some() && vad_reports_no_speech(&output.stderr) {
+            continue;
+        }
         if let Some((language, probability)) =
             detected_language(&output.stderr).or_else(|| detected_language(&output.stdout))
         {
@@ -1336,6 +1385,7 @@ pub(crate) async fn detect_spoken_language(
             }
         }
     }
+    source.recheck(state, file, cancel).await?;
     hint.or_else(|| best.map(|(language, _)| language))
         .ok_or_else(|| failure("spoken_language_unknown"))
 }
@@ -1831,6 +1881,27 @@ pub(crate) async fn self_test_translation(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(unix)]
+    #[test]
+    fn language_probe_prioritizes_the_playhead_and_keeps_bounded_fallbacks() {
+        assert_eq!(
+            language_probe_windows(0, 600_000, Some(240_000)),
+            [(240_000, 270_000), (0, 30_000), (285_000, 315_000)]
+        );
+        assert_eq!(
+            language_probe_windows(0, 600_000, Some(1)),
+            [(1, 30_001), (285_000, 315_000), (570_000, 600_000)]
+        );
+        assert_eq!(
+            language_probe_windows(10_000, 35_000, Some(34_999)),
+            [(10_000, 35_000)]
+        );
+        assert_eq!(
+            language_probe_windows(0, 600_000, Some(599_999))[0],
+            (570_000, 600_000)
+        );
+    }
 
     #[test]
     fn inference_budget_counts_pinned_acoustic_blocks_within_registered_window_bounds() {

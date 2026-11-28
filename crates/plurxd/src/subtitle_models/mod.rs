@@ -557,17 +557,26 @@ pub(crate) fn self_test_for(spec: &CatalogModel) -> SelfTest {
     }
 }
 
+/// The VAD companion has no individual self-test receipt. Check its digest
+/// through the same identity-keyed cache used by inference and installation.
+pub(crate) async fn verified_speech_vad(
+    state: &AppState,
+) -> Result<plurx_core::fs_secure::FileIdentity, String> {
+    artifacts::open_model_cancellable(
+        &state.subtitle_models.root,
+        &crate::subtitle_translation::profile::vad_spec(),
+        &state.shutdown,
+    )
+    .await
+    .map(|model| model.identity)
+}
+
 async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
     let now = crate::state::clock_ms();
     let inspected = artifacts::inspect_engine().await;
     let engine = inspected.as_ref().ok();
     let receipts = state.store.subtitle_model_receipts(&state.node_id).await?;
-    let vad_available = artifacts::model_identity(
-        &state.subtitle_models.root,
-        &crate::subtitle_translation::profile::vad_spec(),
-    )
-    .await
-    .is_ok();
+    let vad_available = verified_speech_vad(state).await.is_ok();
     let mut models = Vec::new();
     for spec in &catalog().models {
         let opened = if state.subtitle_models.root.is_absolute() {
@@ -608,9 +617,7 @@ async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
             .iter()
             .any(|progressive| progressive.id == spec.id);
         let verified = verified && (!needs_vad || vad_available);
-        let status = if needs_vad && !vad_available {
-            "missing"
-        } else if opened.is_ok() && !accepted {
+        let status = if opened.is_ok() && (!accepted || (needs_vad && !vad_available)) {
             "unverified_cache"
         } else if failed {
             "verification_failed"
@@ -2947,6 +2954,12 @@ mod tests {
                 .set_permissions(std::fs::Permissions::from_mode(0o400))
                 .expect("model permissions");
         }
+        assert_eq!(
+            verified_speech_vad(&state)
+                .await
+                .expect_err("same-length corrupt VAD"),
+            "artifact_digest_mismatch"
+        );
         refresh_local(&state).await.expect("observe");
         let observed = state
             .subtitle_models

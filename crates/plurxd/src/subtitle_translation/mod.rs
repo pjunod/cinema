@@ -153,7 +153,7 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiEr
         .read()
         .await
         .clone();
-    let vad = artifacts::model_identity(&state.subtitle_models.root, &profile::vad_spec()).await;
+    let vad = crate::subtitle_models::verified_speech_vad(state).await;
     let mut capabilities = Vec::new();
     for selected in profile::profiles() {
         let spec = profile::model_spec_for(&selected)?;

@@ -573,10 +573,24 @@ async fn execute(
     }
     match source {
         JobPayload::SubtitleTranslationPrepare {
-            spoken_language, ..
+            spoken_language,
+            operation_id,
+            operation_epoch,
+            ..
         } => {
             let resolved_language = if spoken_language == "auto" {
                 let spec = profile::model_spec_for(selected)?;
+                let playhead_ms = read(
+                    state,
+                    TranslationQuery::LiveDemands {
+                        operation_id: operation_id.clone(),
+                        operation_epoch: *operation_epoch,
+                    },
+                )
+                .await?
+                .iter()
+                .max_by_key(|demand| number(&demand["expires_at_ms"]))
+                .and_then(|demand| number(&demand["position_ms"]));
                 let detection = runtime::detect_spoken_language(
                     state,
                     &file,
@@ -585,6 +599,7 @@ async fn execute(
                         audio_index,
                         threads: admission.cpu_threads(),
                         use_vad: profile::uses_vad(selected),
+                        playhead_ms,
                     },
                     &spec,
                     fence,

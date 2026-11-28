@@ -89,16 +89,24 @@ pub(crate) async fn put(
     Ok(Json(input))
 }
 
+pub(super) async fn offset_for_track(
+    state: &AppState,
+    file: &MediaFile,
+    index: i64,
+) -> Result<i64, ApiError> {
+    match track_id(file, index) {
+        Some(track) => read(state, &key(file.id, &track)).await,
+        None => Ok(0),
+    }
+}
+
 pub(crate) async fn shifted(
     state: &AppState,
     file: &MediaFile,
     index: i64,
     bytes: Vec<u8>,
 ) -> Result<Vec<u8>, ApiError> {
-    let Some(track) = track_id(file, index) else {
-        return Ok(bytes);
-    };
-    let offset = read(state, &key(file.id, &track)).await?;
+    let offset = offset_for_track(state, file, index).await?;
     if offset == 0 {
         return Ok(bytes);
     }

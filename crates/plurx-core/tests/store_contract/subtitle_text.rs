@@ -394,3 +394,110 @@ async fn non_admin_text_translation_is_claimable_only_when_ai_subtitles_who_is_e
     })
     .await;
 }
+
+#[tokio::test]
+async fn text_recipe_joins_across_nodes_and_publishes_for_the_remaining_viewer() {
+    use plurx_core::{
+        domain::{DownloadedSubtitle, SubtitleTextTranslation},
+        store::background_jobs_transcription::{artifact_key, PublishTranscription},
+    };
+
+    for_each_backend(|store, backend| async move {
+        let (viewer, file_id) = seed_file(&store, "text-shared-recipe").await;
+        let admin = store.create_user("text-shared-admin", "hash", true).await.expect("admin");
+        let file = store.get_file(file_id).await.expect("file lookup").expect("file");
+        store.upsert_file(
+            file.item_id, &file.path.to_string_lossy(), file.size, file.mtime,
+            &plurx_core::domain::ProbeResult { raw_json: Some("{}".into()), ..Default::default() },
+        ).await.expect("source probe");
+        let settings = |who| format!(r#"{{"version":1,"translate_text":true,"from_audio":true,"who":"{who}"}}"#);
+        store.put_setting("subtitles.ai.v1", &settings("everyone")).await.expect("text enabled");
+        let job = |actor, node: &str, index, engine: &str| EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::SubtitleTextTranslateArtifact {
+                file_id, source_size: file.size, source_mtime: file.mtime, subtitle_index: index,
+                input_sha256: "a".repeat(64), source_language: "de".into(), target_language: "en".into(),
+                engine_sha256: engine.repeat(64), model_id: "opus-mt-mul-en".into(),
+                model_sha256: "b".repeat(64), adapter_contract: "candle-marian-0.11-v1".into(),
+                target_node_id: node.into(), admin_user_id: actor,
+            },
+            // Also exercise a pre-upgrade producer with an actor-specific key.
+            dedupe_key: format!("subtitle-text:{actor}:{node}:{index}"),
+            priority: 1,
+            not_before_ms: 1_000,
+            now_ms: 1_000,
+            request: JobRequest {
+                scope: format!("subtitle-text-user:{actor}"), request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "d".repeat(64), consumer_kind: "subtitle_text_translation".into(),
+                consumer_ref: "shared-text-recipe".into(), target_node_id: Some(node.into()),
+                deadline_ms: Some(86_400_000), retain_identity: false,
+            },
+        };
+        let producer = job(viewer, "text-worker-a", 0, "e");
+        let id = producer.id.clone();
+        let source = producer.payload.clone();
+        assert!(matches!(store.enqueue_job(producer).await.expect("first admission"),
+            EnqueueOutcome::Accepted { job_id, .. } if job_id == id), "{backend}");
+
+        let joined = job(admin.id, "text-worker-b", 0, "f");
+        let receipt = joined.request.clone();
+        let (shared, one, two) = tokio::join!(
+            store.enqueue_job(joined),
+            store.enqueue_job(job(viewer, "text-worker-a", 1, "e")),
+            store.enqueue_job(job(viewer, "text-worker-b", 2, "f")),
+        );
+        assert!(matches!(shared.expect("join"), EnqueueOutcome::Accepted { job_id, .. } if job_id == id),
+            "{backend}: same recipe must reuse the first producer");
+        let quota_results = [one.expect("first competing start"), two.expect("second competing start")];
+        assert_eq!(quota_results.iter().filter(|outcome| matches!(outcome, EnqueueOutcome::UserQuota)).count(), 1,
+            "{backend}: {quota_results:?}");
+        assert_eq!(quota_results.iter().filter(|outcome| matches!(outcome, EnqueueOutcome::Accepted { .. })).count(), 1,
+            "{backend}: {quota_results:?}");
+        assert_eq!(store.text_translation_request_receipt(admin.id, &receipt.request_id, &receipt.request_digest)
+            .await.expect("peer receipt").expect("durable peer receipt")["job_id"], id, "{backend}");
+
+        store.put_setting("subtitles.ai.v1", &settings("admins")).await.expect("revoke first actor");
+        let worker_job = store.background_job(&id).await.expect("producer lookup").expect("producer");
+        let claimed = store.claim_artifact_job(ClaimJob {
+            job_id: id.clone(), expected_revision: worker_job.revision, node_id: "text-worker-a".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(), claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::SubtitleTextTranslateArtifact, payload_version: 1, now_ms: 1_100, dispatched_at_ms: 1_100,
+        }).await.expect("claim");
+        let ClaimOutcome::Claimed { job } = claimed else { panic!("{backend}: {claimed:?}"); };
+        let token = job.token.expect("worker token");
+        assert!(store.publish_text_translation_slice(PublishTextSlice {
+            token: token.clone(), source: source.clone(),
+            cues: vec![TextTranslationCue {
+                cue_index: 0, input_sha256: "c".repeat(64), id: "cue".into(),
+                start_ms: 0, end_ms: 1_000, text: "Translated caption".into(),
+            }],
+            now_ms: 1_200,
+        }).await.expect("shared cue publication"), "{backend}");
+        let artifact = artifact_key(&source).expect("exact producer provenance");
+        let final_track = PublishTranscription {
+            token, source: source.clone(), now_ms: 1_250,
+            caption: DownloadedSubtitle {
+                source_size: file.size, source_mtime: file.mtime, provider_file_id: 0,
+                transcription: None, language: "en".into(), title: "English".into(),
+                hearing_impaired: false, forced: false,
+                vtt: "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nTranslated caption\n".into(),
+                text_translation: Some(SubtitleTextTranslation {
+                    artifact_key: artifact.clone(), subtitle_index: 0, input_sha256: "a".repeat(64),
+                    source_language: "de".into(), target_language: "en".into(),
+                    model_id: "opus-mt-mul-en".into(), model_sha256: "b".repeat(64),
+                    adapter_contract: "candle-marian-0.11-v1".into(), engine_sha256: "e".repeat(64),
+                    generated_at_ms: 1_250,
+                }),
+            },
+        };
+        let published = store.publish_transcription_job(final_track.clone()).await.expect("fenced final publication");
+        assert!(matches!(&published, JobPublishOutcome::AlreadyPublished { result_ref, .. } if result_ref == &artifact),
+            "{backend}: {published:?}");
+        assert!(matches!(store.publish_transcription_job(final_track).await.expect("exact publication replay"),
+            JobPublishOutcome::AlreadyPublished { .. }), "{backend}");
+        let tracks = store.get_file(file_id).await.expect("published file").expect("file").downloaded_subtitles;
+        assert_eq!(tracks.len(), 1, "{backend}");
+        assert_eq!(tracks[0].stable_id(), artifact, "{backend}");
+        assert!(store.read_text_translation_cues(source).await.expect("retired staging cues").is_empty(), "{backend}");
+    }).await;
+}

@@ -274,7 +274,8 @@ impl TranslationMutation {
         Ok(())
     }
 }
-const MUTATE: &str = r#"WITH input AS MATERIALIZED(SELECT json($1) body), prior AS MATERIALIZED(
+const MUTATE: &str = concat!(
+    r#"WITH input AS MATERIALIZED(SELECT json($1) body), prior AS MATERIALIZED(
  SELECT body,(SELECT outcome_json FROM subtitle_translation_requests WHERE user_id=json_extract(body,'$.user_id') AND request_id=json_extract(body,'$.request_id')) previous,
  (SELECT body_digest FROM subtitle_translation_requests WHERE user_id=json_extract(body,'$.user_id') AND request_id=json_extract(body,'$.request_id')) previous_digest FROM input),
  selected AS MATERIALIZED(SELECT *,COALESCE(json_extract(body,'$.action.operation_id'),(SELECT id FROM subtitle_translation_operations WHERE recipe_key=json_extract(body,'$.recipe_key')),json_extract(body,'$.allocated_operation_id')) op_id FROM prior),
@@ -293,11 +294,29 @@ const MUTATE: &str = r#"WITH input AS MATERIALIZED(SELECT json($1) body), prior 
  OR (SELECT COALESCE(sum(length(CAST(outcome_json AS BLOB))),0) FROM subtitle_translation_requests WHERE user_id=json_extract(body,'$.user_id'))+2048>=CASE WHEN json_extract(body,'$.action.action') IN ('stop','release','release_viewer') THEN 524288 ELSE 507904 END THEN 'receipt_quota'
  WHEN json_extract(body,'$.action.action') NOT IN ('stop','release','release_viewer') AND (SELECT count(*) FROM subtitle_translation_requests WHERE user_id=json_extract(body,'$.user_id') AND created_at_ms>json_extract(body,'$.now_ms')-60000)>=60 THEN 'rate_limited'
  WHEN json_extract(body,'$.action.action') IN ('create','retry_operation','retry_range','retarget') AND NOT EXISTS(SELECT 1 FROM settings WHERE key='subtitles.ai.v1' AND CASE WHEN json_valid(value) THEN json_extract(value,'$.version')=1 AND json_type(value,'$.from_audio')='true' ELSE 0 END) THEN 'disabled'
+ WHEN json_extract(body,'$.action.action') IN ('create','demand','retry_operation','retry_range')
+ AND (json_type(body,'$.action.finish')='true' OR json_extract(body,'$.action.playback_id')!=''
+   OR json_extract(body,'$.action.action')='demand'
+   OR (json_extract(body,'$.action.action')='retry_operation'
+     AND EXISTS(SELECT 1 FROM subtitle_translation_finish_demands WHERE operation_id=op_id)))
+ AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations WHERE id=op_id AND state='complete')
+ AND EXISTS(SELECT 1 FROM users ai_viewer WHERE ai_viewer.id=json_extract(body,'$.user_id') AND ai_viewer.is_admin=0)
+ AND "#,
+    super::ai_subtitles::active_ai_work!(
+        "json_extract(body,'$.user_id')",
+        "json_extract(body,'$.now_ms')",
+        "op_id",
+        "NULL"
+    ),
+    r#">=2 THEN 'demand_quota'
  WHEN json_extract(body,'$.action.action')='create' AND json_type(body,'$.action.finish')='true'
  AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands WHERE operation_id=op_id)
  AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations WHERE id=op_id AND state='complete')
  AND ((SELECT count(*) FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
        WHERE op.stopped=0 AND op.state NOT IN ('failed','complete'))>=16
+   OR (json_extract(body,'$.user_id')=0 AND
+       (SELECT count(*) FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
+        WHERE finish.requested_by=0 AND op.stopped=0 AND op.state NOT IN ('failed','complete'))>=12)
    OR (json_extract(body,'$.user_id')>0 AND NOT EXISTS(SELECT 1 FROM users WHERE id=json_extract(body,'$.user_id') AND is_admin=1)
        AND (SELECT count(*) FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
        WHERE finish.requested_by=json_extract(body,'$.user_id') AND op.stopped=0 AND op.state NOT IN ('failed','complete'))>=2))
@@ -329,7 +348,8 @@ const MUTATE: &str = r#"WITH input AS MATERIALIZED(SELECT json($1) body), prior 
  WHEN json_extract(body,'$.action.action')='retry_range' AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations op JOIN subtitle_translation_ranges r ON r.operation_id=op.id AND r.operation_epoch=op.operation_epoch WHERE op.id=op_id AND op.state='partial' AND op.stopped=0 AND r.core_index=json_extract(body,'$.action.core_index') AND r.range_revision=json_extract(body,'$.action.expected_range_revision') AND r.state='failed' AND r.retryable=1 AND r.attempts<3 AND r.range_revision<9223372036854775807) THEN 'range_conflict'
  ELSE 'accepted' END outcome FROM selected)
  INSERT INTO subtitle_translation_commands(id,operation,request_json,result_json)
- SELECT json_extract(body,'$.command_id'),'mutate',body,CASE WHEN outcome='replay' THEN previous ELSE json_object('outcome',outcome,'operation_id',op_id,'intent_expires_at_ms',json_extract(body,'$.intent_expires_at_ms'),'server_now_ms',json_extract(body,'$.now_ms')) END FROM classified RETURNING result_json"#;
+ SELECT json_extract(body,'$.command_id'),'mutate',body,CASE WHEN outcome='replay' THEN previous ELSE json_object('outcome',outcome,'operation_id',op_id,'intent_expires_at_ms',json_extract(body,'$.intent_expires_at_ms'),'server_now_ms',json_extract(body,'$.now_ms')) END FROM classified RETURNING result_json"#
+);
 
 #[derive(Deserialize)]
 struct PreparationFacts {

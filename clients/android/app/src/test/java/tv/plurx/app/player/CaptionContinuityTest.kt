@@ -21,6 +21,46 @@ class CaptionContinuityTest {
     private fun refuses(block: () -> Unit) {
         try { block(); fail("Expected continuity refusal") } catch (_: IllegalArgumentException) { }
     }
+    @Test fun pendingUnifiedReceiptSurvivesQualityTransferAndReleasesOnce() = runBlocking {
+        val intent = ProgressiveCaptionIntent()
+        val previous = intent.producer.claim()
+        val releases = mutableListOf<Pair<String, String>>()
+        val request = AISubtitleStart("original-request", target = "en", playback_id = "original-viewer")
+        val selection = AISubtitlePlayback(41, request) { id, playback -> releases += id to playback }
+        intent.ai = selection
+        intent.prepareOwnerTransfer()
+        assertTrue(intent.producer.willTransfer(previous))
+        intent.producer.release(previous)
+        val successor = intent.producer.claim()
+        assertTrue(intent.producer.owns(successor))
+        assertSame(selection, intent.ai)
+        val answer = AISubtitleOperation("original-operation", "working", 0.5, route = "audio")
+        selection.started(answer)
+        assertEquals(answer, intent.ai?.receipt?.await())
+        assertEquals(request, intent.ai?.request)
+        assertTrue(releases.isEmpty())
+        intent.retire()
+        intent.retire()
+        assertEquals(listOf("original-operation" to "original-viewer"), releases)
+    }
+
+    @Test fun retiredUnifiedStartReleasesItsLateReceiptWithoutReplacingNewChoice() {
+        val intent = ProgressiveCaptionIntent()
+        val releases = mutableListOf<Pair<String, String>>()
+        val previous = AISubtitlePlayback(41, AISubtitleStart("first", target = "en", playback_id = "viewer-a")) {
+            id, playback -> releases += id to playback
+        }
+        val current = AISubtitlePlayback(41, AISubtitleStart("second", target = "en", playback_id = "viewer-b")) {
+            _, _ -> fail("New choice released unexpectedly")
+        }
+        intent.ai = previous
+        intent.retireAI()
+        intent.ai = current
+        previous.started(AISubtitleOperation("first-work", "working", 0.0, route = "audio"))
+        assertSame(current, intent.ai)
+        assertEquals(listOf("first-work" to "viewer-a"), releases)
+    }
+
     @Test fun ordinaryClockAdvancePauseRateAndHeartbeatGenerationsPreserveTraversalIdentity() {
         val continuity = continuity()
         continuity.bind(41, 1)

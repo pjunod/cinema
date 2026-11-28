@@ -152,6 +152,45 @@ macro_rules! text_admission {
     AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.ai.v1' AND CASE WHEN json_valid(value) THEN json_extract(value,'$.version')=1 AND json_type(value,'$.translate_text')='true' ELSE 0 END)))"#) };
 }
 
+// Claims and publications authorize the waiter still asking for this work.
+// The producer payload continues to identify its exact local input and engine.
+macro_rules! text_worker_admission {
+    ($payload:literal, $now:literal, $job:literal) => { concat!(r#"
+    EXISTS(SELECT 1 FROM files WHERE id=json_extract("#,$payload,r#",'$.file_id')
+      AND size=json_extract("#,$payload,r#",'$.source_size') AND mtime=json_extract("#,$payload,r#",'$.source_mtime')
+      AND probe_json IS NOT NULL)
+    AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.ai.v1' AND CASE WHEN json_valid(value)
+      THEN json_extract(value,'$.version')=1 AND json_type(value,'$.translate_text')='true' ELSE 0 END)
+    AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id="#,$job,r#"
+      AND w.consumer_kind='subtitle_text_translation' AND w.state='pending'
+      AND (w.deadline_ms IS NULL OR w.deadline_ms>"#,$now,r#")
+      AND ((w.request_scope='subtitle-text-user:0' AND EXISTS(SELECT 1 FROM settings ai_schedule
+        WHERE ai_schedule.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_schedule.value)
+          THEN json_extract(ai_schedule.value,'$.version')=1 AND json_type(ai_schedule.value,'$.ahead_of_time')='true' ELSE 0 END)
+        AND NOT EXISTS(SELECT 1 FROM subtitle_translation_schedule_exclusions skip
+          WHERE skip.file_id=json_extract("#,$payload,r#",'$.file_id')
+            AND skip.source_size=json_extract("#,$payload,r#",'$.source_size')
+            AND skip.source_mtime=json_extract("#,$payload,r#",'$.source_mtime')))
+        OR EXISTS(SELECT 1 FROM users u WHERE u.id=CAST(substr(w.request_scope,20) AS INTEGER)
+          AND w.request_scope='subtitle-text-user:' || u.id
+          AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1'
+            AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1
+              AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))))"#) };
+}
+pub(super) use text_worker_admission;
+
+// Text workers can share a logical request across actors and architectures.
+// Keep the chosen job's full payload for claims, partials and provenance.
+macro_rules! text_recipe {
+    ($payload:literal) => {
+        concat!(
+            "json_remove(",
+            $payload,
+            ",'$.kind','$.admin_user_id','$.target_node_id','$.engine_sha256')"
+        )
+    };
+}
+
 macro_rules! translation_admission {
     ($payload:literal,$now:literal,$job:literal) => { translation_admission!($payload,$now,$job,"0") };
     ($payload:literal,$now:literal,$job:literal,$fence:literal) => {
@@ -455,20 +494,29 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
             WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
               AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS active_job,
-    (SELECT state FROM background_jobs WHERE dedupe_key = json_extract(body, '$.dedupe_key')
-      AND (state IN ('queued','running','cancelling') OR (json_type(body, '$.legacy_key') IS NOT NULL
-        AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
-            WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
-              AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS active_state,
-    (SELECT payload_json FROM background_jobs WHERE dedupe_key = json_extract(body, '$.dedupe_key')
-      AND (state IN ('queued','running','cancelling') OR (json_type(body, '$.legacy_key') IS NOT NULL
-        AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
-            WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
-              AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS active_payload
+      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS keyed_job,
+    (SELECT id FROM background_jobs
+      WHERE json_extract(body, '$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+        AND kind IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+        AND state IN ('queued','running')
+        AND NOT EXISTS (SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.' || background_jobs.target_node_id)
+        AND (target_node_id=json_extract(body,'$.payload.target_node_id')
+          OR (state='running' AND lease_expires_ms>json_extract(body,'$.now_ms'))
+          OR (state='queued' AND updated_at_ms>json_extract(body,'$.now_ms')-30000))
+        AND "#,
+    text_recipe!("payload_json"),
+    "=",
+    text_recipe!("json_extract(body,'$.payload')"),
+    r#"
+      ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, created_at_ms, id LIMIT 1) AS text_job
   FROM request
+), active AS MATERIALIZED (
+  SELECT *, COALESCE(text_job, keyed_job) AS active_job FROM snapshot
+), job_snapshot AS MATERIALIZED (
+  SELECT *,
+    (SELECT state FROM background_jobs WHERE id=active_job) AS active_state,
+    (SELECT payload_json FROM background_jobs WHERE id=active_job) AS active_payload
+  FROM active
 ), classified AS MATERIALIZED (
   SELECT *, CASE
     WHEN json_extract(body,'$.payload.kind')='dv_title_scan' AND NOT EXISTS(
@@ -593,6 +641,19 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         "json_extract(body,'$.now_ms')"
     ),
     r#") THEN 'producer_fenced'
+    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+      AND (json_extract(body,'$.request.scope') IS NOT 'subtitle-text-user:' || json_extract(body,'$.payload.admin_user_id')
+        OR json_extract(body,'$.request.consumer_kind') IS NOT 'subtitle_text_translation') THEN 'producer_fenced'
+    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+      AND EXISTS(SELECT 1 FROM users ai_viewer WHERE ai_viewer.id=json_extract(body,'$.payload.admin_user_id') AND ai_viewer.is_admin=0)
+      AND "#,
+    super::ai_subtitles::active_ai_work!(
+        "json_extract(body,'$.payload.admin_user_id')",
+        "json_extract(body,'$.now_ms')",
+        "NULL",
+        "active_job"
+    ),
+    r#">=2 THEN 'user_quota'
     WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND active_job IS NULL
       AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='subtitle_transcribe_managed' AND NOT ("#,
@@ -711,7 +772,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           AND state IN ('failed','cancelled')
           AND (COALESCE(last_error_code, '') != 'queue_expired' OR index_retry_deadline_ms != 0)) THEN 'domain_terminal'
     WHEN active_state = 'cancelling' THEN 'job_cancelling'
-    WHEN active_job IS NOT NULL AND json_remove(active_payload, '$.reason', '$.spec.source_name') != json_remove(json_extract(body, '$.payload'), '$.reason', '$.spec.source_name') THEN 'conflict'
+    WHEN active_job IS NOT NULL AND text_job IS NULL AND json_remove(active_payload, '$.reason', '$.spec.source_name') != json_remove(json_extract(body, '$.payload'), '$.reason', '$.spec.source_name') THEN 'conflict'
     WHEN json_type(body, '$.legacy_key') IS NULL AND EXISTS (SELECT 1 FROM background_jobs WHERE id = json_extract(body, '$.id')) THEN 'conflict'
     WHEN json_type(body, '$.legacy_key') IS NULL AND json_extract(body, '$.priority') < 2
       AND EXISTS (SELECT 1 FROM background_job_legacy WHERE state = 'awaiting_import') THEN 'queue_full'
@@ -737,7 +798,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     WHEN active_job IS NULL AND (SELECT COUNT(*) FROM background_job_attempts) +
       (SELECT COUNT(*) FROM background_jobs WHERE state IN ('queued','running','cancelling')) >= 40000 THEN 'queue_full'
     ELSE 'accepted' END AS outcome
-  FROM snapshot
+  FROM job_snapshot
 )
 INSERT INTO background_job_commands (id, operation, request_json, result_json)
 SELECT json_extract(body, '$.id'), 'enqueue', body,
@@ -824,8 +885,11 @@ macro_rules! claim_kind_demand {
         AND (w.consumer_kind IN ('playback_qualification','dv_title_scan')
           OR (w.consumer_kind='native_fel_head' AND w.target_node_id=json_extract($1,'$.node_id')))
     ))
-  AND (kind NOT IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') OR ("#,
+  AND (kind!='subtitle_text_model_operation' OR ("#,
     text_admission!("payload_json", "json_extract($1,'$.now_ms')"),
+    r#"))
+  AND (kind NOT IN ('subtitle_text_translate','subtitle_text_translate_artifact') OR ("#,
+    text_worker_admission!("background_jobs.payload_json", "json_extract($1,'$.now_ms')", "background_jobs.id"),
     r#"))
   AND (kind NOT IN ('subtitle_translation_prepare','subtitle_translation_range') OR ("#,
     translation_admission!(
@@ -2692,6 +2756,7 @@ pub enum EnqueueOutcome {
         retry_after_ms: i64,
     },
     QueueFull,
+    UserQuota,
     ProducerFenced,
     NoDemand,
     SourceChanged,

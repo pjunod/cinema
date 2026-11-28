@@ -8,11 +8,8 @@ use axum::{
     extract::{Path, State},
     Json,
 };
-use plurx_core::store::{
-    background_jobs::{
-        BackgroundJob, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, JobState,
-    },
-    background_jobs_transcription::artifact_key,
+use plurx_core::store::background_jobs::{
+    BackgroundJob, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, JobState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -84,7 +81,7 @@ pub(crate) async fn create(
             "Choose English text translation with the supported model".into(),
         ));
     }
-    crate::ai_subtitles::may_start_new(&state, &user, None).await?;
+    crate::ai_subtitles::may_start(&state, &user).await?;
     if !crate::ai_subtitles::settings::read(&state)
         .await?
         .settings
@@ -213,6 +210,7 @@ pub(crate) async fn retry(
             source_mtime,
             subtitle_index,
             input_sha256,
+            engine_sha256,
             admin_user_id,
             target_node_id,
             ..
@@ -223,11 +221,12 @@ pub(crate) async fn retry(
             source_mtime,
             subtitle_index,
             input_sha256,
+            engine_sha256,
             admin_user_id,
             target_node_id,
             ..
         } => {
-            crate::ai_subtitles::may_start_new(&state, &user, None).await?;
+            crate::ai_subtitles::may_start(&state, &user).await?;
             if !crate::ai_subtitles::settings::read(&state)
                 .await?
                 .settings
@@ -270,6 +269,12 @@ pub(crate) async fn retry(
                     "The source subtitle changed; start a new translation",
                 ));
             }
+            *engine_sha256 = super::engine_identity()
+                .await
+                .map_err(|_| {
+                    ApiError::ServiceUnavailable("Text engine identity unavailable".into())
+                })?
+                .0;
             *admin_user_id = user.id;
             *target_node_id = state.node_id.clone();
         }
@@ -367,6 +372,13 @@ async fn enqueue(
                 "This request identity was already used for a different action",
             ))
         }
+        EnqueueOutcome::UserQuota => {
+            return Err(ApiError::typed(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "ai_subtitles_busy",
+                "You already have two AI subtitle jobs in progress",
+            ));
+        }
         EnqueueOutcome::QueueFull => {
             return Err(ApiError::ServiceUnavailable(
                 "Text translation queue is full".into(),
@@ -420,13 +432,14 @@ async fn projection(
         if let JobPayload::SubtitleTextTranslate { file_id, .. }
         | JobPayload::SubtitleTextTranslateArtifact { file_id, .. } = payload
         {
-            if let Some(file) = state.store.get_file(*file_id).await? {
-                let key = artifact_key(payload)?;
+            if let (Some(file), Some(key)) =
+                (state.store.get_file(*file_id).await?, &job.result_ref)
+            {
                 for track in &file.subtitle_streams {
                     if file
                         .downloaded_subtitle(track.index)
                         .and_then(|caption| caption.text_translation.as_ref())
-                        .is_some_and(|origin| origin.artifact_key == key)
+                        .is_some_and(|origin| origin.artifact_key == *key)
                     {
                         result = json!({"file_id":file_id.to_string(),"subtitle_index":track.index,"downloaded_subtitle_id":key,"language":"en"});
                         break;

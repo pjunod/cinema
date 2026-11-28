@@ -4731,19 +4731,20 @@ final class PlayerController: ObservableObject {
     func selectAISubtitles(route: String = "auto", language: String? = nil) {
         if progressiveCaptions.selected && route == "auto" { selectSubtitle(nil); return }
         guard progressiveCaptions.aiOptions?.canStart == true else { return }
-        prepareProgressiveCaptionSelection {
+        prepareProgressiveCaptionSelection(replacingAI: true) {
             self.progressiveCaptions.requestAI(route: route, language: language) { [weak self] id, embeddedIndex in
-                self?.useStoredAISubtitle(id, embeddedIndex: embeddedIndex)
+                await self?.useStoredAISubtitle(id, embeddedIndex: embeddedIndex) ?? false
             }
         }
     }
 
-    private func prepareProgressiveCaptionSelection(_ select: @escaping () -> Bool) {
+    private func prepareProgressiveCaptionSelection(replacingAI: Bool = false, _ select: @escaping () -> Bool) {
         guard started, !player.isExternalPlaybackActive else {
             showPlaybackNotice("Return playback to this device to show progressive captions.")
             return
         }
         retireProgressiveCaptionSelection()
+        if replacingAI { progressiveCaptions.deselect() }
         let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
         let captionAttempt = snapshotAttempt()
         let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
@@ -4764,28 +4765,68 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    private func useStoredAISubtitle(_ id: String?, embeddedIndex: Int?) {
-        guard started, let model, let context = fileContext,
-              let viewer = progressiveCaptions.aiPlaybackId else { return }
-        let lifecycle = lifecycleGeneration
-        Task {
-            do {
-                let quality: PlaybackQuality = selectedHeight.map(Self.initialQuality(height:)) ?? (selectedQualityIsOriginal ? .original : .auto)
-                let refreshed = try await requestPlaybackDecision(model, context,
-                    PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: PrePlaySelection.subtitleOff), quality)
-                guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
-                      progressiveCaptions.aiPlaybackId == viewer,
-                      refreshed.decision.fileId == fileId,
-                      let track = refreshed.decision.subtitles?.first(where: { track in
-                          id.map { track.downloadedSubtitleId == $0 } ?? (track.index == embeddedIndex)
-                      }) else { return }
-                decision?.subtitles = refreshed.decision.subtitles
-                selectSubtitle(track.index, refreshNativeRenditions: true)
-            } catch {
-                if isCurrentLifecycle(lifecycle), progressiveCaptions.aiPlaybackId == viewer {
-                    showPlaybackNotice(error.localizedDescription)
-                }
+    private var storedAISelection: (viewer: String, index: Int)?
+
+    private func useStoredAISubtitle(_ id: String?, embeddedIndex: Int?) async -> Bool {
+        guard started, !isChangingStream, let model, let context = fileContext,
+              let viewer = progressiveCaptions.aiPlaybackId else { return false }
+        let lifecycle = lifecycleGeneration, action = viewerActionEpoch
+        let ownsViewer = {
+            !Task.isCancelled && self.isCurrentLifecycle(lifecycle)
+                && self.progressiveCaptions.aiPlaybackId == viewer
+        }
+        do {
+            let quality: PlaybackQuality = selectedHeight.map(Self.initialQuality(height:)) ?? (selectedQualityIsOriginal ? .original : .auto)
+            let refreshed = try await requestPlaybackDecision(model, context,
+                PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: PrePlaySelection.subtitleOff), quality)
+            guard ownsViewer(), viewerActionEpoch == action, !isChangingStream,
+                  refreshed.decision.fileId == fileId,
+                  let tracks = refreshed.decision.subtitles,
+                  let track = tracks.first(where: { track in
+                    id.map { track.downloadedSubtitleId == $0 }
+                        ?? (track.downloadedSubtitleId == nil && track.index == embeddedIndex)
+                  }) else { return false }
+
+            let index = track.index
+            decision?.subtitles = tracks
+            storedAISelection = (viewer, index)
+            defer {
+                if storedAISelection?.viewer == viewer { storedAISelection = nil }
             }
+            let actionEpoch = beginViewerAction()
+            let selectionRoute = Self.subtitleSelectionRoute(for: index, tracks: tracks,
+                activeBurn: activeBurnedSubtitle, isDirectPlayback: isDirectPlayback, activeOverlay: pgsOverlayTrackIndex)
+            let route: SubtitleSelectionRoute = selectionRoute == .mediaSelection && !isDirectPlayback
+                ? .reopen : selectionRoute
+            let destination = seekState.selection(at: positionForPlaybackIntent(),
+                durationMs: knownDurationMs, inPlace: route != .reopen)
+            selectedSubtitle = index
+            currentMs = destination.target
+            wantsNativeSubtitleRenditions = true
+            refreshAutoCatalogForViewerRecipe()
+            if route == .reopen { recipeRevision.change() }
+            retainControlSequence(await playbackControl.reportIntent())
+            guard ownsViewer(), viewerActionEpoch == actionEpoch,
+                  destination.generation == seekState.generation else { return false }
+            let applied = await applySubtitleSelection(index, route: route, destination: destination,
+                expectedActionEpoch: actionEpoch)
+            guard ownsViewer(), viewerActionEpoch == actionEpoch,
+                  let item = player.currentItem else { return false }
+            if applied, selectedSubtitle == index, activeBurnedSubtitle == index {
+                player.allowsExternalPlayback = !pgsOverlayIsActive
+                return true
+            }
+            let group = try? await item.asset.loadMediaSelectionGroup(for: .legible)
+            guard ownsViewer(), viewerActionEpoch == actionEpoch, player.currentItem === item else { return false }
+            if applied, selectedSubtitle == index, let group,
+               Self.selectNativeSubtitle(index, tracks: tracks, in: group, of: item, exact: true) {
+                player.allowsExternalPlayback = !pgsOverlayIsActive
+                return true
+            }
+            if selectedSubtitle == index { selectedSubtitle = nil }
+            return false
+        } catch {
+            return false
         }
     }
 
@@ -8561,7 +8602,8 @@ final class PlayerController: ObservableObject {
     static func nativeSubtitleOptionIndex(
         ordinal: Int,
         tracks: [SubtitleTrack],
-        options: [SubtitleRenditionOption]
+        options: [SubtitleRenditionOption],
+        exact: Bool = false
     ) -> Int? {
         let natives = tracks.filter(\.isNativeHLS)
         guard natives.indices.contains(ordinal) else { return nil }
@@ -8570,11 +8612,11 @@ final class PlayerController: ObservableObject {
         guard names.indices.contains(ordinal) else { return nil }
         let name = quotedAttributeValue(names[ordinal])
         let tag = languageCode(subtitleLanguageTag(track.language))
-        if let match = options.firstIndex(where: {
-            $0.displayName == name && languageCode($0.languageTag) == tag
-        }) {
-            return match
+        let named = options.indices.filter {
+            options[$0].displayName == name && languageCode(options[$0].languageTag) == tag
         }
+        if exact { return named.count == 1 ? named.first : nil }
+        if let match = named.first { return match }
         if let match = options.firstIndex(where: { $0.displayName == name }) { return match }
         let sameLanguage = options.indices.filter { languageCode(options[$0].languageTag) == tag }
         if sameLanguage.count == 1 { return sameLanguage[0] }
@@ -8741,6 +8783,14 @@ final class PlayerController: ObservableObject {
     ) async -> Bool {
         guard let item, started, player.currentItem === item,
               expectedActionEpoch == viewerActionEpoch else { return false }
+        if let pending = storedAISelection, pending.index == index {
+            let group = try? await item.asset.loadMediaSelectionGroup(for: .legible)
+            guard !Task.isCancelled, started, player.currentItem === item,
+                  expectedActionEpoch == viewerActionEpoch,
+                  progressiveCaptions.aiPlaybackId == pending.viewer,
+                  let group else { return false }
+            return Self.selectNativeSubtitle(index, tracks: subtitles, in: group, of: item, exact: true)
+        }
         let selection = await mediaSelectionPreparation.native(index, subtitles, item)
         guard !Task.isCancelled, started,
               player.currentItem === item,
@@ -8768,7 +8818,8 @@ final class PlayerController: ObservableObject {
         _ index: Int?,
         tracks: [SubtitleTrack],
         in group: AVMediaSelectionGroup,
-        of item: AVPlayerItem
+        of item: AVPlayerItem,
+        exact: Bool = false
     ) -> Bool {
         // Only subtitle options are ours: AVFoundation can also expose a
         // closed-caption option that no rendition in the master authored.
@@ -8789,10 +8840,11 @@ final class PlayerController: ObservableObject {
             guard let position = Self.nativeSubtitleOptionIndex(
                 ordinal: ordinal,
                 tracks: tracks,
-                options: descriptors
+                options: descriptors,
+                exact: exact
             ), options.indices.contains(position) else { return }
             item.select(options[position], in: group)
-            resolved = true
+            resolved = !exact || item.currentMediaSelection.selectedMediaOption(in: group) == options[position]
         }
         return eligible && resolved
     }

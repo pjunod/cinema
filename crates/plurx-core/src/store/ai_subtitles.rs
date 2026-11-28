@@ -17,10 +17,12 @@ pub const SETTINGS_GENERATION_KEY: &str = "subtitles.ai.generation.v1";
 pub enum IntentRoute {
     Text,
     Audio,
+    Download,
 }
 
 /// Durable receipt reserved before submitting the selected producer.
-/// The producer receives `id` as its own idempotency key.
+/// A producer receives `id` as its own idempotency key. A matched track
+/// has no producer and retains its original identity within the source revision.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Intent {
     pub id: String,
@@ -35,6 +37,8 @@ pub struct Intent {
     pub position_ms: i64,
     pub issued_at_ms: i64,
     pub producer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_track_id: Option<String>,
 }
 
 pub enum IntentAccess {
@@ -57,6 +61,26 @@ pub enum IntentAccess {
         producer_id: String,
     },
 }
+
+macro_rules! active_ai_work {
+    ($user:literal, $now:literal, $except_audio:literal, $except_text:literal) => {
+        concat!(r#"(
+  (SELECT count(*) FROM subtitle_translation_operations ai_operation
+    WHERE ai_operation.stopped=0 AND ai_operation.state NOT IN ('failed','stopped','complete')
+      AND ai_operation.id IS NOT "#,$except_audio,r#" AND
+      (EXISTS(SELECT 1 FROM subtitle_translation_demands d
+        WHERE d.operation_id=ai_operation.id AND d.operation_epoch=ai_operation.operation_epoch
+          AND d.user_id="#,$user,r#" AND d.released=0 AND d.expires_at_ms>"#,$now,r#")
+       OR EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish
+        WHERE finish.operation_id=ai_operation.id AND finish.requested_by="#,$user,r#")))
+  +(SELECT count(DISTINCT j.id) FROM background_job_waiters w JOIN background_jobs j ON j.id=w.job_id
+    WHERE w.request_scope='subtitle-text-user:' || "#,$user,r#"
+      AND w.state='pending' AND (w.deadline_ms IS NULL OR w.deadline_ms>"#,$now,r#")
+      AND j.kind IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+      AND j.state IN ('queued','running','cancelling') AND j.id IS NOT "#,$except_text,r#"))"#)
+    };
+}
+pub(super) use active_ai_work;
 
 pub struct Viewer {
     pub operation_id: String,
@@ -87,7 +111,8 @@ pub(super) async fn viewer<T: QueueSql>(store: &T, viewer: Viewer) -> Result<boo
         "id":uuid::Uuid::new_v4().to_string(),"continuity":uuid::Uuid::new_v4().to_string(),
     }))?;
     let sql = if viewer.window.is_some() {
-        r#"INSERT INTO subtitle_translation_demands(id,operation_id,operation_epoch,user_id,playback_id,generation,position_ms,playback_rate,paused,expires_at_ms,created_at_ms,updated_at_ms,continuity_id)
+        concat!(
+            r#"INSERT INTO subtitle_translation_demands(id,operation_id,operation_epoch,user_id,playback_id,generation,position_ms,playback_rate,paused,expires_at_ms,created_at_ms,updated_at_ms,continuity_id)
  SELECT json_extract($1,'$.id'),op.id,op.operation_epoch,user.id,json_extract($1,'$.playback'),1,
    min(op.duration_ms,json_extract($1,'$.position')),json_extract($1,'$.rate'),0,
    json_extract($1,'$.now')+15000,json_extract($1,'$.now'),json_extract($1,'$.now'),json_extract($1,'$.continuity')
@@ -100,7 +125,9 @@ pub(super) async fn viewer<T: QueueSql>(store: &T, viewer: Viewer) -> Result<boo
     AND (user.is_admin=1 OR json_extract(config.value,'$.who')='everyone') ELSE 0 END
   AND (EXISTS(SELECT 1 FROM subtitle_translation_demands d WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch
        AND d.user_id=user.id AND d.playback_id=json_extract($1,'$.playback') AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now'))
-   OR ((SELECT count(*) FROM subtitle_translation_demands d WHERE d.released=0 AND d.expires_at_ms>json_extract($1,'$.now'))<16
+   OR ((user.is_admin=1 OR "#,
+            active_ai_work!("user.id", "json_extract($1,'$.now')", "op.id", "NULL"),
+            r#"<2) AND (SELECT count(*) FROM subtitle_translation_demands d WHERE d.released=0 AND d.expires_at_ms>json_extract($1,'$.now'))<16
     AND (SELECT count(*) FROM subtitle_translation_demands d WHERE d.user_id=user.id AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now'))<4
     AND (SELECT count(*) FROM subtitle_translation_demands d WHERE d.operation_id=op.id AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now'))<4))
  ON CONFLICT(operation_id,operation_epoch,user_id,playback_id) DO UPDATE SET
@@ -112,6 +139,7 @@ pub(super) async fn viewer<T: QueueSql>(store: &T, viewer: Viewer) -> Result<boo
     THEN excluded.continuity_id ELSE continuity_id END
  WHERE generation<9223372036854775807
  RETURNING 'true' AS result_json"#
+        )
     } else {
         r#"UPDATE subtitle_translation_demands SET released=1,generation=generation+1,updated_at_ms=json_extract($1,'$.now')
  WHERE operation_id=json_extract($1,'$.operation') AND user_id=json_extract($1,'$.user')
@@ -212,7 +240,9 @@ pub(super) async fn intent<T: QueueSql>(
             source.validate()?;
             body["source"] = json!(source);
             "json_extract(outcome_json,'$.intent.source')=json(json_extract($1,'$.source'))
-             AND json_type(outcome_json,'$.intent.producer_id')='text' ORDER BY created_at_ms DESC,request_id DESC LIMIT 1"
+             AND (json_type(outcome_json,'$.intent.producer_id')='text'
+               OR json_extract(outcome_json,'$.intent.route')='download')
+             ORDER BY created_at_ms DESC,request_id DESC LIMIT 1"
         }
         IntentAccess::Operation { id } if uuid(&id) => {
             body["id"] = id.into();
@@ -228,7 +258,15 @@ pub(super) async fn intent<T: QueueSql>(
                 && super::subtitle_translation::valid_digest(&intent.digest)
                 && intent.issued_at_ms == now_ms
                 && intent.producer_id.is_none()
-                && (0..=255).contains(&intent.track_index)
+                && intent.track_index >= 0
+                && match intent.route {
+                    IntentRoute::Audio => intent.track_index <= 255,
+                    IntentRoute::Text => intent.track_index <= 1023,
+                    IntentRoute::Download => true,
+                }
+                && intent.stored_track_id.as_ref().is_none_or(|id| {
+                    intent.route == IntentRoute::Download && !id.is_empty() && id.len() <= 128
+                })
                 && (0..=14_400_000).contains(&intent.position_ms)
                 && intent
                     .language
@@ -274,6 +312,7 @@ pub(super) async fn intent<T: QueueSql>(
                  WHERE {INTENT_RECEIPT} AND user_id=json_extract($1,'$.user_id')
                  AND request_id=json_extract($1,'$.request_id')
                  AND json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')
+                 AND json_extract(outcome_json,'$.intent.route') IN ('audio','text')
                  AND json_extract(outcome_json,'$.intent.producer_id') IS NULL"
             ), encode(&body)?, true, false).await?;
             "request_id=json_extract($1,'$.request_id') AND json_extract(outcome_json,'$.intent.producer_id')=json_extract($1,'$.producer_id')"
@@ -306,27 +345,22 @@ pub(super) async fn active_work<T: QueueSql>(
     }
     let body = encode(&json!({
         "user_id": user_id,
-        "scope": format!("subtitle-text-user:{user_id}"),
         "exclude": exclude_operation_id,
         "now_ms": now_ms,
     }))?;
     let rows = store
         .queue_sql(
-            "SELECT json_object('count',
-  (SELECT count(DISTINCT op.id) FROM subtitle_translation_operations op
-    WHERE (EXISTS(SELECT 1 FROM subtitle_translation_demands d
-      WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch
-        AND d.user_id=json_extract($1,'$.user_id') AND d.released=0
-        AND d.expires_at_ms>json_extract($1,'$.now_ms'))
-      OR EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish
-        WHERE finish.operation_id=op.id AND finish.requested_by=json_extract($1,'$.user_id')))
-      AND op.stopped=0 AND op.state NOT IN ('failed','stopped','complete')
-      AND op.id IS NOT json_extract($1,'$.exclude'))
-  +(SELECT count(DISTINCT j.id) FROM background_job_waiters w JOIN background_jobs j ON j.id=w.job_id
-    WHERE w.request_scope=json_extract($1,'$.scope')
-      AND j.kind IN ('subtitle_text_translate','subtitle_text_translate_artifact')
-      AND j.state IN ('queued','running','cancelling'))) AS result_json"
-                .into(),
+            concat!(
+                "SELECT json_object('count',",
+                active_ai_work!(
+                    "json_extract($1,'$.user_id')",
+                    "json_extract($1,'$.now_ms')",
+                    "json_extract($1,'$.exclude')",
+                    "NULL"
+                ),
+                ") AS result_json",
+            )
+            .into(),
             body,
             false,
             true,

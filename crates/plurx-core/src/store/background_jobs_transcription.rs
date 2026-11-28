@@ -216,17 +216,42 @@ async fn publish_text<T: QueueSql>(
         ));
     }
     super::downloaded_subtitles::encode(&input.caption)?;
-    let body = encode(&input)?;
-    let owns = format!("{SUBTITLE_OWNS} AND job.kind IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND job.payload_json=json(json_extract($1,'$.source')) AND ((json_extract($1,'$.source.admin_user_id')=0 AND EXISTS(SELECT 1 FROM settings ai_schedule WHERE ai_schedule.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_schedule.value) THEN json_extract(ai_schedule.value,'$.version')=1 AND json_type(ai_schedule.value,'$.ahead_of_time')='true' ELSE 0 END)) OR EXISTS(SELECT 1 FROM users WHERE id=json_extract($1,'$.source.admin_user_id') AND (is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))) AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.ai.v1' AND CASE WHEN json_valid(value) THEN json_extract(value,'$.version')=1 AND json_type(value,'$.translate_text')='true' ELSE 0 END)");
+    let body = encode(
+        &serde_json::to_value(&input).map_err(|error| StoreError::Task(error.to_string()))?,
+    )?;
+    let admission = super::background_jobs::text_worker_admission!(
+        "json_extract($1,'$.source')",
+        "json_extract($1,'$.now_ms')",
+        "job.id"
+    );
+    let owns = format!("{SUBTITLE_OWNS} AND job.kind IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND job.payload_json=json(json_extract($1,'$.source')) AND {admission}");
     let current = "file.id=json_extract($1,'$.source.file_id') AND file.size=json_extract($1,'$.source.source_size') AND file.mtime=json_extract($1,'$.source.source_mtime') AND file.probe_json IS NOT NULL";
-    let exists = "EXISTS(SELECT 1 FROM json_each(file.downloaded_subtitles) caption WHERE json_extract(caption.value,'$.text_translation.artifact_key')=json_extract($1,'$.caption.text_translation.artifact_key') AND json_extract(caption.value,'$.source_size')=file.size AND json_extract(caption.value,'$.source_mtime')=file.mtime)";
+    // Compatible builds can fulfill the same request. Keep the exact
+    // provenance and stable identity of whichever track was published first.
+    let equivalent = r#"(SELECT json_extract(caption.value,'$.text_translation.artifact_key')
+      FROM json_each(file.downloaded_subtitles) caption
+      WHERE json_extract(caption.value,'$.source_size')=file.size
+        AND json_extract(caption.value,'$.source_mtime')=file.mtime
+        AND json_extract(caption.value,'$.text_translation.subtitle_index')=json_extract($1,'$.source.subtitle_index')
+        AND json_extract(caption.value,'$.text_translation.input_sha256')=json_extract($1,'$.source.input_sha256')
+        AND json_extract(caption.value,'$.text_translation.source_language')=json_extract($1,'$.source.source_language')
+        AND json_extract(caption.value,'$.text_translation.target_language')=json_extract($1,'$.source.target_language')
+        AND json_extract(caption.value,'$.text_translation.model_id')=json_extract($1,'$.source.model_id')
+        AND json_extract(caption.value,'$.text_translation.model_sha256')=json_extract($1,'$.source.model_sha256')
+        AND json_extract(caption.value,'$.text_translation.adapter_contract')=json_extract($1,'$.source.adapter_contract')
+      ORDER BY CAST(caption.key AS INTEGER) LIMIT 1)"#;
     store.queue_transaction(vec![
-        (format!("UPDATE files AS file SET downloaded_subtitles=json_insert(CASE WHEN json_extract(downloaded_subtitles,'$[0].source_size')=size AND json_extract(downloaded_subtitles,'$[0].source_mtime')=mtime THEN downloaded_subtitles ELSE '[]' END,'$[#]',json(json_extract($1,'$.caption'))) WHERE {current} AND NOT {exists} AND (json_extract(downloaded_subtitles,'$[0].source_size') IS NOT size OR json_extract(downloaded_subtitles,'$[0].source_mtime') IS NOT mtime OR json_array_length(downloaded_subtitles)<8) AND EXISTS(SELECT 1 FROM background_jobs job WHERE {owns})"), body.clone()),
-        (format!("UPDATE background_jobs AS job SET state='succeeded',result_ref=json_extract($1,'$.caption.text_translation.artifact_key'),owner_node_id=NULL,owner_boot_id=NULL,claim_id=NULL,lease_expires_ms=NULL,revision=revision+1,updated_at_ms=json_extract($1,'$.now_ms') WHERE {owns} AND EXISTS(SELECT 1 FROM files file WHERE {current} AND {exists})"),body.clone()),
-        ("UPDATE background_job_waiters SET state='succeeded',result_ref=json_extract($1,'$.caption.text_translation.artifact_key'),updated_at_ms=json_extract($1,'$.now_ms') WHERE job_id=json_extract($1,'$.token.job_id') AND state='pending' AND EXISTS(SELECT 1 FROM background_jobs job WHERE job.id=background_job_waiters.job_id AND job.state='succeeded' AND job.result_ref=json_extract($1,'$.caption.text_translation.artifact_key'))".into(),body.clone()),
-        ("DELETE FROM subtitle_text_translation_cues WHERE recipe_digest=json_extract($1,'$.caption.text_translation.artifact_key') AND EXISTS(SELECT 1 FROM background_jobs WHERE id=json_extract($1,'$.token.job_id') AND state='succeeded' AND result_ref=json_extract($1,'$.caption.text_translation.artifact_key'))".into(),body.clone())
+        (format!("UPDATE files AS file SET downloaded_subtitles=json_insert(CASE WHEN json_extract(downloaded_subtitles,'$[0].source_size')=size AND json_extract(downloaded_subtitles,'$[0].source_mtime')=mtime THEN downloaded_subtitles ELSE '[]' END,'$[#]',json(json_extract($1,'$.caption'))) WHERE {current} AND {equivalent} IS NULL AND (json_extract(downloaded_subtitles,'$[0].source_size') IS NOT size OR json_extract(downloaded_subtitles,'$[0].source_mtime') IS NOT mtime OR json_array_length(downloaded_subtitles)<8) AND EXISTS(SELECT 1 FROM background_jobs job WHERE {owns})"), body.clone()),
+        (format!("UPDATE background_jobs AS job SET state='succeeded',result_ref={equivalent},owner_node_id=NULL,owner_boot_id=NULL,claim_id=NULL,lease_expires_ms=NULL,revision=revision+1,updated_at_ms=json_extract($1,'$.now_ms') FROM files file WHERE {owns} AND {current} AND {equivalent} IS NOT NULL"),body.clone()),
+        ("UPDATE background_job_waiters AS waiter SET state='succeeded',result_ref=job.result_ref,updated_at_ms=json_extract($1,'$.now_ms') FROM background_jobs job WHERE waiter.job_id=json_extract($1,'$.token.job_id') AND waiter.state='pending' AND job.id=waiter.job_id AND job.state='succeeded'".into(),body.clone()),
+        ("DELETE FROM subtitle_text_translation_cues WHERE job_id=json_extract($1,'$.token.job_id') AND EXISTS(SELECT 1 FROM background_jobs WHERE id=json_extract($1,'$.token.job_id') AND state='succeeded')".into(),body.clone())
     ]).await?;
-    let rows=store.queue_sql("SELECT CASE WHEN EXISTS(SELECT 1 FROM background_jobs job JOIN background_job_attempts attempt ON attempt.job_id=job.id AND attempt.fence=job.fence WHERE job.id=json_extract($1,'$.token.job_id') AND job.state='succeeded' AND job.result_ref=json_extract($1,'$.caption.text_translation.artifact_key') AND attempt.claim_id=json_extract($1,'$.token.claim_id') AND attempt.owner_node_id=json_extract($1,'$.token.node_id') AND attempt.owner_boot_id=json_extract($1,'$.token.boot_id')) THEN json_object('outcome','already_published','job_id',json_extract($1,'$.token.job_id'),'result_ref',json_extract($1,'$.caption.text_translation.artifact_key')) ELSE json_object('outcome','lost_ownership') END AS result_json".into(),body,false,true).await?;
+    let rows=store.queue_sql("SELECT COALESCE((SELECT json_object('outcome','already_published','job_id',job.id,'result_ref',job.result_ref)
+      FROM background_jobs job JOIN background_job_attempts attempt ON attempt.job_id=job.id AND attempt.fence=job.fence
+      WHERE job.id=json_extract($1,'$.token.job_id') AND job.state='succeeded' AND job.result_ref IS NOT NULL
+        AND job.payload_json=json(json_extract($1,'$.source')) AND attempt.claim_id=json_extract($1,'$.token.claim_id')
+        AND attempt.owner_node_id=json_extract($1,'$.token.node_id') AND attempt.owner_boot_id=json_extract($1,'$.token.boot_id')),
+      json_object('outcome','lost_ownership')) AS result_json".into(),body,false,true).await?;
     rows.first()
         .map(|row| decode(row))
         .transpose()?

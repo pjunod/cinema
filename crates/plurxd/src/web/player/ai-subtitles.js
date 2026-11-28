@@ -359,6 +359,8 @@ function aiCaptionBindItem(node,file,preplay=null){
   const ownsFile=()=>auth===AUTH_GENERATION&&owner===WATCH&&
     (preplay?WATCH_ITEM_PAGE===preplay&&location.hash===`#/item/${preplay.id}`:watchCurrentFile()===file);
   const current=()=>mount.isConnected&&ownsFile();
+  const selectedAudio=()=>prePlaySelection(playbackFileContextForFile(file))?.audio
+    ??file.playback_defaults?.audio?.selected_index??null;
   const itemState=AI_CAPTION_ITEM.get(file)||{};
   AI_CAPTION_ITEM.set(file,itemState);
   const refreshTracks=async()=>{
@@ -422,6 +424,8 @@ function aiCaptionBindItem(node,file,preplay=null){
     status.textContent="Preparing English subtitles…";
     try{
       const body={request_id:translationUuid(),route,target:"en"};
+      const audio=selectedAudio();
+      if(audio!=null)body.audio_index=audio;
       if(quality)body.quality=quality;
       const operation=await api(aiCaptionPath(file),{method:"POST",body});
       if(auth!==AUTH_GENERATION)return;
@@ -443,8 +447,9 @@ function aiCaptionBindItem(node,file,preplay=null){
     panel.replaceChildren();
     try{
       const preferred=file.playback_defaults?.subtitle?.preferred_language||"en";
-      const options=await aiCaptionReadOptions(file,null,preferred);
-      if(!current())return;
+      const audio=selectedAudio();
+      const options=await aiCaptionReadOptions(file,audio,preferred);
+      if(!current()||selectedAudio()!==audio)return;
       if(aiCaptionActive(options?.operation)){
         itemState.operation=options.operation;
         show();

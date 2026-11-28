@@ -57,9 +57,6 @@ fn cue_body(cue: &TextTranslationCue) -> Result<String, StoreError> {
     }
     Ok(body)
 }
-const CURRENT:&str="EXISTS(SELECT 1 FROM files WHERE id=json_extract($1,'$.source.file_id') AND size=json_extract($1,'$.source.source_size') AND mtime=json_extract($1,'$.source.source_mtime') AND probe_json IS NOT NULL) AND ((json_extract($1,'$.source.admin_user_id')=0 AND EXISTS(SELECT 1 FROM settings ai_schedule WHERE ai_schedule.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_schedule.value) THEN json_extract(ai_schedule.value,'$.version')=1 AND json_type(ai_schedule.value,'$.ahead_of_time')='true' ELSE 0 END)
- AND NOT EXISTS(SELECT 1 FROM subtitle_translation_schedule_exclusions skip WHERE skip.file_id=json_extract($1,'$.source.file_id')
-   AND skip.source_size=json_extract($1,'$.source.source_size') AND skip.source_mtime=json_extract($1,'$.source.source_mtime'))) OR EXISTS(SELECT 1 FROM users WHERE id=json_extract($1,'$.source.admin_user_id') AND (is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))) AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.ai.v1' AND CASE WHEN json_valid(value) THEN json_extract(value,'$.version')=1 AND json_type(value,'$.translate_text')='true' ELSE 0 END)";
 pub(super) async fn publish<T: QueueSql>(
     store: &T,
     input: PublishTextSlice,
@@ -81,7 +78,12 @@ pub(super) async fn publish<T: QueueSql>(
         &json!({"token":input.token,"source":input.source,"recipe":recipe,"cues":cues,"now_ms":input.now_ms}),
     )?;
     let owns=format!("{SUBTITLE_OWNS} AND job.kind IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND job.payload_json=json(json_extract($1,'$.source'))");
-    let guard=format!("{CURRENT} AND EXISTS(SELECT 1 FROM background_jobs job WHERE {owns}) AND NOT EXISTS(SELECT 1 FROM json_each($1,'$.cues') incoming JOIN subtitle_text_translation_cues old ON old.job_id=json_extract($1,'$.token.job_id') AND old.recipe_digest=json_extract($1,'$.recipe') AND old.cue_index=json_extract(incoming.value,'$.cue_index') WHERE old.body!=json_extract(incoming.value,'$.body'))");
+    let current = super::background_jobs::text_worker_admission!(
+        "json_extract($1,'$.source')",
+        "json_extract($1,'$.now_ms')",
+        "json_extract($1,'$.token.job_id')"
+    );
+    let guard=format!("{current} AND EXISTS(SELECT 1 FROM background_jobs job WHERE {owns}) AND NOT EXISTS(SELECT 1 FROM json_each($1,'$.cues') incoming JOIN subtitle_text_translation_cues old ON old.job_id=json_extract($1,'$.token.job_id') AND old.recipe_digest=json_extract($1,'$.recipe') AND old.cue_index=json_extract(incoming.value,'$.cue_index') WHERE old.body!=json_extract(incoming.value,'$.body'))");
     store.queue_sql(format!("INSERT INTO subtitle_text_translation_cues(job_id,recipe_digest,cue_index,input_sha256,start_ms,end_ms,body,created_at_ms) SELECT json_extract($1,'$.token.job_id'),json_extract($1,'$.recipe'),json_extract(cue.value,'$.cue_index'),json_extract(cue.value,'$.input_sha256'),json_extract(cue.value,'$.start_ms'),json_extract(cue.value,'$.end_ms'),json_extract(cue.value,'$.body'),json_extract($1,'$.now_ms') FROM json_each($1,'$.cues') cue WHERE {guard} AND (SELECT COALESCE(sum(length(CAST(body AS BLOB))),0) FROM subtitle_text_translation_cues)+(SELECT sum(length(CAST(json_extract(value,'$.body') AS BLOB))) FROM json_each($1,'$.cues'))<=67108864 AND (SELECT COALESCE(sum(length(CAST(body AS BLOB))),0) FROM subtitle_text_translation_cues WHERE job_id=json_extract($1,'$.token.job_id'))+(SELECT sum(length(CAST(json_extract(value,'$.body') AS BLOB))) FROM json_each($1,'$.cues'))<=1048576 ON CONFLICT(job_id,recipe_digest,cue_index) DO NOTHING"),body.clone(),true,false).await?;
     let rows=store.queue_sql(format!("SELECT 'true' AS result_json WHERE {guard} AND NOT EXISTS(SELECT 1 FROM json_each($1,'$.cues') incoming WHERE NOT EXISTS(SELECT 1 FROM subtitle_text_translation_cues saved WHERE saved.job_id=json_extract($1,'$.token.job_id') AND saved.recipe_digest=json_extract($1,'$.recipe') AND saved.cue_index=json_extract(incoming.value,'$.cue_index') AND saved.body=json_extract(incoming.value,'$.body')))"),body,false,true).await?;
     Ok(!rows.is_empty())
@@ -420,11 +422,16 @@ mod tests {
         // Sixty-four retained terminal jobs each own exactly one MiB. All
         // bytes count, even while a different empty job owns the current claim.
         for number in 0..64 {
+            let mut payload = source();
+            let JobPayload::SubtitleTextTranslate { input_sha256, .. } = &mut payload else {
+                unreachable!("typed text fixture");
+            };
+            *input_sha256 = format!("{number:064x}");
             let id = uuid::Uuid::new_v4().to_string();
             store
                 .enqueue_job(EnqueueJob {
                     id: id.clone(),
-                    payload: source(),
+                    payload,
                     dedupe_key: format!("text-global-budget-{number}"),
                     priority: 1,
                     not_before_ms: 1000,
@@ -507,7 +514,7 @@ mod tests {
             file_id,
             source_size,
             source_mtime,
-            subtitle_index,
+            subtitle_index: subtitle_index + 1,
             input_sha256,
             source_language,
             target_language,
@@ -588,10 +595,16 @@ mod tests {
         };
         schedule(true);
         let mut payload = source().into_artifact_text();
-        let JobPayload::SubtitleTextTranslateArtifact { admin_user_id, .. } = &mut payload else {
+        let JobPayload::SubtitleTextTranslateArtifact {
+            admin_user_id,
+            subtitle_index,
+            ..
+        } = &mut payload
+        else {
             unreachable!("typed subtitle source");
         };
         *admin_user_id = 0;
+        *subtitle_index += 1;
         let id = uuid::Uuid::new_v4().to_string();
         store
             .enqueue_job(EnqueueJob {

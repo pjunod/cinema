@@ -144,7 +144,7 @@ final class ProgressiveCaptionSession: ObservableObject {
         }
     }
 
-    func requestAI(route: String = "auto", language: String? = nil, complete: @escaping (String?, Int?) -> Void) -> Bool {
+    func requestAI(route: String = "auto", language: String? = nil, complete: @escaping (String?, Int?) async -> Bool) -> Bool {
         guard let api, let sample = now?(), aiOptions?.allowed == true,
               aiOptions?.existingIndex == nil else { return false }
         deselect()
@@ -173,7 +173,33 @@ final class ProgressiveCaptionSession: ObservableObject {
                 }
                 self.aiOperation = reply.value
                 if reply.value.state == "complete" && reply.value.route == "download" {
-                    complete(reply.value.trackId, reply.value.trackIndex)
+                    self.loop = self.networkTasks.run { [weak self] in
+                        var match = reply.value
+                        while let self, self.current(captured), self.aiPlaybackId == playback {
+                            if await complete(match.trackId, match.trackIndex) {
+                                if self.current(captured), self.aiPlaybackId == playback { self.deselect() }
+                                return
+                            }
+                            try? await Task.sleep(for: .seconds(2))
+                            guard self.current(captured), self.aiPlaybackId == playback else { return }
+                            do {
+                                let update: CaptionHTTPReply<AISubtitleOperation> = try await api.caption(
+                                    "ai-subtitles/operations/\(match.id)")
+                                guard self.current(captured), self.aiPlaybackId == playback else { return }
+                                match = update.value
+                                if match.state == "stopped" || match.state == "failed" {
+                                    self.deselect()
+                                    return
+                                }
+                            } catch let error as CaptionServiceError {
+                                if [401, 403, 404].contains(error.status),
+                                   self.current(captured), self.aiPlaybackId == playback {
+                                    self.deselect()
+                                    return
+                                }
+                            } catch { continue }
+                        }
+                    }
                     return
                 }
                 self.loop = self.networkTasks.run { [weak self] in
@@ -193,7 +219,7 @@ final class ProgressiveCaptionSession: ObservableObject {
         }
     }
 
-    private func pollAI(api: PlurxAPI, captured: Int, playback: String, complete: @escaping (String?, Int?) -> Void) async {
+    private func pollAI(api: PlurxAPI, captured: Int, playback: String, complete: @escaping (String?, Int?) async -> Bool) async {
         guard let operation = aiOperation else { return }
         let path = "ai-subtitles/operations/\(operation.id)"
         while current(captured), selected, aiPlaybackId == playback, let sample = now?() {
@@ -215,10 +241,6 @@ final class ProgressiveCaptionSession: ObservableObject {
                 guard current(captured), aiPlaybackId == playback else { return }
                 if traversal == windowGeneration {
                     let result = reply.value
-                    if result.state == "complete", let track = result.trackId {
-                        complete(track, nil)
-                        return
-                    }
                     if result.state == "failed" || result.state == "stopped" {
                         status = result.state == "failed" ? "AI subtitles could not finish." : "AI subtitles stopped."
                         deselect()
@@ -232,6 +254,10 @@ final class ProgressiveCaptionSession: ObservableObject {
                     }
                     ranges = result.readyFromMs.map { [CaptionRange(startMs: $0, endMs: result.readyToMs)] } ?? []
                     publishWindow()
+                    if result.state == "complete", let track = result.trackId, await complete(track, nil) {
+                        if current(captured), aiPlaybackId == playback { deselect() }
+                        return
+                    }
                 }
             } catch {
                 guard current(captured), aiPlaybackId == playback else { return }
@@ -399,6 +425,7 @@ final class ProgressiveCaptionSession: ObservableObject {
         networkTasks.cancelWork()
         discontinueTraversal()
         selected = false; window = nil; seekDemandPosition = nil
+        cues = []; ranges = []
         loop?.cancel(); loop = nil; replaceAction()
         windowGeneration += 1; releaseDemand()
         busy = false
