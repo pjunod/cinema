@@ -40,6 +40,7 @@ pub(crate) struct SourceProducerAuthority {
     master: Arc<plurx_core::secrets::CredentialKey>,
     registry_boot_id: uuid::Uuid,
     ingress: plurx_core::sharing_source_sessions::SourceIngressAdmissionPermission,
+    preparation_scope: plurx_core::sharing_source_sessions::SourcePreparationScope,
     /// The latest Source session lease the Store confirmed for this owner.
     lease: LeaseBound,
     /// Renewal ticks begun, for a test that waits on the tick itself.
@@ -143,6 +144,7 @@ impl SourceProducerAuthority {
         master: Arc<plurx_core::secrets::CredentialKey>,
         registry_boot_id: uuid::Uuid,
         ingress: plurx_core::sharing_source_sessions::SourceIngressAdmissionPermission,
+        preparation_scope: plurx_core::sharing_source_sessions::SourcePreparationScope,
     ) -> Self {
         Self {
             store,
@@ -150,6 +152,7 @@ impl SourceProducerAuthority {
             master,
             registry_boot_id,
             ingress,
+            preparation_scope,
             lease: LeaseBound::from(crate::fragment_index_cluster::unix_ms()),
             #[cfg(test)]
             ticks: tokio::sync::watch::Sender::new(0),
@@ -198,14 +201,7 @@ impl SourceProducerAuthority {
                 .current_preparation_and_ingress(permission.assignment())
                 .await
                 .map_err(|_| "Source preparing authority unavailable".to_owned())?;
-            if !self
-                .store
-                .authorize_source_index_preparation(&proof)
-                .await
-                .map_err(|_| "Source preparing input guard failed".to_owned())?
-            {
-                continue;
-            }
+            // The bounded refresh already asserted this exact input guard.
             preparing.push(*proof);
             ingress.push(*refreshed);
         }
@@ -325,7 +321,7 @@ pub(crate) mod direct;
 
 use plurx_core::{
     domain::{
-        MediaSessionActivation, MediaSessionEnd, MediaSessionRenewal, MediaSessionRoute,
+        MediaSessionActivation, MediaSessionEnd, MediaSessionRoute,
         MEDIA_SESSION_PUBLICATION_BLOCKED,
     },
     sharing_resources::{SharingHlsResource, SharingHlsResourceKind},
@@ -1209,10 +1205,7 @@ impl SourceViewerActor {
         // growing segment wait does, so it is judged the same way: by whether
         // production advanced. Any other resource waits on no production,
         // and its deadline says nothing about the producer.
-        let segment = matches!(
-            resource.kind(),
-            SharingHlsResourceKind::Init | SharingHlsResourceKind::MediaSegment
-        );
+        let segment = resource.kind().media_object();
         #[cfg(unix)]
         let growing = match self.growing_backing().filter(|_| segment) {
             Some(backing) => {
@@ -1229,6 +1222,10 @@ impl SourceViewerActor {
         #[cfg(not(unix))]
         let frozen = true;
         let vod_segment = segment && self.0.direct.is_none() && frozen;
+        let split_object = matches!(
+            resource.kind(),
+            SharingHlsResourceKind::ChildInit { .. } | SharingHlsResourceKind::ChildSegment { .. }
+        );
         let actor = self.clone();
         let resource = resource.clone();
         let job = tokio::spawn(Box::pin(async move {
@@ -1244,7 +1241,9 @@ impl SourceViewerActor {
                 // Lock-free: the timed-out read may still hold the range.
                 Err(self.deadline_refusal(backing.production.stalled_since(waited)))
             }
-            Err(_) if vod_segment => Err(LiveRefusal::terminal(SourceWorkerError::Deadline)),
+            Err(_) if vod_segment && !split_object => {
+                Err(LiveRefusal::terminal(SourceWorkerError::Deadline))
+            }
             Err(_) => Err(LiveRefusal::transient(SourceWorkerError::Deadline)),
         }
     }
@@ -1353,7 +1352,79 @@ impl SourceViewerActor {
             Arc::clone(&guard),
             Arc::clone(&self.0.resource_hooks),
         );
+        let split_master = if kind == SharingHlsResourceKind::Master
+            && !facts.response_owner.is_scalar_playlist()
+        {
+            manager
+                .vod
+                .continuous_master_before(&session_id, deadline)
+                .await
+        } else {
+            None
+        };
         let (payload, owner) = match kind {
+            SharingHlsResourceKind::Master if split_master.is_some() => {
+                let publication = split_master.expect("split master publication");
+                let presentation = publication.result.map_err(|_| pending)?.ok_or(ended)?;
+                let bytes = crate::http::hls::source_split_master(
+                    presentation,
+                    &facts.file,
+                    native.as_ref().and_then(|tracks| tracks.selected()),
+                    &native
+                        .as_ref()
+                        .map(|tracks| tracks.indexes())
+                        .unwrap_or_default(),
+                )
+                .map_err(|_| unsupported)?;
+                (SourceResourcePayload::Playlist(bytes), publication.owner)
+            }
+            SharingHlsResourceKind::ChildPlaylist { .. } => {
+                let (role, id) = resource.rendition().ok_or(unsupported)?;
+                let publication = manager
+                    .vod
+                    .child_playlist_before(&session_id, role, id, deadline)
+                    .await
+                    .ok_or(unsupported)?;
+                (
+                    SourceResourcePayload::Playlist(
+                        publication
+                            .result
+                            .map_err(|_| pending)?
+                            .ok_or(unsupported)?,
+                    ),
+                    publication.owner,
+                )
+            }
+            SharingHlsResourceKind::ChildInit { .. }
+            | SharingHlsResourceKind::ChildSegment { .. } => {
+                let (role, id) = resource.rendition().ok_or(unsupported)?;
+                let (kind, object) = resource.child_object().ok_or(unsupported)?;
+                let child = crate::vodserve::ChildMediaRequest {
+                    role: role.to_owned(),
+                    rendition: id.to_owned(),
+                    kind: kind.to_owned(),
+                    object: object.to_owned(),
+                };
+                let publication = manager
+                    .vod
+                    .source_child_segment_before(&session_id, &child, deadline, &custody)
+                    .await
+                    .ok_or(unsupported)?;
+                (
+                    SourceResourcePayload::File(
+                        publication
+                            .result
+                            .map_err(|error| match error {
+                                crate::vodserve::VodError::Pending { .. }
+                                | crate::vodserve::VodError::CapacityUnavailable { .. }
+                                | crate::vodserve::VodError::Busy(_) => pending,
+                                _ => ended,
+                            })?
+                            .ok_or(unsupported)?,
+                    ),
+                    publication.owner,
+                )
+            }
             SharingHlsResourceKind::Index | SharingHlsResourceKind::Video => {
                 // A playlist not yet published, or not readable this once.
                 let publication = manager.vod.playlist(&session_id).await.ok_or(pending)?;
@@ -1400,7 +1471,12 @@ impl SourceViewerActor {
                     .expect("Source copy presentation")
                     .presentation_probe
                     .clone();
-                let publication = manager.vod.playlist(&session_id).await.ok_or(pending)?;
+                let publication = if kind == SharingHlsResourceKind::Master {
+                    manager.vod.playlist(&session_id).await
+                } else {
+                    manager.vod.source_subtitle_timeline(&session_id).await
+                }
+                .ok_or(pending)?;
                 let video = publication.result.map_err(|_| pending)?;
                 let facts = manager.vod.hls_facts(&session_id).await.ok_or(ended)?;
                 if facts.file.id.to_string() != self.0.assignment.binding().file_id().as_str()
@@ -1493,7 +1569,8 @@ impl SourceViewerActor {
 
         // Detached observation survives waiter timeout only to settle actual
         // jobs; an expired request cannot extend authority or viewer activity.
-        // A VOD segment past its deadline ends the request, as it always has.
+        // Split readers can retry a projection deadline without ending the
+        // already-issued Source attachment.
         if Instant::now() >= deadline {
             return Err(
                 if matches!(
@@ -1537,7 +1614,11 @@ impl SourceViewerActor {
         }
         // Couple delivery liveness to current Source authority; the response
         // token is checked again immediately before its Local VOD touch.
-        let route = self.0.gate.renew_with(&self.0.assignment, &proof).await?;
+        let renewal = self.0.gate.renew_with(&self.0.assignment, &proof);
+        #[cfg(test)]
+        let renewal =
+            plurx_core::store::HiqliteAuthStore::validation_scope_resource_renewal(renewal);
+        let route = renewal.await?;
         if route.session_id != session_id
             || !manager
                 .vod
@@ -1582,43 +1663,53 @@ impl SourceProducerAuthority {
         ),
         SourceWorkerError,
     > {
-        let members = self
-            .source_members.observe()
-            .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.members_store", "Source preparation refused"); SourceWorkerError::Unavailable })?
-            .ok_or_else(|| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.members_absent", "Source preparation refused"); SourceWorkerError::Unavailable })?;
-        if !self.ingress.assignment().same_identity(assignment) {
-            tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.assignment_identity", "Source preparation refused");
+        use plurx_core::sharing_source_sessions::SourcePreparationAuthorityRead;
+        if !self.ingress.assignment().same_identity(assignment)
+            || !self.preparation_scope.matches_assignment(assignment)
+        {
             return Err(SourceWorkerError::Conflict);
         }
-        let Some(permission) = self
-            .store
-            .refresh_source_ingress_admission(&self.ingress, &members)
-            .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_store", "Source preparation refused"); SourceWorkerError::Unresolved })?
-        else {
-            tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_refused", "Source preparation refused"); return Err(SourceWorkerError::Unavailable);
-        };
-        permission
-            .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_freshness", "Source preparation refused"); SourceWorkerError::Unavailable })?;
-        let SourceWriteAuthorityRead::Ready(proof) = self
-            .store
-            .prepare_source_activation_authority(assignment, &self.master, &members)
-            .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.activation_store", "Source preparation refused"); SourceWorkerError::Unresolved })?
-        else {
-            tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.activation_refused", "Source preparation refused"); return Err(SourceWorkerError::Unavailable);
-        };
-        if !self
-            .store
-            .authorize_source_media_preparation(&proof)
-            .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.preparation_store", "Source preparation refused"); SourceWorkerError::Unresolved })?
-        {
-            tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.preparation_refused", "Source preparation refused"); return Err(SourceWorkerError::Unavailable);
+        // Initial claim/assignment and its HTTP activation observation remain
+        // upstream. This refresh covers only the retained generation-1 worker;
+        // its seed scope cannot extend the original claim or rotate credentials.
+        let mut refresh = self.preparation_scope.refresh();
+        for _ in 0..4 {
+            let members = self.source_members.observe().await
+                .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.members_store", "Source preparation refused"); SourceWorkerError::Unavailable })?
+                .ok_or_else(|| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.members_absent", "Source preparation refused"); SourceWorkerError::Unavailable })?;
+            let Some(permission) = self.store.refresh_source_ingress_admission(&self.ingress, &members).await
+                .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_store", "Source preparation refused"); SourceWorkerError::Unresolved })?
+            else {
+                tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_refused", "Source preparation refused");
+                return Err(SourceWorkerError::Unavailable);
+            };
+            permission.validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
+                .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_freshness", "Source preparation refused"); SourceWorkerError::Unavailable })?;
+            match self.store.prepare_source_media_authority(&mut refresh, &self.master, &members).await
+                .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.authority_store", "Source preparation refused"); SourceWorkerError::Unresolved })?
+            {
+                SourcePreparationAuthorityRead::Ready(proof) => return Ok((proof, permission)),
+                // No new work was admitted by this exact assertion. The core
+                // refresh state requires a later benign same-floor heartbeat;
+                // it never retries assignment, registration or physical work.
+                SourcePreparationAuthorityRead::NoAdmission(phase) => {
+                    use plurx_core::sharing_source_sessions::SourcePreparationPhase;
+                    let stage = match phase {
+                        SourcePreparationPhase::Activation => "source_preparation.activation_refused",
+                        SourcePreparationPhase::Preparation => "source_preparation.preparation_refused",
+                    };
+                    tracing::debug!(target: "plurxd::transcode", stage, "Source preparation assertion refused; reobserve exact authority");
+                    continue;
+                }
+                SourcePreparationAuthorityRead::Capacity => return Err(SourceWorkerError::Unavailable),
+                SourcePreparationAuthorityRead::Unavailable => {
+                    tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.authority_refused", "Source preparation refused");
+                    return Err(SourceWorkerError::Unavailable);
+                }
+            }
         }
-        Ok((proof, permission))
+        tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.heartbeat_attempts_exhausted", "Source preparation refused");
+        Err(SourceWorkerError::Unavailable)
     }
 
     /// A fence failure as a live refusal: an object proven changed or gone is
@@ -1710,9 +1801,9 @@ impl SourceProducerAuthority {
     /// The Store guard is optimistic: it pins the exact lease revision the
     /// proof observed. Status, resources, control and the actor heartbeat all
     /// renew the same session, so one renewal can lose the race to another by
-    /// this same owner. That is not a loss of authority. Re-observe the owned
-    /// route and retry against the newer lease; a refusal against an
-    /// unchanged lease, or any change of route identity, is a real refusal.
+    /// this same owner. A healthy heartbeat may also commit after the clock
+    /// was sampled for the SQL guard. Re-observe the exact route and retry
+    /// only with proof of a newer lease or a heartbeat on the same floor.
     async fn renew_with(
         &self,
         assignment: &SourceDispatchAssignment,
@@ -1739,7 +1830,9 @@ impl SourceProducerAuthority {
                 return Ok(route);
             }
             let current = self.current_owned(assignment).await?;
-            if !observed.renewed_by_same_owner(&current) {
+            if !observed.renewed_by_same_owner(&current)
+                && !observed.same_lease_after_heartbeat(&current)
+            {
                 tracing::warn!(target: "plurxd::transcode", stage = "source_owner.renew", error_class = "authority_changed_or_unchanged_refusal", "Source admission refused");
                 return Err(LiveRefusal::terminal(SourceWorkerError::Unavailable));
             }
@@ -1757,24 +1850,16 @@ impl SourceProducerAuthority {
         assignment: &SourceDispatchAssignment,
         proof: &plurx_core::sharing_source_sessions::SourceOwnedRouteAuthority,
     ) -> Result<Option<MediaSessionRoute>, LiveRefusal> {
-        let incarnation = assignment.binding().incarnation_id().to_string();
-        let route = self
-            .store
-            .media_session_route_by_incarnation(&incarnation)
-            .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_owner.route", error_class = "store", "Source admission refused"); LiveRefusal::transient(SourceWorkerError::Unresolved) })?
-            .ok_or_else(|| { tracing::warn!(target: "plurxd::transcode", stage = "source_owner.route", error_class = "absent", "Source admission refused"); LiveRefusal::terminal(SourceWorkerError::Unavailable) })?;
+        // The owned observation already captured the exact renewal tuple. A second
+        // route read here could consume its five-second member-proof lifetime.
+        let renewal = proof
+            .renewal_snapshot_for(assignment)
+            .ok_or_else(|| LiveRefusal::terminal(SourceWorkerError::Unavailable))?;
         let now = crate::fragment_index_cluster::unix_ms();
         self.store
             .renew_source_media_session(
                 proof,
-                &MediaSessionRenewal {
-                    incarnation_id: incarnation,
-                    owner_epoch: route.owner_epoch,
-                    produced_playable_through_ms: route.produced_playable_through_ms,
-                    fetched_through_ms: route.fetched_through_ms,
-                    media_sequence: route.media_sequence,
-                },
+                &renewal,
                 now,
                 now.saturating_add(SOURCE_SESSION_LEASE_MS),
             )
@@ -1889,6 +1974,7 @@ impl TranscodeManager {
                 Arc::clone(&state.sharing.key),
                 registry_boot_id,
                 ingress,
+                activation.preparation_scope(),
             )),
             retirement_deadline: Default::default(),
             direct: None,
@@ -2651,7 +2737,7 @@ impl TranscodeManager {
                     return Err(SourceWorkerError::Unavailable);
                 }
                 startup_stage = "vod_commit";
-                Box::pin(self.vod.commit_source_vod(
+                let attached = Box::pin(self.vod.commit_source_vod(
                     reservation,
                     &session_id,
                     &owner.gate,
@@ -2665,6 +2751,17 @@ impl TranscodeManager {
                     .map_err(|_| SourceWorkerError::Unavailable)?;
                 if !physical.matches(&owner.assignment) {
                     return Err(SourceWorkerError::Conflict);
+                }
+                if prepared.request().split_audio {
+                    let projection_deadline = deadline
+                        .checked_sub(Duration::from_millis(500))
+                        .unwrap_or(deadline);
+                    Box::pin(
+                        self.vod
+                            .settle_source_vod_split(attached, projection_deadline),
+                    )
+                    .await
+                    .map_err(|_| SourceWorkerError::Unavailable)?;
                 }
                 let members = owner
                     .gate

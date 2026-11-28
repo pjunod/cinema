@@ -37,6 +37,10 @@ class ManualSourceGuardTests(unittest.TestCase):
     def test_projection_removes_only_scope_token_plumbing_not_test_recipe(self):
         raw = mirror_guard.read_file('.github/workflows/main-fast-lane.yml', binary=True)
         projected = source.projected_main_workflow(raw)
+        self.assertEqual(
+            source.projected_main_workflow(Path('.github/workflows/main-fast-lane.yml').read_bytes()),
+            projected,
+        )
         self.assertEqual(source.retention.digest(projected), source.HARNESS['.github/workflows/main-fast-lane.yml'])
         with self.assertRaises(r.ReceiptError):
             source.projected_main_workflow(raw + b'\n# unreviewed workflow change\n')

@@ -942,64 +942,167 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn owned_group_pause_preserves_active_budget_and_cancel_reaps_the_stopped_group() {
+        async fn wait_for_fixture(
+            label: &str,
+            bound: Duration,
+            failure_context: &impl Fn() -> String,
+            mut observed: impl AsyncFnMut() -> bool,
+        ) {
+            let deadline = std::time::Instant::now() + bound;
+            let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
+            let (expire, expired) = tokio::sync::oneshot::channel();
+            let timer = tokio::task::spawn_blocking(move || {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if cancelled.recv_timeout(remaining)
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    let _ = expire.send(());
+                }
+            });
+            let reached = tokio::select! {
+                biased;
+                _ = expired => false,
+                reached = async {
+                    while std::time::Instant::now() < deadline {
+                        if observed().await {
+                            return std::time::Instant::now() < deadline;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    false
+                } => reached,
+            };
+            drop(cancel);
+            timer.await.expect("join wall observation timer");
+            assert!(
+                reached,
+                "{label} was not observed within {bound:?}; {}",
+                failure_context()
+            );
+        }
+
+        const ACTIVE_BUDGET: Duration = Duration::from_secs(2);
+        const HOLD: Duration = Duration::from_millis(2200);
+        // Real filesystem and process observations run with the budget clock
+        // stationary. A blocking task inhibits Tokio's idle auto-advance.
+        // Dropping its sender releases it even if this test unwinds.
+        let (release_clock, hold_clock) = tokio::sync::oneshot::channel::<()>();
+        let clock_guard = tokio::task::spawn_blocking(move || {
+            let _ = hold_clock.blocking_recv();
+        });
         let directory = tempfile::tempdir().expect("source pause fixture");
         let leader = directory.path().join("leader.pid");
         let helper = directory.path().join("helper.pid");
         let progress = directory.path().join("progress");
-        let active_budget = Duration::from_secs(15);
-        let control = SourcePauseController::new(Duration::from_secs(30));
+        let control = SourcePauseController::new(Duration::from_secs(8));
         let cancellation = CancellationToken::new();
         let worker_control = control.clone();
         let worker_cancel = cancellation.clone();
         let args=vec!["-c".to_owned(),
             "echo $$ > \"$1\"; (while :; do printf x >> \"$2\"; sleep 0.02; done) & echo $! > \"$3\"; wait".to_owned(),
             "pause-fixture".to_owned(),leader.to_string_lossy().into_owned(),progress.to_string_lossy().into_owned(),helper.to_string_lossy().into_owned()];
+        let started = tokio::time::Instant::now();
         let child = tokio::spawn(async move {
             pausable(
                 worker_control,
                 cancellable(
                     worker_cancel,
-                    output("/bin/sh", &args, active_budget, 1024, TEST_WORK),
+                    output("/bin/sh", &args, ACTIVE_BUDGET, 1024, TEST_WORK),
                 ),
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !leader.exists() || !helper.exists() || !progress.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the owned group is reading");
+        let failure_context = || {
+            let process_state = |pid_file: &std::path::Path| {
+                let announced = std::fs::read_to_string(pid_file);
+                let stat = announced.as_ref().ok().and_then(|pid| {
+                    pid.trim()
+                        .parse::<u32>()
+                        .ok()
+                        .map(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")))
+                });
+                format!("announced={announced:?}, stat={stat:?}")
+            };
+            let group = std::fs::read_to_string(&leader)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<i32>().ok())
+                .map(pause::group_failure_snapshot);
+            format!(
+                "control={:?}, elapsed={:?}, credit={:?}, active_timeouts={:?}, child_finished={}, leader=[{}], helper=[{}], group_snapshot={group:?}",
+                control.observation(),
+                started.elapsed(),
+                control.paused_duration(),
+                control.test_child_active_timeouts(),
+                child.is_finished(),
+                process_state(&leader),
+                process_state(&helper),
+            )
+        };
+        wait_for_fixture(
+            "owned group progress",
+            Duration::from_secs(5),
+            &failure_context,
+            async || {
+                tokio::fs::try_exists(&leader).await.expect("leader path")
+                    && tokio::fs::try_exists(&helper).await.expect("helper path")
+                    && tokio::fs::try_exists(&progress)
+                        .await
+                        .expect("progress path")
+            },
+        )
+        .await;
         let pid: i32 = tokio::fs::read_to_string(&leader)
             .await
             .expect("leader")
             .trim()
             .parse()
             .expect("pid");
+        let verified_pause = async |revision| {
+            let bound = Duration::from_secs(5);
+            let began = std::time::Instant::now();
+            wait_for_fixture(
+                &format!("physical group stop revision {revision}"),
+                bound,
+                &failure_context,
+                async || {
+                    source_group_quiescent(pid, true)
+                        .await
+                        .expect("whole group observation")
+                },
+            )
+            .await;
+            // Once the real group has stopped, give the owner three of its
+            // 100 ms poll ticks. A scan already in flight may have seen the
+            // stop in progress. The owner still needs two stopped observations.
+            tokio::time::advance(Duration::from_millis(300)).await;
+            wait_for_fixture(
+                &format!("owned pause acknowledgement revision {revision}"),
+                bound.saturating_sub(began.elapsed()),
+                &failure_context,
+                async || {
+                    let observation = control.observation();
+                    observation.phase == SourcePausePhase::Paused
+                        && observation.revision == revision
+                },
+            )
+            .await;
+        };
         let first = control.request_pause();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while control.observation().phase != SourcePausePhase::Paused {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("every group thread stopped");
-        assert!(source_group_quiescent(pid, true)
-            .await
-            .expect("whole group observation"));
+        verified_pause(first).await;
+        let elapsed_before_hold = started.elapsed();
+        assert!(
+            elapsed_before_hold < ACTIVE_BUDGET,
+            "the first verified stop must precede the active deadline: {elapsed_before_hold:?}"
+        );
         let before = tokio::fs::metadata(&progress)
             .await
             .expect("progress")
             .len();
-        // Observe the real stopped group before advancing the budget clock.
-        // Actual stop, resume and reap still use the running clock.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        tokio::time::pause();
-        tokio::time::advance(active_budget + Duration::from_secs(1)).await;
-        tokio::time::resume();
+        let prior_credit = control.paused_duration();
+        tokio::time::advance(HOLD).await;
+        assert_eq!(control.paused_duration() - prior_credit, HOLD);
         assert_eq!(
             before,
             tokio::fs::metadata(&progress)
@@ -1007,35 +1110,36 @@ mod tests {
                 .expect("held progress")
                 .len()
         );
-        assert!(
-            !child.is_finished(),
-            "the verified hold outlasts the active budget without spending it"
-        );
+        if child.is_finished() {
+            panic!(
+                "child finished through a verified hold: result={:?}; timeout evidence={:?}",
+                child.await,
+                control.test_child_active_timeouts(),
+            );
+        }
         assert!(!control.resume(first + 1));
         assert!(control.resume(first));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while tokio::fs::metadata(&progress)
-                .await
-                .expect("resumed progress")
-                .len()
-                == before
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the same helper resumes progress");
+        wait_for_fixture(
+            "same helper resumes progress",
+            Duration::from_secs(2),
+            &failure_context,
+            async || {
+                tokio::fs::metadata(&progress)
+                    .await
+                    .expect("resumed progress")
+                    .len()
+                    > before
+            },
+        )
+        .await;
         let second = control.request_pause();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while control.observation().phase != SourcePausePhase::Paused {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("second owned pause");
+        verified_pause(second).await;
         assert!(!control.resume(first));
         assert!(second > first);
         cancellation.cancel();
+        tokio::time::resume();
+        drop(release_clock);
+        clock_guard.await.expect("join fixture clock guard");
         let failure = tokio::time::timeout(Duration::from_secs(5), child)
             .await
             .expect("stopped group cleanup")
