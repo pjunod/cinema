@@ -5699,6 +5699,21 @@ impl TranscodeManager {
             .await
     }
 
+    /// Subtitle playlists follow the owner's picture timeline even when a
+    /// role-split attachment keeps the scalar media playlist private.
+    pub(crate) async fn vod_subtitle_timeline(
+        &self,
+        session_id: &str,
+    ) -> Option<VodResponsePublication<Vec<u8>>> {
+        self.vod
+            .source_subtitle_timeline(session_id)
+            .await
+            .map(|publication| VodResponsePublication {
+                result: publication.result,
+                owner: MediaResponseOwner(MediaResponseOwnerKind::Vod(publication.owner)),
+            })
+    }
+
     pub(crate) async fn vod_playlist_with_acquisition_start(
         &self,
         session_id: &str,

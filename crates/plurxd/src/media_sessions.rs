@@ -2413,6 +2413,9 @@ pub(crate) enum RelayResource {
         diagnostic: Option<String>,
     },
     VideoPlaylist,
+    PreparedVideoPlaylist {
+        acquisition_start_ms: i64,
+    },
     ContinuousFamily,
     SubtitlePlaylist {
         index: i64,
@@ -2531,6 +2534,9 @@ impl RelayResource {
     pub(crate) fn is_valid(&self) -> bool {
         match self {
             Self::Status | Self::VideoPlaylist | Self::ContinuousFamily | Self::Delete => true,
+            Self::PreparedVideoPlaylist {
+                acquisition_start_ms,
+            } => *acquisition_start_ms >= 0,
             Self::Playlist {
                 native, subtitle, ..
             } => {
@@ -2572,6 +2578,7 @@ impl RelayResource {
             Self::Playlist { .. }
             | Self::Master { .. }
             | Self::VideoPlaylist
+            | Self::PreparedVideoPlaylist { .. }
             | Self::ContinuousFamily
             | Self::SubtitlePlaylist { .. }
             | Self::ChildPlaylist { .. } => RELAY_PLAYLIST_MAX_LIFETIME,

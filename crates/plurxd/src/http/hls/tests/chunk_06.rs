@@ -4029,8 +4029,7 @@ fn rendition_names_are_unique_within_the_group() {
     assert!(master.contains("NAME=\"English (2)\""), "{master}");
 }
 
-#[test]
-fn stored_ai_rendition_uses_the_playback_catalog_title() {
+fn file_with_stored_ai_rendition() -> MediaFile {
     use plurx_core::domain::{DownloadedSubtitle, SubtitleTextTranslation};
 
     let mut file = hls_file(vec![
@@ -4064,6 +4063,12 @@ fn stored_ai_rendition_uses_the_playback_catalog_title() {
         forced: false,
         vtt: "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCaption\n".into(),
     });
+    file
+}
+
+#[test]
+fn stored_ai_rendition_uses_the_playback_catalog_title() {
+    let file = file_with_stored_ai_rendition();
     assert_eq!(playback_subtitle_title(&file, 2), Some("English"));
 
     let master = master_playlist_with(&file, Some(2), &sdr_context(), MasterRungs::default());
@@ -4076,6 +4081,48 @@ fn stored_ai_rendition_uses_the_playback_catalog_title() {
         "{stored}"
     );
     assert!(!stored.contains("translated from"), "{stored}");
+}
+
+#[test]
+fn prepared_subtitle_master_resolves_reordered_ids_and_refuses_missing_tracks() {
+    let mut successor = file_with_stored_ai_rendition();
+    let captured = PreparedSubtitleCatalog::capture(&successor).expect("predecessor catalog");
+    let mut another = successor.downloaded_subtitles[0].clone();
+    another.text_translation.as_mut().unwrap().artifact_key = "f".repeat(64);
+    successor.downloaded_subtitles.insert(0, another);
+    successor
+        .subtitle_streams
+        .insert(2, successor.subtitle_streams[2].clone());
+
+    let media = captured
+        .media(&successor)
+        .expect("the selected stable ID still exists");
+    let selected = media
+        .lines()
+        .find(|line| line.contains("English · English (3)"))
+        .unwrap();
+    assert!(selected.contains("URI=\"subs/2/prepared.m3u8\""));
+    assert_eq!(captured.file_index(&successor, 2), Some(3));
+    assert!(
+        !media.contains("URI=\"subs/3/prepared.m3u8\""),
+        "unselected duplicate title"
+    );
+    assert!(selected.contains("DEFAULT=NO"));
+    successor.hdr = Some("dolby_vision".into());
+    let context = hls_context("hev1.2.4.L120,ec-3", Some("dvh1.08.10/db1p"));
+    let master = prepared_subtitle_master(&successor, &context, &media, Some(1125));
+    assert!(master.contains("VIDEO-RANGE=PQ"));
+    assert!(master.contains("SUPPLEMENTAL-CODECS=\"dvh1.08.10/db1p\""));
+    assert!(master.ends_with("prepared-video.m3u8?acquisition_start_ms=1125\n"));
+    successor.mtime += 1;
+    assert!(captured.media(&successor).is_none());
+    successor.mtime -= 1;
+    successor.downloaded_subtitles.pop();
+    successor.subtitle_streams.pop();
+    assert!(
+        captured.media(&successor).is_none(),
+        "same-language track cannot replace a missing ID"
+    );
 }
 
 #[test]

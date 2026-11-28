@@ -8629,7 +8629,10 @@ final class PlayerController: ObservableObject {
         let named = options.indices.filter {
             options[$0].displayName == name && languageCode(options[$0].languageTag) == tag
         }
-        if exact { return named.count == 1 ? named.first : nil }
+        // A saved track retains its identity after the AI viewer releases its
+        // overlay. A same-language fallback during a later prepared replacement
+        // could silently select another rendition.
+        if exact || track.downloadedSubtitleId != nil { return named.count == 1 ? named.first : nil }
         if let match = named.first { return match }
         if let match = options.firstIndex(where: { $0.displayName == name }) { return match }
         let sameLanguage = options.indices.filter { languageCode(options[$0].languageTag) == tag }
@@ -8864,7 +8867,8 @@ final class PlayerController: ObservableObject {
                 exact: exact
             ), options.indices.contains(position) else { return }
             item.select(options[position], in: group)
-            resolved = !exact || item.currentMediaSelection.selectedMediaOption(in: group) == options[position]
+            let saved = tracks.first { $0.index == index }?.downloadedSubtitleId != nil
+            resolved = !(exact || saved) || item.currentMediaSelection.selectedMediaOption(in: group) == options[position]
         }
         return eligible && resolved
     }

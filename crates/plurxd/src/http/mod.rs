@@ -611,6 +611,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/hls/{session}/master.m3u8"
         | "/api/v1/hls/{session}/index.m3u8"
         | "/api/v1/hls/{session}/video.m3u8"
+        | "/api/v1/hls/{session}/prepared-video.m3u8"
         | "/api/v1/hls/{session}/subs/{index}/index.m3u8"
         | "/api/v1/hls/{session}/subs/{index}/{segment}"
         | "/api/v1/hls/{session}/status"
@@ -2347,6 +2348,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/hls/{session}/index.m3u8", get(hls::playlist))
         .route("/hls/{session}/video.m3u8", get(hls::video_playlist))
+        .route(
+            "/hls/{session}/prepared-video.m3u8",
+            get(hls::prepared_video_playlist),
+        )
         .route(
             "/hls/{session}/subs/{index}/index.m3u8",
             get(hls::subtitle_playlist),

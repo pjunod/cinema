@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-28, plurx has 442 routes declared by the ordinary listener's
+As of 2026-11-28, plurx has 443 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 442 routes across the registered routers.
+plurx has 443 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -1927,10 +1927,11 @@ existing cache and source budgets. The hint creates no viewer session.
 | POST | `/files/{id}/hls/continuous-sessions` | bearer | Creates a continuous-quality family session; body ≤ 64 KiB (§9.6) |
 | GET | `/files/{id}/hls/start` | bearer | Deprecated bridge over the same handler |
 | GET | `/hls/{session}/master.m3u8` | **capability** | Multivariant playlist with subtitle renditions |
-| GET | `/hls/{session}/index.m3u8` | **capability** | Media playlist (the historical shape) |
+| GET | `/hls/{session}/index.m3u8` | **capability** | Media playlist or the prepared master named by the session action (§9.2) |
 | GET | `/hls/{session}/video.m3u8` | **capability** | The video rendition the master references |
+| GET | `/hls/{session}/prepared-video.m3u8` | **capability** | Scalar video child of a prepared subtitle master. Its required `acquisition_start_ms` follows the successor’s film timeline through local and relayed requests. |
 | GET | `/hls/{session}/subs/{index}/index.m3u8` | **capability** | One native WebVTT rendition's playlist |
-| GET | `/hls/{session}/subs/{index}/{segment}` | **capability** | One `segNNN.vtt` slice |
+| GET | `/hls/{session}/subs/{index}/{segment}` | **capability** | One `segNNN.vtt` slice. Prepared subtitle masters use the immutable catalog slot in this path and issue `prepared.m3u8` and `prepared-segNNN.vtt`. Both objects resolve the original track against the current attachment and return 404 if it is missing. |
 | GET | `/hls/{session}/{segment}` | **capability** | One media segment, or `init.mp4` |
 | GET | `/hls/{session}/status` | **capability** | Production and delivery telemetry |
 | POST | `/hls/{session}/control` | **capability** | One bounded control exchange; body ≤ 16 KiB |
@@ -2110,10 +2111,16 @@ has no subtitle group or codec declaration. Its optional `FRAME-RATE` is a
 conservative bound from the exact attachment's verified fitted-index sample
 cadence, rounded upward through the client's Float representation; source
 average FPS is not a substitute. Missing cadence leaves the rate absent.
-Other platforms and ordinary creation retain their existing URLs. Older
-local handlers return the bare media playlist for this query, while older
-relay owners reject the unsupported value; neither is evidence for the new
-timing contract.
+Older handlers may return a bare media playlist or reject this value. The
+single-variant timing contract requires an owner that serves the wrapper.
+
+A prepared successor carrying its predecessor’s native subtitle catalog uses
+`index.m3u8?native=2&acquisition_start_ms=…`. The durable session selects
+this master shape. Its subtitle names and order come from the predecessor,
+and each rendition URL resolves the same embedded stream or stored track on
+the current file revision. For scalar VOD, the video child carries the
+acquisition point. The owner refuses the request if a relay loses that
+point. Split presentations keep their existing video and audio child URLs.
 
 `master.m3u8` takes `?subtitle=` (initially selected rendition) and
 `?diagnostic=` (`video-only`, `video-only-codecs`, `video-only-range`,

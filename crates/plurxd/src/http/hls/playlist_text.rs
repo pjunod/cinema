@@ -137,14 +137,7 @@ fn native_subtitle_media(
     rungs: MasterRungs,
     admitted: Option<&std::collections::BTreeSet<u16>>,
 ) -> String {
-    let native: Vec<(usize, &SubtitleStream)> = file
-        .subtitle_streams
-        .iter()
-        .enumerate()
-        .filter(|(_, track)| is_native_text_subtitle(&track.codec))
-        .collect();
-    // A session may admit only some renditions. Their names retain the
-    // disambiguation of the full decision catalog so clients can match them.
+    let native = native_subtitle_tracks(file);
     let names = unique_subtitle_names(file, &native);
     let admitted_tracks: Vec<_> = native
         .into_iter()
@@ -153,8 +146,137 @@ fn native_subtitle_media(
             admitted.is_none_or(|set| u16::try_from(*index).is_ok_and(|index| set.contains(&index)))
         })
         .collect();
+    subtitle_media_lines(&admitted_tracks, selected, rungs, "index.m3u8")
+}
+
+fn native_subtitle_tracks(file: &MediaFile) -> Vec<(usize, &SubtitleStream)> {
+    file.subtitle_streams
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| is_native_text_subtitle(&track.codec))
+        .collect()
+}
+
+/// AVFoundation keeps the predecessor's selected rendition by name. Preserve its
+/// authored names and order across a prepare while binding each URI to the
+/// exact successor attachment's stored track (whose file ordinal may move).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct PreparedSubtitleCatalog {
+    file_id: i64,
+    size: i64,
+    mtime: i64,
+    tracks: Vec<(PreparedSubtitleTrack, String)>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum PreparedSubtitleTrack {
+    Embedded(usize),
+    Stored(String),
+}
+
+impl PreparedSubtitleCatalog {
+    pub(super) fn capture(file: &MediaFile) -> Option<Self> {
+        let tracks = native_subtitle_tracks(file);
+        if tracks.is_empty() {
+            return None;
+        }
+        let names = unique_subtitle_names(file, &tracks);
+        let tracks = tracks
+            .into_iter()
+            .zip(names)
+            .map(|((index, _), name)| {
+                let identity = file
+                    .downloaded_subtitle(index as i64)
+                    .map_or(PreparedSubtitleTrack::Embedded(index), |track| {
+                        PreparedSubtitleTrack::Stored(track.stable_id())
+                    });
+                (identity, name)
+            })
+            .collect();
+        Some(Self {
+            file_id: file.id,
+            size: file.size,
+            mtime: file.mtime,
+            tracks,
+        })
+    }
+
+    pub(super) fn matches_file(&self, file: &MediaFile) -> bool {
+        (self.file_id, self.size, self.mtime) == (file.id, file.size, file.mtime)
+    }
+
+    fn file_indexes(
+        &self,
+        file: &MediaFile,
+        tracks: &[(PreparedSubtitleTrack, String)],
+    ) -> Option<Vec<usize>> {
+        if !self.matches_file(file) {
+            return None;
+        }
+        let embedded = file
+            .subtitle_streams
+            .len()
+            .checked_sub(file.downloaded_subtitles.len())?;
+        let stored: std::collections::HashMap<_, _> = file
+            .downloaded_subtitles
+            .iter()
+            .enumerate()
+            .map(|(offset, track)| (track.stable_id(), embedded + offset))
+            .collect();
+        if stored.len() != file.downloaded_subtitles.len() {
+            return None;
+        }
+        let mut resolved = Vec::with_capacity(tracks.len());
+        for (identity, _) in tracks {
+            let index = match identity {
+                PreparedSubtitleTrack::Embedded(index) if *index < embedded => *index,
+                PreparedSubtitleTrack::Embedded(_) => return None,
+                PreparedSubtitleTrack::Stored(id) => *stored.get(id)?,
+            };
+            let track = file.subtitle_streams.get(index)?;
+            if !is_native_text_subtitle(&track.codec) {
+                return None;
+            }
+            resolved.push(index);
+        }
+        Some(resolved)
+    }
+
+    pub(super) fn file_index(&self, file: &MediaFile, slot: i64) -> Option<i64> {
+        let track = self.tracks.get(usize::try_from(slot).ok()?)?;
+        let index = self
+            .file_indexes(file, std::slice::from_ref(track))?
+            .pop()?;
+        i64::try_from(index).ok()
+    }
+
+    pub(super) fn media(&self, file: &MediaFile) -> Option<String> {
+        // The public URI carries the immutable catalog slot. Only the exact
+        // attachment reading the playlist or segment may resolve its file index.
+        let resolved = self
+            .file_indexes(file, &self.tracks)?
+            .into_iter()
+            .zip(&self.tracks)
+            .enumerate()
+            .map(|(slot, (index, (_, name)))| ((slot, &file.subtitle_streams[index]), name.clone()))
+            .collect::<Vec<_>>();
+        Some(subtitle_media_lines(
+            &resolved,
+            None,
+            MasterRungs::active(),
+            "prepared.m3u8",
+        ))
+    }
+}
+
+fn subtitle_media_lines(
+    admitted_tracks: &[((usize, &SubtitleStream), String)],
+    selected: Option<i64>,
+    rungs: MasterRungs,
+    playlist_name: &str,
+) -> String {
     let mut out = String::new();
-    for ((index, track), name) in &admitted_tracks {
+    for ((index, track), name) in admitted_tracks {
         // The query describes this player's selection. No selected index is
         // an explicit Off, not permission to resurrect a foreign-language
         // container default behind the client's back.
@@ -194,7 +316,7 @@ fn native_subtitle_media(
             .map(|value| format!(",CHARACTERISTICS=\"{value}\""))
             .unwrap_or_default();
         out.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{}\",LANGUAGE=\"{}\",DEFAULT={},AUTOSELECT={},FORCED={}{},URI=\"subs/{index}/index.m3u8\"\n",
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{}\",LANGUAGE=\"{}\",DEFAULT={},AUTOSELECT={},FORCED={}{},URI=\"subs/{index}/{playlist_name}\"\n",
             quoted(name),
             quoted(language_tag(track.language.as_deref())),
             if default { "YES" } else { "NO" },
@@ -294,12 +416,22 @@ pub(super) fn native_split_presentation(
 /// Render a split presentation with the native text group from the one
 /// subtitle writer. Source bitrate/raster never replace family media facts.
 pub(super) fn split_master_with_subtitles(
-    mut presentation: plurx_core::transcode::split_master::SplitPresentation,
+    presentation: plurx_core::transcode::split_master::SplitPresentation,
     file: &MediaFile,
     selected: Option<i64>,
     admitted: Option<&std::collections::BTreeSet<u16>>,
 ) -> Result<Vec<u8>, String> {
-    presentation.subtitles = native_subtitle_media(file, selected, MasterRungs::active(), admitted);
+    render_split_master(
+        presentation,
+        native_subtitle_media(file, selected, MasterRungs::active(), admitted),
+    )
+}
+
+pub(super) fn render_split_master(
+    mut presentation: plurx_core::transcode::split_master::SplitPresentation,
+    subtitles: String,
+) -> Result<Vec<u8>, String> {
+    presentation.subtitles = subtitles;
     presentation
         .master_text()
         .map(String::into_bytes)
@@ -314,16 +446,38 @@ fn master_playlist_with_shape(
     shape: MasterShape,
     admitted: Option<&std::collections::BTreeSet<u16>>,
 ) -> String {
-    let native: Vec<(usize, &SubtitleStream)> = file
-        .subtitle_streams
-        .iter()
-        .enumerate()
-        .filter(|(index, track)| {
-            is_native_text_subtitle(&track.codec)
-                && admitted
-                    .is_none_or(|set| u16::try_from(*index).is_ok_and(|index| set.contains(&index)))
-        })
-        .collect();
+    let subtitles = native_subtitle_media(file, selected, rungs, admitted);
+    render_master(file, context, shape, &subtitles, "index.m3u8", None)
+}
+
+pub(super) fn prepared_subtitle_master(
+    file: &MediaFile,
+    context: &crate::transcode::HlsContext,
+    subtitles: &str,
+    acquisition_start_ms: Option<i64>,
+) -> String {
+    render_master(
+        file,
+        context,
+        MasterShape::default(),
+        subtitles,
+        if acquisition_start_ms.is_some_and(|ms| ms >= 0) {
+            "prepared-video.m3u8"
+        } else {
+            "video.m3u8"
+        },
+        acquisition_start_ms,
+    )
+}
+
+fn render_master(
+    file: &MediaFile,
+    context: &crate::transcode::HlsContext,
+    shape: MasterShape,
+    subtitles: &str,
+    child: &str,
+    acquisition_start_ms: Option<i64>,
+) -> String {
     // Copy/remux sessions can contain open GOPs, so the video rendition does
     // not promise independently decodable segments. The master must not make
     // that stronger claim on its behalf: AVPlayer acts on it at a resume
@@ -341,7 +495,7 @@ fn master_playlist_with_shape(
     };
     let mut out = format!("#EXTM3U\n#EXT-X-VERSION:{compatibility_version}\n");
     if shape.subtitles {
-        out.push_str(&native_subtitle_media(file, selected, rungs, admitted));
+        out.push_str(subtitles);
     }
     let bandwidth = file.bitrate.unwrap_or(25_000_000).max(128_000);
     let (peak, average) = context
@@ -408,14 +562,18 @@ fn master_playlist_with_shape(
     // experiment nobody can turn on is not evidence, and this one spent
     // weeks off.
     out.push_str(",CLOSED-CAPTIONS=NONE");
-    if shape.subtitles && !native.is_empty() {
+    if shape.subtitles && !subtitles.is_empty() {
         out.push_str(",SUBTITLES=\"subs\"");
     }
     out.push('\n');
     // Resolve to the historical media-playlist URL. The master itself lives
     // at `master.m3u8`, so this child path is unambiguous without relying on
     // query-string distinctions in AVPlayer's HLS resource cache.
-    out.push_str("index.m3u8\n");
+    out.push_str(child);
+    if let Some(ms) = acquisition_start_ms.filter(|ms| *ms >= 0) {
+        out.push_str(&format!("?acquisition_start_ms={ms}"));
+    }
+    out.push('\n');
     out
 }
 
@@ -503,6 +661,10 @@ fn subtitle_timeline(video_playlist: &[u8]) -> SubtitleTimeline {
 }
 
 pub(super) fn subtitle_media_playlist(video_playlist: &[u8]) -> String {
+    subtitle_media_playlist_with_prefix(video_playlist, "")
+}
+
+pub(super) fn subtitle_media_playlist_with_prefix(video_playlist: &[u8], prefix: &str) -> String {
     let timeline = subtitle_timeline(video_playlist);
     let mut out = format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{}\n",
@@ -521,7 +683,7 @@ pub(super) fn subtitle_media_playlist(video_playlist: &[u8]) -> String {
             out.push_str("#EXT-X-DISCONTINUITY\n");
         }
         out.push_str(&format!(
-            "#EXTINF:{:.6},\nseg{:05}.vtt\n",
+            "#EXTINF:{:.6},\n{prefix}seg{:05}.vtt\n",
             window.duration, window.sequence
         ));
     }

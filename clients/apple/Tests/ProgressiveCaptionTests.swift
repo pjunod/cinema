@@ -455,6 +455,8 @@ final class ProgressiveCaptionTests: XCTestCase {
         let original = SubtitleRenditionOption(languageTag: "en", displayName: "English · English")
         let numbered = SubtitleRenditionOption(languageTag: "en", displayName: "English · English (2)")
         let stored = SubtitleRenditionOption(languageTag: "en", displayName: "English · English (3)")
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original]))
+        XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [stored, original]), 0)
         XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original, numbered], exact: true))
         XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original, numbered, stored], exact: true), 2)
     }

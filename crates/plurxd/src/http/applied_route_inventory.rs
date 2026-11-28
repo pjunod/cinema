@@ -136,7 +136,7 @@ const VIEW_READS: &[(&str, &str, &str, usize)] = &[
 const CACHED_LOOKUP_CALLERS: &[(&str, &str, &str, usize)] = &[
     (
         "http/hls/playlist.rs",
-        "prepared_master_playlist_response_local_before",
+        "prepared_playlist_route",
         "media_route_resolution_before",
         1,
     ),

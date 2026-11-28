@@ -319,6 +319,7 @@ impl VodServe {
         for child in children {
             child.detach(&self.shared.pool).await;
         }
+        let original_subtitle_catalog = previous.is_none();
         if let Some(previous) = previous {
             previous.detach_reader(&self.shared.pool, session_id).await;
         }
@@ -327,6 +328,7 @@ impl VodServe {
         self.shared.sessions.lock().await.insert(
             session_id.to_owned(),
             Session {
+                original_subtitle_catalog,
                 requested_audio_index: None,
                 vod_copy_layout: None,
                 encoded_projection: None,

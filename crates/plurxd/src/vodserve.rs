@@ -573,6 +573,7 @@ pub struct VodHlsFacts {
 /// session that reused the durable session id.
 #[derive(Clone)]
 pub(crate) struct ResponseOwner {
+    pub(crate) original_subtitle_catalog: bool,
     preferred_start_ms: Option<i64>,
     /// Frozen parent shape; a response-only scalar hint cannot stand in for
     /// a continuous family's independently owned child playlist.

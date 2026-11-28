@@ -164,6 +164,7 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
         serve.shared.sessions.lock().await.insert(
             "sess-a".into(),
             Session {
+                original_subtitle_catalog: true,
                 requested_audio_index: None,
                 vod_copy_layout: None,
                 encoded_projection: None,
@@ -221,6 +222,7 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
         serve.shared.sessions.lock().await.insert(
             "sess-a".into(),
             Session {
+                original_subtitle_catalog: true,
                 requested_audio_index: None,
                 vod_copy_layout: None,
                 encoded_projection: None,
@@ -4338,6 +4340,7 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
         serve.shared.sessions.lock().await.insert(
             "sess-a".into(),
             Session {
+                original_subtitle_catalog: true,
                 requested_audio_index: None,
                 vod_copy_layout: None,
                 encoded_projection: None,
