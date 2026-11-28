@@ -110,7 +110,7 @@ Each slice is one batched pull request into `main`.
 | S2 | One rendition contract and one writer for every split master; caps v2 token `hls-split-av-v1` with `split_audio: false` as the muxed opt-out; one split eligibility predicate; protocol 13: a split copy offer names its audio-free video ([contract](SPLIT-HLS-RENDITION-CONTRACT.md)) | Contract, identity |
 | S3 | VOD copy split by default: audio copied or projected when decodable, AAC otherwise; AC-3/E-AC-3 init facts; audio cuts on the packet nearest each video boundary (moved from S2); lifts the 2–3 limit; atomic group publication; muxed admission fallback before exposure | Capacity, identity |
 | S4 | VOD transcode and processed DV/HDR windows on the contract | Contract |
-| S5 | Rolling copy and transcode, recovery, reopen, takeover, cross-node relay; seek and reopen onto the native splice | Identity, recovery |
+| S5 | Rolling copy and transcode, recovery, reopen, takeover, cross-node relay; seek and reopen onto the native splice; stop writing the native split's muxed copy ([readers](NATIVE-SPLIT-MUXED-READERS.md)) | Identity, recovery; the native split's write-saving acceptance ([§3](NATIVE-SPLIT-MUXED-READERS.md#3-what-the-split-only-change-has-to-do)) |
 | S6 | Live TV, sharing and Jellyfin | Matrix |
 | S7 | Apple, Android, web native Safari and Linux clients; diagnostics name the audio rendition | Player matrix |
 | S8 | Qualification on physical devices, failure paths, rolling upgrade, capacity against S1, then the default | All |
