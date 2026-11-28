@@ -1,15 +1,10 @@
-"""The audio output decides passthrough: route reading, claims and mpv.
-
-Background (rog_audio docs/MEDIA_AUDIO.md section 14.3): WirePlumber links
-an encoded stream to another sink that takes it when the default does not,
-and mpv on PipeWire does not decode instead when no sink takes it, so the
-player passes through exactly what the current default sink accepts.
-"""
+"""PipeWire route reading and local mpv playback changes."""
 
 import io
 import json
 import subprocess
 import unittest
+from pathlib import Path
 
 import support
 from support import FILE_ID, LauncherCase, transcode_decision
@@ -40,22 +35,30 @@ SPEAKERS = Route("speakers", 2, [])
 
 
 class RouteReading(unittest.TestCase):
+    def test_shared_route_fixtures(self):
+        cases = json.loads((Path(__file__).parent / "fixtures/pipewire-audio-routes.json").read_text())
+        for name, case in cases.items():
+            with self.subTest(name=name):
+                route = route_from_dump(case["objects"])
+                self.assertEqual(route.sink, case["sink"])
+                self.assertEqual(route.pcm_channels, case["pcm_channels"])
+                self.assertEqual(route.mpv_audio_spdif, case["audio_spdif"])
+
     def test_receiver(self):
         route = route_from_dump([metadata("hdmi"), sink(5, "speakers", [RAW_2]), sink(6, "hdmi", [RAW_8, IEC])])
         self.assertEqual(route, RECEIVER)
-        self.assertEqual(route.passthrough_codecs, ["ac3", "dts", "eac3", "truehd"])
         self.assertEqual(route.mpv_audio_spdif, "ac3,eac3,dts,dts-hd,truehd")
 
     def test_speakers_pass_nothing(self):
         route = route_from_dump([metadata("speakers"), sink(5, "speakers", [RAW_2]),
                                  sink(6, "hdmi", [RAW_8, IEC])])
         self.assertEqual(route, SPEAKERS)
-        self.assertEqual((route.passthrough_codecs, route.mpv_audio_spdif), ([], ""))
+        self.assertEqual(route.mpv_audio_spdif, "")
 
     def test_ac3_only_receiver(self):
         iec = dict(IEC, iec958Codec={"default": "PCM", "alt1": "PCM", "alt2": "AC3"})
         route = route_from_dump([metadata("tv"), sink(6, "tv", [RAW_2, iec])])
-        self.assertEqual((route.passthrough_codecs, route.mpv_audio_spdif), (["ac3"], "ac3"))
+        self.assertEqual(route.mpv_audio_spdif, "ac3")
 
     def test_no_pipewire_means_no_passthrough(self):
         def missing(*args, **kwargs):
@@ -86,17 +89,11 @@ class RouteReading(unittest.TestCase):
 
 
 class Claims(unittest.TestCase):
-    def sinks(self, route):
-        return {s["codec"]: s["passthrough"] for s in device_caps("t", route=route)["audio_sinks"]}
-
-    def test_receiver_claims_its_bitstreams(self):
-        claims = self.sinks(RECEIVER)
-        self.assertTrue(all(claims[c] for c in ("ac3", "eac3", "dts", "truehd")))
-        self.assertFalse(any(claims[c] for c in ("aac", "flac", "opus")))
-
-    def test_speakers_claim_decoding_only(self):
-        self.assertFalse(any(self.sinks(SPEAKERS).values()))
-        self.assertEqual(device_caps("t")["audio_sinks"], device_caps("t", route=SPEAKERS)["audio_sinks"])
+    def test_audio_claims_describe_decoders(self):
+        caps = device_caps("t")
+        self.assertIn("truehd", caps["audio"])
+        self.assertIn("dts", caps["audio"])
+        self.assertFalse(any(s["passthrough"] for s in caps["audio_sinks"]))
 
 
 class Playback(LauncherCase):
@@ -113,11 +110,11 @@ class Playback(LauncherCase):
                 values.append(current)
         return values
 
-    def test_claims_and_mpv_follow_the_receiver(self):
+    def test_mpv_follows_the_receiver_without_claiming_passthrough(self):
         self.close_at(6)
         self.assertEqual(self.run_launcher(routes=support.FakeRoutes(RECEIVER)), 0)
         caps = self.server.calls("POST", pattern=r"/decision$")[0]["body"]["caps"]
-        self.assertTrue(next(s for s in caps["audio_sinks"] if s["codec"] == "truehd")["passthrough"])
+        self.assertEqual(caps, device_caps(caps["client"]["build"], native_dovi=caps["display"]["dolby_vision"]))
         self.assertEqual(self.spdif_before_loads(), ["ac3,eac3,dts,dts-hd,truehd"])
         self.assertTrue(self.routes.started and self.routes.stopped)
 
@@ -142,16 +139,23 @@ class Playback(LauncherCase):
                          [["set_property", "aid", "no"], ["set_property", "aid", 1]])
         self.assertEqual(sum(1 for c in commands if c[0] == "loadfile"), 1, "no reload for direct play")
 
-    def test_session_is_recreated_for_the_new_output(self):
+    def test_hls_reselects_audio_without_recreating_the_session(self):
         routes = support.FakeRoutes(SPEAKERS)
+        self.mpv.state.setdefault("props", {})["aid"] = 2
+        self.mpv._write_state()
         self.clock.at(4, lambda: setattr(routes, "current", RECEIVER))
         self.close_at(8)
         self.assertEqual(self.run_launcher(routes=routes), 0)
         created = self.server.calls("POST", pattern=r"/sessions$")
-        self.assertEqual(len(created), 2)
-        claims = [{s["codec"]: s["passthrough"] for s in c["body"]["caps"]["audio_sinks"]} for c in created]
-        self.assertEqual((claims[0]["truehd"], claims[1]["truehd"]), (False, True))
-        self.assertEqual(self.spdif_before_loads(), ["", "ac3,eac3,dts,dts-hd,truehd"])
+        self.assertEqual(len(created), 1)
+        decided = self.server.calls("POST", pattern=r"/decision$")
+        self.assertEqual(len(decided), 1)
+        self.assertEqual(created[0]["body"]["caps"], decided[0]["body"]["caps"])
+        self.assertEqual(self.spdif_before_loads(), [""])
+        commands = [c for c in self.mpv.commands() if c[0] != "get_property"]
+        change = commands.index(["set_property", "audio-spdif", RECEIVER.mpv_audio_spdif])
+        self.assertEqual(commands[change + 1:change + 3],
+                         [["set_property", "aid", "no"], ["set_property", "aid", 2]])
 
 
 if __name__ == "__main__":

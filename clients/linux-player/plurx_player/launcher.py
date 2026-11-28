@@ -91,7 +91,7 @@ class Deps:
     install_signals: bool = True
     session_environment: Callable[[], str] = systemd_user_environment
     # The audio output follower (audio_route.RouteMonitor): what the current
-    # output accepts decides passthrough claims and mpv's audio-spdif.
+    # output accepts decides mpv's local audio-spdif option.
     audio_routes: Callable[[], object] = lambda: RouteMonitor(lambda route: None)
 
 
@@ -225,8 +225,6 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         while True:
             playback = Playback(http, mpv, redeemed, caps, deps.clock, deps.sleep,
                                 deps.timing, log, preferences,
-                                caps_for=lambda route: device_caps(VERSION, native_dovi=native_dovi,
-                                                                   route=route),
                                 routes=routes)
             code = playback.run()
             if playback.next_handoff is None or mpv.closed:

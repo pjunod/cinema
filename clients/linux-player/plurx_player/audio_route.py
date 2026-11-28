@@ -1,38 +1,24 @@
-"""What the current audio output accepts, read from the PipeWire graph.
+"""Read the default PipeWire sink for mpv's local audio-spdif option.
 
-The player claims passthrough, and gives mpv ``audio-spdif``, for exactly
-the encoded formats the current default sink accepts. Two measured facts
-make that a correctness rule rather than a preference
-(rog_audio docs/MEDIA_AUDIO.md, section 14.3):
-
-* WirePlumber links an encoded stream to another sink that accepts it when
-  the default sink does not, so asking for more than the route takes would
-  move the sound to a different device than the one the viewer chose.
-* mpv on PipeWire does not fall back to decoding when no sink accepts the
-  stream: playback is silent and the file ends.
-
-Reads only: ``pw-dump`` once, or ``pw-dump --monitor`` to follow changes.
-Without PipeWire the answer is "no encoded formats", which keeps the
-decode-everything claims the player made before.
+Read ``pw-dump`` once or follow changes with ``pw-dump --monitor``. With no
+PipeWire route, the empty codec list makes mpv decode to PCM.
 """
 
 import json
 import subprocess
 import threading
 
-# PipeWire IEC958 codec names -> (plurx codec, mpv --audio-spdif name).
+# PipeWire IEC958 codec names mapped to mpv's audio-spdif values.
 CODECS = {
-    "AC3": ("ac3", "ac3"),
-    "EAC3": ("eac3", "eac3"),
-    "DTS": ("dts", "dts"),
-    # DTS-HD passes DTS-HD MA and DTS:X; plurx names every DTS track "dts".
-    "DTS-HD": ("dts", "dts-hd"),
-    "TrueHD": ("truehd", "truehd"),
+    "AC3": "ac3",
+    "EAC3": "eac3",
+    "DTS": "dts",
+    "DTS-HD": "dts-hd",
+    "TrueHD": "truehd",
+    "MPEG2-AAC": "aac",
+    "MPEG": "mp3",
 }
-SPDIF_ORDER = ("ac3", "eac3", "dts", "dts-hd", "truehd")
-# IEC 61937 frame rates a sink takes for each family (the server checks a
-# source's rate against them; encoded audio is 32-48 kHz at the source).
-PASSTHROUGH_RATES_HZ = [32000, 44100, 48000]
+SPDIF_ORDER = ("ac3", "eac3", "dts", "dts-hd", "truehd", "aac", "mp3")
 
 
 class Route:
@@ -51,22 +37,12 @@ class Route:
         return f"Route({self.sink!r}, {self.pcm_channels!r}, {self.encoded!r})"
 
     @property
-    def passthrough_codecs(self):
-        """plurx codec names the route can take as bitstreams."""
-        return sorted({CODECS[c][0] for c in self.encoded})
-
-    @property
     def mpv_audio_spdif(self):
         """The value for mpv's audio-spdif: empty means decode everything."""
-        names = {CODECS[c][1] for c in self.encoded}
+        names = {CODECS[c] for c in self.encoded}
         if "dts-hd" in names:
             names.add("dts")  # mpv's DTS-HD output also carries plain DTS.
         return ",".join(n for n in SPDIF_ORDER if n in names)
-
-    @property
-    def passthrough_channels(self):
-        """Channels a bitstream route carries: 8 for HBR codecs, else 2."""
-        return 8 if {"TrueHD", "DTS-HD"} & set(self.encoded) else 2
 
 
 NO_ROUTE = Route()

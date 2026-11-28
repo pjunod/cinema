@@ -1,0 +1,1 @@
+- **2026-11-27 · Linux Cinema audio:** Codex implemented route-local passthrough and stable decoder claims. The private TrueHD bench switched from encoded audio to PCM and back in one mpv process. Project-package and receiver acceptance remain open. [Linux player plan](../docs/clients/LINUX-PLAYER-PLAN.md).

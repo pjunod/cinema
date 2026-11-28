@@ -10,16 +10,10 @@ where docs/clients/LINUX-PLAYER-PLAN.md section 3.2 says otherwise:
 * ``display`` carries no ``max_nits``: on the preserved route the player maps
   locally at the compositor's target, so the server never display-targets
   this client, and a guessed peak would be an over-claim.
-* audio is every codec mpv decodes, at most 8 channels; mpv passes the
-  source's layout and the system audio graph downmixes for the route. A codec
-  the current output accepts as a bitstream (``audio_route.Route``, read from
-  PipeWire) is claimed with ``passthrough: true`` so the server may keep the
-  original track. The claim is rebuilt for every decision, because the output
-  can change between titles.
+* Audio claims describe mpv's decoders. PipeWire route changes affect only
+  local output, so these claims remain stable for the playback session.
 * no subtitle overlays in v1; text subtitles load as sidecar tracks.
 """
-
-from .audio_route import NO_ROUTE
 
 PRESENT = ["sdr", "pq", "hlg"]
 AUDIO_CODECS = ["aac", "ac3", "eac3", "alac", "mp3", "opus", "flac", "vorbis", "truehd", "dts"]
@@ -42,7 +36,7 @@ def control_capabilities(native_dovi=False):
             "dual_player_preparation": False}
 
 
-def device_caps(build, native_dovi=False, route=NO_ROUTE):
+def device_caps(build, native_dovi=False):
     return {
         "v": 2,
         "client": {"kind": "linux-player", "build": build[:48],
@@ -55,7 +49,7 @@ def device_caps(build, native_dovi=False, route=NO_ROUTE):
         ],
         "audio": list(AUDIO_CODECS),
         "audio_sinks": [
-            {"codec": codec, "max_channels": 8, "passthrough": codec in route.passthrough_codecs,
+            {"codec": codec, "max_channels": 8, "passthrough": False,
              "sample_rates_hz": list(SAMPLE_RATES_HZ)}
             for codec in AUDIO_CODECS
         ],
