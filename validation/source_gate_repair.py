@@ -89,7 +89,8 @@ WORKFLOW = 'ci.yml'
 # Package smoke uses a per-architecture deadline and a stable runner group.
 # Direct main image dispatches and fresh native promotions require complete
 # Store shards and schema lineage. Retained Store units use the legacy path.
-WORKFLOW_SHA256 = 'ea8f417a95f47c564c78b6e7cfa0bee319482867c817975d6b19780d26a2c458'
+# Official Rust partitions leave the reviewed legacy continuation recipe intact.
+WORKFLOW_SHA256 = 'e1e1cdd3f68e4c4a71c28fa3072b5cc0d5a94c7b3b4225291afdcc94761bbdd7'
 
 
 def prior_run(api, value, binding, repository, *, current_run=None):
