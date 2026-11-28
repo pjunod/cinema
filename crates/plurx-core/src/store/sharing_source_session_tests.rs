@@ -3458,7 +3458,7 @@ async fn sharing_source_designation_settled_anchor_re_elects_only_after_all_file
 
 #[derive(Clone, Copy)]
 enum PreparationInterleave {
-    Heartbeat,
+    HeartbeatAfterWriteWindow,
     FileChangedWithoutHeartbeat,
     StoreError,
     ObservationExpiredAfterAssertion,
@@ -3494,12 +3494,17 @@ impl super::super::sharing::Backend for PreparationInterleavedStore<'_> {
             + 1;
         if self.repeat || call == self.at {
             match self.action {
-                PreparationInterleave::Heartbeat => {
+                PreparationInterleave::HeartbeatAfterWriteWindow => {
                     let Value::Integer(upper) = &statements[0].1[2] else {
                         panic!("bound production upper timestamp")
                     };
+                    // The SQL fence admits heartbeats within the write window.
+                    // Model a paused assertion that resumes after it expires.
+                    let window =
+                        crate::cluster::timing::membership::SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS;
+                    super::super::sharing::LogicalClock::advance(window);
                     let heartbeat = now_ms()?;
-                    assert!(heartbeat > *upper);
+                    assert!(heartbeat > *upper + window);
                     self.store.sharing_txn(vec![
                         ("UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(), vec![heartbeat.into()]),
                         ("UPDATE cluster_node_capabilities SET last_seen_at=$1 WHERE node_id='voter'".into(), vec![heartbeat.into()]),
@@ -3610,7 +3615,7 @@ async fn sharing_source_preparation_refresh_recovers_only_same_floor_heartbeat()
                 store: &store,
                 at,
                 repeat: false,
-                action: PreparationInterleave::Heartbeat,
+                action: PreparationInterleave::HeartbeatAfterWriteWindow,
                 assertions: std::sync::atomic::AtomicUsize::new(0),
             };
             let before = preparation_members(&store).await;
@@ -3730,7 +3735,7 @@ async fn sharing_source_preparation_refresh_never_retries_errors_unchanged_refus
     for action in [
         PreparationInterleave::FileChangedWithoutHeartbeat,
         PreparationInterleave::StoreError,
-        PreparationInterleave::Heartbeat,
+        PreparationInterleave::HeartbeatAfterWriteWindow,
     ] {
         let store = SqliteStore::open_in_memory().expect("memory");
         let (authority, credential) = preparation_seed(&store).await;
@@ -3742,7 +3747,7 @@ async fn sharing_source_preparation_refresh_never_retries_errors_unchanged_refus
             action,
             assertions: std::sync::atomic::AtomicUsize::new(0),
         };
-        if matches!(action, PreparationInterleave::Heartbeat) {
+        if matches!(action, PreparationInterleave::HeartbeatAfterWriteWindow) {
             for _ in 0..4 {
                 assert!(matches!(
                     prepare_media_authority(
