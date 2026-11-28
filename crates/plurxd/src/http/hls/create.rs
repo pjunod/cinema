@@ -649,7 +649,8 @@ impl CreateSession {
         caps: &plurx_core::playback::DeviceCaps,
         copy_scope: Option<(bool, bool)>,
     ) -> crate::media_pool::QualityCatalogRequest {
-        let audio_claim = plurx_core::playback::audio::AudioClaim::from_caps(caps)
+        let audio_claim = self
+            .copy_audio_claim(source, caps, copy_scope)
             .ok()
             .flatten();
         let copy_audio = audio_claim.as_ref().map(|claim| {
@@ -658,7 +659,7 @@ impl CreateSession {
                 claim,
                 self.audio,
                 self.audio_offset_ms.unwrap_or(0),
-                plurx_core::playback::audio::AudioRoute::Progressive,
+                claim.muxed_copy_route(),
             )
         });
         crate::media_pool::QualityCatalogRequest {
@@ -690,6 +691,26 @@ impl CreateSession {
             subtitle_burn: self.subtitle_burn,
             presentation: crate::transcode::Presentation::Vod,
         }
+    }
+
+    fn copy_audio_claim(
+        &self,
+        source: &MediaFile,
+        caps: &plurx_core::playback::DeviceCaps,
+        copy_scope: Option<(bool, bool)>,
+    ) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
+        let split_requested = self.split_audio.unwrap_or_else(|| caps.plays_split_av());
+        // Native FEL can negotiate a rolling split without the basic split flag.
+        let native_fel = self.transport.as_deref() == Some("native")
+            && copy_scope.is_some_and(|(_, convert)| convert);
+        muxed_catalog_audio_claim(
+            source,
+            caps,
+            self.audio,
+            self.audio_offset_ms.unwrap_or(0),
+            split_requested || native_fel,
+            copy_scope,
+        )
     }
 
     pub(super) fn candidate_auto_policy(&self) -> bool {
@@ -994,6 +1015,37 @@ pub(crate) fn normalize_catalog_selection(
     Ok(())
 }
 
+pub(crate) fn muxed_catalog_audio_claim(
+    file: &MediaFile,
+    caps: &plurx_core::playback::DeviceCaps,
+    audio_index: Option<i64>,
+    offset_ms: i64,
+    split_requested: bool,
+    copy_scope: Option<(bool, bool)>,
+) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
+    use plurx_core::playback::audio::AudioClaim;
+
+    caps.validate_hls_audio()?;
+    if copy_scope.is_none() || split_requested {
+        return AudioClaim::from_caps(caps);
+    }
+    AudioClaim::for_muxed_copy(caps, selected_copy_audio(file, audio_index), offset_ms)
+}
+
+fn selected_copy_audio(
+    file: &MediaFile,
+    audio_index: Option<i64>,
+) -> Option<&plurx_core::domain::AudioStream> {
+    audio_index.map_or_else(
+        || file.audio_streams.first(),
+        |index| {
+            file.audio_streams
+                .iter()
+                .find(|stream| stream.index == index)
+        },
+    )
+}
+
 /// One selected-track/offset resolver for catalog Copy identity and execution.
 fn selected_audio_delivery(
     file: &MediaFile,
@@ -1002,14 +1054,7 @@ fn selected_audio_delivery(
     audio_offset_ms: i64,
     route: plurx_core::playback::audio::AudioRoute,
 ) -> plurx_core::playback::audio::AudioDelivery {
-    let selected = audio_index.map_or_else(
-        || file.audio_streams.first(),
-        |index| {
-            file.audio_streams
-                .iter()
-                .find(|stream| stream.index == index)
-        },
-    );
+    let selected = selected_copy_audio(file, audio_index);
     plurx_core::playback::audio::resolve_audio(selected, &claim.profile(), route, audio_offset_ms)
 }
 
@@ -1019,24 +1064,27 @@ pub(crate) fn reconcile_request_audio(
     source: Option<&MediaFile>,
     request: &mut crate::transcode::SessionRequest,
 ) {
-    if let (Some(file), Some(claim)) = (source, request.audio_claim.as_ref()) {
-        let route = match request.kind {
-            crate::transcode::SessionKind::Copy { .. } => {
-                plurx_core::playback::audio::AudioRoute::Progressive
-            }
-            _ => plurx_core::playback::audio::AudioRoute::EncodedVod,
-        };
+    use plurx_core::playback::audio::AudioClaim;
+
+    let copy = matches!(request.kind, crate::transcode::SessionKind::Copy { .. });
+    if request.split_audio || !copy {
+        request.audio_claim = request
+            .audio_claim
+            .take()
+            .and_then(AudioClaim::without_muxed_copy);
+    }
+    if let (Some(file), Some(claim), crate::transcode::SessionKind::Copy { aac, .. }) =
+        (source, request.audio_claim.as_ref(), &mut request.kind)
+    {
         let delivery = selected_audio_delivery(
             file,
             claim,
             request.audio_index,
             request.audio_offset_ms,
-            route,
+            claim.muxed_copy_route(),
         );
-        if let crate::transcode::SessionKind::Copy { aac, .. } = &mut request.kind {
-            *aac = delivery.transcodes();
-            request.audio_delivery = Some(delivery);
-        }
+        *aac = delivery.transcodes();
+        request.audio_delivery = Some(delivery);
     }
 }
 
@@ -1055,15 +1103,7 @@ pub(crate) fn claimless_copy_converts_audio(
     asked: bool,
 ) -> bool {
     // The track the copy's `-map 0:a:N?` takes: the selected one, else the first.
-    let selected = audio_index.map_or_else(
-        || source.audio_streams.first(),
-        |index| {
-            source
-                .audio_streams
-                .iter()
-                .find(|stream| stream.index == index)
-        },
-    );
+    let selected = selected_copy_audio(source, audio_index);
     asked
         || selected.is_some_and(|stream| {
             !caps.allows_audio_stream(stream)
@@ -1081,13 +1121,20 @@ pub(crate) fn reconcile_claimless_copy_audio(
     if request.audio_claim.is_some() {
         return;
     }
-    let (Some(file), Some(caps)) = (source, caps) else {
+    let Some(file) = source else {
         return;
     };
     let crate::transcode::SessionKind::Copy { aac, .. } = &mut request.kind else {
         return;
     };
-    *aac = claimless_copy_converts_audio(file, caps, request.audio_index, *aac);
+    *aac = caps.map_or_else(
+        || {
+            *aac || selected_copy_audio(file, request.audio_index).is_some_and(|stream| {
+                !plurx_core::transcode::copy_mp4_carries_audio_codec(&stream.codec)
+            })
+        },
+        |caps| claimless_copy_converts_audio(file, caps, request.audio_index, *aac),
+    );
 }
 
 /// The plan for a build that sends no caps document: its echo, plus the one
@@ -2703,7 +2750,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
     let audio_claim = body
         .caps
         .as_ref()
-        .map(plurx_core::playback::audio::AudioClaim::from_caps)
+        .map(|caps| match source {
+            Some(source) => body.copy_audio_claim(source, caps, original_copy_scope),
+            None => plurx_core::playback::audio::AudioClaim::from_caps(caps),
+        })
         .transpose()
         .map_err(|error| ApiError::BadRequest(error.to_owned()))?
         .flatten();

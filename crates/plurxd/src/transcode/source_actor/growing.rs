@@ -424,6 +424,14 @@ impl SourceViewerActor {
                             },
                             probe.as_deref(),
                         );
+                        let codecs = super::super::ladder::audio_delivery_hls_codecs(
+                            codecs,
+                            backing
+                                .request
+                                .audio_delivery
+                                .as_ref()
+                                .filter(|audio| audio.muxed_fmp4_copy_codec().is_some()),
+                        );
                         let context = HlsContext {
                             codec_facts: Some(super::super::response::FrozenHlsCodecFacts::audio(
                                 backing.request.audio_delivery.as_ref(),

@@ -2495,6 +2495,7 @@ fn prepared_audio_inherits_the_snapshot_and_refuses_channel_changes() {
     let mut predecessor = staged_candidate_request();
     predecessor.audio_index = Some(0);
     predecessor.audio_claim = Some(AudioClaim {
+        muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2570,6 +2571,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
     predecessor.presentation = crate::transcode::Presentation::Vod;
     predecessor.audio_index = Some(0);
     predecessor.audio_claim = Some(AudioClaim {
+        muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),

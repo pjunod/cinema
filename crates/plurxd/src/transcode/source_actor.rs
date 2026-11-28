@@ -3221,6 +3221,13 @@ fn source_native_presentation(
             },
             probe,
         );
+        let codecs = super::ladder::audio_delivery_hls_codecs(
+            codecs,
+            facts
+                .audio_delivery
+                .as_ref()
+                .filter(|audio| audio.muxed_fmp4_copy_codec().is_some()),
+        );
         let context = HlsContext {
             codec_facts: Some(super::response::FrozenHlsCodecFacts::audio(
                 facts.audio_delivery.as_ref(),

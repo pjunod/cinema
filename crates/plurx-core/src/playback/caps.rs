@@ -269,6 +269,12 @@ pub struct DeviceCaps {
     /// route. Empty preserves the legacy codec-only behavior.
     #[serde(default)]
     pub audio_sinks: Vec<AudioSink>,
+    /// Qualified muxed HLS audio sample entries, with a profile suffix for DTS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hls_audio_sample_entries: Vec<String>,
+    /// Encoded receiver routes for the muxed HLS claim. Rates are source rates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hls_audio_sinks: Vec<AudioSink>,
     #[serde(default)]
     pub containers: Vec<String>,
     #[serde(default)]
@@ -437,6 +443,8 @@ impl DeviceCaps {
                     })
                 })
                 .collect(),
+            hls_audio_sample_entries: Vec::new(),
+            hls_audio_sinks: Vec::new(),
             containers: legacy.containers.clone(),
             transports: Vec::new(),
             progressive_hevc_sample_entries: None,
@@ -479,6 +487,8 @@ impl DeviceCaps {
         self.video.is_empty()
             && self.audio.is_empty()
             && self.audio_sinks.is_empty()
+            && self.hls_audio_sample_entries.is_empty()
+            && self.hls_audio_sinks.is_empty()
             && self.containers.is_empty()
             && self.progressive_hevc_sample_entries.is_none()
             && self.hls_hevc_sample_entries.is_none()
@@ -491,6 +501,7 @@ impl DeviceCaps {
     /// that would otherwise turn a restrictive claim into a different one.
     pub fn validate_progressive_hevc_sample_entries(&self) -> Result<(), &'static str> {
         self.validate_hls_hevc_sample_entries()?;
+        self.validate_hls_audio()?;
         let Some(entries) = self.progressive_hevc_sample_entries.as_ref() else {
             return Ok(());
         };
@@ -529,20 +540,46 @@ impl DeviceCaps {
         Ok(())
     }
 
+    pub fn validate_hls_audio(&self) -> Result<(), &'static str> {
+        let mut entries = BTreeSet::new();
+        for entry in &self.hls_audio_sample_entries {
+            if !matches!(entry.as_str(), "mlpa" | "mp4a.A9:dts" | "mp4a.A9:dts-hd-ma")
+                || !entries.insert(entry)
+            {
+                return Err("hls_audio_sample_entries contains an unsupported or duplicate entry");
+            }
+        }
+        if self.hls_audio_sinks.iter().any(|sink| {
+            !matches!(sink.codec.as_str(), "truehd" | "dts" | "dts-hd-ma")
+                || !sink.passthrough
+                || sink.sample_rates_hz.is_empty()
+        }) {
+            return Err(
+                "hls_audio_sinks requires a supported passthrough codec and source sample rates",
+            );
+        }
+        Self::validate_audio_sink_list(&self.hls_audio_sinks, true)
+    }
+
     /// Validate the bounded, unambiguous audio-sink vocabulary before it can
     /// influence a playback decision.
     pub fn validate_audio_sinks(&self) -> Result<(), &'static str> {
-        if self.audio_sinks.len() > 16 {
+        Self::validate_audio_sink_list(&self.audio_sinks, false)
+    }
+
+    fn validate_audio_sink_list(sinks: &[AudioSink], muxed_hls: bool) -> Result<(), &'static str> {
+        if sinks.len() > 16 {
             return Err("audio_sinks must contain at most 16 entries");
         }
         let mut seen = BTreeSet::new();
-        for sink in &self.audio_sinks {
+        for sink in sinks {
             let codec = sink.codec.trim().to_ascii_lowercase();
             if codec.is_empty()
                 || codec.len() > 16
                 || !codec
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+                    && !(muxed_hls && codec == "dts-hd-ma")
             {
                 return Err("audio_sinks contains an invalid codec");
             }

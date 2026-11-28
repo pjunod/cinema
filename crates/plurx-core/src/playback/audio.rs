@@ -20,6 +20,8 @@ pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub struct AudioClaim {
     pub decoders: Vec<String>,
     pub sinks: Vec<AudioSink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muxed_copy: Option<MuxedFmp4CopyClaim>,
 }
 
 impl AudioClaim {
@@ -47,7 +49,45 @@ impl AudioClaim {
             sink.sample_rates_hz.sort_unstable();
         }
         sinks.sort_by(|a, b| a.codec.cmp(&b.codec));
-        Ok(Some(Self { decoders, sinks }))
+        Ok(Some(Self {
+            decoders,
+            sinks,
+            muxed_copy: None,
+        }))
+    }
+
+    /// Freeze authority for this selected track only. Split and progressive
+    /// callers keep the ordinary claim, whose durable representation is unchanged.
+    pub fn for_muxed_copy(
+        caps: &super::DeviceCaps,
+        source: Option<&AudioStream>,
+        offset_ms: i64,
+    ) -> Result<Option<Self>, &'static str> {
+        let mut claim = Self::from_caps(caps)?;
+        caps.validate_hls_audio()?;
+        if let Some(codec) =
+            source.and_then(|stream| MuxedFmp4CopyClaim::admit(caps, stream, offset_ms))
+        {
+            claim
+                .get_or_insert_with(|| Self {
+                    decoders: Vec::new(),
+                    sinks: Vec::new(),
+                    muxed_copy: None,
+                })
+                .muxed_copy = Some(codec);
+        }
+        Ok(claim)
+    }
+
+    pub fn muxed_copy_route(&self) -> AudioRoute {
+        self.muxed_copy
+            .map_or(AudioRoute::Progressive, AudioRoute::MuxedFmp4Copy)
+    }
+
+    /// Project a muxed source claim back to the ordinary audio contract.
+    pub fn without_muxed_copy(mut self) -> Option<Self> {
+        let was_muxed_only = self.muxed_copy.take().is_some() && self.sinks.is_empty();
+        (!was_muxed_only).then_some(self)
     }
 
     pub fn profile(&self) -> DeviceProfile {
@@ -60,7 +100,8 @@ impl AudioClaim {
     }
 
     pub fn valid_snapshot(&self) -> bool {
-        self.decoders.len() <= 6
+        self.muxed_copy.is_none_or(|claim| claim.index >= 0)
+            && self.decoders.len() <= 6
             && self.decoders.iter().all(|codec| {
                 matches!(
                     codec.as_str(),
@@ -73,6 +114,84 @@ impl AudioClaim {
             }
             .validate_audio_sinks()
             .is_ok()
+    }
+}
+
+/// A codec family whose fMP4 representation needs explicit client authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MuxedFmp4Audio {
+    Truehd,
+    Dts,
+}
+
+impl MuxedFmp4Audio {
+    fn codec(self) -> &'static str {
+        match self {
+            Self::Truehd => "truehd",
+            Self::Dts => "dts",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct MuxedFmp4CopyClaim {
+    codec: MuxedFmp4Audio,
+    index: i64,
+    channels: Option<i64>,
+    sample_rate: Option<i64>,
+}
+
+impl MuxedFmp4CopyClaim {
+    fn matches(self, source: &AudioStream) -> bool {
+        self.codec.codec() == source.codec
+            && self.index == source.index
+            && self.channels == source.channels
+            && self.sample_rate == source.sample_rate
+    }
+
+    fn admit(caps: &super::DeviceCaps, source: &AudioStream, offset_ms: i64) -> Option<Self> {
+        if caps.v != super::DeviceCaps::VERSION || offset_ms != 0 {
+            return None;
+        }
+        let has_entry = |entry: &str| {
+            caps.hls_audio_sample_entries
+                .iter()
+                .any(|claim| claim == entry)
+        };
+        let codec = match source.codec.as_str() {
+            "truehd" if has_entry("mlpa") => MuxedFmp4Audio::Truehd,
+            // The catalog records both profiles as "dts". Require the client to
+            // admit both before serving a track whose profile is unavailable.
+            "dts" if has_entry("mp4a.A9:dts") && has_entry("mp4a.A9:dts-hd-ma") => {
+                MuxedFmp4Audio::Dts
+            }
+            _ => return None,
+        };
+        let decodes = caps
+            .audio
+            .iter()
+            .any(|name| name.trim().eq_ignore_ascii_case(codec.codec()));
+        let passthrough = |name: &str| {
+            let channels = source.channels.and_then(|value| u8::try_from(value).ok());
+            let rate = source
+                .sample_rate
+                .and_then(|value| u32::try_from(value).ok());
+            caps.hls_audio_sinks.iter().any(|sink| {
+                sink.codec == name
+                    && sink.passthrough
+                    && channels.is_some_and(|channels| (1..=sink.max_channels).contains(&channels))
+                    && rate.is_some_and(|rate| sink.sample_rates_hz.contains(&rate))
+            })
+        };
+        let receiver_admits = passthrough(codec.codec())
+            && (codec != MuxedFmp4Audio::Dts || passthrough("dts-hd-ma"));
+        (decodes || receiver_admits).then_some(Self {
+            codec,
+            index: source.index,
+            channels: source.channels,
+            sample_rate: source.sample_rate,
+        })
     }
 }
 
@@ -112,6 +231,7 @@ pub struct AudioSink {
 pub fn canonical_producer_claim() -> AudioClaim {
     AudioClaim {
         decoders: vec!["aac".to_owned()],
+        muxed_copy: None,
         sinks: vec![AudioSink {
             codec: "aac".to_owned(),
             max_channels: 2,
@@ -125,6 +245,7 @@ pub fn canonical_producer_claim() -> AudioClaim {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioRoute {
     Progressive,
+    MuxedFmp4Copy(MuxedFmp4CopyClaim),
     RollingHls,
     EncodedVod,
 }
@@ -254,6 +375,16 @@ impl AudioDelivery {
             .expect("audio delivery contains only serializable values")
     }
 
+    /// Codec whose muxed copy has an explicit fMP4 sample-entry contract.
+    pub fn muxed_fmp4_copy_codec(&self) -> Option<&str> {
+        match &self.action {
+            AudioAction::Copy { codec, .. } if matches!(codec.as_str(), "truehd" | "dts") => {
+                Some(codec)
+            }
+            _ => None,
+        }
+    }
+
     /// What a client's audio decoder is configured for: codec and channel
     /// count. A prepared quality handoff splices at a discontinuity, so the
     /// encoder's bitrate, copy-versus-encode and sample rate may change there,
@@ -359,7 +490,7 @@ fn route_admits_copy(route: AudioRoute, codec: &str) -> bool {
     match route {
         AudioRoute::EncodedVod => false,
         AudioRoute::RollingHls => matches!(codec.as_str(), "aac" | "ac3" | "eac3" | "mp3"),
-        AudioRoute::Progressive => matches!(
+        AudioRoute::Progressive | AudioRoute::MuxedFmp4Copy(_) => matches!(
             codec.as_str(),
             "aac" | "ac3" | "eac3" | "mp3" | "flac" | "alac"
         ),
@@ -441,9 +572,17 @@ pub fn resolve_audio(
                 }))
     });
     let legacy_codec = legacy_claim || explicit_sink.is_none();
-    let copy_admitted = route_admits_copy(route, &codec)
-        && audio_offset_ms == 0
-        && (sink_admits || (legacy_codec && codec_allowed && route == AudioRoute::Progressive));
+    let qualified_muxed_copy =
+        matches!(route, AudioRoute::MuxedFmp4Copy(claim) if claim.matches(source));
+    let normal_copy = route_admits_copy(route, &codec)
+        && (sink_admits
+            || (legacy_codec
+                && codec_allowed
+                && matches!(
+                    route,
+                    AudioRoute::Progressive | AudioRoute::MuxedFmp4Copy(_)
+                )));
+    let copy_admitted = audio_offset_ms == 0 && (qualified_muxed_copy || normal_copy);
     if copy_admitted {
         return AudioDelivery {
             action: AudioAction::Copy {
@@ -461,10 +600,10 @@ pub fn resolve_audio(
     // otherwise retains the source channel count at 256 kbit/s.
     if legacy_claim {
         return match route {
-            AudioRoute::Progressive if source_channels == 6 => {
+            AudioRoute::Progressive | AudioRoute::MuxedFmp4Copy(_) if source_channels == 6 => {
                 encoded("aac", 6, 320, source, "legacy copy-video audio conversion")
             }
-            AudioRoute::Progressive => encoded(
+            AudioRoute::Progressive | AudioRoute::MuxedFmp4Copy(_) => encoded(
                 "aac",
                 source_channels,
                 256,
@@ -1011,6 +1150,68 @@ mod tests {
                 "only a true passthrough claim can replace decoder evidence"
             );
         }
+    }
+
+    #[test]
+    fn muxed_fmp4_audio_requires_container_and_decoder_or_receiver_evidence() {
+        let mut caps = DeviceCaps {
+            v: DeviceCaps::VERSION,
+            audio: vec!["truehd".into(), "dts".into(), "mlp".into()],
+            hls_audio_sample_entries: vec!["mlpa".into(), "mp4a.A9:dts".into()],
+            ..DeviceCaps::default()
+        };
+        let truehd = source("truehd", 8);
+        let dts = source("dts", 6);
+        let claim = |caps: &DeviceCaps, input: &AudioStream, offset_ms| {
+            AudioClaim::for_muxed_copy(caps, Some(input), offset_ms).unwrap()
+        };
+        let truehd_claim = claim(&caps, &truehd, 0).unwrap();
+        assert!(claim(&caps, &dts, 0).is_none());
+        assert!(claim(&caps, &source("mlp", 6), 0).is_none());
+        assert!(claim(&caps, &truehd, 20).is_none());
+        caps.hls_audio_sample_entries
+            .push("mp4a.A9:dts-hd-ma".into());
+        assert!(claim(&caps, &dts, 0).is_some());
+
+        let profile = truehd_claim.profile();
+        let resolve = |input: &AudioStream, route| resolve_audio(Some(input), &profile, route, 0);
+        assert_eq!(
+            resolve(&truehd, truehd_claim.muxed_copy_route()).muxed_fmp4_copy_codec(),
+            Some("truehd")
+        );
+        assert!(resolve(&truehd, AudioRoute::Progressive).transcodes());
+        assert!(resolve(&truehd, AudioRoute::RollingHls).transcodes());
+        assert!(resolve(&truehd, AudioRoute::EncodedVod).transcodes());
+        let mut other_track = truehd.clone();
+        other_track.index += 1;
+        assert!(resolve(&other_track, truehd_claim.muxed_copy_route()).transcodes());
+
+        caps.audio.clear();
+        assert!(claim(&caps, &truehd, 0).is_none());
+        caps.hls_audio_sinks = vec![AudioSink {
+            codec: "truehd".into(),
+            max_channels: 8,
+            passthrough: true,
+            sample_rates_hz: vec![48_000],
+        }];
+        assert!(claim(&caps, &truehd, 0).is_some());
+        let mut unsupported_rate = truehd.clone();
+        unsupported_rate.sample_rate = Some(44_100);
+        assert!(claim(&caps, &unsupported_rate, 0).is_none());
+        caps.hls_audio_sample_entries.clear();
+        assert!(claim(&caps, &truehd, 0).is_none());
+
+        let serialized = serde_json::to_string(&truehd_claim).unwrap();
+        let restored: AudioClaim = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored, truehd_claim);
+        assert!(restored.without_muxed_copy().is_none());
+        assert_eq!(
+            canonical_producer_claim().without_muxed_copy(),
+            Some(canonical_producer_claim()),
+        );
+        assert!(!serde_json::to_string(&canonical_producer_claim())
+            .unwrap()
+            .contains("muxed_copy"));
     }
 
     #[test]

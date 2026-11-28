@@ -2687,6 +2687,75 @@ fn stored_hevc_scan_verdict_matches_the_probed_refinement() {
 }
 
 #[test]
+fn muxed_truehd_copy_relaxes_only_the_mp4_output() {
+    use crate::playback::audio::{AudioAction, AudioDelivery};
+
+    let mut media = file(None);
+    media.audio_streams = vec![crate::domain::AudioStream {
+        codec: "truehd".into(),
+        channels: Some(8),
+        ..Default::default()
+    }];
+    let video = CopyVideoOptions::new(false, false);
+    let delivery = |codec: &str| AudioDelivery {
+        action: AudioAction::Copy {
+            codec: codec.into(),
+            channels: 8,
+        },
+        downmix: None,
+        reason: String::new(),
+    };
+    for (audio, expected) in [
+        (Some(delivery("truehd")), true),
+        (Some(delivery("dts")), false),
+        (None, false),
+    ] {
+        let pipe = copy_pipe_args_with_audio_delivery(
+            &media,
+            0.0,
+            None,
+            audio.is_none(),
+            Pacing::unpaced(),
+            video,
+            audio.as_ref(),
+        );
+        let hls = hls_copy_args_with_audio_delivery(
+            &media,
+            0.0,
+            None,
+            audio.is_none(),
+            Pacing::unpaced(),
+            video,
+            0,
+            "init.mp4",
+            "output",
+            audio.as_ref(),
+        );
+        assert_eq!(
+            pipe.windows(2)
+                .any(|pair| pair == ["-strict", "experimental"]),
+            expected
+        );
+        assert_eq!(
+            hls.windows(2)
+                .any(|pair| pair == ["-hls_segment_options", "strict=experimental"]),
+            expected
+        );
+        if expected {
+            let input = pipe.iter().position(|arg| arg == "-i").unwrap();
+            let strict = pipe.iter().position(|arg| arg == "-strict").unwrap();
+            let output = pipe.iter().position(|arg| arg == "-f").unwrap();
+            assert!(input < strict && strict < output);
+        }
+    }
+    assert!(
+        !copy_video_only_pipe_args(&media, 0.0, Pacing::unpaced(), video)
+            .iter()
+            .any(|arg| arg == "experimental")
+    );
+}
+
+#[test]
 fn split_copy_video_is_the_muxed_copy_video_without_any_audio_input() {
     let mut media = file(None);
     media.audio_offset_ms = 250;

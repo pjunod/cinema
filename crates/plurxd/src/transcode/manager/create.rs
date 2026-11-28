@@ -4828,6 +4828,7 @@ impl TranscodeManager {
                         Some(&executable.digest),
                         Some(&engine.digest),
                         raster,
+                        req.audio_delivery.as_ref(),
                     );
                     if !source.unchanged().await {
                         return Err(vod_refusal_error(

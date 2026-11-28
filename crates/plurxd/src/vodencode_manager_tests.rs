@@ -3398,6 +3398,7 @@ async fn a_candidate_rolling_fallback_refuses_a_source_replaced_after_the_vod_at
         Some(&executable.digest),
         Some(&engine.digest),
         raster,
+        None,
     );
     context.candidate_id =
         plurx_core::playback::candidate::CandidateId::for_recipe_digest(context.recipe_digest);
@@ -3567,6 +3568,7 @@ async fn a_processed_auto_candidate_that_cannot_be_consumed_degrades_to_its_ordi
         Some(&executable.digest),
         Some(&engine.digest),
         raster,
+        None,
     );
     ordinary_context.candidate_id = CandidateId::for_recipe_digest(ordinary_context.recipe_digest);
     ordinary_context.canonical_caps = Some(caps.clone());

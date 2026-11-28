@@ -33,7 +33,7 @@ async fn durable_restore_checks_incoming_tuple_when_healthy_same_key_rendition_i
         Arc::clone(&session.incarnation)
     };
     let mut different = original.clone();
-    different.audio_claim = Some(plurx_core::playback::audio::AudioClaim { decoders: vec!["aac".into()], sinks: vec![] });
+    different.audio_claim = Some(plurx_core::playback::audio::AudioClaim { muxed_copy: None, decoders: vec!["aac".into()], sinks: vec![] });
     let refused = serve.try_create(VodRecipeRequest {
         split_soundtracks: Vec::new(),
         admission_priority: crate::admission::Priority::Live, root_admission: None, soundtrack: None, companion: None,

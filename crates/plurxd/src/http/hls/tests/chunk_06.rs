@@ -6299,7 +6299,7 @@ async fn ordinary_copy_catalog_audio_matches_reconciled_execution() {
             let query = body.selection_catalog_request(&file, &caps, scope);
             let digest = |audio, offset, subtitle, tuple| copy_candidate_recipe_digest(
                 &file, audio, offset, subtitle, tuple, Some("source-version"),
-                Some("executable"), Some("engine"), (3840, 2160));
+                Some("executable"), Some("engine"), (3840, 2160), None);
             let catalog_digest = digest(query.audio_index, query.audio_offset_ms, query.subtitle_burn,
                 query.copy_contract.expect("original Copy"));
             let candidate = QualityCandidate {
@@ -6441,6 +6441,78 @@ fn claimless_copy_audio_converts_what_the_caps_or_copy_mp4_cannot_take() {
     assert!(matches!(before, SessionKind::Transcode { .. }));
     reconcile_claimless_copy_audio(Some(&file), Some(&profile), &mut request);
     assert_eq!(request.kind, before);
+}
+
+#[test]
+fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
+    use crate::transcode::{copy_candidate_recipe_digest, SessionKind};
+    use plurx_core::domain::AudioStream;
+    use plurx_core::playback::audio::{AudioClaim, AudioDelivery};
+
+    let mut source = dolby_vision_p7_file();
+    source.audio_streams = vec![
+        AudioStream { index: 0, codec: "aac".into(), channels: Some(2), ..Default::default() },
+        AudioStream { index: 3, codec: "truehd".into(), channels: Some(8), ..Default::default() },
+        AudioStream { index: 5, codec: "dts".into(), channels: Some(6), ..Default::default() },
+        AudioStream { index: 7, codec: "mlp".into(), channels: Some(6), ..Default::default() },
+    ];
+    let caps = caps_v2(r#"{"v":2,"audio":["aac","truehd","dts","mlp"],
+        "hls_audio_sample_entries":["mlpa","mp4a.A9:dts","mp4a.A9:dts-hd-ma"]}"#);
+    let profile = plurx_core::playback::DeviceProfile::from_caps_v2(&caps);
+    let digest = |index, contract, delivery: Option<&AudioDelivery>| copy_candidate_recipe_digest(
+        &source, Some(index), 0, None, contract, None, None, None, (3840, 2160), delivery,
+    );
+    for (index, split, expected) in [
+        (3, false, Some("truehd")),
+        (5, false, Some("dts")),
+        (7, false, None),
+        (3, true, None),
+        (5, true, None),
+    ] {
+        let body = CreateSession {
+            copy: Some(true), audio: Some(index), split_audio: Some(split), ..bare_create()
+        };
+        let scope = body.reviewed_copy_scope(None);
+        let catalog = body.selection_catalog_request(&source, &caps, scope);
+        let mut request = body.into_request(source.id, 2160);
+        request.audio_claim = catalog.audio_claim.as_ref().map(|claim| {
+            serde_json::from_value::<AudioClaim>(serde_json::to_value(claim).unwrap()).unwrap()
+        });
+        reconcile_request_audio(Some(&source), &mut request);
+        reconcile_claimless_copy_audio(Some(&source), Some(&profile), &mut request);
+        let SessionKind::Copy { aac, .. } = request.kind else { panic!("expected Copy") };
+        let contract = catalog.copy_contract.unwrap();
+        assert_eq!(contract.0, aac);
+        assert_eq!(aac, expected.is_none());
+        assert_eq!(
+            request.audio_delivery.as_ref().and_then(AudioDelivery::muxed_fmp4_copy_codec),
+            expected,
+        );
+        let args = plurx_core::transcode::hls_copy_args_with_audio_delivery(
+            &source, 0.0, request.audio_index, aac, plurx_core::transcode::Pacing::unpaced(),
+            plurx_core::transcode::CopyVideoOptions::new(false, false), 0, "init.mp4", "output",
+            request.audio_delivery.as_ref(),
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-map", &format!("0:a:{index}?")]));
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["-c:a", "copy"]),
+            expected.is_some(),
+        );
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["-hls_segment_options", "strict=experimental"]),
+            expected == Some("truehd"),
+        );
+        assert_eq!(
+            digest(index, contract, None) == digest(index, contract, request.audio_delivery.as_ref()),
+            expected.is_none(),
+        );
+        if expected.is_some() {
+            request.kind = SessionKind::Transcode { height: 720 };
+            request.audio_delivery = None;
+            reconcile_request_audio(Some(&source), &mut request);
+            assert!(request.audio_claim.is_none(), "marker-only claims leave no encoded wrapper");
+        }
+    }
 }
 
 /// Compare actual emitted IDs across decision discovery (no retained Copy

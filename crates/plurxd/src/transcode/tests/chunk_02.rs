@@ -647,6 +647,7 @@ quality_catalog: None,
     /// `web/player/decode-tiers.js`).
     fn d1_web_stereo_claim() -> plurx_core::playback::audio::AudioClaim {
         plurx_core::playback::audio::AudioClaim {
+            muxed_copy: None,
             decoders: vec!["aac".into(), "flac".into(), "mp3".into()],
             sinks: vec![d1_sink("aac", 2), d1_sink("flac", 2), d1_sink("mp3", 2)],
         }
@@ -747,6 +748,7 @@ quality_catalog: None,
     async fn dolby_copying_client_never_equals_the_speculative_key() {
         let (mgr, file, _work, _cache) = d1_fixture().await;
         let dolby = plurx_core::playback::audio::AudioClaim {
+            muxed_copy: None,
             decoders: vec!["aac".into(), "ac3".into(), "eac3".into()],
             sinks: vec![d1_sink("aac", 2), d1_sink("ac3", 2), d1_sink("eac3", 2)],
         };
@@ -762,6 +764,7 @@ quality_catalog: None,
     async fn six_channel_route_never_equals_the_speculative_key() {
         let (mgr, file, _work, _cache) = d1_fixture().await;
         let surround = plurx_core::playback::audio::AudioClaim {
+            muxed_copy: None,
             decoders: vec!["aac".into(), "eac3".into()],
             sinks: vec![d1_sink("aac", 2), d1_sink("eac3", 6)],
         };
