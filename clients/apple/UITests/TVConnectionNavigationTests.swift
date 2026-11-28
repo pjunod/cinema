@@ -26,8 +26,10 @@ final class TVConnectionNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer()
         let origin = try server.start()
         defer { server.stop() }
-        let app = openLibrary(origin: origin)
+        let app = openSignIn(origin: origin)
         defer { app.terminate() }
+        signInToFixture(in: app)
+        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 15), app.debugDescription)
         app.terminate()
         server.setConnectionFailure(true)
         app.launch()

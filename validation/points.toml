@@ -1600,6 +1600,7 @@ paths = [
   "crates/plurxd/src/web/offline-reader.html",
   "scripts/apple-tv-navigation-test",
   "validation/apple_simulator_runtime.py",
+  "validation/native_tv_transcript.py",
   "tests/operations/test_apple_tv_navigation_runner.py",
 ]
 checks = ["apple-simulators", "apple-tv-navigation", "player-input-fence", "playback-surface-fence"]
