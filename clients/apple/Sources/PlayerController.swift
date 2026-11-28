@@ -3091,24 +3091,27 @@ final class PlayerController: ObservableObject {
 
     func selectAudio(_ index: Int) {
         guard index != selectedAudio || pendingSplitAudio != nil else { return }
-        let actionEpoch = beginViewerAction()
+        _ = beginViewerAction()
         guard index != selectedAudio else { return }
         let credentials = Session.shared.playbackAuthorization
         if let sessionId, let item = player.currentItem, let path = activeMediaPath,
            let url = Session.shared.url(path),
            SplitHLSAudio.ownsMaster(url, origin: credentials.origin, session: sessionId),
            seekState.pendingMs == nil, !isChangingStream, !recipeRevision.needsReopen {
+            let attempt = snapshotAttempt()
             let isOwner = {
                 !Task.isCancelled && self.started && self.player.currentItem === item
                     && self.sessionId == sessionId && self.activeMediaPath == path
-                    && self.viewerActionEpoch == actionEpoch
+                    && self.attemptStillCurrent(attempt, fence: .splitAudioSelectionOwner)
                     && Session.shared.playbackAuthorization.generation == credentials.generation
             }
             pendingSplitAudio = index
             Task {
                 let selected = await selectSplitHLSAudio(index, in: item, url: url,
                                                          token: credentials.token, isOwner: isOwner)
-                guard actionEpoch == viewerActionEpoch, pendingSplitAudio == index else { return }
+                guard attemptStillCurrent(attempt, fence: .splitAudioSelectionCompletion),
+                      pendingSplitAudio == index
+                else { return }
                 pendingSplitAudio = nil
                 guard isOwner() else { return }
                 if selected {
@@ -3119,19 +3122,20 @@ final class PlayerController: ObservableObject {
                     refreshAutoCatalogForViewerRecipe()
                     retainControlSequence(await playbackControl.reportIntent())
                 } else {
-                    reopenWithAudio(index, actionEpoch: actionEpoch)
+                    reopenWithAudio(index)
                 }
             }
             return
         }
-        reopenWithAudio(index, actionEpoch: actionEpoch)
+        reopenWithAudio(index)
     }
 
-    private func reopenWithAudio(_ index: Int, actionEpoch: Int) {
+    private func reopenWithAudio(_ index: Int) {
         let destination = seekState.absolute(
             positionForPlaybackIntent(),
             durationMs: knownDurationMs
         )
+        let attempt = snapshotAttempt()
         currentMs = destination.target
         selectedAudio = index
         configureProgressiveCaptions()
@@ -3147,8 +3151,7 @@ final class PlayerController: ObservableObject {
         audioOverride = index
         Task {
             retainControlSequence(await playbackControl.reportIntent())
-            guard actionEpoch == viewerActionEpoch,
-                  destination.generation == seekState.generation,
+            guard attemptStillCurrent(attempt, fence: .audioReopenAfterControl),
                   selectedAudio == index
             else { return }
             await reopen(at: destination.target)
