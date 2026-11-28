@@ -61,6 +61,7 @@
  * @property {any[]} [audio]               the decision's audio tracks; `default` marks the effective one
  * @property {any[]} [subs]                the decision's subtitle tracks
  * @property {number} [curAudio]           index into `audio`
+ * @property {string|null} [selectedAudioRendition] the stable HLS ID confirmed for the current attachment
  * @property {number} [curSub]             index into `subs`, -1 for none
  * @property {number|null} [burnedSub]     the subtitle burned into the picture, if any
  * @property {any} [preplay]               this playback's pre-play track choice, carried across reopens
@@ -127,6 +128,7 @@
  * hls.js
  * @property {any} hls                     the Hls instance (typed `any` via types/globals.d.ts)
  * @property {any} [hlsStartup]            the startup episode of the current attach (attachHls)
+ * @property {boolean} [nativeMuxedStartupRetried] this playback has attempted its one muxed startup retry
  * @property {number} [hlsRetryUsed]       the one automatic hls.js retry, 0 or 1
  * @property {boolean} [triedFallback]     the remux → transcode fallback was already taken
  * @property {any} [bufTarget]             hls.js buffer targets (bufferTargets(): fwd, back, budget)
