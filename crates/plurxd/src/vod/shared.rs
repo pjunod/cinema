@@ -2767,6 +2767,9 @@ impl Shared {
                     renditions.remove(key);
                     rendition.closed.store(true, Release);
                     rendition.gen_epoch.fetch_add(1, Relaxed);
+                    if stop_exact {
+                        rendition.clear_all_demands();
+                    }
                     rendition.kick();
                     self.pool.close(key);
                     true

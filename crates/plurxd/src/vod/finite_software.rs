@@ -217,13 +217,11 @@ impl FiniteSoftwareProducer {
     }
     /// The demand a successor generation of this producer asks for: the
     /// charge its own role holds, in a fresh family.
-    pub(super) async fn successor_demand(
+    pub(super) fn successor_demand(
         &self,
     ) -> Result<plurx_core::adaptive_resources::runtime::finite_vod::FiniteSuccessorDemand, String>
     {
-        self.owner
-            .lock()
-            .await
+        self.control
             .successor_demand()
             .map_err(|error| format!("finite successor demand: {error}"))
     }
@@ -2047,6 +2045,10 @@ async fn observe(
             bytes,
             digest,
         } => {
+            #[cfg(test)]
+            if owner.start_entry().checked_add(1) == Some(entry) {
+                shared.hooks.get().before_finite_second_segment().await;
+            }
             let init = rendition.identity.lock().await.identity.clone();
             let mut manifest = rendition.manifest.lock().await;
             if manifest

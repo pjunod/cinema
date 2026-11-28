@@ -5,6 +5,7 @@ use native::readers::{OwnedReadChunk, ReaderCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use v2::scratch::{
     AssetIoV1, AssetObservationV1, ByteRangeV1, NativeOutcomeV1, OutputKey, ReaderLeaseV1,
+    ScratchLifecycleV1,
 };
 
 pub struct FiniteReadChunk(OwnedReadChunk);
@@ -781,7 +782,7 @@ impl NodeResourceRuntime {
                 if matches!(io.operation, AssetIoV1::OpenReader { .. }) {
                     // Recheck expansion under the same ledger after known Arm.
                     // Refusal drops only the unopened latch; join records it.
-                    let _ = self.release_reader_open_entry(role.binding, enter);
+                    let _ = self.release_reader_open_entry(role, member, enter);
                 } else {
                     enter.send(()).map_err(|_| OperationError::State)?;
                 }
@@ -1007,9 +1008,11 @@ impl NodeResourceRuntime {
 
     fn release_reader_open_entry(
         &self,
-        binding: ReservationBinding,
+        role: &OwnedRole,
+        member: Uuid,
         enter: tokio::sync::oneshot::Sender<()>,
     ) -> Result<(), OperationError> {
+        let binding = role.binding;
         let state = self
             .ledger
             .inner
@@ -1019,19 +1022,39 @@ impl NodeResourceRuntime {
             .entries
             .get(&binding.reservation)
             .ok_or(OperationError::State)?;
-        if entry.binding != binding
+        if role.refunded
+            || entry.binding != binding
             || entry.durable.is_none()
             || state.invalid
             || state.draining
             || state.native_overage_fenced
             || state.epoch != binding.allocation_epoch
-            || entry.state == ReservationState::UnknownHeld
+            || (entry.state == ReservationState::UnknownHeld
+                && !joined_finite_reader_can_enter(role, member))
         {
             return Err(OperationError::State);
         }
         enter.send(()).map_err(|_| OperationError::State)
     }
 }
+
+/// A normal producer join retains the full R charge as UnknownHeld. An
+/// OpenReader that is already armed on that role may still settle while its
+/// published asset is Open. New selections wait for S in prepare_finite_reader.
+fn joined_finite_reader_can_enter(role: &OwnedRole, member: Uuid) -> bool {
+    role.pending_finite_close.is_none()
+        && role.retirement.is_none()
+        && role
+            .finite_vod
+            .as_ref()
+            .is_some_and(|finite| finite.joined_for_reader_handoff())
+        && role.bootstrap.get(&member).is_some_and(|bootstrap| {
+            bootstrap
+                .fold()
+                .is_some_and(|fold| fold.state().asset.lifecycle == ScratchLifecycleV1::Open)
+        })
+}
+
 fn retry_retained_transition(
     role: &mut OwnedRole,
     journal: &CustodyJournal,

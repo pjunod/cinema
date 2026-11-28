@@ -621,10 +621,22 @@ impl FiniteControl {
 #[derive(Clone)]
 pub struct SoftwareVodControl {
     control: Arc<FiniteControl>,
+    runtime: Arc<NodeResourceRuntime>,
+    original_resources: Option<crate::adaptive_resources::ResourceVector>,
+    original_contained: Option<crate::adaptive_resources::ContainedProducerBound>,
     // Last: the shared final-drop guard observes the control Arc gone.
     _app_guard: Arc<super::finite_lifetime::FiniteAppGuard>,
 }
 impl SoftwareVodControl {
+    /// Request the original producer's charge for a new family while its
+    /// owner may still be running or retiring. The demand holds no grant.
+    pub fn successor_demand(&self) -> Result<FiniteSuccessorDemand, FiniteVodError> {
+        let resources = self.original_resources.ok_or(OperationError::State)?;
+        self.runtime
+            .finite_successor_demand(resources, self.original_contained)
+            .map_err(Into::into)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn qualification_start(&self, scope: FiniteQualificationWindow, before_prepare: Instant) {
         if let Ok(mut timing) = self.control.timing.lock() {
@@ -1592,18 +1604,19 @@ impl SoftwareVodOwner {
     pub fn control(&self) -> SoftwareVodControl {
         SoftwareVodControl {
             control: Arc::clone(&self.control),
+            runtime: Arc::clone(&self.runtime),
+            original_resources: self.original_resources,
+            original_contained: self.original_contained,
             _app_guard: Arc::clone(&self.app_guard),
         }
     }
-    /// Selector only: construction does not open the source or output root.
+
     /// What a successor generation of this owner asks for: its own charge.
     pub fn successor_demand(&self) -> Result<FiniteSuccessorDemand, FiniteVodError> {
-        let resources = self.original_resources.ok_or(OperationError::State)?;
-        self.runtime
-            .finite_successor_demand(resources, self.original_contained)
-            .map_err(Into::into)
+        self.control().successor_demand()
     }
 
+    /// Selector only: construction does not open the source or output root.
     pub fn output(&self) -> FiniteOutput {
         FiniteOutput {
             runtime: Arc::clone(&self.runtime),

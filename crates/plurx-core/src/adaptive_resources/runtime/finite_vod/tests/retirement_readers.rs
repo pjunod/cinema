@@ -750,6 +750,29 @@ async fn finite_retirement_waits_for_same_frozen_reader_io_and_transfers_its_lea
 }
 
 #[tokio::test]
+async fn finite_reader_selected_before_join_opens_on_the_same_charged_output() {
+    let (fixture, reader) = OriginalOutput::produce(Some(EarlyReader::Unarmed)).await;
+    let reader = reader.expect("reader selected before producer join");
+    assert_eq!(fixture.lifecycle().await, ScratchLifecycleV1::Open);
+    let before = fixture.runtime.accounting().unwrap();
+    assert_eq!(before.unknown_peak_producers, 1);
+    let buffer = fixture
+        .output
+        .allocate_response_buffer(fixture.init_len as usize, deadline())
+        .await
+        .expect("original response partition before freeze");
+
+    read_init(&reader, buffer, fixture.init_len).await;
+    drop(reader);
+    let after = fixture.runtime.accounting().unwrap();
+    assert_eq!(after.used, before.used);
+    assert_eq!(after.unknown_peak_producers, 1);
+
+    let retained = fixture.owner.retire_output(deadline()).await.unwrap();
+    fixture.finish(retained).await;
+}
+
+#[tokio::test]
 async fn finite_freeze_waits_for_prepared_unarmed_reader_and_drop_settles_original_selection() {
     let (fixture, reader) = OriginalOutput::produce(Some(EarlyReader::Unarmed)).await;
     let reader = reader.expect("same reader selected before producer join");

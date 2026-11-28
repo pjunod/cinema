@@ -1647,6 +1647,10 @@ struct Shared {
 /// is the struct and the set of await points, not scheduling. `Any` is a
 /// supertrait only so a test can reach the test hooks behind the registry.
 pub(crate) trait VodSharedHooks: std::any::Any + Send + Sync {
+    #[cfg(all(test, target_os = "linux"))]
+    fn before_finite_second_segment(&self) -> crate::seam_hooks::HookFuture<'_> {
+        Box::pin(crate::seam_hooks::HookReady)
+    }
     #[cfg(target_os = "linux")]
     fn before_finite_metadata_reservation(&self, _key: &str) -> crate::seam_hooks::HookFuture<'_> {
         Box::pin(crate::seam_hooks::HookReady)
@@ -1763,6 +1767,8 @@ pub(crate) struct VodSharedTestHooks {
     dormant_purge: crate::seam_hooks::PauseSlot,
     terminal_route_outcomes: StdMutex<HashMap<String, TerminalRouteTestOutcome>>,
     ordinary_materialize: crate::seam_hooks::PauseSlot,
+    #[cfg(target_os = "linux")]
+    finite_second_segment: crate::seam_hooks::PauseSlot,
     cache_presence: crate::seam_hooks::PauseSlot,
     private_marker: crate::seam_hooks::PauseSlot,
     private_registration: crate::seam_hooks::PauseSlot,
@@ -1775,6 +1781,11 @@ pub(crate) struct VodSharedTestHooks {
 
 #[cfg(test)]
 impl VodSharedHooks for VodSharedTestHooks {
+    #[cfg(target_os = "linux")]
+    fn before_finite_second_segment(&self) -> crate::seam_hooks::HookFuture<'_> {
+        self.finite_second_segment.hold()
+    }
+
     fn controlled_driver(
         &self,
         encoding: Option<&Arc<crate::vodencode::Encoding>>,

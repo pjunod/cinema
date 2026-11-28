@@ -64,6 +64,9 @@ pub enum WaitOutcome {
     Ready,
     /// The per-request budget expired → typed `segment_pending` 503.
     Deadline,
+    /// The reader moved off this incarnation and must resolve its session again.
+    #[cfg(target_os = "linux")]
+    Deferred,
     /// The rendition's producer died mid-wait → typed `producer_failed` 502.
     /// Carries the cause so the refusal body can say what actually happened.
     ProducerFailed(String),
@@ -941,7 +944,7 @@ impl WaitPool {
     #[cfg(target_os = "linux")]
     pub fn defer_session(&self, rendition: &str, session: &str) {
         for waiter in self.drain_session(rendition, session) {
-            let _ = waiter.tx.send(WaitOutcome::Deadline);
+            let _ = waiter.tx.send(WaitOutcome::Deferred);
         }
     }
 

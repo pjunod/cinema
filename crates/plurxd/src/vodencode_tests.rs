@@ -939,8 +939,10 @@ async fn fresh_shared_audio_publication_reports_service_for_its_original_generat
 async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
     let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
     let base = crate::test_tempdir().expect("shared soundtrack");
+    let schedule_store = Arc::new(SqliteStore::open_in_memory().expect("schedule store"));
     let (file, mut encoding) = encoded_fixture(base.path()).await;
     let mutable = Arc::get_mut(&mut encoding).expect("unique recipe");
+    mutable.store = schedule_store.clone();
     let video_identity = mutable.identity(&file, 4.0);
     mutable.shared_audio = plurx_core::transcode::VodSharedAudioRecipe::from_plan(&mutable.plan);
     assert!(mutable.shared_audio.is_some());
@@ -1052,7 +1054,6 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "3")
         .await
         .expect("bounded audio policy");
-    let schedule_store = Arc::new(SqliteStore::open_in_memory().expect("schedule store"));
     let (serve, _serve_runtime) = local_serve_with_runtime(
         base.path().join("shared-audio-cache"),
         schedule_store.clone(),
@@ -4204,18 +4205,35 @@ async fn encoded_vod_far_seek_is_served_by_a_successor_generation_with_one_charg
         .map(crate::test_runtime::RealRuntime::handle)
         .expect("Linux fixture runtime");
     let idle = runtime.accounting().expect("idle accounting").used;
+    let pause = &serve.shared.test_hooks().finite_second_segment;
+    let incumbent_pause = pause.arm("predecessor waits after publishing its first segment");
     let session = encoded_session_at(&serve, &file, &encoding, 0).await;
     let _ = fetched_bytes(&serve, &session, &segment_name(0)).await;
-    let predecessor = rendition_of(&serve, &session).await;
+    let incumbent_hold = incumbent_pause.reached().await;
+    let predecessor = Arc::downgrade(&rendition_of(&serve, &session).await);
     let held = runtime.accounting().expect("one producer").used;
     let far = 44_u32;
-    let _ = fetched_bytes(&serve, &session, &segment_name(u64::from(far))).await;
+    let name = segment_name(u64::from(far));
+    let successor_pause = pause.arm("successor waits after publishing its first segment");
+    let _ = tokio::join!(fetched_bytes(&serve, &session, &name), async {
+        wait_until(
+            "the far seek closes its predecessor",
+            Duration::from_secs(10),
+            async || {
+                predecessor
+                    .upgrade()
+                    .is_none_or(|rendition| rendition.closed.load(Acquire))
+            },
+        )
+        .await;
+        drop(incumbent_hold);
+    });
+    let successor_hold = successor_pause.reached().await;
     let successor = rendition_of(&serve, &session).await;
     assert!(
-        !Arc::ptr_eq(&predecessor, &successor),
+        !std::sync::Weak::ptr_eq(&predecessor, &Arc::downgrade(&successor)),
         "a successor incarnation replaced the producer started at 0"
     );
-    drop(predecessor);
     assert_eq!(
         successor
             .dir
@@ -4231,6 +4249,7 @@ async fn encoded_vod_far_seek_is_served_by_a_successor_generation_with_one_charg
         accounting.used.cpu_ns_per_second <= held.cpu_ns_per_second,
         "the successor holds the rebound charge, not a second one"
     );
+    drop(successor_hold);
     serve.end(&session, Terminal::Deleted).await;
     let key = successor.key.clone();
     drop(successor);
@@ -5465,7 +5484,9 @@ async fn controlled_continuous_companion_case(pool_includes_companion: bool) {
     };
     let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
     let base = crate::test_tempdir().expect("deferred continuous startup");
+    let store = Arc::new(SqliteStore::open_in_memory().expect("session store"));
     let (file, mut video) = encoded_fixture(base.path()).await;
+    Arc::get_mut(&mut video).expect("new primary recipe").store = store.clone();
     let mut soundtrack = video
         .clone_with_admissions_for_test(video.admissions.clone())
         .await;
@@ -5498,7 +5519,6 @@ async fn controlled_continuous_companion_case(pool_includes_companion: bool) {
         )
         .await
         .expect("family capacity");
-    let store = Arc::new(SqliteStore::open_in_memory().expect("session store"));
     let (serve, _serve_runtime) = local_serve_with_runtime(base.path().join("deferred-cache"), store.clone()).await;
     let parent = uuid::Uuid::new_v4().to_string();
     let generation = uuid::Uuid::new_v4().to_string();

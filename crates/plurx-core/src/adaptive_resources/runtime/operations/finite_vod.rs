@@ -5,7 +5,9 @@ use crate::adaptive_resources::physical_graph::finite_vod::{
     FiniteFixedImage, FiniteVodNeverRootClosure, FiniteVodProcessClosure, FiniteVodRootOnlyClosure,
     GraphFiniteVodTask,
 };
-use crate::adaptive_resources::runtime::finite_vod::{pump::SoftwarePump, SoftwareAvcCommand};
+use crate::adaptive_resources::runtime::finite_vod::{
+    pump::SoftwarePump, FiniteWriterOutcome, SoftwareAvcCommand,
+};
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 
@@ -54,6 +56,23 @@ enum EngineCheckOutcome {
 }
 
 impl FiniteLaunch {
+    pub(super) fn joined_for_reader_handoff(&self) -> bool {
+        self.retiring
+            && self.producer_joined
+            && self.process_closure.is_some()
+            && !self.source_drifted
+            && !self.engine_check_unknown
+            && !self.control.requested()
+            && self.completion.is_some_and(|completion| {
+                completion
+                    .root_status
+                    .is_some_and(|status| status.success())
+                    && completion.writer.is_some_and(|writer| {
+                        writer.outcome == FiniteWriterOutcome::Ran && writer.completed_output
+                    })
+            })
+    }
+
     pub(super) fn prepared_payload_disposable(&self) -> bool {
         !self.entered
             && !self.task_entered

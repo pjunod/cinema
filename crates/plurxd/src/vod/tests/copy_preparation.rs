@@ -382,6 +382,12 @@ async fn prepared_copy_consumer(control: u8) {
         let mut held = Some(pause.reached().await);
         let private_source = serve.shared.renditions.lock().await.values().find(|rendition| rendition.private_storage.is_some()).cloned();
         let reap_fault = Arc::new(PrivateWaitFailure { fail: AtomicBool::new(true), attempts: AtomicU64::new(0) });
+        let snapshot_source = (control == 12).then(|| private_source.as_ref().expect("installed private rendition"));
+        if let Some(source) = snapshot_source {
+            // The constructor has returned at the snapshot barrier. Hold
+            // cleanup at unlink so its reservation can be inspected after abort.
+            hooks.private_failures.lock().expect("unlink fault").insert(format!("unlink:{}", source.key));
+        }
         if control == 15 {
             let source = private_source.as_ref().expect("registered private producer");
             assert!(!matches!(source.slot.belief().await, Producer::Absent { .. }));
@@ -390,7 +396,7 @@ async fn prepared_copy_consumer(control: u8) {
         }
         task.abort(); assert!(task.await.is_err_and(|error| error.is_cancelled()));
         serve.shared.preparation_storage.maintain(&serve.shared).await;
-        assert_eq!(serve.shared.retained_artifacts.test_preparation_count(), 1, "constructor/writer/child still owns capacity");
+        assert_eq!(serve.shared.retained_artifacts.test_preparation_count(), 1, "private storage still owns capacity");
         { let ordinary = incumbent.manifest.lock().await;
             let owned = if ordinary.is_admitted() { 0 } else { ordinary.materialized_bytes() };
             assert_eq!(serve.shared.working_set.load(Relaxed), owned, "private teardown never adds to the incumbent's ordinary pressure");
@@ -426,7 +432,14 @@ async fn prepared_copy_consumer(control: u8) {
             assert_eq!(serve.shared.retained_artifacts.test_preparation_count(), 1, "unlink fault remains owned after child reap clears");
             hooks.private_failures.lock().expect("clear unlink").clear();
         }
+        if let Some(source) = snapshot_source {
+            assert!(source.dir.path().join(super::preparation_storage::MARKER).exists());
+            hooks.private_failures.lock().expect("clear unlink").remove(&format!("unlink:{}", source.key));
+        }
         drain_private_cleanup(&serve).await;
+        if let Some(source) = snapshot_source {
+            assert!(!source.dir.path().exists(), "cleanup removed the private directory");
+        }
         assert_eq!(serve.shared.preparation_media.load(Relaxed), 0);
         assert_eq!(serve.shared.retained_artifacts.test_preparation_count(), 0);
         serve.end("incumbent", Terminal::Deleted).await; active.finish().await;

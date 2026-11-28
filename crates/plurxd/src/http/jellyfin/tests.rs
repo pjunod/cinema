@@ -31,6 +31,37 @@ fn refused_requests_are_logged_without_credentials() {
 }
 use http_body_util::BodyExt;
 use tower::ServiceExt;
+
+async fn assert_retryable_encoded_segment(response: axum::response::Response) -> Value {
+    let retry_after = response.headers().get("retry-after").cloned();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("unavailable segment body")
+        .to_bytes();
+    let pending: Value = serde_json::from_slice(&body).unwrap_or_else(|error| {
+        panic!(
+            "untyped segment 503 ({error}): {}",
+            String::from_utf8_lossy(&body)
+        )
+    });
+    match pending["code"].as_str() {
+        Some("segment_pending") => {
+            assert_eq!(
+                retry_after.as_ref().and_then(|value| value.to_str().ok()),
+                Some("1"),
+                "{pending}"
+            );
+        }
+        // A response prepared against the old rendition can be fenced during
+        // the same session's generation transition. Retry the original URL.
+        Some("response_state_changed" | "response_owner_transition") => {}
+        _ => panic!("unexpected segment 503: {pending}"),
+    }
+    pending
+}
+
 fn request(method: &str, path: &str, token: Option<&str>, body: Value) -> Request<Body> {
     let mut r = Request::builder()
         .method(method)
@@ -582,21 +613,7 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         .await
         .expect("crossing range");
     while encoded && response.status() == StatusCode::SERVICE_UNAVAILABLE {
-        assert_eq!(
-            response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok()),
-            Some("1")
-        );
-        let pending = response
-            .into_body()
-            .collect()
-            .await
-            .expect("pending segment body")
-            .to_bytes();
-        let pending: Value = serde_json::from_slice(&pending).expect("typed pending segment");
-        assert_eq!(pending["code"], "segment_pending", "{pending}");
+        let pending = assert_retryable_encoded_segment(response).await;
         assert!(
             segment_started.elapsed() < std::time::Duration::from_secs(60),
             "native encoded segment never completed: {pending}"
@@ -763,22 +780,7 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         .await
         .expect("resume after idle reap");
     while encoded && resumed.status() == StatusCode::SERVICE_UNAVAILABLE {
-        assert_eq!(
-            resumed
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok()),
-            Some("1")
-        );
-        let pending = resumed
-            .into_body()
-            .collect()
-            .await
-            .expect("pending resumed segment body")
-            .to_bytes();
-        let pending: Value =
-            serde_json::from_slice(&pending).expect("typed pending resumed segment");
-        assert_eq!(pending["code"], "segment_pending", "{pending}");
+        let pending = assert_retryable_encoded_segment(resumed).await;
         assert!(
             resume_started.elapsed() < std::time::Duration::from_secs(60),
             "native encoded resume never completed: {pending}"

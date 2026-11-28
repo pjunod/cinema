@@ -1235,6 +1235,10 @@ impl VodServe {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            WaitOutcome::Deferred => Err(VodError::Pending {
+                retry_after: PENDING_RETRY_AFTER,
+            }),
             WaitOutcome::Deadline => {
                 #[cfg(target_os = "linux")]
                 if finite_retained_without_producer(rendition) {

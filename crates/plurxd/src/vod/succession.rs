@@ -219,7 +219,7 @@ impl Shared {
             .dir
             .finite_producer()
             .ok_or("finite rendition has no producer to succeed")?;
-        let demand = producer.successor_demand().await?;
+        let demand = producer.successor_demand()?;
         drop(producer);
         let start = super::plan::video_entry_at_or_before(&old.plan, entry);
         let start_seconds = old
