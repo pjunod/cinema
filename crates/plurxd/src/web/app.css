@@ -38,7 +38,10 @@
   .top nav a:hover{color:var(--text);background:linear-gradient(180deg,transparent,color-mix(in srgb,var(--accent) 18%,transparent))}
   .top nav a.active{color:var(--text);border-bottom-color:var(--accent)}
   .top .spacer{flex:1}
-  .search{max-width:240px}
+  form.search{display:flex;align-items:center;min-width:0;width:100%;max-width:240px;background:var(--panel2);border:1px solid var(--line);border-radius:8px}
+  form.search input{flex:1;min-width:0;background:transparent;border:0}
+  form.search button.ghost{flex:none;align-self:stretch;display:grid;place-items:center;padding:0 9px;background:transparent;border:0}
+  form.search button svg{width:17px;height:17px}
   .topctl{display:flex;align-items:center;gap:16px}
   /* Desktop activity can contain a cluster-wide failure sentence. Let that
      middle status lane surrender width before the primary navigation does:
@@ -2127,7 +2130,7 @@
   [data-layout=catalog] .px-brand .logo{font-size:21px}
   /* .search ships as `max-width:240px`, sized for a header row. In a 236px
      column it has to take the full width or it reads as a broken input. */
-  [data-layout=catalog] .px-head .search{max-width:none;width:100%;padding:8px 11px}
+  [data-layout=catalog] .px-head .search{max-width:none;width:100%}
 
   /* ---- sidebar: navigation rows ----------------------------------------- */
   [data-layout=catalog] .px-nav{display:flex;flex-direction:column;gap:1px}
@@ -2383,7 +2386,7 @@
     [data-layout=catalog] .px-side:hover .search,[data-layout=catalog] .px-side:focus-within .search{
       opacity:1;width:auto;height:auto;flex-basis:auto;overflow:visible}
     [data-layout=catalog] .px-side:hover .px-sec,[data-layout=catalog] .px-side:focus-within .px-sec{padding:16px 13px 6px}
-    [data-layout=catalog] .px-side:hover .search,[data-layout=catalog] .px-side:focus-within .search{padding:8px 11px;border-width:1px}
+    [data-layout=catalog] .px-side:hover .search,[data-layout=catalog] .px-side:focus-within .search{border-width:1px}
     [data-layout=catalog] .px-side:hover .activity,[data-layout=catalog] .px-side:focus-within .activity{padding:6px 10px}
     [data-layout=catalog] .px-side:hover .px-nav a,[data-layout=catalog] .px-side:focus-within .px-nav a{justify-content:flex-start;gap:11px}
     [data-layout=catalog] .px-side:hover .px-brand .logo,[data-layout=catalog] .px-side:focus-within .px-brand .logo{font-size:21px}
@@ -3978,7 +3981,7 @@
  [data-layout=meridian] .md-opener,[data-layout=meridian] .md-top .activity,[data-layout=meridian] .md-top .getappbtn,[data-layout=meridian] .md-top .dvr-global{display:none}
  [data-layout=meridian] .md-mobile-brand{display:block;font-size:24px}
  [data-layout=meridian] .md-top .search{display:none;width:100%;min-width:0}
- [data-layout=meridian] .md-search-open .md-top .search{display:block}
+ [data-layout=meridian] .md-search-open .md-top .search{display:flex}
  [data-layout=meridian] .md-search-open .md-mobile-brand{display:none}
  [data-layout=meridian] .md-appearance-label{display:none}
  [data-layout=meridian] .md-top .lookbtn{min-width:44px}
