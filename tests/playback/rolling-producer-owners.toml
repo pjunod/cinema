@@ -3006,7 +3006,7 @@ pattern = "purge_if_dormant"
 "crates/plurxd/src/vod/serve/end.rs" = 1
 # A-C6EECF11 parked companion: an install whose built incarnation cannot attach purges it at once instead of holding its admission for the dormant TTL.
 "crates/plurxd/src/vod/serve/quality.rs" = 1
-"crates/plurxd/src/vod/serve/serve.rs" = 4
+"crates/plurxd/src/vod/serve/serve.rs" = 3
 "crates/plurxd/src/vod/shared.rs" = 2
 "crates/plurxd/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd/src/vod/tests/chunk_03.rs" = 3
@@ -3019,7 +3019,7 @@ pattern = "purge_if_dormant"
 # A-149C1506 suffix start: the cold-resume test retires its finished suffix through the dormant purge.
 # A-C6EECF11 successor: the far-seek test retires its successor generation through the dormant purge.
 # Shared-audio refusal fixtures also purge their own dormant roles before checking refunds.
-"crates/plurxd/src/vodencode_tests.rs" = 9
+"crates/plurxd/src/vodencode_tests.rs" = 10
 
 # Whole-module structural sentinels use normalized Rust code rather than a
 # list of today's helper names: comments and literals cannot contribute to or
@@ -5333,7 +5333,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # run 9504 A1 fallback test bounds the live wait and the admitted create (+3).
 "crates/plurxd/src/vodencode_manager_tests.rs" = 13
 # run 9504: ordinary_auto/explicit_vod bound the Live attach after background yields (+1).
-"crates/plurxd/src/vodencode_tests.rs" = 12
+"crates/plurxd/src/vodencode_tests.rs" = 13
 "crates/plurxd/src/vodserve.rs" = 1
 "crates/plurxd/src/waitpool.rs" = 1
 "crates/plurxd/src/watched.rs" = 16

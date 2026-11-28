@@ -774,7 +774,10 @@ impl VodServe {
                 .cloned()
                 .collect();
             for key in closing_keys {
-                self.shared.purge_if_dormant(&key, Duration::ZERO).await;
+                let closing = self.shared.finite_closing.lock().await.get(&key).cloned();
+                if let Some(closing) = closing {
+                    self.shared.retry_finite_closing(key, closing).await;
+                }
             }
         }
 

@@ -1674,6 +1674,10 @@ pub(crate) trait VodSharedHooks: std::any::Any + Send + Sync {
     fn before_finite_metadata_reservation(&self, _key: &str) -> crate::seam_hooks::HookFuture<'_> {
         Box::pin(crate::seam_hooks::HookReady)
     }
+    #[cfg(target_os = "linux")]
+    fn before_successor_reattach(&self) -> crate::seam_hooks::HookFuture<'_> {
+        Box::pin(crate::seam_hooks::HookReady)
+    }
     /// Production starts its ordinary driver. Custody controls can retain a
     /// scoped worker claim without qualifying normal producer scheduling.
     fn controlled_driver(
@@ -1788,6 +1792,8 @@ pub(crate) struct VodSharedTestHooks {
     ordinary_materialize: crate::seam_hooks::PauseSlot,
     #[cfg(target_os = "linux")]
     finite_second_segment: crate::seam_hooks::PauseSlot,
+    #[cfg(target_os = "linux")]
+    successor_reattach: crate::seam_hooks::PauseSlot,
     cache_presence: crate::seam_hooks::PauseSlot,
     private_marker: crate::seam_hooks::PauseSlot,
     private_registration: crate::seam_hooks::PauseSlot,
@@ -1803,6 +1809,11 @@ impl VodSharedHooks for VodSharedTestHooks {
     #[cfg(target_os = "linux")]
     fn before_finite_second_segment(&self) -> crate::seam_hooks::HookFuture<'_> {
         self.finite_second_segment.hold()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn before_successor_reattach(&self) -> crate::seam_hooks::HookFuture<'_> {
+        self.successor_reattach.hold()
     }
 
     fn controlled_driver(

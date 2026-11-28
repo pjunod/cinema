@@ -334,9 +334,11 @@ impl Shared {
         .await;
         match built {
             Ok(attachment) => {
-                let rendition = Arc::clone(&attachment.rendition);
+                // Keep the same per-key build guard as an ordinary create.
+                // The new rendition is readerless until reattachment commits.
+                self.hooks.get().before_successor_reattach().await;
+                self.reattach(&attachment.rendition, parked).await;
                 drop(attachment);
-                self.reattach(&rendition, parked).await;
                 Ok(())
             }
             Err(error) => {

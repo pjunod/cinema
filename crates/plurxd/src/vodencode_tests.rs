@@ -4317,6 +4317,16 @@ async fn encoded_vod_far_seek_is_served_by_a_successor_generation_with_one_charg
     let far = 44_u32;
     let name = segment_name(u64::from(far));
     let successor_pause = pause.arm("successor waits after publishing its first segment");
+    let reattach = serve
+        .shared
+        .test_hooks()
+        .successor_reattach
+        .arm("published successor has not reattached its readers");
+    let key = predecessor
+        .upgrade()
+        .expect("predecessor still published")
+        .key
+        .clone();
     let _ = tokio::join!(fetched_bytes(&serve, &session, &name), async {
         wait_until(
             "the far seek closes its predecessor",
@@ -4329,6 +4339,30 @@ async fn encoded_vod_far_seek_is_served_by_a_successor_generation_with_one_charg
         )
         .await;
         drop(incumbent_hold);
+        let reattach_hold = reattach.reached().await;
+        let successor = {
+            let renditions = serve.shared.renditions.lock().await;
+            Arc::clone(renditions.get(&key).expect("successor already published"))
+        };
+        assert!(
+            successor.readers.lock().await.is_empty(),
+            "reattachment is parked"
+        );
+        let published = Arc::downgrade(&successor);
+        drop(successor);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            serve.shared.purge_if_dormant(&key, Duration::ZERO),
+        )
+        .await
+        .expect("dormant pressure must skip a successor committing its first attachment");
+        assert!(
+            published
+                .upgrade()
+                .is_some_and(|rendition| !rendition.closed.load(Acquire)),
+            "the original successor must survive maintenance until its reader attaches"
+        );
+        drop(reattach_hold);
     });
     let successor_hold = successor_pause.reached().await;
     let successor = rendition_of(&serve, &session).await;
