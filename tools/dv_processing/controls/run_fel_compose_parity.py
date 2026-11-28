@@ -73,6 +73,7 @@ def synthetic_case(seed):
     hdr = rng.choice([12, 12, 12, 10])
     denom = rng.choice([23, 23, 23, el + 5, 32])
     one = 1 << denom
+    polynomial_only = seed % 5 == 0
     extreme = rng.random() < 0.2   # coefficients anywhere inside clause 5.3.3's ranges
     def coefficient(scale, mmr=False):
         if extreme:
@@ -89,7 +90,7 @@ def synthetic_case(seed):
         pivots = sorted([lo] + [min(max(v, lo), hi) for v in inner] + [hi])
         pieces = []
         for _ in range(n - 1):
-            if c > 0 and rng.random() < 0.5:
+            if c > 0 and not polynomial_only and rng.random() < 0.5:
                 order = rng.randint(1, 3)
                 # The constant carries the level; small cross terms keep most
                 # samples inside 0..0xFFFF, so clipping does not hide them.

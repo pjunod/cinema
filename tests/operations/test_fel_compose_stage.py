@@ -78,7 +78,7 @@ class FelComposeStageTests(unittest.TestCase):
 
     def test_parity_fails_without_negative_residual_floor(self):
         port = fel_compose_cpu_port.build(self.tmp / "no-floor", self.cxx,
-                                          ("if (rr < 0) { uint add", "if (false) { uint add"))
+                                          ("num += (UINT64_C(1) << shift) - 1;", "num += 0;"))
         self.assertEqual(self.parity(port, "no-floor")["verdict"], "fail")
 
 

@@ -28,7 +28,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 HEADER = HERE.parent / 'fel_compose.h'
 PASSES = ('fel_compose_glsl_header', 'fel_compose_glsl_v_luma', 'fel_compose_glsl_v_chroma',
-          'fel_compose_glsl_luma', 'fel_compose_glsl_chroma')
+          'fel_compose_glsl_luma', 'fel_compose_glsl_chroma', 'fel_compose_glsl_chroma_poly')
 
 SHIM = r'''
 #include <cstdint>
@@ -66,7 +66,14 @@ static inline vec4 texelFetch(sampler2D t, ivec2 p, int) {
   const float *v = t.data + ((size_t)p.y * t.w + p.x) * t.comps;
   return vec4(v[0], t.comps > 1 ? v[1] : 0.0f, 0.0f, 1.0f); }
 static inline ivec2 textureSize(sampler2D t, int) { return ivec2(t.w, t.h); }
-static sampler2D bl0, bl1, bl2, el0, el1, el2, ev0, ev1, lut;
+struct isampler2D { const int32_t *data; int w; };
+struct int_rg { int32_t r, g; };
+static inline int_rg texelFetch(isampler2D t, ivec2 p, int) {
+  const int32_t *v = t.data + ((size_t)p.y * t.w + p.x) * 2;
+  return {v[0], v[1]};
+}
+static sampler2D bl0, bl1, bl2, el0, el1, el2, ev0, ev1;
+static isampler2D lut;
 static ivec4 fc[FC_U_SIZE];
 static vec4 color, gl_FragCoord;
 '''
@@ -130,13 +137,9 @@ int main(int argc, char **argv) {
   static int32_t u[FC_U_SIZE][4];
   fel_compose_pack(&p, scale, blc, elc, u);
   for (int i = 0; i < FC_U_SIZE; i++) { fc[i].x = u[i][0]; fc[i].y = u[i][1]; fc[i].z = u[i][2]; fc[i].w = u[i][3]; }
-  static uint16_t table[3][1024][2];
+  static int32_t table[FEL_COMPOSE_TABLE_ROWS][FEL_COMPOSE_TABLE_WIDTH][2];
   fel_compose_table(&p, table);
-  plane lutp = make(1024, 3, 2);
-  for (int c = 0; c < 3; c++)
-    for (int s = 0; s < 1024; s++)
-      for (int k = 0; k < 2; k++) lutp.v[((size_t)c * 1024 + s) * 2 + k] = table[c][s][k] / 65535.0f;
-  lut = lutp.s();
+  lut = {&table[0][0][0], FEL_COMPOSE_TABLE_WIDTH};
   plane unused = make(1, 1, 2), vy = make(1, 1, 1), vc = make(1, 1, 2);
   ev0 = unused.s(); ev1 = unused.s();
   if (scale == 2) {
@@ -147,7 +150,7 @@ int main(int argc, char **argv) {
   }
   plane y = make(w, h, 1), c = make(w / 2, h / 2, 2);
   run(body_luma, y);
-  run(body_chroma, c);
+  run(fel_compose_chroma_has_mmr(&p) ? body_chroma : body_chroma_poly, c);
   size_t ny = (size_t)w * h, nc = ny / 4;
   std::vector<uint16_t> out(ny + 2 * nc);
   int shift = 16 - p.hdr_bit_depth;
@@ -183,13 +186,17 @@ def to_cpp(code):
     return re.sub(r'\bround\(', 'round_(', code)
 
 
-def source(mutation=None):
-    """The port's C++ source; mutation=(old, new) edits fel_compose.h first."""
+def header_source(mutation):
+    """Read the production header and apply an optional mutation."""
     text = HEADER.read_text()
     if mutation:
         if text.count(mutation[0]) != 1:
             raise ValueError(f'mutation target not unique: {mutation[0]!r}')
         text = text.replace(*mutation)
+    return text
+
+
+def source(text):
     parts = {name: to_cpp(glsl(text, name)) for name in PASSES}
     bodies = ''.join(f'static void body_{n[len("fel_compose_glsl_"):]}() {{\n{parts[n]}}}\n' for n in PASSES[1:])
     return ('#define FEL_COMPOSE_CPU_ONLY\n#define FEL_COMPOSE_IO_NAME "fel_compose_cpu_port"\n'
@@ -200,7 +207,9 @@ def source(mutation=None):
 def build(out, cxx='c++', mutation=None):
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / 'fel_compose_cpu_port.cpp'
-        src.write_text(source(mutation))
+        text = header_source(mutation)
+        (src.parent / HEADER.name).write_text(text)
+        src.write_text(source(text))
         subprocess.run([cxx, '-std=c++20', '-O2', '-fwrapv', '-Wall', '-Wno-unused-function',
                         '-Wno-missing-field-initializers', '-Wno-gnu-anonymous-struct', '-Wno-nested-anon-types',
                         '-Wno-pedantic', '-I', str(HERE.parent), str(src), '-o', str(out)], check=True, timeout=300)
