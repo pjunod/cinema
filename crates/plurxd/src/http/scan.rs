@@ -8,8 +8,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::request::Parts;
+use axum::http::HeaderValue;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -607,14 +608,20 @@ fn validate_book_hints(body: &BookMetadataBody) -> Result<BookHints, ApiError> {
     })
 }
 
+#[derive(Deserialize)]
+pub struct RequestStatusQuery {
+    wait_ms: Option<u64>,
+}
+
 /// GET /api/v1/scan/requests/{id} — scope `status:read` for any request, or
-/// `scan:trigger` for a request this same key created (contract v2 §4.2): a
-/// caller can read back what it asked for without holding a wider scope.
+/// `scan:trigger` for a request this same key created (contract v2 §4.2).
+/// A bounded wait returns the same durable receipt as an immediate read.
 pub async fn request_status(
     State(state): State<AppState>,
     parts: Parts,
     UrlPath(id): UrlPath<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    Query(query): Query<RequestStatusQuery>,
+) -> Result<Response, ApiError> {
     let mut parts = parts;
     let key = ScopedKey::require_any(
         &mut parts,
@@ -630,8 +637,24 @@ pub async fn request_status(
         // key cannot probe which request ids exist (review #1407, 12).
         return Err(ApiError::Forbidden);
     }
-    match state.jobs.scan_request(&id).await {
-        Some(rec) => Ok(Json(serde_json::to_value(rec)?)),
-        None => Err(ApiError::NotFound("scan request")),
+    let mut record = state
+        .jobs
+        .scan_request(&id)
+        .await
+        .ok_or(ApiError::NotFound("scan request"))?;
+    let wait = Duration::from_millis(query.wait_ms.unwrap_or_default().min(15_000));
+    if !wait.is_zero() && matches!(record.status.as_str(), "queued" | "running") {
+        record = state
+            .jobs
+            .await_scan_request(&id, wait)
+            .await
+            .ok_or(ApiError::NotFound("scan request"))?;
     }
+    let mut response = Json(serde_json::to_value(record)?).into_response();
+    if !wait.is_zero() {
+        response
+            .headers_mut()
+            .insert("x-cinema-scan-wait", HeaderValue::from_static("1"));
+    }
+    Ok(response)
 }

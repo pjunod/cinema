@@ -2106,6 +2106,8 @@ pattern = "publication_ready_at_ms"
 # lease tick takes no inventory and an owned row still does. Test-only; no
 # fence is advanced or cleared.
 # PR #1802 owner-mismatch tests build one blocked route and one ready route.
+# The remote upgrade reads this fence before arming its rendering intent.
+# Its regression exercises a blocked route and then marks the fixture ready.
 [module_symbols.occurrences]
 "crates/plurxd/src/diagnostics_snapshot_tests.rs" = 2
 "crates/plurxd/src/http/cluster.rs" = 2
@@ -2114,12 +2116,14 @@ pattern = "publication_ready_at_ms"
 "crates/plurxd/src/http/hls/create.rs" = 20
 "crates/plurxd/src/http/hls/link_receipts.rs" = 10
 "crates/plurxd/src/http/hls/prepared_link.rs" = 2
+"crates/plurxd/src/http/hls/processed_upgrade.rs" = 1
 "crates/plurxd/src/http/hls/tests/cached_owner_delivery.rs" = 2
 "crates/plurxd/src/http/hls/tests/chunk_01.rs" = 15
 "crates/plurxd/src/http/hls/tests/chunk_02.rs" = 3
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 11
 "crates/plurxd/src/http/hls/tests/chunk_05.rs" = 3
 "crates/plurxd/src/http/hls/tests/chunk_06.rs" = 9
+"crates/plurxd/src/http/hls/tests/processed_upgrade_runs.rs" = 2
 "crates/plurxd/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd/src/http/internal_media_sessions.rs" = 6
 "crates/plurxd/src/http/jellyfin/transport.rs" = 1
@@ -2226,6 +2230,8 @@ pattern = "MEDIA_SESSION_PUBLICATION_BLOCKED"
 # 60 -> 61 with #1629: the same lease_inventory_tests.rs fixture seeds one
 # row with the blocked sentinel. Test-only.
 # PR #1802 owner-mismatch coverage uses the blocked sentinel in its test fixture.
+# The owner refuses to arm a remote upgrade while publication is blocked,
+# as exercised by the blocked fixture in its regression.
 [module_symbols.occurrences]
 "crates/plurxd/src/diagnostics_snapshot_tests.rs" = 1
 "crates/plurxd/src/http/cluster.rs" = 1
@@ -2234,12 +2240,14 @@ pattern = "MEDIA_SESSION_PUBLICATION_BLOCKED"
 "crates/plurxd/src/http/hls/create.rs" = 6
 "crates/plurxd/src/http/hls/link_receipts.rs" = 5
 "crates/plurxd/src/http/hls/prepared_link.rs" = 2
+"crates/plurxd/src/http/hls/processed_upgrade.rs" = 1
 "crates/plurxd/src/http/hls/tests/cached_owner_delivery.rs" = 1
 "crates/plurxd/src/http/hls/tests/chunk_01.rs" = 1
 "crates/plurxd/src/http/hls/tests/chunk_02.rs" = 1
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 1
 "crates/plurxd/src/http/hls/tests/chunk_05.rs" = 1
 "crates/plurxd/src/http/hls/tests/chunk_06.rs" = 4
+"crates/plurxd/src/http/hls/tests/processed_upgrade_runs.rs" = 1
 "crates/plurxd/src/http/internal_media_sessions.rs" = 4
 "crates/plurxd/src/http/shared_receiver_orphans.rs" = 2
 "crates/plurxd/src/http/shared_receiver_playback.rs" = 2
@@ -4995,7 +5003,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/subtitle_downloads.rs" = 4
 "crates/plurxd/src/http/system.rs" = 1
 "crates/plurxd/src/http/system/tests.rs" = 2
-"crates/plurxd/src/http/tests.rs" = 31
+"crates/plurxd/src/http/tests.rs" = 33
 "crates/plurxd/src/http/tests/public_copy_wire.rs" = 6
 "crates/plurxd/src/http/transcode_copies.rs" = 4
 "crates/plurxd/src/https/admin.rs" = 3
@@ -7661,7 +7669,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/stream/tests.rs" = 6
 "crates/plurxd/src/http/system.rs" = 1
 "crates/plurxd/src/http/system/tests.rs" = 2
-"crates/plurxd/src/http/tests.rs" = 97
+"crates/plurxd/src/http/tests.rs" = 98
 "crates/plurxd/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd/src/http/trakt.rs" = 1
