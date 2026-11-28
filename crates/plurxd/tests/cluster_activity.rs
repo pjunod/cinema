@@ -406,31 +406,69 @@ impl ActivityProxy {
 }
 
 async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(90);
-    // Keep the last answer. A daemon that is running but never ready is
-    // answering `/readyz` the whole time, and what it answers is the diagnosis;
-    // discarding it left a ninety-second wait that reported only that it had
-    // waited.
+    let started = Instant::now();
+    let ordinary_deadline = started + Duration::from_secs(90);
+    let mut deadline = ordinary_deadline;
+    let probe_timeout = Duration::from_secs(2);
     let mut last = String::from("<no answer yet>");
+    let mut last_starting: Option<Instant> = None;
     loop {
         daemon.assert_running("waiting for readiness");
-        if let Ok(response) = client
-            .get(format!("http://127.0.0.1:{port}/readyz"))
-            .send()
-            .await
-        {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            if status.is_success() {
-                return;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // The startup listener reports this exact answer before the
+            // application router is installed. Busy CI runners can still be
+            // completing runtime probes after the ordinary harness deadline.
+            if deadline == ordinary_deadline
+                && last_starting.is_some_and(|at| at.elapsed() <= probe_timeout)
+            {
+                deadline = started + Duration::from_secs(120);
+                continue;
             }
-            last = format!("{status} {}", body.trim());
+            panic!(
+                "daemon readiness timed out at port {port}; last /readyz answer was {last}\n{}",
+                daemon.diagnostics(),
+            );
         }
-        assert!(
-            Instant::now() < deadline,
-            "daemon readiness timed out; last /readyz answer was {last}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let response = tokio::time::timeout(remaining.min(probe_timeout), async {
+            let response = client
+                .get(format!("http://127.0.0.1:{port}/readyz"))
+                .send()
+                .await?;
+            let status = response.status();
+            Ok::<_, reqwest::Error>((status, response.text().await?))
+        })
+        .await;
+        match response {
+            Ok(Ok((status, body))) => {
+                if status.is_success() {
+                    return;
+                }
+                let body = body.trim();
+                last_starting = (status == StatusCode::SERVICE_UNAVAILABLE && body == "starting")
+                    .then(Instant::now);
+                last = format!("{status} {body}");
+            }
+            Ok(Err(error)) => {
+                last_starting = None;
+                last = format!("readiness request failed: {error}");
+            }
+            Err(_) if remaining >= probe_timeout => {
+                last_starting = None;
+                last = "readiness request timed out".to_owned();
+            }
+            // The harness cut this probe short to meet its own deadline.
+            // A fresh startup answer may still justify the one grace period.
+            Err(_) => {}
+        }
+        if deadline != ordinary_deadline && last_starting.is_none() {
+            deadline = ordinary_deadline;
+        }
+        tokio::time::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
     }
 }
 
@@ -683,7 +721,14 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
     let fixture = media.join("Cluster Activity Proof.mp4");
-    write_av_fixture(&fixture);
+    // At 2 fps, four frames are a two-second GOP. The fixture can go
+    // through rolling copy if the other voter built the fragment index.
+    write_av_fixture_sized(
+        &fixture,
+        30,
+        "96x64",
+        &["libx264", "-preset", "ultrafast", "-g", "4"],
+    );
 
     // Keep the whole set reserved at once so it contains no duplicates. The
     // proxy takes ownership of its listener; each daemon's three reservations

@@ -59,10 +59,10 @@ base="http://127.0.0.1:$port"
 
 wait_ready() {
   deadline=$(($(date +%s) + ready_timeout))
-  until curl -fsS --max-time=2 "$base/readyz" >/dev/null 2>&1; do
+  until curl -fsS --max-time 2 "$base/readyz" >/dev/null 2>&1; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
       docker logs "$name" >&2 || true
-      curl -sS --max-time=2 -w '(HTTP %{http_code})\n' "$base/readyz" >&2 || true
+      curl -sS --max-time 2 -w '(HTTP %{http_code})\n' "$base/readyz" >&2 || true
       echo "container did not become ready $1 at $base within $ready_timeout seconds" >&2
       exit 1
     fi

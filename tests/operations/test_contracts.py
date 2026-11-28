@@ -6102,7 +6102,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("-c 'chmod -R a+rwX /scratch'", smoke)
         self.assertEqual(len(re.findall(r'docker port "\$name" 32400/tcp', smoke)), 2)
         self.assertIn('PLURX_CONTAINER_READY_TIMEOUT_SECONDS:-60', smoke)
-        self.assertIn('curl -fsS --max-time=2 "$base/readyz"', smoke)
+        self.assertIn('curl -fsS --max-time 2 "$base/readyz"', smoke)
         self.assertIn("wait_ready 'on startup'", smoke)
         self.assertIn("wait_ready 'after stop/start'", smoke)
         package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]

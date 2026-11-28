@@ -1422,7 +1422,8 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    timeout-minutes: 30
+    # Allow activation and all serial activity cases to finish on a cold runner.
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
