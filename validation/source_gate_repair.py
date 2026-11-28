@@ -90,7 +90,8 @@ WORKFLOW = 'ci.yml'
 # Direct main image dispatches and fresh native promotions require complete
 # Store shards and schema lineage. Retained Store units use the legacy path.
 # Official Rust partitions leave the reviewed legacy continuation recipe intact.
-WORKFLOW_SHA256 = 'e1e1cdd3f68e4c4a71c28fa3072b5cc0d5a94c7b3b4225291afdcc94761bbdd7'
+# Native ARM smoke allows the measured FFmpeg startup time.
+WORKFLOW_SHA256 = '5f88fde991f416902e60d4b23c906ac7e85e66990bcc4337dee86500439b0ab4'
 
 
 def prior_run(api, value, binding, repository, *, current_run=None):

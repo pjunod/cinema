@@ -2258,6 +2258,7 @@ jobs:
           - arch: amd64
             concurrency_group: plurx-package-{0}-amd64
             timeout_minutes: 90
+            ready_timeout_seconds: 60
             target: x86_64-unknown-linux-gnu
             kernel_machine: x86_64
             docker_machine: x86_64
@@ -2265,6 +2266,8 @@ jobs:
           - arch: arm64
             concurrency_group: plurx-apple-silicon-heavy
             timeout_minutes: 150
+            # ARM64 can take over a minute to qualify the packaged FFmpeg probes.
+            ready_timeout_seconds: 120
             target: aarch64-unknown-linux-gnu
             kernel_machine: aarch64
             docker_machine: aarch64
@@ -2444,6 +2447,7 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           IMAGE: plurx/plurxd:ci-${{ matrix.arch }}
+          PLURX_CONTAINER_READY_TIMEOUT_SECONDS: ${{ matrix.ready_timeout_seconds }}
         run: |
           set -euo pipefail
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$ARCH"

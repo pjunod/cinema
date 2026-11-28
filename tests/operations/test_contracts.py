@@ -6099,7 +6099,17 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--user 0:0", smoke)
         self.assertIn("-c 'chmod -R a+rwX /scratch'", smoke)
         self.assertEqual(len(re.findall(r'docker port "\$name" 32400/tcp', smoke)), 2)
-        self.assertIn('curl -fsS "$base/readyz"', smoke)
+        self.assertIn('PLURX_CONTAINER_READY_TIMEOUT_SECONDS:-60', smoke)
+        self.assertIn('curl -fsS --max-time=2 "$base/readyz"', smoke)
+        self.assertIn("wait_ready 'on startup'", smoke)
+        self.assertIn("wait_ready 'after stop/start'", smoke)
+        package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        matrix = package.split("          - arch:", 2)
+        self.assertIn("ready_timeout_seconds: 60", matrix[1])
+        self.assertIn("ready_timeout_seconds: 120", matrix[2])
+        steps = workflow_step_blocks(package)
+        self.assertIn("PLURX_CONTAINER_READY_TIMEOUT_SECONDS: ${{ matrix.ready_timeout_seconds }}",
+                      steps["Verify architecture, identity, and stop/start runtime"])
         self.assertIn('curl -fsS "$base/metrics"', smoke)
         self.assertNotRegex(smoke, r"curl [^\n]+\| grep -q")
         self.assertIn('test "$instance_before" = "$instance_after"', smoke)
