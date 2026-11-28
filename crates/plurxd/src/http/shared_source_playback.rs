@@ -532,7 +532,10 @@ impl SourceStartEntry {
                 .cleanup_confirmation
                 .lock()
                 .expect("Source cleanup confirmation");
-            confirmation.get_or_insert_with(Uuid::new_v4);
+            confirmation.get_or_insert_with(|| match &cleanup {
+                SourceUninvokedCleanup::G1(assignment) => superseded::confirmation(assignment),
+                _ => Uuid::new_v4(),
+            });
         }
         Ok((
             cleanup.incarnation(),
@@ -686,9 +689,8 @@ impl SourceStartEntry {
                     .lock()
                     .expect("actual Source publication")
                     .clone();
-                // This nonce identifies one actual terminal receipt. It is
-                // created once, after physical/body/SQL settlement, never from
-                // an absent worker, timeout or client-supplied acknowledgement.
+                // Use the same receipt identity as a durable replay after
+                // restart, once physical/body/SQL settlement has completed.
                 Ok(SourceEndReceipt {
                     reference: entry.identity.reference.clone(),
                     request_id: entry.identity.request_id,
@@ -696,7 +698,7 @@ impl SourceStartEntry {
                     session_id: published.as_ref().map(|p| p.session_id),
                     control_epoch: published.as_ref().map(|p| p.control_epoch),
                     state: "settled",
-                    confirmation_id: Uuid::new_v4(),
+                    confirmation_id: superseded::confirmation(&owned.assignment),
                     settled: true,
                 })
             }
@@ -1098,15 +1100,18 @@ async fn status(
         Ok(entry) => Ok(entry),
         // Cleanup-only observation of a superseded boot's incarnation: the
         // durable terminal fact only, never live content or readiness.
-        Err(missing) if current.is_err() || headers.cleanup_only() => {
-            if let Some(facts) =
-                Box::pin(superseded::status(&state, &hash, &viewer, &input.start)).await
-            {
-                return Ok(axum::Json(facts).into_response());
+        Err(missing) => {
+            let require_sealed = current.is_ok() && !headers.cleanup_only();
+            if !require_sealed || !headers.arrived_forwarded() {
+                if let Some(facts) =
+                    Box::pin(superseded::status(&state, &hash, &viewer, &input, require_sealed))
+                        .await?
+                {
+                    return Ok(axum::Json(facts).into_response());
+                }
             }
             Err(missing)
         }
-        Err(missing) => Err(missing),
     }
     .inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.entry", error_class = "operation_refused", "Source status refused"); }).map_err(SourceStartFailure::response)?;
     entry

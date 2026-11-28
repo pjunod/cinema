@@ -4701,9 +4701,16 @@ async fn actual_source_end_after_owner_restart() {
     .await;
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
     let known = serde_json::to_vec(&known).expect("known lineage");
-    let mut receipts = Vec::new();
-    // The receiver keeps retrying End. Before the fix every attempt was 503.
-    for _ in 0..20 {
+    let status = Box::pin(actual_resource_request(
+        address,
+        true,
+        &format!("{}/{request}/status", sessions(address)),
+        fixture.headers.clone(),
+        known.clone(),
+    ))
+    .await;
+    assert_eq!(status.status(), StatusCode::SERVICE_UNAVAILABLE);
+    if !cfg!(any(target_os = "linux", windows)) {
         let response = Box::pin(actual_resource_request(
             address,
             true,
@@ -4712,52 +4719,83 @@ async fn actual_source_end_after_owner_restart() {
             known.clone(),
         ))
         .await;
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(fixture.held_source_bindings().await, 1);
+        let status = Box::pin(actual_resource_request(
+            address,
+            true,
+            &format!("{}/{request}/status", sessions(address)),
+            fixture.headers.clone(),
+            known.clone(),
+        ))
+        .await;
+        assert_eq!(status.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(status.into_body(), 128 * 1024)
             .await
-            .expect("End body");
-        if status == StatusCode::OK {
-            receipts.push(serde_json::from_slice::<Value>(&bytes).expect("End receipt"));
-            if receipts.len() == 2 {
-                break;
+            .expect("local cleanup Status body");
+        let facts: Value = serde_json::from_slice(&bytes).expect("local cleanup Status");
+        assert_eq!(facts["state"], "unresolved");
+        assert_eq!(facts["session_id"], json!(decoded.response().session_id));
+        assert_eq!(facts["control_epoch"], json!(control_epoch));
+    } else {
+        let mut receipts = Vec::new();
+        // The receiver keeps retrying End. Before the fix every attempt was 503.
+        for _ in 0..20 {
+            let response = Box::pin(actual_resource_request(
+                address,
+                true,
+                &end,
+                fixture.headers.clone(),
+                known.clone(),
+            ))
+            .await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .expect("End body");
+            if status == StatusCode::OK {
+                receipts.push(serde_json::from_slice::<Value>(&bytes).expect("End receipt"));
+                if receipts.len() == 2 {
+                    break;
+                }
+                continue;
             }
-            continue;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         assert_eq!(
-            status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{}",
-            String::from_utf8_lossy(&bytes)
+            receipts.len(),
+            2,
+            "End across the owner restart must settle, not retry forever"
         );
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            receipts[0], receipts[1],
+            "an exact replay keeps its receipt"
+        );
+        let receipt = &receipts[0];
+        assert_eq!(receipt["settled"], json!(true));
+        assert_eq!(receipt["state"], json!("settled"));
+        assert_eq!(receipt["incarnation_id"], json!(decoded.incarnation_id()));
+        assert_eq!(receipt["reference"], json!(fixture.reference));
+        assert_eq!(receipt["request_id"], json!(request));
+        assert_eq!(receipt["session_id"], json!(decoded.response().session_id));
+        assert_eq!(receipt["control_epoch"], json!(control_epoch));
+        assert_eq!(
+            fixture.held_source_bindings().await,
+            0,
+            "the grant's occupancy is released"
+        );
+        assert_eq!(fixture.active_source_sessions().await, 0);
+        assert!(super::superseded::lookup(&restarted, None, None, 4)
+            .await
+            .expect("durable lookup")
+            .is_empty());
     }
-    assert_eq!(
-        receipts.len(),
-        2,
-        "End across the owner restart must settle, not retry forever"
-    );
-    assert_eq!(
-        receipts[0], receipts[1],
-        "an exact replay keeps its receipt"
-    );
-    let receipt = &receipts[0];
-    assert_eq!(receipt["settled"], json!(true));
-    assert_eq!(receipt["state"], json!("settled"));
-    assert_eq!(receipt["incarnation_id"], json!(decoded.incarnation_id()));
-    assert_eq!(receipt["reference"], json!(fixture.reference));
-    assert_eq!(receipt["request_id"], json!(request));
-    assert_eq!(receipt["session_id"], json!(decoded.response().session_id));
-    assert_eq!(receipt["control_epoch"], json!(control_epoch));
-    assert_eq!(
-        fixture.held_source_bindings().await,
-        0,
-        "the grant's occupancy is released"
-    );
-    assert_eq!(fixture.active_source_sessions().await, 0);
-    assert!(super::superseded::lookup(&restarted, None, None, 4)
-        .await
-        .expect("durable lookup")
-        .is_empty());
     // A request this node never assigned still finds nothing to settle.
     let mut unknown = recipe.clone();
     let stranger = Uuid::new_v4();

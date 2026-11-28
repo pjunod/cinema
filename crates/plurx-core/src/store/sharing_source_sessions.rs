@@ -294,7 +294,11 @@ struct SupersededRow {
 fn published_lineage(response: Option<&str>) -> Option<(Uuid, i64)> {
     let value: serde_json::Value = serde_json::from_str(response?).ok()?;
     let session = Uuid::parse_str(value.get("session_id")?.as_str()?).ok()?;
-    let epoch = value.get("control")?.get("control_epoch")?.as_i64()?;
+    let epoch = match value.get("control") {
+        Some(control) => control.get("control_epoch"),
+        None => value.get("control_epoch"),
+    }?
+    .as_i64()?;
     (epoch > 0).then_some((session, epoch))
 }
 /// Dispatched Source incarnations whose custody routes to `owner` under a

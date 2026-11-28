@@ -24,6 +24,21 @@ impl FixtureServer {
             task,
         }
     }
+    fn restart(listener: tokio::net::TcpListener, router: axum::Router) -> Self {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(crate::serve_http(
+            listener,
+            router,
+            async move {
+                let _ = stopped.await;
+            },
+            crate::HTTP_TIMEOUTS,
+        ));
+        Self {
+            stop: Some(stop),
+            task,
+        }
+    }
     async fn finish(mut self) {
         let _ = self.stop.take().expect("owned accept stop").send(());
         let drained = tokio::time::timeout(Duration::from_secs(10), &mut self.task)
@@ -49,16 +64,43 @@ impl Drop for ClientDriver {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForwardingScenario {
+    Ordinary,
+    Clocked,
+    OwnerRestart,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_http_cold_probe_and_same_driver_end_require_actual_closure() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
     Box::pin(tokio::time::timeout(
         Duration::from_secs(120),
-        actual_nonowner_forwarding(fixture_body_budget, false, SourceFixtureMode::Copy),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::Ordinary,
+            SourceFixtureMode::Copy,
+        ),
     ))
     .await
     .expect("finite real-member forwarding fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_end_and_cleanup_status_survive_owner_restart() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::OwnerRestart,
+            SourceFixtureMode::Copy,
+        ),
+    ))
+    .await
+    .expect("finite real-member restart fixture");
 }
 /// S6/S7 across the Source cluster (ingress is not the owner, the incident
 /// topology): a clocked Start is answered `startup_timeout` with
@@ -70,7 +112,11 @@ async fn sharing_source_nonowner_clocked_start_answers_not_yet_and_rejoins_the_o
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
     Box::pin(tokio::time::timeout(
         Duration::from_secs(120),
-        actual_nonowner_forwarding(fixture_body_budget, true, SourceFixtureMode::Copy),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::Clocked,
+            SourceFixtureMode::Copy,
+        ),
     ))
     .await
     .expect("finite real-member forwarding fixture");
@@ -86,7 +132,11 @@ async fn sharing_source_nonowner_range_copy_start_status_playlist_and_end() {
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
     Box::pin(tokio::time::timeout(
         Duration::from_secs(120),
-        actual_nonowner_forwarding(fixture_body_budget, false, SourceFixtureMode::RangeCopy),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::Ordinary,
+            SourceFixtureMode::RangeCopy,
+        ),
     ))
     .await
     .expect("finite real-member range forwarding fixture");
@@ -101,7 +151,7 @@ async fn sharing_source_nonowner_range_native_copy_start_status_playlist_and_end
         Duration::from_secs(120),
         actual_nonowner_forwarding(
             fixture_body_budget,
-            false,
+            ForwardingScenario::Ordinary,
             SourceFixtureMode::RangeNativeCopy,
         ),
     ))
@@ -120,7 +170,7 @@ async fn sharing_source_nonowner_dolby_vision_start_is_preserved_and_not_marked_
         Duration::from_secs(120),
         actual_nonowner_forwarding(
             fixture_body_budget,
-            false,
+            ForwardingScenario::Ordinary,
             SourceFixtureMode::DolbyVisionPreserved,
         ),
     ))
@@ -129,9 +179,10 @@ async fn sharing_source_nonowner_dolby_vision_start_is_preserved_and_not_marked_
 }
 async fn actual_nonowner_forwarding(
     fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
-    clocked: bool,
+    scenario: ForwardingScenario,
     mode: SourceFixtureMode,
 ) {
+    let clocked = scenario == ForwardingScenario::Clocked;
     let range = matches!(
         mode,
         SourceFixtureMode::RangeCopy | SourceFixtureMode::RangeNativeCopy
@@ -152,7 +203,7 @@ async fn actual_nonowner_forwarding(
     let worker_router = super::super::router((*worker.state).clone())
         .reset_fallback()
         .merge(super::super::sharing::peer_router((*worker.state).clone()));
-    let worker_server = FixtureServer::spawn(
+    let mut worker_server = FixtureServer::spawn(
         Arc::clone(
             worker
                 .startup_clock
@@ -542,6 +593,127 @@ async fn actual_nonowner_forwarding(
     );
     assert!(playlist.starts_with(b"#EXTM3U"));
     recipe.as_object_mut().expect("object").remove("resource");
+    if scenario == ForwardingScenario::OwnerRestart {
+        let epoch = decoded
+            .response()
+            .control
+            .as_ref()
+            .expect("Source control")
+            .control_epoch;
+        recipe["incarnation_id"] = json!(decoded.incarnation_id());
+        recipe["session_id"] = json!(decoded.response().session_id);
+        recipe["control_epoch"] = json!(epoch);
+        let known_body = serde_json::to_vec(&recipe).expect("exact cleanup body");
+        worker_server.finish().await;
+        let restarted = Box::pin(worker.restarted_state()).await;
+        let listener = tokio::net::TcpListener::bind(worker_address)
+            .await
+            .expect("restart at the member's advertised address");
+        let router = super::super::router((*restarted).clone())
+            .reset_fallback()
+            .merge(super::super::sharing::peer_router((*restarted).clone()));
+        worker_server = FixtureServer::restart(listener, router);
+
+        let request_with_body = |action, body: Vec<u8>| {
+            let url = format!("{operation}/{action}");
+            let headers = worker.headers.clone();
+            async move {
+                tests::actual_resource_request(ingress_address, false, &url, headers, body).await
+            }
+        };
+        let request = |action| request_with_body(action, known_body.clone());
+        assert_eq!(
+            request("status").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ordinary Status cannot revive the old owner"
+        );
+        assert_eq!(
+            worker.held_source_bindings().await,
+            1,
+            "the ordinary status refusal leaves the old binding held"
+        );
+        restarted
+            .store
+            .seal_source_ingress_custody(&owned.assignment)
+            .await
+            .expect("establish the sealed cleanup state without an End");
+        let mut other = recipe.clone();
+        other["control_epoch"] = json!(epoch + 1);
+        assert_eq!(
+            request_with_body("status", serde_json::to_vec(&other).expect("other lineage"))
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+        );
+        let status = request("status").await;
+        assert_eq!(status.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(status.into_body(), 128 * 1024)
+            .await
+            .expect("signed cleanup Status through the ingress");
+        let status: Value = serde_json::from_slice(&bytes).expect("cleanup Status body");
+        assert_eq!(status["state"], "unresolved");
+        assert_eq!(status["session_id"], json!(decoded.response().session_id));
+        assert_eq!(status["control_epoch"], json!(epoch));
+        assert_eq!(worker.held_source_bindings().await, 1);
+        assert!(
+            !driver.0.is_finished(),
+            "the ingress connection is still live"
+        );
+
+        if !cfg!(any(target_os = "linux", windows)) {
+            assert_eq!(
+                request("end").await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(worker.held_source_bindings().await, 1);
+        } else {
+            let mut receipt = None;
+            for _ in 0..2 {
+                let end = tokio::time::timeout(Duration::from_secs(25), async {
+                    loop {
+                        let response = request("end").await;
+                        if response.status() == StatusCode::OK {
+                            return response;
+                        }
+                        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("forwarded End reaches terminal settlement after owner restart");
+                let bytes = axum::body::to_bytes(end.into_body(), 128 * 1024)
+                    .await
+                    .expect("signed End through the ingress");
+                let settled: Value = serde_json::from_slice(&bytes).expect("exact End receipt");
+                assert_eq!(settled["incarnation_id"], json!(decoded.incarnation_id()));
+                assert_eq!(settled["state"], "settled");
+                assert_eq!(settled["settled"], true);
+                if let Some(first) = receipt.as_ref() {
+                    assert_eq!(first, &settled, "forwarded End replay keeps its receipt");
+                }
+                receipt = Some(settled);
+            }
+            assert_eq!(worker.held_source_bindings().await, 0);
+        }
+        tokio::time::timeout(Duration::from_secs(4), &mut driver.0)
+            .await
+            .expect("End closes the still-live remote ingress driver")
+            .expect("ingress client join")
+            .expect("ingress client result");
+        let ledger = restarted
+            .store
+            .source_ingress_custody(&owned.assignment)
+            .await
+            .expect("read the exact ledger")
+            .expect("ingress ledger");
+        assert!(ledger.state.settled());
+        drop(sender);
+        ingress_server.finish().await;
+        worker_server.finish().await;
+        selected.shutdown().await.expect("second voter shutdown");
+        worker.shutdown().await;
+        return;
+    }
     let known_body = serde_json::to_vec(&recipe).expect("exact cleanup body");
     let mut request = axum::http::Request::builder()
         .method("POST")

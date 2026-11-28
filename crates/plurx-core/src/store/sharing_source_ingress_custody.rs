@@ -364,20 +364,28 @@ fn admission_guard(
 /// The slot's node is a live member whose latest heartbeat published a
 /// registry boot other than the slot's. The heartbeat replaces every prior
 /// boot marker in the same write, so this proves the slot's boot is gone.
-fn superseded_boot_guard(registration: &IngressRegistration) -> String {
+fn superseded_boot_guard(registration: &IngressRegistration) -> Result<String, StoreError> {
     #[cfg(feature = "hiqlite-store")]
     {
+        use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+        let observed_at = super::sharing::wall_clock_ms()?;
+        let reachable_after = observed_at.saturating_sub(NODE_REACHABLE_WINDOW_MS);
         let node = quote(&registration.node_id);
-        format!(
-            "EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id={node} AND n.removed_at IS NULL AND c.capability GLOB 'sharing_ingress_boot_v1:*' AND c.capability<>{}) AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities c WHERE c.node_id={node} AND c.capability={})",
-            quote(&format!("sharing_ingress_boot_v1:{}", registration.boot_id)),
-            quote(&format!("sharing_ingress_boot_v1:{}", registration.boot_id)),
-        )
+        let old_boot = quote(&format!("sharing_ingress_boot_v1:{}", registration.boot_id));
+        Ok(format!(
+            "EXISTS(SELECT 1 FROM cluster_nodes n \
+             JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at \
+             WHERE n.node_id={node} AND n.removed_at IS NULL \
+             AND n.last_seen_at>0 AND n.last_seen_at BETWEEN {reachable_after} AND {observed_at} \
+             AND c.capability GLOB 'sharing_ingress_boot_v1:*' AND c.capability<>{old_boot}) \
+             AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities c \
+             WHERE c.node_id={node} AND c.capability={old_boot})"
+        ))
     }
     #[cfg(not(feature = "hiqlite-store"))]
     {
         let _ = registration;
-        "0".to_owned()
+        Ok("0".to_owned())
     }
 }
 async fn ingress_admission<T: Backend>(
@@ -706,7 +714,7 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
                 CustodyMutation::Replay => return Ok(SourceCustodyWrite::ExactReplay),
                 CustodyMutation::Applied => {}
             }
-            let guard = superseded_boot_guard(registration);
+            let guard = superseded_boot_guard(registration)?;
             match replace(self, assignment, &observed, &next, &guard, vec![]).await {
                 Ok(outcome) => return Ok(outcome),
                 Err(error) => {

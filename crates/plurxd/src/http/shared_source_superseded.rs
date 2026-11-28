@@ -20,6 +20,7 @@
 //! Start, media and Register never come here and stay fail-closed, and a
 //! request this node never assigned finds no row and stays unresolved.
 use super::*;
+use crate::http::sharing_direct_wire::SourceDirectStart;
 use plurx_core::sharing_source_sessions::SupersededSourceIncarnation;
 use plurx_core::store::sharing_source_ingress_custody::SourceCustodyWrite;
 use std::time::{Duration, Instant};
@@ -102,7 +103,7 @@ async fn named(
     hash: &str,
     viewer: &str,
     input: &SourceStartInput,
-) -> Option<SupersededSourceIncarnation> {
+) -> Option<(SupersededSourceIncarnation, bool)> {
     let target = &input.reference;
     let route = state
         .store
@@ -139,16 +140,18 @@ async fn named(
         && assignment.custody_identity() == route.owner_identity
         && assignment.binding().request_fingerprint() == route.request_fingerprint
         && assignment.binding().playback_id() == route.playback_id)
-        .then(|| found.clone())
+        .then(|| (found.clone(), route.sealed))
 }
 
 /// One receipt per incarnation, the same on every replay. Derived, so an End
 /// answered after a lost reply, or by another attempt, carries the same id.
-fn confirmation(found: &SupersededSourceIncarnation) -> Uuid {
+pub(super) fn confirmation(
+    assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
+) -> Uuid {
     use sha2::Digest;
     let mut hash = sha2::Sha256::new();
     hash.update(b"plurx.sharing-source-superseded-end.v1\0");
-    hash.update(found.assignment().custody_identity().as_bytes());
+    hash.update(assignment.custody_identity().as_bytes());
     let bytes: [u8; 32] = hash.finalize().into();
     let mut random = [0_u8; 16];
     random.copy_from_slice(&bytes[..16]);
@@ -163,10 +166,10 @@ pub(super) async fn settle(
     found: &SupersededSourceIncarnation,
     deadline: Instant,
 ) -> Result<Uuid, SourceStartFailure> {
-    if found.released() {
-        return Ok(confirmation(found));
-    }
     let assignment = found.assignment();
+    if found.released() {
+        return Ok(confirmation(assignment));
+    }
     // Seal, then take actual closure receipts from every ingress driver that
     // is still alive. Drivers of a superseded boot refuse here (no registry
     // closes another boot's driver) and are recorded as superseded below.
@@ -210,6 +213,18 @@ pub(super) async fn settle(
         .media_session_route_by_incarnation(&incarnation)
         .await
         .map_err(unresolved)?;
+    // A media child can start before its route is activated, and a terminal
+    // route does not itself attest to physical shutdown. Linux and Windows
+    // tie child lifetime to the daemon. Elsewhere, require the exact direct
+    // response shape, which identifies delivery that has no media child.
+    if !cfg!(any(target_os = "linux", windows))
+        && !route.as_ref().is_some_and(|route| {
+            serde_json::from_str::<SourceDirectStart>(&route.response_json)
+                .is_ok_and(|start| start.session_id == route.session_id && start.validate().is_ok())
+        })
+    {
+        return Err(SourceStartFailure::Unresolved);
+    }
     let outcome = match route {
         Some(route) => {
             if route.owner_epoch != 1
@@ -221,8 +236,6 @@ pub(super) async fn settle(
             let terminal = if route.state == "ended" {
                 route
             } else {
-                // The process that owned this session is gone; this is the
-                // end it would have written, guarded on the exact route.
                 state
                     .store
                     .end_media_session_if_owner(&plurx_core::domain::MediaSessionEnd {
@@ -261,7 +274,7 @@ pub(super) async fn settle(
                 dead_boot = %found.dead_boot(),
                 "Source incarnation of a superseded owner boot settled"
             );
-            Ok(confirmation(found))
+            Ok(confirmation(assignment))
         }
         plurx_core::sharing_source_sessions::SourceReleaseOutcome::Refused => {
             Err(SourceStartFailure::Unresolved)
@@ -280,19 +293,11 @@ pub(super) async fn end(
     known: Option<&SourcePublishedLineage>,
     missing: SourceStartFailure,
 ) -> Result<SourceEndReceipt, ApiError> {
-    let Some(found) = named(state, hash, viewer, input).await else {
+    let Some((found, _)) = named(state, hash, viewer, input).await else {
         return Err(missing.response());
     };
-    // The same lineage check the live owner applies: an End naming another
-    // publication is not this incarnation's End.
+    validate_known(&found, known)?;
     let published = found.published();
-    if let Some(known) = known {
-        if known.incarnation_id != found.assignment().binding().incarnation_id()
-            || published != Some((known.session_id, known.control_epoch))
-        {
-            return Err(SourceStartFailure::Conflict.response());
-        }
-    }
     let confirmation_id = settle(state, &found, headers.deadline(Duration::from_secs(9)))
         .await
         .map_err(SourceStartFailure::response)?;
@@ -308,20 +313,45 @@ pub(super) async fn end(
     })
 }
 
+fn validate_known(
+    found: &SupersededSourceIncarnation,
+    known: Option<&SourcePublishedLineage>,
+) -> Result<(), ApiError> {
+    if known.is_some_and(|known| {
+        known.incarnation_id != found.assignment().binding().incarnation_id()
+            || found.published() != Some((known.session_id, known.control_epoch))
+    }) {
+        return Err(SourceStartFailure::Conflict.response());
+    }
+    Ok(())
+}
+
 /// Cleanup-only Status for such an incarnation observes; it never settles.
 pub(super) async fn status(
     state: &crate::state::AppState,
     hash: &str,
     viewer: &str,
-    input: &SourceStartInput,
-) -> Option<serde_json::Value> {
-    let found = named(state, hash, viewer, input).await?;
-    Some(serde_json::json!({
-        "reference": input.reference,
-        "request_id": input.request_id,
+    input: &SourceOperationInput,
+    require_sealed: bool,
+) -> Result<Option<serde_json::Value>, ApiError> {
+    let Some((found, sealed)) = named(state, hash, viewer, &input.start).await else {
+        return Ok(None);
+    };
+    if require_sealed && !sealed {
+        return Ok(None);
+    }
+    validate_known(&found, input.known.as_ref())?;
+    let mut facts = serde_json::json!({
+        "reference": input.start.reference,
+        "request_id": input.start.request_id,
         "incarnation_id": found.assignment().binding().incarnation_id(),
         "state": if found.released() { "settled" } else { "unresolved" },
-    }))
+    });
+    if let Some((session, epoch)) = found.published() {
+        facts["session_id"] = serde_json::json!(session);
+        facts["control_epoch"] = serde_json::json!(epoch);
+    }
+    Ok(Some(facts))
 }
 
 /// Acknowledge an actual ingress closure receipt against the durable ledger
