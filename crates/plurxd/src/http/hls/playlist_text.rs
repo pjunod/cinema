@@ -141,15 +141,20 @@ fn native_subtitle_media(
         .subtitle_streams
         .iter()
         .enumerate()
-        .filter(|(index, track)| {
-            is_native_text_subtitle(&track.codec)
-                && admitted
-                    .is_none_or(|set| u16::try_from(*index).is_ok_and(|index| set.contains(&index)))
+        .filter(|(_, track)| is_native_text_subtitle(&track.codec))
+        .collect();
+    // A session may admit only some renditions. Their names retain the
+    // disambiguation of the full decision catalog so clients can match them.
+    let names = unique_subtitle_names(file, &native);
+    let admitted_tracks: Vec<_> = native
+        .into_iter()
+        .zip(names)
+        .filter(|((index, _), _)| {
+            admitted.is_none_or(|set| u16::try_from(*index).is_ok_and(|index| set.contains(&index)))
         })
         .collect();
-    let names = unique_subtitle_names(&native);
     let mut out = String::new();
-    for (ordinal, (index, track)) in native.iter().enumerate() {
+    for ((index, track), name) in &admitted_tracks {
         // The query describes this player's selection. No selected index is
         // an explicit Off, not permission to resurrect a foreign-language
         // container default behind the client's back.
@@ -168,9 +173,9 @@ fn native_subtitle_media(
         // combination. AVPlayer rejects the entire master when two ordinary
         // tracks share that tuple, so exact duplicates stay manually
         // selectable. DEFAULT=YES itself requires AUTOSELECT=YES.
-        let tuple_copies = native
+        let tuple_copies = admitted_tracks
             .iter()
-            .filter(|(_, other)| {
+            .filter(|((_, other), _)| {
                 language_tag(other.language.as_deref()) == language_tag(track.language.as_deref())
                     && track_is_forced(other) == forced
                     && subtitle_characteristics(other) == characteristics
@@ -190,7 +195,7 @@ fn native_subtitle_media(
             .unwrap_or_default();
         out.push_str(&format!(
             "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{}\",LANGUAGE=\"{}\",DEFAULT={},AUTOSELECT={},FORCED={}{},URI=\"subs/{index}/index.m3u8\"\n",
-            quoted(&names[ordinal]),
+            quoted(name),
             quoted(language_tag(track.language.as_deref())),
             if default { "YES" } else { "NO" },
             if autoselect { "YES" } else { "NO" },

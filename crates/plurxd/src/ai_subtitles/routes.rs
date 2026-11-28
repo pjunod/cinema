@@ -19,6 +19,7 @@ use plurx_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 #[derive(Deserialize)]
 pub(crate) struct Options {
@@ -140,8 +141,8 @@ pub(crate) async fn start(
         } else {
             None
         };
-        let (route, track_index, language) = if let Some(index) = matched {
-            (IntentRoute::Download, index, None)
+        let (route, track_index, language, text_input_sha256) = if let Some(index) = matched {
+            (IntentRoute::Download, index, None, None)
         } else {
             let requested = if language.is_some() {
                 selection::Route::Audio
@@ -161,16 +162,24 @@ pub(crate) async fn start(
             for choice in choices {
                 match choice {
                     selection::Source::Text(track, language) if text_ready => {
-                        if crate::subtitle_text_translation::input_bytes(&state, &file, track.index)
-                            .await
-                            .is_ok()
+                        if let Ok(bytes) = crate::subtitle_text_translation::input_bytes(
+                            &state,
+                            &file,
+                            track.index,
+                        )
+                        .await
                         {
-                            chosen = Some((IntentRoute::Text, track.index, Some(language)));
+                            chosen = Some((
+                                IntentRoute::Text,
+                                track.index,
+                                Some(language),
+                                Some(hex::encode(Sha256::digest(bytes))),
+                            ));
                             break;
                         }
                     }
                     selection::Source::Audio(track, _) if options.from_audio => {
-                        chosen = Some((IntentRoute::Audio, track.index, language.clone()));
+                        chosen = Some((IntentRoute::Audio, track.index, language.clone(), None));
                         break;
                     }
                     _ => {}
@@ -224,6 +233,7 @@ pub(crate) async fn start(
                         stored_track_id: matched
                             .and_then(|index| file.downloaded_subtitle(index))
                             .map(|caption| caption.stable_id()),
+                        text_input_sha256,
                     },
                 },
             )
@@ -250,6 +260,14 @@ pub(crate) async fn start(
                 return Ok(Json(operation(&state, &user, &file, &intent).await?));
             }
             IntentRoute::Text => {
+                if intent.text_input_sha256.is_none()
+                    && file.downloaded_subtitle(intent.track_index).is_some()
+                {
+                    return Err(conflict(
+                        "subtitle_changed",
+                        "The selected subtitle track needs a new request",
+                    ));
+                }
                 let language = intent
                     .language
                     .clone()
@@ -263,6 +281,7 @@ pub(crate) async fn start(
                             intent.id.clone(),
                             &file,
                             language,
+                            intent.text_input_sha256.clone(),
                         ),
                     ),
                 )

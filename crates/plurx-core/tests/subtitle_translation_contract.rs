@@ -156,6 +156,7 @@ async fn ai_intent_pins_the_route_and_viewer_release_is_scoped_to_its_playback()
         issued_at_ms: 20_000,
         producer_id: None,
         stored_track_id: None,
+        text_input_sha256: None,
     };
     let reserved = store
         .ai_subtitle_intent(
@@ -944,7 +945,7 @@ async fn finish_demand_publishes_each_core_after_the_viewer_leaves() {
 async fn four_hour_caption_over_the_inline_cap_retains_a_stored_track() {
     use plurx_core::store::{
         subtitle_translation_publication::PublishTranslationSegment,
-        subtitle_translation_read::{TranslationQuery, TranslationRead},
+        subtitle_translation_read::{AcquireTranslationLease, TranslationQuery, TranslationRead},
         MediaStore, MAX_DOWNLOADED_SUBTITLE_BYTES,
     };
 
@@ -1034,7 +1035,7 @@ async fn four_hour_caption_over_the_inline_cap_retains_a_stored_track() {
             user_id: 0,
             now_ms: 90_001_000,
             query: TranslationQuery::CompletedVtt {
-                asset_id: recipe.asset_id,
+                asset_id: recipe.asset_id.clone(),
                 source: recipe.source,
             },
         })
@@ -1043,6 +1044,40 @@ async fn four_hour_caption_over_the_inline_cap_retains_a_stored_track() {
     let vtt = rows[0].as_str().expect("WebVTT");
     assert!(vtt.len() > MAX_DOWNLOADED_SUBTITLE_BYTES);
     assert!(vtt.contains("03:59:30.000 -->"));
+
+    reopened
+        .acquire_translation_lease(AcquireTranslationLease {
+            user_id: 1,
+            asset_id: recipe.asset_id.clone(),
+            now_ms: 90_001_100,
+        })
+        .await
+        .expect("completed asset lease")
+        .expect("completed asset is readable");
+    conn.execute("UPDATE files SET mtime=mtime+1 WHERE id=1", [])
+        .expect("replace source revision");
+    reopened
+        .maintain_translation_cache(90_001_200)
+        .await
+        .expect("unlink stale stored track");
+    let remaining = |table| {
+        conn.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE asset_id=?1"),
+            [&recipe.asset_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("retained subtitle rows")
+    };
+    assert_eq!(remaining("subtitle_translation_stored_tracks"), 0);
+    assert_eq!(
+        remaining("subtitle_translation_segments"),
+        recipe.core_count()
+    );
+    reopened
+        .maintain_translation_cache(90_032_000)
+        .await
+        .expect("collect expired unlinked segments");
+    assert_eq!(remaining("subtitle_translation_segments"), 0);
 }
 
 #[tokio::test]

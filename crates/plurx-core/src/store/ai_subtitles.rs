@@ -39,6 +39,8 @@ pub struct Intent {
     pub producer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_input_sha256: Option<String>,
 }
 
 pub enum IntentAccess {
@@ -266,6 +268,10 @@ pub(super) async fn intent<T: QueueSql>(
                 }
                 && intent.stored_track_id.as_ref().is_none_or(|id| {
                     intent.route == IntentRoute::Download && !id.is_empty() && id.len() <= 128
+                })
+                && intent.text_input_sha256.as_deref().is_none_or(|digest| {
+                    intent.route == IntentRoute::Text
+                        && super::subtitle_translation::valid_digest(digest)
                 })
                 && (0..=14_400_000).contains(&intent.position_ms)
                 && intent

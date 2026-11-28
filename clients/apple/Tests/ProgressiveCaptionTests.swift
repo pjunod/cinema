@@ -442,6 +442,20 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertTrue(fixture.captured.contains { $0.url?.path.hasSuffix("/cues") == true })
     }
 
+    func testStoredHandoffRefusesDifferentEnglishRendition() {
+        let tracks = [
+            SubtitleTrack(index: 0, codec: "subrip", language: "en", title: "English",
+                          default: false, forced: false, text: true, native: true),
+            SubtitleTrack(index: 1, codec: "webvtt", language: "en", title: "English",
+                          default: false, forced: false, text: true, native: true,
+                          downloadedSubtitleId: fixture.asset),
+        ]
+        let original = SubtitleRenditionOption(languageTag: "en", displayName: "English · English")
+        let stored = SubtitleRenditionOption(languageTag: "en", displayName: "English · English (2)")
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 1, tracks: tracks, options: [original], exact: true))
+        XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 1, tracks: tracks, options: [original, stored], exact: true), 1)
+    }
+
     func testDownloadRouteHandsOffWithoutStartingAViewerLoop() async throws {
         fixture.offeredRoute = "download"
         fixture.completeOperation = true

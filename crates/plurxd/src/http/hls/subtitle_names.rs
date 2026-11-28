@@ -37,11 +37,21 @@ pub(crate) fn language_name(raw: Option<&str>) -> &str {
     }
 }
 
-fn subtitle_name(track: &SubtitleStream, ordinal: usize) -> String {
+pub(crate) fn playback_subtitle_title(file: &MediaFile, index: usize) -> Option<&str> {
+    let track = file.subtitle_streams.get(index)?;
+    if file
+        .downloaded_subtitle(index as i64)
+        .is_some_and(|caption| caption.is_ai())
+    {
+        Some(language_name(track.language.as_deref()))
+    } else {
+        track.title.as_deref()
+    }
+}
+
+fn subtitle_name(file: &MediaFile, track: &SubtitleStream, ordinal: usize) -> String {
     let language = language_name(track.language.as_deref());
-    match track
-        .title
-        .as_deref()
+    match playback_subtitle_title(file, ordinal)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
@@ -136,12 +146,15 @@ pub(crate) fn subtitle_characteristics(track: &SubtitleStream) -> Option<&'stati
 /// name — so a duplicate is not a cosmetic wart, it is the client selecting
 /// the wrong track or none at all. Disambiguate by occurrence, leaving the
 /// first one alone so the common single-track case reads naturally.
-pub(super) fn unique_subtitle_names(native: &[(usize, &SubtitleStream)]) -> Vec<String> {
+pub(super) fn unique_subtitle_names(
+    file: &MediaFile,
+    native: &[(usize, &SubtitleStream)],
+) -> Vec<String> {
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     native
         .iter()
         .map(|(index, track)| {
-            let base = subtitle_name(track, *index);
+            let base = subtitle_name(file, track, *index);
             let count = seen.entry(base.clone()).or_insert(0);
             *count += 1;
             match *count {

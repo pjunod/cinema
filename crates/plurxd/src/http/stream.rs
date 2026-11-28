@@ -1175,14 +1175,7 @@ fn sub_tracks(file: &MediaFile, overlay_enabled: bool) -> Vec<SubTrackDto> {
             index: i as i64,
             codec: s.codec.clone(),
             language: s.language.clone(),
-            title: if file
-                .downloaded_subtitle(i as i64)
-                .is_some_and(|caption| caption.is_ai())
-            {
-                Some(super::hls::subtitle_names::language_name(s.language.as_deref()).to_owned())
-            } else {
-                s.title.clone()
-            },
+            title: super::hls::subtitle_names::playback_subtitle_title(file, i).map(str::to_owned),
             default: s.default,
             forced: s.forced,
             text: !is_bitmap_subtitle(&s.codec),

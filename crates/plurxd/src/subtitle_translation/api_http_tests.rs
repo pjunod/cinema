@@ -1637,7 +1637,7 @@ async fn ai_download_match_replays_the_exact_receipt_and_stable_track() {
         routes::start(
             AuthUser(f.admin.clone()),
             State(f.state.clone()),
-            Path(f.file.id),
+            ApiPath(f.file.id),
             input(),
         )
     };
@@ -1652,7 +1652,7 @@ async fn ai_download_match_replays_the_exact_receipt_and_stable_track() {
         routes::status(
             AuthUser(f.admin.clone()),
             State(f.state.clone()),
-            Path(id.clone())
+            ApiPath(id.clone())
         )
         .await
         .expect("read completed operation")
@@ -1662,7 +1662,7 @@ async fn ai_download_match_replays_the_exact_receipt_and_stable_track() {
     assert!(routes::status(
         AuthUser(f.other.clone()),
         State(f.state.clone()),
-        Path(id.clone())
+        ApiPath(id.clone())
     )
     .await
     .is_err());

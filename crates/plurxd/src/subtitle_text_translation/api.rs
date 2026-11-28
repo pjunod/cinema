@@ -25,12 +25,15 @@ pub(crate) struct CreateRequest {
     source_language: String,
     target_language: String,
     model_id: String,
+    #[serde(skip)]
+    expected_input_sha256: Option<String>,
 }
 impl CreateRequest {
     pub(crate) fn ai_start(
         id: String,
         file: &plurx_core::domain::MediaFile,
         language: String,
+        expected_input_sha256: Option<String>,
     ) -> Self {
         Self {
             version: 1,
@@ -40,6 +43,7 @@ impl CreateRequest {
             source_language: language,
             target_language: "en".into(),
             model_id: MODEL_ID.into(),
+            expected_input_sha256,
         }
     }
 }
@@ -106,9 +110,12 @@ pub(crate) async fn create(
         &file,
         index,
         language,
-        user.id,
-        &input.request_id,
-        digest,
+        Submission {
+            actor: user.id,
+            request_id: &input.request_id,
+            digest,
+            expected_input_sha256: input.expected_input_sha256.as_deref(),
+        },
     )
     .await
 }
@@ -124,7 +131,26 @@ pub(crate) async fn schedule(
         "file_id":file.id, "source_size":file.size, "source_mtime":file.mtime,
         "index":index, "language":language, "target":"en",
     }))?;
-    submit(state, file, index, language, 0, &request_id, digest).await
+    submit(
+        state,
+        file,
+        index,
+        language,
+        Submission {
+            actor: 0,
+            request_id: &request_id,
+            digest,
+            expected_input_sha256: None,
+        },
+    )
+    .await
+}
+
+struct Submission<'a> {
+    actor: i64,
+    request_id: &'a str,
+    digest: String,
+    expected_input_sha256: Option<&'a str>,
 }
 
 async fn submit(
@@ -132,9 +158,7 @@ async fn submit(
     file: &plurx_core::domain::MediaFile,
     index: i64,
     language: String,
-    actor: i64,
-    request_id: &str,
-    digest: String,
+    request: Submission<'_>,
 ) -> Result<Json<Value>, ApiError> {
     if file.downloaded_subtitles.len() >= plurx_core::store::MAX_DOWNLOADED_SUBTITLES {
         return Err(conflict(
@@ -159,12 +183,22 @@ async fn submit(
         )
     })?;
 
+    let input_sha256 = hex::encode(Sha256::digest(bytes));
+    if request
+        .expected_input_sha256
+        .is_some_and(|expected| expected != input_sha256)
+    {
+        return Err(conflict(
+            "subtitle_changed",
+            "The selected subtitle track changed",
+        ));
+    }
     let payload = JobPayload::SubtitleTextTranslateArtifact {
         file_id: file.id,
         source_size: file.size,
         source_mtime: file.mtime,
         subtitle_index: index,
-        input_sha256: hex::encode(Sha256::digest(bytes)),
+        input_sha256,
         engine_sha256: super::engine_identity()
             .await
             .map_err(|_| ApiError::ServiceUnavailable("Text engine identity unavailable".into()))?
@@ -175,9 +209,16 @@ async fn submit(
         model_sha256: artifacts::expected_bundle_digest(),
         adapter_contract: ADAPTER_CONTRACT.into(),
         target_node_id: state.node_id.clone(),
-        admin_user_id: actor,
+        admin_user_id: request.actor,
     };
-    enqueue(state, actor, request_id, digest, payload).await
+    enqueue(
+        state,
+        request.actor,
+        request.request_id,
+        request.digest,
+        payload,
+    )
+    .await
 }
 pub(crate) async fn retry(
     AuthUser(user): AuthUser,

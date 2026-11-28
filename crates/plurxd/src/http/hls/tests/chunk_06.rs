@@ -4015,6 +4015,52 @@ fn rendition_names_are_unique_within_the_group() {
 }
 
 #[test]
+fn stored_ai_rendition_uses_the_playback_catalog_title() {
+    use plurx_core::domain::{DownloadedSubtitle, SubtitleTextTranslation};
+
+    let mut file = hls_file(vec![
+        sub("subrip", "eng", "English", false, false),
+        sub("webvtt", "en", "English · translated from de", false, false),
+    ]);
+    file.subtitle_streams[1].index = 1;
+    file.downloaded_subtitles.push(DownloadedSubtitle {
+        source_size: file.size,
+        source_mtime: file.mtime,
+        provider_file_id: 0,
+        transcription: None,
+        text_translation: Some(SubtitleTextTranslation {
+            artifact_key: "a".repeat(64),
+            subtitle_index: 2,
+            input_sha256: "b".repeat(64),
+            source_language: "de".into(),
+            target_language: "en".into(),
+            model_id: "opus-mt-mul-en".into(),
+            model_sha256: "c".repeat(64),
+            adapter_contract: "candle-marian-0.11-v1".into(),
+            engine_sha256: "d".repeat(64),
+            generated_at_ms: 1_000,
+        }),
+        language: "en".into(),
+        title: "English · translated from de".into(),
+        hearing_impaired: false,
+        forced: false,
+        vtt: "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCaption\n".into(),
+    });
+    assert_eq!(playback_subtitle_title(&file, 1), Some("English"));
+
+    let master = master_playlist_with(&file, Some(1), &sdr_context(), MasterRungs::default());
+    let stored = master
+        .lines()
+        .find(|line| line.contains("URI=\"subs/1/index.m3u8\""))
+        .expect("stored AI rendition");
+    assert!(
+        stored.contains("NAME=\"English · English (2)\""),
+        "{stored}"
+    );
+    assert!(!stored.contains("translated from"), "{stored}");
+}
+
+#[test]
 fn rendition_attributes_survive_hostile_titles() {
     // A quoted-string attribute has no escape, so a quote, a comma or a
     // line break in a title is not a formatting problem — it is a

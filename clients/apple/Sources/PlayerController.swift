@@ -4808,8 +4808,22 @@ final class PlayerController: ObservableObject {
             retainControlSequence(await playbackControl.reportIntent())
             guard ownsViewer(), viewerActionEpoch == actionEpoch,
                   destination.generation == seekState.generation else { return false }
-            let applied = await applySubtitleSelection(index, route: route, destination: destination,
-                expectedActionEpoch: actionEpoch)
+            let applied: Bool
+            if route == .reopen {
+                // The playback controller must finish the media replacement
+                // after it releases the predecessor, even if this viewer
+                // deselects the AI overlay while the new playlist is warming.
+                let reopen = Task {
+                    guard ownsViewer(), viewerActionEpoch == actionEpoch,
+                          destination.generation == seekState.generation else { return false }
+                    return await applySubtitleSelection(index, route: route, destination: destination,
+                        expectedActionEpoch: actionEpoch)
+                }
+                applied = await reopen.value
+            } else {
+                applied = await applySubtitleSelection(index, route: route, destination: destination,
+                    expectedActionEpoch: actionEpoch)
+            }
             guard ownsViewer(), viewerActionEpoch == actionEpoch,
                   let item = player.currentItem else { return false }
             if applied, selectedSubtitle == index, activeBurnedSubtitle == index {
