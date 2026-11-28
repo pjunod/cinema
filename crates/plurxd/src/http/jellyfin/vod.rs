@@ -38,12 +38,13 @@ pub(super) struct Plan {
 }
 
 /// The decision facts of one native subtitle track. Text is anything the
-/// native extractor turns into WebVTT: every codec that is not a bitmap.
+/// native extractor turns into WebVTT, by the shared classification: never a
+/// bitmap, and never a codec no decoder can read.
 pub(super) fn track_facts(track: &plurx_core::domain::SubtitleStream) -> TrackFacts<'_> {
     TrackFacts {
         codec: &track.codec,
         language: track.language.as_deref(),
-        text: !plurx_core::tracks::is_bitmap_subtitle(&track.codec),
+        text: plurx_core::tracks::is_text_subtitle(&track.codec),
     }
 }
 

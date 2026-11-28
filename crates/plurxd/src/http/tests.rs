@@ -21307,6 +21307,123 @@ async fn an_hdr_burn_of_a_track_stored_as_empty_is_the_copy_it_asked_for() {
     );
 }
 
+/// A DVB subtitle is an image, on every native route that reads the
+/// classification. Before the shared `SubtitleKind` it was reported as text
+/// (`text: true`, `subtitle_route: "sidecar"`), its `.vtt` request reached
+/// ffmpeg and came back 500, and it was offered for translation. Beside it, a
+/// teletext track no decoder here can read is listed but refused plainly.
+#[tokio::test]
+async fn a_dvb_subtitle_is_an_image_track_on_every_native_route() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let s = seed_content(&state).await;
+
+    let dir = crate::test_temp_path(format!("plurx-dvb-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("Rundschau.2026.DVB.ts");
+    std::fs::write(&path, b"placeholder").expect("write");
+    let probe = plurx_core::domain::ProbeResult {
+        duration_ms: Some(600_000),
+        container: Some("mpegts".into()),
+        video_codec: Some("h264".into()),
+        width: Some(1280),
+        height: Some(720),
+        bit_depth: Some(8),
+        audio_streams: vec![plurx_core::domain::AudioStream {
+            index: 0,
+            codec: "aac".into(),
+            channels: Some(2),
+            language: Some("deu".into()),
+            default: true,
+            ..Default::default()
+        }],
+        subtitle_streams: vec![
+            plurx_core::domain::SubtitleStream {
+                index: 0,
+                codec: "dvb_subtitle".into(),
+                language: Some("deu".into()),
+                ..Default::default()
+            },
+            plurx_core::domain::SubtitleStream {
+                index: 1,
+                codec: "dvb_teletext".into(),
+                language: Some("deu".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let file = state
+        .store
+        .upsert_file(s.movie, &path.to_string_lossy(), 99, 1, &probe)
+        .await
+        .expect("file");
+    let decision = |subtitle: i64| {
+        get(
+            &format!(
+                "/api/v1/files/{file}/decision?vcodec=h264&acodec=aac&container=mpegts&hdr=0&subtitle={subtitle}"
+            ),
+            Some(&admin),
+        )
+    };
+
+    // The track list and the selected route.
+    let (status, dvb) = call(&app, decision(0)).await;
+    assert_eq!(status, StatusCode::OK, "{dvb}");
+    assert_eq!(dvb["subtitles"][0]["text"], false, "{dvb}");
+    assert_eq!(dvb["subtitles"][0]["native"], false, "{dvb}");
+    assert_eq!(dvb["selection"]["subtitle_route"], "burn", "{dvb}");
+    assert_eq!(dvb["selection"]["subtitle_requires_burn_in"], true, "{dvb}");
+
+    let (status, teletext) = call(&app, decision(1)).await;
+    assert_eq!(status, StatusCode::OK, "{teletext}");
+    assert_eq!(teletext["subtitles"][1]["text"], false, "{teletext}");
+    assert_eq!(
+        teletext["selection"]["subtitle_route"], "unavailable",
+        "{teletext}"
+    );
+    assert_eq!(
+        teletext["selection"]["subtitle_requires_burn_in"], false,
+        "nothing can draw it, so no burn is planned: {teletext}"
+    );
+
+    // The WebVTT route refuses both by name, before any ffmpeg runs.
+    for index in [0, 1] {
+        let (status, body) = call_text(
+            &app,
+            get(
+                &format!("/api/v1/files/{file}/subs/{index}.vtt"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "track {index}: {body}");
+    }
+
+    // And neither is a translation source.
+    for index in [0, 1] {
+        let (status, body) = call(
+            &app,
+            post(
+                &format!("/api/v1/files/{file}/subtitles/{index}/translation"),
+                Some(&admin),
+                serde_json::json!({
+                    "version": 1,
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "source_size": "99",
+                    "source_mtime": "1",
+                    "source_language": "deu",
+                    "target_language": "en",
+                    "model_id": crate::subtitle_text_translation::MODEL_ID,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "track {index}: {body}");
+        assert_eq!(body["code"], "subtitle_not_text", "track {index}: {body}");
+    }
+}
+
 /// The reported defect, end to end: a Blu-ray remux whose English PGS
 /// track carries the container's `default` flag, with an English SRT
 /// beside it, on an HDR delivery.

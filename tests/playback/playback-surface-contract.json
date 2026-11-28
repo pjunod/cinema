@@ -399,6 +399,7 @@
       "vod_recipe_unresolved",
       "vod_reopen_required",
       "vod_subtitle_track_missing",
+      "vod_subtitle_undeliverable",
       "vod_video_geometry_unknown"
     ]
   },
