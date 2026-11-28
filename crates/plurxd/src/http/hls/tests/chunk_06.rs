@@ -6457,7 +6457,7 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
         AudioStream { index: 7, codec: "mlp".into(), channels: Some(6), ..Default::default() },
     ];
     let caps = caps_v2(r#"{"v":2,"audio":["aac","truehd","dts","mlp"],
-        "hls_audio_sample_entries":["mlpa","mp4a.A9:dts","mp4a.A9:dts-hd-ma"]}"#);
+        "hls_audio_sample_entries":["mlpa","mp4a.A9"]}"#);
     let profile = plurx_core::playback::DeviceProfile::from_caps_v2(&caps);
     let digest = |index, contract, delivery: Option<&AudioDelivery>| copy_candidate_recipe_digest(
         &source, Some(index), 0, None, contract, None, None, None, (3840, 2160), delivery,
@@ -6506,6 +6506,44 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
             digest(index, contract, None) == digest(index, contract, request.audio_delivery.as_ref()),
             expected.is_none(),
         );
+        if let Some(codec) = expected {
+            let claim = request.audio_claim.as_ref().expect("incumbent claim");
+            let mut retained_caps = caps.clone();
+            super::preparation::retain_prepared_audio_caps(
+                &mut retained_caps, &request, claim, Some(index), 0,
+            );
+            let replacement_claim = muxed_catalog_audio_claim(
+                &source, &retained_caps, Some(index), 0, false, Some((false, false)),
+            ).expect("accepted caps").expect("same-track muxed successor");
+            assert_eq!(&replacement_claim, claim);
+            assert!(retained_caps.audio.iter().any(|name| name == codec));
+            assert!(muxed_catalog_audio_claim(
+                &source, &caps, Some(index), 0, false, Some((true, true)),
+            ).expect("conversion caps").is_none(), "preview and native conversion keep fallback");
+            super::preparation::retain_prepared_audio_caps(
+                &mut retained_caps, &request, claim, Some(0), 0,
+            );
+            assert!(!retained_caps.audio.iter().any(|name| name == codec));
+        }
+        if expected.is_some() {
+            use plurx_core::playback::audio::{resolve_audio, AudioRoute};
+            let mut persisted = request.clone();
+            let encoded = resolve_audio(
+                source.audio_streams.iter().find(|stream| stream.index == index),
+                &profile, AudioRoute::RollingHls, 0,
+            );
+            assert!(encoded.transcodes());
+            persisted.seal_rolling_delivery(
+                crate::transcode::RollingHlsLayout::FragmentedMuxedV1,
+                SessionKind::Transcode { height: 720 },
+                Some(encoded.clone()),
+            );
+            let recovered: crate::transcode::SessionRequest = serde_json::from_value(
+                serde_json::to_value(persisted).expect("recipe JSON"),
+            ).expect("reopen recipe");
+            assert!(recovered.audio_claim.is_none());
+            assert_eq!(recovered.audio_delivery, Some(encoded));
+        }
         if expected.is_some() {
             request.kind = SessionKind::Transcode { height: 720 };
             request.audio_delivery = None;
@@ -6513,6 +6551,45 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
             assert!(request.audio_claim.is_none(), "marker-only claims leave no encoded wrapper");
         }
     }
+}
+
+#[test]
+fn muxed_hls_fingerprint_uses_client_evidence_before_track_resolution() {
+    use plurx_core::playback_principal::PlaybackPrincipal;
+    let principal = PlaybackPrincipal::LocalUser { user_id: 1 };
+    let caps = caps_v2(r#"{"v":2,"audio":["aac","truehd","dts"],
+        "audio_sinks":[{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
+        "hls_audio_sample_entries":["mlpa","mp4a.A9"]}"#);
+    let make_body = |caps| CreateSession { copy: Some(true), caps: Some(caps), ..bare_create() };
+    let before = make_body(caps.clone()).muxed_audio_intent().expect("client authority");
+    let mut equivalent = caps.clone();
+    equivalent.hls_audio_sample_entries.reverse();
+    equivalent.audio.reverse();
+    assert_eq!(make_body(equivalent).muxed_audio_intent(), Some(before.clone()));
+
+    let mut request = make_body(caps.clone()).into_request(7, 2160);
+    request.audio_claim = plurx_core::playback::audio::AudioClaim::from_caps(&caps).unwrap();
+    request.audio_index = Some(0);
+    let fingerprint = request.durable_intent_fingerprint_with_muxed_audio(&principal, None, &before);
+    request.audio_index = Some(4);
+    assert_eq!(
+        request.durable_intent_fingerprint_with_muxed_audio(&principal, None, &before),
+        fingerprint,
+        "the same default-track request survives a changed source selection",
+    );
+    assert_ne!(
+        request.durable_intent_fingerprint_with_muxed_audio(&principal, Some(4), &before),
+        fingerprint,
+        "a different client track choice remains a different intent",
+    );
+    let mut changed = caps;
+    changed.audio.retain(|codec| codec != "truehd");
+    let changed = make_body(changed).muxed_audio_intent().expect("changed authority");
+    assert_ne!(
+        request.durable_intent_fingerprint_with_muxed_audio(&principal, None, &changed),
+        fingerprint,
+    );
+    assert!(CreateSession { copy: Some(true), ..bare_create() }.muxed_audio_intent().is_none());
 }
 
 /// Compare actual emitted IDs across decision discovery (no retained Copy

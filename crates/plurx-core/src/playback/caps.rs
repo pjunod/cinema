@@ -269,7 +269,7 @@ pub struct DeviceCaps {
     /// route. Empty preserves the legacy codec-only behavior.
     #[serde(default)]
     pub audio_sinks: Vec<AudioSink>,
-    /// Qualified muxed HLS audio sample entries, with a profile suffix for DTS.
+    /// Qualified muxed HLS audio sample entries and object type identifiers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hls_audio_sample_entries: Vec<String>,
     /// Encoded receiver routes for the muxed HLS claim. Rates are source rates.
@@ -543,9 +543,7 @@ impl DeviceCaps {
     pub fn validate_hls_audio(&self) -> Result<(), &'static str> {
         let mut entries = BTreeSet::new();
         for entry in &self.hls_audio_sample_entries {
-            if !matches!(entry.as_str(), "mlpa" | "mp4a.A9:dts" | "mp4a.A9:dts-hd-ma")
-                || !entries.insert(entry)
-            {
+            if !matches!(entry.as_str(), "mlpa" | "mp4a.A9") || !entries.insert(entry) {
                 return Err("hls_audio_sample_entries contains an unsupported or duplicate entry");
             }
         }

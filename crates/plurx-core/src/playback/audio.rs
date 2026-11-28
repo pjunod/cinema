@@ -161,11 +161,7 @@ impl MuxedFmp4CopyClaim {
         };
         let codec = match source.codec.as_str() {
             "truehd" if has_entry("mlpa") => MuxedFmp4Audio::Truehd,
-            // The catalog records both profiles as "dts". Require the client to
-            // admit both before serving a track whose profile is unavailable.
-            "dts" if has_entry("mp4a.A9:dts") && has_entry("mp4a.A9:dts-hd-ma") => {
-                MuxedFmp4Audio::Dts
-            }
+            "dts" if has_entry("mp4a.A9") => MuxedFmp4Audio::Dts,
             _ => return None,
         };
         let decodes = caps
@@ -184,8 +180,10 @@ impl MuxedFmp4CopyClaim {
                     && rate.is_some_and(|rate| sink.sample_rates_hz.contains(&rate))
             })
         };
-        let receiver_admits = passthrough(codec.codec())
-            && (codec != MuxedFmp4Audio::Dts || passthrough("dts-hd-ma"));
+        // Unclassified DTS also covers profiles outside the two qualified
+        // samples. Its generic decoder may handle the family, but receiver
+        // passthrough needs a known source profile.
+        let receiver_admits = codec == MuxedFmp4Audio::Truehd && passthrough(codec.codec());
         (decodes || receiver_admits).then_some(Self {
             codec,
             index: source.index,
@@ -1157,7 +1155,7 @@ mod tests {
         let mut caps = DeviceCaps {
             v: DeviceCaps::VERSION,
             audio: vec!["truehd".into(), "dts".into(), "mlp".into()],
-            hls_audio_sample_entries: vec!["mlpa".into(), "mp4a.A9:dts".into()],
+            hls_audio_sample_entries: vec!["mlpa".into()],
             ..DeviceCaps::default()
         };
         let truehd = source("truehd", 8);
@@ -1169,8 +1167,7 @@ mod tests {
         assert!(claim(&caps, &dts, 0).is_none());
         assert!(claim(&caps, &source("mlp", 6), 0).is_none());
         assert!(claim(&caps, &truehd, 20).is_none());
-        caps.hls_audio_sample_entries
-            .push("mp4a.A9:dts-hd-ma".into());
+        caps.hls_audio_sample_entries.push("mp4a.A9".into());
         assert!(claim(&caps, &dts, 0).is_some());
 
         let profile = truehd_claim.profile();
@@ -1198,6 +1195,15 @@ mod tests {
         let mut unsupported_rate = truehd.clone();
         unsupported_rate.sample_rate = Some(44_100);
         assert!(claim(&caps, &unsupported_rate, 0).is_none());
+        for codec in ["dts", "dts-hd-ma"] {
+            caps.hls_audio_sinks.push(AudioSink {
+                codec: codec.into(),
+                max_channels: 8,
+                passthrough: true,
+                sample_rates_hz: vec![48_000],
+            });
+        }
+        assert!(claim(&caps, &dts, 0).is_none());
         caps.hls_audio_sample_entries.clear();
         assert!(claim(&caps, &truehd, 0).is_none());
 

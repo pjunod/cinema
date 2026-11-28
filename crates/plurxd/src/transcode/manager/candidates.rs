@@ -547,7 +547,7 @@ impl TranscodeManager {
             || query
                 .audio_claim
                 .as_ref()
-                .is_some_and(|saved| saved != &claim)
+                .is_some_and(|saved| saved.clone().without_muxed_copy().as_ref() != Some(&claim))
         {
             return None;
         }
@@ -846,18 +846,7 @@ impl TranscodeManager {
     ) -> Option<crate::vodserve::retained::MeasuredCandidateCostProof> {
         let mut resolved = request.clone();
         if candidate.route == CandidateRoute::Encode {
-            resolved.audio_claim = resolved
-                .audio_claim
-                .take()
-                .and_then(plurx_core::playback::audio::AudioClaim::without_muxed_copy);
-            if resolved
-                .audio_delivery
-                .as_ref()
-                .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec)
-                .is_some()
-            {
-                resolved.audio_delivery = None;
-            }
+            resolved.discard_muxed_audio();
         }
         // A proof needs the actual audio delivery. Without a resolved one it
         // is derived from the client's audio claim, and with neither no proof
@@ -1585,6 +1574,9 @@ impl TranscodeManager {
             } else {
                 &audio_claim
             };
+            let retained_audio = retained_audio.filter(|audio| {
+                candidate.route == CandidateRoute::Remux || audio.muxed_fmp4_copy_codec().is_none()
+            });
             let request = SessionRequest {
                 split_audio: false,
                 vod_copy_layout: None,
@@ -2212,6 +2204,7 @@ impl TranscodeManager {
         presentation: Presentation,
         options: TranscodeOptions,
     ) -> Result<TranscodeOptions, String> {
+        let retained = retained.filter(|audio| audio.muxed_fmp4_copy_codec().is_none());
         if presentation == Presentation::Vod {
             Self::encoded_audio_options(file, options.audio_index, claim, retained, options)
         } else {
@@ -3858,6 +3851,60 @@ mod snapshot_catalog_regression {
             Some(baseline),
             "changed retained bytes cannot alias"
         );
+        let mut muxed_snapshot = snapshot.clone();
+        muxed_snapshot.file.audio_streams[0].codec = "truehd".into();
+        let selected = muxed_snapshot.file.audio_streams.first();
+        let mut muxed_query = query.clone();
+        muxed_query.caps.audio.push("truehd".into());
+        muxed_query
+            .caps
+            .hls_audio_sample_entries
+            .push("mlpa".into());
+        let muxed_claim =
+            plurx_core::playback::audio::AudioClaim::for_muxed_copy(&muxed_query.caps, selected, 0)
+                .expect("valid caps")
+                .expect("qualified muxed claim");
+        let copied_audio = plurx_core::playback::audio::resolve_audio(
+            selected,
+            &muxed_claim.profile(),
+            muxed_claim.muxed_copy_route(),
+            0,
+        );
+        assert_eq!(copied_audio.muxed_fmp4_copy_codec(), Some("truehd"));
+        let ordinary_claim = plurx_core::playback::audio::AudioClaim::from_caps(&muxed_query.caps)
+            .expect("valid caps");
+        let alternative = manager
+            .candidate_audio_options(
+                &muxed_snapshot.file,
+                ordinary_claim.as_ref(),
+                Some(&copied_audio),
+                Presentation::Vod,
+                TranscodeOptions {
+                    audio_index: Some(0),
+                    ..Default::default()
+                },
+            )
+            .expect("retained muxed audio must not exclude the ordinary encoded alternative");
+        let alternative_audio = alternative.audio.expect("encoded alternative audio");
+        assert!(alternative_audio.transcodes());
+        assert_eq!(alternative_audio.codec(), Some("aac"));
+        muxed_query.audio_claim = Some(muxed_claim);
+        muxed_query.audio_delivery = Some(copied_audio);
+        muxed_query.copy_contract = Some((false, false, false));
+        let canonical = TranscodeManager::processed_catalog_query(&muxed_snapshot, &muxed_query)
+            .expect("an encoded candidate can project the muxed copy's audio claim");
+        assert_eq!(canonical.audio_claim, ordinary_claim);
+        assert_eq!(canonical.copy_contract, muxed_query.copy_contract);
+        let audio = canonical.audio_delivery.expect("encoded audio");
+        assert!(audio.transcodes());
+        assert_eq!(audio.codec(), Some("aac"));
+        assert!(muxed_query
+            .audio_claim
+            .as_ref()
+            .expect("original claim")
+            .muxed_copy
+            .is_some());
+
         query.audio_delivery = None;
         query
             .audio_claim

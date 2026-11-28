@@ -7256,6 +7256,12 @@ impl TranscodeManager {
             kind
         };
 
+        // HTTP reconciliation ran while this was still a copy. A rolling
+        // encode must resolve its own audio from the ordinary client claim.
+        if matches!(normalized.kind, SessionKind::Transcode { .. }) {
+            normalized.discard_muxed_audio();
+        }
+
         if normalized
             .vod_copy_layout
             .as_ref()

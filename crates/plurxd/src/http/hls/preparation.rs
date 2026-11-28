@@ -1320,6 +1320,36 @@ pub(super) struct PreparationCandidateInputs {
     pub(super) accepted_film_time_ms: i64,
 }
 
+/// Refresh only ordinary decoder evidence, preserving the selected muxed
+/// decoder from the accepted full caps on a same-track successor.
+pub(super) fn retain_prepared_audio_caps(
+    caps: &mut plurx_core::playback::DeviceCaps,
+    predecessor: &crate::transcode::SessionRequest,
+    claim: &plurx_core::playback::audio::AudioClaim,
+    audio_index: Option<i64>,
+    audio_offset_ms: i64,
+) {
+    let muxed_decoder = (claim.muxed_copy.is_some()
+        && !predecessor.split_audio
+        && audio_index == predecessor.audio_index
+        && audio_offset_ms == predecessor.audio_offset_ms)
+        .then(|| {
+            predecessor
+                .audio_delivery
+                .as_ref()
+                .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec)
+        })
+        .flatten()
+        .filter(|codec| {
+            caps.audio
+                .iter()
+                .any(|n| n.trim().eq_ignore_ascii_case(codec))
+        });
+    caps.audio = claim.decoders.clone();
+    caps.audio.extend(muxed_decoder.map(str::to_owned));
+    caps.audio_sinks = claim.sinks.clone();
+}
+
 /// Re-run the same capability-aware planning used by ordinary create.
 ///
 /// A prepared successor is a new playable recipe, not an edit to the current
@@ -1673,8 +1703,13 @@ async fn plan_preparation_with_candidate(
             .as_mut()
             .filter(|caps| caps.v == plurx_core::playback::DeviceCaps::VERSION && !caps.is_empty())
         {
-            caps.audio = claim.decoders.clone();
-            caps.audio_sinks = claim.sinks.clone();
+            retain_prepared_audio_caps(
+                caps,
+                &predecessor.request,
+                claim,
+                selection.audio_track,
+                selection.audio_offset_ms,
+            );
         }
     }
     let planning_caps = planning_caps.as_ref();

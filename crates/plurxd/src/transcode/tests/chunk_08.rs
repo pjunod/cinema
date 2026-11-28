@@ -629,6 +629,64 @@ quality_catalog: None,
         drop(higher_claim);
     }
 
+    #[tokio::test]
+    async fn stall_transcode_discards_muxed_audio_and_keeps_ordinary_sinks() {
+        use plurx_core::playback::audio::{resolve_audio, AudioClaim};
+        use plurx_core::playback::DeviceCaps;
+        use plurx_core::store::SqliteStore;
+
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let work = crate::test_tempdir().expect("work");
+        let mgr = TranscodeManager::new(
+            store, work.path().to_path_buf(), EncoderCaps::default(), Pipeline::Cpu,
+        );
+        let mut caps: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2, "audio": ["aac", "truehd"], "hls_audio_sample_entries": ["mlpa"],
+            "audio_sinks": [{"codec": "aac", "max_channels": 2, "sample_rates_hz": [48000]}]
+        })).expect("caps");
+        let source = plurx_core::domain::AudioStream {
+            codec: "truehd".into(), channels: Some(8), sample_rate: Some(48000),
+            ..Default::default()
+        };
+        let copy = SessionKind::Copy {
+            aac: false, preserve_dolby_vision: false, convert_dolby_vision: false,
+            dual_layer_as_copied: false,
+        };
+        for (session_id, predecessor_kind, expected_height, wedged) in [
+            ("copy-descent", copy, 480, false),
+            ("wedged-encode", SessionKind::Transcode { height: 720 }, 720, true),
+        ] {
+            let previous_dir = crate::test_tempdir().expect("previous session");
+            let previous = insert_reopen_fixture(&mgr, ReopenFixture {
+                session_id, dir: previous_dir.path().to_path_buf(), user_name: "operator",
+                playback_id: session_id, file_id: 51, target_height: 720, automatic: true,
+                kind: predecessor_kind,
+            }).await;
+            if wedged {
+                wedge_predecessor(&previous, WEDGE_IDLE_MS, WEDGE_GAP_MS).await;
+                caps.audio_sinks.clear();
+            }
+            let ordinary_claim = AudioClaim::from_caps(&caps).expect("valid caps");
+            let claim = AudioClaim::for_muxed_copy(&caps, Some(&source), 0)
+                .expect("valid caps").expect("qualified muxed copy");
+            let audio = resolve_audio(Some(&source), &claim.profile(), claim.muxed_copy_route(), 0);
+            assert_eq!(audio.muxed_fmp4_copy_codec(), Some("truehd"));
+            let mut request = reopen_request(51, session_id, session_id, session_id);
+            request.kind = copy;
+            request.audio_claim = Some(claim);
+            request.audio_delivery = Some(audio);
+            let Claimed::Mine(_lease, normalized) = mgr
+                .claim_request(session_id, &request, &previous.supersession_user)
+                .await
+                .expect("valid stall reopen") else {
+                    panic!("the reopen must own its claim")
+                };
+            assert_eq!(normalized.kind, SessionKind::Transcode { height: expected_height });
+            assert_eq!(normalized.audio_claim, ordinary_claim);
+            assert!(normalized.audio_delivery.is_none());
+        }
+    }
+
     /// A predecessor with the server-side wedge signature on it: no completed
     /// delivery for `idle_ms`, and `published_end_ms` of media the client has
     /// never fetched. The lease is the frontier authority, so the publication

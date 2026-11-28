@@ -700,17 +700,45 @@ impl CreateSession {
         copy_scope: Option<(bool, bool)>,
     ) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
         let split_requested = self.split_audio.unwrap_or_else(|| caps.plays_split_av());
-        // Native FEL can negotiate a rolling split without the basic split flag.
-        let native_fel = self.transport.as_deref() == Some("native")
-            && copy_scope.is_some_and(|(_, convert)| convert);
         muxed_catalog_audio_claim(
             source,
             caps,
             self.audio,
             self.audio_offset_ms.unwrap_or(0),
-            split_requested || native_fel,
+            split_requested,
             copy_scope,
         )
+    }
+
+    /// Client evidence for idempotency, before a scan chooses the source track.
+    pub(super) fn muxed_audio_intent(&self) -> Option<serde_json::Value> {
+        let caps = self.caps.as_ref().filter(|caps| {
+            self.copy == Some(true)
+                && caps.v == plurx_core::playback::DeviceCaps::VERSION
+                && !caps.hls_audio_sample_entries.is_empty()
+        })?;
+        let mut entries = caps.hls_audio_sample_entries.clone();
+        entries.sort_unstable();
+        let mut decoders: Vec<_> = caps
+            .audio
+            .iter()
+            .map(|codec| codec.trim().to_ascii_lowercase())
+            .filter(|codec| matches!(codec.as_str(), "truehd" | "dts"))
+            .collect();
+        decoders.sort_unstable();
+        decoders.dedup();
+        let mut sinks = caps.hls_audio_sinks.clone();
+        sinks.sort_unstable_by(|a, b| a.codec.cmp(&b.codec));
+        for sink in &mut sinks {
+            sink.sample_rates_hz.sort_unstable();
+        }
+        Some(serde_json::json!([
+            entries,
+            decoders,
+            sinks,
+            self.split_audio.unwrap_or_else(|| caps.plays_split_av()),
+            self.transport,
+        ]))
     }
 
     pub(super) fn candidate_auto_policy(&self) -> bool {
@@ -1026,7 +1054,9 @@ pub(crate) fn muxed_catalog_audio_claim(
     use plurx_core::playback::audio::AudioClaim;
 
     caps.validate_hls_audio()?;
-    if copy_scope.is_none() || split_requested {
+    // Dolby Vision conversion can negotiate native FEL without the basic
+    // split flag. Decision preview has no per-start transport to prove muxed.
+    if !matches!(copy_scope, Some((_, false))) || split_requested {
         return AudioClaim::from_caps(caps);
     }
     AudioClaim::for_muxed_copy(caps, selected_copy_audio(file, audio_index), offset_ms)
@@ -2237,6 +2267,8 @@ async fn resolve_plan_for_principal_with_local_evidence(
     network_identity: Option<&crate::telemetry::NetworkIdentity>,
     incumbent_receipt: Option<&str>,
 ) -> Result<ResolvedPlan, ApiError> {
+    let requested_audio = body.audio;
+    let muxed_audio_intent = body.muxed_audio_intent();
     let PlanScope {
         continuous,
         auto_bootstrap_ceiling,
@@ -2777,7 +2809,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
         None
     };
     let mut request = body.into_request(file_id, height);
-    request.audio_claim = audio_claim;
+    request.audio_claim = audio_claim
+        .clone()
+        .and_then(plurx_core::playback::audio::AudioClaim::without_muxed_copy);
     request.candidate_context = candidate_context;
     request.continuous_media = continuous_media;
     if continuous.is_some() && request.continuous_media.is_none() {
@@ -2814,7 +2848,15 @@ async fn resolve_plan_for_principal_with_local_evidence(
     // retry of the same body recover the same session no matter which binary
     // answers it. Only after it is taken does the server's reconciliation
     // apply to the request that will actually be built.
-    let fingerprint = request.durable_intent_fingerprint(principal);
+    let fingerprint = match muxed_audio_intent.as_ref() {
+        Some(authority) => request.durable_intent_fingerprint_with_muxed_audio(
+            principal,
+            requested_audio,
+            authority,
+        ),
+        None => request.durable_intent_fingerprint(principal),
+    };
+    request.audio_claim = audio_claim;
     let mut plan_notes = match review {
         Some(review) => apply_plan_review(&mut request, review),
         None => Vec::new(),
@@ -5179,10 +5221,11 @@ async fn create_with_purpose_attempt(
     }
     request.split_audio = remote_request.request.split_audio;
     if let Some(layout) = info.rolling_hls_layout.clone() {
-        remote_request.request.rolling_hls_layout = Some(layout);
-        remote_request.request.vod_only = false;
-        remote_request.request.kind = info.kind;
-        remote_request.request.audio_delivery = info.audio_delivery.clone();
+        remote_request.request.seal_rolling_delivery(
+            layout,
+            info.kind,
+            info.audio_delivery.clone(),
+        );
     }
     let native_split_master = request.transport.as_deref() == Some("native")
         && request
