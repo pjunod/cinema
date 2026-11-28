@@ -89,7 +89,7 @@ WORKFLOW = 'ci.yml'
 # Re-reviewed for official image Store validation: exact shards and lineage
 # are required on direct main dispatches. Promotion source evidence stays serial.
 # Official Rust target partitions preserve the reviewed legacy continuation recipe.
-WORKFLOW_SHA256 = '0054bda4cdbb464d3f07819ba78e7f10a112612ae74f3cae1752bf131503f64c'
+WORKFLOW_SHA256 = '67942cbb14e5716a5a9b752d290403d661e87337b436bfc7c8ac53a2c8e0a2ed'
 
 
 def prior_run(api, value, binding, repository, *, current_run=None):
