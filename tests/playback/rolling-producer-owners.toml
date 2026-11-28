@@ -3045,7 +3045,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Native split measured need (#1973): +1 joined test task in copyseg.rs that
 # stands in for the session's periodic scratch walk. No production task.
 [module_structures.occurrences]
-"crates/plurx-core/src/process/bounded.rs" = 6
+"crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/scan/mod.rs" = 4
@@ -3145,7 +3145,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/http/shared_source_playback.rs" = 9
 # Fixture-only server for authorized finite and growing split child
 # requests.
-"crates/plurxd/src/http/shared_source_playback/tests.rs" = 39
+"crates/plurxd/src/http/shared_source_playback/tests.rs" = 40
 "crates/plurxd/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd/src/http/stream.rs" = 3
@@ -3176,7 +3176,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/media_sessions/route_view_tests.rs" = 4
 "crates/plurxd/src/media_sessions/takeover_gate_tests.rs" = 1
 "crates/plurxd/src/media_sessions/tests.rs" = 9
-"crates/plurxd/src/offline.rs" = 9
+"crates/plurxd/src/offline.rs" = 8
 "crates/plurxd/src/online_subtitles.rs" = 2
 "crates/plurxd/src/pgs_overlay.rs" = 7
 "crates/plurxd/src/pipeprobe/census.rs" = 5
@@ -4858,7 +4858,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # tokio::time::timeout bounds on the yield and selected-split tests, and the
 # sleep of the joined task that stands in for the session's periodic walk.
 [module_structures.occurrences]
-"crates/plurx-core/src/process/bounded.rs" = 17
+"crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
 "crates/plurx-core/src/process/mod.rs" = 5
 "crates/plurx-core/src/process/priority.rs" = 7
@@ -4993,7 +4993,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd/src/http/shared_source_playback.rs" = 7
 # Fixture-only polling observes the committed terminal soundtrack flush.
-"crates/plurxd/src/http/shared_source_playback/tests.rs" = 59
+"crates/plurxd/src/http/shared_source_playback/tests.rs" = 65
 "crates/plurxd/src/http/sharing.rs" = 1
 "crates/plurxd/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd/src/http/sharing_start_decode.rs" = 2
@@ -5030,7 +5030,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/media_sessions/lease_inventory_tests.rs" = 3
 "crates/plurxd/src/media_sessions/takeover_gate_tests.rs" = 6
 "crates/plurxd/src/media_sessions/tests.rs" = 5
-"crates/plurxd/src/offline.rs" = 18
+"crates/plurxd/src/offline.rs" = 16
 "crates/plurxd/src/pgs_overlay.rs" = 8
 "crates/plurxd/src/pipeprobe/census.rs" = 12
 "crates/plurxd/src/playback_cache.rs" = 30
@@ -7493,7 +7493,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/transcode/tests/chunk_01.rs" = 2
 "crates/plurxd/src/transcode/tests/chunk_02.rs" = 5
 "crates/plurxd/src/transcode/tests/chunk_04.rs" = 1
-"crates/plurxd/src/transcode/tests/chunk_05.rs" = 2
+"crates/plurxd/src/transcode/tests/chunk_05.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_06.rs" = 2
 "crates/plurxd/src/transcode/tests/chunk_07.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_09.rs" = 2
@@ -7660,7 +7660,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd/src/http/shared_source_playback.rs" = 9
 # Includes the fixture-only split HTTP client.
-"crates/plurxd/src/http/shared_source_playback/tests.rs" = 75
+"crates/plurxd/src/http/shared_source_playback/tests.rs" = 81
 "crates/plurxd/src/http/sharing.rs" = 1
 "crates/plurxd/src/http/sharing_source_adapter_tests.rs" = 8
 "crates/plurxd/src/http/sharing_start_decode.rs" = 4
@@ -7741,7 +7741,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/transcode/tests/chunk_01.rs" = 1
 "crates/plurxd/src/transcode/tests/chunk_02.rs" = 4
 "crates/plurxd/src/transcode/tests/chunk_04.rs" = 1
-"crates/plurxd/src/transcode/tests/chunk_05.rs" = 2
+"crates/plurxd/src/transcode/tests/chunk_05.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_06.rs" = 2
 "crates/plurxd/src/transcode/tests/chunk_07.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_09.rs" = 2
