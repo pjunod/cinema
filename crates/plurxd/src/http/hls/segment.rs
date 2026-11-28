@@ -6,6 +6,10 @@ pub async fn segment(
     AxPath((session, seg)): AxPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // Only the public prepared-video handler may encode a relayed playlist.
+    if seg.starts_with(crate::media_sessions::PREPARED_VIDEO_RELAY_PREFIX) {
+        return Err(ApiError::NotFound("segment"));
+    }
     let request_deadline = segment_request_deadline();
     if let Some(response) = relay_if_remote(
         &state,

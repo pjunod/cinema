@@ -303,18 +303,6 @@ pub(crate) async fn relay_local(state: &AppState, request: RelayRequest) -> Resp
             ))
             .await
         }
-        RelayResource::PreparedVideoPlaylist {
-            acquisition_start_ms,
-        } => {
-            Box::pin(prepared_video_playlist_local_before(
-                state,
-                &request.session_id,
-                acquisition_start_ms,
-                playlist_deadline,
-                request_deadline,
-            ))
-            .await
-        }
         RelayResource::VideoPlaylist => {
             Box::pin(video_playlist_local_before(
                 state,
@@ -346,14 +334,25 @@ pub(crate) async fn relay_local(state: &AppState, request: RelayRequest) -> Resp
             .await
         }
         RelayResource::Segment { segment } => {
-            Box::pin(segment_local_before(
-                state,
-                &request.session_id,
-                &segment,
-                &request.headers,
-                request_deadline,
-            ))
-            .await
+            if let Some(ms) = crate::media_sessions::prepared_video_relay_anchor(&segment) {
+                Box::pin(prepared_video_playlist_local_before(
+                    state,
+                    &request.session_id,
+                    ms,
+                    playlist_deadline,
+                    request_deadline,
+                ))
+                .await
+            } else {
+                Box::pin(segment_local_before(
+                    state,
+                    &request.session_id,
+                    &segment,
+                    &request.headers,
+                    request_deadline,
+                ))
+                .await
+            }
         }
         RelayResource::ContinuousFamily => {
             Box::pin(continuous_family_local_before(

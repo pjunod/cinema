@@ -466,8 +466,11 @@ pub async fn prepared_video_playlist(
     if let Some(response) = relay_if_remote(
         &state,
         &session,
-        RelayResource::PreparedVideoPlaylist {
-            acquisition_start_ms: ms,
+        RelayResource::Segment {
+            segment: format!(
+                "{}{ms}.m3u8",
+                crate::media_sessions::PREPARED_VIDEO_RELAY_PREFIX
+            ),
         },
         RelayHeaders::from_http(&headers),
         request_deadline,

@@ -1229,6 +1229,7 @@ pattern = "segment_request_deadline"
 [module_symbols.occurrences]
 "crates/plurxd/src/http/hls/response.rs" = 1
 "crates/plurxd/src/http/hls/segment.rs" = 3
+"crates/plurxd/src/http/hls/tests/chunk_03.rs" = 1
 
 [[module_symbols]]
 id = "m4-bounded-vod-lookup"
@@ -1640,7 +1641,7 @@ id = "m4-relay-origin-deadline-budget"
 pattern = "transport_budget_at"
 [module_symbols.occurrences]
 "crates/plurxd/src/media_sessions.rs" = 2
-"crates/plurxd/src/media_sessions/tests.rs" = 2
+"crates/plurxd/src/media_sessions/tests.rs" = 4
 
 [[module_symbols]]
 id = "m4-http-weak-validator"
@@ -7605,7 +7606,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/hls/tests/cached_owner_delivery.rs" = 5
 "crates/plurxd/src/http/hls/tests/chunk_01.rs" = 13
 "crates/plurxd/src/http/hls/tests/chunk_02.rs" = 18
-"crates/plurxd/src/http/hls/tests/chunk_03.rs" = 11
+"crates/plurxd/src/http/hls/tests/chunk_03.rs" = 13
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 1
 "crates/plurxd/src/http/hls/tests/chunk_05.rs" = 21
 "crates/plurxd/src/http/hls/tests/chunk_06.rs" = 14

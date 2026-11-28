@@ -2398,6 +2398,23 @@ fn is_zero_i64(value: &i64) -> bool {
 /// Select the prepared scalar VOD envelope on the existing playlist path.
 pub(crate) const PREPARED_VOD_NATIVE_MODE: u8 = 2;
 
+pub(crate) const PREPARED_VIDEO_RELAY_PREFIX: &str = "prepared-video-";
+
+/// Canonical, nonnegative milliseconds carried by the existing segment
+/// envelope. An older owner refuses this name as an unknown media object.
+pub(crate) fn prepared_video_relay_anchor(name: &str) -> Option<i64> {
+    let digits = name
+        .strip_prefix(PREPARED_VIDEO_RELAY_PREFIX)?
+        .strip_suffix(".m3u8")?;
+    if digits.is_empty()
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "resource", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum RelayResource {
@@ -2413,9 +2430,6 @@ pub(crate) enum RelayResource {
         diagnostic: Option<String>,
     },
     VideoPlaylist,
-    PreparedVideoPlaylist {
-        acquisition_start_ms: i64,
-    },
     ContinuousFamily,
     SubtitlePlaylist {
         index: i64,
@@ -2534,9 +2548,6 @@ impl RelayResource {
     pub(crate) fn is_valid(&self) -> bool {
         match self {
             Self::Status | Self::VideoPlaylist | Self::ContinuousFamily | Self::Delete => true,
-            Self::PreparedVideoPlaylist {
-                acquisition_start_ms,
-            } => *acquisition_start_ms >= 0,
             Self::Playlist {
                 native, subtitle, ..
             } => {
@@ -2578,10 +2589,12 @@ impl RelayResource {
             Self::Playlist { .. }
             | Self::Master { .. }
             | Self::VideoPlaylist
-            | Self::PreparedVideoPlaylist { .. }
             | Self::ContinuousFamily
             | Self::SubtitlePlaylist { .. }
             | Self::ChildPlaylist { .. } => RELAY_PLAYLIST_MAX_LIFETIME,
+            Self::Segment { segment } if prepared_video_relay_anchor(segment).is_some() => {
+                RELAY_PLAYLIST_MAX_LIFETIME
+            }
             Self::Segment { .. } | Self::ChildSegment { .. } => RELAY_SEGMENT_MAX_LIFETIME,
             Self::Status
             | Self::SubtitleSegment { .. }

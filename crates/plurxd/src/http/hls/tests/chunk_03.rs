@@ -1083,18 +1083,52 @@
                 "{name}"
             );
         }
-        let video_resource = RelayResource::PreparedVideoPlaylist {
-            acquisition_start_ms: 1_125,
+        let video_resource = RelayResource::Segment {
+            segment: "prepared-video-1125.m3u8".into(),
         };
         assert_eq!(
-            serde_json::to_value(video_resource.for_acquisition_peer(false)).unwrap()
-                ["acquisition_start_ms"],
-            1125
+            serde_json::to_value(video_resource.for_acquisition_peer(false)).unwrap(),
+            serde_json::json!({"resource":"segment","segment":"prepared-video-1125.m3u8"})
         );
-        assert!(!RelayResource::PreparedVideoPlaylist {
-            acquisition_start_ms: -1
-        }
-        .is_valid());
+        let generic_fetch = super::segment::segment(
+            State(fixture.state.clone()),
+            AxPath((
+                successor.session_id.clone(),
+                "prepared-video-1125.m3u8".into(),
+            )),
+            HeaderMap::new(),
+        )
+        .await;
+        assert!(matches!(generic_fetch, Err(ApiError::NotFound("segment"))));
+        // Old ingress sends the bare object and drops its unknown query.
+        let old_ingress = relay_local(
+            &fixture.state,
+            RelayRequest {
+                session_id: successor.session_id.clone(),
+                resource: RelayResource::Segment {
+                    segment: "prepared-video.m3u8".into(),
+                },
+                deadline_unix_ms: unix_ms().saturating_add(30_000),
+                headers: RelayHeaders::default(),
+            },
+        )
+        .await;
+        assert_eq!(old_ingress.status(), StatusCode::NOT_FOUND);
+        // An old owner sends the encoded object to its ordinary media handler.
+        let old_owner = segment_local_before(
+            &fixture.state,
+            &successor.session_id,
+            "prepared-video-1125.m3u8",
+            &RelayHeaders::default(),
+            segment_request_deadline(),
+        )
+        .await;
+        assert_eq!(
+            old_owner
+                .unwrap_or_else(IntoResponse::into_response)
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         let rejected = relay_local(
             &fixture.state,
             RelayRequest {
@@ -1106,16 +1140,17 @@
         )
         .await;
         assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
-        let relayed = relay_local(
-            &fixture.state,
-            RelayRequest {
-                session_id: successor.session_id.clone(),
-                resource: video_resource,
-                deadline_unix_ms: unix_ms().saturating_add(30_000),
-                headers: RelayHeaders::default(),
-            },
-        )
-        .await;
+        let wire_request = RelayRequest {
+            session_id: successor.session_id.clone(),
+            resource: video_resource,
+            deadline_unix_ms: unix_ms().saturating_add(60_000),
+            headers: RelayHeaders::default(),
+        };
+        assert!(
+            wire_request.is_valid(),
+            "the owner accepts the full playlist deadline before dispatch"
+        );
+        let relayed = relay_local(&fixture.state, wire_request).await;
         assert_eq!(relayed.status(), StatusCode::OK);
         let relayed = axum::body::to_bytes(relayed.into_body(), 1_048_576)
             .await
