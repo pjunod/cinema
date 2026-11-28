@@ -92,7 +92,8 @@ WORKFLOW = 'ci.yml'
 # Official Rust partitions leave the reviewed legacy continuation recipe intact.
 # Native ARM smoke allows the measured FFmpeg startup time.
 # Cluster daemon CI gives the complete serial activity suite time to finish.
-WORKFLOW_SHA256 = 'ac67891cc14c897e4be32cf4005567a500de9f66582e49ca781345bfae4bccc0'
+# The empty legacy matrix preserves the job name used by retained receipts.
+WORKFLOW_SHA256 = '1b5917a7df4b0fa4c8a404aeeb628e92b3385c86a48754a84f3c95ee2f2ade92'
 
 
 def prior_run(api, value, binding, repository, *, current_run=None):

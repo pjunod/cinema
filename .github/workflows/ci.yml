@@ -114,7 +114,7 @@ jobs:
       qualification: ${{ steps.scope.outputs.qualification }}
       execution_mode: ${{ steps.execution_mode.outputs.mode }}
       store_shard_timeout: ${{ steps.execution_mode.outputs.store_shard_timeout }}
-      rust_partitions: ${{ steps.execution_mode.outputs.rust_partitions }}
+      rust_matrix: ${{ steps.execution_mode.outputs.rust_matrix }}
       promotion_binding: ${{ steps.promotion.outputs.promotion_binding }}
       promotion_pr: ${{ steps.promotion.outputs.promotion_pr }}
       promotion_base_sha: ${{ steps.promotion.outputs.promotion_base_sha }}
@@ -224,9 +224,10 @@ jobs:
           esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           if [ "$mode" = official-image ]; then
-            echo 'rust_partitions=["core","store","daemon"]' >> "$GITHUB_OUTPUT"
+            echo 'rust_matrix={"partition":["core","store","daemon"]}' >> "$GITHUB_OUTPUT"
           else
-            echo 'rust_partitions=["legacy"]' >> "$GITHUB_OUTPUT"
+            # An empty include creates one job without a generated name suffix.
+            echo 'rust_matrix={"include":[{}]}' >> "$GITHUB_OUTPUT"
           fi
       - name: Restore persistent runner workspace ownership
         if: always()
@@ -572,8 +573,7 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      matrix:
-        partition: ${{ fromJSON(needs.scope.outputs.rust_partitions) }}
+      matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}
     env:
       CARGO_BUILD_JOBS: "1"
       RUST_TEST_THREADS: "2"
@@ -677,7 +677,7 @@ jobs:
           major: "8"
           binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
       - name: Validate HDR measurement colour conversion
-        if: needs.preflight.outputs.hdr_rgb_retained != 'true' && (matrix.partition == 'legacy' || matrix.partition == 'core')
+        if: needs.preflight.outputs.hdr_rgb_retained != 'true' && (!matrix.partition || matrix.partition == 'core')
         env:
           PLURX_FFMPEG: /usr/lib/jellyfin-ffmpeg/ffmpeg
         run: make dv-rgb-conversion-check
@@ -694,15 +694,15 @@ jobs:
           WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}
         run: python3 -m validation.workspace_rust_continuation
       - name: Run format, Clippy, unit, and SQLite contracts
-        if: matrix.partition == 'legacy' && inputs.workspace_rust_evidence == ''
+        if: ${{ !matrix.partition && inputs.workspace_rust_evidence == '' }}
         run: make ci-rust-gate
       - name: Run an official Rust partition
-        if: matrix.partition != 'legacy'
+        if: matrix.partition
         env:
           PARTITION: ${{ matrix.partition }}
         run: python3 -m validation.workspace_rust_partitions --run "$PARTITION"
       - name: Keep the official Rust partition receipt
-        if: matrix.partition != 'legacy'
+        if: matrix.partition
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: official-rust-${{ matrix.partition }}
