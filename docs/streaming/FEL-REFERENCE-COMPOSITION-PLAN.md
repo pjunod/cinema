@@ -346,7 +346,10 @@ pass set, shared like `dv_dm.h`, selected by the new identities
 `pq-ccm001-rgb48-v1` and `pq-ccm001-yuv420p10-v1`; the existing
 `pq-bilinear-*` identities are untouched (their output is byte-identical to
 the 5.2 build). The server still requests `pq-bilinear-*`, so nothing served
-changes until 5.5 requalifies on the new identity.
+switches composition until 5.5 requalifies on the new identity. Deploying
+the new helper bundle changes the backend digest used in the per-title
+FEL recipe. Playback uses the existing pending or fallback route until
+a matching verdict is available. Stage qualification before rollout.
 
 **Design.** Exact integers throughout, on the 4:2:0 grids:
 
@@ -463,10 +466,10 @@ spaced positions and judged with the helper's own predicates:
 | FEL | 4 | 512 / 2048 / 0 / 1048576 | 0 | 0 |
 | MEL (zero residual) | 11 | 0 / 0 / 0 / 8388608 | 0 | 0 |
 
-No title in this library was refused for this reason, so 5.4 admits none of
-them today. It matters for titles whose limit binds, such as the
-`binding-tight` case. Limit: the census samples 12 frames per title, so a
-title whose parameters change between samples could be missed.
+Neither predicate refused a clamp among the 15 detected and sampled
+titles. The `binding-tight` control exercises a title whose limit binds.
+The census did not count probe failures separately, and a title's parameters
+can change between the 12 sampled positions.
 
 **Also found.** Since 5.3, `fel_renderer.h` includes `fel_compose.h`, but
 the helper's source identity (the daemon's list and `bundle-manifest.py`)
