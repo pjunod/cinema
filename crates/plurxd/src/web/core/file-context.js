@@ -83,7 +83,7 @@ function playbackFileSuffix(suffix){
 // Only local files may start AI work or change their stored subtitle tracks.
 // These routes never inherit a media session.
 function localPlaybackFileWorkSuffix(suffix){
-  if(["ai-subtitles","subtitles/search","subtitle-text-translation/options"].includes(suffix))return true;
+  if(["ai-subtitles","subtitles/search","subtitle-text-translation/options","subs/stored.vtt"].includes(suffix))return true;
   if(typeof suffix==="string"&&/^subtitles\/(0|[1-9][0-9]{0,5})(?:\/timing)?$/.test(suffix))return true;
   // JobPayload::SubtitleTextTranslate validates this source index at 0..=1023.
   const match=typeof suffix==="string"&&/^subtitles\/(0|[1-9][0-9]{0,3})\/translation$/.exec(suffix);
@@ -100,6 +100,11 @@ function sharedPlaybackFileSuffix(suffix){
 }
 function playbackFileQuery(suffix,query){
   if(!query||typeof query!=="object"||Array.isArray(query)) playbackFileReject();
+  if(suffix==="subs/stored.vtt"){
+    const id=query.track_id;
+    if(Object.keys(query).length!==1||typeof id!=="string"||! /^(?:[a-f0-9]{64}|provider:[0-9]{1,19})$/.test(id))playbackFileReject();
+    return "track_id="+encodeURIComponent(id);
+  }
   if(suffix==="captions"||suffix.startsWith("captions/")){
     const keys=Object.keys(query);
     if(suffix==="captions"){

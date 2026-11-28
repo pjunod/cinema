@@ -474,7 +474,7 @@ async fn audio_operation(state: &AppState, user: &User, producer: &str) -> Resul
         .ok_or(ApiError::NotFound("audio subtitle operation"))
 }
 
-fn stored_track(file: &MediaFile, artifact: &str) -> Option<i64> {
+pub(crate) fn stored_track(file: &MediaFile, artifact: &str) -> Option<i64> {
     file.subtitle_streams
         .iter()
         .find(|track| {

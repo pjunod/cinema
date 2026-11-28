@@ -13,22 +13,135 @@ function source(name) {
 }
 
 test("AI completion selects the stable track after subtitle indices move", async () => {
-  const selected = [];
+  const selected = [], retired = [];
   const tracks = [
     { index: 4, downloaded_subtitle_id: "different" },
     { index: 6, downloaded_subtitle_id: "completed" },
   ];
   const session = { file: { id: 3 }, player: {}, controller: new AbortController() };
   const context = vm.createContext({
+    AbortController, setTimeout, clearTimeout,
     askDecision: async () => ({ subtitles: tracks }),
-    setSub: async index => selected.push(index),
+    subUrl: (index, track) => { assert.equal(track, tracks[1]); return "/saved"; },
+    fetch: async () => ({ ok: true, text: async () => "WEBVTT\n" }),
+    renderPlaybackVtt: () => true,
+    translationSelectSource: (_, index) => selected.push(index),
+    rememberPlaybackSelection() {}, notifyPlaybackControl() {}, aiCaptionRetirePlayback: () => retired.push(true),
   });
   vm.runInContext(source("aiCaptionUseStored"), context);
   assert.equal(await context.aiCaptionUseStored(session, {
     state: "complete", track_id: "completed", track_index: 4,
   }, () => true), true);
   assert.deepEqual(selected, [6]);
+  assert.deepEqual(retired, [true]);
   assert.equal(session.player.subs, tracks);
+});
+
+test("item refresh preserves a provider selection across an unrelated AI deletion", async () => {
+  const provider = { index: 1, native: true, text: true, downloaded_subtitle_id: "provider:42" };
+  const player = { started: true, curSub: 1, captionIntentSerial: 5, preplay: { subtitle: 1 },
+    subs: [provider, { index: 2, downloaded_subtitle_id: "deleted" }] };
+  const file = { id: 3, subtitle_streams: [{ index: 2, track_id: "deleted" }] };
+  const itemRows = [{ index: 1, codec: "webvtt" }];
+  const fresh = [{ ...provider, default: false }];
+  const actions = {};
+  const panel = { replaceChildren() {}, appendChild(button) { actions[button.textContent] = button.invoke; } };
+  const control = { dataset: { aiCaptionTrack: "2" }, addEventListener(_, fn) { actions.manage = fn; } };
+  const status = { isConnected: true };
+  const mount = { isConnected: true,
+    querySelector: selector => ({ "[data-ai-caption-actions]": panel, "[data-ai-caption-status]": status })[selector],
+    querySelectorAll: () => [control] };
+  const c = vm.createContext({
+    PLAYER: player, WATCH: { page: { id: 5 } }, AUTH_GENERATION: 1,
+    AI_CAPTION_ITEM: new WeakMap(), AI_CAPTION_OPTIONS: new WeakMap(), aiCaptionLocal: () => true,
+    aiCaptionActive: () => false, watchCurrentFile: () => file, watchRenderLedger() {},
+    playbackFileApiPath: (_, path) => path, document: { createElement: () => ({
+      addEventListener(_, fn) { this.invoke = fn; },
+    }) },
+    api: async (path, options) => {
+      if (options) { assert.equal(options.method, "DELETE"); assert.equal(path, "subtitles/2"); return; }
+      assert.equal(path, "/items/5"); return { files: [{ id: 3, subtitle_streams: itemRows }] };
+    },
+    samePlaybackFile: () => true, playbackFileContextForFile: file => file.id,
+    askDecision: async (_file, _force, selection) => { assert.equal(selection.subtitle, -1); return { subtitles: fresh }; },
+    setSub: () => assert.fail("provider selected a different track"),
+  });
+  vm.runInContext(source("aiCaptionRefreshPlayerTracks"), c);
+  vm.runInContext(source("aiCaptionBindItem"), c);
+  c.aiCaptionBindItem({ querySelector: () => mount }, file);
+  actions.manage();
+  await actions.Delete();
+  assert.equal(file.subtitle_streams, itemRows);
+  assert.equal(player.subs, fresh);
+  assert.equal(player.curSub, 1);
+  assert.equal(player.captionIntentSerial, 5);
+});
+
+test("an AI track reorder carries the current stable choice into a quality reopen", async () => {
+  const provider = { index: 2, downloaded_subtitle_id: "provider:42" };
+  const ai = { index: 3, downloaded_subtitle_id: "generated" };
+  const fresh = [{ ...ai, index: 2 }];
+  const player = { started: true, curSub: 2, captionIntent: { kind: "source", index: 2 },
+    captionIntentSerial: 5, preplay: { audio: 7, subtitle: 2 }, subs: [provider, ai] };
+  let finish;
+  const c = vm.createContext({ PLAYER: player, samePlaybackFile: () => true,
+    playbackFileContextForFile: file => file.id,
+    askDecision: () => new Promise(resolve => { finish = resolve; }),
+    document: { getElementById: () => ({ textTracks: [{ mode: "showing" }] }) },
+  });
+  for (const name of ["aiCaptionRefreshPlayerTracks", "rememberPlaybackSelection", "playbackSelection"])
+    vm.runInContext(source(name), c);
+  const pending = c.aiCaptionRefreshPlayerTracks(player, { id: 3 }, () => true);
+  player.curSub = 3; player.captionIntent = { kind: "source", index: 3 };
+  player.captionIntentSerial++; player.preplay.subtitle = 3;
+  finish({ subtitles: fresh });
+  await pending;
+  assert.equal(player.curSub, 2);
+  assert.equal(player.captionIntent.index, 2);
+  assert.equal(player.captionIntentSerial, 6, "remapping does not issue a new viewer selection");
+  assert.equal(c.playbackSelection(player, 3).subtitle, 2);
+  assert.equal(c.playbackSelection(player, 3).audio, 7);
+});
+
+test("quality reopen resolves a saved subtitle against its own decision after an external catalog change", async () => {
+  const id = "a".repeat(64);
+  const saved = { index: 3, downloaded_subtitle_id: id, native: true };
+  const embedded = { index: 0, native: true };
+  const player = { fileId: 3, fileContext: { source_ref: { kind: "local" } }, subs: [saved, embedded] };
+  const sent = [];
+  let catalog;
+  const c = vm.createContext({ PLAYER: player, samePlaybackFile: () => true, qualityForce: () => "auto",
+    askDecision: async (_file, _force, selection) => {
+      sent.push(selection.subtitle); return { method: "transcode", subtitles: catalog, quality_candidates: [] };
+    },
+  });
+  for (const name of ["rememberPlaybackSelection", "playbackSelection", "decideForPlay",
+    "preparePlayOutgoing", "prePlayApplication", "prePlayBurnNeeded", "subNeedsBurn", "nativeHlsSubtitleOrdinal"]) {
+    vm.runInContext(source(name), c);
+  }
+  c.rememberPlaybackSelection("subtitle", 3);
+  c.rememberPlaybackSelection("audio", 7);
+  const reopen = async () => {
+    const attempt = { fileId: 3, selection: c.playbackSelection(player, 3),
+      openIsCurrent: () => true, preparation: { run: fn => fn() } };
+    const decided = await c.decideForPlay(attempt);
+    return c.preparePlayOutgoing(attempt, decided.decision, decided.selection);
+  };
+  catalog = [{ ...saved, index: 4 }, { ...saved, downloaded_subtitle_id: "other" }, embedded];
+  const moved = await reopen();
+  assert.equal(moved.applied.textSub, 4);
+  assert.equal(moved.preplay.subtitleTrackId, id);
+  assert.equal(moved.preplay.audio, 7);
+  assert.equal(c.nativeHlsSubtitleOrdinal({ ...player, preplay: moved.preplay, subs: catalog }, 4), -1);
+  catalog = [catalog[1], embedded];
+  const gone = await reopen();
+  assert.equal(gone.applied.subtitle, -1);
+  assert.equal(gone.preplay.subtitleTrackId, undefined);
+  c.rememberPlaybackSelection("subtitle", 0);
+  assert.equal((await reopen()).applied.textSub, 0);
+  c.rememberPlaybackSelection("subtitle", -1);
+  assert.equal((await reopen()).applied.subtitle, -1);
+  assert.deepEqual(sent, [-1, -1, 0, -1]);
 });
 
 test("AI completion drops a decision that returns after playback changes", async () => {
@@ -36,6 +149,7 @@ test("AI completion drops a decision that returns after playback changes", async
   let current = true;
   const session = { file: { id: 3 }, player: {}, controller: new AbortController() };
   const context = vm.createContext({
+    AbortController, setTimeout, clearTimeout,
     askDecision: () => new Promise(resolve => { finish = resolve; }),
     setSub: () => assert.fail("the retired playback must not attach a subtitle"),
   });

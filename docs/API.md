@@ -2523,7 +2523,7 @@ No user credentials are forwarded and all discovery responses are uncacheable.
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | One subtitle stream as WebVTT; optional `revision` reads only the already-ready representation named by playback control |
+| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | Use a numeric track index with optional `.vtt` for WebVTT. Optional `revision` reads the ready representation named by playback control. Use `stored.vtt?track_id={downloaded_subtitle_id}` for a complete saved track by stable ID. This form returns 404 for a missing ID or a track absent from the current source revision, and 400 if combined with `revision`. |
 | GET | `/api/v1/subtitle-provider` | admin bearer | Configured flags, account username, automatic mode and language codes; never the API key or password |
 | PUT | `/api/v1/subtitle-provider` | admin bearer | Update optional `api_key`, `username`, `password`, `automatic` and `languages`; omitted fields are retained, empty secrets clear them |
 | GET | `/api/v1/subtitle-transcription/jobs/{id}` | admin bearer | Safe exact-job stage, attempt, reason and successful result identity; no paths, raw payload or child stderr |

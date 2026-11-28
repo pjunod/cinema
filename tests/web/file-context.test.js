@@ -524,12 +524,16 @@ test("unified subtitle work uses exact local file paths without a playback sessi
     ["subtitles/search",{language:"pt-BR"},"language=pt-BR"],
     ["subtitles/2/timing",{track_id},`track_id=${track_id}`],
     ["subtitles/2",{track_id},`track_id=${track_id}`],
+    ["subs/stored.vtt",{track_id},`track_id=${track_id}`],
+    ["subs/stored.vtt",{track_id:"provider:27"},"track_id=provider%3A27"],
   ]){
     assert.equal(h.playbackFileApiPath(bound,suffix,query),`/files/9007199254740993/${suffix}?${wire}`);
     assert.throws(()=>h.playbackFileUrl(shared,suffix,query));
   }
   assert.throws(()=>h.playbackFileUrl(local,"ai-subtitles",{target:"en&token=other"}));
   assert.throws(()=>h.playbackFileUrl(local,"subtitles/2/timing",{track_id:"different-track"}));
+  assert.throws(()=>h.playbackFileUrl(local,"subs/stored.vtt"));
+  assert.throws(()=>h.playbackFileUrl(local,"subs/stored.vtt",{track_id:"different-track"}));
 });
 
 test("published captions stay inside opaque read grammar and cannot acquire work authority",()=>{

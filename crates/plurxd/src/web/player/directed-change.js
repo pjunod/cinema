@@ -615,6 +615,10 @@ function subtitleReadinessUnavailableNotice(player,delivery){
 function nativeHlsSubtitleOrdinal(player,index){
   const track=player?.subs?.find(track=>track.index===index);
   if(!track?.native)return -1;
+  // A local decision and its later HLS create can see different catalogs.
+  // Select a remembered saved track through the ID-bound sidecar on this file.
+  if(player.fileContext?.source_ref?.kind==="local"&&track.downloaded_subtitle_id
+    &&player.preplay?.subtitleTrackId===track.downloaded_subtitle_id)return -1;
   // Refreshing the file's catalog does not add renditions to the attached HLS master.
   const native=player.mediaAttachment?.nativeSubtitles||player.subs.filter(track=>track.native===true);
   return native.findIndex(rendition=>track.downloaded_subtitle_id

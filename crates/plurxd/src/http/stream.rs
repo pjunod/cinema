@@ -3113,6 +3113,22 @@ pub async fn subtitles_vtt(
     AxPath((id, subtitle)): AxPath<(i64, String)>,
     Query(query): Query<SubtitleVttQuery>,
 ) -> Result<Response, ApiError> {
+    if subtitle == "stored.vtt" {
+        if query.revision.is_some() {
+            return Err(ApiError::BadRequest(
+                "a stored subtitle ID cannot be combined with a readiness revision".into(),
+            ));
+        }
+        // Select and read from one source-revision snapshot. A publication or
+        // deletion may have moved this track since the viewer chose it.
+        let file = load_file(&state, id).await?;
+        let index = query
+            .track_id
+            .as_deref()
+            .and_then(|id| crate::ai_subtitles::routes::stored_track(&file, id))
+            .ok_or(ApiError::NotFound("subtitle track"))?;
+        return subtitle_vtt_for_file_revision(&state, &file, index, None).await;
+    }
     let index = subtitle
         .strip_suffix(".vtt")
         .unwrap_or(&subtitle)
@@ -3126,6 +3142,7 @@ pub async fn subtitles_vtt(
 #[derive(Default, Deserialize)]
 pub struct SubtitleVttQuery {
     pub revision: Option<String>,
+    pub track_id: Option<String>,
 }
 
 /// One text track of an already-resolved file as WebVTT. Local callers resolve
