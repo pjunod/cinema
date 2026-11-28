@@ -26,6 +26,7 @@ INPUTS = (
     'nlq_clipping.h',
     'nut_timing.h',
     'refit_compose.h',
+    'refit_exact.h',
     'refit_mode.h',
     'refit_topleft.h',
     'rgb48.h',

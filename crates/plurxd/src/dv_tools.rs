@@ -247,6 +247,10 @@ fn renderer_source_identity() -> String {
             include_bytes!("../../../tools/dv_processing/refit_compose.h"),
         ),
         (
+            "refit_exact.h",
+            include_bytes!("../../../tools/dv_processing/refit_exact.h"),
+        ),
+        (
             "refit_mode.h",
             include_bytes!("../../../tools/dv_processing/refit_mode.h"),
         ),
@@ -1017,7 +1021,12 @@ mod bundle_capture_tests {
             );
         }
         // Self-consistent stale source bytes still cannot authorize this daemon.
-        for stale in ["author_p81.c", "movie_source_io.h", "source_reader.h"] {
+        for stale in [
+            "author_p81.c",
+            "movie_source_io.h",
+            "refit_exact.h",
+            "source_reader.h",
+        ] {
             let path = source.join(stale);
             let original = std::fs::read(&path).expect("read current fixture source");
             std::fs::write(&path, b"deliberately stale fixture source")
