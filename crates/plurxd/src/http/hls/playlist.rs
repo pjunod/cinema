@@ -231,8 +231,18 @@ pub(super) async fn master_playlist_response_local_before(
     if native_split.is_none() && !owner.allows_rolling_scalar() {
         return Err(response_publication_timeout());
     }
-    let context =
-        exact_hls_context_before(state, session, context, &owner, playlist_deadline).await?;
+    // The rolling writer attests the projected video init when it seals the
+    // split. Its in-band HEVC entry intentionally omits the out-of-band
+    // parameter sets required by the scalar copy's hvc1 declaration.
+    let context = if !owner.allows_rolling_scalar()
+        && native_split
+            .as_ref()
+            .is_some_and(|(ids, _)| ids.video_facts.is_some())
+    {
+        context
+    } else {
+        exact_hls_context_before(state, session, context, &owner, playlist_deadline).await?
+    };
     let deadline = response_publication_deadline_before(request_deadline);
     if let Some((ids, audio_index)) = native_split {
         let presentation = native_split_presentation(&file, &context, &ids, audio_index);
