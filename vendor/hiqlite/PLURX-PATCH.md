@@ -1,9 +1,9 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries thirty-five patches for clustered deployments. An
+Apache-2.0. Plurx carries thirty-seven patches for clustered deployments. An
 upstream release can retire the twelve generic bugs and the one dependency-only
-constraint. The other twenty-two patches encode Plurx policies.
+constraint; the other twenty-four patches encode Plurx policies.
 
 **Owner:** Paul Junod (repository owner). `pending M6` means the generic fix
 still needs a public upstream issue or pull request; it is deliberately not a
@@ -14,9 +14,9 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 1 | `NodeConfig` duplicate-id rejection | generic bug | pending M6 | Upstream release selects by id and rejects duplicate durable ids. |
 | 2 | Split-brain probe TLS policy | plurx policy | — | Never; self-signed cluster TLS is a Plurx deployment requirement. |
 | 3 | Concurrent TLS key publication | plurx policy | — | Never; shared embedded-node startup is a Plurx lifecycle requirement. |
-| 4 | OpenRaft election trigger | plurx policy | — | Never; graceful voter removal depends on this OpenRaft 0.9 bridge. |
+| 4 | OpenRaft election trigger | plurx policy | — | Never; retire the 0.9 mechanism after native 0.10 transfer passes the [C5 handoff contract](../../docs/cluster/OPENRAFT-010-EVALUATION.md); graceful removal policy remains. |
 | 5 | Local Raft metrics wrapper | plurx policy | — | Never; Plurx readiness owns this deliberately bounded view. |
-| 6 | Quorum watermark wrapper | plurx policy | — | Never; bounded local reads require this proof shape and version. |
+| 6 | Quorum watermark wrapper | plurx policy | — | Never; replace the 0.9 mechanism after native linearizers pass the [C5 proof contract](../../docs/cluster/OPENRAFT-010-EVALUATION.md); bounded local-read policy remains. |
 | 7 | Snapshot duration metrics | plurx policy | — | Never; fixed-cardinality snapshot observability is a Plurx contract. |
 | 8 | Snapshot `RemoteError` preservation | generic bug | pending M6 | Upstream release preserves mismatch errors on SQLite and cache snapshot RPCs. |
 | 9 | WebSocket write-and-flush budget | generic bug | pending M6 | Upstream release flushes every frame within one bounded write budget. |
@@ -38,14 +38,16 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 25 | Bounded snapshot transport observations and RPC budgets | plurx policy | — | Never; Plurx owns this process-local observation surface and its configured chunk, transfer and install budgets. |
 | 26 | `TCP_NODELAY` on accepted Raft and API streams | generic bug | https://github.com/sebadob/hiqlite/pull/374 | Upstream release disables Nagle on the streams its Raft and API listeners accept. |
 | 27 | Applied mark: registered-table revisions, applied index, image generation and change watches, plus read-pool wait | plurx policy | — | Never; Plurx's applied views (playback-start E1) need a local, publish-before-reply signal of what this replica applied, which no upstream surface offers. |
-| 28 | Lease idle Raft client connections instead of dialing per `new_client` | generic bug | pending M6 | Upstream release stops opening a connection per `RaftNetworkFactory::new_client`, so a read-confirm client reuses an established socket. |
+| 28 | Lease idle Raft client connections instead of dialing per `new_client` | generic bug | pending M6 | Upstream transport reuses established read-confirm sockets; for 0.10, an independent reusable heartbeat path passes the [C5 socket contract](../../docs/cluster/OPENRAFT-010-EVALUATION.md). The default heartbeat factory alone does not retire this fix. |
 | 29 | `DbRaftMetrics` type re-export | plurx policy | — | Never; it only names a type Plurx's counted membership client forwards. |
 | 30 | Local switch that stops this node's own election timer | plurx policy | — | Never; a stopping Plurx leader hands off and must not campaign again, and OpenRaft 0.9 exposes the switch only on the embedded `Raft` handle. |
 | 31 | One proposal gate on the database Raft, with a local hold and metrics wait | plurx policy | — | Never; a Plurx leader handing off must stop its own log before triggering its successor, and OpenRaft 0.9 has no leadership transfer. |
 | 32 | Keep the SQLite writer alive when a reply's receiver is gone | generic bug | pending M6 | Upstream release delivers every writer reply without panicking when a cancelled Raft apply or a teardown has dropped its receiver. |
 | 33 | A dead database Raft core is reported, and a snapshot build that cannot fit is never started | plurx policy | — | Never; Plurx ends a process whose core quit and owns its snapshot storage policy; OpenRaft 0.9 makes any build storage error fatal. |
 | 34 | Dead-core teardown releases the SQL writer and a failed build's files without panicking | generic bug | pending M6 | Upstream release shuts its SQL writer down whatever the WAL's shutdown returns, maps a closed writer channel to an error in `shutdown` and `build_snapshot`, and removes a failed build's temporary image. |
-| 35 | Retain caller-owned listening sockets through node startup | generic bug | pending M6 | Upstream release accepts and validates an owned listener pair without closing and rebinding reserved addresses, retaining startup drainage through Client handoff. |
+| 35 | Bounded passive DB AppendEntries timing observations | plurx policy | — | Never; Plurx needs bounded source/term/endpoint-scoped passive observations. An equivalent upstream mechanism may replace this implementation after the same contracts pass. |
+| 36 | `NodeConfig::listeners`: serve on caller-owned Raft and API sockets | generic bug | pending M6 | Upstream accepts and validates both caller-owned listeners without closing and rebinding their addresses. |
+| 37 | Negotiated Raft pre-vote transport | plurx policy | — | Never; Plurx's C4 remedy needs pre-vote negotiated per Raft stream so a rolling upgrade never resets a stream. Retire the transport half only when native OpenRaft pre-vote travels on an equally negotiated, authenticated RPC. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -358,7 +360,13 @@ made-up URL and prevents the fork from being declared fully tracked.
   behaviour. The WAL half is row 4 of `vendor/hiqlite-wal/PLURX-PATCH.md`.
   Plurx's production callers are `crates/plurx-core/src/cluster/migration.rs`
   and `crates/plurx-core/src/cluster/membership.rs`; the `k06_*` tests in
-  `src/startup_cleanup.rs` pin the drain boundary.
+  `src/startup_cleanup.rs` pin the drain boundary. `StartupResources` carries
+  a duplicate of Core's root file lease across pre-Client startup. The
+  constructor, listener tasks, state-machine worker and snapshot builders
+  retain completion claims until ownership transfers or drainage is confirmed.
+  A missing acknowledgement retains custody. SQLite acknowledges writer
+  shutdown after closing the connection and disconnecting the request receiver.
+  A retirement signal wakes snapshot builders waiting for storage admission.
 
 - **Row 24 — Source layout rollback certificate:** `src/error.rs` exports the
   exact guard SQL/DDL and reserved existing `Error::Transaction` certificate
@@ -410,7 +418,9 @@ made-up URL and prevents the fork from being declared fully tracked.
   every listener is built from them. The proxy listener is not changed.
   Files: `src/start.rs`.
 - The applied mark (playback-start E1, `docs/streaming/PLAYBACK-START-E1-BUILD.md`
-  §4.1). `NodeConfig::applied_mark_tables` registers up to sixteen tables; the
+  §4.1). `NodeConfig::applied_mark_tables` registers up to thirty-two tables; the
+  bounded mask is `u32` (including the full-width case); existing slot order
+  is preserved when Plurx appends the four canonical roster tables. The
   writer installs an SQLite update hook (rusqlite `hooks`) that sets one bit
   per registered table, and `publish_then_send` turns those bits into
   revisions and stores the applied log index after the SQLite work has
@@ -596,46 +606,16 @@ made-up URL and prevents the fork from being declared fully tracked.
   Files: `src/client/mgmt.rs`,
   `src/store/state_machine/sqlite/snapshot_builder.rs`,
   `src/store/state_machine/sqlite/state_machine.rs`.
-- **Row 35 — Owned startup listeners:** `src/lib.rs` exports a move-only
-  `StartupListeners` pair and non-serialized `StartupResources` variants of the existing
-  membership-admission and clock-observation startup entrypoints. `src/start.rs`
-  validates both bound addresses against the configured local listening addresses
-  and nonzero advertised ports before storage starts, then transfers the exact
-  sockets to the existing server tasks. Supplied resources retain the existing
-  staged listener/storage cleanup owners through Client handoff; ordinary
-  callers keep their bind and startup behavior. `StartupResources` also carries
-  an opaque caller lease. `src/startup_cleanup.rs` and `src/store/mod.rs` transfer
-  completion claims into pending WAL/SQLite constructors and detached cleanup
-  before work can outlive its requester. Only positive handoff or actual
-  listener/WAL/writer shutdown acknowledgements release a claim; missing ACK,
-  error, panic or cancelled cleanup retains the lease fail-closed. Pre-Client
-  listener tasks are joined, rather than aborted without a terminal receipt.
-  SQLite shutdown also waits for the actual state-machine owner and every
-  detached snapshot builder before closing WAL and writer. OpenRaft shutdown
-  joins its core and tick tasks, but not its separate state-machine worker;
-  writer acknowledgement alone therefore cannot establish producer drainage.
-  A separate retirement request wakes snapshot builders still waiting for
-  storage admission; admitted writes and publication continue to terminal
-  drainage. The Raft constructor is owned through inline initial-snapshot
-  work even when its requester cancels. Writer acknowledgement follows
-  successful SQLite connection close and request-receiver retirement.
-  Core retains the actual root daemon file through that boundary for every
-  temporary import, active reopen and join, then transfers directly into its
-  post-Client guard. A startup refusal preserves its incoming tree while
-  drainage remains uncertain; subsequent locked recovery owns cleanup. The existing apply-pause validation seam
-  provides asynchronous observation for the core cancellation regression;
-  `fixtures` weak-enables existing `validation-test-helpers` in workspace tests. Core may retain custody of the
-  listening sockets across a sequential import and reopen by lending duplicate
-  descriptors, waiting for confirmed listener/storage drainage, then moving the
-  originals into the active node. Core requires loopback sockets for a fresh
-  singleton import before data-directory mutation, preserving the temporary
-  voter's cleartext confinement; active reopen and join retain their existing
-  transport policy. No endpoint, membership, or admission policy changes. Workspace regressions live in
-  `crates/plurx-core/src/cluster/migration/tests.rs`; pre-Client coverage requires
-  `hiqlite-store,fixtures`. Vendor `startup_cleanup::tests` also proves real WAL
-  constructor drainage retains the root file, and missing writer ACK retains
-  it without asserting termination. A cache constructor cancellation lacks a
-  complete worker receipt and conservatively retains any supplied lease.
+- **Row 35 — Passive append timing:** `src/append_timing.rs` owns the bounded
+  process-local summaries. `src/network/raft_client.rs` records DBAppend RPC
+  attempts with the stable factory/pool epoch; `src/network/raft_server.rs`
+  brackets incoming handler entry and completion. `src/app_state.rs` and
+  `src/start.rs` bind the receiver epoch to its source lifetime; `src/lib.rs`
+  exports plain passive observations. Heartbeat and data appends both count.
+  Source, term or endpoint changes reset gaps; stages have independent keys.
+  These are not physical sends, delivery, network RTT or authority. Tests:
+  `append_timing::tests::gaps_include_heartbeats_and_data_and_reset_on_identity_changes`
+  and `append_timing::tests::registry_and_completion_latency_are_bounded_observations`.
 
 **Row 26 upstream receipt, 2026-10-13:** [PR 374](https://github.com/sebadob/hiqlite/pull/374)
 was accepted on 2026-10-05 as
@@ -684,11 +664,47 @@ upstream maintainer disposition or the whole drop condition. The original
 patch description remains the historical/local contract; row 19 stays
 `generic bug` / `pending M6`, and all kinds, counts and removal rules remain.
 
+- `NodeConfig::listeners` takes Raft and API listeners the caller already
+  bound. Upstream binds `listen_addr_*` with the node's roster port inside
+  `start_node`, so a caller that chooses a port first has to drop its socket
+  and hope nothing else takes the port before the vendor binds it — and on a
+  busy test host something does (hosted run 8904 lost `127.0.0.1:36959` to
+  another socket). With the field set, startup serves on those sockets and
+  never binds the address itself; it refuses a listener whose address is not
+  the one it would have bound, so a socket cannot serve a port the roster
+  does not advertise. Plurx's test fixtures own their cluster sockets and
+  lend each voter generation a duplicate. Production callers with reserved
+  listeners use the same entry point before storage starts. Core can retain
+  the originals through a temporary import and transfer them to the active
+  node after drainage. A fresh temporary voter still requires loopback.
+  Callers without reserved listeners use the existing bind. Unit tests:
+  `an_owned_listener_is_served_without_binding_its_address_again`,
+  `an_owned_listener_on_another_address_is_refused`.
+  Files: `src/config.rs`, `src/config_toml.rs`, `src/start.rs`, `src/lib.rs`.
+- Raft pre-vote (C4, `docs/cluster/C4-PREVOTE-BUILD.md`) travels on the
+  existing authenticated Raft stream. `PreVoteDB` and `PreVoteCache` are
+  appended after every deployed `RaftStreamRequest` ordinal, and their answers
+  after every deployed `RaftStreamResponsePayload` ordinal. An older server
+  closes the whole stream, appends included, on a request variant it cannot
+  decode. So each Raft stream server stamps `x-hiqlite-raft-prevote: v1` on
+  its WebSocket upgrade response, and the client's connection task writes a
+  pre-vote only on a socket whose response carried it. On any other socket it
+  answers locally with `PreVoteUnsupported`, which is never written to a
+  socket; one read from a socket is refused. OpenRaft counts that answer as
+  a grant, so an older peer never blocks an election. A reconnect
+  renegotiates, and a connection failure is no grant. `try_connect` keeps its signature for the API client;
+  `try_connect_negotiated` also returns the flag. The OpenRaft half is
+  `vendor/openraft/PLURX-PATCH.md`.
+  `Cargo.toml` patches `openraft` to that vendored copy, as it does
+  `s3-simple`, so the fork's own lock and test lanes build the patched engine
+  for both itself and `hiqlite-wal`.
+  Files: `src/network/raft_server.rs`, `src/network/raft_client.rs`, `src/network/web_socket_connect.rs`, `Cargo.toml`, `Cargo.lock`.
+
 Remove this vendor when both halves of its exit hold. First, the rows an
-upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34 and 35: the
+upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34 and 36: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
-(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31 and 33) still needs a patch. Their
+(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35 and 37) still needs a patch. Their
 drop condition is `Never` by design (ARCHITECTURE §7 decision 10), so no
 upstream release retires them on its own: a policy row leaves only when
 upstream offers a way to express it without patching this source, or when the
@@ -715,3 +731,7 @@ it to pin OpenRaft 0.9.25 and its resolver-selected transitive dependencies, so
 the focused vendor lane exercises the snapshot reset semantics actually
 shipped by the application. The workspace excludes this directory
 deliberately.
+
+## 35. Passive DB append timing observations
+
+`append_timing.rs` records at most64 local-node/remote/stage summaries. Outgoing observations start at RaftNetwork DB AppendEntries API entry; incoming observations bracket the existing server append handler. Empty heartbeats and data appends both count. These are RPC-attempt/handler gaps and handler latency, not physical socket writes, network delivery, RTT or a proof of scheduler starvation. Pool/AppState source-instance epochs, leader terms and endpoint fingerprints reset histories; old sources/terms cannot overwrite newer observations. This is bounded generic observability consumed by Plurx, not a new upstream dependency or a change to pooling, clock capture, RPC budgets or election policy. Poisoned or evicted observation state changes no Raft result.

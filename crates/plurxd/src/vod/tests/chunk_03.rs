@@ -164,6 +164,8 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
         serve.shared.sessions.lock().await.insert(
             "sess-a".into(),
             Session {
+                requested_audio_index: None,
+                vod_copy_layout: None,
                 children: Vec::new(),
                 root_admission: None,
                 processed_reuse_scope: None,
@@ -218,6 +220,8 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
         serve.shared.sessions.lock().await.insert(
             "sess-a".into(),
             Session {
+                requested_audio_index: None,
+                vod_copy_layout: None,
                 children: Vec::new(),
                 root_admission: None,
                 processed_reuse_scope: None,
@@ -1935,6 +1939,211 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
         drop(waits);
     }
 
+    async fn run_cross_rendition_pressure(dormant: bool, reclaimable: bool) {
+        let base = crate::test_tempdir().expect("base");
+        let serve = bare_serve(base.path());
+        let mut viewer = synthetic_rendition(base.path()).await;
+        Arc::get_mut(&mut viewer).expect("unshared").working_set_budget = 128;
+        viewer.attach_reader("viewer", 0).await;
+        viewer
+            .dir
+            .materialize(&mut *viewer.manifest.lock().await, 0, &[0; 32], now_ms())
+            .await
+            .expect("viewer window");
+
+        let mut donor = synthetic_rendition(&base.path().join("donor")).await;
+        Arc::get_mut(&mut donor).expect("unshared").key = "other-title".to_owned();
+        let cold = donor.plan.len() as u32 - 1;
+        let contribution = if reclaimable { cold } else { 1 };
+        {
+            let mut manifest = donor.manifest.lock().await;
+            donor
+                .dir
+                .materialize(&mut manifest, 0, &[0; 32], now_ms())
+                .await
+                .expect("donor reader window");
+            donor
+                .dir
+                .materialize(&mut manifest, contribution, &[0; 128], now_ms())
+                .await
+                .expect("donor contribution");
+        }
+        if dormant {
+            *donor.dormant_since.lock().expect("dormant lock") =
+                Some(Instant::now() - Duration::from_secs(1));
+        } else {
+            donor.attach_reader("donor-reader", 0).await;
+            assert!(!donor.reader_windows().await[0].covers(cold));
+        }
+        {
+            let mut renditions = serve.shared.renditions.lock().await;
+            renditions.insert(viewer.key.clone(), Arc::clone(&viewer));
+            renditions.insert(donor.key.clone(), Arc::clone(&donor));
+        }
+        serve.shared.working_set.store(192, Relaxed);
+        let wait = serve
+            .shared
+            .pool
+            .register(
+                WaitKey {
+                    rendition: viewer.key.clone(),
+                    index: 1,
+                },
+                "viewer",
+            )
+            .expect("blocked playback");
+        driver_pass(&serve.shared, &viewer).await;
+        let _settled = tokio::time::timeout(
+            Duration::from_secs(4),
+            serve.shared.working_set_reclaim.lock(),
+        )
+        .await
+        .expect("pressure pass settles without waiting for periodic maintenance");
+
+        let viewer_manifest = viewer.manifest.lock().await;
+        assert!(viewer_manifest.state(0).expect("planned").is_materialized());
+        assert_eq!(serve.shared.pool.blocked_on(&viewer.key), Some(1));
+        if !reclaimable {
+            use futures_util::FutureExt;
+            assert_eq!(serve.shared.working_set.load(Relaxed), 192);
+            assert!(donor.manifest.lock().await.state(1).expect("planned").is_materialized());
+            assert!(viewer.wake.notified().now_or_never().is_none());
+            return;
+        }
+        let used_bytes = if dormant { 32 } else { 64 };
+        assert_eq!(serve.shared.working_set.load(Relaxed), used_bytes);
+        assert_eq!(serve.shared.renditions.lock().await.contains_key(&donor.key), !dormant);
+        let manifest = donor.manifest.lock().await;
+        assert!(!manifest.state(cold).expect("planned").is_materialized());
+        assert_eq!(manifest.state(0).expect("planned").is_materialized(), !dormant);
+        assert_eq!(
+            decide(
+                &viewer_manifest,
+                &[Demand::waiting_on(1)],
+                Position {
+                    produced_through: None,
+                    positioned_at: None,
+                    seconds_per_segment: viewer.seconds_per_segment,
+                    ahead_held: false,
+                    permit_wanted: false,
+                    working_set: WorkingSet {
+                        used_bytes,
+                        budget_bytes: 128,
+                        held: true,
+                    },
+                },
+                &[],
+            ),
+            Action::Reposition { to: 1 },
+        );
+        tokio::time::timeout(Duration::from_secs(4), viewer.wake.notified())
+            .await
+            .expect("reclaim wakes the blocked driver");
+        drop(wait);
+    }
+
+    #[tokio::test]
+    async fn vod_working_set_pressure_reclaims_space_from_other_renditions() {
+        run_cross_rendition_pressure(true, true).await;
+        run_cross_rendition_pressure(false, true).await;
+        run_cross_rendition_pressure(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn vod_working_set_pressure_keeps_a_second_request_when_the_first_reader_leaves() {
+        let base = crate::test_tempdir().expect("base");
+        let serve = bare_serve(base.path());
+        for (key, age) in [("older", 2), ("newer", 1)] {
+            let mut donor = synthetic_rendition(&base.path().join(key)).await;
+            Arc::get_mut(&mut donor).expect("unshared").key = key.to_owned();
+            donor
+                .dir
+                .materialize(&mut *donor.manifest.lock().await, 0, &[0; 96], now_ms())
+                .await
+                .expect("donor contribution");
+            *donor.dormant_since.lock().expect("dormant lock") =
+                Some(Instant::now() - Duration::from_secs(age));
+            serve.shared.renditions.lock().await.insert(key.to_owned(), donor);
+        }
+        serve.shared.working_set.store(192, Relaxed);
+        let waiting = |key: &str| {
+            serve.shared.pool.register(
+                WaitKey {
+                    rendition: key.to_owned(),
+                    index: 1,
+                },
+                key,
+            ).expect("blocked playback")
+        };
+        let first = waiting("first");
+        let pause = serve.shared.test_hooks().dormant_purge.arm("first donor removed");
+        serve.shared.reclaim_working_set("first", 64);
+        let held = tokio::time::timeout(Duration::from_secs(4), pause.reached())
+            .await
+            .expect("first reclaim starts");
+        let second = waiting("second");
+        serve.shared.reclaim_working_set("second", 64);
+        drop(first);
+        held.release();
+
+        let _settled = tokio::time::timeout(
+            Duration::from_secs(4),
+            serve.shared.working_set_reclaim.lock(),
+        )
+        .await
+        .expect("both pressure requests settle");
+        assert_eq!(serve.shared.pool.blocked_on("second"), Some(1));
+        assert_eq!(serve.shared.working_set.load(Relaxed), 0);
+        assert!(serve.shared.renditions.lock().await.is_empty());
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn vod_working_set_pressure_can_reclaim_a_departed_requester_in_the_same_batch() {
+        let base = crate::test_tempdir().expect("base");
+        let serve = bare_serve(base.path());
+        let mut donor = synthetic_rendition(base.path()).await;
+        Arc::get_mut(&mut donor).expect("unshared").key = "first".to_owned();
+        donor
+            .dir
+            .materialize(&mut *donor.manifest.lock().await, 0, &[0; 160], now_ms())
+            .await
+            .expect("sole working-set donor");
+        *donor.dormant_since.lock().expect("dormant lock") =
+            Some(Instant::now() - Duration::from_secs(1));
+        serve.shared.renditions.lock().await.insert(donor.key.clone(), donor);
+        serve.shared.working_set.store(160, Relaxed);
+
+        let waiting = |key: &str| {
+            serve.shared.pool.register(
+                WaitKey {
+                    rendition: key.to_owned(),
+                    index: 1,
+                },
+                key,
+            ).expect("blocked playback")
+        };
+        let first = waiting("first");
+        let second = waiting("second");
+        let gate = serve.shared.working_set_reclaim.lock().await;
+        serve.shared.reclaim_working_set("first", 64);
+        serve.shared.reclaim_working_set("second", 64);
+        drop(first);
+        drop(gate);
+        serve.shared.reclaim_working_set("second", 64);
+
+        let _settled = tokio::time::timeout(
+            Duration::from_secs(4),
+            serve.shared.working_set_reclaim.lock(),
+        )
+        .await
+        .expect("coalesced requests settle");
+        assert_eq!(serve.shared.pool.blocked_on("second"), Some(1));
+        assert_eq!(serve.shared.working_set.load(Relaxed), 0);
+        assert!(serve.shared.renditions.lock().await.is_empty());
+        drop(second);
+    }
+
     #[tokio::test]
     async fn a_zero_progress_eviction_does_not_self_schedule_a_hot_loop() {
         use futures_util::FutureExt;
@@ -2288,6 +2497,7 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
                 "shipped-shape",
                 None,
                 Recipe {
+                    audio_excluded: false,
                     dv_refit_gain: None,
             source_telemetry:false,
                     retained_logical: None,
@@ -4126,6 +4336,8 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
         serve.shared.sessions.lock().await.insert(
             "sess-a".into(),
             Session {
+                requested_audio_index: None,
+                vod_copy_layout: None,
                 children: Vec::new(),
                 root_admission: None,
                 processed_reuse_scope: None,
@@ -4326,28 +4538,35 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
         );
     }
 
-    /// Fix 1's derivation, as a unit: `video_ms` from the fragment index,
-    /// `audio_ms` from the container — the split that makes the audio tail
-    /// plannable at all. A container-for-both derivation makes the tail
-    /// identically zero on every file.
-    #[test]
-    fn the_plan_derives_video_from_the_index_and_audio_from_the_container() {
-        let index = synthetic_index(24);
-        let recipe = Recipe {
+    fn copy_plan_test_recipe() -> Recipe {
+        Recipe {
+            audio_excluded: false,
             dv_refit_gain: None,
-            source_telemetry:false,
+            source_telemetry: false,
             retained_logical: None,
             measured_candidate: None,
             file: media_file_at(PathBuf::from("unused.mkv"), 0),
             audio_index: None,
-           aac: true,
+            aac: true,
             audio_delivery: None,
-           video: CopyVideoOptions::new(false, false),
+            video: CopyVideoOptions::new(false, false),
             source_object_version: None,
             cluster_cache_key: None,
             copy_index_init_contract: None,
             encoding: None,
-        };
+        }
+    }
+
+    /// Keep the audio tail plannable when the copy recipe maps real audio.
+    #[test]
+    fn the_plan_derives_video_from_the_index_and_audio_from_the_container() {
+        let index = synthetic_index(24);
+        let mut recipe = copy_plan_test_recipe();
+        recipe.file.audio_streams.push(plurx_core::domain::AudioStream {
+            codec: "aac".into(),
+            channels: Some(2),
+            ..Default::default()
+        });
         let video_ms = index_video_ms(&index);
         assert!(video_ms > 0);
 
@@ -4375,6 +4594,51 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
                 .iter()
                 .all(|entry| entry.kind == PlanEntryKind::Video),
             "no overrun, no tail"
+        );
+    }
+
+    #[test]
+    fn silent_copy_plan_ends_at_indexed_video_despite_later_container_end() {
+        let index = synthetic_index(15);
+        let mut recipe = copy_plan_test_recipe();
+        let video_ms = index_video_ms(&index);
+        let container_ms = video_ms + 125;
+        let policy = shipped_policy(index.timescale);
+
+        let silent_key = rendition_key(&recipe, &index.source);
+        let tracks = track_durations(&index, &recipe, container_ms);
+        let plan = plurx_core::segplan::plan_copy(&index, &policy, &tracks);
+        assert_eq!(plan.duration_ticks(), index.ticks());
+        assert!(plan
+            .entries
+            .iter()
+            .all(|entry| entry.kind == PlanEntryKind::Video));
+
+        recipe.file.audio_streams.push(plurx_core::domain::AudioStream {
+            codec: "aac".into(),
+            channels: Some(2),
+            ..Default::default()
+        });
+        assert_ne!(rendition_key(&recipe, &index.source), silent_key);
+        assert_eq!(
+            track_durations(&index, &recipe, container_ms).audio_ms,
+            container_ms
+        );
+        recipe.audio_index = Some(1);
+        assert_eq!(
+            track_durations(&index, &recipe, container_ms).audio_ms,
+            video_ms
+        );
+
+        recipe.audio_index = Some(0);
+        recipe.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+            action: plurx_core::playback::audio::AudioAction::None,
+            downmix: None,
+            reason: "silent copy fixture".into(),
+        });
+        assert_eq!(
+            track_durations(&index, &recipe, container_ms).audio_ms,
+            video_ms
         );
     }
 
@@ -4421,7 +4685,13 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
         // container duration, which is what the probe reports and what the
         // audio tail is derived from.
         let (store, _) = store_with_index(&media_file_at(source.clone(), 9_000)).await;
-        let file = media_file_at(source, 12_000);
+        let mut file = media_file_at(source, 12_000);
+        file.audio_streams.push(plurx_core::domain::AudioStream {
+            codec: "aac".into(),
+            channels: Some(2),
+            sample_rate: Some(48_000),
+            ..Default::default()
+        });
         let serve = local_serve(temp.path().join("renditions"), store);
 
         // Seek into the tail (video ends ~9 s).
@@ -5566,8 +5836,11 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
     fn a_landing_probe_reads_the_first_packets_pts_and_duration() {
         let framecrc = "#extradata 0:       39, 0xffe00c7b\n#tb 0: 1/1000\n\
                         #media_type 0: video\n0,      29625,      29708,       41,      244, 0x1e5180d4\n";
-        let (pts, duration) = first_packet_time(framecrc).expect("one packet");
-        assert!((pts - 29.708).abs() < 1e-9 && (duration - 0.041).abs() < 1e-9);
+        let packet = first_packet_time(framecrc).expect("one packet");
+        assert_eq!(
+            (packet.pts, packet.duration, packet.time_base),
+            (29_708, 41, (1, 1_000))
+        );
         assert!(first_packet_time("#tb 0: 1/1000\n").is_err());
         assert!(first_packet_time("0, 0, 0, 41, 244, 0x0\n").is_err());
         assert!(first_packet_time("#tb 0: 1/1000\n0, 1, x, 41, 244, 0x0\n").is_err());
@@ -5622,13 +5895,7 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
             .await
             .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(
-                plurx_core::segplan::match_landing_at(
-                    &index,
-                    &observed,
-                    target,
-                    time.ticks,
-                    time.frame_ticks
-                ),
+                plurx_core::segplan::match_landing_at(&index, &observed, target, time),
                 Ok(truth),
                 "{name}: the time {time:?} must name the row its bytes landed on"
             );

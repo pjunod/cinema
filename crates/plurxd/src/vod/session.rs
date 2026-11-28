@@ -36,11 +36,15 @@ pub(super) struct Rendition {
     pub(super) working_set_budget: u64,
     pub(super) completed_cache_budget: u64,
     pub(super) materialize_budget: Duration,
+    /// Seconds a generation's transfer input reads before epoch pacing.
+    pub(super) source_burst_secs: f64,
     pub(super) manifest: Mutex<Manifest>,
     pub(super) output_measurement: StdMutex<PublishedOutputMeasurement>,
     /// Immutable storage domain. Job release cannot turn private bytes ordinary.
     pub(super) private_storage: Option<Arc<super::copy_preparation::PreparationAllowance>>,
     pub(super) copy_preparation: StdMutex<Option<Arc<super::copy_preparation::CopyPreparation>>>,
+    pub(super) resume_preparation:
+        StdMutex<Option<super::resume_preparation::ResumePreparationDispatch>>,
     pub(super) preparation_epoch: AtomicU64,
     /// Identity of the complete output already handed to retained assembly
     /// (in flight or assembled). Maintenance never re-offers it.
@@ -96,7 +100,7 @@ pub(super) struct Rendition {
     /// index counts from, measured once by the first landing probe that needs
     /// it ([`super::generation::LandingProbe`]). The held source cannot change
     /// under the rendition, so neither can this.
-    pub(super) landing_origin: tokio::sync::OnceCell<f64>,
+    pub(super) landing_origin: tokio::sync::OnceCell<super::generation::LandingPacket>,
     /// The capacity hold this rendition is under, if any, retained across the
     /// producer that was terminated for it.
     ///
@@ -637,7 +641,7 @@ impl Drop for TerminalCleanupGuard {
 pub(super) struct HeadChildOwner {
     child: Option<tokio::process::Child>,
     child_job: Option<crate::process_control::ChildJob>,
-    pub(super) permit: Option<crate::vodencode::EncodePermit>,
+    pub(super) permit: Option<crate::vodencode::EncodeWorkerPermit>,
     /// Shared with the reaper task, which outlives the owner.
     hooks: Arc<dyn HeadChildOwnerHooks>,
 }
@@ -853,6 +857,11 @@ pub(super) struct Session {
     /// Private video/audio readers share this parent's authority and cleanup.
     /// They never allocate additional public playback sessions or captions.
     pub(super) children: Vec<ParentMediaReader>,
+    /// The soundtrack this viewer asked for. A split copy's shared video
+    /// recipe belongs to whichever viewer created it, so its master marks
+    /// this session's own choice as DEFAULT.
+    pub(super) requested_audio_index: Option<i64>,
+    pub(super) vod_copy_layout: Option<crate::transcode::VodCopyLayout>,
     /// Keeps a prepared root admitted without adding a stale private reader.
     /// A running worker retains its own clone until physical reap.
     pub(super) root_admission: Option<crate::vodencode::EncodePermit>,

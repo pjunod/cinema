@@ -237,15 +237,41 @@ function analysisSummaryCard(value,context="activity"){
       <span class="analysis-state ${s.enabled?'ready':'cancelled'}">Queue ${s.enabled?'enabled':'paused'}</span>
     </div>${latest&&attention?`<div class="analysis-sub">Latest problem: <b>${esc(latest.title)}</b></div>`:""}${analysisSourceHolders(value)}</div>`;
 }
+function analysisSourceResourceLabel(resourceKey,roots){
+  const key=String(resourceKey||""),prefix="source_io:root/";
+  if(!key.startsWith(prefix))return key;
+  const root=(roots||[]).find(row=>String(row.root_id)===key.slice(prefix.length));
+  return root?.root_path?`${root.library_name||"Library"} · ${root.root_path}`:"Source root";
+}
 function analysisSourceHolders(value){
   const holders=value&&value.source_io_holders;
   if(!Array.isArray(holders)) return "";
-  if(!holders.length) return `<div class="analysis-sub">No shared source readers currently hold a slot.</div>`;
-  return `<details class="analysis-sub"><summary>${holders.length} shared source reader${holders.length===1?"":"s"} holding I/O slots</summary><ul>${holders.map(holder=>{
-    const phase=holder.phase?` · ${holder.phase.replace(/_/g," ")}`:"";
-    const progress=holder.last_phase_at_ms?` · phase changed ${fmtAgo(Math.floor(holder.last_phase_at_ms/1000))}`:" · useful progress unavailable";
-    return `<li><b>${esc(holder.priority)}</b> ${esc(holder.kind.replace(/_/g," "))} · ${esc(holder.resource_key)} · ${esc(holder.work_id)} · started ${fmtAgo(Math.floor(holder.started_at_ms/1000))}${esc(phase)}${esc(progress)}</li>`;
-  }).join("")}</ul></details>`;
+  if(!holders.length) return `<div class="analysis-sub">No source readers currently hold a lease.</div>`;
+  // Node rows are informational. Root rows show the enforced shared limit.
+  const capacity=value.source_capacity||{},nodes=capacity.nodes||[],roots=capacity.roots||[];
+  const names=value.node_hostnames||{};
+  const byNode=new Map();
+  for(const holder of holders){const node=holder.origin_node_id||"";if(!byNode.has(node))byNode.set(node,[]);byNode.get(node).push(holder);}
+  const now=Number(value.now_ms)||Date.now();
+  const groups=[...byNode.keys()].sort().map(node=>{
+    const c=nodes.find(row=>String(row.node_id)===node);
+    const head=c?`${esc(names[node]||node)} — ${esc(c.maintenance)} maintenance${c.live?` · ${esc(c.live)} live`:""}${c.playback?` · ${esc(c.playback)} playback`:""}`:esc(names[node]||node||"Unknown node");
+    const rows=byNode.get(node).map(holder=>{
+      const why=holder.priority==="foreground"?`playback${holder.phase?` (${holder.phase.replace(/_/g," ")})`:""}`:holder.priority==="viewer"?"live demand":"maintenance";
+      const phase=holder.phase&&holder.priority!=="foreground"?` · ${holder.phase.replace(/_/g," ")}`:"";
+      const progress=holder.last_phase_at_ms?` · phase changed ${fmtAgo(Math.floor(holder.last_phase_at_ms/1000))}`:" · useful progress unavailable";
+      const age=Number.isFinite(Number(holder.lease_expires_at_ms))?(holder.lease_expires_at_ms>now?` · lease ${Math.ceil((holder.lease_expires_at_ms-now)/1000)}s left`:` · lease expired ${Math.floor((now-holder.lease_expires_at_ms)/1000)}s ago`):"";
+      const counted=holder.counts_against==="none"?" · not counted":holder.counts_against==="root"?" · counts against its library root":holder.counts_against==="domain"?" · also counts against its storage domain":"";
+      const work=holder.origin_job_kind?`<a href="#/activity/jobs/${esc(encodeURIComponent(holder.work_id))}" title="Open the job to cancel it">${esc(holder.kind.replace(/_/g," "))}</a>`:esc(holder.kind.replace(/_/g," "));
+      return `<li><b>${esc(why)}</b> ${work} · ${esc(analysisSourceResourceLabel(holder.resource_key,roots))} · ${esc(holder.work_id)} · started ${fmtAgo(Math.floor(holder.started_at_ms/1000))}${esc(phase)}${esc(age)}${esc(counted)}${esc(progress)}</li>`;
+    }).join("");
+    return `<li data-source-node="${esc(node)}"><b>${head}</b><ul>${rows}</ul></li>`;
+  }).join("");
+  const rootCaps=roots.map(root=>{
+    const label=root.root_path?(root.library_name||"Library")+" · "+root.root_path:(root.library_name==="Removed library root"?"Source root":root.library_name||"Source root");
+    return `<li data-source-root="${esc(root.root_id)}"><b>${esc(label)}</b> — ${esc(root.maintenance)} of ${esc(root.readers)} maintenance readers${root.live?` · ${esc(root.live)} live`:""}${root.waiting_to_apply?" · above its limit, applies as readers finish":""}</li>`;
+  }).join("");
+  return `<details class="analysis-sub"><summary>${holders.length} source lease${holders.length===1?"":"s"} across ${byNode.size} node${byNode.size===1?"":"s"}</summary>${rootCaps?`<p>Per-root reader limits</p><ul>${rootCaps}</ul>`:""}<ul>${groups}</ul></details>`;
 }
 // The index pass is also keeping this file's PGS tracks for the stored
 // subtitle tracks: the row says so, with what it has written, and links to the
@@ -707,14 +733,22 @@ function paintAnalysis(snapshot){
 }
 let ACTIVITY_VIEWING_ID=null;
 function selectActivityViewing(id){ACTIVITY_VIEWING_ID=id;if(ACTIVITY_SNAPSHOT)paintActivityBody(ACTIVITY_SNAPSHOT,ACTIVITY_DVR.rows,ACTIVITY_DVR);}
-function activityWatchingHtml(deliveries,live,names,sessions,opened){
+function activitySourceProcessedHtml(rows,names){
+  if(!rows.length)return '';
+  return `<h2 class="section">Source processing</h2>${rows.map(row=>`<div class="card"><b>${esc(row.title||'Shared title')}</b><div class="muted">Processed Dolby Vision upgrade · ${esc(row.reason||'Source preparation')}</div><dl class="specs"><dt>Viewer</dt><dd>${esc(row.viewer)}</dd><dt>Grant</dt><dd>${esc(row.grant)}</dd><dt>Source node</dt><dd>${activityNodeCell(names,row.node_id)}</dd><dt>Started</dt><dd>${fmtAgo(row.started_unix)}</dd></dl>${ME?.is_admin?`<button class="ghost sm" onclick='stopSession(${esc(JSON.stringify(row.stop_id))})'>Stop</button>`:''}</div>`).join('')}`;
+}
+function activityReceiverProcessedHtml(rows,names){
+  if(!rows.length)return '';
+  return `<h2 class="section">Shared processing</h2>${rows.map(row=>`<div class="card"><b>${esc(row.title)}</b><div class="muted">${esc(row.reason)}</div><dl class="specs"><dt>Viewer</dt><dd>${esc(row.viewer)}</dd><dt>Source</dt><dd>${esc(row.source_name)} (${esc(row.source_server_id)})</dd><dt>Receiver node</dt><dd>${activityNodeCell(names,row.receiver_node_id)}</dd></dl>${ME?.is_admin?`<button class="ghost sm" onclick='stopSession(${esc(JSON.stringify(row.stop_id))})'>Stop</button>`:''}</div>`).join('')}`;
+}
+function activityWatchingHtml(deliveries,live,names,sessions,opened,localNode){
   const entries=deliveries.map(de=>({key:`delivery:${de.session_id||de.request_id||[de.node_id,de.item_id,de.started_unix].join(':')}`,title:de.title||'Untitled stream',subtitle:de.user||'Viewer unavailable',de}));
   for(const [index,row] of (live||[]).entries())entries.push({key:`live:${row.session_id||row.id||[row.owner_node_id,row.user,row.channel_number,index].join(':')}`,title:row.programme_title||row.channel_name||'Live television',subtitle:[row.user,row.channel_name].filter(Boolean).join(' · '),live:row});
   if(!entries.length)return '<div class="activity-idle">No viewers reported by the responding nodes.</div>';
   const selected=entries.find(e=>e.key===ACTIVITY_VIEWING_ID)||entries[0];ACTIVITY_VIEWING_ID=selected.key;
   const cards=entries.map(e=>`<button class="activity-viewer ${selected===e?'selected':''}" data-activity-view="${esc(e.key)}" aria-pressed="${selected===e}" onclick='selectActivityViewing(${esc(JSON.stringify(e.key))})'><span class="activity-viewer-mark" aria-hidden="true">▶</span><span><strong>${esc(e.title)}</strong><small>${esc(e.subtitle)}</small></span><span class="activity-viewer-state">${e.live?'Live TV':esc(e.de.method?.replace(/_/g,' ')||'Watching')}</span></button>`).join('');
   const de=selected.de,row=selected.live;
-  const detail=de?`${de.item_id?`<a class="ghost sm" href="#/item/${de.item_id}">Title details</a>`:''}<dl class="specs"><dt>Viewer</dt><dd>${esc(de.user||'Unavailable')}</dd><dt>Serving node</dt><dd>${activityNodeCell(names,de.node_id)}</dd><dt>Started</dt><dd>${fmtAgo(de.started_unix)}</dd></dl>${activityStreamCell(de,sessions[de.session_id],opened)}${ME&&ME.is_admin&&de.session_id?`<button class="ghost sm" onclick='stopSession(${esc(JSON.stringify(de.session_id))})'>Stop playback</button>`:''}`
+  const detail=de?`${de.item_id?`<a class="ghost sm" href="#/item/${de.item_id}">Title details</a>`:''}<dl class="specs"><dt>Viewer</dt><dd>${esc(de.user||'Unavailable')}</dd>${de.source_processed?`<dt>Grant</dt><dd>${esc(de.source_processed.grant)}</dd><dt>Why</dt><dd>${esc(de.source_processed.reason)}</dd>`:''}<dt>Serving node</dt><dd>${activityNodeCell(names,de.node_id||de.source_processed?.node_id)}</dd><dt>Started</dt><dd>${fmtAgo(de.started_unix)}</dd></dl>${activityStreamCell(de,sessions[de.session_id],opened)}${ME&&ME.is_admin&&(de.source_processed?.stop_id||de.session_id&&(!de.node_id||de.node_id===localNode))?`<button class="ghost sm" onclick='stopSession(${esc(JSON.stringify(de.source_processed?.stop_id||de.session_id))})'>Stop playback</button>`:''}`
     :`<dl class="specs"><dt>Viewer</dt><dd>${esc(row.user||'Unavailable')}</dd><dt>Channel</dt><dd>${esc([row.channel_number,row.channel_name].filter(Boolean).join(' · '))}</dd><dt>Serving node</dt><dd>${activityNodeCell(names,row.owner_node_id)}</dd><dt>State</dt><dd>${esc(row.state||'Unavailable')}</dd><dt>Duration</dt><dd>${esc(Math.round((row.age_seconds||0)/60))} minutes</dd></dl><details><summary>Delivery details</summary><p>${esc(row.encoder||'Encoder unavailable')}${row.output_height?` · ${esc(row.output_height)}p`:''}</p></details><a class="ghost sm" href="#/live-tv">Open Live TV</a>`;
   return `<div class="activity-viewing"><div>${cards}</div><aside class="card activity-viewer-detail"><span class="watch-kicker">Watching</span><h2>${esc(selected.title)}</h2>${detail}</aside></div>`;
 }
@@ -871,7 +905,7 @@ function activityNodeStatusText(status){
   return ({unhealthy:"unhealthy",unreachable:"unreachable",timed_out:"timed out",
     refused:"refused the activity request",http_error:"returned an HTTP error",
     unsupported:"does not publish Activity HTTP",
-    invalid_response:"sent an invalid response",unavailable:"directory unavailable"})[status]||"unavailable";
+    invalid_response:"sent an invalid response",local_unavailable:"could not be asked from this server",unavailable:"directory unavailable"})[status]||"unavailable";
 }
 // A node id is stable but names nothing: nobody recognizes a machine from
 // `5deeeebc-…`. The response carries the roster's id -> short-hostname map, so

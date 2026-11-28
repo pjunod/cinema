@@ -1445,6 +1445,10 @@ pub(crate) struct EffectiveSelection {
     pub quality_auto: bool,
     pub height: i64,
     pub audio_track: Option<i64>,
+    /// A split copy presentation carries every soundtrack of its source as an
+    /// alternate on the one attachment: choosing another is not a new recipe.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio_alternates: bool,
     pub subtitle_burn: Option<i64>,
     pub audio_offset_ms: i64,
     pub codec: String,
@@ -1478,6 +1482,19 @@ impl EffectiveSelection {
         effective
     }
 
+    /// Bind `audio_alternates` to the presentation this start actually
+    /// served. A request may negotiate split audio and still be admitted as
+    /// the muxed copy (too many soundtracks, a refused soundtrack); only a
+    /// start whose entry point is its family master delivers alternates.
+    pub(crate) fn started_as(mut self, playlist_url: &str) -> Self {
+        let path = playlist_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(playlist_url);
+        self.audio_alternates &= path.ends_with("/master.m3u8");
+        self
+    }
+
     /// The same view, from the request alone.
     ///
     /// A *candidate* recipe has no `RemoteStartRequest` — that carries the
@@ -1507,6 +1524,8 @@ impl EffectiveSelection {
             quality_auto: request.automatic,
             height: delivered_height,
             audio_track: request.audio_index,
+            audio_alternates: request.split_audio
+                && matches!(request.kind, SessionKind::Copy { .. }),
             subtitle_burn: request.subtitle_burn,
             audio_offset_ms: request.audio_offset_ms,
             codec: codec.to_owned(),
@@ -1839,7 +1858,10 @@ fn decide_preparation_given_client(
     if delivered_grade != candidate_grade {
         cross(PreparationAxis::DynamicRange);
     }
-    if delivered.audio_track != candidate.audio_track
+    // Selecting another alternate of a split copy is served in place on the
+    // same attachment; an offset still changes the soundtracks' bytes.
+    let in_place_audio = delivered.audio_alternates && candidate.audio_alternates;
+    if delivered.audio_track != candidate.audio_track && !in_place_audio
         || delivered.audio_offset_ms != candidate.audio_offset_ms
     {
         cross(PreparationAxis::AudioTrackOrOffset);
@@ -1847,7 +1869,13 @@ fn decide_preparation_given_client(
     if delivered.subtitle_burn != candidate.subtitle_burn {
         cross(PreparationAxis::SubtitleBurn);
     }
-    if delivered.height != candidate.height || delivered.quality_auto != candidate.quality_auto {
+    // A copy is not a rung: copy to copy delivers the same source bytes at
+    // any height or Auto/Original answer, so neither is a recipe change.
+    let copy_to_copy = delivered.codec == "source" && candidate.codec == "source";
+    if !copy_to_copy
+        && (delivered.height != candidate.height
+            || delivered.quality_auto != candidate.quality_auto)
+    {
         cross(PreparationAxis::ResolutionOrBitrate);
     }
 
@@ -3153,6 +3181,7 @@ pub(crate) fn terminal_response_for_test(result: &LocalControlResult) -> Control
             owner_epoch: 1,
         },
         effective_selection: EffectiveSelection {
+            audio_alternates: false,
             candidate_id: None,
             quality_auto: true,
             height: 720,
@@ -15162,6 +15191,35 @@ pub(crate) fn record_processed_upgrade(outcome: &'static str) {
     PROCESSED_UPGRADES[index].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Why a processed upgrade's recovery-memory read was unavailable, by
+/// admission stage (`[before_trial, after_trial]`) and
+/// [`RecoveryUnavailable::index`]. Only `after_trial` refuses an upgrade.
+///
+/// [`RecoveryUnavailable::index`]: crate::http::hls::candidate_recovery::RecoveryUnavailable::index
+static PROCESSED_RECOVERY_UNAVAILABLE: [[AtomicU64;
+    crate::http::hls::candidate_recovery::RecoveryUnavailable::ALL.len()];
+    2] = [const {
+    [const { AtomicU64::new(0) };
+        crate::http::hls::candidate_recovery::RecoveryUnavailable::ALL.len()]
+}; 2];
+const PROCESSED_RECOVERY_STAGES: [&str; 2] = ["before_trial", "after_trial"];
+
+pub(crate) fn record_processed_recovery_unavailable(
+    reason: crate::http::hls::candidate_recovery::RecoveryUnavailable,
+    after_trial: bool,
+) {
+    PROCESSED_RECOVERY_UNAVAILABLE[usize::from(after_trial)][reason.index()]
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn processed_recovery_unavailable_count(
+    reason: crate::http::hls::candidate_recovery::RecoveryUnavailable,
+    after_trial: bool,
+) -> u64 {
+    PROCESSED_RECOVERY_UNAVAILABLE[usize::from(after_trial)][reason.index()].load(Ordering::Relaxed)
+}
+
 pub(crate) fn processed_upgrade_count(outcome: &str) -> u64 {
     PROCESSED_UPGRADE_OUTCOMES
         .iter()
@@ -15246,15 +15304,17 @@ pub(crate) fn prepared_seam_counts(platform: ClientPlatform, processed: bool) ->
 /// and thrown away, or which policy threw them.
 ///
 /// Index order is [`PREPARATION_CANCELLED_REASONS`].
-static PREPARATIONS_CANCELLED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static PREPARATIONS_CANCELLED: [AtomicU64; PREPARATION_CANCELLED_REASONS.len()] =
+    [const { AtomicU64::new(0) }; PREPARATION_CANCELLED_REASONS.len()];
 
 /// The label vocabulary for [`record_preparation_cancelled`], in index order.
 ///
 /// `other` is last and is deliberately not removable: it is what keeps the sum
 /// of this counter equal to the number of settlements, so a reason nobody
 /// mapped shows up as an unexplained teardown instead of vanishing.
-pub(crate) const PREPARATION_CANCELLED_REASONS: [&str; 8] = [
+pub(crate) const PREPARATION_CANCELLED_REASONS: [&str; 9] = [
     "predecessor_superseded",
+    "incumbent_released",
     "incumbent_waiting",
     "foreground_claimed",
     "disabled",
@@ -15273,6 +15333,7 @@ pub(crate) const PREPARATION_CANCELLED_REASONS: [&str; 8] = [
 pub(crate) fn preparation_cancelled_label(reason: &str) -> &'static str {
     match reason {
         "predecessor superseded by a new session" => "predecessor_superseded",
+        "incumbent released before commit" => "incumbent_released",
         "incumbent playback needed prepared capacity" => "incumbent_waiting",
         "foreground playback claimed prepared capacity" => "foreground_claimed",
         "prepared handoff disabled" => "disabled",
@@ -15705,6 +15766,19 @@ pub(crate) fn prometheus() -> String {
             "plurx_playback_preparation_processed_upgrades_total{{outcome=\"{outcome}\"}} {}\n",
             PROCESSED_UPGRADES[index].load(Ordering::Relaxed)
         ));
+    }
+    output.push_str(
+        "# HELP plurx_playback_preparation_processed_recovery_unavailable_total Processed upgrade recovery-memory reads that could not answer, by admission stage and reason; only after_trial refuses.\n\
+         # TYPE plurx_playback_preparation_processed_recovery_unavailable_total counter\n",
+    );
+    for (stage_index, stage) in PROCESSED_RECOVERY_STAGES.iter().enumerate() {
+        for reason in crate::http::hls::candidate_recovery::RecoveryUnavailable::ALL {
+            output.push_str(&format!(
+                "plurx_playback_preparation_processed_recovery_unavailable_total{{stage=\"{stage}\",reason=\"{}\"}} {}\n",
+                reason.label(),
+                PROCESSED_RECOVERY_UNAVAILABLE[stage_index][reason.index()].load(Ordering::Relaxed)
+            ));
+        }
     }
     output.push_str(
         "# HELP plurx_playback_preparation_seams_total Prepared switches as the client reported their seam, by platform, whether the successor was processed, and outcome.\n\

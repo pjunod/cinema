@@ -111,7 +111,7 @@ pub(crate) struct DeveloperReadiness {
 /// turn enforcement on with any of them unmet, and off at any time.
 fn clock_measurement(state: &AppState, enforced: bool) -> DeveloperEnableItem {
     use plurx_core::cluster::clock::{ClusterClockState, CLOCK_OFFSET_REFUSAL_MS};
-    let guard = state.membership.clock_guard();
+    let guard = state.cluster.clock();
     let snapshot = guard.snapshot();
     let would_refuse = guard.check_evidence().err();
     let peers = snapshot.peers.len();
@@ -1071,7 +1071,6 @@ pub(crate) fn create_plan(
 
 /// Facts only: these observations are never consulted by settings updates.
 async fn durable_cluster_work(state: &AppState) -> DeveloperEnableItem {
-    use plurx_core::cluster::coordination::ClusterJobAuthority;
     use plurx_core::store::background_jobs::JobKind;
     use RequirementStatus::{Met, Unavailable, Unknown, Unmet};
     let (queue_status, queue_evidence) = match tokio::time::timeout(
@@ -1091,7 +1090,7 @@ async fn durable_cluster_work(state: &AppState) -> DeveloperEnableItem {
     };
     let capacity_idle = state.transcode.pretranscode_worker_idle();
     let (peer_status, peer_evidence) = match tokio::time::timeout(
-        std::time::Duration::from_secs(3), state.membership.media_peers()
+        std::time::Duration::from_secs(3), state.cluster.media_targets()
     ).await {
         Ok(Ok(peers)) => (Unknown, format!(
             "{} reachable media peers are reported. Reachability does not prove each job's payload version, source access or encoder recipe; workers check those individually.",
@@ -1101,8 +1100,8 @@ async fn durable_cluster_work(state: &AppState) -> DeveloperEnableItem {
     };
     let (role_status, role_evidence) = match tokio::time::timeout(
         std::time::Duration::from_secs(3), async {
-            tokio::join!(state.membership.may_execute_job(JobKind::FragmentIndexBuild),
-                state.membership.may_run_cluster_jobs())
+            tokio::join!(state.cluster.job_allowed(JobKind::FragmentIndexBuild),
+                state.cluster.singleton_jobs_allowed())
         }
     ).await {
         Ok((artifact, catalogue)) => (if artifact { Met } else { Unmet }, format!(
@@ -1125,43 +1124,6 @@ async fn durable_cluster_work(state: &AppState) -> DeveloperEnableItem {
             DeveloperRequirement { id: "durable_peers", title: "Compatible peers", status: peer_status, evidence: peer_evidence },
         ],
     }
-}
-
-/// Two source-I/O resource keys contend when they are the same domain or
-/// either is the whole-source wildcard `source_io` -- the overlap rule of the
-/// claim's `domain_readers_full` term.
-fn source_domains_overlap(a: &str, b: &str) -> bool {
-    a == b
-        || (a.starts_with("source_io")
-            && b.starts_with("source_io")
-            && (a == "source_io" || b == "source_io"))
-}
-
-/// Readers per storage domain as the claim counts them: every distinct
-/// active reader (kind and work id, however many rows it holds) whose key
-/// overlaps the domain, a wildcard reader counting against every domain.
-fn domain_readers(
-    holders: &[plurx_core::store::background_jobs::SourceIoHolder],
-) -> std::collections::BTreeMap<String, usize> {
-    let active = holders
-        .iter()
-        .filter(|holder| holder.active_occupancy)
-        .collect::<Vec<_>>();
-    active
-        .iter()
-        .map(|holder| holder.resource_key.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .map(|domain| {
-            let readers = active
-                .iter()
-                .filter(|holder| source_domains_overlap(&holder.resource_key, &domain))
-                .map(|holder| (holder.kind.as_str(), holder.work_id.as_str()))
-                .collect::<std::collections::BTreeSet<_>>()
-                .len();
-            (domain, readers)
-        })
-        .collect()
 }
 
 /// How many measured switches each platform needs before the processed
@@ -1302,7 +1264,6 @@ async fn processed_dv_upgrade(state: &AppState) -> DeveloperEnableItem {
 /// keeps indexing its own requests, an idle one takes other nodes'. Nothing
 /// to switch; these rows say what this node's indexer may do right now.
 async fn indexing_while_serving(state: &AppState) -> DeveloperEnableItem {
-    use plurx_core::cluster::coordination::ClusterJobAuthority as _;
     use plurx_core::store::background_jobs::JobKind;
     use RequirementStatus::{Met, Unavailable, Unmet};
     let observe = std::time::Duration::from_secs(3);
@@ -1316,27 +1277,59 @@ async fn indexing_while_serving(state: &AppState) -> DeveloperEnableItem {
     )
     .await
     {
-        Ok(Ok(holders)) => {
-            let domains = domain_readers(&holders);
-            let full = domains.values().any(|readers| *readers >= 2);
-            let listed = if domains.is_empty() {
-                "No storage domain has an active source reader".to_owned()
-            } else {
-                domains
-                    .iter()
-                    .take(8)
-                    .map(|(domain, readers)| format!("{domain}: {readers} of 2"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            (
-                if full { Unmet } else { Met },
-                format!(
-                    "{listed}. Each domain admits two source readers; without a live viewer a \
-                     background read takes only a domain no other reader holds"
-                ),
-            )
-        }
+        Ok(Ok(holders)) => match state.applied.settings_snapshot().await {
+            Err(error) => (
+                Unavailable,
+                format!("The settings snapshot could not be read: {error}"),
+            ),
+            Ok(snapshot) => {
+                let settings = snapshot.values;
+                match state.store.list_libraries().await {
+                    Err(error) => (
+                        Unavailable,
+                        format!("The source root inventory could not be read: {error}"),
+                    ),
+                    Ok(libraries) => {
+                        let roots = crate::source_custody::capacity::root_inventory(&libraries);
+                        let capacity = crate::source_custody::capacity::summary(
+                            &settings,
+                            &holders,
+                            [state.node_id.clone()],
+                            &roots,
+                        );
+                        let roots = capacity["roots"].as_array().cloned().unwrap_or_default();
+                        let saturated = !roots.is_empty()
+                            && roots.iter().all(|root| {
+                                root["maintenance"].as_i64().unwrap_or_default()
+                                    >= root["readers"].as_i64().unwrap_or_default()
+                            });
+                        let evidence = if roots.is_empty() {
+                            "No configured library roots have a source-reader cap.".to_owned()
+                        } else {
+                            roots
+                                .iter()
+                                .map(|root| {
+                                    format!(
+                                        "{}: {} of {} maintenance readers, {} live",
+                                        root["library_name"].as_str().unwrap_or("Library"),
+                                        root["maintenance"].as_i64().unwrap_or_default(),
+                                        root["readers"].as_i64().unwrap_or_default(),
+                                        root["live"].as_i64().unwrap_or_default(),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        };
+                        (
+                            if saturated { Unmet } else { Met },
+                            format!(
+                                "Read-only root-capacity advisory: {evidence}. Playback has a separate protected slot; this status does not gate indexing."
+                            ),
+                        )
+                    }
+                }
+            }
+        },
         Ok(Err(error)) => (
             Unavailable,
             format!("The source-reader ledger could not be read: {error}"),
@@ -1349,9 +1342,7 @@ async fn indexing_while_serving(state: &AppState) -> DeveloperEnableItem {
     };
     let (cross_status, cross_evidence) = match tokio::time::timeout(
         observe,
-        state
-            .membership
-            .may_execute_job(JobKind::FragmentIndexBuild),
+        state.cluster.job_allowed(JobKind::FragmentIndexBuild),
     )
     .await
     {
@@ -1428,7 +1419,7 @@ async fn subtitle_cluster_sources(
     } else {
         state.runtime_cache_dir.clone()
     };
-    let peers = state.membership.media_peers().await;
+    let peers = state.cluster.media_targets().await;
     let (peer_status, peer_evidence) = match peers {
         Ok(peers) if peers.iter().any(|peer| peer.reachable) => (
             RequirementStatus::Met,
@@ -2056,17 +2047,17 @@ async fn dolby_vision_refit(
     let on =
         |key: &str| plurx_core::store::stored_switch(settings.get(key).map(String::as_str), false);
     let keys = plurx_core::store::keys::DV_REFIT_PLATFORMS;
-    #[cfg(target_os = "linux")]
-    let helper = match crate::vodencode::dv_runtime::ToolSet::capture().await {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let helper = match crate::dv_tools::ToolSet::capture().await {
         Ok(Some(tools)) => Ok(Some(format!(
             "refit mode {}, decoder {}",
-            crate::vodencode::dv_runtime::REFIT_MODE_VERSION,
+            crate::dv_tools::REFIT_MODE_VERSION,
             tools.decoder_abi()
         ))),
         Ok(None) => Ok(None),
         Err(error) => Err(error),
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let helper: Result<Option<String>, String> = Ok(None);
     let progress = state
         .store
@@ -2766,7 +2757,7 @@ async fn cluster_api_requirement(state: &AppState) -> DeveloperRequirement {
     const ID: &str = "cluster_api_advertised";
     const TITLE: &str = "Authenticated diagnostics are reachable";
 
-    let status = match state.membership.status().await {
+    let status = match state.cluster.membership_status().await {
         Ok(status) => status,
         Err(MembershipError::Unavailable) => {
             return DeveloperRequirement {
@@ -2872,7 +2863,7 @@ async fn cache_revocation_requirement(state: &AppState) -> DeveloperRequirement 
     const ID: &str = "cache_revocation_capability";
     const TITLE: &str = "Every committed node proves cache revocation";
 
-    if !state.membership.is_replicated() {
+    if !state.cluster.role().is_clustered() {
         return DeveloperRequirement {
             id: ID,
             title: TITLE,
@@ -2883,7 +2874,7 @@ async fn cache_revocation_requirement(state: &AppState) -> DeveloperRequirement 
         };
     }
 
-    match state.membership.cache_admin_revocation_ready().await {
+    match state.cluster.revocation_ready().await {
         Ok(true) => DeveloperRequirement {
             id: ID,
             title: TITLE,
@@ -2907,10 +2898,7 @@ async fn cache_revocation_requirement(state: &AppState) -> DeveloperRequirement 
         // on this fleet — where the guard has not activated — was a reading
         // the function never took.
         Ok(false) => {
-            let activated = state
-                .membership
-                .cache_admin_revocation_activated_locally()
-                .await;
+            let activated = state.cluster.revocation_activated().await;
             let evidence = match activated {
                 Ok(false) => "The credential guard has never activated on this cluster \
                               (`cluster_credential_guard_activation` is empty), which closes \
@@ -3227,7 +3215,7 @@ async fn dvr(
     let owner = live_tv.owner_node_id == state.node_id;
     let mut requirements = vec![
         root_writable(state, dvr, owner).await,
-        free_space(dvr, owner),
+        free_space(dvr, owner).await,
     ];
     requirements.push(guide_horizon(state, live_tv).await);
     requirements.push(tuner_reserve(live_tv, dvr));
@@ -3235,7 +3223,7 @@ async fn dvr(
         id: "every_node_mounts_root",
         title: "Every node can read the DVR root",
         status: RequirementStatus::Unobservable,
-        evidence: if state.membership.is_replicated() {
+        evidence: if state.cluster.role().is_clustered() {
             "The owner writes recordings and any node may serve them, so the root has to be a \
              mount every node has. This process can see its own filesystem and no peer's."
                 .to_owned()
@@ -3280,7 +3268,7 @@ async fn root_writable(
         // a hung NFS server would otherwise park a runtime worker for as long
         // as the mount stayed hung — on a *diagnostic* page.
         let root = dvr.root.clone();
-        match tokio::task::spawn_blocking(move || probe_root(&root)).await {
+        match plurx_core::media_io::blocking(move || probe_root(&root)).await {
             Ok(Ok(())) => (
                 RequirementStatus::Met,
                 format!("Created and removed a probe file under `{}`.", dvr.root),
@@ -3324,9 +3312,9 @@ fn probe_root(root: &str) -> std::io::Result<()> {
     std::fs::remove_file(&probe)
 }
 
-fn free_space(dvr: &crate::live_tv::DvrConfig, owner: bool) -> DeveloperRequirement {
+async fn free_space(dvr: &crate::live_tv::DvrConfig, owner: bool) -> DeveloperRequirement {
     let floor = dvr.free_floor_gb.max(0) as u64 * 1_000_000_000;
-    let (status, evidence) = match crate::live_tv::free_space_bytes(&dvr.root) {
+    let (status, evidence) = match crate::live_tv::free_space_bytes(&dvr.root).await {
         Some(free) if free >= floor => (
             RequirementStatus::Met,
             format!(
@@ -3520,7 +3508,7 @@ async fn cinema_sharing(state: &AppState, enabled: bool) -> DeveloperEnableItem 
     // mutating the saved enablement choice.
     state
         .sharing
-        .observe_source_activation_current(state.membership.source_layout_ready().await.ok());
+        .observe_source_activation_current(state.cluster.source_layout_available().await.ok());
     let endpoints = sharing_endpoint_requirement(state.store.sharing_endpoint_manifest().await);
     let status = state.sharing.status();
     DeveloperEnableItem {id:"cinema_sharing",title:"Cinema shared libraries",enabled:Some(enabled),setting:Some("sharing_enabled"),requirements:vec![
@@ -3627,64 +3615,28 @@ async fn display_target_hdr10(
     }
 }
 
-/// Node-local observations only. No enable or recovery path reads this route.
-static SOURCE_RECOVERY_SCAN: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
-
-fn unavailable_source_recovery(node_name: &str, launches: serde_json::Value) -> serde_json::Value {
-    local_source_diagnostics(
-        serde_json::json!({"error": "unavailable", "poisoned": null}),
-        node_name,
-        launches,
-        crate::source_custody::access_roots_fact(),
-    )
-}
-
-/// Process-local readings every answer carries, including an unavailable one.
+/// Node-local launch-verification readings. Advisory: nothing reads this
+/// route to allow or refuse work.
 fn local_source_diagnostics(
-    mut reading: serde_json::Value,
     node_name: &str,
     launches: serde_json::Value,
     roots: serde_json::Value,
 ) -> serde_json::Value {
-    reading["node_name"] = serde_json::json!(node_name);
-    reading["launches"] = launches;
+    let mut reading = serde_json::json!({"node_name": node_name, "launches": launches});
     for key in ["roots_configured", "roots_unconfigured_reason"] {
         reading[key] = roots[key].clone();
     }
     reading
 }
 
-pub async fn source_recovery(
+pub async fn source_launch(
     _admin: AdminUser,
     State(state): State<AppState>,
 ) -> Json<serde_json::Value> {
-    let node_name = state
-        .node_hostname
-        .as_deref()
-        .unwrap_or(&state.node_id)
-        .to_owned();
-    let launches = serde_json::json!(plurx_core::process::source_lifetime::launch_snapshot());
-    let permit = match SOURCE_RECOVERY_SCAN.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return Json(unavailable_source_recovery(&node_name, launches));
-        }
-    };
-    let store = std::sync::Arc::clone(&state.store);
-    let reading = match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        crate::source_custody::recovery_status(&store)
-    })
-    .await
-    {
-        Ok(reading) => reading,
-        Err(_) => return Json(unavailable_source_recovery(&node_name, launches)),
-    };
+    let node_name = state.node_hostname.as_deref().unwrap_or(&state.node_id);
     Json(local_source_diagnostics(
-        reading,
-        &node_name,
-        launches,
+        node_name,
+        serde_json::json!(plurx_core::process::source_lifetime::launch_snapshot()),
         crate::source_custody::access_roots_fact(),
     ))
 }
@@ -3734,70 +3686,20 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_source_recovery_preserves_local_diagnostics_without_a_poison_count() {
-        let launches = serde_json::json!({"total": 3});
-        let response = unavailable_source_recovery("media1", launches.clone());
-        assert_eq!(response["error"], "unavailable");
-        assert!(response["poisoned"].is_null());
-        assert_eq!(response["node_name"], "media1");
-        assert_eq!(response["launches"], launches);
-        assert!(response["roots_configured"].is_boolean());
-    }
-
-    #[test]
-    fn source_recovery_names_unconfigured_roots_and_their_reason() {
+    fn source_launch_names_unconfigured_roots_and_their_reason() {
         let roots = serde_json::json!({
             "roots_configured": false,
             "roots_unconfigured_reason": "reader roots cannot be empty",
         });
-        let response = local_source_diagnostics(
-            serde_json::json!({"supported": true}),
-            "media1",
-            serde_json::json!({"unverified": 2}),
-            roots,
-        );
-        assert_eq!(response["supported"], true);
+        let launches = serde_json::json!({"unverified": 2});
+        let response = local_source_diagnostics("media1", launches.clone(), roots);
+        assert_eq!(response["node_name"], "media1");
+        assert_eq!(response["launches"], launches);
         assert_eq!(response["roots_configured"], false);
         assert_eq!(
             response["roots_unconfigured_reason"],
             "reader roots cannot be empty"
         );
-    }
-
-    /// Review 2 of C1 (S9): the row counts readers the way the claim does --
-    /// a whole-source (`source_io`) reader contends with every domain, and a
-    /// reader holding several rows is one reader.
-    #[test]
-    fn domain_readers_follow_the_claims_overlap_and_distinct_reader_rules() {
-        use plurx_core::store::background_jobs::SourceIoHolder;
-        let holder = |key: &str, work: &str, active: bool| SourceIoHolder {
-            active_occupancy: active,
-            resource_key: key.to_owned(),
-            work_id: work.to_owned(),
-            kind: "analysis_source".to_owned(),
-            priority: "maintenance".to_owned(),
-            started_at_ms: 0,
-            lease_expires_at_ms: 0,
-            phase: None,
-            last_phase_at_ms: None,
-            origin_node_id: None,
-            origin_job_kind: None,
-            origin_job_state: None,
-        };
-        let readers = domain_readers(&[
-            holder("source_io:nas-a", "one", true),
-            holder("source_io:nas-a", "one", true),
-            holder("source_io", "everything", true),
-            holder("source_io:nas-b", "two", true),
-            holder("source_io:nas-b", "paused", false),
-        ]);
-        assert_eq!(readers.get("source_io:nas-a"), Some(&2), "{readers:?}");
-        assert_eq!(readers.get("source_io:nas-b"), Some(&2), "{readers:?}");
-        assert_eq!(readers.get("source_io"), Some(&3), "{readers:?}");
-        assert!(!source_domains_overlap(
-            "source_io:nas-a",
-            "source_io:nas-b"
-        ));
     }
 
     #[test]

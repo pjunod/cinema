@@ -11,6 +11,10 @@ pub(super) struct Recipe {
     pub(super) audio_index: Option<i64>,
     pub(super) aac: bool,
     pub(super) audio_delivery: Option<plurx_core::playback::audio::AudioDelivery>,
+    /// The shared video of a split copy presentation: no audio track at all.
+    /// The audio fields above then describe nothing this rendition carries,
+    /// and `rendition_key` omits them so every soundtrack shares one video.
+    pub(super) audio_excluded: bool,
     pub(super) video: CopyVideoOptions,
     /// Read with the exact pinned curve table when this recipe was resolved.
     /// Status only: `rendition_key` and every media identity omit it.
@@ -56,6 +60,8 @@ impl Recipe {
 /// One attached reader, in plan indexes.
 #[derive(Debug, Clone)]
 pub(super) struct Reader {
+    /// Keeps a replaced attachment distinct even if it uses the same reader ID.
+    pub(super) attachment: Arc<()>,
     /// Exact controlled companion attachment. The source-purpose bridge must
     /// survive quality selection, supersession and later producer generations.
     pub(super) companion_bootstrap: bool,
@@ -71,6 +77,9 @@ pub(super) struct Reader {
     /// A parent authority, cold controlled child or verified retained-output
     /// attachment keeps control identity without producing or an eviction window.
     pub(super) authority_only: bool,
+    /// An alternate soundtrack answers player requests without prefetching
+    /// while another soundtrack is selected by default.
+    pub(super) on_demand_only: bool,
     /// A durable prepared commit has moved playback to another incarnation.
     /// Keep cached bytes and admitted GETs protected while this reader drains,
     /// but do not encode ahead for its obsolete playback anchor.
@@ -106,12 +115,14 @@ impl Reader {
         admission_priority: crate::admission::Priority,
     ) -> Self {
         Self {
+            attachment: Arc::new(()),
             companion_bootstrap: false,
             control_required: false,
             quality_required: false,
             admission_priority,
             nonpreemptive_trial: false,
             authority_only: false,
+            on_demand_only: false,
             draining_after_prepared_commit: false,
             frontier,
             preparation_frontier: None,

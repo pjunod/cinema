@@ -22,7 +22,10 @@ use serde::{Deserialize, Serialize};
 use super::auth::LoginResponse;
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
-use super::internal_activity::{ActivityDelivery, PeerActivityOutcome, SharedPeerActivity};
+use super::internal_activity::{
+    ActivityDelivery, PeerActivityOutcome, ReceiverProcessedRow, SharedPeerActivity,
+    SourceProcessedRow,
+};
 use crate::state::{AppState, IntegrationMetrics, ScanStatus, StoreMetricsCache, StoreMetricsView};
 
 #[derive(Serialize)]
@@ -61,6 +64,18 @@ pub struct ServerInfo {
     pub display_mode_match: bool,
 }
 
+/// Store-free discovery policy, available even while a learner cannot serve identity.
+pub(crate) async fn discovery_eligibility(
+    State(state): State<AppState>,
+) -> impl axum::response::IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(crate::discovery::Eligibility {
+            advertise: crate::discovery::visible(state.cluster.role().standing),
+        }),
+    )
+}
+
 /// GET /api/v1/server — public; drives the client's setup-vs-login decision.
 ///
 /// It stays credential-free in both directions: a client probing an unknown
@@ -88,8 +103,8 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
         node_id: state.node_id.clone(),
         cluster_advertisement: state.cluster_advertisement,
         cluster_enabled: state
-            .membership
-            .cluster_enabled(state.cluster_advertisement),
+            .cluster
+            .deployment_enabled(state.cluster_advertisement),
         uptime_seconds: state.started_at.elapsed().as_secs(),
         setup_required,
         android_app,
@@ -405,7 +420,7 @@ pub async fn system_info(
     let last = requests.last();
     let (by_trigger, notifications) = state.jobs.metrics().snapshot();
     let (hw_in_use, hw_max) = state.transcode.hardware_slots().await;
-    let replication = state.replication.status().await;
+    let replication = state.cluster.replication_status().await;
     let hwaccel_requested = state
         .applied
         .setting(&crate::state::node_hwaccel_key(&state.node_id))
@@ -1058,6 +1073,11 @@ pub struct ClientLog {
     pub reason: Option<String>,
     /// Seconds of decoded video ahead of the playhead at the moment reported.
     pub runway: Option<f64>,
+    /// The playhead (`currentTime`) in seconds at the moment reported.
+    pub position: Option<f64>,
+    /// The media element's buffered ranges, `start-end` in seconds, comma
+    /// separated, at most eight.
+    pub buffered: Option<String>,
     /// Time from click to first frame, in ms (the `ttff` event).
     pub ms: Option<i64>,
     /// hls.js's bandwidth estimate, in kb/s.
@@ -2227,6 +2247,20 @@ fn client_log_line(ev: &ClientLog, suppressed: u64) -> String {
     if let Some(r) = runway.filter(|v| v.is_finite() && *v >= 0.0) {
         line.push_str(&format!(" runway={r:.1}s"));
     }
+    if let Some(position) = ev.position.filter(|v| v.is_finite() && *v >= 0.0) {
+        line.push_str(&format!(" position={position:.2}s"));
+    }
+    // Digits, dots, dashes and commas only: the ranges a media element can
+    // report, never free text from the page.
+    if let Some(buffered) = ev.buffered.as_deref().filter(|ranges| {
+        !ranges.is_empty()
+            && ranges.len() <= 128
+            && ranges
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b','))
+    }) {
+        line.push_str(&format!(" buffered={buffered}"));
+    }
     if let Some(b) = bandwidth.filter(|v| *v > 0) {
         line.push_str(&format!(" bw={b}kbps"));
     }
@@ -2599,6 +2633,13 @@ pub struct SettingsDto {
     /// meets the number.
     pub transcode_max_hw_sessions: i64,
     pub transcode_software_pool_threads: i64,
+    /// Background (maintenance) source readers for each library root; default 2.
+    /// One more reader per root is reserved for live demand.
+    pub source_readers_per_root: i64,
+    /// Per-root overrides keyed by `<library_id>/<uppercase-hex-root-path>`.
+    pub source_readers_root_overrides: std::collections::BTreeMap<String, i64>,
+    /// Explicit aggregate caps per mapped storage domain. An absent domain is unlimited.
+    pub storage_domain_source_readers: std::collections::BTreeMap<String, i64>,
     /// App-managed offline preparation has a separate reservation budget from
     /// the opportunistic playback cache above.
     pub offline_enabled: bool,
@@ -2806,6 +2847,9 @@ async fn settings_dto(
         setting(keys::MAX_HW_SESSIONS),
         crate::admission::DEFAULT_MAX_HW_SESSIONS,
     );
+    let source_readers_per_root = crate::source_custody::capacity::readers_per_root(&settings);
+    let source_readers_root_overrides = crate::source_custody::capacity::root_overrides(&settings);
+    let storage_domain_source_readers = crate::source_custody::capacity::domain_readers(&settings);
     let transcode_software_pool_threads = transcode_stored(
         setting(keys::SW_POOL_THREADS),
         crate::admission::software_budget(),
@@ -3078,6 +3122,9 @@ async fn settings_dto(
         playback_display_mode_match,
         transcode_max_hw_sessions,
         transcode_software_pool_threads,
+        source_readers_per_root,
+        source_readers_root_overrides,
+        storage_domain_source_readers,
         offline_enabled,
         offline_max_gb,
         offline_max_gb_per_user,
@@ -3384,6 +3431,12 @@ pub struct UpdateSettings {
     /// stored rather than what this API would have accepted.
     pub transcode_max_hw_sessions: Option<i64>,
     pub transcode_software_pool_threads: Option<i64>,
+    /// Background source readers per library root, 1-16; default 2.
+    pub source_readers_per_root: Option<i64>,
+    /// Per-root overrides, 1-16; `null` returns the root to the cluster default.
+    pub source_readers_root_overrides: Option<std::collections::BTreeMap<String, Option<i64>>>,
+    /// Explicit aggregate per-domain caps, 1-16; `null` removes the cap.
+    pub storage_domain_source_readers: Option<std::collections::BTreeMap<String, Option<i64>>>,
     pub offline_enabled: Option<bool>,
     pub offline_max_gb: Option<i64>,
     pub offline_max_gb_per_user: Option<i64>,
@@ -3523,6 +3576,9 @@ impl UpdateSettings {
             || self.playback_display_mode_match.is_some()
             || self.transcode_max_hw_sessions.is_some()
             || self.transcode_software_pool_threads.is_some()
+            || self.source_readers_per_root.is_some()
+            || self.source_readers_root_overrides.is_some()
+            || self.storage_domain_source_readers.is_some()
             || self.offline_enabled.is_some()
             || self.offline_max_gb.is_some()
             || self.offline_max_gb_per_user.is_some()
@@ -3960,6 +4016,80 @@ pub async fn update_settings(
                 )));
             }
         }
+    }
+    // Per-root defaults/overrides are the primary capacity controls. Saves
+    // never stop an active reader; lower limits apply as leases finish.
+    let readers_range = crate::source_custody::capacity::READERS_RANGE;
+    let reader_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let mut source_reader_values: Vec<(String, String)> = Vec::new();
+    if let Some(value) = req.source_readers_per_root {
+        if !readers_range.contains(&value) {
+            return Err(ApiError::BadRequest(
+                "source_readers_per_root must be between 1 and 16".into(),
+            ));
+        }
+        source_reader_values.push((
+            keys::JOB_SOURCE_READERS_PER_ROOT.to_owned(),
+            value.to_string(),
+        ));
+    }
+    let needs_root_inventory = req
+        .source_readers_root_overrides
+        .as_ref()
+        .is_some_and(|overrides| overrides.values().any(|value| value.is_some()));
+    let known_root_ids = if needs_root_inventory {
+        Some(
+            crate::source_custody::capacity::root_inventory(&state.store.list_libraries().await?)
+                .into_iter()
+                .map(|root| root.id)
+                .collect::<std::collections::BTreeSet<_>>(),
+        )
+    } else {
+        None
+    };
+    if let Some(overrides) = &req.source_readers_root_overrides {
+        for (id, value) in overrides {
+            let valid_id = crate::source_custody::capacity::valid_root_id(id);
+            let exists = known_root_ids
+                .as_ref()
+                .is_some_and(|known| known.contains(id));
+            if !valid_id
+                || value.is_some_and(|value| !readers_range.contains(&value))
+                || (value.is_some() && !exists)
+            {
+                return Err(ApiError::BadRequest(
+                    "source_readers_root_overrides: ids must be canonical existing roots and values are 1-16 or null".into(),
+                ));
+            }
+            source_reader_values.push((
+                format!("{}{}", keys::JOB_ROOT_SOURCE_READERS_PREFIX, id),
+                value.map(|value| value.to_string()).unwrap_or_default(),
+            ));
+        }
+    }
+    if let Some(overrides) = &req.storage_domain_source_readers {
+        for (id, value) in overrides {
+            if !reader_id(id) || value.is_some_and(|value| !readers_range.contains(&value)) {
+                return Err(ApiError::BadRequest(
+                    "storage_domain_source_readers: ids are 1-64 of [A-Za-z0-9._-] and values are 1-16 or null".into(),
+                ));
+            }
+            source_reader_values.push((
+                format!("{}{}", keys::JOB_DOMAIN_SOURCE_READERS_PREFIX, id),
+                value.map(|value| value.to_string()).unwrap_or_default(),
+            ));
+        }
+    }
+    if source_reader_values.len() > 256 {
+        return Err(ApiError::BadRequest(
+            "at most 256 source reader limits per save".into(),
+        ));
     }
     let stream_readrate = if let Some(raw) = req.stream_readrate.as_deref() {
         let parsed: f64 = raw
@@ -4632,7 +4762,7 @@ pub async fn update_settings(
         // Apply on this node now; every other node picks the replicated value
         // up on its next enforcement look after it applies the save
         // (`clock_offset::follow_stored_enforcement`).
-        state.membership.clock_guard().set_enforced(enabled);
+        state.cluster.clock().set_enforced(enabled);
     }
     if let Some(mode) = &req.sub_mode {
         // Normalize through the parser so only valid modes are stored.
@@ -4727,6 +4857,13 @@ pub async fn update_settings(
             .collect::<Vec<_>>();
         state.store.put_settings(&borrowed).await?;
     }
+    if !source_reader_values.is_empty() {
+        let borrowed = source_reader_values
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        state.store.put_settings(&borrowed).await?;
+    }
     if let Some(on) = req.scan_on_startup {
         state
             .store
@@ -4734,6 +4871,9 @@ pub async fn update_settings(
             .await?;
     }
     if req.auth_token_expiry.is_some() || req.auth_token_idle_days.is_some() {
+        let proof_revocation =
+            super::internal_auth_revocation::ClusterCacheRevocation::begin_token_policy(&state)
+                .await?;
         let mut values: Vec<(&str, String)> = Vec::new();
         if let Some(days) = req.auth_token_idle_days {
             values.push((keys::AUTH_TOKEN_IDLE_DAYS, days.to_string()));
@@ -4766,7 +4906,16 @@ pub async fn update_settings(
             .iter()
             .map(|(key, value)| (*key, value.as_str()))
             .collect::<Vec<_>>();
-        state.store.put_settings(&borrowed).await?;
+        let changed = state
+            .store
+            .put_auth_token_policy(&borrowed, proof_revocation.mutation_claim())
+            .await?;
+        proof_revocation.finish(&state).await?;
+        if !changed {
+            return Err(ApiError::Conflict(
+                "token policy lost its cache-revocation exclusion; retry the request".to_owned(),
+            ));
+        }
     }
     if let Some(on) = req.cinema_remote_invitations {
         // Readiness never rejects or rewrites the administrator's choice.
@@ -4896,7 +5045,7 @@ impl ClusterDelivery {
             title: delivery.title,
             started_unix: delivery.started_unix,
             idle_seconds: delivery.idle_seconds,
-            session_id: None,
+            session_id: delivery.session_id,
             delivered_bytes: delivery.delivered_bytes,
             delivered_bps: delivery.delivered_bps,
             node_id,
@@ -4921,7 +5070,7 @@ pub(super) async fn node_hostnames(state: &AppState, permitted: bool) -> BTreeMa
     if !permitted {
         return BTreeMap::new();
     }
-    match state.membership.node_hostnames().await {
+    match state.cluster.node_names().await {
         Ok(hostnames) => hostnames,
         Err(error) => {
             tracing::warn!(?error, "roster machine names unavailable");
@@ -4934,7 +5083,7 @@ async fn peer_activity(state: &AppState) -> PeerActivityRead {
     // `advertise_host` is the explicit first step toward peer membership.
     // Keeping this guard outside `snapshots()` means the overwhelmingly common
     // SQLite and never-joined paths do not even read the peer directory.
-    if !state.cluster_advertisement || !state.membership.is_replicated() {
+    if !state.cluster_advertisement || !state.cluster.role().is_clustered() {
         return PeerActivityRead::LocalOnly;
     }
     match state.peer_activity.snapshots().await {
@@ -4950,6 +5099,7 @@ fn peer_status(outcome: &PeerActivityOutcome) -> &'static str {
         PeerActivityOutcome::Unhealthy => "unhealthy",
         PeerActivityOutcome::Unsupported => "unsupported",
         PeerActivityOutcome::Unreachable => "unreachable",
+        PeerActivityOutcome::LocalUnavailable => "local_unavailable",
         PeerActivityOutcome::TimedOut => "timed_out",
         PeerActivityOutcome::Refused => "refused",
         PeerActivityOutcome::HttpError => "http_error",
@@ -5029,6 +5179,115 @@ fn clustered_deliveries(
             .then(left.node_id.cmp(&right.node_id))
     });
     out
+}
+
+fn clustered_source_processed(
+    mut local: Vec<SourceProcessedRow>,
+    peers: &PeerActivityRead,
+) -> Vec<SourceProcessedRow> {
+    if let PeerActivityRead::Peers(outcomes) = peers {
+        for (_, outcome) in outcomes.iter() {
+            if let PeerActivityOutcome::Answered(snapshot) = outcome {
+                local.extend(snapshot.source_processed.iter().cloned());
+            }
+        }
+    }
+    local.sort_by(|left, right| {
+        right
+            .started_unix
+            .cmp(&left.started_unix)
+            .then(left.stop_id.cmp(&right.stop_id))
+    });
+    local.truncate(128);
+    local
+}
+
+fn clustered_receiver_processed(
+    mut local: Vec<ReceiverProcessedRow>,
+    peers: &PeerActivityRead,
+) -> Vec<ReceiverProcessedRow> {
+    if let PeerActivityRead::Peers(outcomes) = peers {
+        for (_, outcome) in outcomes.iter() {
+            if let PeerActivityOutcome::Answered(snapshot) = outcome {
+                local.extend(snapshot.receiver_processed.iter().cloned());
+            }
+        }
+    }
+    local.sort_by(|left, right| left.stop_id.cmp(&right.stop_id));
+    local.truncate(128);
+    local
+}
+
+fn receiver_processed_owner<'a>(
+    peers: &'a PeerActivityRead,
+    stop_id: &str,
+) -> Result<Option<&'a str>, ()> {
+    let PeerActivityRead::Peers(outcomes) = peers else {
+        return match peers {
+            PeerActivityRead::LocalOnly => Ok(None),
+            PeerActivityRead::DirectoryUnavailable => Err(()),
+            PeerActivityRead::Peers(_) => unreachable!(),
+        };
+    };
+    let mut owner = None;
+    let mut incomplete = false;
+    for (node_id, outcome) in outcomes.iter() {
+        match outcome {
+            PeerActivityOutcome::Answered(snapshot) => {
+                if snapshot
+                    .receiver_processed
+                    .iter()
+                    .any(|row| row.stop_id == stop_id)
+                    && owner.replace(node_id.as_str()).is_some()
+                {
+                    return Err(());
+                }
+            }
+            _ => incomplete = true,
+        }
+    }
+    if owner.is_none() && incomplete {
+        Err(())
+    } else {
+        Ok(owner)
+    }
+}
+
+/// Resolve one signed Stop target only from an answered, node-checked Activity
+/// snapshot. Silence and duplicate ownership cannot become a guessed address.
+fn source_processed_owner<'a>(
+    peers: &'a PeerActivityRead,
+    stop_id: &str,
+) -> Result<Option<&'a str>, ()> {
+    let PeerActivityRead::Peers(outcomes) = peers else {
+        return match peers {
+            PeerActivityRead::LocalOnly => Ok(None),
+            PeerActivityRead::DirectoryUnavailable => Err(()),
+            PeerActivityRead::Peers(_) => unreachable!(),
+        };
+    };
+    let mut owner = None;
+    let mut incomplete = false;
+    for (node_id, outcome) in outcomes.iter() {
+        match outcome {
+            PeerActivityOutcome::Answered(snapshot) => {
+                if snapshot
+                    .source_processed
+                    .iter()
+                    .any(|row| row.stop_id == stop_id)
+                    && owner.replace(node_id.as_str()).is_some()
+                {
+                    return Err(());
+                }
+            }
+            _ => incomplete = true,
+        }
+    }
+    if owner.is_none() && incomplete {
+        Err(())
+    } else {
+        Ok(owner)
+    }
 }
 
 fn clustered_live_tv(
@@ -5218,7 +5477,7 @@ pub async fn activity(
     _user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Activity>>, ApiError> {
-    if !state.cluster_advertisement || !state.membership.is_replicated() {
+    if !state.cluster_advertisement || !state.cluster.role().is_clustered() {
         return Ok(Json(local_activity(&state).await?));
     }
 
@@ -5649,21 +5908,52 @@ pub async fn activity_detail(
     // The roster's machine names ride in the same wave rather than following
     // it. This page polls every few seconds; a name read that waits for the
     // peer fan-out to finish would add its latency to every poll for nothing.
-    let replicated = state.cluster_advertisement && state.membership.is_replicated();
-    let ((sessions, deliveries), peers, hostnames) = if replicated {
-        let (local, peers, hostnames) = tokio::join!(
-            deliveries(&state),
-            peer_activity(&state),
-            node_hostnames(&state, user.0.is_admin)
-        );
-        (local, peers, hostnames)
-    } else {
-        (
-            deliveries(&state).await,
-            PeerActivityRead::LocalOnly,
-            BTreeMap::new(),
-        )
-    };
+    let replicated = state.cluster_advertisement && state.cluster.role().is_clustered();
+    let ((sessions, deliveries), peers, hostnames, source_processed, receiver_processed) =
+        if replicated {
+            let (local, peers, hostnames, source_processed, receiver_processed) = tokio::join!(
+                deliveries(&state),
+                peer_activity(&state),
+                node_hostnames(&state, user.0.is_admin),
+                async {
+                    if user.0.is_admin {
+                        super::internal_activity::local_source_processed(&state).await
+                    } else {
+                        Vec::new()
+                    }
+                },
+                async {
+                    if user.0.is_admin {
+                        super::internal_activity::local_receiver_processed(&state).await
+                    } else {
+                        Vec::new()
+                    }
+                },
+            );
+            (
+                local,
+                peers,
+                hostnames,
+                source_processed,
+                receiver_processed,
+            )
+        } else {
+            (
+                deliveries(&state).await,
+                PeerActivityRead::LocalOnly,
+                BTreeMap::new(),
+                if user.0.is_admin {
+                    super::internal_activity::local_source_processed(&state).await
+                } else {
+                    Vec::new()
+                },
+                if user.0.is_admin {
+                    super::internal_activity::local_receiver_processed(&state).await
+                } else {
+                    Vec::new()
+                },
+            )
+        };
     // Topology is configuration, not the number of peers answering this read.
     let clustered = replicated;
     let live_tv = clustered_live_tv(state.live_tv.activities(), &peers);
@@ -5762,6 +6052,12 @@ pub async fn activity_detail(
     // This is folded into the existing page read rather than making the web
     // client add a second polling loop beside /activity/detail.
     if user.0.is_admin {
+        response["source_processed"] =
+            serde_json::to_value(clustered_source_processed(source_processed, &peers))
+                .map_err(|error| ApiError::Internal(error.to_string()))?;
+        response["receiver_processed"] =
+            serde_json::to_value(clustered_receiver_processed(receiver_processed, &peers))
+                .map_err(|error| ApiError::Internal(error.to_string()))?;
         response["analysis"] = match super::analysis::activity_summary(&state).await {
             Ok(mut summary) => {
                 summary["progress"] = serde_json::Value::Array(clustered_analysis_progress(
@@ -5813,7 +6109,8 @@ pub async fn activity_detail(
 /// through the pidfd taken at spawn, so a number that has since been reused
 /// by an unrelated process cannot be hit. The child's owner sees an ordinary
 /// exit: a playback producer's session reports it as it reports a crashed
-/// encoder, a background probe records a failed probe.
+/// encoder; an index pass or probe records an interrupted attempt and
+/// retries it within its retry window (`ffmpeg::killed_externally`).
 pub async fn stop_process(
     _admin: AdminUser,
     axum::extract::Path(pid): axum::extract::Path<u32>,
@@ -5885,6 +6182,77 @@ pub async fn stop_session(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if id.starts_with("receiver-s-") {
+        match state
+            .sharing
+            .receiver_starts
+            .stop_processed_activity(std::sync::Arc::new(state.clone()), &id)
+            .await
+        {
+            Ok(true) => return Ok(Json(serde_json::json!({ "ok": true }))),
+            Err(()) => {
+                return Err(ApiError::ServiceUnavailable(
+                    "receiver Source End is still settling".to_owned(),
+                ))
+            }
+            Ok(false) => {}
+        }
+        let peers = peer_activity(&state).await;
+        let owner = receiver_processed_owner(&peers, &id).map_err(|_| {
+            ApiError::ServiceUnavailable(
+                "the receiver owner could not be resolved from current Activity".to_owned(),
+            )
+        })?;
+        let Some(owner) = owner else {
+            return Err(ApiError::NotFound("receiver processed session"));
+        };
+        return match state.peer_activity.stop_processed_on(owner, &id).await {
+            Ok(StatusCode::NO_CONTENT) => Ok(Json(serde_json::json!({ "ok": true }))),
+            Ok(StatusCode::NOT_FOUND) => Err(ApiError::NotFound("receiver processed session")),
+            _ => Err(ApiError::ServiceUnavailable(
+                "receiver Source End is still settling".to_owned(),
+            )),
+        };
+    }
+    if id.starts_with("source-s-") {
+        match state.transcode.stop_source_processed_session(&id).await {
+            Ok(true) => return Ok(Json(serde_json::json!({ "ok": true }))),
+            Err(_) => {
+                return Err(ApiError::ServiceUnavailable(
+                    "Source processed work is still settling".to_owned(),
+                ))
+            }
+            Ok(false) => {}
+        }
+        let peers = peer_activity(&state).await;
+        let owner = source_processed_owner(&peers, &id).map_err(|_| {
+            ApiError::ServiceUnavailable(
+                "the Source owner could not be resolved from current Activity".to_owned(),
+            )
+        })?;
+        if let Some(owner) = owner {
+            let status = state
+                .peer_activity
+                .stop_processed_on(owner, &id)
+                .await
+                .map_err(|_| {
+                    ApiError::ServiceUnavailable(
+                        "the Source node did not confirm the stop".to_owned(),
+                    )
+                })?;
+            return match status {
+                StatusCode::NO_CONTENT => Ok(Json(serde_json::json!({ "ok": true }))),
+                StatusCode::NOT_FOUND => Err(ApiError::NotFound("Source processed session")),
+                StatusCode::SERVICE_UNAVAILABLE => Err(ApiError::ServiceUnavailable(
+                    "Source processed work is still settling".to_owned(),
+                )),
+                _ => Err(ApiError::Internal(
+                    "unexpected Source stop status".to_owned(),
+                )),
+            };
+        }
+        return Err(ApiError::NotFound("Source processed session"));
+    }
     let mut candidates = state.transcode.active_session_ids().await;
     // VOD sessions live in their own registry; without them here the
     // Terminal::AdminStop arm is unreachable from its only intended caller.
@@ -5955,11 +6323,9 @@ pub(crate) struct MetricsState {
     analysis: Arc<crate::state::AnalysisRuntimeMetrics>,
     node_id: String,
     store_metrics: StoreMetricsCache,
-    passive_raft: plurx_core::cluster::migration::status::PassiveRaftMetrics,
-    passive_membership: plurx_core::cluster::membership::PassiveMembershipMetrics,
+    cluster_observations: crate::cluster::Observations,
     blocked_gets: Arc<crate::waitpool::BlockedGetMetrics>,
     live_tv: Arc<crate::live_tv::LiveTvMetrics>,
-    live_tv_peers: Arc<crate::http::live_tv::LiveTvPeerMetrics>,
     backup: Arc<crate::backup::BackupMetrics>,
     plex_census: Arc<super::PlexCensus>,
     start_attempts: Arc<crate::playstart::StartAttempts>,
@@ -5971,7 +6337,7 @@ pub(crate) struct MetricsState {
 impl FromRef<AppState> for MetricsState {
     fn from_ref(state: &AppState) -> Self {
         Self {
-            clock: state.membership.clock_guard(),
+            clock: state.cluster.clock(),
             started_at: state.started_at,
             transcode: state.transcode.metrics_handle(),
             integration: state.jobs.metrics_handle(),
@@ -5979,13 +6345,11 @@ impl FromRef<AppState> for MetricsState {
             analysis: state.jobs.analysis_metrics_handle(),
             node_id: state.node_id.clone(),
             store_metrics: state.store_metrics.clone(),
-            passive_raft: state.replication.metrics_handle(),
-            passive_membership: state.membership.metrics_handle(),
+            cluster_observations: state.cluster.observations(),
             // Taken per request, which `FromRef` is, so it addresses the pool
             // this node is actually serving from.
             blocked_gets: state.transcode.blocked_get_metrics_handle(),
             live_tv: state.live_tv.metrics_handle(),
-            live_tv_peers: state.live_tv_peers.metrics_handle(),
             backup: state.backup.metrics(),
             plex_census: Arc::clone(&state.plex_census),
             start_attempts: Arc::clone(&state.start_attempts),
@@ -5994,6 +6358,37 @@ impl FromRef<AppState> for MetricsState {
             cluster_directory: state.cluster.directory(),
         }
     }
+}
+
+/// Correlatable timing signals, not Raft authority or physical delivery evidence.
+fn render_cluster_timing_metrics(
+    observations: &crate::cluster::Observations,
+    uptime: std::time::Duration,
+) -> String {
+    let append = observations.append_timing();
+    let wake = observations.monitor_wake();
+    let mut out = format!("# HELP plurx_cluster_timing_epoch_info Process-local timing observation epoch.\n# TYPE plurx_cluster_timing_epoch_info gauge\nplurx_cluster_timing_epoch_info{{epoch=\"{:016x}\"}} 1\nplurx_cluster_timing_uptime_seconds {}\nplurx_cluster_append_observation_evictions_total {}\n", append.process_epoch, uptime.as_secs_f64(), append.evictions);
+    for row in append.rows {
+        let labels = format!("group=\"db\",stage=\"{}\",local=\"{}\",remote=\"{}\",source=\"{}\",term=\"{}\",endpoint=\"{:016x}\"", row.stage.label(), row.local_node, row.remote_node, row.source_epoch, row.term, row.endpoint_fingerprint);
+        for (name, value) in [
+            ("samples_total", row.samples as f64),
+            ("heartbeats_total", row.heartbeats as f64),
+            ("errors_total", row.errors as f64),
+            ("gap_samples_total", row.gap_samples as f64),
+            ("gap_seconds_sum", row.gap_sum_seconds),
+            ("gap_seconds_max", row.gap_max_seconds),
+            ("elapsed_seconds_sum", row.elapsed_sum_seconds),
+            ("elapsed_seconds_max", row.elapsed_max_seconds),
+            ("last_sample_age_seconds", row.since_last_seconds),
+        ] {
+            out.push_str(&format!(
+                "plurx_cluster_append_observation_{name}{{{labels}}} {value}\n"
+            ));
+        }
+    }
+    let labels = format!("source=\"{}\"", wake.instance);
+    out.push_str(&format!("plurx_cluster_serving_monitor_wake_samples_total{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_sum{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_max{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_last{{{labels}}} {}\n",wake.samples,wake.total.as_secs_f64(),wake.maximum.as_secs_f64(),wake.last.as_secs_f64()));
+    out
 }
 
 fn render_passive_membership_metrics(
@@ -6215,7 +6610,7 @@ fn render_cluster_directory_metrics(
 /// against. Loaded at scrape time from atomics; no Store read, no timer.
 fn render_applied_view_metrics(
     observation: &plurx_core::store::AppliedViewObservation,
-    wait: &hiqlite::DbReadPoolWait,
+    wait: &crate::cluster::ReadPoolWait,
 ) -> String {
     let mut out = String::from(
         "# HELP plurx_applied_view_reads_total Applied-view reads by view and by what answered: view is this node's own replica (on SQLite, the only copy), authority a quorum read, with the reason the view could not answer.\n\
@@ -6274,13 +6669,10 @@ fn render_applied_view_metrics(
         "# HELP plurx_hiqlite_read_pool_wait_seconds Time a local replicated-store query waited for a read-pool connection before it ran.\n\
          # TYPE plurx_hiqlite_read_pool_wait_seconds histogram\n",
     );
-    for (bound, count) in hiqlite::DB_READ_POOL_WAIT_BOUNDS_NANOS
-        .iter()
-        .zip(wait.cumulative_buckets)
-    {
+    for (bound, count) in wait.buckets {
         out.push_str(&format!(
             "plurx_hiqlite_read_pool_wait_seconds_bucket{{le=\"{}\"}} {count}\n",
-            prometheus_seconds_label(*bound)
+            prometheus_seconds_label(bound)
         ));
     }
     out.push_str(&format!(
@@ -6297,7 +6689,9 @@ fn render_applied_view_metrics(
 /// Hiqlite patch 32: replies the SQLite writer produced after the Raft apply
 /// or teardown that asked for them had stopped waiting. Fixed labels, loaded
 /// from atomics at scrape time.
-fn render_writer_abandoned_replies(rows: &[crate::cluster::WriterAbandonedReply]) -> String {
+fn render_writer_abandoned_replies(
+    rows: impl IntoIterator<Item = crate::cluster::WriterReplyObservation>,
+) -> String {
     let mut out = String::from(
         "# HELP plurx_hiqlite_writer_abandoned_replies_total Replicated-store writer replies whose requester (a cancelled Raft apply, or a teardown) had stopped waiting, by request and by whether the abandoned result was an error. The write itself committed or rolled back as usual; an error's text is in the node log.\n\
          # TYPE plurx_hiqlite_writer_abandoned_replies_total counter\n",
@@ -6413,13 +6807,34 @@ fn render_store_metrics(view: StoreMetricsView) -> String {
         "# HELP plurx_background_resource_reservations Unexpired shared admission reservations.\n\
          # TYPE plurx_background_resource_reservations gauge\n\
          plurx_background_resource_reservations{{resource_class=\"source_io\"}} {}\n\
-         # HELP plurx_background_source_recovery_pending Source owners still holding capacity well after their authority lapsed (the expiry sweep is not running).\n\
+         # HELP plurx_background_source_recovery_pending Source leases still present 180 s after their expiry (the lease sweep is not running).\n\
          # TYPE plurx_background_source_recovery_pending gauge\n\
          plurx_background_source_recovery_pending {}\n\
          # HELP plurx_background_legacy_pending Sealed legacy interests awaiting bounded import.\n\
          # TYPE plurx_background_legacy_pending gauge\n\
          plurx_background_legacy_pending {}\n",
         sample.background_jobs.source_io_reservations, sample.background_jobs.source_recovery_pending, sample.background_jobs.legacy_pending,
+    ));
+    out.push_str(
+        "# HELP plurx_source_leases This node's source leases (readers of original media) by holder kind.\n\
+         # TYPE plurx_source_leases gauge\n",
+    );
+    for (kind, count) in plurx_core::store::background_jobs::SOURCE_LEASE_KINDS
+        .iter()
+        .zip(sample.background_jobs.source_leases)
+    {
+        // Every Store gauge here is this node's (the scrape target names it).
+        out.push_str(&format!("plurx_source_leases{{kind=\"{kind}\"}} {count}\n"));
+    }
+    out.push_str(&format!(
+        "# HELP plurx_source_readers_per_root_default Configured default maintenance readers per source root.\n\
+         # TYPE plurx_source_readers_per_root_default gauge\n\
+         plurx_source_readers_per_root_default {}\n\
+         # HELP plurx_source_lease_schema_version Source lease schema: 2 expanded (v1 objects kept for older binaries), 3 contracted.\n\
+         # TYPE plurx_source_lease_schema_version gauge\n\
+         plurx_source_lease_schema_version {}\n",
+        sample.background_jobs.source_readers_per_root,
+        sample.background_jobs.source_lease_schema_version,
     ));
     let analysis = sample.analysis;
     out.push_str(
@@ -6575,14 +6990,16 @@ pub(crate) async fn metrics(
     let (sessions, active_cache_entries) = state.transcode.snapshot();
     let decode_fact_metrics = state.transcode.decode_facts_prometheus();
     let store_metrics = render_store_metrics(state.store_metrics.snapshot());
-    let raft_metrics = render_passive_raft_metrics(state.passive_raft.snapshot())
+    let raft_metrics = render_passive_raft_metrics(state.cluster_observations.raft())
         + &render_applied_view_metrics(
             &state.applied.observation(),
-            &crate::cluster::read_pool_wait(),
+            &state.cluster_observations.read_pool_wait(),
         )
-        + &render_writer_abandoned_replies(&crate::cluster::writer_abandoned_replies())
-        + &render_cluster_directory_metrics(state.cluster_directory.reads());
-    let membership_metrics = render_passive_membership_metrics(state.passive_membership.snapshot());
+        + &render_writer_abandoned_replies(state.cluster_observations.writer_replies())
+        + &render_cluster_directory_metrics(state.cluster_directory.reads())
+        + &render_cluster_timing_metrics(&state.cluster_observations, state.started_at.elapsed());
+    let membership_metrics =
+        render_passive_membership_metrics(state.cluster_observations.members());
     let process_metrics = format!(
         "# HELP plurx_cache_protected_entries Cache entries protected from housekeeping by active playback.\n\
          # TYPE plurx_cache_protected_entries gauge\n\
@@ -6615,7 +7032,7 @@ pub(crate) async fn metrics(
         crate::subtitle_source::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
     );
     let analysis_runtime_metrics = state.analysis.prometheus(&state.node_id);
-    let live_tv_metrics = state.live_tv.prometheus() + &state.live_tv_peers.prometheus();
+    let live_tv_metrics = state.live_tv.prometheus();
     let backup_metrics = state.backup.prometheus();
     let codec_qualification_metrics = state.transcode.codec_qualification_prometheus();
 
@@ -6639,6 +7056,9 @@ pub(crate) async fn metrics(
          plurx_notify_received_total {notifications}\n"
     ));
     scans.push_str(&plurx_core::scan::prometheus_probe_outcomes());
+    // Reads atomics only. A hung media mount shows here as in-flight calls
+    // pinned while this scrape still answers.
+    scans.push_str(&plurx_core::media_io::prometheus());
 
     let body = format!(
         "# HELP plurx_build_info Build information.\n\

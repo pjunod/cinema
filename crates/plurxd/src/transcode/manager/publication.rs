@@ -1708,6 +1708,9 @@ impl TranscodeManager {
             {
                 return Err(MediaResponsePublicationRejection::StateChanged);
             }
+            if let Some(artifact) = &session.rolling_artifact {
+                return Ok(artifact.segment_window_seconds(segment_index));
+            }
             let window = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 session.segments.lock(),
@@ -1792,10 +1795,48 @@ impl TranscodeManager {
             .ok_or("native splice has no FEL renderer")?;
         if !encoding.preserves_processed_dv()
             || encoding.processed_fel() != Some(true)
-            || !runtime.source.unchanged()
+            || !runtime.source.unchanged().await
         {
             return Ok(false);
         }
+        use plurx_core::transcode::dv_processing::DvSelection;
+        let DvSelection::Selected(plan) = &encoding.dv_processing else {
+            return Err("native splice has no verified processing plan".into());
+        };
+        // The immutable player origin is the ordinary copy contract. Bind
+        // renderer ordinals separately, from the actual child's own pictures
+        // and the renderer's source fence, without moving any media timestamps.
+        let source_frame_base = if session.start_seconds > 0.0 {
+            let witness = split
+                .source_clock
+                .get()
+                .filter(|witness| {
+                    witness.version == runtime.source.object_version()
+                        && witness.attempt == attempt
+                        && witness.absolute_video_index == plan.absolute_source_video_index()
+                        && witness.clock.source_tick() == runtime.source_tick
+                })
+                .ok_or("native splice has no same-source resume clock")?;
+            let binding = witness
+                .clock
+                .bind(
+                    runtime.source_origin,
+                    encoding.grid,
+                    witness.absolute_video_index,
+                    witness.attempt,
+                )
+                .map_err(|error| error.to_string())?;
+            tracing::debug!(
+                target: "plurxd::http::hls",
+                session = %session_log_id(session_id),
+                first_source_frame = binding.first_source_frame,
+                copy_media_origin_us = binding.media_origin_us,
+                "native FEL resume source pictures bound"
+            );
+            binding.first_source_frame
+        } else {
+            0
+        };
         let input = tokio::fs::read(session.dir.join("init.mp4"))
             .await
             .map_err(|err| err.to_string())?;
@@ -1829,7 +1870,7 @@ impl TranscodeManager {
                 || session.control.is_retired()
                 || session.failed.load(Relaxed)
                 || session.control.current_producer_attempt() != attempt
-                || !runtime.source.unchanged()
+                || !runtime.source.unchanged().await
             {
                 return Ok(had_commit);
             }
@@ -1890,7 +1931,6 @@ impl TranscodeManager {
             };
             last_attempted = index;
             let prepared = async {
-                use plurx_core::transcode::dv_processing::DvSelection;
                 let raw = tokio::fs::read(session.dir.join(segment_name(index)))
                     .await
                     .map_err(|err| err.to_string())?;
@@ -1919,11 +1959,10 @@ impl TranscodeManager {
                 {
                     return Err("native splice has no verified ordinary return boundary".into());
                 }
-                segment.first_source_frame = entry.first_source_frame;
+                segment.first_source_frame = source_frame_base
+                    .checked_add(entry.first_source_frame)
+                    .ok_or("native splice source frame overflow")?;
                 let entries = segment.fel_windows(encoding.grid)?;
-                let DvSelection::Selected(plan) = &encoding.dv_processing else {
-                    return Err("native splice has no verified processing plan".into());
-                };
                 let (windows, _) = runtime
                     .render_native_fel_windows(
                         file,
@@ -1977,7 +2016,7 @@ impl TranscodeManager {
                 && !session.replacing_child.load(Acquire)
                 && session.control.current_producer_attempt() == attempt
                 && !session.control.is_retired()
-                && runtime.source.unchanged()
+                && runtime.source.unchanged_in_place()
                 && clock.served.as_ref().is_some_and(|snapshot| {
                     snapshot.producer_attempt == attempt
                         && u64::try_from(snapshot.last_segment).is_ok_and(|last| last < index)
@@ -2009,13 +2048,46 @@ impl TranscodeManager {
         self: &Arc<Self>,
         session_id: &str,
         deadline: Instant,
-    ) -> Option<crate::copyseg::NativeSplitInitIds> {
+    ) -> Option<(crate::copyseg::NativeSplitInitIds, Option<i64>)> {
         let session = self.sessions.lock().await.get(session_id).cloned()?;
-        let split = session.native_split.as_ref()?;
-        if session.publication.lock().await.served.is_none() {
-            self.playlist_with_owner_before(session_id, deadline)
+        let Some(split) = session.native_split.as_ref() else {
+            if matches!(
+                session.kind,
+                SessionKind::Copy {
+                    convert_dolby_vision: true,
+                    ..
+                }
+            ) {
+                tracing::info!(
+                    target: "plurxd::http::hls",
+                    session = %session_log_id(session_id),
+                    file_id = session.file_id,
+                    layout = "muxed",
+                    "native HLS split inventory unavailable"
+                );
+            }
+            return None;
+        };
+        if session.publication.lock().await.served.is_none()
+            && self
+                .playlist_with_owner_before(session_id, deadline)
                 .await
-                .ok()?;
+                .is_err()
+        {
+            // The handler now serves the muxed master. Record that as the
+            // layout, so a prepared or resumed start stops owning FEL
+            // processing and its upgrade can use the successor instead of a
+            // splice that can no longer be selected.
+            let _ = split.choose(None);
+            tracing::info!(
+                target: "plurxd::http::hls",
+                session = %session_log_id(session_id),
+                file_id = session.file_id,
+                layout = "muxed",
+                reason = split.decline_reason().unwrap_or("-"),
+                "selected native HLS layout before the first publication"
+            );
+            return None;
         }
         let published = session.publication.lock().await;
         let range = published
@@ -2030,7 +2102,18 @@ impl TranscodeManager {
                     u64::try_from(snapshot.last_segment).ok()?,
                 ))
             });
-        split.choose(range)
+        let chosen = split.choose(range);
+        tracing::info!(
+            target: "plurxd::http::hls",
+            session = %session_log_id(session_id),
+            file_id = session.file_id,
+            layout = if chosen.is_some() { "split" } else { "muxed" },
+            reason = split.decline_reason().unwrap_or("-"),
+            first_segment = range.map(|(first, _)| first),
+            last_segment = range.map(|(_, last)| last),
+            "selected native HLS layout"
+        );
+        chosen.map(|ids| (ids, split.audio_index()))
     }
 
     pub(crate) async fn native_split_child_playlist(

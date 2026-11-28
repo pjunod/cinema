@@ -91,7 +91,7 @@ pub use crate::transport_status::{
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub use crate::{client::Client, error::Error};
 #[cfg(any(feature = "sqlite", feature = "cache"))]
-pub use config::{NodeConfig, RaftConfig, RateLimitConfig};
+pub use config::{NodeConfig, NodeListeners, RaftConfig, RateLimitConfig};
 #[cfg(feature = "sqlite")]
 pub use query::cust_types::VecText;
 
@@ -234,7 +234,7 @@ mod empty {
     }
 }
 
-pub use start::{StartupListeners, StartupResources};
+pub use start::StartupResources;
 
 /// Start with caller-owned resources and the ordinary membership policy.
 #[cfg(feature = "sqlite")]
@@ -325,3 +325,10 @@ where
 {
     start::start_node_inner::<C>(Box::new(node_config), None, start::StartupPhase::Normal).await
 }
+
+#[cfg(feature = "sqlite")]
+mod append_timing;
+#[cfg(feature = "sqlite")]
+pub use append_timing::{
+    AppendTimingObservation, AppendTimingSnapshot, AppendTimingStage, append_timing_observations,
+};

@@ -335,10 +335,7 @@ pub(super) async fn gc_expired_segments(session: &Session) {
                                 removed = false;
                                 tracing::warn!(
                                     target: "plurxd::transcode",
-                                    %error,
-                                    %child,
-                                    index,
-                                    "split rendition remains in retired scratch"
+                                    %error, %child, index, "split rendition remains in retired scratch"
                                 );
                             }
                         }

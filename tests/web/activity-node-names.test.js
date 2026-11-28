@@ -61,6 +61,8 @@ const BORROWED = [
   "activityStreamDetails",
   "activityStreamCell",
   "activityWatchingHtml",
+  "activitySourceProcessedHtml",
+  "activityReceiverProcessedHtml",
   // Live TV rows are drawn by the same painter and name their owner node
   // through the same roster map, so they are borrowed rather than stubbed.
   "liveTvActivityRows",
@@ -83,7 +85,10 @@ const BORROWED = [
   "activityBlockedScans",
   "activityBlockedScansHtml",
   "activitySourceRecovery",
+  "activitySourceResourceLabel",
   "activitySourceRecoveryHtml",
+  "analysisSourceResourceLabel",
+  "analysisSourceHolders",
   "analysisLiveProgress",
   "restoreDurableFocus",
   "paintActivityBody",
@@ -121,7 +126,7 @@ const painter = new Function(
   "return (function(){" +
     PRELUDE +
     BORROWED.map(shippedSource).join("\n") +
-    "\nreturn {paintActivityBody, main, me:ME, nodeLabel, durable:DURABLE_ACTIVITY, view:ACTIVITY_VIEW, inspect:activityInspectorHtml, snapshot:(d)=>{ACTIVITY_SNAPSHOT=d;}, select:(key)=>{ACTIVITY_VIEWING_ID=key;}};})()",
+    "\nreturn {paintActivityBody, main, me:ME, nodeLabel, analysisHolders:analysisSourceHolders, durable:DURABLE_ACTIVITY, view:ACTIVITY_VIEW, inspect:activityInspectorHtml, snapshot:(d)=>{ACTIVITY_SNAPSHOT=d;}, select:(key)=>{ACTIVITY_VIEWING_ID=key;}};})()",
 )(require("../../crates/plurxd/src/web/live-tv.js"));
 
 const NODE_A = "5deeeebc-8f39-4cb5-8e4a-aa5f912f327f";
@@ -254,11 +259,13 @@ test("authentication refusals and HTTP failures stay distinct in the banner", ()
         { node_id: NODE_A, status: "refused" },
         { node_id: NODE_B, status: "http_error" },
         { node_id: "node-c", status: "unsupported" },
+        { node_id: "node-d", status: "local_unavailable" },
       ],
     }),
   );
   assert.match(html, /Node lab3 · refused the activity request/);
   assert.match(html, /Node node-c · does not publish Activity HTTP/);
+  assert.match(html, /Node node-d · could not be asked from this server/);
   assert.match(html, /Node lab6 · returned an HTTP error/);
   assert.doesNotMatch(html, /Node (lab3|lab6) · unreachable/);
 });
@@ -400,11 +407,14 @@ test("a live FEL reconstruction names its picture, its GPU work and why, beside 
     fel_composed: true,
     live_rendering: true,
   };
-  const html = paint(streaming({ presentation: "vod", vod_observation: { processing } }, { presentation: "vod", node_id: NODE_A }));
+  const detail = streaming({ presentation: "vod", vod_observation: { processing } }, { presentation: "vod", node_id: NODE_A });
+  detail.retained_output_node = NODE_A;
+  const html = paint(detail);
   assert.match(html, /<div class="stream-processing" data-processing="Reconstructed Dolby Vision Profile 8.1"><b>Reconstructed Dolby Vision Profile 8.1<\/b> <span class="sub">· VA-API decode, base and full enhancement layers composed on the GPU, hevc_vaapi Main10 encode, a rewritten 8.1 RPU per frame<\/span>/);
   assert.match(html, /Why: Dolby Vision client playing a Profile 7 FEL title; FEL re-encode is on in Settings → Developer · live rendering · FEL composed/);
   assert.match(html, /<dt>Serving node<\/dt>/);
   assert.match(html, /stopSession\(&quot;75813686-9927-41d0-97e0-18d152f9efa2&quot;\)|stopSession\("75813686-9927-41d0-97e0-18d152f9efa2"\)/);
+  assert.doesNotMatch(paint({ ...detail, retained_output_node: NODE_B }), /stopSession\(/, "ordinary Stop cannot target another node's retained owner");
   assert.doesNotMatch(paint(streaming()), /stream-processing/);
 });
 
@@ -593,15 +603,17 @@ test("expired durable leases do not masquerade as live executions", () => {
   const job={id:"expired",kind:"subtitle_extract",state:"running",owner_node_id:"owner-id",
     priority:0,age_ms:1427*60000,not_before_ms:0,supported:true,
     lease_expires_ms:now-3600000,observed_at_ms:now};
-  Object.assign(painter.durable,{observed:now,rows:[job],detail:{job,waiters:[],
+  Object.assign(painter.durable,{observed:now,rows:[job],counts:[{kind:"subtitle_extract",state:"running",count:6,expired_leases:5}],detail:{job,waiters:[],
     attempts:[{node_id:"owner-id",started_at_ms:job.lease_expires_ms-120000,outcome:null}]}});
   const html=paint(snapshot({node_hostnames:{"owner-id":"<lab6>"}}));
   assert.match(html, /Lease expired · awaiting recovery/);
   assert.match(html, /previous owner/);
+  assert.match(html, /1 running · 5 awaiting recovery/);
+  assert.match(html, /running \(6, 5 expired\)/);
   painter.view.inspector={kind:"job",id:"expired"};painter.view.detailTab="history";
   assert.match(painter.inspect(), /&lt;lab6&gt;<\/b> · lease expired[\s\S]*2 min elapsed/);painter.view.inspector=null;
   assert.doesNotMatch(html, /<lab6>/);
-  Object.assign(painter.durable,{rows:[],detail:null});
+  Object.assign(painter.durable,{rows:[],counts:[],detail:null});
 });
 
 function refreshingQueue(q,api){
@@ -802,19 +814,34 @@ test("Jobs reports independent worker rates and flags overdue scans even when ot
     assert.match(html,/3 manual library jobs have been due/);
     assert.match(html,/href="#\/activity\/jobs\/prior-job">subtitle extract<\/a> · job now succeeded/);
     assert.match(html,/reader on alpha/);
-    assert.ok(html.indexOf("data-activity-source-recovery")<html.indexOf('id="activity-status"'));
+    assert.ok(html.indexOf("data-activity-source-uncollected")<html.indexOf('id="activity-status"'));
     painter.durable.error="observation failed";
     assert.match(paint(d),/Job processing rate unavailable/);
   } finally {Object.assign(painter.durable,prior,{processing:prior.processing});painter.view.tab=tab;}
 });
-test("source custody held well past its lease stays prominent after its job disappears and escapes identities", () => {
+test("source-root lease keys render as library paths in Activity and Analysis", () => {
+  const rootId="1/2F6D6E742F6D6F76696573",key="source_io:root/"+rootId;
+  const roots=[{root_id:rootId,library_name:"Movies",root_path:"/mnt/movies",maintenance:1,readers:2,live:0}];
+  const holder=sourceHolder({resource_key:key,origin_node_id:NODE_A,kind:"library_scan",priority:"maintenance",started_at_ms:Date.now()-3000,counts_against:"root"});
+  const html=paint(snapshot({analysis:sourceObservation([holder],{source_capacity:{roots}})}));
+  assert.match(html,/Movies · \/mnt\/movies/);
+  assert.doesNotMatch(html,/source_io:root\/1\/2F/);
+
+  const analysisHtml=painter.analysisHolders({source_io_holders:[holder],source_capacity:{roots},node_hostnames:{[NODE_A]:"alpha"},now_ms:Date.now()});
+  assert.match(analysisHtml,/Movies · \/mnt\/movies/);
+  assert.doesNotMatch(analysisHtml,/source_io:root\/1\/2F/);
+  const fallback=painter.analysisHolders({source_io_holders:[holder],source_capacity:{roots:[]},now_ms:Date.now()});
+  assert.match(fallback,/Source root/);
+  assert.doesNotMatch(fallback,/source_io:root\/1\/2F/);
+});
+test("a source lease left long past its expiry stays prominent after its job disappears and escapes identities", () => {
   Object.assign(painter.durable,{rows:[],activeJobs:[]});
   const html=paint(snapshot({analysis:sourceObservation([sourceHolder({work_id:'gone-<reader>"',resource_key:'source_io:<disk>'})])}));
-  const banner=html.indexOf("data-activity-source-recovery");
+  const banner=html.indexOf("data-activity-source-uncollected");
   assert.ok(banner>=0 && banner<html.indexOf('id="activity-status"'));
   assert.ok(banner<html.indexOf('id="cluster-workers"'));
-  assert.match(html,/Source capacity held past its lease/);
-  assert.match(html,/lease-expiry sweep normally releases them/);
+  assert.match(html,/Source leases not collected/);
+  assert.match(html,/store sweep normally deletes them within two minutes/);
   assert.doesNotMatch(html,/need recovery|does not prove a physical read/);
   assert.match(html,/gone-&lt;reader&gt;&quot;/);
   assert.match(html,/source_io:&lt;disk&gt;/);
@@ -822,33 +849,36 @@ test("source custody held well past its lease stays prominent after its job disa
   assert.match(html,/href="#\/analysis">Review source readers and analysis/);
   assert.doesNotMatch(html,/<reader>|<disk>|force.unlock/i);
 });
-test("source capacity is flagged only once the expiry sweep is overdue, from observed time and occupancy", () => {
+test("an uncollected lease is flagged only once the sweep is overdue, from observed time", () => {
   const observed=Date.now()-10000;
   for(const holder of [
     sourceHolder({phase:"reading",lease_expires_at_ms:observed+5000}),
-    sourceHolder({active_occupancy:false}),
     // Lapsed but inside the sweep's grace plus a tick: release is on its way.
     sourceHolder({phase:"cleanup_pending",lease_expires_at_ms:observed}),
     sourceHolder({phase:"cleanup_pending",lease_expires_at_ms:observed-179999}),
   ]) {
     const html=paint(snapshot({analysis:sourceObservation([holder],{now_ms:observed})}));
-    assert.doesNotMatch(html,/data-activity-source-recovery|Source capacity unknown/);
+    assert.doesNotMatch(html,/data-activity-source-uncollected|Source capacity unknown/);
   }
   const overdue=paint(snapshot({analysis:sourceObservation([sourceHolder({phase:"reading",lease_expires_at_ms:observed-180000})],{now_ms:observed})}));
-  assert.match(overdue,/data-activity-source-recovery/);
+  assert.match(overdue,/data-activity-source-uncollected/);
+  // A lease past its grace no longer counts, but one still present three
+  // minutes after expiry still shows that the sweep is not running.
+  const uncounted=paint(snapshot({analysis:sourceObservation([sourceHolder({active_occupancy:false,lease_expires_at_ms:observed-180000})],{now_ms:observed})}));
+  assert.match(uncounted,/data-activity-source-uncollected/);
 });
 test("missing unavailable or stale reader observations leave source capacity unknown", () => {
   for(const analysis of [undefined,{available:false},sourceObservation([],{now_ms:Date.now()-60000}),sourceObservation([],{now_ms:Date.now()+60000}),sourceObservation([],{source_io_holders:undefined})]) {
     const html=paint(snapshot({analysis}));
     assert.match(html,/Source capacity unknown/);
-    assert.doesNotMatch(html,/data-activity-source-recovery|No shared source readers/);
+    assert.doesNotMatch(html,/data-activity-source-uncollected|No shared source readers/);
   }
 });
 test("source recovery details stay administrator-only", () => {
   painter.me.is_admin=false;
   try {
     const html=paint(snapshot({analysis:sourceObservation([sourceHolder({work_id:"private-source-owner"})])}));
-    assert.doesNotMatch(html,/data-activity-source-recovery|data-activity-source-capacity|private-source-owner/);
+    assert.doesNotMatch(html,/data-activity-source-uncollected|data-activity-source-capacity|private-source-owner/);
   } finally {painter.me.is_admin=true;}
 });
 test("queued library work explains global source recovery without guessing domain ownership", () => {
@@ -858,7 +888,7 @@ test("queued library work explains global source recovery without guessing domai
     for(const kind of ["library_scan","metadata_refresh"]) {
       job.kind=kind;
       const html=paint(snapshot({analysis:sourceObservation([sourceHolder()])}));
-      assert.match(html,/durable-reason[^>]*>Shared source capacity is still held by an owner whose lease lapsed long ago/);
+      assert.match(html,/durable-reason[^>]*>A source lease that expired long ago has not been collected/);
     }
     for(const holder of [sourceHolder({resource_key:"source_io:other-library"}),sourceHolder({phase:"reading",lease_expires_at_ms:Date.now()+60000})]) {
       const html=paint(snapshot({analysis:sourceObservation([holder])}));

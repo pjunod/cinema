@@ -135,14 +135,7 @@ pub type LandingClock = Box<
         > + Send,
 >;
 
-/// A [`LandingClock`]'s answer: the landing keyframe's time counted from the
-/// film's first video keyframe — the index's own zero — and one frame's
-/// duration, the most the two clocks may disagree by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LandingTime {
-    pub ticks: u64,
-    pub frame_ticks: u64,
-}
+pub use plurx_core::segplan::LandingTime;
 
 /// Why the landing time did not place an ambiguous landing.
 #[derive(Debug, Clone)]
@@ -188,6 +181,7 @@ pub struct Generation {
     /// Encoded AAC begins before video so its transform/overlap state is
     /// warm at the cut. Its origin is a film-global 1024-sample boundary.
     pub encoded_audio_anchor: Option<u64>,
+    pub source_audio: Option<plurx_core::transcode::VodSourceAudio>,
     /// Frozen output cadence; copy generations have no encoded grid.
     pub encoded_frame_ticks: Option<u32>,
     /// Explicit reconstructed video phase on the encoder's AAC-preroll
@@ -484,16 +478,19 @@ impl<S: Sink> GenerationRun<'_, S> {
                         .iter()
                         .all(|entry| entry.kind == PlanEntryKind::AudioTail)
                 {
-                    if self.generation.encoded_audio_anchor.is_none() {
+                    if self.generation.encoded_audio_anchor.is_none()
+                        && self.generation.source_audio.is_none()
+                    {
                         return Err(landing_failed(
-                            "shared AAC generation has no film-clock anchor".into(),
+                            "soundtrack generation has no film-clock anchor".into(),
                         ));
                     }
                     self.audio_segmenter = Some(
-                        plurx_core::fmp4::PlannedAudioSegmenter::new(
+                        plurx_core::fmp4::PlannedAudioSegmenter::with_source_copy(
                             served.clone(),
                             self.generation.plan.clone(),
                             self.generation.start_entry,
+                            self.generation.source_audio.clone(),
                         )
                         .map_err(|error| landing_failed(error.to_string()))?,
                     );
@@ -545,8 +542,8 @@ impl<S: Sink> GenerationRun<'_, S> {
             if fragment.tracks.is_empty() {
                 return Ok(());
             }
-            // place_encoded_audio uses the same relative origin as muxed VOD;
-            // the independent soundtrack cutter requires absolute film ticks.
+            // The producer clock starts at this interval's origin. The
+            // independent soundtrack cutter requires absolute film ticks.
             let origin = self
                 .generation
                 .plan
@@ -557,7 +554,7 @@ impl<S: Sink> GenerationRun<'_, S> {
                 track.base_decode_time = track
                     .base_decode_time
                     .checked_add(origin)
-                    .ok_or_else(|| landing_failed("shared AAC film clock overflow".into()))?;
+                    .ok_or_else(|| landing_failed("soundtrack film clock overflow".into()))?;
             }
             let published = segmenter
                 .push(fragment)
@@ -876,9 +873,7 @@ impl<S: Sink> GenerationRun<'_, S> {
                     let presentation = i128::from(index.rows[row].dts)
                         + i128::from(proofs[row].first_cto())
                         - first_presentation;
-                    let off = presentation.abs_diff(i128::from(time.ticks));
-                    off < u128::from(time.frame_ticks.max(1))
-                        && off * 2 < u128::from(index.rows[row].duration.max(1))
+                    time.admits(time.offset_from(presentation), index.rows[row].duration)
                 }
                 None => row == 0,
             })
@@ -983,14 +978,8 @@ impl<S: Sink> GenerationRun<'_, S> {
                     {
                         let clock = self.landing_clock.take().expect("checked by the guard");
                         let placed = match clock().await {
-                            Ok(time) => match_landing_at(
-                                index,
-                                &self.observed,
-                                target,
-                                time.ticks,
-                                time.frame_ticks,
-                            )
-                            .map_err(|error| TimeRefusal::Disagrees(error.to_string())),
+                            Ok(time) => match_landing_at(index, &self.observed, target, time)
+                                .map_err(|error| TimeRefusal::Disagrees(error.to_string())),
                             Err(why) => Err(TimeRefusal::Unmeasured(why)),
                         };
                         match placed {
@@ -1386,6 +1375,7 @@ mod tests {
             landing_clock: None,
             encoded_frame_ticks: Some(1),
             encoded_audio_anchor: Some(0),
+            source_audio: None,
             encoded_video_origin: Some(48),
             identity,
             start_entry: 1,
@@ -1526,6 +1516,7 @@ mod tests {
             landing_clock: None,
             encoded_frame_ticks: Some(1001),
             encoded_audio_anchor: None,
+            source_audio: None,
             encoded_video_origin: Some(48048),
             identity: InitIdentity::establish(&init, Default::default())
                 .expect("authored identity"),
@@ -1896,10 +1887,7 @@ mod tests {
         let mut generation = generation(&film, start_entry);
         generation.convert_dolby_vision = true;
         generation.dv_refit = Some(table);
-        generation.landing_clock = clock(Ok(LandingTime {
-            ticks: near_second,
-            frame_ticks: step * 2,
-        }));
+        generation.landing_clock = clock(Ok(LandingTime::from_ticks(near_second, step * 2)));
         let sink = MemSink::default();
         let outcome = run(&film.feed[..], generation, &sink, "fitted-candidates").await;
         assert!(matches!(outcome, Outcome::Ran { .. }), "{outcome:?}");
@@ -1924,6 +1912,7 @@ mod tests {
             (0..4)
                 .map(|at| plurx_core::segplan::IndexRow {
                     dts: at * 100,
+                    first_cto: None,
                     duration: 100,
                     bytes: 1,
                     video_bytes: 1,
@@ -2240,6 +2229,7 @@ mod tests {
             index: Some(film.index.clone()),
             landing_clock: None,
             encoded_audio_anchor: None,
+            source_audio: None,
             encoded_frame_ticks: None,
             encoded_video_origin: None,
             identity: film.identity.clone(),
@@ -2729,6 +2719,7 @@ mod tests {
             index: Some(film.index.clone()),
             landing_clock: None,
             encoded_audio_anchor: None,
+            source_audio: None,
             encoded_frame_ticks: None,
             encoded_video_origin: None,
             identity,
@@ -2993,10 +2984,7 @@ mod tests {
     /// A time between two fragment starts: it names no row.
     fn off_index(film: &Film) -> LandingTime {
         let row = &film.index.rows[1];
-        LandingTime {
-            ticks: row.dts + row.duration / 2,
-            frame_ticks: 1,
-        }
+        LandingTime::from_ticks(row.dts + row.duration / 2, 1)
     }
 
     /// Review of F1: the first ambiguity went straight to the landing time,

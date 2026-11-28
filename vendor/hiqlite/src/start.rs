@@ -108,60 +108,12 @@ impl Drop for StartupTaskOwner {
 /// Non-serialized resources whose ownership must survive cancelled startup.
 #[derive(Default)]
 pub struct StartupResources {
-    listeners: Option<StartupListeners>,
     keepalive: crate::startup_cleanup::Keepalive,
 }
 
 impl StartupResources {
-    pub fn new(
-        listeners: Option<StartupListeners>,
-        keepalive: Option<Arc<dyn Send + Sync>>,
-    ) -> Self {
-        Self {
-            listeners,
-            keepalive,
-        }
-    }
-}
-
-/// A move-only reservation of this node's Raft and API listening sockets.
-/// Addresses are resolved by the caller before startup; no advertised port may be zero.
-#[derive(Debug)]
-pub struct StartupListeners {
-    raft: StdTcpListener,
-    api: StdTcpListener,
-}
-
-impl StartupListeners {
-    pub fn new(raft: StdTcpListener, api: StdTcpListener) -> Self {
-        Self { raft, api }
-    }
-
-    pub fn local_addrs(&self) -> std::io::Result<(std::net::SocketAddr, std::net::SocketAddr)> {
-        Ok((self.raft.local_addr()?, self.api.local_addr()?))
-    }
-
-    pub fn validate(
-        &self,
-        raft: std::net::SocketAddr,
-        api: std::net::SocketAddr,
-    ) -> Result<(), Error> {
-        let actual = self.local_addrs()?;
-        if raft.port() == 0 || api.port() == 0 || raft == api || actual != (raft, api) {
-            return Err(Error::Connect(format!(
-                "owned listeners {:?} do not match configured Raft {raft} and API {api}",
-                actual
-            )));
-        }
-        Ok(())
-    }
-
-    fn into_std(self) -> Result<(StdTcpListener, StdTcpListener), Error> {
-        let raft = self.raft;
-        let api = self.api;
-        raft.set_nonblocking(true)?;
-        api.set_nonblocking(true)?;
-        Ok((raft, api))
+    pub fn new(keepalive: Option<Arc<dyn Send + Sync>>) -> Self {
+        Self { keepalive }
     }
 }
 
@@ -193,12 +145,8 @@ pub(crate) async fn start_node_inner_with_resources<C>(
 where
     C: Debug + CacheVariants,
 {
-    let StartupResources {
-        listeners,
-        keepalive,
-    } = resources;
-    let owned_startup =
-        phase == StartupPhase::ClockObservation || listeners.is_some() || keepalive.is_some();
+    let StartupResources { keepalive } = resources;
+    let owned_startup = phase == StartupPhase::ClockObservation || keepalive.is_some();
     let mut startup_storage = crate::startup_cleanup::StartupStorageOwner::new(owned_startup);
     startup_storage.retain(keepalive.clone());
     // Locals drop in reverse declaration order: stop admitting network work
@@ -251,14 +199,15 @@ where
         (api_addr, addr_raft)
     };
 
-    if let Some(listeners) = &listeners {
-        let address = |value: &str| {
-            value.parse::<std::net::SocketAddr>().map_err(|error| {
-                Error::Connect(format!("invalid owned-listener address {value}: {error}"))
-            })
-        };
-        listeners.validate(address(&rpc_addr)?, address(&api_addr)?)?;
-    }
+    // Check caller-owned sockets before storage startup. The same descriptors
+    // remain reserved until the listener tasks take ownership.
+    let listeners = match node_config.listeners.take() {
+        Some(owned) => Some((
+            adopt_listener(owned.raft, &rpc_addr, "Raft")?,
+            adopt_listener(owned.api, &api_addr, "API")?,
+        )),
+        None => None,
+    };
 
     #[cfg(any(feature = "s3", feature = "dashboard"))]
     node_config.init_enc_keys();
@@ -319,7 +268,7 @@ where
     // both listeners; otherwise a late bind failure can be hidden in a spawned
     // task while callers publish the node as ready.
     let (listener_raft, listener_api) = match listeners {
-        Some(listeners) => listeners.into_std()?,
+        Some(listeners) => listeners,
         None => (
             bind_listener(&rpc_addr, "Raft")?,
             bind_listener(&api_addr, "API")?,
@@ -332,6 +281,8 @@ where
     let (tx_client_control, rx_client_control) = flume::bounded(1);
 
     let state = Arc::new(AppState {
+        #[cfg(feature = "sqlite")]
+        append_timing_epoch: crate::append_timing::new_source_epoch(),
         app_start: Utc::now(),
         is_shutting_down: AtomicBool::new(false),
         #[cfg(feature = "backup")]
@@ -646,6 +597,34 @@ fn bind_listener(addr: &str, role: &str) -> Result<StdTcpListener, Error> {
     Ok(listener)
 }
 
+/// Serve on a listener the caller bound, but only if it is bound to the very
+/// address this node would otherwise bind; a different socket would serve a
+/// port the roster does not advertise.
+fn adopt_listener(
+    listener: StdTcpListener,
+    addr: &str,
+    role: &str,
+) -> Result<StdTcpListener, Error> {
+    let owned = listener
+        .local_addr()
+        .map_err(|error| Error::Connect(format!("read owned {role} listener address: {error}")))?;
+    let expected = std::net::ToSocketAddrs::to_socket_addrs(addr)
+        .map_err(|error| Error::Connect(format!("resolve {role} listen address {addr}: {error}")))?
+        .any(|address| address == owned);
+    if !expected {
+        return Err(Error::Config(
+            format!(
+                "owned {role} listener {owned} is not bound to the {role} listen address {addr}"
+            )
+            .into(),
+        ));
+    }
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| Error::Connect(format!("configure {role} listener {addr}: {error}")))?;
+    Ok(listener)
+}
+
 /// The port will be split off from the `node_addr`
 fn build_listen_addr(listen_addr: &str, node_addr: &str, tls: bool) -> String {
     let port = if let Some((_, port)) = node_addr.split_once(':') {
@@ -719,5 +698,39 @@ mod nodelay_tests {
             accepted.get_ref().0.nodelay().expect("read TCP_NODELAY"),
             "the TLS acceptor the Raft and API listeners use must disable Nagle"
         );
+    }
+}
+
+#[cfg(test)]
+mod owned_listener_tests {
+    use super::*;
+
+    #[test]
+    fn an_owned_listener_is_served_without_binding_its_address_again() {
+        let owned = StdTcpListener::bind("127.0.0.1:0").expect("caller-owned listener");
+        let address = owned.local_addr().expect("owned address").to_string();
+        let adopted = adopt_listener(owned, &address, "Raft").expect("adopt the owned listener");
+        assert_eq!(
+            adopted.local_addr().expect("adopted address").to_string(),
+            address
+        );
+        assert_eq!(
+            adopted.accept().expect_err("no pending connection").kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the adopted listener is configured like a bound one"
+        );
+        assert!(
+            bind_listener(&address, "Raft").is_err(),
+            "the caller's socket still owns the port; nothing was rebound"
+        );
+    }
+
+    #[test]
+    fn an_owned_listener_on_another_address_is_refused() {
+        let owned = StdTcpListener::bind("127.0.0.1:0").expect("caller-owned listener");
+        let other = StdTcpListener::bind("127.0.0.1:0").expect("another listener");
+        let address = other.local_addr().expect("other address").to_string();
+        let error = adopt_listener(owned, &address, "API").expect_err("wrong address");
+        assert!(matches!(error, Error::Config(_)), "{error}");
     }
 }

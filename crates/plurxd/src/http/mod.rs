@@ -11,6 +11,7 @@ pub(crate) mod annotations;
 mod auth;
 pub(crate) mod background_jobs;
 pub(crate) mod curation;
+pub(crate) mod playback_devices;
 mod preparation;
 pub(crate) use auth::{LoginThrottle, PasswordCapacity};
 mod browse;
@@ -32,6 +33,7 @@ pub(crate) mod playback_handoffs;
 pub(crate) use extract::CacheOnlyAdminProofCache;
 pub(crate) mod activity_starts;
 pub(crate) mod hls;
+mod hls_request_metrics;
 mod https_admin;
 pub(crate) mod images;
 pub(crate) mod index_coverage;
@@ -395,6 +397,8 @@ fn http_route_group(path: &str) -> usize {
         // attributed here rather than opening a group of their own.
         | "/api/v1/me/devices"
         | "/api/v1/me/devices/{prefix}"
+        // The same sign-ins, with the capabilities each last reported.
+        | "/api/v1/playback/devices"
         | "/api/v1/users/{id}/devices"
         | "/api/v1/users/{id}/devices/{prefix}"
         | "/api/v1/keys"
@@ -551,6 +555,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/items/{id}/scrobble"
         | "/api/v1/items/{id}/unscrobble"
         | "/api/v1/files/{id}/decision"
+        | "/api/v1/files/{id}/hls/startup-decision"
         | "/api/v1/files/{id}/subtitle-translation"
         | "/api/v1/subtitle-translation/operations/{id}"
         | "/api/v1/subtitle-translation/operations/{id}/demands/{demand}"
@@ -590,6 +595,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/files/{id}/hls/continuous-sessions"
         | "/api/v1/files/{id}/hls/continuous-candidates"
         | "/api/v1/files/{id}/hls/start"
+        | "/api/v1/files/{id}/hls/prepare-startup"
         | "/api/v1/offline/packages/{id}"
         | "/api/v1/offline/packages/{id}/lease"
         | "/api/v1/offline/packages/{id}/complete"
@@ -641,6 +647,7 @@ fn http_route_group(path: &str) -> usize {
         "/"
         | "/api/v1/server"
         | "/api/v1/server/node"
+        | crate::discovery::PATH
         | "/api/v1/settings"
         | "/api/v1/subtitle-transcription"
         | "/api/v1/subtitle-translation"
@@ -660,7 +667,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/subtitle-provider"
         | "/api/v1/developer/readiness"
         | "/api/v1/developer/dv-refit/spool"
-        | "/api/v1/developer/source-recovery"
+        | "/api/v1/developer/source-launch"
         | "/api/v1/developer/macos-video-processing/reprobe"
         | "/api/v1/system/video-processing/reprobe"
         | "/api/v1/scan"
@@ -747,6 +754,7 @@ fn http_route_group(path: &str) -> usize {
         | "/internal/media/subtitle-source/{file_id}/{ordinal}/{format}" => 7,
         crate::diagnostics::PEER_PATH
         | internal_activity::PATH
+        | internal_activity::SOURCE_STOP_PATH
         | activity_starts::PEER_PATH
         | internal_clock::PATH
         | cluster_operations::INTERNAL_PATH
@@ -810,11 +818,11 @@ async fn http_store_attribution(
         .extensions()
         .get::<MatchedPath>()
         .map_or(8, |path| http_route_group(path.as_str()));
-    let raft = state.replication.metrics_handle().snapshot();
+    let raft = state.cluster.observations().raft();
     let role = http_node_role(
         raft.local_source,
         raft.watermark_source,
-        state.membership.local_serving_role().await.map_err(|_| ()),
+        state.cluster.admission_role().await.map_err(|_| ()),
     );
     let counts = plurx_core::store::HttpStoreOperationCounts::default();
     // The by-method split is folded when the last holder of these counts is
@@ -1267,6 +1275,8 @@ impl HttpRequestMetrics {
 
 static HTTP_REQUEST_METRICS: LazyLock<HttpRequestMetrics> =
     LazyLock::new(HttpRequestMetrics::default);
+static HLS_REQUEST_METRICS: hls_request_metrics::HlsRequestMetrics =
+    hls_request_metrics::HlsRequestMetrics::new();
 
 /// At most one 5xx access line per route group per second, carrying how many
 /// it swallowed since the last one.
@@ -1362,6 +1372,9 @@ struct MeasuredBody {
     /// Data bytes this body has yielded to the connection so far.
     delivered: u64,
     recorded: bool,
+    /// The HLS object class this response serves, when it serves one; its
+    /// delivered bytes are also credited there.
+    hls_object: Option<usize>,
 }
 
 impl MeasuredBody {
@@ -1379,7 +1392,13 @@ impl MeasuredBody {
             declared,
             delivered: 0,
             recorded: false,
+            hls_object: None,
         }
+    }
+
+    fn with_hls_object(mut self, hls_object: Option<usize>) -> Self {
+        self.hls_object = hls_object;
+        self
     }
 
     /// Whether everything this body promised has been handed over: it is at
@@ -1398,6 +1417,9 @@ impl MeasuredBody {
         self.recorded = true;
         self.metrics
             .record_body(self.group, self.started_at.elapsed(), complete);
+        if let Some(object) = self.hls_object {
+            HLS_REQUEST_METRICS.record_bytes(object, self.delivered);
+        }
     }
 }
 
@@ -1505,6 +1527,11 @@ async fn measure_http_request(
         .map_or(HTTP_ROUTE_GROUPS.len() - 1, |path| {
             http_route_group(path.as_str())
         });
+    // Classified from the template plus fixed-vocabulary path values only;
+    // see `hls_request_metrics::classify`, which also counts GETs only.
+    let hls_object = request.extensions().get::<MatchedPath>().and_then(|path| {
+        hls_request_metrics::classify(request.method(), path.as_str(), request.uri().path())
+    });
     let method = http_method_index(request.method());
     let head_request = request.method() == Method::HEAD;
     let target = safe_trace_target(request.uri());
@@ -1518,6 +1545,9 @@ async fn measure_http_request(
     let response = next.run(request).await;
     let status = response.status();
     metrics.record_request(group, method, http_status_class_index(status));
+    if let Some(object) = hls_object {
+        HLS_REQUEST_METRICS.record_request(object, status);
+    }
     if status.is_server_error() {
         // Only 5xx, and at most one line per route group per second.
         // `logbuf::LogBuffer` is a bounded ring and it is the only log the
@@ -1540,11 +1570,15 @@ async fn measure_http_request(
         }
     }
     let declared = declared_body_length(head_request, status, &response);
-    response.map(|body| axum::body::Body::new(MeasuredBody::new(metrics, group, body, declared)))
+    response.map(|body| {
+        axum::body::Body::new(
+            MeasuredBody::new(metrics, group, body, declared).with_hls_object(hls_object),
+        )
+    })
 }
 
 pub(crate) fn prometheus_http_request_metrics() -> String {
-    HTTP_REQUEST_METRICS.render()
+    HTTP_REQUEST_METRICS.render() + &HLS_REQUEST_METRICS.render()
 }
 
 // ---------------------------------------------------------------------------
@@ -1687,6 +1721,7 @@ pub fn router(state: AppState) -> Router {
         .merge(shared_library::viewer_router(state.clone()))
         .merge(shared_playback::viewer_router(state.clone()))
         .route("/server", get(system::server_info))
+        .route("/server/discovery", get(system::discovery_eligibility))
         .route("/server/node", get(system::server_node))
         .nest("/delegation", delegation::router())
         .route("/me", get(auth::me))
@@ -1708,10 +1743,7 @@ pub fn router(state: AppState) -> Router {
             "/developer/dv-refit/spool",
             get(developer::refit_spool).delete(developer::clear_refit_spool),
         )
-        .route(
-            "/developer/source-recovery",
-            get(developer::source_recovery),
-        )
+        .route("/developer/source-launch", get(developer::source_launch))
         .route(
             "/developer/macos-video-processing/reprobe",
             post(developer::reprobe_macos_video),
@@ -1955,6 +1987,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/auth/logout", post(auth::logout))
         .route("/me/devices", get(users::list_my_devices))
+        .route("/playback/devices", get(playback_devices::list))
         .route("/me/devices/{prefix}", delete(users::revoke_my_device))
         .route("/users/{id}/devices", get(users::list_user_devices))
         .route(
@@ -2322,6 +2355,14 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
+            "/files/{id}/hls/prepare-startup",
+            post(hls::prepare_startup).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/files/{id}/hls/startup-decision",
+            post(stream::startup_decision_post).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/files/{id}/hls/continuous-candidates",
             post(hls::continuous_candidates).layer(DefaultBodyLimit::max(64 * 1024)),
         )
@@ -2498,6 +2539,10 @@ pub fn router(state: AppState) -> Router {
     let public_media = Router::new()
         .route("/download/plurx-android.apk", get(web::download_android))
         .route(internal_activity::PATH, get(internal_activity::snapshot))
+        .route(
+            internal_activity::SOURCE_STOP_PATH,
+            post(internal_activity::stop_source_processed).layer(DefaultBodyLimit::max(256)),
+        )
         .route(
             activity_starts::PEER_PATH,
             post(activity_starts::peer).layer(DefaultBodyLimit::max(1_024)),
@@ -2717,6 +2762,9 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             desktop_http_admission_gate,
         ))
+        .layer(axum::middleware::from_fn(
+            crate::cluster::calls::auth_refusal_response,
+        ))
         .layer(axum::middleware::from_fn(http_request_metrics))
         // Outermost: every layer inside reads the id back out of the request
         // headers, so this one has to have written it first.
@@ -2759,12 +2807,14 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
         && matches!(
             path,
             "/api/v1/cluster/nodes"
+                | crate::discovery::PATH
                 | "/api/v1/cluster/status"
                 | "/api/v1/cluster/support-bundle"
                 | "/api/v1/cluster/media"
                 | "/api/v1/cluster/ingress"
                 | cluster_operations::INTERNAL_PATH
                 | internal_clock::PATH
+                | internal_activity::PATH
         )
     {
         return true;
@@ -2773,6 +2823,9 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && path == internal_auth_revocation::PATH {
+        return true;
+    }
+    if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
         return true;
     }
     if method == Method::POST && path == "/api/v1/cluster/election" {
@@ -2891,10 +2944,12 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         && matches!(
             path,
             "/api/v1/cluster/nodes"
+                | crate::discovery::PATH
                 | "/api/v1/cluster/status"
                 | "/api/v1/cluster/support-bundle"
                 | cluster_operations::INTERNAL_PATH
                 | internal_clock::PATH
+                | internal_activity::PATH
         )
     {
         return true;
@@ -2905,6 +2960,9 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && path == internal_auth_revocation::PATH {
+        return true;
+    }
+    if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
         return true;
     }
     // The content-addressed fragment-index read. `fragment_index_cluster`
@@ -3062,6 +3120,9 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
 /// (`capacity_role_refusal`) and any sender choosing peers for an internal
 /// route use this one predicate, so they cannot drift apart.
 fn serving_role_admits(role: LocalServingRole, method: &Method, path: &str) -> bool {
+    if method == Method::GET && path == crate::discovery::PATH {
+        return true;
+    }
     match role {
         LocalServingRole::Unclustered | LocalServingRole::Voter => true,
         LocalServingRole::Learner => learner_route_eligible(method, path),
@@ -3074,6 +3135,11 @@ fn capacity_role_refusal(
     method: &Method,
     path: &str,
 ) -> Option<Response> {
+    // Discovery reports standing, never serving authority. Even a fenced or
+    // unreadable admission projection must be able to withdraw a LAN record.
+    if method == Method::GET && path == crate::discovery::PATH {
+        return None;
+    }
     match role {
         Some(LocalServingRole::Unclustered | LocalServingRole::Voter) => None,
         Some(role @ LocalServingRole::Learner) if serving_role_admits(role, method, path) => None,
@@ -3120,13 +3186,13 @@ async fn cluster_capacity_gate(
     next: Next,
 ) -> Response {
     if let Some(refusal) = capacity_maintenance_refusal(
-        state.membership.local_maintenance_active(),
+        state.cluster.maintenance_active(),
         request.method(),
         request.uri().path(),
     ) {
         return refusal;
     }
-    let role = state.membership.local_serving_role().await.ok();
+    let role = state.cluster.admission_role().await.ok();
     if let Some(refusal) = capacity_role_refusal(role, request.method(), request.uri().path()) {
         return refusal;
     }
@@ -3209,7 +3275,7 @@ pub(crate) struct ReadinessEvaluation {
 /// skewed node would take every node's `/readyz` down. The measurement stays
 /// visible in the Developer readiness rows and the clock metrics either way.
 fn clock_readiness_failure(state: &AppState) -> Option<ReadinessEvaluation> {
-    let guard = state.membership.clock_guard();
+    let guard = state.cluster.clock();
     (guard.is_enforced() && guard.snapshot().readiness.is_unbounded()).then_some(
         ReadinessEvaluation {
             ready: false,
@@ -3223,7 +3289,7 @@ fn clock_readiness_failure(state: &AppState) -> Option<ReadinessEvaluation> {
 /// Replicated nodes use only the passive serving fence. A local SQLite node
 /// retains its existing bounded Store ping because it has no quorum proof.
 pub(crate) async fn evaluate_readiness(state: &AppState) -> ReadinessEvaluation {
-    if state.membership.local_maintenance_active() {
+    if state.cluster.maintenance_active() {
         return ReadinessEvaluation {
             ready: false,
             reason: Some(ReadinessFailure::Maintenance),
@@ -3232,8 +3298,8 @@ pub(crate) async fn evaluate_readiness(state: &AppState) -> ReadinessEvaluation 
     // A fresh quorum watermark is already a recent replicated-store proof.
     // Do not turn readiness into another multi-second Store request exactly
     // when an isolated node needs to self-fence promptly.
-    if state.serving.is_quorum_managed() {
-        return if state.serving.is_ready() {
+    if state.cluster.quorum_managed() {
+        return if state.cluster.ready() {
             clock_readiness_failure(state).unwrap_or(ReadinessEvaluation {
                 ready: true,
                 reason: None,
@@ -3302,12 +3368,17 @@ async fn desktop_http_admission_gate(
         || path == internal_clock::PATH
         || matches!(
             path,
-            "/healthz" | "/readyz" | "/metrics" | "/api/v1/server" | "/api/v1/server/node"
+            "/healthz"
+                | "/readyz"
+                | "/metrics"
+                | "/api/v1/server"
+                | "/api/v1/server/node"
+                | crate::discovery::PATH
         );
     if control_plane {
         return next.run(request).await;
     }
-    let Some(admission) = state.serving.try_desktop_http_admission().await else {
+    let Some(admission) = state.cluster.desktop_admission().await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [
@@ -3389,7 +3460,7 @@ async fn mutable_media_serving_gate(
         return serving_gate(&state, request, next).await;
     };
     let path = request.uri().path().to_owned();
-    hls::fence::observe_hls_session_response(&state.serving, route, &path, async {
+    hls::fence::observe_hls_session_response(state.cluster.authority(), route, &path, async {
         if route.existing_session_read {
             hls::fence::hold_for_outage_resolution(&state).await;
         }
@@ -3403,12 +3474,12 @@ async fn serving_gate(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let starts_media = crate::serving_fence::ServingFence::starts_mutable_media(
+    let starts_media = crate::cluster::Cluster::starts_mutable_media(
         request.method().as_str(),
         request.uri().path(),
     );
     let restart_admission = if starts_media {
-        match state.serving.try_restart_admission().await {
+        match state.cluster.try_restart_admission().await {
             Some(admission) => Some(admission),
             None => {
                 let mut response = (
@@ -3429,7 +3500,7 @@ async fn serving_gate(
     } else {
         None
     };
-    let Some(policy) = state.serving.http_policy(request.uri().path()) else {
+    let Some(policy) = state.cluster.http_refusal(request.uri().path()) else {
         let response = next.run(request).await;
         return response
             .map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, restart_admission)));

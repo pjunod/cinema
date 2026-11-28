@@ -16,6 +16,7 @@ const COPY_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 const COPY_WALL_LIMIT: Duration = Duration::from_secs(180);
 const HEAD_TARGET_HINT: &str = "native-fel-head-title";
 const HEAD_RETRY: Duration = Duration::from_secs(90);
+const PREWARM_DISPATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 struct ObservedHead {
     dir: tempfile::TempDir,
@@ -140,7 +141,7 @@ impl TranscodeManager {
             .await
             .map_err(|error| error.to_string())?;
         let copied = copied.map_err(|error| error.to_string())?;
-        if !copied.status.success() || cancel.is_cancelled() || !source.unchanged() {
+        if !copied.status.success() || cancel.is_cancelled() || !source.unchanged().await {
             return Err("native FEL prefix did not finish against the admitted source".into());
         }
         let observed = tokio::fs::File::open(&mux)
@@ -153,6 +154,7 @@ impl TranscodeManager {
             copyseg::Limits::default(),
             file,
             video,
+            None,
             None,
             None,
             None,
@@ -356,6 +358,7 @@ impl TranscodeManager {
             display_target: None,
             display: None,
             display_target_note: None,
+            dv_row_facts: None,
             source_mastering: crate::decode_facts::mastering::source_mastering_metadata(stream),
             source_mastering_minimum: crate::decode_facts::mastering::source_mastering_minimum(
                 stream,
@@ -378,6 +381,7 @@ impl TranscodeManager {
                     .map_err(|error| error.to_string())?,
             ),
             prepared: std::sync::Mutex::new(None),
+            window_run: Default::default(),
             failure_episode,
             preparation_budget: Duration::from_secs(30),
             report_revision: std::sync::atomic::AtomicU64::new(0),
@@ -655,6 +659,29 @@ impl TranscodeManager {
         })
     }
 
+    pub(crate) fn observe_native_fel_backend(&self, identity: Option<String>) {
+        *self
+            .native_fel_backend
+            .lock()
+            .expect("FEL backend observation") = identity;
+    }
+
+    pub(super) fn native_fel_start_verdict(
+        &self,
+        source: &plurx_core::store::PlaybackPlanningSnapshot,
+    ) -> Option<bool> {
+        // The title worker already validated the backend. This observation
+        // selects a layout only; each renderer still validates its own recipe.
+        let probe = source.probe_json.as_deref()?;
+        let identity = self
+            .native_fel_backend
+            .lock()
+            .expect("FEL backend observation")
+            .clone()?;
+        let request = native_fel_request_from_probe(&source.file, probe, identity).ok()?;
+        native_fel_verdict(&source.file, probe, &request)
+    }
+
     pub(super) async fn warm_native_fel_head(
         &self,
         file: &MediaFile,
@@ -673,7 +700,7 @@ impl NativeFelHead {
             && self.required.settings_generation == generation
             && matches!(verdict_state(probe, file.size, file.mtime, &self.required.request.identity),
                 VerdictState::Current(verdict) if verdict.admitted)
-            && self.source.unchanged()
+            && self.source.unchanged().await
             && self.source.reopen(file).await.is_ok()
             && self.tools.is_current().await
             && self.executable.is_current().await
@@ -778,7 +805,7 @@ impl NativeFelHead {
                     || session.control.is_retired()
                     || session.replacing_child.load(Acquire)
                     || session.failed.load(Relaxed)
-                    || !self.source.unchanged()
+                    || !self.source.unchanged_in_place()
                 {
                     return Err("prepared FEL lost its first-publication owner".into());
                 }
@@ -841,9 +868,26 @@ impl NativeFelHead {
 pub(super) struct FelHeadTarget {
     file_id: i64,
     retry_after: Instant,
+    dispatch_after: Instant,
 }
 
 impl FelHeadTarget {
+    fn new(file_id: i64, now: Instant) -> Self {
+        Self {
+            file_id,
+            retry_after: now,
+            dispatch_after: now,
+        }
+    }
+
+    fn take_due_dispatch(&mut self, now: Instant) -> Option<i64> {
+        if now < self.dispatch_after {
+            return None;
+        }
+        self.dispatch_after = now + PREWARM_DISPATCH_INTERVAL;
+        Some(self.file_id)
+    }
+
     pub(super) fn load(root: &Path) -> Option<Self> {
         // A local hint only locates work. The current snapshot still has to
         // authorize the exact source and prove its qualifying recipe.
@@ -857,10 +901,7 @@ impl FelHeadTarget {
         let mut hint = String::new();
         file.take(24).read_to_string(&mut hint).ok()?;
         let file_id = hint.parse::<i64>().ok()?;
-        (file_id > 0).then_some(Self {
-            file_id,
-            retry_after: Instant::now(),
-        })
+        (file_id > 0).then(|| Self::new(file_id, Instant::now()))
     }
 }
 
@@ -877,19 +918,30 @@ impl TranscodeManager {
             .as_ref()
             .is_none_or(|current| current.file_id != file.id)
         {
-            *target = Some(FelHeadTarget {
-                file_id: file.id,
-                retry_after: Instant::now(),
-            });
+            *target = Some(FelHeadTarget::new(file.id, Instant::now()));
         }
     }
 
     pub(super) fn native_fel_head_is_target(&self, file_id: i64) -> bool {
+        self.native_fel_head_target_file() == Some(file_id)
+    }
+
+    pub(crate) fn native_fel_head_target_file(&self) -> Option<i64> {
         self.native_fel_target
             .lock()
             .expect("native FEL head target")
             .as_ref()
-            .is_some_and(|target| target.file_id == file_id)
+            .map(|target| target.file_id)
+    }
+
+    /// Bound speculative discovery before it captures tools or takes an
+    /// ordinary title slot. A new target is eligible on the next pass.
+    pub(crate) fn take_due_native_fel_prewarm(&self) -> Option<i64> {
+        self.native_fel_target
+            .lock()
+            .expect("native FEL head target")
+            .as_mut()?
+            .take_due_dispatch(Instant::now())
     }
 
     pub(crate) async fn queue_missing_native_fel_head(
@@ -899,8 +951,6 @@ impl TranscodeManager {
         scanner: &str,
         now_ms: i64,
     ) -> Result<(), String> {
-        use crate::source_probe::fel_qualification::{default_native_request, Clock};
-        use plurx_core::transcode::dv_fel_qualification::{verdict_state, VerdictState};
         let file_id = {
             let mut target = self
                 .native_fel_target
@@ -946,13 +996,9 @@ impl TranscodeManager {
         {
             return Ok(());
         }
-        let document = serde_json::from_str(probe).map_err(|error| error.to_string())?;
-        let clock = Clock::from_document(&document)?;
-        let backend = self.fel_identity(&tools.backend_digest()).await?;
-        let request = default_native_request(file, &document, clock, backend)?;
-        if !matches!(verdict_state(Some(probe), file.size, file.mtime, &request.identity),
-            VerdictState::Current(verdict) if verdict.admitted)
-        {
+        let identity = self.fel_identity(&tools.backend_digest()).await?;
+        let request = native_fel_request_from_probe(file, probe, identity)?;
+        if native_fel_verdict(file, probe, &request) == Some(false) {
             return Ok(());
         }
         self.store
@@ -961,6 +1007,7 @@ impl TranscodeManager {
                 node: node.to_owned(),
                 scanner_digest: scanner.to_owned(),
                 request,
+                measure_if_missing: true,
                 now_ms,
                 deadline_ms: now_ms.saturating_add(30 * 60 * 1000),
             })
@@ -968,4 +1015,42 @@ impl TranscodeManager {
             .map_err(|error| error.to_string())?;
         Ok(())
     }
+}
+
+fn native_fel_request_from_probe(
+    file: &MediaFile,
+    probe: &str,
+    identity: String,
+) -> Result<plurx_core::transcode::dv_fel_qualification::FelRecipeRequest, String> {
+    use crate::source_probe::fel_qualification::{default_native_request, Clock};
+    let document = serde_json::from_str(probe).map_err(|error| error.to_string())?;
+    let clock = Clock::from_document(&document)?;
+    default_native_request(file, &document, clock, identity)
+}
+
+fn native_fel_verdict(
+    file: &MediaFile,
+    probe: &str,
+    request: &plurx_core::transcode::dv_fel_qualification::FelRecipeRequest,
+) -> Option<bool> {
+    use plurx_core::transcode::dv_fel_qualification::{verdict_state, VerdictState};
+    match verdict_state(Some(probe), file.size, file.mtime, &request.identity) {
+        VerdictState::Missing => None,
+        VerdictState::Current(verdict) => Some(verdict.admitted),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_fel_prewarm_throttles_polling_and_rearms_on_a_new_title() {
+    let now = Instant::now();
+    let mut target = FelHeadTarget::new(7, now);
+    assert_eq!(target.take_due_dispatch(now), Some(7));
+    assert_eq!(target.take_due_dispatch(now), None);
+    assert_eq!(
+        target.take_due_dispatch(now + PREWARM_DISPATCH_INTERVAL),
+        Some(7)
+    );
+    let mut next = FelHeadTarget::new(8, now);
+    assert_eq!(next.take_due_dispatch(now), Some(8));
 }

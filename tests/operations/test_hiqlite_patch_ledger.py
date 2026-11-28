@@ -10,11 +10,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LEDGERS = (
-    (ROOT / "vendor/hiqlite/PLURX-PATCH.md", 35),
+    (ROOT / "vendor/hiqlite/PLURX-PATCH.md", 37),
     (ROOT / "vendor/hiqlite-wal/PLURX-PATCH.md", 7),
 )
 
-NUMBER_WORDS = {7: "seven", 35: "thirty-five"}
+NUMBER_WORDS = {7: "seven", 37: "thirty-seven"}
 
 # A path a row bullet names, relative to the vendored crate root, written in
 # backticks: `src/writer.rs`, `Cargo.toml`. A repository path such as
@@ -136,7 +136,7 @@ class HiqlitePatchLedgerCase(unittest.TestCase):
             {key for key, url in generic.items() if url == "pending M6"},
             {
                 ("hiqlite", number)
-                for number in (1, 8, 9, 10, 11, 17, 19, 28, 32, 34, 35)
+                for number in (1, 8, 9, 10, 11, 17, 19, 28, 32, 34, 36)
             } | {("hiqlite-wal", 1), ("hiqlite-wal", 3), ("hiqlite-wal", 7)},
         )
         plan = (ROOT / "docs/cluster/HIQLITE-FORK-AND-DEPENDENCY-CLEANUP.md").read_text(

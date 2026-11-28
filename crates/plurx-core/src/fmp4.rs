@@ -147,6 +147,68 @@ pub fn avc_sample_entry_facts(init: &Init) -> Result<Option<AvcSampleEntryFacts>
     }))
 }
 
+/// Facts of a copied source's one AVC sample entry. A copy carries whatever
+/// the source signalled: `avc1` or `avc3`, and a colour record only when the
+/// source had one. Absent colour is reported as ITU-T H.273 "unspecified"
+/// (2), never invented; the encoder's stricter contract stays above.
+pub fn avc_copy_sample_entry_facts(init: &Init) -> Result<Option<AvcSampleEntryFacts>, Fmp4Error> {
+    let Some(codec) = avc_rfc6381_codec(init)? else {
+        return Ok(None);
+    };
+    let video = init.video().expect("AVC codec requires video");
+    let (count, entries) = locate_avc_sample_entries(&init.bytes, video.id)?;
+    if count != 1 || entries.len() != 1 || !matches!(&entries[0].sample_entry, b"avc1" | b"avc3") {
+        return Err(Fmp4Error::Unsupported(
+            "copied AVC requires one avc1 or avc3 sample entry".into(),
+        ));
+    }
+    let entry = &entries[0];
+    let header = peek_box(&init.bytes, entry.entry.start)?
+        .ok_or_else(|| Fmp4Error::Malformed("missing AVC sample entry".into()))?;
+    let body = entry.entry.start + entry.entry.header_len;
+    let end = entry.entry.start + header.size;
+    if end < body + 78 {
+        return malformed("copied AVC sample entry is truncated");
+    }
+    let width = u16::from_be_bytes([init.bytes[body + 24], init.bytes[body + 25]]);
+    let height = u16::from_be_bytes([init.bytes[body + 26], init.bytes[body + 27]]);
+    if width == 0 || height == 0 {
+        return malformed("copied AVC has an empty raster");
+    }
+    let unspecified = (2, 2, 2, false);
+    let colors = find_children(&init.bytes, body + 78..end, b"colr")?;
+    let (primaries, transfer, matrix, full_range) = match colors.as_slice() {
+        [(at, color)] => {
+            let data = &init.bytes[at.start + color.header_len..at.start + color.size];
+            if data.len() == 11 && &data[..4] == b"nclx" {
+                (
+                    u16::from_be_bytes([data[4], data[5]]),
+                    u16::from_be_bytes([data[6], data[7]]),
+                    u16::from_be_bytes([data[8], data[9]]),
+                    data[10] & 0x80 != 0,
+                )
+            } else {
+                unspecified
+            }
+        }
+        [] => unspecified,
+        _ => {
+            return Err(Fmp4Error::Unsupported(
+                "copied AVC has ambiguous colour records".into(),
+            ))
+        }
+    };
+    Ok(Some(AvcSampleEntryFacts {
+        codec,
+        width,
+        height,
+        color_primaries: primaries,
+        color_transfer: transfer,
+        color_matrix: matrix,
+        full_range,
+    }))
+}
+
 /// Actual configuration of the initial shared soundtrack family. This parser
 /// accepts the production AAC-LC/48 kHz/1024-sample shape, not an arbitrary
 /// audio entry whose filename happens to end in MP4.
@@ -158,55 +220,62 @@ pub struct AacSampleEntryFacts {
     pub samples_per_frame: u16,
 }
 
-pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp4Error> {
-    if init.tracks.len() != 1
-        || init.tracks[0].kind != TrackKind::Audio
-        || init.tracks[0].timescale != 48_000
-    {
-        return malformed("shared AAC requires one 48 kHz audio track");
+/// The single audio sample entry and its version-zero configuration boxes.
+fn audio_sample_entry(init: &Init) -> Result<([u8; 4], u32, Range<usize>), Fmp4Error> {
+    let [track] = init.tracks.as_slice() else {
+        return malformed("audio init requires exactly one track");
+    };
+    if track.kind != TrackKind::Audio {
+        return malformed("audio init requires an audio track");
     }
     let bytes = &init.bytes;
-    let only_child = |range, kind| -> Result<Range<usize>, Fmp4Error> {
-        let boxes = find_children(bytes, range, kind)?;
-        let [(at, header)] = boxes.as_slice() else {
-            return malformed("shared AAC has a missing or ambiguous configuration box");
-        };
-        Ok(at.start + header.header_len..at.start + header.size)
-    };
-    let moov = only_child(0..bytes.len(), b"moov")?;
-    let selected = find_children(bytes, moov, b"trak")?
-        .into_iter()
-        .map(|(at, header)| at.start + header.header_len..at.start + header.size)
-        .filter_map(|range| match track_id_in_trak(bytes, range.clone()) {
-            Ok(Some(id)) if id == init.tracks[0].id => Some(Ok(range)),
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let [trak] = selected.as_slice() else {
-        return malformed("shared AAC track id is missing or duplicated");
-    };
-    let mdia = only_child(trak.clone(), b"mdia")?;
-    let minf = only_child(mdia, b"minf")?;
-    let stbl = only_child(minf, b"stbl")?;
-    let stsd = only_child(stbl, b"stsd")?;
+    let moov = only_audio_box(bytes, 0..bytes.len(), b"moov")?;
+    let trak = only_audio_box(bytes, moov, b"trak")?;
+    if track_id_in_trak(bytes, trak.clone())? != Some(track.id) {
+        return malformed("audio init track id does not match its sample entry");
+    }
+    let mdia = only_audio_box(bytes, trak, b"mdia")?;
+    let minf = only_audio_box(bytes, mdia, b"minf")?;
+    let stbl = only_audio_box(bytes, minf, b"stbl")?;
+    let stsd = only_audio_box(bytes, stbl, b"stsd")?;
     if stsd.len() < 8 || be_u32(bytes, stsd.start + 4) != 1 {
-        return malformed("shared AAC requires one sample description");
+        return malformed("audio init requires one sample description");
     }
-    let entries = &bytes[stsd.start + 8..stsd.end];
-    let descriptions = children(entries)?;
-    let [(header, start, end)] = descriptions.as_slice() else {
-        return malformed("shared AAC has ambiguous sample descriptions");
+    let start = stsd.start + 8;
+    let descriptions = children(&bytes[start..stsd.end])?;
+    let [(header, body_start, body_end)] = descriptions.as_slice() else {
+        return malformed("audio init has ambiguous sample descriptions");
     };
-    if header.kind() != b"mp4a" || end - start < 28 {
-        return malformed("shared AAC has no complete mp4a entry");
+    let body = &bytes[start + body_start..start + body_end];
+    if body.len() < 28 || body[8..10] != [0, 0] {
+        return malformed("audio init requires a complete version-zero sample entry");
     }
-    let body = &entries[*start..*end];
-    if body[8..10] != [0, 0] || be_u32(body, 24) != 48_000 << 16 {
-        return malformed("shared AAC requires a version-zero 48 kHz sample entry");
+    Ok((
+        *header.kind(),
+        be_u32(body, 24),
+        start + body_start + 28..start + body_end,
+    ))
+}
+
+fn only_audio_box(
+    bytes: &[u8],
+    range: Range<usize>,
+    kind: &[u8; 4],
+) -> Result<Range<usize>, Fmp4Error> {
+    let boxes = find_children(bytes, range, kind)?;
+    let [(at, header)] = boxes.as_slice() else {
+        return malformed("audio init has a missing or ambiguous configuration box");
+    };
+    Ok(at.start + header.header_len..at.start + header.size)
+}
+
+pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    if kind != *b"mp4a" || sample_rate != 48_000 << 16 || init.tracks[0].timescale != 48_000 {
+        return malformed("shared AAC requires a 48 kHz mp4a track");
     }
-    let body_start = stsd.start + 8 + start;
-    let esds = only_child(body_start + 28..body_start + body.len(), b"esds")?;
+    let bytes = &init.bytes;
+    let esds = only_audio_box(bytes, config, b"esds")?;
     let record = &bytes[esds];
     if record.len() < 4 || record[..4] != [0, 0, 0, 0] {
         return malformed("shared AAC has an unsupported esds version");
@@ -231,6 +300,100 @@ pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp
         return malformed("shared AAC has ambiguous AudioSpecificConfig");
     }
     parse_shared_aac_config(asc)
+}
+
+/// Codec and channel count proved by a Dolby audio-only init. The channel
+/// count comes from the decoder configuration, since AudioSampleEntry's
+/// ChannelCount field has no meaning for AC-3 and E-AC-3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DolbyAudioSampleEntryFacts {
+    pub codec: &'static str,
+    pub channels: u16,
+    pub joc: bool,
+}
+
+pub fn dolby_audio_sample_entry_facts(
+    init: &Init,
+) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
+    let (kind, _, config) = audio_sample_entry(init)?;
+    let bytes = &init.bytes;
+    match &kind {
+        b"ac-3" => {
+            let dac3 = only_audio_box(bytes, config, b"dac3")?;
+            let [rate_and_id, mode, rate_and_reserved] = bytes[dac3] else {
+                return malformed("invalid dac3 length");
+            };
+            if rate_and_id >> 6 == 3
+                || (rate_and_id >> 1) & 31 > 10
+                || ((mode & 3) << 3 | rate_and_reserved >> 5) > 18
+                || rate_and_reserved & 31 != 0
+            {
+                return malformed("invalid dac3 configuration");
+            }
+            Ok(DolbyAudioSampleEntryFacts {
+                codec: "ac-3",
+                channels: dolby_base_channels(mode >> 2),
+                joc: false,
+            })
+        }
+        b"ec-3" => {
+            let dec3 = only_audio_box(bytes, config, b"dec3")?;
+            ec3_config_facts(&bytes[dec3])
+        }
+        _ => malformed("audio init has no Dolby sample entry"),
+    }
+}
+
+// ETSI TS 102 366 Table 4.5. The low bit here is lfeon, immediately
+// following acmod in both configuration records.
+fn dolby_base_channels(mode_and_lfe: u8) -> u16 {
+    let mode = usize::from((mode_and_lfe >> 1) & 7);
+    [2, 1, 2, 3, 3, 4, 4, 5][mode] + u16::from(mode_and_lfe & 1)
+}
+
+fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
+    // An independent substream can carry a different audio service. Until the
+    // rendition can name one explicitly, require a single service.
+    let [_, data_rate_and_substreams, service, mode, dependents, rest @ ..] = config else {
+        return malformed("truncated dec3 configuration");
+    };
+    if data_rate_and_substreams & 7 != 0
+        || (service >> 1) & 31 > 16
+        || service & 1 != 0
+        || mode & 0x80 != 0
+        || dependents & 0xe0 != 0
+    {
+        return malformed("unsupported dec3 service configuration");
+    }
+    let mut channels = dolby_base_channels(*mode);
+    let extension = if dependents & 0x1e != 0 {
+        let [locations, extension @ ..] = rest else {
+            return malformed("truncated dec3 dependent channel locations");
+        };
+        let locations = (u16::from(dependents & 1) << 8) | u16::from(*locations);
+        // ETSI TS 102 366 Table F.6.1 in bit order, least significant first.
+        for (bit, count) in [2, 2, 1, 1, 2, 2, 2, 1, 1].into_iter().enumerate() {
+            if locations & (1 << bit) != 0 {
+                channels += count;
+            }
+        }
+        extension
+    } else {
+        if dependents & 1 != 0 {
+            return malformed("invalid dec3 reserved bit");
+        }
+        rest
+    };
+    let joc = match extension {
+        [] | [0] => false,
+        [1, _] => true,
+        _ => return malformed("unsupported dec3 extension"),
+    };
+    Ok(DolbyAudioSampleEntryFacts {
+        codec: "ec-3",
+        channels,
+        joc,
+    })
 }
 
 /// Descriptor lengths are bounded to the MPEG-4 four-byte vocabulary and
@@ -452,13 +615,60 @@ impl Init {
     }
 }
 
+/// The `ftyp` payload as the video track determines it: major brand, minor
+/// version, then the compatible brands as the set ISO/IEC 14496-12 defines
+/// (first occurrence kept, repeats dropped). FFmpeg's MP4 muxer adds `dby1`
+/// for an AC-3, E-AC-3 or TrueHD track as well as for a Dolby Vision record,
+/// so over a video entry with no Dolby Vision record that brand is the
+/// audio's and is dropped; [`replace_dolby_file_type_brand`]'s `iso6` stand-in
+/// for it is then a repeat and drops too.
+fn video_file_type_brands(payload: &[u8], dolby_vision: bool) -> Result<Vec<u8>, Fmp4Error> {
+    if payload.len() < 8 || !(payload.len() - 8).is_multiple_of(4) {
+        return malformed("copy init ftyp is malformed");
+    }
+    let mut brands = payload[..8].to_vec();
+    let mut seen: Vec<&[u8]> = Vec::new();
+    for brand in payload[8..].chunks_exact(4) {
+        if (brand == b"dby1" && !dolby_vision) || seen.contains(&brand) {
+            continue;
+        }
+        seen.push(brand);
+        brands.extend_from_slice(brand);
+    }
+    Ok(brands)
+}
+
+/// Which `ftyp` bytes a copy init digest covers.
+#[derive(Clone, Copy)]
+enum FileTypeBrands {
+    /// The payload exactly as written: the persisted contract.
+    Exact,
+    /// [`video_file_type_brands`]: what canonical and AV outputs share.
+    Video,
+}
+
 /// Decoder/timing identity for a copy output, independent of global muxer
 /// metadata such as `udta`'s Lavf version. Call after the shared init
 /// normalization/promotion recipe. This hashes the selected video sample
 /// entries (including codec/color/DV records), ftyp, timescale and track
 /// defaults; only the visual entry's descriptive compressor name is omitted.
-/// It is not a source attestation or a media-sample digest.
+/// It is not a source attestation or a media-sample digest. Sealed indexes
+/// and Analysis fills persist it, so its bytes never change; compare a
+/// canonical output with its AV companion by
+/// [`copy_video_companion_init_sha256`] instead.
 pub fn copy_video_init_contract_sha256(init: &Init) -> Result<String, Fmp4Error> {
+    copy_video_init_digest(init, FileTypeBrands::Exact)
+}
+
+/// [`copy_video_init_contract_sha256`] over only the file-type brands the
+/// video determines. The canonical output carries video alone and the AV
+/// output carries audio too, so nothing an audio track contributes to `ftyp`
+/// may separate the two. Never persisted.
+pub fn copy_video_companion_init_sha256(init: &Init) -> Result<String, Fmp4Error> {
+    copy_video_init_digest(init, FileTypeBrands::Video)
+}
+
+fn copy_video_init_digest(init: &Init, brands: FileTypeBrands) -> Result<String, Fmp4Error> {
     use sha2::{Digest, Sha256};
     let video = init
         .video()
@@ -481,12 +691,18 @@ pub fn copy_video_init_contract_sha256(init: &Init) -> Result<String, Fmp4Error>
     digest.update([video.nal_length_size, u8::from(video.dolby_vision_config)]);
     let (ftyp_at, ftyp) = find_child(&init.bytes, 0..init.bytes.len(), b"ftyp")?
         .ok_or_else(|| Fmp4Error::Malformed("copy init has no ftyp".into()))?;
-    let ftyp_bytes = &init.bytes[ftyp_at.start + ftyp.header_len..ftyp_at.start + ftyp.size];
-    if ftyp_bytes.len() < 8 || !(ftyp_bytes.len() - 8).is_multiple_of(4) {
-        return malformed("copy init ftyp is malformed");
-    }
+    let ftyp_payload = &init.bytes[ftyp_at.start + ftyp.header_len..ftyp_at.start + ftyp.size];
+    let ftyp_bytes = match brands {
+        FileTypeBrands::Exact => {
+            if ftyp_payload.len() < 8 || !(ftyp_payload.len() - 8).is_multiple_of(4) {
+                return malformed("copy init ftyp is malformed");
+            }
+            ftyp_payload.to_vec()
+        }
+        FileTypeBrands::Video => video_file_type_brands(ftyp_payload, video.dolby_vision_config)?,
+    };
     digest.update((ftyp_bytes.len() as u64).to_be_bytes());
-    digest.update(ftyp_bytes);
+    digest.update(&ftyp_bytes);
     let (moov_at, moov) = find_child(&init.bytes, 0..init.bytes.len(), b"moov")?
         .ok_or_else(|| Fmp4Error::Malformed("copy init has no moov".into()))?;
     let moov_body = moov_at.start + moov.header_len..moov_at.start + moov.size;
@@ -582,6 +798,76 @@ mod copy_init_contract_tests {
             panic!("missing init");
         };
         init
+    }
+
+    fn ftyp(brands: &[&[u8; 4]]) -> Vec<u8> {
+        let mut payload = b"iso5\0\0\x02\0".to_vec();
+        for brand in brands {
+            payload.extend_from_slice(*brand);
+        }
+        payload
+    }
+
+    /// A video-only init whose Dolby Vision record is stripped repeats `iso6`
+    /// (the record's `dby1` rewritten). Sealed copy indexes and Analysis fills
+    /// persist this digest, so it stays byte-exact: the value below is the one
+    /// computed before the companion form existed. The companion digest drops
+    /// the repeat and so differs.
+    #[test]
+    fn copy_init_contract_of_a_stripped_dolby_vision_init_is_persisted_exactly() {
+        let mut init = fixture();
+        assert!(remove_dolby_vision_record(&mut init).expect("strip"));
+        let (at, header) = find_child(&init.bytes, 0..init.bytes.len(), b"ftyp")
+            .expect("ftyp")
+            .expect("ftyp present");
+        assert_eq!(
+            &init.bytes[at.start + header.header_len..at.start + header.size],
+            ftyp(&[b"iso5", b"iso6", b"iso6", b"mp41"]).as_slice()
+        );
+        let contract = copy_video_init_contract_sha256(&init).expect("contract");
+        assert_eq!(
+            contract,
+            "a40f167d3dfa43415506bcaf5e7e77aa429207d385a07cd8eec0a2c4eec8db54"
+        );
+        assert_ne!(
+            copy_video_companion_init_sha256(&init).expect("companion"),
+            contract
+        );
+    }
+
+    /// FFmpeg's AV output of an E-AC-3 or TrueHD title adds `dby1` beside
+    /// SDR or HDR10 video, and the shared normalization rewrites it to `iso6`;
+    /// the video-only canonical output has neither. Both are one companion
+    /// video identity, which is what failed every such shared range Start.
+    #[test]
+    fn copy_init_companion_brands_leave_out_what_audio_adds() {
+        let head = ftyp(&[b"iso5", b"iso6", b"mp41"]);
+        let brands = |payload: &[u8], dolby_vision| {
+            video_file_type_brands(payload, dolby_vision).expect("brands")
+        };
+        assert_eq!(
+            brands(&head, false),
+            head,
+            "an init with neither keeps its exact payload"
+        );
+        assert_eq!(
+            brands(&ftyp(&[b"iso5", b"iso6", b"dby1", b"mp41"]), false),
+            head
+        );
+        assert_eq!(
+            brands(&ftyp(&[b"iso5", b"iso6", b"iso6", b"mp41"]), false),
+            head
+        );
+        // Over a Dolby Vision entry the brand is the video's own claim.
+        let dolby = ftyp(&[b"iso5", b"iso6", b"dby1", b"mp41"]);
+        assert_eq!(brands(&dolby, true), dolby);
+        // Any other brand change still changes the contract.
+        assert_ne!(brands(&ftyp(&[b"iso5", b"iso6"]), false), head);
+        assert_ne!(
+            brands(&ftyp(&[b"iso5", b"iso6", b"avc1", b"mp41"]), false),
+            head
+        );
+        assert!(video_file_type_brands(b"iso5\0\0\x02\0iso", false).is_err());
     }
 
     #[test]
@@ -961,8 +1247,9 @@ impl FragmentReader {
     }
 
     /// Drop what has been consumed. Only ever called right after a unit is
-    /// emitted, so the memmove covers one partial box, never the backlog.
-    fn compact(&mut self) {
+    /// emitted or a whole box is skipped, so the memmove covers one partial
+    /// box, never the backlog.
+    pub(crate) fn compact(&mut self) {
         if self.pos > 0 {
             self.buf.drain(..self.pos);
             self.pos = 0;
@@ -2886,8 +3173,8 @@ pub struct CopyVideoSampleEntryFacts {
 }
 
 /// Read actual container declarations, not catalog tags or encoder arguments.
-/// High-profile AVC needs its explicit avcC depth/chroma extension; this API
-/// does not infer missing extension fields from an unparsed SPS. In-band
+/// High-profile AVC reads its avcC depth/chroma extension, or the SPS's own
+/// depth and chroma fields when an avcC omits that optional extension. In-band
 /// parameter-set changes require an independent bitstream inspection.
 pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntryFacts, Fmp4Error> {
     let video = init
@@ -3105,11 +3392,13 @@ fn copy_avcc_facts(record: &[u8], nal_length_size: u8) -> Result<(u8, u8, u8, u8
     if sps_count == 0 {
         return Err(Fmp4Error::Unsupported("avcC has no SPS declaration".into()));
     }
+    let mut first_sps = None;
     for _ in 0..sps_count {
         let nal = copy_avcc_nal(record, &mut pos, 7)?;
         if nal.len() < 4 || nal[1..4] != record[1..4] {
             return malformed("avcC SPS profile disagrees with header");
         }
+        first_sps.get_or_insert(nal);
     }
     let count = *record
         .get(pos)
@@ -3132,24 +3421,35 @@ fn copy_avcc_facts(record: &[u8], nal_length_size: u8) -> Result<(u8, u8, u8, u8
                 "unknown AVC profile depth/chroma semantics".into(),
             ));
         }
-        let ext = record
-            .get(pos..pos + 4)
-            .ok_or_else(|| Fmp4Error::Unsupported("AVC depth/chroma extension absent".into()))?;
-        if ext[0] & 0xfc != 0xfc || ext[1] & 0xf8 != 0xf8 || ext[2] & 0xf8 != 0xf8 {
-            return malformed("invalid AVC depth/chroma extension");
+        // The High-profile extension is optional in practice: an avcC copied
+        // from a Matroska CodecPrivate often ends after its PPS. Then the SPS
+        // itself is the declaration, read with the same depth rules.
+        if pos == record.len() {
+            let sps = first_sps
+                .ok_or_else(|| Fmp4Error::Unsupported("avcC has no SPS declaration".into()))?;
+            video_splice_format::avc_sps_depth_chroma(sps).ok_or_else(|| {
+                Fmp4Error::Unsupported("unequal or unsupported AVC bit depths".into())
+            })?
+        } else {
+            let ext = record.get(pos..pos + 4).ok_or_else(|| {
+                Fmp4Error::Malformed("truncated AVC depth/chroma extension".into())
+            })?;
+            if ext[0] & 0xfc != 0xfc || ext[1] & 0xf8 != 0xf8 || ext[2] & 0xf8 != 0xf8 {
+                return malformed("invalid AVC depth/chroma extension");
+            }
+            if ext[1] & 7 != ext[2] & 7 || ext[1] & 7 > 6 {
+                return Err(Fmp4Error::Unsupported(
+                    "unequal or unsupported AVC bit depths".into(),
+                ));
+            }
+            let facts = (8 + (ext[1] & 7), ext[0] & 3);
+            let count = ext[3];
+            pos += 4;
+            for _ in 0..count {
+                copy_avcc_nal(record, &mut pos, 13)?;
+            }
+            facts
         }
-        if ext[1] & 7 != ext[2] & 7 || ext[1] & 7 > 6 {
-            return Err(Fmp4Error::Unsupported(
-                "unequal or unsupported AVC bit depths".into(),
-            ));
-        }
-        let facts = (8 + (ext[1] & 7), ext[0] & 3);
-        let count = ext[3];
-        pos += 4;
-        for _ in 0..count {
-            copy_avcc_nal(record, &mut pos, 13)?;
-        }
-        facts
     };
     if pos != record.len() {
         return malformed("trailing copy avcC bytes");
@@ -4988,14 +5288,7 @@ fn first_vcl_nal(sample: &[u8], length_size: u8, codec: VideoCodec) -> Option<u8
             nlen = (nlen << 8) | sample[q + i] as usize;
         }
         let head = *sample.get(q + lsz)?;
-        let ty = match codec {
-            VideoCodec::Hevc => (head >> 1) & 0x3f,
-            VideoCodec::H264 => head & 0x1f,
-        };
-        let is_vcl = match codec {
-            VideoCodec::Hevc => ty <= 31,
-            VideoCodec::H264 => (1..=5).contains(&ty),
-        };
+        let (ty, is_vcl) = vcl_nal_type(head, codec);
         if is_vcl {
             return Some(ty);
         }
@@ -5005,6 +5298,22 @@ fn first_vcl_nal(sample: &[u8], length_size: u8, codec: VideoCodec) -> Option<u8
         q = q.checked_add(lsz)?.checked_add(nlen)?;
     }
     None
+}
+
+/// A NAL unit's type, from its first byte, and whether it carries slice data.
+/// The one definition the classifier and [`FragmentTrimmer`] share: what the
+/// trimmer drops is exactly what the classifier stops at.
+fn vcl_nal_type(head: u8, codec: VideoCodec) -> (u8, bool) {
+    match codec {
+        VideoCodec::Hevc => {
+            let ty = (head >> 1) & 0x3f;
+            (ty, ty <= 31)
+        }
+        VideoCodec::H264 => {
+            let ty = head & 0x1f;
+            (ty, (1..=5).contains(&ty))
+        }
+    }
 }
 
 /// Does any sample in this fragment present before its first one?
@@ -5262,8 +5571,39 @@ pub(crate) fn visit_length_prefixed_hevc_nals(
 /// same source picture despite different metadata packaging.
 pub fn hevc_base_layer_vcl_sha256(sample: &[u8]) -> Result<[u8; 32], Fmp4Error> {
     use sha2::{Digest, Sha256};
-    let mut sha = Sha256::new();
-    let mut first_slices = 0;
+    let mut hash = Sha256::new();
+    visit_base_layer_vcl_picture(sample, |framed, _| hash.update(framed))?;
+    Ok(hash.finalize().into())
+}
+
+/// Identity and exact byte count of a base-layer picture as produced by
+/// FFmpeg's VCL-only HEVC filter. Compare this with the clock output from
+/// the same copy process before associating its timestamp with a muxed sample.
+pub fn hevc_cbs_base_layer_vcl_identity(sample: &[u8]) -> Result<([u8; 32], usize), Fmp4Error> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut len = 0;
+    let mut invalid = false;
+    visit_base_layer_vcl_picture(sample, |_, nal| {
+        let start_code: &[u8] = if len == 0 { &[0, 0, 0, 1] } else { &[0, 0, 1] };
+        invalid |= nal.windows(3).any(|bytes| bytes == [0, 0, 1]);
+        hash.update(start_code);
+        hash.update(nal);
+        // Each Annex B delimiter is at most as long as the sample's
+        // four-byte length prefix, so this sum cannot exceed sample.len().
+        len += start_code.len() + nal.len();
+    })?;
+    if invalid {
+        return malformed("source witness contains an unescaped Annex-B delimiter");
+    }
+    Ok((hash.finalize().into(), len))
+}
+
+fn visit_base_layer_vcl_picture(
+    sample: &[u8],
+    mut visit: impl FnMut(&[u8], &[u8]),
+) -> Result<(), Fmp4Error> {
+    let mut picture = None;
     let mut malformed_header = false;
     visit_length_prefixed_hevc_nals(sample, 4, |framed, kind| {
         let nal = &framed[4..];
@@ -5271,19 +5611,25 @@ pub fn hevc_base_layer_vcl_sha256(sample: &[u8]) -> Result<[u8; 32], Fmp4Error> 
             malformed_header = true;
             return;
         }
-        if kind.is_some_and(|kind| kind < 32) {
+        if let Some(kind) = kind.filter(|kind| *kind < 32) {
             let Some(header) = nal.get(2) else {
                 malformed_header = true;
                 return;
             };
-            first_slices += usize::from(header & 0x80 != 0);
-            sha.update(framed);
+            let identity = (kind, nal[1] & 7);
+            let first_slice = header & 0x80 != 0;
+            match picture {
+                None if first_slice => picture = Some(identity),
+                Some(previous) if !first_slice && previous == identity => {}
+                _ => malformed_header = true,
+            }
+            visit(framed, nal);
         }
     })?;
-    if malformed_header || first_slices != 1 {
+    if malformed_header || picture.is_none() {
         return malformed("source witness requires exactly one layer-zero coded picture");
     }
-    Ok(sha.finalize().into())
+    Ok(())
 }
 
 /// Hash HEVC EBSP payloads in FFmpeg CBS Annex-B framing, preserving every
@@ -6073,7 +6419,7 @@ struct Boundaries {
 
 /// Cuts a verified, film-global AAC sample stream on its own immutable plan.
 /// Callers remove encoder priming and restore absolute `tfdt` before pushing.
-/// A video boundary never participates in this soundtrack's publication.
+/// The plan already owns any cuts derived from video boundaries.
 #[derive(Debug)]
 pub struct PlannedAudioSegmenter {
     init: Init,
@@ -6082,6 +6428,7 @@ pub struct PlannedAudioSegmenter {
     next_tick: u64,
     pending: Vec<Fragment>,
     pending_bytes: usize,
+    source_copy: Option<crate::transcode::VodSourceAudio>,
 }
 
 impl PlannedAudioSegmenter {
@@ -6090,9 +6437,22 @@ impl PlannedAudioSegmenter {
         plan: crate::segplan::SegmentPlan,
         start_entry: u32,
     ) -> Result<Self, Fmp4Error> {
+        Self::with_source_copy(init, plan, start_entry, None)
+    }
+
+    pub fn with_source_copy(
+        init: Init,
+        plan: crate::segplan::SegmentPlan,
+        start_entry: u32,
+        source_copy: Option<crate::transcode::VodSourceAudio>,
+    ) -> Result<Self, Fmp4Error> {
+        let packet_ticks = source_copy.as_ref().map_or(
+            crate::transcode::VOD_AAC_FRAME_SAMPLES,
+            crate::transcode::VodSourceAudio::packet_ticks,
+        );
         let refuse = || {
             Fmp4Error::Unsupported(
-                "shared AAC requires one 48kHz track and a contiguous sample-clock plan".into(),
+                "soundtrack requires one 48 kHz track and a contiguous sample-clock plan".into(),
             )
         };
         if init.tracks.len() != 1
@@ -6111,10 +6471,11 @@ impl PlannedAudioSegmenter {
             if entry.index as usize != index
                 || entry.kind != crate::segplan::PlanEntryKind::AudioTail
                 || entry.start_ticks != next
-                || entry.start_ticks % 1_024 != 0
+                || entry.start_ticks % packet_ticks != 0
                 || entry.duration_ticks == 0
-                || entry.duration_ticks > 480_000
-                || (!final_entry && entry.duration_ticks % 1_024 != 0)
+                || entry.duration_ticks > crate::transcode::VOD_AAC_MAX_SEGMENT_TICKS
+                || ((!final_entry || source_copy.is_some())
+                    && entry.duration_ticks % packet_ticks != 0)
             {
                 return Err(refuse());
             }
@@ -6128,22 +6489,65 @@ impl PlannedAudioSegmenter {
             next_tick,
             pending: Vec::new(),
             pending_bytes: 0,
+            source_copy,
         })
+    }
+
+    /// A coarse container clock may quantize packet times to milliseconds.
+    /// Retain every codec packet byte and recover its exact sample duration
+    /// only inside the tolerance frozen by the held-source census.
+    fn normalize_copy_clock(&self, fragment: &mut Fragment) -> Result<(), Fmp4Error> {
+        let Some(source) = &self.source_copy else {
+            return Ok(());
+        };
+        let [track] = fragment.tracks.as_mut_slice() else {
+            return malformed("copied soundtrack has an unexpected track set");
+        };
+        let mut observed = track.base_decode_time;
+        let mut expected = self.next_tick;
+        let width = source.packet_ticks();
+        let tolerance = source.clock_tolerance();
+        for sample in track.runs.iter_mut().flat_map(|run| &mut run.samples) {
+            let duration = u64::from(sample.duration);
+            if observed.abs_diff(expected) > tolerance || duration.abs_diff(width) > tolerance {
+                return malformed("copied soundtrack packet drifted from its source clock");
+            }
+            if !sample.is_sync() {
+                return malformed("copied soundtrack packet lost its sync flag");
+            }
+            let Some(next_observed) = observed.checked_add(duration) else {
+                return malformed("copied soundtrack packet time overflows");
+            };
+            let Some(next_expected) = expected.checked_add(width) else {
+                return malformed("copied soundtrack plan time overflows");
+            };
+            observed = next_observed;
+            expected = next_expected;
+            sample.duration = width as u32;
+            // Ignore muxer-specific defaults after verifying this packet is
+            // a sync sample. Restart and continuous output use the same flags.
+            sample.flags = 0x0200_0000;
+        }
+        track.base_decode_time = self.next_tick;
+        Ok(())
     }
 
     /// Fully validate the incoming sample run before changing publication
     /// state. Gaps and overlaps are refused rather than absorbed into an AAC
     /// sample duration by the general-purpose fragment merger.
-    pub fn push(&mut self, fragment: Fragment) -> Result<Vec<Published>, Fmp4Error> {
+    pub fn push(&mut self, mut fragment: Fragment) -> Result<Vec<Published>, Fmp4Error> {
         let refuse =
-            || Fmp4Error::Malformed("shared AAC sample bounds or clock continuity failed".into());
+            || Fmp4Error::Malformed("soundtrack sample bounds or clock continuity failed".into());
         if fragment.tracks.len() != 1
             || fragment.len() > 4 * 1024 * 1024
             || fragment.tracks[0].track_id != self.init.tracks[0].id
-            || fragment.tracks[0].base_decode_time != self.next_tick
             || fragment.tracks[0].sample_count() == 0
             || fragment.tracks[0].sample_count() > 2_048
         {
+            return Err(refuse());
+        }
+        self.normalize_copy_clock(&mut fragment)?;
+        if fragment.tracks[0].base_decode_time != self.next_tick {
             return Err(refuse());
         }
         let end = self
@@ -6152,6 +6556,10 @@ impl PlannedAudioSegmenter {
             .last()
             .expect("validated plan")
             .end_ticks();
+        let packet_ticks = self.source_copy.as_ref().map_or(
+            crate::transcode::VOD_AAC_FRAME_SAMPLES,
+            crate::transcode::VodSourceAudio::packet_ticks,
+        );
         let track = &fragment.tracks[0];
         let mut tick = self.next_tick;
         let mut planned_entry = self.entry;
@@ -6164,13 +6572,14 @@ impl PlannedAudioSegmenter {
                     .checked_add(sample.size as usize)
                     .ok_or_else(refuse)?;
                 if sample.duration == 0
-                    || sample.duration > 1_024
+                    || u64::from(sample.duration) > packet_ticks
                     || sample.size == 0
                     || sample.cto != 0
                     || offset < fragment.mdat_payload.start
                     || through > fragment.mdat_payload.end
                     || through > fragment.bytes.len()
-                    || (sample.duration != 1_024 && tick + u64::from(sample.duration) != end)
+                    || (u64::from(sample.duration) != packet_ticks
+                        && (self.source_copy.is_some() || tick + u64::from(sample.duration) != end))
                 {
                     return Err(refuse());
                 }
@@ -6195,6 +6604,13 @@ impl PlannedAudioSegmenter {
                 if next == entry.end_ticks() {
                     planned_entry += 1;
                     interval_bytes = 0;
+                }
+                if self.source_copy.as_ref().is_some_and(|source| {
+                    !source.matches_packet(tick, &fragment.bytes[offset..through])
+                }) {
+                    return Err(Fmp4Error::Malformed(
+                        "copied soundtrack packet differs from its frozen source".into(),
+                    ));
                 }
                 payloads.push((tick, *sample, fragment.bytes[offset..through].to_vec()));
                 tick = next;
@@ -7134,6 +7550,10 @@ pub fn playlist_entry(seconds: f64, name: &str) -> String {
     let _ = write!(s, "#EXTINF:{seconds:.6},\n{name}\n");
     s
 }
+
+#[path = "fmp4/trim.rs"]
+mod trim;
+pub use trim::{FragmentTrimmer, TrimmedFragment, VideoOnlyFragment};
 
 /// `seg00000.m4s` — five digits from zero, exactly what `-start_number 0` and
 /// `seg%05d.m4s` gave the muxer this replaces. The daemon's segment index

@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AttachmentPurpose {
+    Playback,
+    SelectedDetail,
+}
+
 /// How many refused titles the local index pass is asked to put first.
 /// More than one pass's worth on purpose, and small, because a viewer whose
 /// start was refused asks again on the next start.
@@ -433,6 +439,7 @@ impl Shared {
             settings,
             None,
             None,
+            AttachmentPurpose::Playback,
         )
         .await
     }
@@ -448,11 +455,18 @@ impl Shared {
         settings: &VodSettings,
         private_storage: Option<Arc<super::copy_preparation::PreparationAllowance>>,
         canonical_processing_key: Option<(&str, Option<Arc<tokio::sync::OwnedSemaphorePermit>>)>,
+        purpose: AttachmentPurpose,
     ) -> Result<Option<RenditionAttachment>, String> {
         if let Some(storage) = private_storage.as_ref() {
             storage.bind(key)?;
         }
-        let build_guard = self.rendition_build_gate(key).lock_owned().await;
+        let gate = self.rendition_build_gate(key);
+        let build_guard = match purpose {
+            AttachmentPurpose::Playback => gate.lock_owned().await,
+            AttachmentPurpose::SelectedDetail => gate
+                .try_lock_owned()
+                .map_err(|_| "selected copy rendition already has a build owner".to_owned())?,
+        };
         // Once exact-key admission succeeds, transfer the entire slow
         // Store/filesystem/head/build transaction to a detached owner before
         // the caller reaches another cancellation point. The successful
@@ -477,6 +491,7 @@ impl Shared {
                     build_guard,
                     private_storage,
                     canonical_processing_key,
+                    purpose,
                 )
                 .await
         });
@@ -497,6 +512,7 @@ impl Shared {
         build_guard: tokio::sync::OwnedMutexGuard<()>,
         private_storage: Option<Arc<super::copy_preparation::PreparationAllowance>>,
         canonical_processing_key: Option<(String, Option<Arc<tokio::sync::OwnedSemaphorePermit>>)>,
+        purpose: AttachmentPurpose,
     ) -> Result<Option<RenditionAttachment>, String> {
         let key = key.as_str();
         let source_telemetry = recipe.source_telemetry;
@@ -538,6 +554,9 @@ impl Shared {
                     if let Some(storage) = existing.private_storage.as_ref() {
                         storage.release();
                         return Err("private incarnation requires storage cleanup".into());
+                    }
+                    if purpose == AttachmentPurpose::SelectedDetail {
+                        return Err("selected copy rendition requires foreground recovery".into());
                     }
                     // A failed (or closed) handle cannot answer new readers.
                     // Publish closed first, but leave the exact handle in the
@@ -616,6 +635,7 @@ impl Shared {
                 canonical_processing_key
                     .as_ref()
                     .and_then(|(_, allowance)| allowance.clone()),
+                purpose,
             )
             .await?;
         tracing::debug!(target: "plurxd::vodserve", rendition = %key,
@@ -742,8 +762,18 @@ impl Shared {
         plan: SegmentPlan,
         settings: &VodSettings,
     ) -> Result<Arc<Rendition>, String> {
-        self.build_rendition_with_storage(key, index, recipe, plan, settings, None, false, None)
-            .await
+        self.build_rendition_with_storage(
+            key,
+            index,
+            recipe,
+            plan,
+            settings,
+            None,
+            false,
+            None,
+            AttachmentPurpose::Playback,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -757,6 +787,7 @@ impl Shared {
         private_storage: Option<Arc<super::copy_preparation::PreparationAllowance>>,
         ephemeral_processing: bool,
         processed_instance_allowance: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+        purpose: AttachmentPurpose,
     ) -> Result<Arc<Rendition>, String> {
         let source = if key.starts_with("source-") {
             crate::fragment_index_cluster::open_source_playback_fence(
@@ -870,6 +901,9 @@ impl Shared {
             match load_identity(&dir.path().join(IDENTITY_NAME)).await {
                 Some(identity) => {
                     if !report.init_present && manifest.materialized_count() > 0 {
+                        if purpose == AttachmentPurpose::SelectedDetail {
+                            return Err("cached init requires foreground head recovery".into());
+                        }
                         if key.starts_with("source-") {
                             return Err(crate::transcode::vod_refusal_error(
                                 "vod_source_head_pending",
@@ -1014,10 +1048,12 @@ impl Shared {
                 settings.completed_cache_bytes
             },
             materialize_budget: settings.materialize_budget,
+            source_burst_secs: settings.source_burst_secs,
             manifest: Mutex::new(manifest),
             output_measurement: StdMutex::new(PublishedOutputMeasurement::default()),
             private_storage,
             copy_preparation: StdMutex::new(None),
+            resume_preparation: StdMutex::new(None),
             preparation_epoch: AtomicU64::new(0),
             retained_offer: StdMutex::new(None),
             cancelled_preparation_epoch: AtomicU64::new(0),
@@ -1142,6 +1178,15 @@ impl Shared {
     /// the same per-key gate through session attach, while maintenance skips
     /// a key whose build/attach is active; different keys never wait for it.
     pub(super) async fn purge_if_dormant(self: &Arc<Shared>, key: &str, ttl: Duration) {
+        self.purge_dormant(key, ttl, None).await;
+    }
+
+    async fn purge_dormant(
+        self: &Arc<Self>,
+        key: &str,
+        ttl: Duration,
+        pressure_donor: Option<&Arc<Rendition>>,
+    ) {
         if crate::playback_cache::is_pinned(&self.base.join(key)) {
             return;
         }
@@ -1188,6 +1233,16 @@ impl Shared {
         // the node-wide registry while awaiting a rendition-local lock.
         let manifest = rendition.manifest.lock().await;
         if manifest.is_admitted() {
+            return;
+        }
+        if pressure_donor.is_some_and(|donor| {
+            !Arc::ptr_eq(donor, &rendition)
+                || manifest.is_reserved()
+                || rendition.preparation().is_some()
+                || crate::playback_cache::is_pinned(rendition.dir.path())
+                || self.pool.blocked_on(key).is_some()
+                || !self.pool.retained(key).is_empty()
+        }) {
             return;
         }
         let removed = {
@@ -1289,6 +1344,200 @@ impl Shared {
             );
         });
         let _ = settlement.await;
+    }
+
+    /// A blocked reader can free ordinary working-set space owned by other
+    /// renditions. The caller never waits for donor locks with its own held.
+    pub(super) fn reclaim_working_set(self: &Arc<Self>, requester: &str, release_limit: u64) {
+        if self.working_set.load(Relaxed) <= release_limit {
+            return;
+        }
+        let mut requests = self
+            .working_set_requests
+            .lock()
+            .expect("working-set requests");
+        requests.insert(requester.to_owned(), release_limit);
+        let Ok(reclaim) = Arc::clone(&self.working_set_reclaim).try_lock_owned() else {
+            return;
+        };
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let requests = {
+                    let mut pending = shared
+                        .working_set_requests
+                        .lock()
+                        .expect("working-set requests");
+                    if pending.is_empty() {
+                        // Unlock while still holding the inbox: a concurrent
+                        // caller either left a pending request for this worker
+                        // or observes an available sweep gate and starts one.
+                        drop(reclaim);
+                        return;
+                    }
+                    std::mem::take(&mut *pending)
+                };
+                shared.reclaim_for_blocked_readers(requests).await;
+            }
+        });
+    }
+
+    async fn reclaim_for_blocked_readers(self: &Arc<Self>, requests: HashMap<String, u64>) {
+        let release_limit = || {
+            requests
+                .iter()
+                .filter(|(key, _)| self.pool.blocked_on(key).is_some())
+                .map(|(_, limit)| *limit)
+                .min()
+        };
+        if release_limit().is_none() {
+            return;
+        }
+        let mut donors = {
+            let renditions = self.renditions.lock().await;
+            renditions
+                .values()
+                .filter(|rendition| {
+                    !rendition.ephemeral_processing && rendition.private_storage.is_none()
+                })
+                .map(|rendition| {
+                    let since = *rendition.dormant_since.lock().expect("dormant lock");
+                    (since, Arc::clone(rendition))
+                })
+                .collect::<Vec<_>>()
+        };
+        donors.sort_unstable_by_key(|(since, _)| (since.is_none(), *since));
+        let before = self.working_set.load(Relaxed);
+        let waiting_requester = |donor: &Rendition| {
+            requests.contains_key(&donor.key) && self.pool.blocked_on(&donor.key).is_some()
+        };
+        for (_, donor) in donors.iter().take_while(|(since, _)| since.is_some()) {
+            if !release_limit().is_some_and(|limit| self.working_set.load(Relaxed) > limit) {
+                break;
+            }
+            if !waiting_requester(donor) {
+                self.purge_dormant(&donor.key, Duration::ZERO, Some(donor))
+                    .await;
+            }
+        }
+        let mut donors = donors
+            .into_iter()
+            .map(|(_, donor)| donor)
+            .collect::<Vec<_>>();
+        let mut trimmed = 0_u64;
+        // A busy attachment or reader transition is temporary. Give only
+        // those donors one bounded retry, without scheduling another driver
+        // pass when every remaining byte is protected.
+        for attempt in 0..2 {
+            let mut busy = Vec::new();
+            for donor in donors {
+                let Some(limit) = release_limit() else {
+                    break;
+                };
+                let wanted = self.working_set.load(Relaxed).saturating_sub(limit);
+                if wanted == 0 {
+                    break;
+                }
+                // An earlier requester can become a safe donor after its
+                // wait and readers are gone, even within the same batch.
+                if waiting_requester(&donor) {
+                    continue;
+                }
+                match self.trim_working_set_donor(&donor, wanted).await {
+                    Some(bytes) => trimmed += bytes,
+                    None => busy.push(donor),
+                }
+            }
+            if attempt == 1 || busy.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            donors = busy;
+        }
+        if trimmed > 0 {
+            self.kick_all();
+        }
+        tracing::debug!(
+            target: "plurxd::vodserve", requests = requests.len(), before,
+            after = self.working_set.load(Relaxed), trimmed,
+            "node-wide working-set pressure sweep"
+        );
+    }
+
+    async fn trim_working_set_donor(
+        self: &Arc<Self>,
+        donor: &Arc<Rendition>,
+        wanted: u64,
+    ) -> Option<u64> {
+        let Ok(_build) = self.rendition_build_gate(&donor.key).try_lock_owned() else {
+            return None;
+        };
+        if donor.closed.load(Relaxed)
+            || donor.ephemeral_processing
+            || donor.private_storage.is_some()
+            || donor.preparation().is_some()
+            || crate::playback_cache::is_pinned(donor.dir.path())
+        {
+            return Some(0);
+        }
+        let intervals = match self.store.quality_reserved_intervals(&donor.key).await {
+            Ok(intervals) => intervals,
+            Err(error) => {
+                tracing::warn!(target: "plurxd::vodserve", rendition = %donor.key, %error,
+                    "retaining donor media with unknown continuous dependencies");
+                return Some(0);
+            }
+        };
+        let Ok(mut windows) = continuous_dependency_windows(&donor.plan, &intervals) else {
+            return Some(0);
+        };
+        let mut manifest = donor.manifest.lock().await;
+        if manifest.is_admitted() || manifest.is_reserved() {
+            return Some(0);
+        }
+        // Some attachment paths acquire readers before manifest. Never wait
+        // for readers while holding a manifest that attachment may need.
+        let Ok(readers) = donor.readers.try_lock() else {
+            return None;
+        };
+        windows.extend(
+            readers
+                .values()
+                .filter(|reader| !reader.authority_only)
+                .map(|reader| reader_window(reader, donor.seconds_per_segment)),
+        );
+        windows.extend(
+            self.pool
+                .retained(&donor.key)
+                .into_iter()
+                .chain(
+                    self.pool
+                        .demands(&donor.key)
+                        .into_iter()
+                        .map(|wait| wait.index),
+                )
+                .map(|index| ReaderWindow {
+                    back: 0,
+                    playhead: index,
+                    frontier: index,
+                    ahead: 0,
+                }),
+        );
+        match donor.dir.make_room(&mut manifest, &windows, wanted).await {
+            Ok(freed) => {
+                donor.free_unadmitted(self, freed.bytes);
+                if let Some(error) = freed.error {
+                    tracing::warn!(target: "plurxd::vodserve", rendition = %donor.key,
+                        bytes = freed.bytes, %error, "working-set donor sweep stopped early");
+                }
+                Some(freed.bytes)
+            }
+            Err(error) => {
+                tracing::warn!(target: "plurxd::vodserve", rendition = %donor.key, %error,
+                    "evicting working-set donor media");
+                Some(0)
+            }
+        }
     }
 
     /// Kick EVERY rendition's driver — for events that change the node-wide

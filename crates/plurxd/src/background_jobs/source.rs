@@ -11,11 +11,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-// `source.rs` is itself a #[path] module, so children resolve beside it.
-#[path = "source/completion.rs"]
-mod completion;
-pub(crate) use completion::{Holder as SourceHolder, Operation as SourceOperation, RawRetirement};
-
 struct Spent {
     bytes: u64,
     retain_until_ms: i64,
@@ -203,7 +198,6 @@ pub(crate) struct SourceReadBudget {
     changed: tokio::sync::Notify,
     pacing_waiters: AtomicUsize,
     pause_controller: Mutex<Option<plurx_core::process::bounded::SourcePauseController>>,
-    completion: Option<Arc<completion::Completion>>,
     #[cfg(all(test, target_os = "linux"))]
     test_pause_acks: Mutex<Vec<SourcePauseAckObservation>>,
 }
@@ -242,76 +236,9 @@ impl SourceReadBudget {
             changed: tokio::sync::Notify::new(),
             pacing_waiters: AtomicUsize::new(0),
             pause_controller: Mutex::new(None),
-            completion: None,
             #[cfg(all(test, target_os = "linux"))]
             test_pause_acks: Mutex::new(Vec::new()),
         })
-    }
-    pub(crate) fn with_completion(
-        store: Arc<dyn Store>,
-        custody: &plurx_core::store::background_jobs_resources::BackgroundSourceCustodyToken,
-        cancel: CancellationToken,
-        authorize: CancellationToken,
-    ) -> Arc<Self> {
-        let mut budget = Self::new(Arc::clone(&store), custody.owner.clone(), cancel.clone());
-        // This bounded enrollment audits the Linux strict probe collector.
-        // Other platform parser lifetimes retain their existing explicit join.
-        if cfg!(target_os = "linux") {
-            Arc::get_mut(&mut budget)
-                .expect("new source budget")
-                .completion = Some(completion::Completion::start(
-                store,
-                custody.clone(),
-                cancel,
-                authorize,
-            ));
-        }
-        budget
-    }
-    pub(crate) fn enroll_preparation(
-        &self,
-        source: Arc<std::fs::File>,
-    ) -> Result<Option<SourceOperation>, String> {
-        self.completion
-            .as_ref()
-            .map(|owner| owner.enroll(source))
-            .transpose()
-    }
-    pub(crate) fn register_source_file(&self, source: Arc<std::fs::File>) -> Result<(), String> {
-        self.completion
-            .as_ref()
-            .map_or(Ok(()), |owner| owner.file(source))
-    }
-    pub(crate) fn source_holder(&self) -> Result<Option<SourceHolder>, String> {
-        self.completion
-            .as_ref()
-            .map(|owner| owner.holder())
-            .transpose()
-            .map(Option::flatten)
-    }
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn raw_retirement(&self) -> Result<Option<RawRetirement>, String> {
-        self.completion
-            .as_ref()
-            .map(|owner| owner.raw())
-            .transpose()
-            .map(Option::flatten)
-    }
-    /// Call after the loss token fired. True when the live completion ledger
-    /// (not the caller) settles this custody once every holder retires.
-    pub(crate) fn completion_owns_settlement(&self) -> bool {
-        self.completion
-            .as_ref()
-            .is_some_and(|owner| owner.owns_settlement())
-    }
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn completion_observation(&self) -> Option<(usize, usize, bool)> {
-        self.completion.as_ref().map(|owner| owner.observation())
-    }
-    pub(crate) fn untracked_source_capability(&self) {
-        if let Some(owner) = &self.completion {
-            owner.veto();
-        }
     }
     pub(super) fn job_token(&self) -> Option<&plurx_core::store::background_jobs::JobToken> {
         match &self.owner {
@@ -583,6 +510,55 @@ impl SourceReadBudget {
     }
 }
 
+/// This runs inside the pre-existing read owner, never in Drop or a new actor.
+/// Close-before-resolve fences delayed registration/renewal acknowledgements.
+pub(crate) async fn settle_read_lease(
+    store: &Arc<dyn plurx_core::store::Store>,
+    owner: &plurx_core::store::background_jobs_resources::BackgroundSourceOwner,
+    mut receipt: Option<plurx_core::store::background_jobs_resources::BackgroundSourceCustodyToken>,
+    physical_joined: bool,
+) {
+    loop {
+        match store
+            .close_read_attestation_source_lease(owner.clone(), crate::state::clock_ms())
+            .await
+        {
+            Ok(_) => break,
+            Err(error) => {
+                tracing::warn!(%error,"source read lease settlement pending");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+    loop {
+        if let Some(held) = receipt.take() {
+            if physical_joined {
+                crate::background_jobs::settle_joined_source_custody(store, held).await;
+            } else {
+                crate::background_jobs::release_unread_source_lease(store, held).await;
+            }
+            return;
+        } else {
+            use plurx_core::store::background_jobs_resources::BackgroundSourceRegistration;
+            match store
+                .register_background_source_custody(owner.clone(), crate::state::clock_ms())
+                .await
+            {
+                Ok(BackgroundSourceRegistration::Registered(held)) => {
+                    receipt = Some(held);
+                    continue;
+                }
+                Ok(
+                    BackgroundSourceRegistration::LostOwnership
+                    | BackgroundSourceRegistration::NotRequired,
+                ) => return,
+                Err(error) => tracing::warn!(%error,"resolving source read lease receipt"),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 tokio::task_local! { static SOURCE_BUDGET:Arc<SourceReadBudget>; }
 pub(crate) async fn budgeted<T>(
     budget: Arc<SourceReadBudget>,
@@ -641,17 +617,6 @@ mod tests {
             .expect("admit quota-pacing probe");
         let cancel = CancellationToken::new();
         let shutdown = CancellationToken::new();
-        let now = crate::state::clock_ms();
-        // A real exhausted finite receipt: the allocator's existing timer
-        // advances to a fresh Store grant while the process is verified held.
-        // Install after fixture setup/admission; their time is not quota time.
-        *budget.grant.lock().await = Some(BackgroundSourceServiceGrant {
-            receipt_id: uuid::Uuid::new_v4().to_string(),
-            epoch_id: now / 5000,
-            expires_at_ms: now + 3000,
-            byte_allowance: Some(0),
-            resource_keys: vec!["source_io".into()],
-        });
         let started = tokio::time::Instant::now();
         let child_finished = Arc::new(Mutex::new(None));
         let finished = Arc::clone(&child_finished);
@@ -725,7 +690,23 @@ mod tests {
                             });
                         result
                     };
-                    let (child, allowance) = tokio::join!(child, budget.allowance(1));
+                    let allowance = async {
+                        // Start the finite hold with the read, after fragment
+                        // admission and the initial source-authority check.
+                        // Their latency must not consume this test receipt.
+                        let mut grant = budget.grant.lock().await;
+                        let now = crate::state::clock_ms();
+                        *grant = Some(BackgroundSourceServiceGrant {
+                            receipt_id: uuid::Uuid::new_v4().to_string(),
+                            epoch_id: now / 5000,
+                            expires_at_ms: now + 3000,
+                            byte_allowance: Some(0),
+                            resource_keys: vec!["source_io".into()],
+                        });
+                        drop(grant);
+                        budget.allowance(1).await
+                    };
+                    let (child, allowance) = tokio::join!(child, allowance);
                     drop(activity);
                     allowance.expect("source allowance resolves after the quota hold");
                     child

@@ -18,14 +18,16 @@ pub mod candidate;
 pub mod caps;
 pub mod continuous_quality;
 pub mod desired;
+pub mod dv_provenance;
 pub mod enhancement;
 pub mod geometry;
+pub mod hdr_devices;
 pub mod intent;
 use crate::transcode::OutputGrade;
 pub use audio::{resolve_audio, AudioAction, AudioDelivery, AudioRoute, AudioSink, DownmixMatrix};
 pub use caps::{
     DeviceCaps, LearnedLimit, LegacyCaps, Transfer, VideoCaps, DECODER_COMPACTION_CONTRACT,
-    MAX_CLIENT_DECODER_ENTRIES,
+    HLS_SPLIT_AV_TRANSPORT, MAX_CLIENT_DECODER_ENTRIES,
 };
 pub use desired::{
     DesiredCodec, DesiredDynamicRange, DesiredQuality, DesiredSelection, DesiredSubtitles,
@@ -245,7 +247,9 @@ impl DeviceProfile {
             .any(|x| x.eq_ignore_ascii_case(codec))
     }
 
-    fn allows_audio_stream(&self, stream: &crate::domain::AudioStream) -> bool {
+    /// Whether `stream` may reach this client as it is, without conversion:
+    /// the per-track audio judgement the plan's `audio_ok` makes.
+    pub fn allows_audio_stream(&self, stream: &crate::domain::AudioStream) -> bool {
         let codec = stream.codec.to_ascii_lowercase();
         // Sink claims decide what the server encodes and what may be passed
         // through. A client that decodes the codec mixes and resamples for its

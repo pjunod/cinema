@@ -62,6 +62,11 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
     let req = ready_native_fel_request();
     assert!(may_prefer_prepared_native_fel(&req));
 
+    let mut resume = req.clone();
+    resume.start_seconds = 592.252;
+    assert!(may_start_native_fel(&resume));
+    assert!(!may_prefer_prepared_native_fel(&resume));
+
     let exclusions: [fn(&mut SessionRequest); 8] = [
         |req| req.vod_only = true,
         |req| req.passive_vod = true,
@@ -73,7 +78,7 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
         |req| {
             req.candidate_context
                 .as_mut()
-                .expect("request fixture has a selected candidate context")
+                .expect("native FEL request candidate")
                 .selected_candidate
                 .processed_dv = true
         },
@@ -83,6 +88,49 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
         exclude(&mut changed);
         assert!(!may_prefer_prepared_native_fel(&changed));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_fel_local_start_failure_can_try_vod_before_deadline() {
+    use crate::transcode::manager_start::NATIVE_FEL_START_UNAVAILABLE;
+    let error = vod_refusal_error(NATIVE_FEL_START_UNAVAILABLE, "copy producer unavailable");
+    let now = tokio::time::Instant::now();
+    assert!(native_fel_can_try_vod(
+        &error,
+        Some(now + Duration::from_secs(1))
+    ));
+    assert!(!native_fel_can_try_vod(&error, Some(now)));
+    let authority_lost = vod_refusal_error("serving_fence", "serving authority changed");
+    assert!(!native_fel_can_try_vod(&authority_lost, None));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_fel_resume_requires_one_unambiguous_copy_video_stream() {
+    use crate::transcode::manager_start::native_copy_video_index;
+    let video = serde_json::json!({"index": 2, "codec_type":"video"});
+    let audio = serde_json::json!({"index": 0, "codec_type":"audio"});
+    let cover = serde_json::json!({
+        "index": 1, "codec_type": "video", "disposition": {"attached_pic": 1}
+    });
+    let select =
+        |streams| native_copy_video_index(&serde_json::json!({"streams": streams}).to_string());
+    assert_eq!(select(vec![audio.clone(), video.clone()]), Some(2));
+    assert_eq!(select(vec![audio.clone(), cover.clone()]), None);
+    // A cover ahead of the picture is what `0:v:0` maps: refused.
+    assert_eq!(select(vec![audio.clone(), cover, video.clone()]), None);
+    // An MKV poster attachment after the picture (a library remux with an
+    // MJPEG poster at stream 45) leaves `0:v:0` on the picture: the resume
+    // keeps it.
+    let poster = serde_json::json!({
+        "index": 45, "codec_type": "video", "codec_name": "mjpeg",
+        "disposition": {"attached_pic": 1}
+    });
+    assert_eq!(select(vec![audio.clone(), video.clone(), poster]), Some(2));
+    // Two real video tracks stay ambiguous.
+    let second = serde_json::json!({"index": 3, "codec_type": "video"});
+    assert_eq!(select(vec![audio, video, second]), None);
 }
 
 #[cfg(target_os = "linux")]
@@ -446,12 +494,15 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
         sustainable: true,
     };
     let mut request = SessionRequest {
+        split_audio: false,
+        vod_copy_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
         continuous_media: None,
         quality_catalog: None,
+        accepted_processed_ask: None,
         candidate_context: Some(Box::new(TranscodeManager::candidate_context(&candidate))),
         vod_only: false,
         passive_vod: false,
@@ -508,6 +559,7 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
             live_recovery: true,
             output_preparation: crate::vodserve::OutputPreparation::CopyAndEncoded,
             output_budget_bytes: 4 << 30,
+            source_burst_secs: crate::transcode::HLS_BURST_SECS_DEFAULT,
         },
         encoding: None,
         session_id: session_id.into(),

@@ -37,8 +37,7 @@ def workflow_gate(**outputs):
         script_lines.append(line)
     script = textwrap.dedent("\n".join(script_lines))
     values = dict(SELECT="success", BUILD="true", ARCHIVE="success", SHARDS="[1, 2]",
-                  SHARD="success", VERDICT="success", COMPLETE="true", FAILURES="false", BASELINE="success",
-                  ABSENT_ONLY="false", ABSENT="false", TRAIN_TESTS="")
+                  SHARD="success", VERDICT="success", COMPLETE="true", FAILURES="false", BASELINE="success")
     values.update(outputs)
     environment = os.environ.copy()
     for name, value in values.items():
@@ -440,7 +439,7 @@ class ReceiptAuthenticationTests(unittest.TestCase):
         produced = dict(call.args for call in emitted.call_args_list)
         self.assertEqual(produced["shards"], [])
         self.assertEqual(produced["tests"], "0")
-        result = workflow_gate(SHARDS=json.dumps(produced["shards"]), SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="", ABSENT="")
+        result = workflow_gate(SHARDS=json.dumps(produced["shards"]), SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_valid_empty_selection_produces_explicit_false_without_a_workflow_default(self):
@@ -566,178 +565,6 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(ru.shard_count(ru.TESTS_PER_SHARD), 1)
         self.assertEqual(ru.shard_count(ru.TESTS_PER_SHARD + 1), 2)
         self.assertEqual(ru.shard_count(10 ** 6), ru.MAX_SHARDS)
-
-
-class NamedTestsTests(unittest.TestCase):
-    """A merge-train probe's Train-Tests: exactly those tests, run now."""
-    A, B, C = "app t::a", "app::bin/app m::c", "core c::d"
-
-    def doc(self):
-        entry = lambda due: {"key": "1" * 64, "base_key": "1" * 64, "due": due, "only": None, "reason": []}
-        return {"head": "a" * 40, "base": "b" * 40, "crates": {"app": entry(False), "core": entry(True)}}
-
-    def test_ids_parse_as_nextest_prints_them(self):
-        self.assertEqual(ru.parse_test_ids(f"{self.B}, {self.A},{self.A}"), [self.A, self.B])
-        self.assertEqual(ru.parse_test_ids(""), [])
-        for bad in ("app", "app t::a extra", "app t::a;rm"):
-            with self.assertRaises(ru.UnitsError):
-                ru.parse_test_ids(bad)
-
-    def test_named_tests_make_exactly_their_crates_due_whatever_the_keys_say(self):
-        doc = ru.restrict_to_tests(self.doc(), [self.A, self.B])
-        self.assertTrue(doc["crates"]["app"]["due"])
-        self.assertFalse(doc["crates"]["core"]["due"])  # content-due, but not named
-        self.assertEqual(doc["crates"]["app"]["exact"], [self.A, self.B])
-        self.assertEqual(doc["crates"]["app"]["only"], ["m::c", "t::a"])
-
-    def test_an_unknown_crate_is_carried_as_absent_not_a_select_failure(self):
-        doc = ru.restrict_to_tests(self.doc(), ["ghost t::a", self.A])
-        self.assertEqual(doc["absent"], ["ghost t::a"])
-        self.assertTrue(doc["crates"]["app"]["due"])
-        with self.assertRaises(ru.UnitsError):
-            ru.parse_test_ids("ghost")  # malformed still fails closed
-
-    def test_the_plan_runs_exactly_the_named_ids_and_adopts_nothing(self):
-        config = ru.Config.load(CONFIG)
-        listing_ = listing(**{"app": [("t::a", False), ("t::b", False), ("m::c", False)],
-                              "app::bin/app": [("m::c", False)]})
-        pending = {"crates": {"app": {"key": "1" * 64, "passed": [], "only": ["m::c", "t::a"],
-                                      "exact": ["app::bin/app m::c", "app t::a"]}}}
-        plan = ru.make_plan({"head": "a" * 40, "base": "b" * 40}, pending, listing_, config, run=5)
-        self.assertEqual(plan["crates"]["app"]["remaining"], ["app t::a", "app::bin/app m::c"])  # not `app m::c`
-        self.assertEqual(plan["crates"]["app"]["adopted"], [])
-
-    def test_a_named_id_the_listing_lacks_is_absent_and_the_others_still_run(self):
-        config = ru.Config.load(CONFIG)
-        pending = {"crates": {"app": {"key": "1" * 64, "passed": [], "only": ["t::a", "t::gone"],
-                                      "exact": ["app t::a", "app t::gone"]}}}
-        plan = ru.make_plan({"head": "a" * 40, "base": "b" * 40}, pending, listing(app=[("t::a", False)]), config, run=5)
-        self.assertEqual(plan["crates"]["app"]["remaining"], ["app t::a"])
-        self.assertEqual(plan["crates"]["app"]["absent"], ["app t::gone"])
-
-    def test_adopt_never_takes_a_pass_from_a_receipt_for_a_named_test(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            sel, out = Path(tmp) / "sel.json", Path(tmp) / "pending.json"
-            doc = ru.restrict_to_tests(self.doc(), [self.A])
-            ru.write_json(sel, doc)
-            with mock.patch.object(ru, "Tree") as tree, mock.patch.object(ru, "history") as history, \
-                    mock.patch.dict(os.environ, {"GITHUB_TOKEN": "x", "GITHUB_RUN_ID": "1"}), \
-                    mock.patch.object(ru, "forge_from_environment", return_value=object()), \
-                    mock.patch.object(ru, "Authenticator"):
-                tree.return_value.text.return_value = CONFIG
-                ru.command_adopt(mock.Mock(selection=str(sel), output=str(out)))
-            history.assert_not_called()
-            pending = json.loads(out.read_text())
-            self.assertEqual(pending["crates"]["app"]["passed"], [])
-            self.assertEqual(pending["crates"]["app"]["exact"], [self.A])
-
-
-class NamedVerdictTests(unittest.TestCase):
-    def run_verdict(self, passed=(), failed=(), absent=()):
-        planned = [t for t in ("app t::a", "app t::b") if t not in absent]
-        plan = {"run": 9, "shards": 1, "head": "a" * 40, "base": "b" * 40, "crates": {
-            "app": {"key": "1" * 64, "listing": {"count": 2, "sha256": "2" * 64}, "adopted": [],
-                    "remaining": planned, "serial": [], "exact": ["app t::a", "app t::b"],
-                    "absent": list(absent)}}}
-        receipt = {"schema": 1, "run": 9, "shards": 1, "head": "a" * 40, "index": 1,
-                   "results": {"app": {"passed": list(passed), "failed": list(failed), "skipped": []}}}
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ru.write_json(root / "plan.json", plan)
-            ru.write_json(root / "shards" / "1" / "receipt.json", receipt)
-            captured = []
-            with mock.patch.object(ru, "STATE", root / "state"), mock.patch.object(ru, "emit") as emit, \
-                    mock.patch.object(ru, "summarize", side_effect=lambda lines: captured.append("\n".join(lines))):
-                ru.command_verdict(mock.Mock(plan=str(root / "plan.json"), receipts=str(root / "shards"),
-                                             output=str(root / "receipts")))
-            self.written = {"named": json.loads((root / "state" / "named.json").read_text()),
-                            "receipt": json.loads((root / "receipts" / "app" / "receipt.json").read_text())}
-            return {c.args[0]: c.args[1] for c in emit.call_args_list}, captured[0]
-
-    def test_every_named_test_reports_its_actual_outcome(self):
-        outputs, text = self.run_verdict(passed=["app t::a"], failed=["app t::b"])
-        self.assertIn("named `app t::a`: PASS", text)
-        self.assertIn("named `app t::b`: FAIL", text)
-        self.assertEqual(outputs["failures"], "true")
-        self.assertEqual(outputs["complete"], "true")
-
-    def test_an_absent_named_test_is_reported_distinctly_and_is_never_a_pass(self):
-        outputs, text = self.run_verdict(passed=["app t::a"], absent=["app t::b"])
-        self.assertIn("\nABSENT app t::b", "\n" + text)
-        self.assertIn("named `app t::a`: PASS", text)
-        # The verdict job itself succeeds; only the gate fails on absent.
-        self.assertEqual(outputs["complete"], "true")
-        self.assertEqual(outputs["absent"], "true")
-
-    def test_a_mixed_probe_reports_absent_and_a_failing_present_test(self):
-        outputs, text = self.run_verdict(failed=["app t::a"], absent=["app t::b"])
-        self.assertIn("named `app t::a`: FAIL", text)
-        self.assertIn("\nABSENT app t::b", "\n" + text)
-        self.assertEqual((outputs["complete"], outputs["failures"], outputs["absent"]), ("true", "true", "true"))
-
-    def test_an_absent_id_of_a_missing_crate_is_reported_by_the_verdict(self):
-        plan = {"run": 9, "shards": 1, "head": "a" * 40, "base": "b" * 40, "crates": {},
-                "absent": ["ghost t::a"]}
-        receipt = {"schema": 1, "run": 9, "shards": 1, "head": "a" * 40, "index": 1, "results": {}}
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ru.write_json(root / "plan.json", plan)
-            ru.write_json(root / "shards" / "1" / "receipt.json", receipt)
-            captured = []
-            with mock.patch.object(ru, "STATE", root / "state"), mock.patch.object(ru, "emit") as emit, \
-                    mock.patch.object(ru, "summarize", side_effect=lambda lines: captured.append("\n".join(lines))):
-                ru.command_verdict(mock.Mock(plan=str(root / "plan.json"), receipts=str(root / "shards"),
-                                             output=str(root / "receipts")))
-            outputs = {c.args[0]: c.args[1] for c in emit.call_args_list}
-        self.assertIn("\nABSENT ghost t::a", "\n" + captured[0])
-        self.assertEqual((outputs["complete"], outputs["absent"]), ("true", "true"))
-
-    def test_all_absent_builds_nothing_and_the_verdict_runs_from_the_select_plan(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            doc = {"head": "a" * 40, "base": "b" * 40, "crates": {}, "tests": ["ghost t::a"], "absent": ["ghost t::a"]}
-            ru.write_json(root / "sel.json", doc)
-            emitted = {}
-            with mock.patch.object(ru, "Tree") as tree, mock.patch.object(ru, "STATE", root / "state"), \
-                    mock.patch.object(ru, "emit", side_effect=lambda k, v: emitted.update({k: v})), \
-                    mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "7"}, clear=False):
-                os.environ.pop("GITHUB_TOKEN", None)
-                tree.return_value.text.return_value = CONFIG
-                ru.command_adopt(mock.Mock(selection=str(root / "sel.json"), output=str(root / "pending.json")))
-                self.assertEqual((emitted["build"], emitted["absent_only"]), ("false", "true"))
-                plan = json.loads((root / "state" / "plan.json").read_text())
-                self.assertEqual((plan["shards"], plan["crates"], plan["absent"]), (0, {}, ["ghost t::a"]))
-                captured = []
-                with mock.patch.object(ru, "summarize", side_effect=lambda lines: captured.append("\n".join(lines))):
-                    (root / "shards").mkdir()
-                    ru.command_verdict(mock.Mock(plan=str(root / "state" / "plan.json"),
-                                                 receipts=str(root / "shards"), output=str(root / "receipts")))
-            self.assertIn("Rust units verdict: 0 passed, 0 failed, 0 adopted.", captured[0])
-            self.assertIn("\nABSENT ghost t::a", "\n" + captured[0])
-            self.assertEqual((emitted["complete"], emitted["absent"]), ("true", "true"))
-
-    def test_the_all_absent_wiring_skips_archive_and_shards_and_the_gate_fails(self):
-        stage = (ROOT / ".github/workflows/rust-units.yml").read_text()
-        # Raw producer output: a missing `absent_only` must not default to false.
-        self.assertIn("absent_only: ${{ steps.adopt.outputs.absent_only }}\n", stage)
-        self.assertIn("needs.select.outputs.absent_only == 'true'", stage)
-        # NamedProbeGateTests exercises the actual shell's absent-only refusal.
-        self.assertNotIn("none()", (ROOT / "validation/rust_units.py").read_text())
-
-    def test_the_gate_fails_on_absent_but_the_verdict_job_does_not(self):
-        stage = (ROOT / ".github/workflows/rust-units.yml").read_text()
-        self.assertIn("absent: ${{ steps.verdict.outputs.absent }}", stage)
-        self.assertIn('[ "$ABSENT" = false ]', stage)
-
-    def test_the_absent_status_reaches_the_json_and_the_receipt(self):
-        self.run_verdict(passed=["app t::a"], absent=["app t::b"])
-        self.assertEqual(self.written["named"]["tests"], {"app t::a": "passed", "app t::b": "absent"})
-        self.assertEqual(self.written["receipt"]["absent"], ["app t::b"])
-
-    def test_a_named_test_that_did_not_run_is_incomplete_and_never_a_pass(self):
-        outputs, text = self.run_verdict(passed=["app t::a"])
-        self.assertIn("named `app t::b`: NOT RUN", text)
-        self.assertEqual(outputs["complete"], "false")
 
 
 class VerdictTests(unittest.TestCase):
@@ -941,7 +768,7 @@ class RepositoryContractTests(unittest.TestCase):
         unit_job = lane.split("\n  rust_units:\n", 1)[1].split("\n  web_compile:", 1)[0]
         self.assertIn("needs.scope.outputs.rust_units == 'true'", unit_job)
         self.assertNotIn("needs.scope.outputs.rust ==", unit_job)
-        self.assertIn("rust_units: ${{ steps.scope.outputs.rust_units || 'true' }}", lane)
+        self.assertIn("rust_units: ${{ steps.scope.outputs.rust_units }}", lane)
 
     def test_the_default_filter_covers_exactly_the_argv_detected_child_fixtures(self):
         children = set()
@@ -978,7 +805,7 @@ class StrictGateTests(unittest.TestCase):
         missing_build = workflow_gate(BUILD="", ARCHIVE="skipped", SHARDS="", SHARD="skipped",
                                       VERDICT="skipped", COMPLETE="", FAILURES="")
         self.assertNotEqual(missing_build.returncode, 0)
-        missing_plan = workflow_gate(SHARDS="", SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="", ABSENT="")
+        missing_plan = workflow_gate(SHARDS="", SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="")
         self.assertNotEqual(missing_plan.returncode, 0)
 
     def test_baseline_failure_never_substitutes_for_a_positive_pass(self):
@@ -988,7 +815,7 @@ class StrictGateTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_missing_malformed_and_unknown_required_outputs_fail_closed(self):
-        for name in ("SELECT", "BUILD", "ABSENT_ONLY", "ARCHIVE", "SHARD", "VERDICT", "COMPLETE", "FAILURES", "ABSENT"):
+        for name in ("SELECT", "BUILD", "ARCHIVE", "SHARD", "VERDICT", "COMPLETE", "FAILURES"):
             for value in (None, "", "unknown", "TRUE"):
                 with self.subTest(name=name, value=value):
                     result = workflow_gate(**{name: value})
@@ -1005,7 +832,7 @@ class StrictGateTests(unittest.TestCase):
 
     def test_no_due_cases_require_literal_false_and_skipped_downstream_jobs(self):
         fields = dict(BUILD="false", ARCHIVE="skipped", SHARDS="", SHARD="skipped", VERDICT="skipped",
-                      COMPLETE="", FAILURES="", ABSENT="")
+                      COMPLETE="", FAILURES="")
         result = workflow_gate(**fields)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         fields["ARCHIVE"] = "failure"
@@ -1013,19 +840,18 @@ class StrictGateTests(unittest.TestCase):
 
     def test_all_adopted_cases_require_a_valid_empty_plan_and_no_downstream_results(self):
         # Parse the JSON instead of comparing its raw spelling to "[]".
-        fields = dict(SHARDS="[ ]", SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="", ABSENT="")
+        fields = dict(SHARDS="[ ]", SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="")
         result = workflow_gate(**fields)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for unexpected in ({"TRAIN_TESTS": "app t::a"}, {"SHARD": "success"}, {"VERDICT": "success"},
-                           {"COMPLETE": "true"}, {"FAILURES": "false"}, {"ABSENT": "false"}):
+        for unexpected in ({"SHARD": "success"}, {"VERDICT": "success"},
+                           {"COMPLETE": "true"}, {"FAILURES": "false"}):
             with self.subTest(unexpected=unexpected):
                 self.assertNotEqual(workflow_gate(**{**fields, **unexpected}).returncode, 0)
 
-    def test_no_build_selection_rejects_named_tests_and_unexpected_outputs(self):
+    def test_no_build_selection_rejects_unexpected_outputs(self):
         fields = dict(BUILD="false", ARCHIVE="skipped", SHARDS="", SHARD="skipped", VERDICT="skipped",
-                      COMPLETE="", FAILURES="", ABSENT="")
-        for unexpected in ({"TRAIN_TESTS": "app t::a"}, {"ABSENT_ONLY": ""}, {"ABSENT_ONLY": "true"},
-                           {"SHARDS": "[]"}, {"COMPLETE": "true"}, {"FAILURES": "false"}, {"ABSENT": "false"}):
+                      COMPLETE="", FAILURES="")
+        for unexpected in ({"SHARDS": "[]"}, {"COMPLETE": "true"}, {"FAILURES": "false"}):
             with self.subTest(unexpected=unexpected):
                 self.assertNotEqual(workflow_gate(**{**fields, **unexpected}).returncode, 0)
 
@@ -1058,63 +884,6 @@ class MainPromotionGateTests(unittest.TestCase):
             for result in ("skipped", "failure", "cancelled", "", None):
                 with self.subTest(stage=stage, result=result):
                     self.assertNotEqual(main_promotion_gate(**{stage: result}).returncode, 0)
-
-
-class NamedProbeGateTests(unittest.TestCase):
-    """The strict gate on a Train-Tests probe: ABSENT is a result, never a pass."""
-
-    NAMED = dict(TRAIN_TESTS="app t::a,app t::b", SHARDS="[1]")
-
-    def gate(self, **fields):
-        return workflow_gate(**{**self.NAMED, **fields})
-
-    def test_every_named_test_passing_is_the_only_green(self):
-        result = self.gate()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Every named test ran and passed.", result.stdout)
-
-    def test_an_absent_named_test_is_never_a_positive_pass(self):
-        result = self.gate(ABSENT="true")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("absent is never a pass", result.stdout)
-
-    def test_a_missing_or_malformed_named_output_fails_closed(self):
-        for name in ("SELECT", "BUILD", "ABSENT_ONLY", "ARCHIVE", "SHARD", "VERDICT", "COMPLETE", "FAILURES", "ABSENT"):
-            for value in (None, "", "unknown", "TRUE"):
-                with self.subTest(name=name, value=value):
-                    self.assertNotEqual(self.gate(**{name: value}).returncode, 0)
-        for value in (None, "", "null", "true", "{}", "broken", "[0]", "[2]", "[1, true]",
-                      "[1, 1]", "[1, 3]", "[1,2,3,4,5,6,7]"):
-            with self.subTest(shards=value):
-                self.assertNotEqual(self.gate(SHARDS=value).returncode, 0)
-        for fields in ({"COMPLETE": "false"}, {"FAILURES": "true"}, {"SHARDS": "[]"}, {"BUILD": "false"},
-                       {"SHARD": "skipped"}, {"VERDICT": "failure"}, {"ARCHIVE": "skipped"}):
-            with self.subTest(fields=fields):
-                self.assertNotEqual(self.gate(**fields).returncode, 0)
-
-    def test_a_baseline_never_excuses_a_named_failure(self):
-        for baseline in ("success", "failure", "skipped", ""):
-            with self.subTest(baseline=baseline):
-                self.assertNotEqual(self.gate(FAILURES="true", BASELINE=baseline).returncode, 0)
-
-    def test_an_all_absent_probe_reports_absent_from_a_successful_verdict(self):
-        # The archive and shards are skipped; the verdict job ran and succeeded
-        # (ABSENT is its result), and the gate alone says absent is not a pass.
-        fields = dict(BUILD="false", ABSENT_ONLY="true", ARCHIVE="skipped", SHARDS="", SHARD="skipped",
-                      VERDICT="success", COMPLETE="true", FAILURES="false", ABSENT="true")
-        result = self.gate(**fields)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("every named test is absent", result.stdout)
-        self.assertNotIn("unexpected", result.stdout)
-        # A verdict that did not run is a broken probe, reported as such.
-        broken = self.gate(**{**fields, "VERDICT": "skipped"})
-        self.assertNotEqual(broken.returncode, 0)
-        self.assertIn("the verdict ended with skipped", broken.stdout)
-
-    def test_absent_outputs_outside_a_named_probe_fail_closed(self):
-        for fields in ({"ABSENT_ONLY": "true"}, {"ABSENT": "true"}):
-            with self.subTest(fields=fields):
-                self.assertNotEqual(workflow_gate(**fields).returncode, 0)
 
 
 class TestDiskTests(unittest.TestCase):

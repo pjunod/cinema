@@ -24,6 +24,7 @@ env:
 
 jobs:
   resolve:
+    if: github.server_url != 'https://github.com'
     name: resolve immutable release source
     runs-on: [self-hosted, Linux, X64, lab, general]
     timeout-minutes: 5
@@ -129,8 +130,9 @@ jobs:
     name: build, package, and smoke (${{ matrix.arch }})
     needs: resolve
     if: >-
+      github.server_url != 'https://github.com' && (
       always() && needs.resolve.result == 'success' &&
-      needs.resolve.outputs.version_exists != 'true'
+      needs.resolve.outputs.version_exists != 'true' )
     # Each leg builds on its own architecture. arm64 runs on the native
     # aarch64 Linux VM on the M4 lab Mac, never under QEMU on an X64 host:
     # emulated C/C++ stages (FFmpeg, the subtitle engine) overran their build
@@ -345,6 +347,8 @@ jobs:
           done
           python3 trusted-packaging/scripts/build-linux-dolby-ffmpeg --step verify-shipping \
             --root "$audit_dir" --output "$audit_dir"
+      - name: Preflight tagged package workspace space
+        run: trusted-packaging/scripts/release-package-candidate --check-space release-source
       - name: Compile and export the exact tagged binaries
         uses: https://github.com/docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -386,6 +390,15 @@ jobs:
               python3 -m validation.release_dockerfile --list-binaries \
               release-source/Dockerfile
           )
+      - name: Retain the exact tagged binary receipt for one day
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: release-binary-receipt-${{ matrix.arch }}
+          path: release-source/release-bin
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
       - name: Bind release packaging to the selected runtime digest
         env:
           RUNTIME_REF: ${{ steps.runtime.outputs.ref }}
@@ -476,20 +489,11 @@ jobs:
           path: digests
           if-no-files-found: error
           retention-days: 1
-      - name: Retain the exact tagged binary receipt for one day
-        continue-on-error: true
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: release-binary-receipt-${{ matrix.arch }}
-          path: release-source/release-bin
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
 
   reuse:
     name: verify existing release (${{ matrix.arch }})
     needs: resolve
-    if: needs.resolve.outputs.version_exists == 'true'
+    if: github.server_url != 'https://github.com' && (needs.resolve.outputs.version_exists == 'true')
     runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
     timeout-minutes: 20
     strategy:
@@ -564,9 +568,10 @@ jobs:
     name: attach verified release aliases
     needs: [resolve, image, reuse]
     if: >-
+      github.server_url != 'https://github.com' && (
       always() && needs.resolve.result == 'success' &&
       ((needs.resolve.outputs.version_exists == 'true' && needs.reuse.result == 'success') ||
-       (needs.resolve.outputs.version_exists != 'true' && needs.image.result == 'success'))
+       (needs.resolve.outputs.version_exists != 'true' && needs.image.result == 'success')) )
     runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
     timeout-minutes: 30
     concurrency:

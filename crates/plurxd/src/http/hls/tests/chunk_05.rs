@@ -42,6 +42,8 @@ async fn started_session_guard_holds_replacement_gate_until_cleanup_settles() {
         MediaSessionRequestClaim::Acquired { .. }
     ));
     let request = crate::transcode::SessionRequest {
+        split_audio: false,
+        vod_copy_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
@@ -49,6 +51,7 @@ async fn started_session_guard_holds_replacement_gate_until_cleanup_settles() {
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -209,6 +212,8 @@ async fn started_session_cleanup_shipped_shape() {
     let dir = crate::test_tempdir().expect("state dir");
     let fixture = HlsDeliveryFixture::publish(dir.path(), "cleanup-shape").await;
     let request = crate::transcode::SessionRequest {
+        split_audio: false,
+        vod_copy_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
@@ -216,6 +221,7 @@ async fn started_session_cleanup_shipped_shape() {
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2154,6 +2160,99 @@ async fn every_capacity_refusal_class_carries_its_code() {
     }
 }
 
+/// The caps token asks for a split copy; the legacy flag still does; and
+/// `split_audio: false` is the explicit muxed request that outranks the token
+/// (the web player's capacity retry). Neither asks anything of a transcode.
+#[test]
+fn split_copy_request_follows_the_token_and_the_explicit_opt_out() {
+    let request = |body: serde_json::Value| {
+        let create: CreateSession = serde_json::from_value(body).expect("create body");
+        create.into_request(42, 1080).split_audio
+    };
+    let token = serde_json::json!({"v":2,"transports":["hls","hls-split-av-v1"]});
+    let plain = serde_json::json!({"v":2,"transports":["hls"]});
+    assert!(request(serde_json::json!({"playback_id":"p","copy":true,"caps":token})));
+    assert!(request(serde_json::json!({"playback_id":"p","copy":true,"split_audio":true,"caps":plain})));
+    assert!(request(serde_json::json!({"playback_id":"p","copy":true,"split_audio":true})));
+    assert!(!request(serde_json::json!({"playback_id":"p","copy":true,"split_audio":false,"caps":token})));
+    assert!(!request(serde_json::json!({"playback_id":"p","copy":true,"caps":plain})));
+    assert!(!request(serde_json::json!({"playback_id":"p","copy":true})));
+    assert!(!request(serde_json::json!({"playback_id":"p","caps":token})));
+}
+
+/// The owner's admission and the ingress's placement prediction share this
+/// one rule, so a split copy offer is made exactly for the requests the owner
+/// would split (P62 S2 §3).
+#[test]
+fn split_copy_eligibility_is_one_rule_for_owner_and_ingress() {
+    let request = |body: serde_json::Value| {
+        let create: CreateSession = serde_json::from_value(body).expect("create body");
+        let mut request = create.into_request(42, 1080);
+        request.prepare_vod_copy_layout();
+        request
+    };
+    let stream = |index| plurx_core::domain::AudioStream {
+        index,
+        ..Default::default()
+    };
+    let mut file = hls_file(vec![]);
+    file.video_codec = Some("h264".into());
+    file.hdr = None;
+    file.audio_streams = vec![stream(0), stream(1)];
+    let split = request(serde_json::json!({"playback_id":"p","copy":true,"split_audio":true}));
+    let eligible = |request: &crate::transcode::SessionRequest, file| {
+        crate::transcode::split_copy_eligible(request, file)
+    };
+    assert!(eligible(&split, &file));
+    let mut three = file.clone();
+    three.audio_streams.push(stream(2));
+    assert!(eligible(&split, &three));
+    let mut four = three.clone();
+    four.audio_streams.push(stream(3));
+    assert!(eligible(&split, &four), "new layout supports larger groups");
+    let mut one = file.clone();
+    one.audio_streams.truncate(1);
+    assert!(eligible(&split, &one));
+
+    let legacy = crate::transcode::SessionRequest {
+        vod_copy_layout: None,
+        ..split.clone()
+    };
+    assert!(eligible(&legacy, &file));
+    assert!(eligible(&legacy, &three));
+    assert!(
+        !eligible(&legacy, &four),
+        "legacy layout retains its admission rules"
+    );
+    assert!(!eligible(&legacy, &one));
+    let mut silent = file.clone();
+    silent.audio_streams.clear();
+    assert!(!eligible(&split, &silent));
+
+    let mut frozen_mux = split.clone();
+    assert!(frozen_mux.seal_vod_copy_layout(Some(crate::transcode::VodCopyLayout::Muxed), true));
+    assert!(!eligible(&frozen_mux, &file));
+    let mut hevc = file.clone();
+    hevc.video_codec = Some("hevc".into());
+    assert!(!eligible(&split, &hevc));
+    let muxed = request(serde_json::json!({"playback_id":"p","copy":true}));
+    assert!(!eligible(&muxed, &file));
+    let burned = request(
+        serde_json::json!({"playback_id":"p","copy":true,"split_audio":true,"subtitle_burn":3}),
+    );
+    assert!(!eligible(&burned, &file));
+    let transcode = request(serde_json::json!({"playback_id":"p","split_audio":true}));
+    assert!(!eligible(&transcode, &file));
+    let mut dv = split.clone();
+    dv.kind = crate::transcode::SessionKind::Copy {
+        aac: false,
+        preserve_dolby_vision: true,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    assert!(!eligible(&dv, &file));
+}
+
 #[test]
 fn omitted_public_presentation_means_vod_never_live() {
     let create: CreateSession = serde_json::from_value(serde_json::json!({
@@ -2882,6 +2981,8 @@ fn a_sessions_badge_names_the_range_and_the_profile_it_actually_carries() {
 /// A create body with nothing set, to be spread over.
 fn bare_create() -> CreateSession {
     CreateSession {
+        split_audio: None,
+        processed_upgrade: None,
         source_telemetry: None,
         intent: None,
         control_sequence: None,
@@ -3056,6 +3157,7 @@ async fn constrained_hevc_create_without_hls_is_refused_before_request_admission
             HeaderMap::new(),
             super::super::network::RemoteAddress(None),
             Json(CreateSession {
+                processed_upgrade: None,
                 playback_id: playback_id.clone(),
                 request_id: Some(request_id.clone()),
                 copy: Some(true),
@@ -3261,6 +3363,7 @@ async fn passive_vod_public_get_resurrects_same_route_and_stop_fences_late_get()
     let id = uuid::Uuid::new_v4().to_string();
     let incarnation = uuid::Uuid::new_v4().to_string();
     let mut request = CreateSession {
+        processed_upgrade: None,
         playback_id: "passive-http-player".to_owned(),
         request_id: Some(incarnation.clone()),
         copy: Some(true),
@@ -3285,6 +3388,7 @@ async fn passive_vod_public_get_resurrects_same_route_and_stop_fences_late_get()
             live_recovery: true,
             output_preparation: crate::vodserve::OutputPreparation::Off,
             output_budget_bytes: 1 << 30,
+            source_burst_secs: crate::transcode::HLS_BURST_SECS_DEFAULT,
         },
         crate::vodserve::VodAttribution {
             user_name: &user.username,
