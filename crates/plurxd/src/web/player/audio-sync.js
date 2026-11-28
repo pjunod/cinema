@@ -48,6 +48,7 @@ async function setSync(v){
 function subUrl(index){ return tok(playbackFileUrl(playbackFileContextForPlayer(PLAYER),`subs/${index}`)); }
 function subLabelFor(s, index){ return s?subLabelMenu(s):("Subtitle "+(index+1)); }
 function clearSubs(v){
+  v._pgsOverlayCleanup?.();
   v._nativeSubtitleCleanup?.();
   [...v.querySelectorAll("track")].forEach(t=>t.remove());
   try{ for(const t of v.textTracks) t.mode="disabled"; }catch(e){}
@@ -83,18 +84,196 @@ function rememberPlaybackSelection(kind, index){
   if(!PLAYER) return;
   PLAYER.preplay=Object.assign({audio:null,subtitle:null}, PLAYER.preplay||{}, {[kind]:index});
 }
+function pgsOverlayTrack(track,v=null){ return track?.overlay==="pgs-v1"&&pgsOverlaySupported(v); }
+
+// The server publishes sorted, non-overlapping, half-open source-time cues.
+function pgsCueAt(cues,sourceMs){
+  let lo=0,hi=cues.length;
+  while(lo<hi){
+    const mid=lo+Math.floor((hi-lo)/2);
+    if(cues[mid].start_ms<=sourceMs)lo=mid+1;
+    else hi=mid;
+  }
+  const cue=cues[lo-1];
+  return cue&&sourceMs<cue.end_ms?cue:null;
+}
+function pgsAuthoredRect(videoWidth,videoHeight,rect,canvasWidth,canvasHeight){
+  const videoScale=Math.min(rect.width/videoWidth,rect.height/videoHeight);
+  const scale=Math.min(videoWidth*videoScale/canvasWidth,videoHeight*videoScale/canvasHeight);
+  if(!Number.isFinite(scale)||scale<=0)return null;
+  const width=canvasWidth*scale,height=canvasHeight*scale;
+  return {left:rect.left+(rect.width-width)/2,top:rect.top+(rect.height-height)/2,width,height};
+}
+function pgsCueObjects(cue,generation){
+  const within=(value,max)=>Number.isInteger(value)&&value>=0&&value<=max;
+  const width=cue.canvas_width,height=cue.canvas_height;
+  if(!within(width,4096)||!within(height,2160)||!width||!height
+    ||!Array.isArray(cue.objects)||cue.objects.length>64)throw new Error("Invalid PGS cue");
+  return cue.objects.map(object=>{
+    const prefix="overlay/"+generation+"/objects/";
+    if(typeof object.image!=="string"||!object.image.startsWith(prefix)
+      ||!/^[a-f0-9]{64}\.png$/.test(object.image.slice(prefix.length))
+      ||!within(object.x,width)||!within(object.y,height)
+      ||!within(object.width,width-object.x)||!within(object.height,height-object.y)
+      ||!object.width||!object.height)throw new Error("Invalid PGS object");
+    return object;
+  });
+}
+function attachPgsOverlay(v,me,index){
+  me._pgsOverlayCleanup?.();
+  const host=v.parentElement;
+  if(!host)return;
+  const context=playbackFileContextForPlayer(me),binding=me.fileContext,fileId=me.fileId;
+  const attachment=me.mediaAttachment,serial=me.captionIntentSerial,auth=AUTH_GENERATION;
+  const canvas=document.createElement("canvas"),drawing=canvas.getContext("2d");
+  if(!drawing)return;
+  canvas.className="pgs-overlay";
+  canvas.hidden=true;
+  canvas.setAttribute("aria-hidden","true");
+  host.appendChild(canvas);
+  const lifecycle=new AbortController();
+  const options={signal:lifecycle.signal};
+  const current=()=>!lifecycle.signal.aborted&&PLAYER===me&&me.mediaAttachment===attachment
+    &&me.fileContext===binding&&me.fileId===fileId&&me.captionIntentSerial===serial
+    &&me.curSub===index&&document.getElementById("video")===v&&AUTH_GENERATION===auth;
+  let manifest=null,chosen=null,painted=null,request=null,frame=null,retry=null,unsupported=false;
+  const prepareDeadline=performance.now()+600_000;
+  const resize=new ResizeObserver(layout);
+  const clear=()=>{
+    request?.abort();
+    request=null;
+    chosen=null;
+    painted=null;
+    canvas.hidden=true;
+    drawing.clearRect(0,0,canvas.width,canvas.height);
+  };
+  const stop=()=>{
+    lifecycle.abort();
+    if(frame!=null)cancelPlaybackVideoFrame(v,frame);
+    clearTimeout(retry);
+    resize.disconnect();
+    clear();
+    canvas.remove();
+    if(v._pgsOverlayCleanup===stop)v._pgsOverlayCleanup=null;
+    if(me._pgsOverlayCleanup===stop)me._pgsOverlayCleanup=null;
+  };
+  function layout(){
+    if(!painted)return;
+    const box=v.getBoundingClientRect(),parent=host.getBoundingClientRect();
+    const rect=pgsAuthoredRect(v.videoWidth,v.videoHeight,
+      {left:box.left-parent.left,top:box.top-parent.top,width:box.width,height:box.height},
+      painted.canvas_width,painted.canvas_height);
+    canvas.hidden=!rect;
+    if(rect)for(const edge of ["left","top","width","height"])canvas.style[edge]=rect[edge]+"px";
+  }
+  const sourceClock=(mediaTime)=>Math.round((mediaTime+(me.offset||0))*1000);
+  const notice=()=>raisePlaybackSurface("degraded_notice",{title:"Couldn't load that subtitle overlay"});
+  async function paint(cue,activeRequest){
+    const images=await Promise.allSettled(pgsCueObjects(cue,manifest.generation).map(async object=>{
+      const response=await api(playbackFileApiPath(context,"subs/"+index+"/"+object.image),
+        {raw:true,signal:activeRequest.signal});
+      const blob=await response.blob();
+      if(activeRequest.signal.aborted)throw new Error("PGS cue changed");
+      return {object,bitmap:await createImageBitmap(blob)};
+    }));
+    try{
+      if(!current()||request!==activeRequest||activeRequest.signal.aborted||v.seeking
+        ||!pgsOverlaySupported(v)||pgsCueAt(manifest.cues,sourceClock(v.currentTime))!==cue)return;
+      if(images.some(image=>image.status!=="fulfilled"))throw new Error("PGS object unavailable");
+      canvas.width=cue.canvas_width;
+      canvas.height=cue.canvas_height;
+      for(const image of images){
+        if(image.status!=="fulfilled")continue;
+        const {object,bitmap}=image.value;
+        drawing.drawImage(bitmap,object.x,object.y,object.width,object.height);
+      }
+      painted=cue;
+      layout();
+    }finally{
+      for(const image of images)if(image.status==="fulfilled")image.value.bitmap.close();
+    }
+  }
+  function update(mediaTime){
+    if(!current()){stop();return;}
+    if(!pgsOverlaySupported(v)||v.seeking){clear();return;}
+    if(!manifest||v.readyState<2)return;
+    const cue=pgsCueAt(manifest.cues,sourceClock(mediaTime));
+    if(cue===chosen)return;
+    clear();
+    if(!cue)return;
+    chosen=cue;
+    const activeRequest=new AbortController();
+    request=activeRequest;
+    void paint(cue,activeRequest).catch(()=>{
+      if(current()&&request===activeRequest&&!activeRequest.signal.aborted)notice();
+    });
+  }
+  function arm(){
+    frame=requestPlaybackVideoFrame(v,(_now,metadata)=>{
+      frame=null;
+      update(metadata.mediaTime);
+      if(current())arm();
+    });
+  }
+  function surface(){
+    if(!current()){stop();return;}
+    const blocked=!pgsOverlaySupported(v);
+    if(blocked&&!unsupported)raisePlaybackSurface("degraded_notice",
+      {title:"Bitmap subtitles are unavailable in this presentation mode."});
+    unsupported=blocked;
+    update(v.currentTime);
+  }
+  function retryManifest(delay){
+    retry=setTimeout(loadManifest,Math.min(5000,Math.max(1000,delay||1000)));
+  }
+  async function loadManifest(){
+    try{
+      const response=await api(playbackFileApiPath(context,"subs/"+index+"/overlay.json"),
+        {raw:true,signal:lifecycle.signal});
+      const data=await response.json();
+      if(!current())return;
+      if(response.status===202&&performance.now()<prepareDeadline){
+        retryManifest(data.retry_after_ms);
+        return;
+      }
+      const sourceId=context.source_ref.kind==="local"?context.source_ref.file_id:context.source_file_id;
+      if(response.status!==200||data.schema!==1||data.kind!=="pgs"||data.timebase!=="source_ms"
+        ||typeof data.file_id!=="number"
+        ||(Number.isSafeInteger(data.file_id)&&String(data.file_id)!==String(sourceId))||data.track_index!==index
+        ||typeof data.generation!=="string"||!/^[a-f0-9]{64}$/.test(data.generation)
+        ||!Array.isArray(data.cues)||data.cues.length>250_000)throw new Error("Invalid PGS manifest");
+      manifest=data;
+      update(v.currentTime);
+    }catch(error){
+      if(!current())return;
+      if(error.status===503&&performance.now()<prepareDeadline)retryManifest(1000);
+      else notice();
+    }
+  }
+  v._pgsOverlayCleanup=stop;
+  me._pgsOverlayCleanup=stop;
+  resize.observe(v);
+  v.addEventListener("seeking",clear,options);
+  for(const event of ["seeked","loadeddata","timeupdate"])v.addEventListener(event,()=>update(v.currentTime),options);
+  v.addEventListener("resize",layout,options);
+  for(const event of ["enterpictureinpicture","leavepictureinpicture","webkitpresentationmodechanged",
+    "webkitcurrentplaybacktargetiswirelesschanged","webkitbeginfullscreen","webkitendfullscreen"])
+    v.addEventListener(event,surface,options);
+  for(const event of ["fullscreenchange","webkitfullscreenchange"])document.addEventListener(event,surface,options);
+  v.remote?.addEventListener("connect",surface,options);
+  v.remote?.addEventListener("disconnect",surface,options);
+  arm();
+  void loadManifest();
+}
 async function setSub(index){
   closeMenu();
   const me=PLAYER; if(!me) return;
   endWait(false); // a viewer-directed track change supersedes stall recovery
-  // A bitmap subtitle (PGS on a Blu-ray remux, VobSub on a DVD one) is a
-  // picture, not text. There is nothing to hand a <track>, so the only way to
-  // show it is to have the server draw it into the frames — which means a
-  // transcode, and a new one, because the burn is baked in. Everything else
-  // here is the text path, which stays local and free.
+  const video=/** @type {HTMLVideoElement|null} */(document.getElementById("video"));
   const want=(me.subs||[]).find(x=>x.index===index);
   const burnAction=PlaybackPolicy.subtitleBurnAction({
-    requiresBurn:index>=0&&subNeedsBurn(want), deliveredRange:me.deliveredRange
+    requiresBurn:index>=0&&subNeedsBurn(want)
+      &&!(want?.overlay==="pgs-v1"&&pgsOverlayTrack(want,video)), deliveredRange:me.deliveredRange
   });
   if(burnAction==="keep_hdr"){
     raisePlaybackSurface("degraded_notice",
@@ -103,7 +282,6 @@ async function setSub(index){
   }
   if(typeof translationSelectSource==="function") translationSelectSource(me,index);
   else me.captionIntentSerial=(me.captionIntentSerial||0)+1;
-  const video=/** @type {HTMLVideoElement|null} */(document.getElementById("video"));
   const position=positionForPlaybackIntent(video,me);
   me.curSub=index;
   if(burnAction==="burn"||me.burnedSub!=null){
@@ -139,6 +317,11 @@ async function attachPlaybackSubtitle(v,me,index){
   const off=me.offset||0;
   me._subOff=off;                       // set before awaiting: stops pbTick re-firing
   const s=(me.subs||[]).find(x=>x.index===index);
+  if(s?.overlay==="pgs-v1"){
+    if(pgsOverlayTrack(s,v))attachPgsOverlay(v,me,index);
+    else raisePlaybackSurface("degraded_notice",{title:"Bitmap subtitles are unavailable in this presentation mode."});
+    return;
+  }
   const nativeOrdinal=nativeHlsSubtitleOrdinal(me,index);
   if(me.sessionId&&nativeOrdinal>=0){
     if(me.hls){

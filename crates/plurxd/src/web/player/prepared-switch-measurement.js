@@ -255,6 +255,7 @@ function rollbackPreparedReplacement(p,state,successor){
 // rescue and no autoplay-next, until the page is reloaded.
 function adoptPlaybackMediaElement(p,v){
   if(!p||!v) return;
+  p._pgsOverlayCleanup?.();
   wirePlayerMedia(v);
   try{ v.onended=()=>{ handleEnded(p.fileId).catch(()=>{}); }; }catch(e){}
   try{ v.addEventListener("loadedmetadata",probeDecode,{once:true}); }catch(e){}
