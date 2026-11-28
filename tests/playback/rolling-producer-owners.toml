@@ -7591,7 +7591,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/hls/subtitle_playlist.rs" = 1
 "crates/plurxd/src/http/hls/tests/authority_recovery.rs" = 2
 "crates/plurxd/src/http/hls/tests/cached_owner_delivery.rs" = 5
-"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 13
+# The writer-attested FEL master regression reads the Axum response status.
+"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 14
 "crates/plurxd/src/http/hls/tests/chunk_02.rs" = 18
 "crates/plurxd/src/http/hls/tests/chunk_03.rs" = 2
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 1
