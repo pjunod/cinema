@@ -1,6 +1,6 @@
-//! Repair only the dvh1 array-completeness omission proven by the opening AU.
-//! FFmpeg 8's MOV muxer sets these flags for hvc1, but not for dvh1. Presence
-//! alone is insufficient: the complete authored tuple must agree both ways.
+//! Repair dvh1 decoder declarations proven by the opening access unit.
+//! FFmpeg 8 omits the array completeness flags and can pass through a
+//! stale depth declaration. The complete authored tuple must agree both ways.
 use super::*;
 
 fn is_dvh1(bytes: &[u8], location: &HvcCLocation) -> bool {
@@ -105,8 +105,23 @@ pub(super) fn complete(init: &mut Init, opening: &[Vec<u8>]) -> Result<bool, Fmp
             "dvh1 completeness requires the same complete opening VPS/SPS/PPS tuple".into(),
         ));
     }
+    // A Main 10 source may carry the default 8-bit fields in its hvcC.
+    // Promote them only when every SPS in the identical configured/opening
+    // tuple independently declares 10-bit 4:2:0, as in the Air P5 capture.
+    let repair_depth = record[1] & 0x1f == 2
+        && record[16] & 3 == 1
+        && record[17] & 7 == 0
+        && record[18] & 7 == 0
+        && opening
+            .iter()
+            .filter(|nal| hevc_nal_type(nal) == Some(33))
+            .all(|nal| video_splice_format::hevc_sps_depth_chroma(nal) == Some((10, 1)));
     for offset in offsets {
         init.bytes[offset] |= 0x80;
+    }
+    if repair_depth {
+        init.bytes[location.payload.start + 17] |= 2;
+        init.bytes[location.payload.start + 18] |= 2;
     }
     Ok(true)
 }

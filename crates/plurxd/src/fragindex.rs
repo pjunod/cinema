@@ -1638,7 +1638,7 @@ fn identity_for_transform(
         if !video.retains_hevc_parameter_sets()
             && transcode::hevc_copy_tag_for_source(file, video.preserves_dolby_vision()) == "dvh1"
         {
-            recipe.push("--plurx-dvh1-completeness=1".into());
+            recipe.push("--plurx-dvh1-completeness=2".into());
         }
         recipe.push(format!(
             "--plurx-hdr10-index={}",

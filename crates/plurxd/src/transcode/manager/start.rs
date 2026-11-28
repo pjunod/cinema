@@ -2309,7 +2309,7 @@ impl TranscodeManager {
             && transcode::hevc_copy_tag_for_source(&file, video_options.preserves_dolby_vision())
                 == "dvh1"
         {
-            logical["copyseg_dvh1_guard"] = serde_json::json!(1);
+            logical["copyseg_dvh1_guard"] = serde_json::json!(2);
         }
         let logical = serde_json::to_vec(&logical).ok();
         let retained_resume = start_seconds > 0.0

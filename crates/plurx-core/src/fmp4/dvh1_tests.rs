@@ -1,11 +1,15 @@
 // Synthetic counterpart of FFmpeg 8's extracted dvh1 configuration.
 fn dvh1_incomplete_fixture() -> (Init, Fragment) {
+    dvh1_incomplete_fixture_with_sps(&[0x42, 1, 1])
+}
+
+fn dvh1_incomplete_fixture_with_sps(sps: &[u8]) -> (Init, Fragment) {
     let mut init = minimal_hvcc_dv_init();
     let fragment = fragment_with_first_video_sample(
         init.video().expect("fixture video track").id,
         length_prefixed_hevc_nals(&[
             &[0x40, 1, 0x0c],
-            &[0x42, 1, 1],
+            sps,
             &[0x44, 1, 0xc0],
             &[0x7c, 1, 0x19],
             &[0x26, 1, 0x80],
@@ -27,6 +31,37 @@ fn dvh1_incomplete_fixture() -> (Init, Fragment) {
         init.bytes[at] &= 0x7f;
     }
     (init, fragment)
+}
+
+#[test]
+fn dvh1_main10_depth_repair_requires_matching_opening_sps() {
+    // Leading syntax of the Air P5 SPS, through the coded depth fields.
+    let sps = hex::decode("420101022000000300b00000030000030096a001e020021c4d94")
+        .expect("Main 10 SPS");
+    let (mut init, opening) = dvh1_incomplete_fixture_with_sps(&sps);
+    let location = locate_hvcc(&init.bytes).unwrap().unwrap();
+    let at = location.payload.start;
+    init.bytes[at + 1] = (init.bytes[at + 1] & !31) | 2;
+    init.bytes[at + 16] = 0xfd;
+    init.bytes[at + 17] = 0xf8;
+    init.bytes[at + 18] = 0xf8;
+
+    let original = init.clone();
+    let mut inputs = PromotionInputs::from_fragment(&opening, &init);
+    let mut expected = init.bytes.clone();
+    for offset in dvh1_array_offsets(&init) {
+        expected[offset] |= 0x80;
+    }
+    expected[at + 17] = 0xfa;
+    expected[at + 18] = 0xfa;
+    assert!(promote_from(&mut init, &inputs).expect("matching M4 Air repair"));
+    assert_eq!(init.bytes, expected);
+    assert!(!promote_from(&mut init, &inputs).expect("idempotent repair"));
+
+    let mut unchanged = original.clone();
+    inputs.dvh1_parameter_sets[1][2] ^= 1;
+    assert!(promote_from(&mut unchanged, &inputs).is_err());
+    assert_eq!(unchanged.bytes, original.bytes);
 }
 
 fn dvh1_array_offsets(init: &Init) -> Vec<usize> {
