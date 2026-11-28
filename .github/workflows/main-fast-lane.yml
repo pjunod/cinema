@@ -851,8 +851,11 @@ jobs:
           if [ "$PAPERWORK_RESULT" != success ]; then
             echo "paperwork ended with: $PAPERWORK_RESULT"; exit 1
           fi
-          if [ "$SCOPE_RESULT" != success ] || [ "$PREFLIGHT_RESULT" != success ]; then
-            echo "Required scope/preflight did not pass (scope=$SCOPE_RESULT preflight=$PREFLIGHT_RESULT)"; exit 1
+          if [ "$SCOPE_RESULT" != success ]; then
+            echo "Required scope did not pass: $SCOPE_RESULT"; exit 1
+          fi
+          if [ "$PREFLIGHT_RESULT" != success ]; then
+            echo "Required preflight did not pass: $PREFLIGHT_RESULT"; exit 1
           fi
           case "$RUST_UNITS_REQUIRED" in
             true)
