@@ -126,6 +126,9 @@ final class AttemptScopesTests: XCTestCase {
         .preparedCommit: [.viewerAction],
         // `self.viewerActionEpoch == actionEpoch` after the intent report.
         .retainedQualityRestart: [.viewerAction],
+        .splitAudioSelectionOwner: [.viewerAction],
+        .splitAudioSelectionCompletion: [.viewerAction],
+        .audioReopenAfterControl: [.viewerAction, .seek],
         .subtitleReopenCompletion: [.viewerAction],
         .progressiveCaptionCleanup: [.viewerAction],
         .progressiveCaptionAfterControl: [.viewerAction],
