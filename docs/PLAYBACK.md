@@ -271,6 +271,10 @@ because that hands an HDR10-only output metadata AVPlayer rejects.
 Apple captures those four probes once per decision, so the POST, a legacy GET
 fallback, and session creation all describe the same output state even when an
 Apple TV changes display format while the POST is in flight.
+On Apple TV's Theater Home feature, Play or Resume captures the output while
+the viewer's surface is still visible. The initial decision and session create
+use that snapshot across the full-screen transition. A later playback decision
+samples the live output again.
 
 **How to read it:** the caps are why the same file behaves differently across
 browsers. A 4K HEVC/HDR MKV with DTS audio reports the *same* verdict on Chrome

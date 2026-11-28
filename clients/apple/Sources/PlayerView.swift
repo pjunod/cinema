@@ -736,6 +736,7 @@ struct PlayerView: View {
     /// remote-control quality change against the initial session open.
     var initialHeight: Int? = nil
     var diagnosticProbesEnabled = false
+    var initialCapabilities: CapabilitySnapshot? = nil
     var returnToChannel: (() -> Void)? = nil
     var onPlayNext: ((PlayContext) -> Void)?
     /// Hands the owning detail screen the last on-screen position immediately.
@@ -990,7 +991,8 @@ struct PlayerView: View {
                 title: title,
                 selection: selection,
                 initialHeight: initialHeight,
-                diagnosticProbesEnabled: diagnosticProbesEnabled
+                diagnosticProbesEnabled: diagnosticProbesEnabled,
+                initialCapabilities: initialCapabilities
             )
             #endif
             #if os(tvOS)

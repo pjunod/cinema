@@ -535,6 +535,7 @@ struct PlayContext: Identifiable {
     /// default — including for the next episode autoplay hands over, which is
     /// how a choice stays confined to the playback it was made for.
     var selection: PrePlaySelection = .none
+    var initialCapabilities: CapabilitySnapshot? = nil
 }
 
 enum AudiobookTimeline {

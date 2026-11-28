@@ -79,7 +79,7 @@ final class PlayerController: ObservableObject {
         recipeRevision.change()
     }
 
-    private let requestPlaybackDecision: @MainActor (AppModel, PlaybackFileContext, PrePlaySelection, PlaybackQuality) async throws -> (decision: Decision, caps: DeviceCaps)
+    private let requestPlaybackDecision: @MainActor (AppModel, PlaybackFileContext, PrePlaySelection, PlaybackQuality, CapabilitySnapshot?) async throws -> (decision: Decision, caps: DeviceCaps)
     private let requestHlsStatus: @MainActor (AppModel, String) async throws -> PlaybackSessionStatus
     private let requestHlsSession: @MainActor (AppModel, PlaybackFileContext, CreateSessionRequest) async throws -> HlsStart
     private let readControlSequence: @MainActor (PlaybackControlSession) async -> UInt64?
@@ -153,10 +153,11 @@ final class PlayerController: ObservableObject {
         self.player = player
         self.makePlayerItem = makePlayerItem
         displayWake = PlaybackDisplayWake(owner: displayWakeOwner)
-        self.requestPlaybackDecision = { model, context, selection, quality in
+        self.requestPlaybackDecision = { model, context, selection, quality, initialCapabilities in
             let id = try context.localID()
             if let requestPlaybackDecision { return try await requestPlaybackDecision(model, id, selection, quality) }
-            return try await model.playbackDecision(fileId: id, selection: selection, quality: quality, fileContext: context)
+            return try await model.playbackDecision(fileId: id, selection: selection, quality: quality,
+                                                   fileContext: context, initialCapabilities: initialCapabilities)
         }
         self.mediaSelectionPreparation = mediaSelectionPreparation
         self.itemPreparation = itemPreparation
@@ -1772,7 +1773,8 @@ final class PlayerController: ObservableObject {
         title: String,
         selection: PrePlaySelection = .none,
         initialHeight: Int? = nil,
-        diagnosticProbesEnabled: Bool = false
+        diagnosticProbesEnabled: Bool = false,
+        initialCapabilities: CapabilitySnapshot? = nil
     ) {
         guard !started else { return }
         started = true
@@ -1863,7 +1865,7 @@ final class PlayerController: ObservableObject {
         startPlaybackRecoveryMonitor()
         startSurfaceClock()
 
-        restartInitialDecision(lifecycle: lifecycle)
+        restartInitialDecision(lifecycle: lifecycle, initialCapabilities: initialCapabilities)
     }
 
     #if os(iOS)
@@ -3776,7 +3778,7 @@ final class PlayerController: ObservableObject {
         ))
     }
 
-    private func restartInitialDecision(lifecycle: Int) {
+    private func restartInitialDecision(lifecycle: Int, initialCapabilities: CapabilitySnapshot? = nil) {
         guard isCurrentLifecycle(lifecycle), decision == nil else { return }
         loadingTask?.cancel()
         initialDecisionDeadlineTask?.cancel()
@@ -3787,7 +3789,7 @@ final class PlayerController: ObservableObject {
         let start = positionForPlaybackIntent()
         loadingTask = Task {
             await load(startMs: start, lifecycle: lifecycle, generation: generation,
-                       file: file, request: request)
+                       file: file, request: request, initialCapabilities: initialCapabilities)
         }
         initialDecisionDeadlineTask = Task {
             guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
@@ -3965,7 +3967,7 @@ final class PlayerController: ObservableObject {
 
     private func load(
         startMs: Int, lifecycle: Int, generation: Int,
-        file: Int, request: InitialDecisionRequest
+        file: Int, request: InitialDecisionRequest, initialCapabilities: CapabilitySnapshot?
     ) async {
         guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
               initialDecisionGeneration == generation, let model else { return }
@@ -3985,7 +3987,8 @@ final class PlayerController: ObservableObject {
                   attemptStillCurrent(layoutAttempt, fence: .autoInitialLayout) else { return }
             let target = presentationTarget
             let playbackDecision = try await Caps.PresentationContext.$target.withValue(target) {
-                try await requestPlaybackDecision(model, try contextForFile(file), request.selection, request.quality)
+                try await requestPlaybackDecision(model, try contextForFile(file), request.selection, request.quality,
+                                                  initialCapabilities)
             }
             let decision = playbackDecision.decision
             guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
@@ -4787,7 +4790,8 @@ final class PlayerController: ObservableObject {
             do {
                 let quality: PlaybackQuality = selectedHeight.map(Self.initialQuality(height:)) ?? (selectedQualityIsOriginal ? .original : .auto)
                 let refreshed = try await requestPlaybackDecision(model, context,
-                    PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff), quality)
+                    PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff),
+                    quality, nil)
                 guard !Task.isCancelled, isCurrentLifecycle(lifecycle), attemptStillCurrent(captionAttempt, fence: .translatedCaptionDecision),
                       refreshed.decision.fileId == fileId else { return }
                 guard let index = Self.translatedTextCaptionIndex(result, fileId: fileId, tracks: refreshed.decision.subtitles ?? []) else {
