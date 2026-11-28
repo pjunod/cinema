@@ -2,6 +2,143 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_import_preserves_stored_subtitle_and_its_range_state() {
+    use plurx_core::store::{
+        subtitle_translation::SourceRevision,
+        subtitle_translation_read::{TranslationQuery, TranslationRead},
+    };
+
+    const OPERATION_ID: &str = "00000000-0000-4000-8000-000000000010";
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let target = open_contract_hiqlite_store(&cluster).await;
+    target
+        .validation_reset_contract_state()
+        .await
+        .expect("fresh subtitle import target");
+
+    let dir = tempfile::tempdir().expect("source directory");
+    let path = dir.path().join("plurx.db");
+    let source = SqliteStore::open(&path).expect("SQLite source");
+    let asset_id = format!("{:064x}", 32);
+    {
+        let mut connection = rusqlite::Connection::open(&path).expect("seed subtitle rows");
+        let tx = connection.transaction().expect("fixture transaction");
+        tx.execute(
+            "UPDATE settings SET value=?1 WHERE key='instance.id'",
+            [CONTRACT_INSTANCE_ID],
+        )
+        .expect("same instance through backend migration");
+        tx.execute_batch(
+            r#"
+INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','["/media"]');
+INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie');
+INSERT INTO files(id,item_id,path,size,mtime,probe_json)
+VALUES(1,1,'/media/movie',100,20,'{}'),(2,1,'/media/alternate',200,21,'{}');
+INSERT INTO subtitle_translation_operations
+    (id,recipe_key,file_id,source_json,profile_json,audio_index,spoken_language,duration_ms,
+     target_node_id,operation_epoch,view_revision,state,stopped,asset_id,created_at_ms,updated_at_ms)
+VALUES('00000000-0000-4000-8000-000000000010',printf('%064x',16),1,
+       '{"file_id":1,"source_size":100,"source_mtime":20}',
+       '{"core_ms":30000}',0,'de',30000,'worker',1,5,'complete',0,printf('%064x',32),1000,2000);
+INSERT INTO background_jobs(id,kind,payload_version,payload_json,dedupe_key,priority,state,
+                            not_before_ms,created_at_ms,updated_at_ms)
+VALUES('range','subtitle_translation_range',1,
+       '{"recipe":{"operation_id":"00000000-0000-4000-8000-000000000010","operation_epoch":1,"core_index":0}}',
+       'range-key',1,'queued',1000,1000,1000);
+UPDATE background_jobs SET state='succeeded',updated_at_ms=2000 WHERE id='range';
+INSERT INTO subtitle_translation_finish_demands(operation_id,requested_by) SELECT id,0 FROM subtitle_translation_operations;
+INSERT INTO subtitle_translation_schedule_exclusions(file_id,source_size,source_mtime) VALUES(2,200,21);
+INSERT INTO subtitle_translation_assets
+    (id,operation_id,file_id,source_json,source_sha256,profile_json,profile_id,audio_index,
+     spoken_language,duration_ms,core_count,manifest_revision,accepted_bytes,created_at_ms,last_read_at_ms)
+SELECT asset_id,id,file_id,source_json,printf('%064d',1),profile_json,printf('%064d',2),audio_index,
+       spoken_language,duration_ms,1,1,120,1000,2000 FROM subtitle_translation_operations;
+INSERT INTO subtitle_translation_segments
+    (asset_id,core_index,segment_id,publication_id,digest,body,start_ms,end_ms,accepted_revision,created_at_ms)
+SELECT id,0,printf('%064d',3),'publication',printf('%064d',4),
+       '{"cues":[{"start_ms":1000,"end_ms":2200,"text":"The same saved cue"}]}',0,30000,1,2000
+FROM subtitle_translation_assets;
+INSERT INTO subtitle_translation_stored_tracks(asset_id,file_id,source_size,source_mtime,caption_json)
+SELECT id,1,100,20,json_object('source_size',100,'source_mtime',20,'provider_file_id',0,
+       'language','en','title','AI subtitles','hearing_impaired',json('false'),'forced',json('false'),
+       'vtt','','transcription',json_object('audio_index',0,'artifact_key',id,
+       'model_sha256',printf('%064d',5),'pipeline_digest',profile_id,'adapter','fixture',
+       'generated_at_ms',2000,'progressive_asset_id',id)) FROM subtitle_translation_assets;
+"#,
+        )
+        .expect("completed asset and retained queue history");
+        tx.commit().expect("finished source fixture");
+    }
+    let query = || TranslationRead {
+        user_id: 0,
+        now_ms: 3000,
+        query: TranslationQuery::CompletedVtt {
+            asset_id: asset_id.clone(),
+            source: SourceRevision {
+                file_id: 1,
+                source_size: 100,
+                source_mtime: 20,
+            },
+        },
+    };
+    let original = source
+        .read_subtitle_translation(query())
+        .await
+        .expect("source stored WebVTT");
+    assert!(original[0].as_str().unwrap().contains("The same saved cue"));
+
+    let prepared = prepare_sqlite_import(dir.path()).expect("source backup");
+    let report = target
+        .import_sqlite_backup(
+            &prepared.backup_path,
+            &prepared.backup_sha256,
+            prepared.schema_version,
+        )
+        .await
+        .expect("replay queue and subtitle records with exact parity");
+    for name in [
+        "subtitle_translation_ranges",
+        "subtitle_translation_stored_tracks",
+        "subtitle_translation_schedule_exclusions",
+    ] {
+        assert_eq!(
+            report
+                .tables
+                .iter()
+                .find(|table| table.table == name)
+                .unwrap()
+                .row_count,
+            1,
+            "{name}"
+        );
+    }
+    let file = target.get_file(1).await.expect("imported file").unwrap();
+    assert_eq!(file.downloaded_subtitle(0).unwrap().stable_id(), asset_id);
+    assert_eq!(
+        target
+            .read_subtitle_translation(query())
+            .await
+            .expect("imported VTT"),
+        original
+    );
+    let range = target
+        .read_subtitle_translation(TranslationRead {
+            user_id: 0,
+            now_ms: 3000,
+            query: TranslationQuery::CoreState {
+                operation_id: OPERATION_ID.into(),
+                operation_epoch: 1,
+                core_index: 0,
+            },
+        })
+        .await
+        .expect("imported range state");
+    assert_eq!(range[0]["state"], "succeeded");
+    assert_eq!(range[0]["range_revision"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replicated_progressive_retarget_upgrade_preserves_owned_data_and_refuses_unknown_shapes() {
     let _case = HIQLITE_CASE.lock().await;
     let cluster = ContractCluster::start().await;
