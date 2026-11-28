@@ -621,7 +621,13 @@ case strings. Do not serialize remote IDs as JavaScript numbers. Positions
 are finite integers in milliseconds within the JS safe integer range.
 Remote media revision is `{size_bytes: "<decimal>", mtime_ms: "<decimal>",
 revision: "<opaque source revision>"}`; the source revision changes whenever
-media/track facts used by a recipe change, including same-size replacement.
+the source object (path, size, mtime, scan) or a fact the receiver reads
+changes, including same-size replacement. Measurements the Source later
+records about those same bytes (HEVC census and scan verdict, content
+encoding, Dolby Vision levels, title and FEL records) are not part of it: the
+Source re-plans from its current stored facts inside every start, and every
+receiver Status and resource request re-checks the revision, so a measurement
+that moved it would refuse the Source's own start or a live session.
 
 Error body: `{code, message, retry_after_ms?, request_id?}`. Peer errors are
 mapped to bounded local messages; never proxy raw upstream bodies. A's 401

@@ -15,19 +15,30 @@ use uuid::Uuid;
 /// expression in its atomic transaction using these fixed f/i/s aliases.
 /// Caption bodies intentionally have their own future resource revisions.
 ///
-/// The HEVC parameter-set census (`transcode::hevc_census::PROBE_KEY`) is
-/// grafted into `probe_json` but is not a fact of the source: it is a
-/// measurement of the bytes `size` and `mtime` already name, so it is left
-/// out. Recording it — on a Source start or by a background index pass — then
-/// never changes the revision a grant was witnessed against. The probe is
-/// projected in SQLite's canonical (minified, order-kept) text, because the
-/// graft's `json_set` rewrites the stored document in that form: a scan's
-/// serde-minified probe is already canonical, and a pretty-printed one would
-/// otherwise change text, and revision, with the graft. The `CASE` fences the
-/// JSON functions from a non-JSON probe, and `||''` makes the result text, as
-/// the column is, rather than a JSON value `json_array` would embed as an
-/// object.
-pub const FILE_REVISION_PROJECTION_SQL:&str="json_array(1,s.server_id,s.catalogue_epoch,CAST(i.library_id AS TEXT),CAST(i.id AS TEXT),CAST(f.id AS TEXT),f.path,f.size,f.mtime,f.duration_ms,f.container,f.video_codec,f.video_profile,f.video_codec_tag,f.field_order,f.width,f.height,f.bit_depth,f.hdr,f.hdr_format,f.bitrate,f.audio_streams,f.subtitle_streams,CASE WHEN json_valid(f.probe_json) THEN json_remove(f.probe_json,'$.plurx_hevc_parameter_sets')||'' ELSE f.probe_json END,f.scanned_at,f.audio_offset_ms,f.dv_profile,f.dv_level,f.dv_bl_compat_id,f.dv_el_present,f.dv_rpu_present,f.max_cll,f.max_fall,f.mastering_max_luminance,f.luminance_source,json((SELECT json_group_array(json_array(json_extract(c.value,'$.source_size'),json_extract(c.value,'$.source_mtime'),json_extract(c.value,'$.provider_file_id'),json_extract(c.value,'$.language'),json_extract(c.value,'$.title'),json_extract(c.value,'$.hearing_impaired'),json_extract(c.value,'$.forced'))) FROM json_each(coalesce(f.downloaded_subtitles,'[]')) c)))";
+/// The revision names the source object (path, size, mtime, scan) and the
+/// facts a receiver reads, which `SourceFileWitness::playable_file` takes
+/// from this same projection. Of `probe_json` a receiver reads only the
+/// container's `chapters` and whether a probe exists, so that is all the
+/// probe contributes: an allowlist, not the document. Everything else in
+/// `probe_json` is either a scanner fact that also has its own column, or a
+/// measurement the Source grafts in later (the HEVC census and scan verdict,
+/// content encoding, the Dolby Vision levels, title and FEL records and their
+/// queue). A measurement is of the bytes `size` and `mtime` already name, and
+/// the Source re-plans from current stored facts inside every start, so
+/// recording one never changes the revision a grant was witnessed against,
+/// whether it lands in a Source's own planning, a background job, or the
+/// middle of a session whose every resource request re-checks the revision.
+/// Every whole-probe write (a rescan, the probe job) also writes
+/// `scanned_at`, so a rescan still makes a new revision.
+///
+/// `chapters` is projected in SQLite's canonical (minified, order-kept) text
+/// whatever the stored text's layout. The `CASE` fences the JSON functions
+/// from a non-JSON probe, which is projected as stored and fails closed when
+/// read; a NULL probe stays NULL (`probed: false`). `||''` makes the result
+/// text, as the column is, rather than a JSON value `json_array` would embed
+/// as an object. The leading element is the vocabulary's version: 2 since the
+/// probe became an allowlist.
+pub const FILE_REVISION_PROJECTION_SQL:&str="json_array(2,s.server_id,s.catalogue_epoch,CAST(i.library_id AS TEXT),CAST(i.id AS TEXT),CAST(f.id AS TEXT),f.path,f.size,f.mtime,f.duration_ms,f.container,f.video_codec,f.video_profile,f.video_codec_tag,f.field_order,f.width,f.height,f.bit_depth,f.hdr,f.hdr_format,f.bitrate,f.audio_streams,f.subtitle_streams,CASE WHEN json_valid(f.probe_json) THEN CASE WHEN json_type(f.probe_json,'$.chapters')='array' THEN json_object('chapters',json(json_extract(f.probe_json,'$.chapters')))||'' ELSE '{}' END ELSE f.probe_json END,f.scanned_at,f.audio_offset_ms,f.dv_profile,f.dv_level,f.dv_bl_compat_id,f.dv_el_present,f.dv_rpu_present,f.max_cll,f.max_fall,f.mastering_max_luminance,f.luminance_source,json((SELECT json_group_array(json_array(json_extract(c.value,'$.source_size'),json_extract(c.value,'$.source_mtime'),json_extract(c.value,'$.provider_file_id'),json_extract(c.value,'$.language'),json_extract(c.value,'$.title'),json_extract(c.value,'$.hearing_impaired'),json_extract(c.value,'$.forced'))) FROM json_each(coalesce(f.downloaded_subtitles,'[]')) c)))";
 
 /// CASE, rather than optimizer-dependent AND evaluation, fences construction
 /// of the private projection behind raw-field and serialized-byte limits.
@@ -378,20 +389,10 @@ mod tests {
             _ => panic!("expected currently authorized witness"),
         }
     }
-    /// Recording the HEVC parameter-set census is not a change in the shared
-    /// file. A Source start that measures it, or a background index pass that
-    /// does, must leave the revision a grant was witnessed against standing;
-    /// before the census left the projection, the graft re-keyed the file and
-    /// a Source could only copy an uncensused title with its in-band
-    /// parameter sets deleted.
-    #[tokio::test]
-    async fn recording_the_hevc_census_keeps_the_shared_file_revision() {
-        use crate::store::MediaStore;
-        use crate::transcode::hevc_census::PROBE_KEY;
-        assert!(
-            FILE_REVISION_PROJECTION_SQL.contains(&format!("'$.{PROBE_KEY}'")),
-            "the projection names the census key it leaves out"
-        );
+    /// One exported HEVC movie whose file row stores `probe`, with a current
+    /// grant and the catalogue's revision key: the Source's view of a shared
+    /// file before any graft.
+    async fn exported_hevc_file(probe: &str) -> (SqliteStore, Uuid, CatalogueRevisionKey) {
         let store = SqliteStore::open_in_memory().expect("memory");
         let identity = store.sharing_identity(1000).await.expect("identity");
         let library = store
@@ -443,23 +444,45 @@ mod tests {
             )
             .await
             .expect("candidate qualified layout fixture");
-        // Stored the way a scan stores it: serde's minified text. A
-        // pretty-printed probe is checked below.
-        let probe = serde_json::json!({
-            "format": {"filename": "/private/synthetic.mkv", "duration": "7200.5"},
-            "streams": [{"codec_name": "hevc", "extradata_size": 2462, "width": 3840}],
-            "plurx_probe_reporter": "ffprobe version 8.1.2"
-        })
-        .to_string();
         store.sharing_txn(vec![
             ("INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(9007199254740993,$1,'movie','Movie','movie')".into(),vec![library.into()]),
-            ("INSERT INTO files(id,item_id,path,size,mtime,video_codec,probe_json) VALUES(9223372036854775807,9007199254740993,'/private/synthetic.mkv',20,1000,'hevc',$1)".into(),vec![probe.clone().into()]),
+            ("INSERT INTO files(id,item_id,path,size,mtime,video_codec,dv_profile,dv_el_present,probe_json,scanned_at) VALUES(9223372036854775807,9007199254740993,'/private/synthetic.mkv',20,1000,'hevc',7,1,$1,1000)".into(),vec![probe.to_owned().into()]),
         ]).await.expect("current HEVC file fixture");
         let sealing = CredentialKey::from_bytes([17; 32]);
         let envelope =
             CatalogueRevisionKey::generate_sealed(&sealing, identity.clone()).expect("purpose key");
         let key =
             CatalogueRevisionKey::open(&sealing, identity.clone(), &envelope).expect("stable key");
+        (store, grant, key)
+    }
+
+    /// A probe stored the way a scan stores it: serde's minified text.
+    fn scanned_probe(chapters: bool) -> String {
+        let mut probe = serde_json::json!({
+            "format": {"filename": "/private/synthetic.mkv", "duration": "7200.5"},
+            "streams": [{"codec_name": "hevc", "extradata_size": 2462, "width": 3840}],
+            "plurx_probe_reporter": "ffprobe version 8.1.2"
+        });
+        if chapters {
+            probe["chapters"] = serde_json::json!([
+                {"id": 0, "start_time": "0.000000", "end_time": "1.500000", "tags": {"title": "Opening"}}
+            ]);
+        }
+        probe.to_string()
+    }
+
+    /// Recording the HEVC parameter-set census is not a change in the shared
+    /// file. A Source start that measures it, or a background index pass that
+    /// does, must leave the revision a grant was witnessed against standing;
+    /// before the census left the projection, the graft re-keyed the file and
+    /// a Source could only copy an uncensused title with its in-band
+    /// parameter sets deleted.
+    #[tokio::test]
+    async fn recording_the_hevc_census_keeps_the_shared_file_revision() {
+        use crate::store::MediaStore;
+        use crate::transcode::hevc_census::PROBE_KEY;
+        let probe = scanned_probe(true);
+        let (store, grant, key) = exported_hevc_file(&probe).await;
 
         let before = current(&store, grant).await;
         let census = r#"{"revision":1,"verdict":"varying","size":20,"mtime":1000,"samples":7,"differing":3}"#;
@@ -514,19 +537,150 @@ mod tests {
             before.canonical_projection()
         );
 
-        // Still a projection of the probe: a changed source fact beside the
-        // record is a new revision.
+        // Still a projection of the receiver's facts: changed chapters, or a
+        // rescan, are a new revision.
         store
             .sharing_txn(vec![(
-                "UPDATE files SET probe_json=json_set(probe_json,'$.streams[0].width',1920)".into(),
+                "UPDATE files SET probe_json=json_set(probe_json,'$.chapters[0].tags.title','Prologue')".into(),
                 vec![],
             )])
             .await
-            .expect("changed fact");
+            .expect("changed chapters");
         assert_ne!(
             current(&store, grant).await.canonical_projection(),
             before.canonical_projection()
         );
+        store
+            .sharing_txn(vec![(
+                "UPDATE files SET probe_json=$1,scanned_at=2000".into(),
+                vec![probe.clone().into()],
+            )])
+            .await
+            .expect("rescan");
+        assert_ne!(
+            current(&store, grant).await.canonical_projection(),
+            before.canonical_projection()
+        );
+    }
+
+    /// Every measurement the Source grafts into `probe_json` after a share
+    /// was witnessed leaves the revision standing. Before the probe became an
+    /// allowlist, each one re-keyed the file: the quality catalog's HEVC scan
+    /// verdict, written inside a Source start's own planning, made the Source
+    /// refuse its own start (`final_tuple_revision_switch_grant`), and a
+    /// background graft (Dolby Vision levels, content encoding, the title and
+    /// FEL records) during a shared playback refused every later playlist and
+    /// segment the receiver asked for, because each one re-checks the live
+    /// revision. A key no one has written yet keys nothing either, so a future
+    /// graft is covered by construction.
+    #[tokio::test]
+    async fn measurement_grafts_keep_the_shared_file_revision() {
+        use crate::store::MediaStore;
+        let (store, grant, key) = exported_hevc_file(&scanned_probe(true)).await;
+        let before = current(&store, grant).await;
+        let file = 9223372036854775807;
+        let unchanged = |stage: &'static str, witness: SourceFileWitness| {
+            assert_eq!(
+                witness.canonical_projection(),
+                before.canonical_projection(),
+                "{stage} re-keyed the shared file"
+            );
+            assert_eq!(
+                key.file_revision(&witness).expect("revision").as_str(),
+                key.file_revision(&before).expect("revision").as_str(),
+                "{stage} moved the revision"
+            );
+        };
+        assert!(store
+            .merge_file_probe_hevc_scan(file, 20, 1000, r#"{"scan":"progressive"}"#)
+            .await
+            .expect("HEVC scan graft"));
+        unchanged("the HEVC scan verdict", current(&store, grant).await);
+        assert!(store
+            .merge_file_probe_content_encoding(
+                file,
+                20,
+                1000,
+                r#"{"outcome":"measured","windows":[]}"#
+            )
+            .await
+            .expect("content encoding graft"));
+        unchanged("the content encoding report", current(&store, grant).await);
+        assert!(store
+            .merge_file_probe_dv_levels(
+                file,
+                20,
+                1000,
+                &crate::scan::dv_levels::DvLevelsRecord::unreadable("synthetic"),
+            )
+            .await
+            .expect("DV levels graft"));
+        unchanged("the Dolby Vision levels", current(&store, grant).await);
+        // The title scan's publish trigger and requalification, and the FEL
+        // queue and verdicts, write whole top-level records the same way.
+        for (stage, sql) in [
+            ("the Dolby Vision title", "UPDATE files SET probe_json=json_set(probe_json,'$.plurx_dv_title_v1',json('{\"schema\":1,\"complete\":true}'))"),
+            ("a FEL recipe request", "UPDATE files SET probe_json=json_set(probe_json,'$.plurx_dv_fel_requests_v3',json('{\"r\":{\"identity\":\"r\",\"source_size\":20,\"source_mtime\":1000}}'))"),
+            ("a FEL recipe verdict", "UPDATE files SET probe_json=json_set(json_remove(probe_json,'$.plurx_dv_fel_requests_v3.r'),'$.plurx_dv_fel_variants_v3',json('{\"r\":{\"verdict\":{\"measured_at_ms\":1}}}'))"),
+            ("a FEL verdict", "UPDATE files SET probe_json=json_set(probe_json,'$.plurx_dv_fel_v1',json('{\"verdict\":\"qualified\"}'))"),
+            ("the title's removal", "UPDATE files SET probe_json=json_remove(probe_json,'$.plurx_dv_title_v1')"),
+            ("an unnamed future graft", "UPDATE files SET probe_json=json_set(probe_json,'$.some_later_measurement',json('[1,2,3]'))"),
+        ] {
+            store
+                .sharing_txn(vec![(sql.into(), vec![])])
+                .await
+                .expect("graft");
+            unchanged(stage, current(&store, grant).await);
+        }
+    }
+
+    /// Chapters are a fact of the source a receiver presents, so grafting
+    /// them into an older probe that has none is a new revision, and the
+    /// receiver's facts then carry them. A NULL probe stays unprobed, and a
+    /// probe that is not JSON still fails closed.
+    #[tokio::test]
+    async fn the_chapters_graft_is_a_new_revision_the_receiver_reads() {
+        use crate::store::MediaStore;
+        let (store, grant, key) = exported_hevc_file(&scanned_probe(false)).await;
+        let before = current(&store, grant).await;
+        let facts = before.playable_file(&key).expect("receiver facts");
+        assert!(facts.probed && facts.chapters.is_empty());
+        store
+            .merge_file_probe_chapters_if_missing(
+                9223372036854775807,
+                20,
+                1000,
+                r#"[{"id":0,"start_time":"0.000000","end_time":"1.500000","tags":{"title":"Opening"}}]"#,
+            )
+            .await
+            .expect("chapters graft");
+        let after = current(&store, grant).await;
+        assert_ne!(
+            key.file_revision(&after).expect("revision").as_str(),
+            key.file_revision(&before).expect("revision").as_str()
+        );
+        let facts = after.playable_file(&key).expect("receiver facts");
+        assert_eq!(facts.chapters.len(), 1);
+        assert_eq!(facts.chapters[0].title, "Opening");
+        assert_eq!(facts.chapters[0].end_ms, 1500);
+
+        store
+            .sharing_txn(vec![("UPDATE files SET probe_json=NULL".into(), vec![])])
+            .await
+            .expect("unprobed");
+        let facts = current(&store, grant)
+            .await
+            .playable_file(&key)
+            .expect("unprobed facts");
+        assert!(!facts.probed && facts.chapters.is_empty());
+        store
+            .sharing_txn(vec![(
+                "UPDATE files SET probe_json='not a probe'".into(),
+                vec![],
+            )])
+            .await
+            .expect("malformed probe");
+        assert!(current(&store, grant).await.playable_file(&key).is_err());
     }
 
     #[tokio::test]
