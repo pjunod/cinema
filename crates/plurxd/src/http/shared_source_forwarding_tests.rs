@@ -349,18 +349,28 @@ async fn actual_nonowner_forwarding(
     assert!(!ingress.cluster.test_fence().accepting_new_media().await);
     let ingress_server = FixtureServer::spawn(
         Arc::clone(&observation),
-        super::super::sharing::peer_router(ingress.clone()).merge(
-            axum::Router::new()
-                .route(
-                    crate::http::internal_clock::PATH,
-                    axum::routing::get(crate::http::internal_clock::observation_snapshot),
-                )
-                .with_state(crate::http::internal_clock::ObservationContext {
-                    clock: ingress.cluster.operations().clock(),
-                    node_id: ingress.node_id.clone(),
-                    observer: ingress.clock_observer.clone(),
-                }),
-        ),
+        super::super::sharing::peer_router(ingress.clone())
+            .merge(
+                axum::Router::new()
+                    .route(
+                        crate::http::internal_clock::PATH,
+                        axum::routing::get(crate::http::internal_clock::observation_snapshot),
+                    )
+                    .with_state(crate::http::internal_clock::ObservationContext {
+                        clock: ingress.cluster.operations().clock(),
+                        node_id: ingress.node_id.clone(),
+                        observer: ingress.clock_observer.clone(),
+                    }),
+            )
+            .merge(
+                axum::Router::new()
+                    .route(
+                        crate::sharing_connection_custody::CLOSE_PATH,
+                        axum::routing::post(crate::sharing_connection_custody::close_http)
+                            .layer(axum::extract::DefaultBodyLimit::max(2048)),
+                    )
+                    .with_state(ingress.clone()),
+            ),
     );
     let socket = tokio::net::TcpStream::connect(ingress_address)
         .await
