@@ -35,6 +35,7 @@ from validation.main_preflight_adoption import (
     UNADOPTABLE, api_context, bind_event, commit_available, git, input_digest,
     matches_input, reason, terminal_status,
 )
+from validation.native_tv_transcript import case_events, summary_matches_timeouts
 from validation.python_unit_receipts import (
     IntegrityError, ReceiptError, atomic_json, bounded_json, positive, require,
 )
@@ -60,6 +61,7 @@ MAX_ARTIFACT_PAGES = 20
 UNADOPTABLE_NATIVE = UNADOPTABLE + (zlib.error,)
 REPORT = Path('.main-preflight-receipts/native/receipt.json')
 COMMON = ['Makefile', '.gitattributes']
+CASE_TRANSCRIPT = 'validation/native_tv_transcript.py'
 # Reviewed project.yml resources; native fixture servers read bundled assets.
 # Exact build-specification hashes below bind this reviewed resource boundary.
 # Any spec change, including new quoted paths or build scripts, withholds reuse
@@ -139,7 +141,7 @@ FAMILY_SPECS = {
 }
 INPUTS = {
     'tv_navigation': COMMON + ['clients/apple/**', 'scripts/apple-tv-navigation-test', 'scripts/build-number',
-        'validation/apple_simulator_runtime.py',
+        'validation/apple_simulator_runtime.py', CASE_TRANSCRIPT,
         *APPLE_EXTERNAL_INPUTS],
     'desktop_macos': COMMON + ['clients/server-tray/macos/**', 'LICENSE', 'VERSION', 'Cargo.toml',
         'brand/export/icon*'],
@@ -503,7 +505,11 @@ TRANSITION_INVALIDATES = {
 }
 # Reviewed schema-2 runner; changes require another explicit producer review.
 # The current producer selects the standard simulator for the active SDK.
-CASE_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b0cd21d096278f2dbd9'
+CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b0cd21d096278f2dbd9'
+# The same suite, selection, and simulator; reconcile named XCTest timeout
+# records alongside ordinary events using the pinned transcript parser.
+CASE_RUNNER_SHA256 = '5777c7b1cb71ac51b2eb3db9b6f634135aa6568b180531c5f34b92c6af7005fc'
+CASE_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 
 
 def case_input_compatibility(commit, current):
@@ -519,11 +525,19 @@ def case_input_compatibility(commit, current):
                     tree[path] = tuple(header.split())
         files.append(tree)
     old, now = files
-    require(old.keys() == now.keys(), 'Native input names changed')
+    # The new runner's parser is checked against its reviewed hash below.
+    # Earlier producers had no parser import and omit that path by design.
+    require(old.keys() - {CASE_TRANSCRIPT} == now.keys() - {CASE_TRANSCRIPT}, 'Native input names changed')
     changed_fixture = False
-    allowed = {**FIXTURE_TRANSITIONS, 'scripts/apple-tv-navigation-test': (
-        BUILD_SPECS['scripts/apple-tv-navigation-test'], CASE_RUNNER_SHA256)}
-    for path in old:
+    runner_path = 'scripts/apple-tv-navigation-test'
+    legacy_runner = BUILD_SPECS[runner_path]
+    allowed = {path: {pair} for path, pair in FIXTURE_TRANSITIONS.items()}
+    allowed[runner_path] = {
+        (legacy_runner, CASE_PRE_TIMEOUT_RUNNER_SHA256),
+        (legacy_runner, CASE_RUNNER_SHA256),
+        (CASE_PRE_TIMEOUT_RUNNER_SHA256, CASE_RUNNER_SHA256),
+    }
+    for path in old.keys() - {CASE_TRANSCRIPT}:
         if old[path] == now[path]:
             continue
         require(old[path][:2] == now[path][:2] and path in allowed,
@@ -531,40 +545,38 @@ def case_input_compatibility(commit, current):
         pair = tuple(hashlib.sha256(subprocess.check_output(
             ['git', 'show', source + ':' + path], timeout=10)).hexdigest()
             for source in (commit, current))
-        require(pair == allowed[path], 'Unreviewed native input transition: ' + path)
+        require(pair in allowed[path], 'Unreviewed native input transition: ' + path)
         changed_fixture |= path in FIXTURE_TRANSITIONS
-    # Every build specification retains its independently reviewed boundary.
-    for source in (commit, current):
-        for path in FAMILY_SPECS['tv_navigation']:
-            data = subprocess.check_output(['git', 'show', source + ':' + path], timeout=10)
-            case_runner = (path == 'scripts/apple-tv-navigation-test'
-                           and hashlib.sha256(data).hexdigest() == CASE_RUNNER_SHA256)
-            require(case_runner or reviewed_build_spec(path, data),
-                    'Unreviewed native build specification: ' + path)
+    for source, tree in zip((commit, current), (old, now)):
+        require((CASE_TRANSCRIPT in tree) == case_build_specs(source),
+                'Native transcript parser and runner do not match')
     return TRANSITION_INVALIDATES if changed_fixture else set()
 
 
+def case_build_specs(commit):
+    """Verify the native producer and report whether it uses the pinned parser."""
+    uses_transcript = False
+    for path in FAMILY_SPECS['tv_navigation']:
+        data = subprocess.check_output(['git', 'show', commit + ':' + path], timeout=10)
+        if path == 'scripts/apple-tv-navigation-test':
+            digest = hashlib.sha256(data).hexdigest()
+            if digest == CASE_RUNNER_SHA256:
+                parser = subprocess.check_output(['git', 'show', commit + ':' + CASE_TRANSCRIPT], timeout=10)
+                require(hashlib.sha256(parser).hexdigest() == CASE_TRANSCRIPT_SHA256,
+                        'Unreviewed native transcript parser')
+                uses_transcript = True
+                continue
+            if digest == CASE_PRE_TIMEOUT_RUNNER_SHA256:
+                continue
+        require(reviewed_build_spec(path, data), 'Unreviewed native build specification: ' + path)
+    return uses_transcript
+
+
 def case_outcomes(log, selected):
-    """Strict XCTest events, never a substring search for a passing name."""
-    require(isinstance(selected, list) and len(selected) == len(set(selected))
-            and all(isinstance(test, str) for test in selected), 'Invalid native selection')
-    started, outcomes = set(), {}
-    pattern = re.compile(r"^Test Case '-\[plurx_tvOSUITests\.([A-Za-z0-9_]+) ([A-Za-z0-9_]+)\]' "
-                         r"(started\.|(passed|failed|skipped) \([0-9]+(?:\.[0-9]+)? seconds\)\.)$")
-    for line in log.splitlines():
-        if not line.startswith('Test Case '):
-            continue
-        event = pattern.fullmatch(line)
-        require(event is not None, 'Unrecognized native test event')
-        test = event[1] + '/' + event[2]
-        require(test in selected, 'Unexpected native test identity: ' + test)
-        if event[3] == 'started.':
-            require(test not in started, 'Repeated native test start: ' + test)
-            started.add(test)
-        else:
-            require(test in started and test not in outcomes, 'Ambiguous native test outcome: ' + test)
-            outcomes[test] = event[4]
-    return outcomes
+    try:
+        return case_events(log, selected)
+    except ValueError as error:
+        raise ReceiptError(str(error)) from error
 
 
 def verify_tv_cases(receipt, log, commit):
@@ -599,13 +611,23 @@ def verify_tv_cases(receipt, log, commit):
                 and receipt.get('finished_source') == {
                     'sha': commit, 'dirty': False, 'tree_sha256': receipt['source_tree_sha256']},
                 'Native case end-source proof unavailable')
-    outcomes = case_outcomes(log, selected)
+    outcomes, timeouts = case_outcomes(log, selected)
+    require(receipt['schema'] == 2 or not timeouts, 'Legacy native receipt cannot prove a named timeout')
     summary = receipt.get('test_summary', {})
     require(all(type(summary.get(field)) is int and summary[field] == list(outcomes.values()).count(value)
                 for field, value in (('passedTests', 'passed'), ('failedTests', 'failed'), ('skippedTests', 'skipped'))),
             'Native named outcomes and summary disagree')
-    if receipt['schema'] == 2:
-        require(receipt.get('case_results') == outcomes, 'Native case inventory differs from original log')
+    require(summary_matches_timeouts(summary, timeouts), 'Native timeout identity differs from result summary')
+    if receipt['schema'] == 2 and receipt.get('case_results') != outcomes:
+        # The old pinned producer discarded the entire inventory on a named
+        # timeout. Recover only from its exact diagnostic and an independently
+        # reconciled log and XCTest summary. Other inventories must agree.
+        require(receipt.get('case_results') == {} and receipt['status'] == 'failed'
+                and receipt.get('error') == 'Native named outcomes and result summary disagree'
+                and bool(timeouts), 'Native case inventory differs from original log')
+        data = subprocess.check_output(['git', 'show', commit + ':scripts/apple-tv-navigation-test'], timeout=10)
+        require(hashlib.sha256(data).hexdigest() == CASE_PRE_TIMEOUT_RUNNER_SHA256,
+                'Unsupported producer with a missing native case inventory')
     if receipt['status'] == 'passed':
         require(set(outcomes) == set(selected) and set(outcomes.values()) == {'passed'},
                 'Native success omitted selected cases')

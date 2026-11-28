@@ -1827,7 +1827,8 @@ fn remote_start_envelope_is_valid(request: &RemoteStartRequest) -> bool {
 fn takeover_recipe_is_valid(request: &RemoteStartRequest) -> bool {
     remote_start_envelope_is_valid(request)
         && worker_session_request_fields_are_valid(&request.request)
-        && request.request.presentation == crate::transcode::Presentation::Live
+        && (request.request.presentation == crate::transcode::Presentation::Live
+            || request.request.rolling_hls_layout.is_some())
 }
 
 /// The request contract shared by public ingress and private worker ingress.
@@ -1838,6 +1839,7 @@ fn takeover_recipe_is_valid(request: &RemoteStartRequest) -> bool {
 /// a request sent to a peer.
 pub(crate) fn worker_session_request_is_valid(request: &SessionRequest) -> bool {
     worker_session_request_fields_are_valid(request)
+        && request.rolling_hls_layout.is_none()
         && request.presentation == crate::transcode::Presentation::Vod
 }
 
@@ -1852,6 +1854,7 @@ pub(crate) fn source_session_request_is_valid(
         plurx_core::playback_principal::PlaybackPrincipal::Sharing { .. }
     ) && principal.valid_admission_shape()
         && request.vod_copy_layout.is_none()
+        && request.rolling_hls_layout.is_none()
         && session_request_fields_are_valid(request, true)
         && request.presentation == crate::transcode::Presentation::Vod
 }
@@ -1863,6 +1866,11 @@ fn worker_session_request_fields_are_valid(request: &SessionRequest) -> bool {
 fn session_request_fields_are_valid(request: &SessionRequest, source_ids: bool) -> bool {
     request.dv_processing_route().is_ok()
         && request.vod_copy_layout_valid()
+        && request.rolling_hls_layout.as_ref().is_none_or(|layout| {
+            request.vod_copy_layout.is_none()
+                && request.continuous_media.is_none()
+                && layout.valid()
+        })
         && request
         .dv_refit_digest.as_deref().is_none_or(|digest|
             matches!(request.kind, SessionKind::Copy { convert_dolby_vision: true, .. })
@@ -1924,6 +1932,8 @@ fn session_request_fields_are_valid(request: &SessionRequest, source_ids: bool) 
 pub(crate) struct RemoteStartResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) vod_copy_layout: Option<crate::transcode::VodCopyLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rolling_hls_layout: Option<crate::transcode::RollingHlsLayout>,
 
     /// Owner answer carried separately from the strict legacy JSON body.
     #[serde(skip)]
@@ -2208,6 +2218,7 @@ impl From<StartInfo> for RemoteStartResponse {
     fn from(info: StartInfo) -> Self {
         Self {
             vod_copy_layout: info.vod_copy_layout,
+            rolling_hls_layout: info.rolling_hls_layout,
             processed_dv_profile: info.processed_dv_profile,
             processed_fel: info.processed_fel,
             retained_output: info.retained_output,
@@ -2262,18 +2273,35 @@ impl RemoteStartResponse {
     }
 
     pub(crate) fn is_valid(&self) -> bool {
-        use crate::transcode::VodCopyLayout;
-
-        let copied_vod = self.vod && matches!(self.kind, SessionKind::Copy { .. });
+        let encoded = matches!(self.kind, SessionKind::Transcode { .. });
         let muxed_path = self.playlist_url == format!("/api/v1/hls/{}/index.m3u8", self.session_id);
-        let split_path = copied_vod
-            && self.playlist_url == format!("/api/v1/hls/{}/master.m3u8", self.session_id);
+        let split_path =
+            self.vod && self.playlist_url == format!("/api/v1/hls/{}/master.m3u8", self.session_id);
         uuid::Uuid::parse_str(&self.session_id).is_ok()
-            && match &self.vod_copy_layout {
-                None => muxed_path || split_path,
-                Some(VodCopyLayout::PendingV1) => false,
-                Some(VodCopyLayout::Muxed) => copied_vod && muxed_path,
-                Some(layout @ VodCopyLayout::SplitV1 { .. }) => split_path && layout.valid(),
+            && match (&self.vod_copy_layout, &self.rolling_hls_layout) {
+                (None, Some(layout)) => {
+                    !self.vod
+                        && layout.valid()
+                        && self.playlist_url
+                            == format!(
+                                "/api/v1/hls/{}/{}",
+                                self.session_id,
+                                layout.playlist_filename()
+                            )
+                }
+                (None, None) => muxed_path || (!encoded && split_path),
+                (Some(layout), None) => {
+                    self.vod
+                        && layout.encoded() == encoded
+                        && !layout.pending()
+                        && layout.valid()
+                        && if layout.split() {
+                            split_path
+                        } else {
+                            muxed_path
+                        }
+                }
+                (Some(_), Some(_)) => false,
             }
             && self.processed_dv_profile.is_none_or(|profile| {
                 profile == 8
@@ -4108,9 +4136,27 @@ impl MediaSessionCoordinator {
         &self,
         owner_node_id: &str,
         request: &RemoteStartRequest,
+        upgrade: Option<&crate::http::hls::processed_upgrade::RemoteUpgrade>,
         deadline: tokio::time::Instant,
     ) -> Result<RemoteSessionStart, RemoteStartFailure> {
-        let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
+        let upgraded_body = upgrade
+            .and_then(|upgrade| {
+                serde_json::to_vec(&crate::http::hls::processed_upgrade::RemoteUpgradeStart {
+                    start: request,
+                    upgrade: upgrade.clone(),
+                })
+                .ok()
+            })
+            .filter(|body| body.len() <= MAX_CONTROL_REQUEST_BYTES);
+        let used_upgrade_envelope = upgraded_body.is_some();
+        let legacy_body =
+            || serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse);
+        let body = match upgraded_body {
+            Some(body) => body,
+            // The optional part must not turn a valid ordinary START into a
+            // capacity or envelope refusal.
+            None => legacy_body()?,
+        };
         if body.len() > MAX_CONTROL_REQUEST_BYTES {
             return Err(PeerTransportError::InvalidResponse.into());
         }
@@ -4118,9 +4164,8 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::TimedOut.into());
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        let response = self
-            .transport
-            .request_with_static_header(
+        let send = |body| {
+            self.transport.request_with_static_header(
                 owner_node_id,
                 &base,
                 reqwest::Method::POST,
@@ -4131,7 +4176,14 @@ impl MediaSessionCoordinator {
                 PeerAuthMode::ExactRequest,
                 (REMOTE_START_OWNERSHIP_HEADER, REMOTE_START_OWNERSHIP_V1),
             )
-            .await?;
+        };
+        let mut response = send(body).await?;
+        // A recently advertised worker can restart into an older binary.
+        // START's 400 is before producer allocation; a missing or ambiguous
+        // reply still follows the usual exact-incarnation retry.
+        if used_upgrade_envelope && response.status == reqwest::StatusCode::BAD_REQUEST {
+            response = send(legacy_body()?).await?;
+        }
         // The worker's own word that it cannot take this start now: the
         // status its start route answers for a capacity refusal, a serving
         // fence or start infrastructure, each of which a retry can outlive.
@@ -5173,6 +5225,7 @@ pub(crate) fn unix_ms() -> i64 {
 fn durable_route_is_vod(route: &MediaSessionRoute) -> bool {
     serde_json::from_str::<RemoteStartRequest>(&route.recipe_json).map_or(true, |request| {
         request.request.presentation == crate::transcode::Presentation::Vod
+            && request.request.rolling_hls_layout.is_none()
     })
 }
 
@@ -7699,6 +7752,7 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
     .await
     .map_err(|_| "candidate takeover validation timed out".to_owned())?
     .map_err(|error| error.to_string())?;
+    envelope.request.presentation = crate::transcode::Presentation::Live;
     let user = tokio::time::timeout_at(
         deadline,
         state.store.get_user(

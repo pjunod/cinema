@@ -1346,6 +1346,7 @@ paths = [
   "crates/plurxd/src/live_tv/tests.rs",
   "crates/plurxd/src/live_tv.rs",
   "crates/plurxd/src/live_tv/resource.rs",
+  "crates/plurxd/src/live_tv/split.rs",
   "crates/plurx-core/src/live_tv_resource.rs",
   "crates/plurx-core/src/store/hiqlite_live_tv_resource.rs",
   "crates/plurx-core/src/store/sqlite/live_tv_resource.rs",
@@ -1597,6 +1598,7 @@ paths = [
   "crates/plurxd/src/web/offline-reader.html",
   "scripts/apple-tv-navigation-test",
   "validation/apple_simulator_runtime.py",
+  "validation/native_tv_transcript.py",
   "tests/operations/test_apple_tv_navigation_runner.py",
 ]
 checks = ["apple-simulators", "apple-tv-navigation", "player-input-fence", "playback-surface-fence"]

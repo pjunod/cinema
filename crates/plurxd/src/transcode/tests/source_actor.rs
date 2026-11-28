@@ -919,6 +919,45 @@ async fn source_copy_preadmission_fixture_with_hdr10(mode: u8, video: SourceFixt
     } else {
         manager
     });
+    if matches!(video, SourceFixtureVideo::Hdr10Promotion) {
+        let options =
+            manager.source_copy_video_options(&media, planning_probe.as_deref(), false, false);
+        assert!(options.promotes_parameter_sets());
+        let mut stale = plurx_core::segplan::FragmentIndex::new(
+            24,
+            vec![plurx_core::segplan::IndexRow {
+                dts: 0,
+                first_cto: None,
+                duration: 12,
+                bytes: 100,
+                video_bytes: 80,
+                class: plurx_core::fmp4::CutClass::CleanIdr,
+            }],
+            "a".repeat(64),
+            crate::fragindex::identity_for(&media, options),
+        );
+        stale.promotion.hevc_configuration = Some(plurx_core::hevc_configuration::Proof {
+            revision: plurx_core::hevc_configuration::REVISION,
+            source_node_id: state.node_id.clone(),
+            source_object_version: crate::fragment_index_cluster::inspect_source(&media)
+                .await
+                .expect("actual source identity"),
+            source_sha256: None,
+            stream_index: 0,
+            slices: 0,
+            refusal: Some("source extradata lacks a complete decoder configuration".into()),
+            parser: 0,
+        });
+        store
+            .put_fragment_index(media.id, &stale)
+            .await
+            .expect("old refusal stored under the current copy recipe");
+        assert!(store
+            .fragment_index(media.id, &stale.source)
+            .await
+            .expect("read stale fixture")
+            .is_some());
+    }
     if let Some(mut second_prepared) = second_prepared {
         let now = crate::fragment_index_cluster::unix_ms();
         let SourceIntentRead::Ready(second_intent) = store
@@ -1176,6 +1215,7 @@ async fn source_actual_copy_attachment(
         Arc::clone(master),
         state.sharing.accepted_drivers.boot_id(),
         ingress_fixture.permission().await,
+        authority.preparation_scope(),
     ));
     authority
         .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
@@ -1254,6 +1294,7 @@ async fn source_start_budget_uses_actual_vod_settings_and_admission_policy() {
     let request = SessionRequest {
         split_audio: false,
         vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         continuous_media: None,
         dv_processing_destination: None,
@@ -1417,6 +1458,7 @@ async fn source_actual_actor(
             Arc::clone(&state.sharing.key),
             state.sharing.accepted_drivers.boot_id(),
             ingress_permission.clone(),
+            activation.preparation_scope(),
         );
         // Let the retained observation age out, as it does while a loaded
         // host probes and censuses the first range.
@@ -1461,6 +1503,7 @@ async fn source_actual_actor(
             Arc::clone(&state.sharing.key),
             state.sharing.accepted_drivers.boot_id(),
             ingress_permission.clone(),
+            activation.preparation_scope(),
         );
         assert!(gate.current_preparation(&assignment).await.is_ok());
         ingress_fixture.close().await;
@@ -4571,6 +4614,7 @@ fn delivery_policy_request(kind: SessionKind, subtitle_burn: Option<i64>) -> Ses
     SessionRequest {
         split_audio: false,
         vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         continuous_media: None,
         dv_processing_destination: None,

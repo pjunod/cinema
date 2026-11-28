@@ -187,6 +187,7 @@ pub use subtitle_playlist::*;
 // split: begin hls-context
 #[path = "hls/context.rs"]
 mod context;
+pub(crate) use context::hevc_codec_from_init;
 use context::*;
 // split: end hls-context
 
@@ -201,7 +202,8 @@ use subtitle_names::*;
 mod playlist_text;
 use playlist_text::*;
 pub(crate) use playlist_text::{
-    source_native_master, source_native_playlist, source_native_segment_window, source_native_slice,
+    source_native_master, source_native_playlist, source_native_segment_window,
+    source_native_slice, source_split_master,
 };
 // split: end hls-playlist-text
 

@@ -41,7 +41,7 @@ pub(crate) const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// CandidateCatalogContext. Protocol 9 added resolved audio facts. Exact-version
 /// placement excludes older workers, so rolling upgrades retain an eligible
 /// owner in each cohort and drain old ingress/sessions before the last old node.
-pub(crate) const PROTOCOL_VERSION: i64 = 14;
+pub(crate) const PROTOCOL_VERSION: i64 = 16;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every
@@ -169,6 +169,8 @@ fn media_io_observation() -> MediaIoObservation {
 pub(crate) struct MediaNodeSnapshot {
     #[serde(default)]
     pub retained_output_receipts: bool,
+    #[serde(default)]
+    pub remote_processed_upgrades: bool,
     /// This node answers an authenticated PREPARE of a pending VOD successor
     /// by sealing its first-preparation output capture. A peer that predates
     /// capture (absent field, read as false) primes a full uncaptured
@@ -362,6 +364,7 @@ pub(crate) struct BudgetedCatalogRequest {
 pub(crate) struct CreateStartupBudget {
     pub deadline: tokio::time::Instant,
     calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    local_resolver_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
     binding: std::sync::Arc<std::sync::Mutex<Option<PlanningBinding>>>,
     /// The ONE advisory-evidence deadline of this create, minted on first use
     /// and shared by every later advisory read of the same request.
@@ -447,6 +450,7 @@ impl CreateStartupBudget {
             deadline: now + Duration::from_millis(remaining_ms.min(10_000)),
             viewer_end: now + Duration::from_millis(remaining_ms.min(VIEWER_REMAINING_CEILING_MS)),
             calls: Default::default(),
+            local_resolver_calls: Default::default(),
             binding: Default::default(),
             advisory: Default::default(),
             source_link: Default::default(),
@@ -488,6 +492,10 @@ impl CreateStartupBudget {
     }
     pub(crate) fn calls(&self) -> u32 {
         self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub(crate) fn local_resolver_calls(&self) -> u32 {
+        self.local_resolver_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Open the first phase: `counts` is the request's operation snapshot as
     /// the measured window starts.
@@ -825,6 +833,14 @@ pub(crate) fn create_replanned() -> bool {
 
 tokio::task_local! { static CREATE_STARTUP_BUDGET: CreateStartupBudget; }
 
+pub(crate) fn note_local_catalog_resolution() {
+    let _ = CREATE_STARTUP_BUDGET.try_with(|budget| {
+        budget
+            .local_resolver_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
 /// Completion and bounded causes survive aggregation; empty rows alone are
 /// never proof that discovery completed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -834,6 +850,29 @@ pub(crate) struct QualityCatalogResult {
     pub authority_refused: bool,
     pub complete: bool,
     pub causes: Vec<CatalogCause>,
+    /// Measurements from this node's completed resolver invocation. Worker
+    /// responses and cached peer observations carry only catalog descriptions.
+    #[serde(skip)]
+    pub local_measurements: Option<LocalCatalogMeasurements>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LocalCatalogMeasurements {
+    pub binding: PlanningBinding,
+    pub outputs: Vec<crate::vodserve::retained::MeasuredCandidateOutput>,
+    pub create_receipts: Option<CreateReceiptMeasurements>,
+}
+
+/// Discovery-time evidence eligible under the response's decoder snapshot.
+/// Dispatch still chooses which audio byte identity and copy recipe to report.
+#[derive(Clone, Debug)]
+pub(crate) struct CreateReceiptMeasurements {
+    pub audio_index: Option<i64>,
+    pub audio_offset_ms: i64,
+    pub subtitle_burn: Option<i64>,
+    pub copy_contract: Option<(bool, bool, bool)>,
+    pub copy_matches_default: bool,
+    pub outputs: Vec<crate::vodserve::retained::CatalogMeasuredOutput>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1207,6 +1246,19 @@ impl MediaPool {
                 now <= cached.expires_at
                     && cached.snapshot.protocol_version == PROTOCOL_VERSION
                     && cached.snapshot.retained_output_receipts
+            })
+    }
+
+    pub(crate) async fn remote_processed_upgrade_receiver(&self, node_id: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        self.snapshots
+            .read()
+            .await
+            .get(node_id)
+            .is_some_and(|cached| {
+                now <= cached.expires_at
+                    && cached.snapshot.protocol_version == PROTOCOL_VERSION
+                    && cached.snapshot.remote_processed_upgrades
             })
     }
 
@@ -2036,6 +2088,7 @@ impl MediaPool {
                                             complete: false,
                                             causes: vec![CatalogCause::PeerProtocol],
                                             authority_refused: false,
+                                            local_measurements: None,
                                         }
                                     })
                                 } else {
@@ -2374,6 +2427,7 @@ pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
     let workload_pressure = count_pressure(runtime.active_sessions, runtime.session_pressure_limit);
     MediaNodeSnapshot {
         retained_output_receipts: true,
+        remote_processed_upgrades: true,
         prepared_output_capture: true,
         node_id: state.node_id.clone(),
         observed_at_unix_ms: unix_ms(),
@@ -2418,6 +2472,7 @@ impl QualityCatalogResult {
             authority_refused: cause == CatalogCause::AuthorityRefused,
             complete: false,
             causes: vec![cause],
+            local_measurements: None,
         }
     }
 }
@@ -2517,7 +2572,14 @@ pub(crate) async fn local_quality_catalog(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(described);
         state.transcode.before_quality_catalog_ordinary().await;
-        state
+        let receipt_caps = matches!(source, CatalogSource::Plan(_))
+            .then(|| {
+                crate::playback_control::DecoderCapsSnapshot::from_device_caps(&request.caps, 1)
+                    .ok()
+            })
+            .flatten()
+            .map(|caps| caps.device_caps());
+        let resolved = state
             .transcode
             .quality_catalog_from_snapshot_with_probe_policy(
                 snapshot,
@@ -2532,15 +2594,19 @@ pub(crate) async fn local_quality_catalog(
                 Some(&progress),
                 None,
                 !matches!(source, CatalogSource::Stored(_)),
+                receipt_caps.as_ref(),
             )
             .await;
-        Ok(())
+        Ok(resolved)
     };
-    let (complete, causes) = match tokio::time::timeout_at(deadline, work).await {
-        Ok(Ok(())) => (true, Vec::new()),
-        Ok(Err(cause)) => (false, vec![cause]),
-        Err(_) => (false, vec![CatalogCause::LocalDeadline]),
+    // A deadline can leave usable catalog rows in progress. Receipts require
+    // a completed local observation, so partial rows carry no measurements.
+    let (outputs, causes) = match tokio::time::timeout_at(deadline, work).await {
+        Ok(Ok(resolved)) => (Some(resolved), Vec::new()),
+        Ok(Err(cause)) => (None, vec![cause]),
+        Err(_) => (None, vec![CatalogCause::LocalDeadline]),
     };
+    let complete = outputs.is_some();
     let binding = binding
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2568,6 +2634,13 @@ pub(crate) async fn local_quality_catalog(
         authority_refused: causes.contains(&CatalogCause::AuthorityRefused),
         complete,
         causes,
+        local_measurements: binding.zip(outputs).map(|(binding, resolved)| {
+            LocalCatalogMeasurements {
+                binding,
+                outputs: resolved.measured_candidate_outputs,
+                create_receipts: resolved.create_receipts,
+            }
+        }),
     }
 }
 
@@ -3115,6 +3188,7 @@ mod tests {
             complete: true,
             authority_refused: false,
             causes: Vec::new(),
+            local_measurements: None,
             candidates: vec![WorkerQualityCandidate {
                 node_id: "worker".into(),
                 binding: Some(binding.clone()),
@@ -3349,11 +3423,15 @@ mod tests {
             crate::cluster::Directory::new(MembershipManager::unavailable()),
         );
         assert!(!pool.retained_output_receiver("worker").await);
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
         let legacy = snapshot("worker", &["h264"], 1080);
         let mut wire = serde_json::to_value(&legacy).expect("snapshot");
         wire.as_object_mut()
             .expect("snapshot object")
             .remove("retained_output_receipts");
+        wire.as_object_mut()
+            .expect("snapshot object")
+            .remove("remote_processed_upgrades");
         let restored: MediaNodeSnapshot = serde_json::from_value(wire).expect("old advertisement");
         assert!(!restored.retained_output_receipts);
         let now = tokio::time::Instant::now();
@@ -3365,14 +3443,15 @@ mod tests {
             },
         );
         assert!(!pool.retained_output_receiver("worker").await);
-        pool.snapshots
-            .write()
-            .await
-            .get_mut("worker")
-            .expect("cached peer")
-            .snapshot
-            .retained_output_receipts = true;
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
+        {
+            let mut snapshots = pool.snapshots.write().await;
+            let cached = snapshots.get_mut("worker").expect("cached peer");
+            cached.snapshot.retained_output_receipts = true;
+            cached.snapshot.remote_processed_upgrades = true;
+        }
         assert!(pool.retained_output_receiver("worker").await);
+        assert!(pool.remote_processed_upgrade_receiver("worker").await);
         pool.snapshots
             .write()
             .await
@@ -3380,17 +3459,20 @@ mod tests {
             .expect("cached peer")
             .expires_at = now - Duration::from_secs(1);
         assert!(!pool.retained_output_receiver("worker").await);
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
         let mut snapshots = pool.snapshots.write().await;
         let cached = snapshots.get_mut("worker").expect("cached peer");
         cached.expires_at = now + Duration::from_secs(15);
         cached.snapshot.protocol_version = PROTOCOL_VERSION - 1;
         drop(snapshots);
         assert!(!pool.retained_output_receiver("worker").await);
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
     }
 
     fn snapshot(node: &str, decoders: &[&str], max_height: i64) -> MediaNodeSnapshot {
         MediaNodeSnapshot {
             retained_output_receipts: false,
+            remote_processed_upgrades: false,
             prepared_output_capture: false,
             node_id: node.to_owned(),
             observed_at_unix_ms: unix_ms(),
@@ -4239,6 +4321,7 @@ mod tests {
             CachedSnapshot {
                 snapshot: MediaNodeSnapshot {
                     retained_output_receipts: false,
+                    remote_processed_upgrades: false,
                     prepared_output_capture: false,
                     node_id: "peer".to_owned(),
                     observed_at_unix_ms: 1,

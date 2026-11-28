@@ -879,6 +879,21 @@ impl VodServe {
         self.playlist_with_acquisition_start(session_id, None).await
     }
 
+    /// The Source subtitle slicer reads the exact owner's original picture
+    /// timeline even when the scalar playlist is private.
+    pub(crate) async fn source_subtitle_timeline(
+        &self,
+        session_id: &str,
+    ) -> Option<VodPublication<Vec<u8>>> {
+        let publication = self.session_rendition(session_id).await?;
+        Some(VodPublication {
+            result: publication
+                .result
+                .map(|(rendition, _, _)| rendition.playlist.clone()),
+            owner: publication.owner,
+        })
+    }
+
     /// This response's measured acquisition position never changes the stored
     /// attachment hint or the shared rendition. Invalid hints retain baseline.
     pub async fn playlist_with_acquisition_start(
@@ -888,6 +903,12 @@ impl VodServe {
     ) -> Option<VodPublication<Vec<u8>>> {
         let publication = self.session_rendition(session_id).await?;
         let (result, owner) = match publication.result {
+            Ok(_) if publication.owner.encoded_split_only => (
+                Err(VodError::ProducerFailed(
+                    "this VOD requires its split master playlist".into(),
+                )),
+                publication.owner,
+            ),
             Ok((rendition, _, _)) => (
                 Ok(playlist_with_acquisition_start(
                     &rendition.playlist,
@@ -925,6 +946,9 @@ impl VodServe {
         deadline: Instant,
     ) -> Option<VodPublication<Option<plurx_core::transcode::split_master::SplitPresentation>>>
     {
+        if let Some(split) = self.encoded_split_master(session_id).await {
+            return Some(split);
+        }
         // A split copy is the other role-split family: one shared copy video
         // and every soundtrack, served through the same master and children.
         if let Some(split) = self.split_copy_master_before(session_id, deadline).await {
@@ -1351,6 +1375,12 @@ impl VodServe {
         if !ChildMediaRequest::valid_identity(role, rendition_id) {
             return None;
         }
+        if let Some(split) = self
+            .encoded_split_playlist(session_id, role, rendition_id)
+            .await
+        {
+            return Some(split);
+        }
         let publication = self
             .session_media_rendition(session_id, Some(rendition_id))
             .await?;
@@ -1529,7 +1559,7 @@ impl VodServe {
                     object: format!("{}.m4s", entry.index),
                 };
                 let mut ready = self
-                    .child_segment_with_wait_before(session_id, &request, deadline, true)
+                    .child_segment_with_wait_before(session_id, &request, deadline, true, None)
                     .await
                     .ok_or("preparation parent disappeared")?
                     .result
@@ -1608,7 +1638,9 @@ impl VodServe {
                             object: format!("{index}.m4s"),
                         };
                         let mut ready = self
-                            .child_segment_with_wait_before(session_id, &request, deadline, true)
+                            .child_segment_with_wait_before(
+                                session_id, &request, deadline, true, None,
+                            )
                             .await
                             .ok_or("soundtrack parent disappeared")?
                             .result
@@ -1695,7 +1727,18 @@ impl VodServe {
         request: &ChildMediaRequest,
         deadline: Instant,
     ) -> Option<VodPublication<Option<SegmentReady>>> {
-        self.child_segment_with_wait_before(session_id, request, deadline, false)
+        self.child_segment_with_wait_before(session_id, request, deadline, false, None)
+            .await
+    }
+
+    pub(crate) async fn source_child_segment_before(
+        &self,
+        session_id: &str,
+        request: &ChildMediaRequest,
+        deadline: Instant,
+        custody: &crate::transcode::source_actor::resource::SourceResourceReadCustody,
+    ) -> Option<VodPublication<Option<SegmentReady>>> {
+        self.child_segment_with_wait_before(session_id, request, deadline, false, Some(custody))
             .await
     }
 
@@ -1705,8 +1748,14 @@ impl VodServe {
         request: &ChildMediaRequest,
         deadline: Instant,
         preparing: bool,
+        custody: Option<&crate::transcode::source_actor::resource::SourceResourceReadCustody>,
     ) -> Option<VodPublication<Option<SegmentReady>>> {
         let name = request.media_name()?;
+        if let Some(split) =
+            Box::pin(self.encoded_split_segment(session_id, request, deadline, custody)).await
+        {
+            return Some(split);
+        }
         let publication = self
             .session_media_rendition(session_id, Some(&request.rendition))
             .await?;
@@ -1776,7 +1825,7 @@ impl VodServe {
                 });
             }
             let result = self
-                .serve_init(&found.rendition, budget, found.delivery)
+                .serve_init_with_read_custody(&found.rendition, budget, found.delivery, custody)
                 .await;
             // Materialization can restart a producer. Recheck the actual served
             // init after opening instead of labelling regenerated bytes by URI.
@@ -1825,12 +1874,13 @@ impl VodServe {
         }
         let reader_id = &owner.media_child.as_ref()?.reader_id;
         let result = self
-            .serve_segment_for(
+            .serve_segment_for_with_read_custody(
                 &found.rendition,
                 (reader_id, session_id),
                 index,
                 budget,
                 found.delivery,
+                custody,
             )
             .await
             .and_then(|ready| {
@@ -1898,6 +1948,12 @@ impl VodServe {
             budget = budget.min(deadline.saturating_duration_since(Instant::now()));
         }
         let owner = publication.owner;
+        if owner.encoded_split_only {
+            return Some(VodPublication {
+                result: Ok(None),
+                owner,
+            });
+        }
         if let Some(artifact) = owner.retained_output.as_ref() {
             let index = if name == INIT_NAME {
                 None

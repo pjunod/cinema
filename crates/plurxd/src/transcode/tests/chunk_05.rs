@@ -1595,7 +1595,7 @@
             convert_dolby_vision: false, transcode_audio: false, preserve_dolby_vision: false,
             dual_layer_as_copied: false,
         }, "owner", &supersession_user, None, None, None, playback_id, false, None,
-            (!retention).then_some(false), false, false, None,
+            (!retention).then_some(false), false, false, false, None, None,
             #[cfg(target_os = "linux")]
             None,
         ).await.expect("ordinary start");
@@ -2488,46 +2488,112 @@
         marker
     }
 
-    /// The placeholder source every `seed_file` test plays: a real file with
-    /// the exact shape the seeded probe records (hevc · mkv · 3840×2160 ·
-    /// 6,000 s), so the held-source scan comparison agrees with the catalog
-    /// and ffmpeg keeps reading it for as long as the manager lets it.
-    ///
-    /// It used to be `/media/Heat.mkv`, a path that does not exist. That met
-    /// the documented need — ffmpeg *starts* — but the child then exited in
-    /// tens of milliseconds, and once producer decisions became
-    /// authoritative an exit that lands before `register_session` authorizes
-    /// the install makes `create_session` fail with `DecisionMismatch`, and
-    /// an exit that lands between two assertions hands a live permit back
-    /// early. Which one happened was the control actor's mailbox turn
-    /// against a process exit, and a loaded runner lost it in about one
-    /// transcode test per full run.
-    ///
-    /// Embed the sparse 4K HEVC source so parallel test processes can
-    /// open it without competing for an encoder during startup.
-    fn placeholder_source() -> &'static str {
-        static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        const VIDEO: &[u8] = include_bytes!("placeholder-4k-hevc.mkv");
-        SOURCE.get_or_init(|| {
-            use std::io::Write;
+    const PLACEHOLDER_SOURCE: &[u8] = include_bytes!("fixtures/placeholder-source.mkv");
 
+    /// Seed a real source that matches the catalog's HEVC, 3840×2160, 6,000 s
+    /// probe record. Its sparse timeline keeps FFmpeg alive during playback
+    /// assertions without requiring a 4K encode during fixture setup.
+    fn placeholder_source() -> &'static str {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+
+        static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        SOURCE.get_or_init(|| {
             let dir = std::fs::canonicalize(std::env::temp_dir())
                 .expect("canonical system temporary directory");
-            let path = dir.join("plurxd-placeholder-source-hevc-3840x2160-6000s-v2.mkv");
-            if !path.exists() {
-                let mut staging = tempfile::NamedTempFile::new_in(&dir)
-                    .expect("create a private placeholder source");
-                staging.write_all(VIDEO).expect("write the placeholder source");
-                if let Err(error) = staging.persist_noclobber(&path) {
-                    assert_eq!(error.error.kind(), std::io::ErrorKind::AlreadyExists);
+            let digest = Sha256::digest(PLACEHOLDER_SOURCE);
+            let path = dir.join(format!("plurxd-placeholder-source-{digest:x}.mkv"));
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let mut staging =
+                        tempfile::NamedTempFile::new_in(&dir).expect("stage placeholder source");
+                    staging
+                        .write_all(PLACEHOLDER_SOURCE)
+                        .expect("write placeholder source");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        // The synthetic fixture can be shared by users of this temp root.
+                        staging
+                            .as_file()
+                            .set_permissions(std::fs::Permissions::from_mode(0o444))
+                            .expect("protect placeholder source");
+                    }
+                    match staging.persist_noclobber(&path) {
+                        Ok(_) => {}
+                        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(error) => panic!("publish placeholder source: {error}"),
+                    }
+                    std::fs::File::open(&path).expect("open published placeholder source")
                 }
-            }
-            assert_eq!(
-                std::fs::read(&path).expect("read the placeholder source"),
-                VIDEO
+                Err(error) => panic!("open placeholder source: {error}"),
+            };
+            let mut bytes = Vec::with_capacity(PLACEHOLDER_SOURCE.len());
+            file.take((PLACEHOLDER_SOURCE.len() + 1) as u64)
+                .read_to_end(&mut bytes)
+                .expect("read placeholder source");
+            assert!(
+                bytes == PLACEHOLDER_SOURCE,
+                "placeholder source differs from the tracked fixture at {}",
+                path.display()
             );
             path.to_string_lossy().into_owned()
         })
+    }
+
+    #[test]
+    fn placeholder_source_matches_provenance_and_catalog_shape() {
+        use sha2::{Digest, Sha256};
+
+        let provenance: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/placeholder-source.json"))
+                .expect("placeholder source provenance");
+        assert_eq!(provenance["bytes"], PLACEHOLDER_SOURCE.len());
+        assert_eq!(
+            provenance["sha256"],
+            format!("{:x}", Sha256::digest(PLACEHOLDER_SOURCE))
+        );
+
+        let output = std::process::Command::new(crate::ffmpeg::ffprobe_bin())
+            .args([
+                "-v",
+                "error",
+                "-show_packets",
+                "-show_streams",
+                "-show_format",
+                "-show_entries",
+                "format=format_name,duration:stream=codec_name,profile,width,height,pix_fmt:packet=pts_time,duration_time,flags",
+                "-of",
+                "json",
+                placeholder_source(),
+            ])
+            .output()
+            .expect("probe placeholder source");
+        assert!(
+            output.status.success(),
+            "probe placeholder source: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let probe: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("placeholder source probe");
+        let streams = probe["streams"].as_array().expect("one video stream");
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0]["codec_name"], "hevc");
+        assert_eq!(streams[0]["profile"], "Rext");
+        assert_eq!(streams[0]["width"], 3840);
+        assert_eq!(streams[0]["height"], 2160);
+        assert_eq!(streams[0]["pix_fmt"], "yuv420p");
+        assert_eq!(probe["format"]["format_name"], "matroska,webm");
+        assert_eq!(probe["format"]["duration"], "6000.000000");
+        let packets = probe["packets"].as_array().expect("video packets");
+        assert_eq!(packets.len(), 120);
+        for (index, packet) in packets.iter().enumerate() {
+            assert_eq!(packet["pts_time"], format!("{}.000000", index * 50));
+            assert_eq!(packet["duration_time"], "50.000000");
+            let flags = packet["flags"].as_str().expect("video packet flags");
+            assert!(flags.starts_with('K'), "packet {index} must be seekable");
+        }
     }
 
     async fn seed_file_at(store: &Arc<dyn Store>, path: &str) -> i64 {

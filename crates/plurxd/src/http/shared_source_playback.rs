@@ -4,7 +4,9 @@ use super::{
     hls::{CreateSession, SourcePlaybackTarget},
 };
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse as _;
 use serde_json::Value;
+use std::{collections::BTreeMap, fmt::Write as _, sync::Mutex};
 use uuid::Uuid;
 
 pub(crate) mod receiver_presentation;
@@ -335,6 +337,7 @@ enum SourceStartFailure {
     CopySyncUnverified,
     CopyInputLimit,
     CopyOutputSkew,
+    CopyHevcInspectionFailed,
     HevcConfigurationUnsupported,
     Capacity,
     Conflict,
@@ -1111,6 +1114,12 @@ async fn status(
         || entry.ending.lock().expect("Source ending owner").is_some();
     if !cleanup_only {
         receiver_presentation::require_current_receiver(&entry, &headers)?;
+        if !headers.arrived_forwarded()
+            && receiver_presentation::recipe_uses_split(&entry.identity.recipe)
+            && !receiver_presentation::authenticated_receiver_split(&headers)
+        {
+            return Err(receiver_presentation::unavailable());
+        }
         ingress::register_local(
             &state,
             &connection.as_ref().ok_or_else(|| { tracing::warn!(target: "plurx::sharing", stage = "source_status.connection", error_class = "absent", "Source status refused"); unavailable() })?.0,
@@ -1278,6 +1287,7 @@ impl From<crate::transcode::source_actor::SourceWorkerError> for SourceStartFail
             E::CopySyncUnverified => Self::CopySyncUnverified,
             E::CopyInputLimit => Self::CopyInputLimit,
             E::CopyOutputSkew => Self::CopyOutputSkew,
+            E::CopyHevcInspectionFailed => Self::CopyHevcInspectionFailed,
             E::HevcConfigurationUnsupported => Self::HevcConfigurationUnsupported,
             E::Capacity => Self::Capacity,
             E::Conflict => Self::Conflict,
@@ -1298,6 +1308,10 @@ impl SourceStartFailure {
             Self::CopySyncUnverified => (StatusCode::UNPROCESSABLE_ENTITY, "copy_sync_unverified"),
             Self::CopyInputLimit => (StatusCode::UNPROCESSABLE_ENTITY, "copy_range_input_limit"),
             Self::CopyOutputSkew => (StatusCode::UNPROCESSABLE_ENTITY, "copy_observation_skew"),
+            Self::CopyHevcInspectionFailed => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "copy_hevc_inspection_failed",
+            ),
             Self::HevcConfigurationUnsupported => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "hevc_configuration_unsupported",
@@ -1320,8 +1334,6 @@ impl SourceStartFailure {
             }
             Self::Deadline => (StatusCode::SERVICE_UNAVAILABLE, "sharing_start_deadline"),
         };
-        #[cfg(test)]
-        eprintln!("actual Source Start refusal={code}");
         ApiError::typed(status, code, "Shared start is unavailable")
     }
 }
@@ -1477,10 +1489,17 @@ impl Drop for SourceReadFile {
     }
 }
 
+struct SourceMediaPins {
+    _retained: Option<std::sync::Arc<crate::vodserve::retained::RetainedVodArtifact>>,
+    _cache: Option<crate::playback_cache::CachePin>,
+    _projection: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
 // An owned read job retains its actual Source barrier independently of the
 // waiting Body future. File drops before guard when the last owner goes away.
 struct SourceFileReader {
     file: std::sync::Mutex<SourceReadFile>,
+    _pins: Option<SourceMediaPins>,
     guard: std::sync::Arc<crate::transcode::source_actor::SourceResponseGuard>,
     _source_custody: Option<crate::source_custody::SourceCustody>,
 }
@@ -1491,6 +1510,7 @@ async fn source_file_body(
     guard: std::sync::Arc<crate::transcode::source_actor::SourceResponseGuard>,
     len: u64,
     start: Option<u64>,
+    pins: Option<SourceMediaPins>,
     #[cfg(test)] gate: Option<std::sync::Arc<SourceReadJobGate>>,
 ) -> Result<axum::body::Body, ApiError> {
     let source_custody = match &guard.source_request {
@@ -1519,6 +1539,7 @@ async fn source_file_body(
                 #[cfg(test)]
                 gate,
             }),
+            _pins: pins,
             guard: conversion_guard,
             _source_custody: source_custody,
         }))
@@ -1785,10 +1806,22 @@ async fn resources(
             (axum::body::Body::from(bytes), len, None, "text/vtt")
         }
         crate::transcode::source_actor::SourceResourcePayload::File(ready) => {
-            let mime = if input.resource.kind() == SharingHlsResourceKind::Init {
-                "video/mp4"
-            } else {
-                "video/iso.segment"
+            let mime = match input.resource.kind() {
+                SharingHlsResourceKind::ChildInit {
+                    role: plurx_core::sharing_resources::SharingHlsRole::Audio,
+                } => "audio/mp4",
+                SharingHlsResourceKind::ChildSegment {
+                    role: plurx_core::sharing_resources::SharingHlsRole::Audio,
+                } => "audio/iso.segment",
+                SharingHlsResourceKind::Init | SharingHlsResourceKind::ChildInit { .. } => {
+                    "video/mp4"
+                }
+                _ => "video/iso.segment",
+            };
+            let pins = SourceMediaPins {
+                _retained: ready.retained_lease,
+                _cache: ready.cache_pin,
+                _projection: ready.projection_scratch,
             };
             (
                 source_file_body(
@@ -1796,6 +1829,7 @@ async fn resources(
                     std::sync::Arc::clone(&guard),
                     ready.len,
                     None,
+                    Some(pins),
                     #[cfg(test)]
                     read_gate.map(|gate| gate.0),
                 )
@@ -1864,6 +1898,76 @@ async fn resources(
     .await)
 }
 
+#[derive(Default)]
+struct SourceStartRefusals {
+    counts: Mutex<BTreeMap<(&'static str, String), u64>>,
+}
+
+impl SourceStartRefusals {
+    fn record(&self, response: &axum::response::Response) {
+        let status = response.status();
+        if !status.is_client_error() && !status.is_server_error() {
+            return;
+        }
+        let stage = response
+            .extensions()
+            .get::<SourceStartStage>()
+            .map_or("peer_guard", |stage| stage.0);
+        let code = response
+            .extensions()
+            .get::<super::error::ApiErrorCode>()
+            .map_or_else(|| status.as_u16().to_string(), |code| code.0.to_owned());
+        *self
+            .counts
+            .lock()
+            .expect("Source Start refusal counts")
+            .entry((stage, code))
+            .or_default() += 1;
+    }
+
+    fn prometheus(&self) -> String {
+        let mut out = String::from(
+            "# HELP plurx_shared_source_start_refusals_total Shared Source Start refusals by stage and response code.\n\
+             # TYPE plurx_shared_source_start_refusals_total counter\n",
+        );
+        for ((stage, code), count) in self
+            .counts
+            .lock()
+            .expect("Source Start refusal counts")
+            .iter()
+        {
+            let _ = writeln!(out, "plurx_shared_source_start_refusals_total{{stage=\"{stage}\",code=\"{code}\"}} {count}");
+        }
+        out
+    }
+}
+
+static SOURCE_START_REFUSALS: std::sync::LazyLock<SourceStartRefusals> =
+    std::sync::LazyLock::new(SourceStartRefusals::default);
+
+pub(super) fn source_start_refusals_prometheus() -> String {
+    SOURCE_START_REFUSALS.prometheus()
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SourceStartStage(pub(super) &'static str);
+
+pub(super) async fn observe_source_start(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let is_start = request.method() == axum::http::Method::POST
+        && request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|path| path.as_str() == forwarding::INGRESS_ROUTE);
+    let response = next.run(request).await;
+    if is_start {
+        SOURCE_START_REFUSALS.record(&response);
+    }
+    response
+}
+
 async fn start(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     headers: SourceHeaders,
@@ -1871,24 +1975,36 @@ async fn start(
     connection: Option<axum::Extension<crate::SharingConnectionCancellation>>,
     clock: Option<axum::Extension<SourceStartClock>>,
     body: axum::body::Body,
-) -> Result<axum::response::Response, ApiError> {
+) -> Result<axum::response::Response, axum::response::Response> {
+    let refusal = |stage| {
+        move |error: ApiError| {
+            let mut response = error.into_response();
+            response.extensions_mut().insert(SourceStartStage(stage));
+            response
+        }
+    };
     let clock = clock
         .map(|clock| clock.0)
         .unwrap_or_else(|| SourceStartClock::new(&headers));
     let deadline = clock.work_deadline();
     let bytes = axum::body::to_bytes(body, 128 * 1024)
         .await
-        .map_err(|_| invalid())?;
-    let input = parse_start_request(&bytes, &item, &file)?;
-    let viewer = viewer_hash(&headers)?;
-    let (authenticated_hash, grant) = current_reference(&state, &headers, &input.reference).await?;
+        .map_err(|_| invalid())
+        .map_err(refusal("parse"))?;
+    let input = parse_start_request(&bytes, &item, &file).map_err(refusal("parse"))?;
+    let viewer = viewer_hash(&headers).map_err(refusal("authorize"))?;
+    let (authenticated_hash, grant) = current_reference(&state, &headers, &input.reference)
+        .await
+        .map_err(refusal("authorize"))?;
     let target = input.reference.clone();
-    receiver_presentation::require_receiver_for_start(&input, &headers)?;
+    receiver_presentation::require_receiver_for_start(&input, &headers)
+        .map_err(refusal("receiver_presentation"))?;
     let (entry, new) = state
         .transcode
         .source_http_starts
         .register(grant, &viewer, &input, &authenticated_hash)
-        .map_err(|failure| clock.refusal(failure))?;
+        .map_err(|failure| clock.refusal(failure))
+        .map_err(refusal("register"))?;
     if new {
         // No await separates insertion and spawning the owned task. Disconnect
         // drops only a waiter; durable/physical work stays owned by this entry.
@@ -1897,28 +2013,37 @@ async fn start(
     }
     let assignment = clock
         .answer(ingress::assigned(&state, &entry, deadline))
-        .await??;
-    let connection = connection.ok_or_else(unavailable)?;
-    ingress::register_local(&state, &connection.0, &entry, &assignment, deadline).await?;
+        .await
+        .map_err(refusal("assignment"))?
+        .map_err(refusal("assignment"))?;
+    let connection = connection
+        .ok_or_else(unavailable)
+        .map_err(refusal("ingress"))?;
+    ingress::register_local(&state, &connection.0, &entry, &assignment, deadline)
+        .await
+        .map_err(refusal("ingress"))?;
     let owned = clock
         .answer(entry.wait(deadline))
-        .await?
-        .map_err(SourceStartFailure::response)?;
+        .await
+        .map_err(refusal("prepare"))?
+        .map_err(SourceStartFailure::response)
+        .map_err(refusal("prepare"))?;
     if owned.actor.is_direct() {
         return direct::published_reply(&state, &headers, &entry, &owned, &target, grant, deadline)
             .await
-            .map_err(|refusal| refusal.answer);
+            .map_err(|failure| failure.answer)
+            .map_err(refusal("direct_published"));
     }
     // Wait for the first publication on the viewer's clock alone, then open
     // the response under the owner's: opening reserves a body and is not
     // abandoned midway.
     clock
         .answer(owned.actor.wait_ready(deadline))
-        .await?
+        .await.map_err(refusal("wait_ready"))?
         .map_err(|e| {
             tracing::warn!(target: "plurx::sharing", stage = "source_start.wait_ready", error_class = ?e, "Source start refused");
             SourceStartFailure::from(e).response()
-        })?;
+        }).map_err(refusal("wait_ready"))?;
     let (response, guard) = owned
         .actor
         .open_start_response(deadline)
@@ -1930,20 +2055,26 @@ async fn start(
             } else {
                 SourceStartFailure::from(refusal.error).response()
             }
-        })?;
-    let (_, current_grant) = current_reference(&state, &headers, &target).await?;
+        }).map_err(refusal("open_response"))?;
+    let (_, current_grant) = current_reference(&state, &headers, &target)
+        .await
+        .map_err(refusal("publish"))?;
     if current_grant != grant {
-        return Err(unavailable());
+        return Err(refusal("publish")(unavailable()));
     }
-    ingress::publication_allowed(&state, &owned.assignment).await?;
+    ingress::publication_allowed(&state, &owned.assignment)
+        .await
+        .map_err(ApiError::from)
+        .map_err(refusal("publish"))?;
     entry
         .observe_published(&owned, &response)
-        .map_err(SourceStartFailure::response)?;
+        .map_err(SourceStartFailure::response)
+        .map_err(refusal("publish"))?;
     let response = super::shared_library::source_file_json(
         grant,
         &target,
         serde_json::json!({"reference":target,"incarnation_id":owned.assignment.binding().incarnation_id(),"response":response}),
-    )?;
+    ).map_err(refusal("publish"))?;
     Ok(hold_start_body(response, guard))
 }
 /// A peer Start's clock. A receiver that sends the viewer's remaining start
@@ -2488,6 +2619,150 @@ pub(in crate::http) fn viewer_hash<H: AuthenticationHeaders + ?Sized>(
     Ok(value.to_owned())
 }
 
+// Test diagnostics only: these retained observations never authorize admission
+// or infer a durable/physical outcome from an absent registry entry.
+#[cfg(test)]
+fn fixture_task_diagnostic(entry: &SourceStartEntry) -> Value {
+    let observed_at_ms = crate::state::clock_ms();
+    let (stage, incarnation, factory_refusal, retained_assignment_freshness) = {
+        let stage = entry.task.stage.lock().expect("diagnostic Source stage");
+        let name = match &*stage {
+            SourceStartTaskStage::Registered => "registered",
+            SourceStartTaskStage::ReadingIntent { .. } => "reading_intent",
+            SourceStartTaskStage::IntentReady { .. } => "intent_ready",
+            SourceStartTaskStage::Claiming { .. } => "claiming",
+            SourceStartTaskStage::Unclaimed { .. } => "unclaimed",
+            SourceStartTaskStage::Acquired(_) => "acquired",
+            SourceStartTaskStage::Assigning(_) => "assigning",
+            SourceStartTaskStage::Assigned(_) => "assigned",
+            SourceStartTaskStage::Activating(_) => "activating",
+            SourceStartTaskStage::InvokingFactory(_) => "invoking_factory",
+            SourceStartTaskStage::FactoryRefused(_) => "factory_refused",
+        };
+        let refusal = match &*stage {
+            SourceStartTaskStage::FactoryRefused(receipt) => {
+                Some(format!("{:?}", receipt.reason()))
+            }
+            _ => None,
+        };
+        let assignment = match &*stage {
+            SourceStartTaskStage::Assigned(assignment)
+            | SourceStartTaskStage::Activating(assignment)
+            | SourceStartTaskStage::InvokingFactory(assignment) => Some(assignment),
+            SourceStartTaskStage::FactoryRefused(receipt) => Some(receipt.assignment()),
+            _ => None,
+        };
+        let freshness = assignment.map(|assignment| {
+            format!(
+                "{:?}",
+                assignment.validate_observation_freshness(observed_at_ms)
+            )
+        });
+        (name, stage.incarnation(), refusal, freshness)
+    };
+    let joined = match &*entry.task.joined.lock().expect("diagnostic Source join") {
+        None => "pending",
+        Some(SourceStartTaskJoined::Returned) => "returned",
+        Some(SourceStartTaskJoined::PanickedOrCancelled) => "panicked_or_cancelled",
+    };
+    let result = entry
+        .result
+        .lock()
+        .expect("diagnostic Source result")
+        .clone();
+    let (result, actor_settlement) = match result {
+        None => ("pending".to_owned(), None),
+        Some(Err(error)) => (format!("{error:?}"), None),
+        Some(Ok(owned)) => (
+            "ready".to_owned(),
+            Some(format!("{:?}", owned.actor.settlement_status())),
+        ),
+    };
+    let cleanup = match &*entry
+        .task
+        .cleanup
+        .lock()
+        .expect("diagnostic Source cleanup")
+    {
+        None => "none",
+        Some(SourceUninvokedCleanup::UncertainG0 { .. }) => "uncertain_g0",
+        Some(SourceUninvokedCleanup::Unclaimed { .. }) => "unclaimed",
+        Some(SourceUninvokedCleanup::G0(_)) => "g0",
+        Some(SourceUninvokedCleanup::G1(_)) => "g1",
+    };
+    serde_json::json!({
+        "request_id":entry.identity.request_id,
+        "stage":stage,
+        "incarnation_id":incarnation,
+        "joined":joined,
+        "result":result,
+        "factory_refusal":factory_refusal,
+        "diagnostic_observed_at_ms":observed_at_ms,
+        "retained_assignment_freshness_at_diagnostic":retained_assignment_freshness,
+        // Claiming retains an opaque intent, not the original members proof.
+        // Its absence cannot establish freshness at the earlier claim write.
+        "claim_members_observation_retained":false,
+        "actor_settlement":actor_settlement,
+        "cleanup":cleanup,
+        "cleanup_confirmed":entry.task.cleanup_confirmation.lock().expect("diagnostic cleanup confirmation").is_some(),
+    })
+}
+#[cfg(test)]
+fn fixture_start_diagnostic(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+    bytes: &[u8],
+    item: &str,
+    file: &str,
+) -> Value {
+    use sha2::Digest;
+    let Ok(input) = parse_start_request(bytes, item, file) else {
+        return serde_json::json!({"request":"unparsed","entries":[]});
+    };
+    let headers: SourceHeaders = headers.clone().into();
+    let (Ok(viewer), Ok(hash)) = (viewer_hash(&headers), source_credential_hash(&headers)) else {
+        return serde_json::json!({"request_id":input.request_id,"identity":"unparsed","entries":[]});
+    };
+    let recipe_hash: [u8; 32] = sha2::Sha256::digest(&input.canonical_recipe).into();
+    let registry = &state.transcode.source_http_starts;
+    // Separate, non-coherent diagnostic snapshots: no registry lock remains
+    // held while inspecting an entry or its authentication/task observations.
+    let active = registry
+        .entries
+        .lock()
+        .expect("diagnostic active Source tasks")
+        .iter()
+        .map(std::sync::Arc::clone)
+        .collect::<Vec<_>>();
+    let settled = registry
+        .settled
+        .lock()
+        .expect("diagnostic settled Source tasks")
+        .iter()
+        .map(std::sync::Arc::clone)
+        .collect::<Vec<_>>();
+    let matching = active
+        .into_iter()
+        .map(|entry| ("active", entry))
+        .chain(settled.into_iter().map(|entry| ("settled", entry)))
+        .filter(|(_, entry)| {
+            entry.identity.request_id == input.request_id
+                && entry.identity.reference == input.reference
+                && entry.identity.recipe_hash == recipe_hash
+                && entry.viewer == viewer
+                && entry
+                    .authenticated_hashes
+                    .lock()
+                    .expect("diagnostic task authentication")
+                    .contains(&hash)
+        })
+        .take(2)
+        .collect::<Vec<_>>();
+    let entries = matching.into_iter().map(|(registry, entry)| {
+        serde_json::json!({"registry":registry,"task":fixture_task_diagnostic(&entry)})
+    }).collect::<Vec<_>>();
+    serde_json::json!({"request_id":input.request_id,"entries":entries})
+}
 #[cfg(test)]
 async fn fixture_start(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
@@ -2495,6 +2770,7 @@ async fn fixture_start(
     axum::extract::Path((item, file)): axum::extract::Path<(String, String)>,
     body: axum::body::Body,
 ) -> Result<axum::response::Response, ApiError> {
+    let started = std::time::Instant::now();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("actual Source fixture listener");
@@ -2504,18 +2780,24 @@ async fn fixture_start(
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(crate::serve_http(
         listener,
-        super::sharing::peer_router(state),
+        super::sharing::peer_router(state.clone()),
         async move {
             let _ = stopped.await;
         },
         crate::HTTP_TIMEOUTS,
     ));
-    let bytes = axum::body::to_bytes(body, 128 * 1024)
+    let request_bytes = axum::body::to_bytes(body, 128 * 1024)
         .await
         .map_err(|_| invalid())?;
     let url = format!("http://{address}/sharing/v1/items/{item}/files/{file}/sessions");
-    let response =
-        tests::actual_resource_request(address, false, &url, headers, bytes.to_vec()).await;
+    let response = tests::actual_resource_request(
+        address,
+        false,
+        &url,
+        headers.clone(),
+        request_bytes.to_vec(),
+    )
+    .await;
     let _ = stop.send(());
     server
         .await
@@ -2528,6 +2810,12 @@ async fn fixture_start(
     let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
         .await
         .map_err(|_| invalid())?;
+    eprintln!(
+        "Source fixture Start failure: status={status} elapsed_ms={} body={} retained={}",
+        started.elapsed().as_millis(),
+        String::from_utf8_lossy(&bytes),
+        fixture_start_diagnostic(&state, &headers, &request_bytes, &item, &file),
+    );
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let code = [
         "sharing_start_conflict",
@@ -2723,6 +3011,8 @@ pub(crate) enum SourceFixtureMode {
     /// index scan, where a test can park it.
     ColdCopy,
     Encoded,
+    SplitCopy,
+    SplitEncoded,
     NativeCopy,
     NativeEncoded,
     /// The Copy fixture's MP4 started as direct play.
@@ -2769,6 +3059,7 @@ pub(crate) enum SourceFixtureMode {
     /// carries the scan's profile, started through a receiver that affirms
     /// bounded ranges, so the Source runs its growing copy owner.
     RangeCopy,
+    RangeSplitCopy,
     /// [`Self::RangeCopy`] in Matroska with two embedded SubRip tracks,
     /// started with native subtitles and the first track selected.
     RangeNativeCopy,
@@ -2957,8 +3248,8 @@ async fn build_real_source_start_fixture(
         config.server.bind = address;
         config.cluster.artwork_url = format!("http://{address}");
     }
-    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("Raft port");
-    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("API port");
+    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("owned Raft listener");
+    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("owned API listener");
     config.cluster.raft_bind = raft.local_addr().expect("Raft address");
     config.cluster.api_bind = api.local_addr().expect("API address");
     config.cluster.advertise_host = "localhost".into();
@@ -3077,6 +3368,7 @@ async fn build_real_source_start_fixture(
     let range_copy = matches!(
         mode,
         SourceFixtureMode::RangeCopy
+            | SourceFixtureMode::RangeSplitCopy
             | SourceFixtureMode::RangeNativeCopy
             | SourceFixtureMode::RangeAudioCopy
             | SourceFixtureMode::RangeDolbyVisionConverted
@@ -3085,7 +3377,16 @@ async fn build_real_source_start_fixture(
     );
     // The scanned remux modes' audio: the codec FFmpeg encodes, its scanned
     // name and channel count.
+    let split = matches!(
+        mode,
+        SourceFixtureMode::SplitCopy
+            | SourceFixtureMode::SplitEncoded
+            | SourceFixtureMode::RangeSplitCopy
+    );
     let audio = match mode {
+        SourceFixtureMode::SplitCopy
+        | SourceFixtureMode::SplitEncoded
+        | SourceFixtureMode::RangeSplitCopy => Some(("aac", 2)),
         SourceFixtureMode::RangeAudioCopy | SourceFixtureMode::RangeWebNativeAudioCopy => {
             Some(("eac3", 6))
         }
@@ -3125,6 +3426,7 @@ async fn build_real_source_start_fixture(
     let encoded = matches!(
         mode,
         SourceFixtureMode::Encoded
+            | SourceFixtureMode::SplitEncoded
             | SourceFixtureMode::NativeEncoded
             | SourceFixtureMode::BurnText
             | SourceFixtureMode::BurnBitmap
@@ -3183,6 +3485,30 @@ async fn build_real_source_start_fixture(
             generate.args(["-tag:v", "hvc1"]);
         }
         generate.arg("-y");
+    } else if split {
+        generate.arg("testsrc2=s=320x180:r=24").args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            if range_copy { "4" } else { "2" },
+            "-vf",
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-profile:v",
+            "high",
+            "-c:v",
+            "libx264",
+            "-g",
+            "24",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-y",
+        ]);
     } else if range_copy {
         // BT.709 signalled in the frames and the bitstream, as a scanned
         // library title carries it: the growing copy checks its head's
@@ -3268,7 +3594,7 @@ async fn build_real_source_start_fixture(
         }
         None => {}
     }
-    if let Some((codec, channels)) = audio {
+    if let Some((codec, channels)) = audio.filter(|_| !split) {
         // A remux's audio beside the video built above, in Matroska.
         let muxed = directory.path().join("remux.mkv");
         let result = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin())
@@ -3555,8 +3881,8 @@ async fn build_real_source_start_fixture(
         let streams = serde_json::json!([{"index":0,"codec":codec,"channels":channels,"sample_rate":48000,"language":"eng","title":null,"default":true}]);
         client
             .execute(
-                "UPDATE files SET container='mkv',audio_streams=$1 WHERE id=1",
-                hiqlite::params!(streams.to_string()),
+                "UPDATE files SET container=$1,audio_streams=$2 WHERE id=1",
+                hiqlite::params!(if split { "mp4" } else { "mkv" }, streams.to_string()),
             )
             .await
             .expect("scanned audio facts");
@@ -3827,6 +4153,18 @@ async fn build_real_source_start_fixture(
                 "learned_limits":[]});
             recipe["session"]["aac"] = serde_json::json!(true);
         }
+    }
+    if split {
+        headers.insert(
+            receiver_presentation::SPLIT_RECEIVER_HEADER,
+            receiver_presentation::SPLIT_RECEIVER_HEADER_VALUE
+                .parse()
+                .expect("split receiver affirmation"),
+        );
+        recipe["session"]["caps"]["transports"]
+            .as_array_mut()
+            .expect("fixture transports")
+            .push(serde_json::json!("hls-split-av-v1"));
     }
     if matches!(mode, SourceFixtureMode::Direct) {
         let session = recipe["session"].as_object_mut().expect("session");

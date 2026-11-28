@@ -19,6 +19,10 @@ pub(crate) use observed::{CopyMuxEvent, ObservedCopyMux, ObservedCopySegment};
 #[cfg(unix)]
 mod census_format;
 #[cfg(unix)]
+mod split;
+#[cfg(unix)]
+pub(crate) use split::SplitRangeRequest;
+#[cfg(unix)]
 mod storage;
 #[cfg(all(test, unix))]
 pub(crate) use storage::a_source_owner_through_its_real_binding;
