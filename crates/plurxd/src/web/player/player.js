@@ -128,6 +128,7 @@
  * hls.js
  * @property {any} hls                     the Hls instance (typed `any` via types/globals.d.ts)
  * @property {any} [hlsStartup]            the startup episode of the current attach (attachHls)
+ * @property {boolean} [nativeMuxedStartupRetried] this playback has attempted its one muxed startup retry
  * @property {number} [hlsRetryUsed]       the one automatic hls.js retry, 0 or 1
  * @property {boolean} [triedFallback]     the remux → transcode fallback was already taken
  * @property {any} [bufTarget]             hls.js buffer targets (bufferTargets(): fwd, back, budget)
