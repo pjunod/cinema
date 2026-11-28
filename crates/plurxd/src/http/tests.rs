@@ -23687,6 +23687,13 @@ async fn a_cancelled_request_reads_failed_cancelled_and_its_replay_answers_it() 
         .expect("request")
         .remove(0)
         .job_id;
+    let wait_uri = format!("/api/v1/scan/requests/{id}?wait_ms=15000");
+    let read = app.clone().oneshot(get(&wait_uri, Some(&key)));
+    tokio::pin!(read);
+    tokio::select! {
+        _ = &mut read => panic!("queued receipt returned before its wait expired"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+    }
     let (status, cancelled) = call(
         &app,
         post(
@@ -23698,6 +23705,18 @@ async fn a_cancelled_request_reads_failed_cancelled_and_its_replay_answers_it() 
     .await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
 
+    let live = tokio::time::timeout(std::time::Duration::from_secs(3), read)
+        .await
+        .expect("the live receipt should settle before the wait expires")
+        .unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+    assert_eq!(live.headers()["x-cinema-scan-wait"], "1");
+    let bytes = axum::body::to_bytes(live.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let live: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(live["status"], "failed");
+    assert_eq!(live["code"], "cancelled");
     let (status, record) = call(
         &app,
         get(&format!("/api/v1/scan/requests/{id}"), Some(&key)),
