@@ -71,6 +71,19 @@ pub(crate) struct PassProgress {
     /// Bytes the ride-along has written into its stage so far, measured at
     /// most once a second.
     pub(crate) pgs_bytes_written: u64,
+    pub(crate) copy_index_riding: bool,
+    pub(crate) copy_index_rows: usize,
+    pub(crate) copy_index_abandoned: bool,
+}
+
+/// Optional observer of the lead index output. The index continues to own
+/// assembly and completion. An interested observer can take the parsed
+/// fragment after the index has recorded it.
+pub(crate) trait LeadFragments: Send + Sync {
+    fn wants_fragments(&self) -> bool;
+    fn init(&self, init: &Init);
+    fn fragment(&self, unconverted: Option<Vec<fmp4::TrackFragment>>, fragment: fmp4::Fragment);
+    fn end(&self);
 }
 
 /// How often a running pass re-measures its ride-along stage for progress.
@@ -862,6 +875,7 @@ pub async fn index_stream<R: AsyncRead + Unpin>(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1122,6 +1136,7 @@ fn held_filtered_packet_hash<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     mut src: R,
     identity: SourceIdentity,
@@ -1130,6 +1145,7 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     progress: Option<&IndexProgress>,
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
     refit_origin: Option<RefitPacketOrigin>,
+    ride: Option<&dyn LeadFragments>,
 ) -> IndexOutcome {
     let convert = matches!(dolby_vision, DolbyVisionPass::Rewrite(_));
     // A converting identity's index has to describe the CONVERTED bytes. An
@@ -1226,6 +1242,9 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                     }
                     timescale = video.timescale.max(1);
                     init_sha = hex(Sha256::digest(&parsed.bytes));
+                    if let Some(ride) = ride {
+                        ride.init(&parsed);
+                    }
                     init = Some(parsed);
                 }
                 Unit::Fragment(fragment) => {
@@ -1235,6 +1254,9 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                         );
                     };
                     let mut fragment = fragment;
+                    let unconverted = ride
+                        .filter(|ride| convert && ride.wants_fragments())
+                        .map(|_| fragment.tracks.clone());
                     if refit.is_some() {
                         refit_cadence.observe(&fragment, init);
                         match plurx_core::segplan::refit_proof::FittedFragmentProof::observe(
@@ -1256,7 +1278,7 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                                         let origin = match origin.resolve(init, &fragment) {
                                             Ok(origin) => origin,
                                             Err(reason) => {
-                                                return IndexOutcome::Unsupported(reason)
+                                                return IndexOutcome::Unsupported(reason);
                                             }
                                         };
                                         resolved_refit_origin = Some(origin);
@@ -1300,7 +1322,7 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                                             Err(refused) => {
                                                 return IndexOutcome::Unsupported(
                                                     refused.to_string(),
-                                                )
+                                                );
                                             }
                                         }
                                     } else {
@@ -1311,7 +1333,7 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                                 Err(refused) => {
                                     return IndexOutcome::Unsupported(format!(
                                         "this stream cannot be converted: {refused}"
-                                    ))
+                                    ));
                                 }
                             }
                         }
@@ -1363,6 +1385,9 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                     }
 
                     rows.push(row);
+                    if let Some(ride) = ride.filter(|ride| ride.wants_fragments()) {
+                        ride.fragment(unconverted, fragment);
+                    }
                 }
                 // ffmpeg's random-access index, written at EOF. Seeing it is
                 // the strongest evidence the pass was complete.
@@ -1382,6 +1407,9 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
         }
     }
 
+    if let Some(ride) = ride {
+        ride.end();
+    }
     if rows.is_empty() {
         return IndexOutcome::Unsupported("the index pipe produced no fragments".into());
     }
@@ -1814,6 +1842,23 @@ struct IndexPass {
     /// Its argv is already at the end of `args`; the plan rides with the pass
     /// so the verdict and the stage's removal belong to the same owner.
     ride_along: Option<RideAlongPlan>,
+    #[cfg(unix)]
+    copy_ride: Option<crate::copy_ride_along::CopyRidePlan>,
+}
+
+#[cfg(unix)]
+impl IndexPass {
+    fn copy_ride_args(
+        &self,
+        file: &MediaFile,
+        plan: &crate::copy_ride_along::CopyRidePlan,
+    ) -> Vec<String> {
+        let subtitles = self.ride_along.as_ref().map_or(0, |plan| plan.args().len());
+        let mut args = self.args.clone();
+        let at = args.len() - subtitles;
+        args.splice(at..at, plan.args(file));
+        args
+    }
 }
 
 /// The content-analysis pass also yields the title's Dolby Vision aggregate.
@@ -2084,6 +2129,8 @@ fn shared_index_pass(
         expectation,
         refit_origin: None,
         ride_along,
+        #[cfg(unix)]
+        copy_ride: None,
     }
 }
 
@@ -2132,6 +2179,7 @@ fn shared_index_argv(
 pub(crate) struct IndexBuild {
     pub(crate) outcome: IndexOutcome,
     pub(crate) ride_along: Option<PendingRideAlong>,
+    pub(crate) copy_ride: Option<crate::copy_analysis::PendingCopyRide>,
     /// The Dolby Vision title aggregate the pass's companion scan read, on
     /// the pass's first built output.
     pub(crate) dv_title: Option<PendingDvTitle>,
@@ -2147,6 +2195,7 @@ impl IndexBuild {
         Self {
             outcome,
             ride_along: None,
+            copy_ride: None,
             dv_title: None,
             source_unchanged: true,
         }
@@ -2158,6 +2207,8 @@ impl IndexBuild {
 struct ProbedSource {
     expectation: VideoCompletionExpectation,
     subtitle_tracks: Vec<crate::subtitle_ride_along::ProbedTrack>,
+    #[cfg(unix)]
+    copy_clock: Option<crate::copy_ride_along::ProbedCopyClock>,
     dv_refit_origin: Option<RefitPacketOrigin>,
 }
 
@@ -2344,6 +2395,8 @@ async fn probe_completion_expectation_inner(
     Ok(ProbedSource {
         expectation,
         subtitle_tracks,
+        #[cfg(unix)]
+        copy_clock: crate::copy_ride_along::ProbedCopyClock::from_probe(&raw),
         dv_refit_origin,
     })
 }
@@ -2817,6 +2870,7 @@ pub(crate) async fn build_riding_shared_with_store(
         ride_along,
         None,
         store,
+        false,
     )
     .await;
     let unchanged = source.unchanged().await;
@@ -2902,6 +2956,7 @@ pub(crate) async fn build_shared_from_attested_file_with_progress_and_store<F>(
     ride_along: Option<&RideAlongGate>,
     cancel: &tokio_util::sync::CancellationToken,
     store: Option<&dyn plurx_core::store::Store>,
+    copy_ride: bool,
 ) -> Vec<IndexBuild>
 where
     F: Fn(&PassProgress) + Send + Sync + 'static,
@@ -2917,6 +2972,7 @@ where
         ride_along,
         Some(cancel),
         store,
+        copy_ride,
     )
     .await
 }
@@ -2947,6 +3003,7 @@ async fn build_attested(
             ride_along,
             cancel,
             None,
+            false,
         )
         .await,
     )
@@ -2997,6 +3054,7 @@ pub(crate) async fn build_shared_attested(
         ride_along,
         cancel,
         None,
+        false,
     )
     .await
 }
@@ -3014,6 +3072,7 @@ async fn build_shared_attested_with_store(
     ride_along: Option<&RideAlongGate>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
     store: Option<&dyn plurx_core::store::Store>,
+    copy_ride: bool,
 ) -> Vec<IndexBuild> {
     build_attested_pass(
         file,
@@ -3026,6 +3085,7 @@ async fn build_shared_attested_with_store(
         ride_along,
         cancel,
         store,
+        copy_ride,
     )
     .await
 }
@@ -3058,6 +3118,7 @@ pub(crate) async fn build_shared_attested(
         ride_along,
         cancel,
         None,
+        false,
     )
     .await
 }
@@ -3075,6 +3136,7 @@ async fn build_shared_attested_with_store(
     ride_along: Option<&RideAlongGate>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
     store: Option<&dyn plurx_core::store::Store>,
+    _copy_ride: bool,
 ) -> Vec<IndexBuild> {
     let mut builds = Vec::with_capacity(videos.len());
     for (at, video) in videos.iter().enumerate() {
@@ -3090,6 +3152,7 @@ async fn build_shared_attested_with_store(
                 ride_along.filter(|_| at == 0),
                 cancel,
                 store,
+                false,
             )
             .await,
         );
@@ -3113,7 +3176,10 @@ async fn build_attested_pass(
     ride_along: Option<&RideAlongGate>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
     store: Option<&dyn plurx_core::store::Store>,
+    copy_ride: bool,
 ) -> Vec<IndexBuild> {
+    #[cfg(windows)]
+    let _ = copy_ride;
     let refuse_all = |outcome: IndexOutcome| {
         videos
             .iter()
@@ -3251,7 +3317,7 @@ async fn build_attested_pass(
                     Err(error) => {
                         return refuse_all(IndexOutcome::Unsupported(format!(
                             "source input unavailable: {error}"
-                        )))
+                        )));
                     }
                 },
                 Err(error) => return refuse_all(IndexOutcome::Unsupported(error)),
@@ -3271,6 +3337,19 @@ async fn build_attested_pass(
         let output_count = outputs.len();
         let mut pass = shared_index_pass(file, outputs, Some(&input), probed.expectation, plan);
         pass.refit_origin = probed.dv_refit_origin;
+        #[cfg(unix)]
+        if copy_ride && slots.first() == Some(&0) {
+            if let (Some(lead), Ok(metadata)) = (pass.outputs.first(), source.metadata()) {
+                if lead.refit.is_none() {
+                    pass.copy_ride = crate::copy_ride_along::CopyRidePlan::for_pass(
+                        file,
+                        lead.video,
+                        probed.copy_clock,
+                        crate::fragment_index_cluster::source_stamp(&metadata),
+                    );
+                }
+            }
+        }
         #[cfg(unix)]
         let (source_fd, source_handoff) = {
             use std::os::fd::AsRawFd;
@@ -3414,12 +3493,31 @@ async fn build_with_args_owned(
     cancel: Option<&tokio_util::sync::CancellationToken>,
     source_owned: Option<&SourceIndexExecution<'_>>,
 ) -> Vec<IndexBuild> {
+    #[cfg(unix)]
+    let mut pass = pass;
+    #[cfg(unix)]
+    let copy_ride = pass
+        .copy_ride
+        .take()
+        .filter(|_| source_owned.is_none())
+        .and_then(|plan| match crate::copy_ride_along::clock_pipe() {
+            Ok((reader, writer)) => {
+                pass.args = pass.copy_ride_args(file, &plan);
+                Some((plan, reader, writer))
+            }
+            Err(error) => {
+                tracing::debug!(file_id = file.id, %error, "copy clock pipe unavailable");
+                None
+            }
+        });
     let IndexPass {
         args,
         outputs,
         expectation,
         refit_origin,
         ride_along,
+        #[cfg(unix)]
+            copy_ride: _,
     } = pass;
     let identities = outputs
         .iter()
@@ -3507,6 +3605,9 @@ async fn build_with_args_owned(
         for (at, (_, writer)) in sibling_pipes.iter().enumerate() {
             mappings.push((writer.as_raw_fd(), 4 + at as SourceFd));
         }
+        if let Some((_, _, writer)) = &copy_ride {
+            mappings.push((writer.as_raw_fd(), crate::copy_ride_along::CLOCK_FD));
+        }
         crate::producer_spawn::Descriptors::from_mappings(&mappings, None)
     };
     #[cfg(not(unix))]
@@ -3582,7 +3683,7 @@ async fn build_with_args_owned(
             Err(error) => {
                 return all(IndexOutcome::Unsupported(format!(
                     "source scan did not enter active service: {error}"
-                )))
+                )));
             }
         },
         None => None,
@@ -3597,7 +3698,7 @@ async fn build_with_args_owned(
             Err(error) => {
                 return all(IndexOutcome::Unsupported(format!(
                     "preparing index descriptors: {error}"
-                )))
+                )));
             }
         };
     let (mut child, _child_job) =
@@ -3632,6 +3733,11 @@ async fn build_with_args_owned(
     drop((command, manifest));
     // The child holds its own copies now. Ours must close, or a sibling's
     // reader would wait forever for the EOF our copy keeps from it.
+    #[cfg(unix)]
+    let copy_ride = copy_ride.map(|(plan, reader, writer)| {
+        drop(writer);
+        crate::copy_ride_along::CopyRide::start(plan, file, reader)
+    });
     #[cfg(unix)]
     let sibling_readers = sibling_pipes
         .into_iter()
@@ -3679,6 +3785,12 @@ async fn build_with_args_owned(
     // diagnostic tail and, when the pass rides along, the full-stream scan
     // for per-slave failures.
     let stderr_scan = ride_along.as_ref().map(RideAlongPlan::stderr_scan);
+    #[cfg(unix)]
+    let copy_trace = copy_ride
+        .as_ref()
+        .map(|ride| Box::new(ride.tap()) as Box<dyn CopyTrace>);
+    #[cfg(not(unix))]
+    let copy_trace = None;
     let stderr_task = child.stderr.take().map(|stderr| {
         tokio::spawn(read_stderr_tail(
             stderr,
@@ -3690,6 +3802,7 @@ async fn build_with_args_owned(
                         .is_some_and(|output| output.video.promotes_parameter_sets()),
                 )
             }),
+            copy_trace,
         ))
     });
     let observed = Arc::new(std::sync::Mutex::new((0_u64, 0_i64, 0_usize)));
@@ -3702,6 +3815,8 @@ async fn build_with_args_owned(
         .as_ref()
         .map(|plan| (plan.tracks().len(), plan.stage().to_owned()));
     let measured = std::sync::Mutex::new((None::<Instant>, 0_u64));
+    #[cfg(unix)]
+    let copy_meter = copy_ride.as_ref().map(|ride| ride.meter());
     let record_progress = move |bytes: u64, media_ms: i64, rows: usize| {
         if let Ok(mut current) = observed_for_progress.lock() {
             *current = (bytes, media_ms, rows);
@@ -3725,12 +3840,22 @@ async fn build_with_args_owned(
                 }
                 None => (0, 0),
             };
+            #[cfg(unix)]
+            let (copy_index_riding, copy_index_rows, copy_index_abandoned) =
+                copy_meter.as_ref().map_or((false, 0, false), |meter| {
+                    (true, meter.rows(), meter.abandoned())
+                });
+            #[cfg(not(unix))]
+            let (copy_index_riding, copy_index_rows, copy_index_abandoned) = (false, 0, false);
             progress(&PassProgress {
                 bytes_read: bytes,
                 media_ms,
                 fragments: rows,
                 pgs_tracks,
                 pgs_bytes_written,
+                copy_index_riding,
+                copy_index_rows,
+                copy_index_abandoned,
             });
         }
     };
@@ -3745,8 +3870,14 @@ async fn build_with_args_owned(
     // behaviour: its reader closes with the refusal and the child ends early.
     let shared = identities.len() > 1;
     let mut outputs = outputs.into_iter();
-    let mut streams: Vec<OutputRead<'_>> = Vec::with_capacity(identities.len());
     let first = outputs.next().expect("an index pass has an output");
+    #[cfg(unix)]
+    let lead_tap = copy_ride.as_ref().map(|ride| ride.tap());
+    #[cfg(unix)]
+    let lead_ride = lead_tap.as_ref().map(|tap| tap as &dyn LeadFragments);
+    #[cfg(not(unix))]
+    let lead_ride = None;
+    let mut streams: Vec<OutputRead<'_>> = Vec::with_capacity(identities.len());
     streams.push(Box::pin(index_output(
         stdout,
         identities[0].clone(),
@@ -3755,6 +3886,7 @@ async fn build_with_args_owned(
         first.refit,
         first.refit_origin.or(refit_origin),
         Some(&record_progress),
+        lead_ride,
         shared,
     )));
     for ((reader, identity), output) in sibling_readers
@@ -3769,6 +3901,7 @@ async fn build_with_args_owned(
             output.dolby_vision,
             output.refit,
             output.refit_origin.or(refit_origin),
+            None,
             None,
             shared,
         )));
@@ -3996,6 +4129,16 @@ async fn build_with_args_owned(
             );
         }
     }
+    #[cfg(unix)]
+    let mut copy_rows = match copy_ride {
+        Some(ride) => {
+            ride.finish(matches!(outcomes.first(), Some(IndexOutcome::Built(_))))
+                .await
+        }
+        None => None,
+    };
+    #[cfg(not(unix))]
+    let mut copy_rows = None;
     // The child has been reaped (a `Built` outcome means it exited 0 within
     // the grace), so no slave can still be flushing; the verdict itself is
     // the caller's, outside this future. The tracks belong to the pass, and
@@ -4024,6 +4167,7 @@ async fn build_with_args_owned(
                 None
             },
             dv_title: None,
+            copy_ride: if at == 0 { copy_rows.take() } else { None },
             source_unchanged: true,
         })
         .collect()
@@ -4046,6 +4190,7 @@ async fn index_output<R: AsyncRead + Unpin>(
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
     refit_origin: Option<RefitPacketOrigin>,
     progress: Option<&IndexProgress>,
+    ride: Option<&dyn LeadFragments>,
     drain: bool,
 ) -> (IndexOutcome, bool) {
     let outcome = index_stream_with_progress(
@@ -4056,6 +4201,7 @@ async fn index_output<R: AsyncRead + Unpin>(
         progress,
         refit,
         refit_origin,
+        ride,
     )
     .await;
     // Whether the stream answered before its output ended: a refusal of
@@ -4118,7 +4264,9 @@ fn finish_header_scans(
             if let Some(fault) = fault {
                 *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
                     IndexFailureCode::IndexProcessFailed,
-                    format!("ffmpeg reported a damaged source packet ({fault}); the index is incomplete"),
+                    format!(
+                        "ffmpeg reported a damaged source packet ({fault}); the index is incomplete"
+                    ),
                     index.rows.len(),
                 )));
             } else if hevc && proof.is_none() {
@@ -4147,6 +4295,22 @@ fn finish_header_scan(
     finish_header_scans(std::slice::from_mut(outcome), hevc, trace, expectation);
 }
 
+trait CopyTrace: Send {
+    fn record_packet(&self, packet: plurx_core::hevc_configuration::PacketInspection);
+    fn end(&self, result: Result<plurx_core::hevc_configuration::RangeInspection, String>);
+}
+
+#[cfg(unix)]
+impl CopyTrace for crate::copy_ride_along::CopyRideTap {
+    fn record_packet(&self, packet: plurx_core::hevc_configuration::PacketInspection) {
+        self.packet(packet);
+    }
+
+    fn end(&self, result: Result<plurx_core::hevc_configuration::RangeInspection, String>) {
+        self.trace_end(result);
+    }
+}
+
 /// Drain the index child's stderr: a bounded tail for diagnostics and, when
 /// `scan` is given, every line fed to it. The scan comes back only when the
 /// stream was read to its end; a read error leaves it unfinished, so `None`.
@@ -4154,6 +4318,7 @@ async fn read_stderr_tail(
     mut input: impl AsyncRead + Unpin,
     mut scan: Option<StderrScan>,
     mut trace: Option<plurx_core::hevc_configuration::Trace>,
+    copy_trace: Option<Box<dyn CopyTrace>>,
 ) -> (
     Vec<String>,
     Option<StderrScan>,
@@ -4173,7 +4338,12 @@ async fn read_stderr_tail(
             }
             Ok(read) => {
                 if let Some(trace) = trace.as_mut() {
-                    trace.feed(&chunk[..read]);
+                    if let Some(sink) = &copy_trace {
+                        trace
+                            .feed_with_packets(&chunk[..read], |packet| sink.record_packet(packet));
+                    } else {
+                        trace.feed(&chunk[..read]);
+                    }
                 }
                 if let Some(scan) = scan.as_mut() {
                     scan.feed(&chunk[..read]);
@@ -4200,6 +4370,15 @@ async fn read_stderr_tail(
         scan.finish();
         scan
     });
+    if let Some(sink) = copy_trace {
+        let end = match trace.as_ref().filter(|_| complete) {
+            Some(trace) => trace
+                .clone()
+                .finish_range(|packet| sink.record_packet(packet)),
+            None => Err("the header trace did not reach the end of stderr".to_owned()),
+        };
+        sink.end(end);
+    }
     (lines, scan, trace.filter(|_| complete))
 }
 
@@ -4213,6 +4392,9 @@ fn hex(bytes: impl AsRef<[u8]>) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod copy_ride_tests;
 
 #[cfg(test)]
 mod equality_tests;

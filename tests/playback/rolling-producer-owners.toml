@@ -3044,6 +3044,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Media I/O isolation (E-08DAF9B91B): spawn_blocking sites that touch media storage moved to plurx_core::media_io::blocking (bounded, reviewed in docs/server/MEDIA-IO-ISOLATION-PLAN.md).
 # Native split measured need (#1973): +1 joined test task in copyseg.rs that
 # stands in for the session's periodic scratch walk. No production task.
+# The fragment-index pass owns one clock drain and joins or aborts it on reap.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3060,6 +3061,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/cachekeep.rs" = 4
 "crates/plurxd/src/cluster.rs" = 7
 "crates/plurxd/src/copy_analysis/work.rs" = 3
+"crates/plurxd/src/copy_ride_along.rs" = 1
 # The panic fixture joins this task before checking range settlement.
 "crates/plurxd/src/copyrange/local_tests.rs" = 1
 "crates/plurxd/src/copyrange/observed.rs" = 2
@@ -4861,6 +4863,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Native split measured need (#1973): +3 in copyseg.rs tests only: two
 # tokio::time::timeout bounds on the yield and selected-split tests, and the
 # sleep of the joined task that stands in for the session's periodic walk.
+# A fixture timeout checks that an abandoned observer leaves the pass free to finish.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -4910,6 +4913,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/ffmpeg/tests.rs" = 12
 "crates/plurxd/src/fontenv_tests.rs" = 6
 "crates/plurxd/src/fragindex.rs" = 7
+"crates/plurxd/src/fragindex/copy_ride_tests.rs" = 1
 "crates/plurxd/src/fragindex/refit_acceptance_tests.rs" = 1
 "crates/plurxd/src/fragindex/ride_along_tests.rs" = 3
 "crates/plurxd/src/fragindex/tests.rs" = 2

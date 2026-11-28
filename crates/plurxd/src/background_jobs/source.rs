@@ -571,6 +571,21 @@ pub(crate) fn source_budget() -> Option<Arc<SourceReadBudget>> {
 }
 
 impl super::JobFence {
+    /// The live claim and the source custody it holds, for a holder that
+    /// must name the read it is making. None once the claim is lost or past
+    /// its lease, and for a claim that holds no source custody.
+    pub(crate) async fn held_source_claim(
+        &self,
+    ) -> Option<(
+        plurx_core::store::background_jobs::JobKind,
+        plurx_core::store::background_jobs::JobToken,
+        plurx_core::store::background_jobs_resources::BackgroundSourceCustodyToken,
+    )> {
+        let custody = self.0.source_custody.clone()?;
+        let token = self.snapshot().await?;
+        Some((self.0.kind, token, custody))
+    }
+
     /// Whether this claim registered physical source custody. A job whose
     /// resources name no `source_io` key (a contract v2 targeted probe) has
     /// none, and the source service grants bytes only to a custody owner.

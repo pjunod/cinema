@@ -1,4 +1,7 @@
-use super::{CopyNormalizationContract, CopyNormalizationError, CopyNormalizers, PipeNormalizer};
+use super::{
+    CanonicalNormalizer, CopyNormalizationContract, CopyNormalizationError, CopyNormalizers,
+    PipeNormalizer,
+};
 use plurx_core::{
     domain::MediaFile,
     fmp4::{self, Fragment, FragmentReader, Init, PromotionInputs, TrackKind, Unit},
@@ -162,9 +165,12 @@ fn normalizers(init: &Init, head: &Fragment, convert: bool) -> CopyNormalizers {
     let mut raw_parameters = PromotionInputs::from_fragment(head, init);
     raw_parameters.hdr10_sei.clear();
     CopyNormalizers {
-        canonical: pipe(),
+        canonical: CanonicalNormalizer {
+            canonical: pipe(),
+            raw_parameters,
+            failed: false,
+        },
         av: pipe(),
-        raw_parameters,
         failed: false,
     }
 }
