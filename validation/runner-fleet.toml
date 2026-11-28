@@ -94,6 +94,14 @@ job = "compile"
 label = "ci-fleet-plurx-compile-v1"
 trust = "same_repository"
 
+# A targeted WAL workflow on main. CI Fleet checks reviewed workflow content
+# before offering this job to an ephemeral Firecracker runner.
+[[ephemeral_jobs]]
+workflow = ".github/workflows/cluster-wal-backstop.yml"
+job = "cluster_wal"
+label = "ci-fleet-plurx-wal-v1"
+trust = "content"
+
 # --- lab1: Incus guest host, non-voter -------------------------------------
 [[runners]]
 name = "gha-lab1-general-01"

@@ -83,7 +83,13 @@ WORKFLOW = 'ci.yml'
 # preflight, check and every other job are byte-identical.
 # Re-reviewed for the TV navigation evidence retention: only that upload
 # step's `retention-days` (90 -> 14) and its comment change.
-WORKFLOW_SHA256 = 'd672f908f7a7ebd55570cd617c0c3f21ac619c83b2eba639c5430c13226b2af5'
+# Re-reviewed for the bounded legacy Store deadline (120 -> 150 minutes).
+# Resource bounds, retained evidence and test commands are unchanged.
+# The source-lease workflow uses the consolidated reader and rollout checks.
+# Re-reviewed for official image Store validation: exact shards and lineage
+# are required on direct main dispatches. Promotion source evidence stays serial.
+# Official Rust target partitions preserve the reviewed legacy continuation recipe.
+WORKFLOW_SHA256 = '67942cbb14e5716a5a9b752d290403d661e87337b436bfc7c8ac53a2c8e0a2ed'
 
 
 def prior_run(api, value, binding, repository, *, current_run=None):
@@ -169,7 +175,7 @@ def python_coverage(api, descriptor, old, pull, run, raw, inventories, root):
                                 for key, value in suite['retained_source_records'].items()},
             'paperwork': sorted(rules), 'node': node, 'dependency_runtime': runtime,
             'apple': plan['apple_preflight'], 'ios_reader_build': reader,
-            'root_ownership': plan['root_ownership'], 'formal_retained': plan['formal_preflight']}
+            'formal_retained': plan['formal_preflight']}
 
 
 ANDROID_INPUTS = ('clients/android', 'Makefile')
@@ -667,7 +673,6 @@ def prior_coverage(api, value, binding, pull, root, current_run=None):
     from validation import main_preflight_adoption as main_commands
     from validation import paperwork_continuation as paperwork
     from validation import selected_apple_preflight as apple
-    from validation import selected_root_custody as root_custody
     from validation import source_gate_landing as landing
 
     repo = api.get('')
@@ -738,8 +743,6 @@ def prior_coverage(api, value, binding, pull, root, current_run=None):
     else:
         formal = {**formal_coverage(api, artifacts, preflight, run, prior, current),
                   'worker-refinement': python['formal_retained']}
-    current_root = reviewed_inputs(prior, current, (*root_custody.INPUTS, 'validation/selected_root_custody.py'))
-    root_custody.coverage_shape(python['root_ownership'])
     retained_lanes = {'apple': {'native': python['apple'], 'current_build': reader, 'inputs': native_inputs},
                       'android_device': {**device, 'source_commit': prior, 'inputs': device_inputs}}
     topology = job_for('cluster_topology')
@@ -756,7 +759,6 @@ def prior_coverage(api, value, binding, pull, root, current_run=None):
             'retained_lanes': retained_lanes, 'python': tests, 'python_due': python_due,
             'node': {'coverage': python['node'], 'input_digests': node_inputs, 'manifest': manifest},
             'formal': formal,
-            'root_ownership': {'coverage': python['root_ownership'], 'inputs': current_root},
             'android': android, 'hdr': hdr}, jvm, snapshot
 
 

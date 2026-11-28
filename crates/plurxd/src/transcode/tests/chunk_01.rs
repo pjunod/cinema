@@ -2253,6 +2253,8 @@ async fn the_blocked_get_cap_setting_is_read_and_bounded() {
     ));
     let req = SessionRequest {
         split_audio: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
@@ -2326,6 +2328,8 @@ async fn the_blocked_get_cap_setting_is_read_and_bounded() {
 fn snapshot_probe_request() -> SessionRequest {
     SessionRequest {
         split_audio: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
@@ -4103,6 +4107,8 @@ async fn the_hdr10_grade_is_refused_until_every_precondition_is_proved() {
 fn the_grade_is_part_of_a_request_identity() {
     let request = SessionRequest {
         split_audio: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
