@@ -163,6 +163,8 @@ class Playback:
         try:
             self.mpv.set("audio-spdif", codecs)
         except MpvError as error:
+            # A timed-out IPC command may still have reached mpv.
+            self.audio_spdif = None
             self.log(f"audio-spdif: {error}")
         else:
             self.audio_spdif = codecs

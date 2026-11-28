@@ -172,6 +172,24 @@ class Playback(LauncherCase):
         self.assertEqual(attempts, ["", ""])
         self.assertFalse(any(c[:3] == ["set_property", "aid", "no"] for c in self.mpv.commands()))
 
+    def test_audio_policy_is_reasserted_if_a_timed_out_write_applied(self):
+        routes = support.FakeRoutes(RECEIVER)
+        original = Mpv.set
+
+        def set_property(mpv, name, value):
+            result = original(mpv, name, value)
+            if name == "audio-spdif" and value == "":
+                routes.current = RECEIVER
+                raise MpvError("reply timed out")
+            return result
+
+        self.clock.at(4, lambda: setattr(routes, "current", SPEAKERS))
+        self.close_at(8)
+        with patch.object(Mpv, "set", set_property):
+            self.assertEqual(self.run_launcher(routes=routes), 0)
+        writes = [c[2] for c in self.mpv.commands() if c[:2] == ["set_property", "audio-spdif"]]
+        self.assertEqual(writes, [RECEIVER.mpv_audio_spdif, "", RECEIVER.mpv_audio_spdif])
+
     def test_monitor_stop_failure_still_releases_session_and_token(self):
         class FailingStop(support.FakeRoutes):
             def stop(self):
