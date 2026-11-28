@@ -5349,6 +5349,7 @@ impl HiqliteAuthStore {
     async fn has_dv_m7_attempt_schema(&self) -> Result<bool, StoreError> {
         let rows = self
             .client()
+            // authority: verify committed attempt-ledger shape before install or settlement.
             .query_consistent_map::<RemoteShapeRow, _>(
                 "dv_m7_attempt_schema",
                 super::dv_m7_attempts::SHAPE_SQL,
@@ -5386,6 +5387,7 @@ impl HiqliteAuthStore {
     async fn has_dv_m7_supersession_schema(&self) -> Result<bool, StoreError> {
         let rows = self
             .client()
+            // authority: verify committed supersession custody before accepting the migration as installed.
             .query_consistent_map::<RemoteShapeRow, _>(
                 "dv_m7_supersession_schema",
                 super::dv_m7_attempts::SUPERSESSION_SHAPE_SQL,
@@ -5423,6 +5425,7 @@ impl HiqliteAuthStore {
     async fn has_dv_m7_outcome_schema(&self) -> Result<bool, StoreError> {
         let rows = self
             .client()
+            // authority: verify the committed outcome table and triggers before admitting title writes.
             .query_consistent_map::<RemoteShapeRow, _>(
                 "dv_m7_outcome_schema",
                 super::dv_m7_outcomes::SHAPE_SQL,

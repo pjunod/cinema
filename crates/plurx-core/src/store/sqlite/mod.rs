@@ -1388,11 +1388,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // single SQLite process has no older binary to wait for.
     super::source_leases::CONTRACT,
     // v142: a source-keyed frozen M7 protocol and single-use candidate slots.
-    super::dv_m7_attempts::SCHEMA,
+    super::dv_m7_attempts::SQLITE_MIGRATION,
     // v143: each title generation's M7 outcome, its identity and fitted table.
     super::dv_m7_outcomes::SCHEMA,
     // v144: preserve the legacy rate-admission outcome and candidate ledger.
-    super::dv_m7_attempts::SUPERSESSION_SCHEMA,
+    super::dv_m7_attempts::SQLITE_SUPERSESSION_MIGRATION,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

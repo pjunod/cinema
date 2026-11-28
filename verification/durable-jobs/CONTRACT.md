@@ -1307,3 +1307,10 @@ It survives physical lease retirement for the rest of the receipt epoch, so a
 root edit cannot erase bytes already allocated before an owner finishes.
 Receipt deletion cascades this metadata; it owns no lease, file or library and
 adds no recovery wait, pin, timer or RPC. Import inventory is 109 tables.
+
+The SQLite migration list terminates the M7 attempt and supersession table
+statements so a batch can replay them inside a transaction. The replay uses
+the same table definitions as the replicated Store. The existing downgrade
+fixture removes the three M7 tables and their dependent triggers before
+restoring the earlier schema. These changes preserve the modeled job and
+publication transitions.

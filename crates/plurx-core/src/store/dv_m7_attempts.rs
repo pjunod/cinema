@@ -19,7 +19,19 @@ use std::sync::LazyLock;
 type Digest = [u8; 32];
 const MAX_ATTEMPTS: u8 = 4;
 
-pub(crate) const SCHEMA: &str = r#"
+// SQLite persists the statement without its terminator in sqlite_schema.
+// The SQLite migration list also serves batch replays that append COMMIT.
+macro_rules! table_schema {
+    ($schema:ident, $migration:ident, $statement:literal) => {
+        pub(crate) const $schema: &str = $statement;
+        pub(crate) const $migration: &str = concat!($statement, ";\n");
+    };
+}
+
+table_schema!(
+    SCHEMA,
+    SQLITE_MIGRATION,
+    r#"
 CREATE TABLE dv_m7_candidate_attempts_v1 (
   source_sha256 TEXT NOT NULL PRIMARY KEY
     CHECK (length(source_sha256)=64 AND source_sha256 NOT GLOB '*[^0-9a-f]*'),
@@ -33,10 +45,14 @@ CREATE TABLE dv_m7_candidate_attempts_v1 (
     AND json_valid(slots_json) AND json_type(slots_json)='array'
     AND json_array_length(slots_json)<=maximum_attempts)
 ) STRICT
-"#;
+"#
+);
 
-/// Immutable evidence for the one automatic retry of a legacy rate-admission stop.
-pub(crate) const SUPERSESSION_SCHEMA: &str = r#"
+// Immutable evidence for the one automatic retry of a legacy rate-admission stop.
+table_schema!(
+    SUPERSESSION_SCHEMA,
+    SQLITE_SUPERSESSION_MIGRATION,
+    r#"
 CREATE TABLE dv_m7_rate_supersessions_v1 (
   revision INTEGER PRIMARY KEY,
   file_id INTEGER NOT NULL,
@@ -55,7 +71,8 @@ CREATE TABLE dv_m7_rate_supersessions_v1 (
     AND (source_sha256 IS NULL)=(new_recipe IS NULL)
     AND (source_sha256 IS NULL)=(new_cap IS NULL))
 ) STRICT
-"#;
+"#
+);
 
 pub(crate) const SUPERSESSION_SHAPE_SQL: &str =
     "SELECT name,sql FROM sqlite_master WHERE type='table' AND name='dv_m7_rate_supersessions_v1'";
