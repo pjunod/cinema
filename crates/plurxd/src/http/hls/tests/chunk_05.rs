@@ -1,4 +1,3 @@
-
 /// The cleanup holds the player's replacement gate until it settles,
 /// and it settles only after it has aborted the worker and settled the
 /// request claim (TRANSCODE-DECOMPOSITION-PLAN §3.9, M8; #573 review
@@ -742,6 +741,17 @@ async fn install_vod_http_session(
     publication.owner
 }
 
+/// Shrink an object a response has already opened. Reads through that open
+/// descriptor then reach storage EOF before the length it promised.
+fn truncate_open_object(path: &std::path::Path, len: u64) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open VOD object for truncation")
+        .set_len(len)
+        .expect("truncate VOD object under its response");
+}
+
 async fn vod_ready(path: &std::path::Path, advertised_len: u64) -> crate::vodserve::SegmentReady {
     vod_ready_metered(
         path,
@@ -769,7 +779,8 @@ async fn vod_ready_metered(
         projection_scratch: None,
         file: tokio::fs::File::open(path)
             .await
-            .expect("open VOD response object"),
+            .expect("open VOD response object")
+            .into(),
         len: advertised_len,
         etag: format!("http-test-{advertised_len}"),
     }
@@ -907,7 +918,10 @@ async fn a_short_vod_body_logs_its_sanitized_failure_and_accepted_prefix() {
     let session_id = "vod-private-session-never-log-verbatim";
     let owner = install_vod_http_session(&fixture, dir.path(), session_id).await;
     let path = dir.path().join("short.m4s");
-    tokio::fs::write(&path, vec![7_u8; 8192])
+    // The object is whole when the response opens it; a range past the
+    // file's end is refused before any byte is promised. It then shrinks
+    // under the open response, so the body reaches storage EOF short.
+    tokio::fs::write(&path, vec![7_u8; 16384])
         .await
         .expect("VOD object");
     let delivery = std::sync::Arc::new(crate::meter::Meter::new());
@@ -921,6 +935,7 @@ async fn a_short_vod_body_logs_its_sanitized_failure_and_accepted_prefix() {
     )
     .await
     .expect("VOD response");
+    truncate_open_object(&path, 8192);
     assert!(axum::body::to_bytes(response.into_body(), 16385)
         .await
         .is_err());
@@ -1227,7 +1242,7 @@ async fn vod_stream_finalizer_commits_only_exact_live_response_bodies() {
     let short_id = "vod-short";
     let short_owner = install_vod_http_session(&fixture, dir.path(), short_id).await;
     let short_path = dir.path().join("short.m4s");
-    tokio::fs::write(&short_path, vec![4_u8; 1_024])
+    tokio::fs::write(&short_path, vec![4_u8; 2_048])
         .await
         .expect("short VOD object");
     let short_touch = fixture
@@ -1246,6 +1261,8 @@ async fn vod_stream_finalizer_commits_only_exact_live_response_bodies() {
     )
     .await
     .expect("short VOD response");
+    // Whole when opened, then shorter than promised under the open body.
+    truncate_open_object(&short_path, 1_024);
     let mut short = short.into_body().into_data_stream();
     assert_eq!(
         short
@@ -1277,6 +1294,20 @@ async fn vod_stream_finalizer_commits_only_exact_live_response_bodies() {
     tokio::fs::create_dir(&error_path)
         .await
         .expect("unreadable VOD object");
+    // The open object must be at least as long as its one advertised byte to
+    // reach the body's read. An empty directory's size is filesystem-defined
+    // (btrfs reports 0); one entry makes it nonzero everywhere.
+    tokio::fs::write(error_path.join("entry"), b"x")
+        .await
+        .expect("unreadable VOD object entry");
+    assert!(
+        tokio::fs::metadata(&error_path)
+            .await
+            .expect("unreadable VOD object metadata")
+            .len()
+            >= 1,
+        "the unreadable object covers its advertised byte"
+    );
     let error_touch = fixture
         .state
         .transcode
@@ -1610,6 +1641,56 @@ async fn an_abandoned_segment_body_is_recorded_as_response_dropped() {
         frontier_before,
         "a dropped response cannot advance the consumed frontier"
     );
+}
+
+/// A rolling segment body outlives the few seconds its headers had to be
+/// published in. Storage reads behind a slow client run against the body's
+/// own lifetime, so the segment is delivered whole however long the client
+/// takes, within that lifetime.
+#[tokio::test]
+async fn a_slow_client_receives_a_whole_rolling_segment_after_its_publication_window() {
+    use futures_util::StreamExt;
+
+    let dir = crate::test_tempdir().expect("segment directory");
+    let fixture = HlsDeliveryFixture::publish(dir.path(), "slow-client").await;
+    fixture.make_segment_window_servable().await;
+    // Several storage reads, more than the pump can buffer ahead of a client
+    // that has stopped polling.
+    let body = vec![5_u8; 4 * crate::media_sessions::MEDIA_BODY_READ_BUFFER];
+    tokio::fs::write(dir.path().join("seg00002.m4s"), &body)
+        .await
+        .expect("segment bytes");
+
+    let response = segment(
+        State(fixture.state.clone()),
+        AxPath(("slow-client".to_owned(), "seg00002.m4s".to_owned())),
+        HeaderMap::new(),
+    )
+    .await
+    .expect("segment response");
+    let mut stream = response.into_body().into_data_stream();
+    let mut received = stream
+        .next()
+        .await
+        .expect("a first chunk")
+        .expect("a readable first chunk")
+        .len();
+    assert!(received < body.len(), "the client has taken only a prefix");
+
+    // The client pauses past the publication window, well inside the body
+    // lifetime.
+    tokio::time::pause();
+    tokio::time::advance(
+        super::RESPONSE_PUBLICATION_LIFECYCLE_BUDGET + Duration::from_secs(1),
+    )
+    .await;
+    tokio::time::resume();
+
+    while let Some(chunk) = stream.next().await {
+        received += chunk.expect("a slow client still reads the segment").len();
+    }
+    assert_eq!(received, body.len(), "the whole segment reaches the client");
+    assert_eq!(fixture.delivered_bytes(), body.len() as i64);
 }
 
 #[tokio::test]
@@ -3074,7 +3155,7 @@ fn a_viewer() -> plurx_core::domain::User {
 async fn create_with(
     state: &AppState,
     body: CreateSession,
-) -> Result<Json<StartResponse>, ApiError> {
+) -> Result<super::create::FundedStartReply, ApiError> {
     create(
         crate::http::extract::AuthUser(a_viewer()),
         State(state.clone()),
@@ -3675,7 +3756,7 @@ async fn retain_output_off_mid_playback_is_recorded_on_the_owner() {
     )
     .await
     .expect("the create must be accepted");
-    let id = accepted.0.session_id.clone();
+    let id = accepted.session_id().to_owned();
     assert!(!state.transcode.output_retention_refused(&id));
     for _ in 0..2 {
         let response = retain_output(
@@ -3790,7 +3871,12 @@ async fn terminal_failure_discards_the_unpolled_part_of_a_storage_batch() {
 fn continuous_family_capacity_is_retryable_after_bounded_admission() {
     let error = crate::transcode::vod_refusal_error("vod_family_capacity", "family still busy");
     match session_start_error(42, error) {
-        ApiError::TypedRetry { status, code, retry_after_seconds, .. } => {
+        ApiError::TypedRetry {
+            status,
+            code,
+            retry_after_seconds,
+            ..
+        } => {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(code, "transcode_capacity_pending");
             assert!(retry_after_seconds > 0);
@@ -3805,46 +3891,123 @@ async fn served_acquisition_hint_changes_only_response_and_keeps_owner_fence() {
     let fixture = HlsDeliveryFixture::publish(dir.path(), "acquisition-rolling-unused").await;
     let session = "acquisition-vod-http";
     let owner = install_vod_http_session(&fixture, dir.path(), session).await;
-    let baseline = fixture.state.transcode.vod_playlist(session).await.expect("publication").result.expect("playlist");
+    let baseline = fixture
+        .state
+        .transcode
+        .vod_playlist(session)
+        .await
+        .expect("publication")
+        .result
+        .expect("playlist");
     let response = playlist(
-        State(fixture.state.clone()), AxPath(session.to_owned()),
-        Query(PlaylistQuery { acquisition_start_ms: Some(296_065), ..Default::default() }),
+        State(fixture.state.clone()),
+        AxPath(session.to_owned()),
+        Query(PlaylistQuery {
+            acquisition_start_ms: Some(296_065),
+            ..Default::default()
+        }),
         HeaderMap::new(),
-    ).await.expect("served hint");
+    )
+    .await
+    .expect("served hint");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert!(response.headers().get(header::ETAG).is_none());
-    let body = axum::body::to_bytes(response.into_body(), 1_048_576).await.expect("playlist body");
+    let body = axum::body::to_bytes(response.into_body(), 1_048_576)
+        .await
+        .expect("playlist body");
     let text = std::str::from_utf8(&body).expect("playlist text");
     let hint = "#EXT-X-START:TIME-OFFSET=296.065,PRECISE=NO\n";
     assert_eq!(text.matches("#EXT-X-START:").count(), 1);
     assert_eq!(text.replace(hint, "").as_bytes(), baseline);
-    assert_eq!(fixture.state.transcode.vod_playlist(session).await.expect("publication").result.expect("baseline"), baseline);
-    assert!(fixture.state.transcode.stop_session(session, "deleted").await);
-    assert!(complete_buffered_response_before(
-        &fixture.state, session, &owner,
-        crate::transcode::MediaResponsePublication::attempt_media("playlist", Some("index.m3u8")),
-        true, playlist_response(body.to_vec()), Instant::now() + Duration::from_secs(2),
-    ).await.is_err(), "old owner cannot publish fresh-query bytes after stop");
+    assert_eq!(
+        fixture
+            .state
+            .transcode
+            .vod_playlist(session)
+            .await
+            .expect("publication")
+            .result
+            .expect("baseline"),
+        baseline
+    );
+    assert!(
+        fixture
+            .state
+            .transcode
+            .stop_session(session, "deleted")
+            .await
+    );
+    assert!(
+        complete_buffered_response_before(
+            &fixture.state,
+            session,
+            &owner,
+            crate::transcode::MediaResponsePublication::attempt_media(
+                "playlist",
+                Some("index.m3u8")
+            ),
+            true,
+            playlist_response(body.to_vec()),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .is_err(),
+        "old owner cannot publish fresh-query bytes after stop"
+    );
 }
 
 #[tokio::test]
 async fn negotiated_relay_uses_owner_local_acquisition_and_preserves_cached_manifest() {
-    let dir=crate::test_tempdir().expect("VOD HTTP directory");
-    let fixture=HlsDeliveryFixture::publish(dir.path(),"relay-acquisition-unused").await;
-    let session="relay-acquisition-vod";
-    install_vod_http_session(&fixture,dir.path(),session).await;
-    let baseline=fixture.state.transcode.vod_playlist(session).await.expect("publication").result.expect("baseline");
-    let response=relay_local(&fixture.state,RelayRequest {
-        session_id:session.to_owned(),resource:RelayResource::Playlist { native:None,subtitle:None,acquisition_start_ms:Some(296_065) },
-        deadline_unix_ms:resource_deadline_unix_ms(Instant::now()+Duration::from_secs(5)).expect("deadline"),headers:RelayHeaders::default(),
-    }).await;
-    assert_eq!(response.status(),StatusCode::OK);
-    let bytes=axum::body::to_bytes(response.into_body(),1_048_576).await.expect("body");
-    let text=std::str::from_utf8(&bytes).expect("playlist");
+    let dir = crate::test_tempdir().expect("VOD HTTP directory");
+    let fixture = HlsDeliveryFixture::publish(dir.path(), "relay-acquisition-unused").await;
+    let session = "relay-acquisition-vod";
+    install_vod_http_session(&fixture, dir.path(), session).await;
+    let baseline = fixture
+        .state
+        .transcode
+        .vod_playlist(session)
+        .await
+        .expect("publication")
+        .result
+        .expect("baseline");
+    let response = relay_local(
+        &fixture.state,
+        RelayRequest {
+            session_id: session.to_owned(),
+            resource: RelayResource::Playlist {
+                native: None,
+                subtitle: None,
+                acquisition_start_ms: Some(296_065),
+            },
+            deadline_unix_ms: resource_deadline_unix_ms(Instant::now() + Duration::from_secs(5))
+                .expect("deadline"),
+            headers: RelayHeaders::default(),
+        },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1_048_576)
+        .await
+        .expect("body");
+    let text = std::str::from_utf8(&bytes).expect("playlist");
     assert!(text.contains("#EXT-X-START:TIME-OFFSET=296.065,PRECISE=NO\n"));
-    assert_eq!(text.replace("#EXT-X-START:TIME-OFFSET=296.065,PRECISE=NO\n","").as_bytes(),baseline);
-    assert_eq!(fixture.state.transcode.vod_playlist(session).await.expect("publication").result.expect("unchanged"),baseline);
+    assert_eq!(
+        text.replace("#EXT-X-START:TIME-OFFSET=296.065,PRECISE=NO\n", "")
+            .as_bytes(),
+        baseline
+    );
+    assert_eq!(
+        fixture
+            .state
+            .transcode
+            .vod_playlist(session)
+            .await
+            .expect("publication")
+            .result
+            .expect("unchanged"),
+        baseline
+    );
 }
 
 /// M2 truthfulness: the reconstructed 8.1 claims "FEL used" only from the
@@ -3867,8 +4030,17 @@ fn reconstructed_p81_claims_fel_only_from_processing_truth_and_its_fallback_says
             .expect("FEL row for a P7 FEL source")
     };
     // No plan or receipt fact: the P7 FEL source alone must not light FEL.
-    let unknown = session_enhancement(Some(&file), &reconstructed, OutputGrade::Hdr10, Some(8),
-        None, None, None, None).expect("DV source");
+    let unknown = session_enhancement(
+        Some(&file),
+        &reconstructed,
+        OutputGrade::Hdr10,
+        Some(8),
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("DV source");
     assert!(!fel_row(&unknown).active, "{:?}", unknown);
     let generation = "00000000-0000-4000-8000-0000000000a1";
     let report = |fel: bool| {
@@ -3886,15 +4058,37 @@ fn reconstructed_p81_claims_fel_only_from_processing_truth_and_its_fallback_says
         .expect("a reconstructed 8.1 report")
     };
     // The served-window receipt outranks the plan in both directions.
-    let receipt_no = session_enhancement(Some(&file), &reconstructed, OutputGrade::Hdr10, Some(8),
-        Some(true), Some(&report(false)), None, None).expect("DV source");
+    let receipt_no = session_enhancement(
+        Some(&file),
+        &reconstructed,
+        OutputGrade::Hdr10,
+        Some(8),
+        Some(true),
+        Some(&report(false)),
+        None,
+        None,
+    )
+    .expect("DV source");
     assert!(!fel_row(&receipt_no).active);
-    let receipt_yes = session_enhancement(Some(&file), &reconstructed, OutputGrade::Hdr10, Some(8),
-        Some(true), Some(&report(true)), None, None).expect("DV source");
+    let receipt_yes = session_enhancement(
+        Some(&file),
+        &reconstructed,
+        OutputGrade::Hdr10,
+        Some(8),
+        Some(true),
+        Some(&report(true)),
+        None,
+        None,
+    )
+    .expect("DV source");
     assert!(fel_row(&receipt_yes).active);
     assert_eq!(
         receipt_yes.active,
-        [EnhancementBadge::Fel, EnhancementBadge::Rpu, EnhancementBadge::Dyn]
+        [
+            EnhancementBadge::Fel,
+            EnhancementBadge::Rpu,
+            EnhancementBadge::Dyn
+        ]
     );
     // The busy-slot decline reaches the converted fallback's FEL row.
     let converted = crate::transcode::SessionKind::Copy {
@@ -3928,8 +4122,17 @@ fn reconstructed_p81_claims_fel_only_from_processing_truth_and_its_fallback_says
                 .expect_err("second live reconstruction")
         })
     };
-    let fallback = session_enhancement(Some(&file), &converted, OutputGrade::Hdr10, None, None,
-        None, None, Some(&busy)).expect("DV source");
+    let fallback = session_enhancement(
+        Some(&file),
+        &converted,
+        OutputGrade::Hdr10,
+        None,
+        None,
+        None,
+        None,
+        Some(&busy),
+    )
+    .expect("DV source");
     let row = fel_row(&fallback);
     assert!(!row.active);
     assert!(row.text.contains(&busy), "{}", row.text);
@@ -3961,7 +4164,12 @@ fn a_reconstructed_profile81_copy_is_described_as_reconstructed() {
         (Some("dolby_vision"), Some(8))
     );
     assert_eq!(
-        session_delivered_processing_shape(Some(&file), &reconstructed, OutputGrade::Hdr10, Some(8)),
+        session_delivered_processing_shape(
+            Some(&file),
+            &reconstructed,
+            OutputGrade::Hdr10,
+            Some(8)
+        ),
         (Some("dolby_vision"), Some(8))
     );
     let shown = session_enhancement(
@@ -3977,10 +4185,23 @@ fn a_reconstructed_profile81_copy_is_described_as_reconstructed() {
     .expect("a Dolby Vision source");
     assert_eq!(
         shown.active,
-        [EnhancementBadge::Fel, EnhancementBadge::Rpu, EnhancementBadge::Dyn]
+        [
+            EnhancementBadge::Fel,
+            EnhancementBadge::Rpu,
+            EnhancementBadge::Dyn
+        ]
     );
-    let projected_legacy = session_enhancement(Some(&file), &converted, OutputGrade::Hdr10,
-        Some(8), Some(true), None, None, None).expect("owner-projected completed legacy carrier");
+    let projected_legacy = session_enhancement(
+        Some(&file),
+        &converted,
+        OutputGrade::Hdr10,
+        Some(8),
+        Some(true),
+        None,
+        None,
+        None,
+    )
+    .expect("owner-projected completed legacy carrier");
     assert_eq!(projected_legacy.active, shown.active);
     // The plain conversion still says why the FEL is unused.
     let plain = session_enhancement(
@@ -4003,9 +4224,17 @@ fn the_enhancement_follows_the_selected_plan_before_any_report() {
     use plurx_core::transcode::OutputGrade;
     let file = dolby_vision_p7_file();
     let rung = crate::transcode::SessionKind::Transcode { height: 2160 };
-    let planned =
-        session_enhancement(Some(&file), &rung, OutputGrade::Hdr10, None, Some(true), None, None, None)
-            .expect("a Dolby Vision source");
+    let planned = session_enhancement(
+        Some(&file),
+        &rung,
+        OutputGrade::Hdr10,
+        None,
+        Some(true),
+        None,
+        None,
+        None,
+    )
+    .expect("a Dolby Vision source");
     assert!(planned.requires_effective_processing);
     assert!(planned
         .details
@@ -4015,19 +4244,40 @@ fn the_enhancement_follows_the_selected_plan_before_any_report() {
         .details
         .iter()
         .any(|detail| detail.badge == EnhancementBadge::Fel && detail.active));
-    let base = session_enhancement(Some(&file), &rung, OutputGrade::Hdr10, None, None, None, None, None)
-        .expect("a Dolby Vision source");
+    let base = session_enhancement(
+        Some(&file),
+        &rung,
+        OutputGrade::Hdr10,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("a Dolby Vision source");
     assert!(base.active.is_empty() && !base.requires_effective_processing);
     // No settings snapshot (a prepared successor): never claims the setting is off.
-    assert!(base.details.iter().all(|detail| !detail.text.contains("Settings")));
+    assert!(base
+        .details
+        .iter()
+        .all(|detail| !detail.text.contains("Settings")));
     let native = crate::transcode::SessionKind::Copy {
         convert_dolby_vision: false,
         dual_layer_as_copied: false,
         aac: false,
         preserve_dolby_vision: true,
     };
-    let kept = session_enhancement(Some(&file), &native, OutputGrade::Sdr, None, None, None, None, None)
-        .expect("a Dolby Vision source");
+    let kept = session_enhancement(
+        Some(&file),
+        &native,
+        OutputGrade::Sdr,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("a Dolby Vision source");
     assert_eq!(kept.active, [EnhancementBadge::Dyn]);
 }
 

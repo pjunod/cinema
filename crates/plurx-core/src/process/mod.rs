@@ -6,9 +6,23 @@ pub mod bounded;
 mod census;
 #[cfg(unix)]
 mod child_limits;
+#[cfg(target_os = "linux")]
+pub(crate) mod contained_launch;
+pub mod containment;
+#[cfg(target_os = "linux")]
+pub(crate) mod fixed_planning_engine;
+#[doc(hidden)]
+pub mod fixed_probe;
+#[cfg(unix)]
+pub mod inherited_descriptors;
+mod job_control;
+pub mod observation;
 pub mod priority;
 pub mod rlimit;
 pub mod source_lifetime;
+#[cfg(all(target_os = "linux", any(test, feature = "fixtures")))]
+#[doc(hidden)]
+pub mod spawn_faults;
 
 pub use priority::{ChildClass, ChildWork};
 
@@ -59,13 +73,45 @@ pub enum ProcessSignal {
 
 pub struct ChildJob {
     #[cfg(windows)]
-    handle: windows_sys::Win32::Foundation::HANDLE,
+    job: job_control::WindowsJob,
     /// The child's row in [`priority::running`]; it leaves the list when the
     /// owner drops this job.
     _registration: Option<priority::Registration>,
 }
 
-/// The one launcher every production child goes through.
+impl ChildJob {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn register_original_native(
+        pid: u32,
+        original: std::os::fd::OwnedFd,
+        program: &std::ffi::OsStr,
+        work: ChildWork,
+    ) -> Self {
+        Self {
+            _registration: Some(priority::register_original_pidfd(
+                pid, program, work, original,
+            )),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn close_original_native(&self) -> io::Result<()> {
+        self._registration
+            .as_ref()
+            .ok_or_else(|| io::Error::other("original native registration missing"))?
+            .close_original_native()
+    }
+
+    /// Control the actual registered root while another task holds the Child
+    /// for `wait()`. This does not extend the registration's lifetime.
+    pub(crate) fn registered_control(&self) -> Option<priority::RegisteredChildControl> {
+        self._registration
+            .as_ref()
+            .map(priority::Registration::control)
+    }
+}
+
+/// The shared command launcher for trusted processing routes.
 ///
 /// Spawn without giving the child a chance to create descendants before its
 /// lifetime is tied to the daemon. Linux spawns on a persistent owner thread
@@ -78,33 +124,99 @@ pub struct ChildJob {
 /// ([`priority::apply`]; priority refusals never fail the spawn, but Linux
 /// ownership setup must succeed), and it is
 /// listed in [`priority::running`] until the returned job is dropped.
-/// `process::census::every_production_spawn_goes_through_the_launcher` fails
-/// on any production spawn that does not come through here.
+/// The process census verifies ownership of Command-based spawns.
 pub fn spawn_job_owned(
     command: &mut tokio::process::Command,
     work: ChildWork,
 ) -> io::Result<(tokio::process::Child, ChildJob)> {
+    spawn_job_custodied(command, work).map_err(|failure| failure.error)
+}
+
+/// The graph owner must retain partially successful launches too. Legacy
+/// callers still receive io::Error; physical custody consumes this internal
+/// result before any actual child/job handles can be dropped on failure.
+pub(crate) struct OwnedSpawnFailure {
+    pub error: io::Error,
+    pub child: Option<tokio::process::Child>,
+    pub job: Option<ChildJob>,
+}
+
+pub(crate) fn spawn_job_custodied(
+    command: &mut tokio::process::Command,
+    work: ChildWork,
+) -> Result<(tokio::process::Child, ChildJob), Box<OwnedSpawnFailure>> {
     let descriptor_handoff = source_lifetime::has_descriptor_handoff(command.as_std());
     source_lifetime::before_spawn(command.as_std_mut(), work.purpose);
     priority::apply(command, work.class);
     configure_suspended(command);
+    // Fixture context is captured on the ORIGINAL caller task, before owner
+    // dispatch. The typed closure below carries it into that same request;
+    // no task-local lookup occurs on the persistent owner thread.
+    #[cfg(all(target_os = "linux", any(test, feature = "fixtures")))]
+    let spawn_fault = spawn_faults::capture();
+    #[cfg(all(target_os = "linux", any(test, feature = "fixtures")))]
+    if spawn_fault
+        .as_ref()
+        .is_some_and(|fault| fault.before_owner_dispatch())
+    {
+        return Err(Box::new(OwnedSpawnFailure {
+            error: spawn_faults::generic_failure(),
+            child: None,
+            job: None,
+        }));
+    }
     source_lifetime::strip_descriptor_handoff(command.as_std_mut());
     #[allow(clippy::disallowed_methods)] // the launcher itself
     let spawned = spawn_on_owner(
         command,
         || tokio::process::Command::new(""),
-        |command| command.spawn(),
+        move |command| {
+            #[cfg(all(target_os = "linux", any(test, feature = "fixtures")))]
+            if let Some(fault) = spawn_fault.filter(|fault| fault.after_std_spawn()) {
+                // SAME command, on spawn_on_owner's existing thread. A genuine
+                // std child is retained only by fixture teardown before any
+                // Tokio registration; runtime receives the generic no-handle
+                // error below and must keep its original obligation Unknown.
+                return fault.fail_after_std_spawn(command.as_std_mut());
+            }
+            command.spawn()
+        },
     );
     if descriptor_handoff {
         source_lifetime::restore_descriptor_handoff(command.as_std_mut());
     }
-    let mut child = spawned?;
-    let mut job = ChildJob::attach(&child).inspect_err(|_| {
-        let _ = child.start_kill();
+    let mut child = spawned.map_err(|error| {
+        Box::new(OwnedSpawnFailure {
+            error,
+            child: None,
+            job: None,
+        })
     })?;
-    resume_suspended(&child).inspect_err(|_| {
+    let mut job = match ChildJob::attach(&child) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.start_kill();
+            return Err(Box::new(OwnedSpawnFailure {
+                error,
+                child: Some(child),
+                job: None,
+            }));
+        }
+    };
+    // Assignment succeeded while the root was still suspended. Preserve this
+    // fact even if resume fails and the actual partial launch needs cleanup.
+    #[cfg(windows)]
+    {
+        job.job.mark_pre_execution();
+    }
+    if let Err(error) = resume_suspended(&child) {
         let _ = child.start_kill();
-    })?;
+        return Err(Box::new(OwnedSpawnFailure {
+            error,
+            child: Some(child),
+            job: Some(job),
+        }));
+    }
     job._registration = priority::register(child.id(), command.as_std().get_program(), work);
     Ok((child, job))
 }
@@ -348,16 +460,6 @@ pub(crate) fn resume_suspended(child: &tokio::process::Child) -> io::Result<()> 
 }
 
 #[cfg(windows)]
-unsafe impl Send for ChildJob {}
-
-#[cfg(windows)]
-impl Drop for ChildJob {
-    fn drop(&mut self) {
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
-    }
-}
-
-#[cfg(windows)]
 impl ChildJob {
     pub fn attach(child: &tokio::process::Child) -> io::Result<Self> {
         let pid = child
@@ -367,49 +469,8 @@ impl ChildJob {
     }
 
     pub(crate) fn attach_pid(pid: u32) -> io::Result<Self> {
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-        };
-
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let configured = unsafe {
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if configured == 0 {
-            let error = io::Error::last_os_error();
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-            return Err(error);
-        }
-        let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
-        if process.is_null() {
-            let error = io::Error::last_os_error();
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-            return Err(error);
-        }
-        let assigned = unsafe { AssignProcessToJobObject(handle, process) };
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(process) };
-        if assigned == 0 {
-            let error = io::Error::last_os_error();
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-            return Err(error);
-        }
         Ok(Self {
-            handle,
+            job: job_control::WindowsJob::attach_pid(pid)?,
             _registration: None,
         })
     }
@@ -640,6 +701,29 @@ mod tests {
                     std::fs::rename(ready, path).expect("publish complete pid file");
                 }
                 std::thread::sleep(Duration::from_secs(300));
+            }
+            #[cfg(windows)]
+            Ok("live-job-descendant") => {
+                let pid_file = std::env::var_os("PLURX_CHILD_PID_FILE").expect("pid file");
+                // Test-only deliberate inheritance of the ORIGINAL outer Job,
+                // not a second launcher-created Job whose Drop kills the child.
+                let _descendant =
+                    std::process::Command::new(std::env::current_exe().expect("test executable"))
+                        .args(["--exact", "process::tests::child_main", "--nocapture"])
+                        .env("PLURX_CHILD_MODE", "sleep")
+                        .env("PLURX_CHILD_PID_FILE", &pid_file)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .expect("inherited descendant");
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !Path::new(&pid_file).is_file() {
+                    assert!(std::time::Instant::now() < deadline, "descendant not ready");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // std::process::Child Drop does not kill. The root exits and
+                // leaves a real active descendant in the retained outer Job.
             }
             _ => {}
         }

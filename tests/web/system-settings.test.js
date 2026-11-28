@@ -8,6 +8,31 @@ const ROOT=path.resolve(__dirname,'../..');
 const WEB=path.join(ROOT,'crates/plurxd/src/web');
 const fixture=name=>JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/system-settings',name+'.json'),'utf8'));
 const esc=value=>String(value??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');
+test('Capacity controls preserve untouched fields and send explicit dirty choices only',()=>{
+  const h=harness();
+  const row=(key,initialMode,initialValue,mode,value)=>({
+    dataset:{capacityRow:key,initialMode,initialValue},
+    querySelector:selector=>({value:selector==='[data-capacity-mode]'?mode:value})
+  });
+  const untouched=row('hardware_sessions','legacy_ambiguous','2','legacy_ambiguous','2');
+  assert.equal(JSON.stringify(h.resourceCapacityChanges([untouched])), '{}');
+  const automatic=row('software_pool_threads','legacy_ambiguous','15','automatic','15');
+  assert.equal(JSON.stringify(h.resourceCapacityChanges([untouched,automatic])), '{"software_pool_threads":{"mode":"automatic"}}');
+  const zero=row('hardware_sessions','legacy_ambiguous','2','explicit','0');
+  assert.equal(JSON.stringify(h.resourceCapacityChanges([zero])), '{"hardware_sessions":{"mode":"explicit","value":0}}');
+  for(const value of ['', '-1', '1.5', '9007199254740992'])assert.throws(()=>h.resourceCapacityChanges([row('hardware_sessions','automatic','','explicit',value)]),/nonnegative whole-number/);
+});
+test('Capacity presentation distinguishes legacy intent and kind-specific zero without a feature switch',()=>{
+  const h=harness();
+  const html=h.systemCapacityCard({transcode_capacity_revision:7,transcode_capacity_settings:{
+    hardware_sessions:{state:'legacy_ambiguous',stored_value:0},software_pool_threads:{state:'absent',stored_value:null}
+  }});
+  assert.match(html,/Legacy value: confirm this limit or switch to Automatic/);
+  assert.match(html,/Zero disables hardware sessions/);
+  assert.match(html,/does not ban software playback/);
+  assert.match(html,/no node-local default has been saved/);
+  assert.doesNotMatch(html,/type="checkbox"|disabled|benchmark required/i);
+});
 function harness(extra={}){
   const context={esc,fmtAgo:()=>"just now",systemAttentionHtml:()=>"",...extra};
   vm.createContext(context);
@@ -140,4 +165,64 @@ test('Storage remeasurement preserves open details and unsaved preference and re
   await h.remeasureStorage({textContent:'Re-measure',disabled:false});
   assert.equal(count,1);
   assert.notEqual(data.sys.storage.ran,false);
+});
+
+test('Resource ownership keeps unknown task and memory peaks distinct from reserved minima',()=>{
+  const h=harness();
+  const html=h.systemResourceOwnershipCard({resource_ownership:{state:'available',unreconciled_custody:true,accounting:{held:2,unknown_held:1,used:{peak_memory_bytes:4096},managed_memory_peak_bytes:{state:'unknown',value:'unbounded'},managed_kernel_task_peak:{state:'unknown',value:'unbounded'},capacity:{kernel_tasks:{state:'known',value:20}},capacity_observation_age_ms:{state:'unknown',value:'first_sample'}}}});
+  assert.match(html,/Known reserved memory/);
+  assert.match(html,/Service history is unknown/);
+  assert.match(html,/Unknown \(unbounded\)/);
+  assert.match(html,/Other playback paths are outside/);
+  assert.match(html,/Unreconciled custody remains held/);
+  assert.doesNotMatch(html,/type="checkbox"|disabled|>0<|NaN/);
+  assert.match(h.systemResourceOwnershipCard({resource_ownership:{state:'accounting_unavailable',unreconciled_custody:null,accounting:null}}),/Accounting is unknown/);
+  const fenced=h.systemResourceOwnershipCard({resource_ownership:{state:'available',unreconciled_custody:true,accounting:{held:1,unknown_held:1,used:{peak_memory_bytes:4096},capacity:{},native_overage_fenced:true}}});
+  assert.match(fenced,/owned operation exceeded its reserved resources/);
+  assert.match(fenced,/custody and extra charge remain held/);
+  assert.match(fenced,/counted direct reads/);
+  assert.doesNotMatch(fenced,/type="checkbox"|NaN/);
+  const planning=h.systemResourceOwnershipCard({resource_ownership:{state:'available',accounting:{held:1,unknown_held:0,used:{peak_memory_bytes:8192},capacity:{},planning_metadata_held:1,planning_metadata_reserved_bytes:{state:'known',value:8192}}}});
+  assert.match(planning,/Planning metadata: 1 held roles/);
+  assert.match(planning,/8192 reserved bytes \(included above\)/);
+  assert.match(planning,/cleanup records stay charged/);
+  const planningWork=h.systemResourceOwnershipCard({resource_ownership:{state:'available',planning:{metadata_owners:2,native_roles_held:1,original_tasks_pending:1,cleanup_requested:1,uncertain_native_owners:1}}});
+  assert.match(planningWork,/2 retained metadata owners; 1 native roles held/);
+  assert.match(planningWork,/1 original tasks pending; 1 cleanup requests; 1 uncertain native owners/);
+  const unavailable=h.systemResourceOwnershipCard({resource_ownership:{state:'available',planning:null}});
+  assert.match(unavailable,/Planning owner details are unavailable/);
+  assert.doesNotMatch(unavailable,/0 retained metadata owners/);
+  assert.equal(h.systemResourceOwnershipCard({}), '');
+});
+
+
+test('Copy cleanup reports actual held charge and preserves unavailable inventory',()=>{
+  const h=harness();
+  const card=copy_cleanup=>h.systemResourceOwnershipCard({resource_ownership:{state:'available',copy_cleanup}});
+  assert.doesNotMatch(card(undefined),/Copy cleanup|No copy cleanup holds/);
+  assert.match(card(null),/Copy cleanup details are unavailable; no empty inventory is implied/);
+  assert.doesNotMatch(card(null),/No copy cleanup holds|Reserved CPU/);
+  assert.match(card([]),/No copy cleanup holds were observed/);
+  const html=card([{preparation_id:'prep<unsafe>',graph_id:'graph"unsafe',reason:'Process launch <unknown>',held_resources:{
+    cpu_ns_per_second:750000001,peak_memory_bytes:4097,handles:7,processes:1,hardware_slots:0,tuner_slots:2,scratch_bytes:8193
+  }}]);
+  assert.match(html,/prep&lt;unsafe&gt;/);
+  assert.match(html,/graph&quot;unsafe/);
+  assert.match(html,/Process launch &lt;unknown&gt;/);
+  for(const [label,value] of [['CPU (ns per second)',750000001],['memory (bytes)',4097],['handles',7],['processes',1],['hardware slots',0],['tuner slots',2],['storage (bytes)',8193]]){
+    assert.ok(html.includes(`Reserved ${label}</dt><dd>${value}</dd>`),label);
+  }
+  assert.match(html,/held for reconciliation/);
+  assert.match(html,/A restart alone does not release this charge/);
+  assert.doesNotMatch(html,/<button|type="checkbox"|onclick|<unsafe>|measured RSS<\/dd>/);
+  const retry=card([{preparation_id:'same',reason:'Child termination is pending another cleanup attempt',held_resources:{handles:3}}]);
+  assert.match(retry,/pending another cleanup attempt/);
+  assert.match(retry,/graph identity unavailable/);
+  assert.match(retry,/Reserved CPU \(ns per second\)<\/dt><dd>Unknown/);
+  assert.match(retry,/Reserved handles<\/dt><dd>3/);
+  assert.doesNotMatch(retry,/NaN|undefined/);
+  const invalid=card([{preparation_id:'invalid',held_resources:{cpu_ns_per_second:Number.MAX_SAFE_INTEGER+1,peak_memory_bytes:-1}}]);
+  assert.match(invalid,/Reserved CPU \(ns per second\)<\/dt><dd>Unknown/);
+  assert.match(invalid,/Reserved memory \(bytes\)<\/dt><dd>Unknown/);
+  assert.match(card([{preparation_id:'missing'}]),/Reserved handles<\/dt><dd>Unknown/);
 });

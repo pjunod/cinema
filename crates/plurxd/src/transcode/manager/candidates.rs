@@ -472,7 +472,7 @@ impl TranscodeManager {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn processed_catalog_destination(
+    pub(crate) fn processed_catalog_destination(
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         query: &crate::media_pool::QualityCatalogRequest,
     ) -> Option<plurx_core::transcode::dv_processing::DvDestination> {
@@ -536,7 +536,7 @@ impl TranscodeManager {
     /// One encoded audio projection for qualification and every hint consumer.
     /// Preserve the original copy provenance while replacing its audio route.
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn processed_catalog_query(
+    pub(crate) fn processed_catalog_query(
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         query: &crate::media_pool::QualityCatalogRequest,
     ) -> Option<crate::media_pool::QualityCatalogRequest> {
@@ -2547,10 +2547,10 @@ fn candidate_heights(source_height: Option<i64>) -> Vec<i64> {
 /// generation. One list on purpose: every snapshot that reaches a
 /// `CandidateExecutionContext` is fetched with it, so a start bound to a
 /// candidate sees exactly the keys an unbound start reads instead of reading
-/// some of them as unset. Widening it changes no planning identity:
-/// `PlanningBinding::from_snapshot` hashes the file, probe, reorder flag and
-/// generation, never this map.
-pub(crate) const QUALITY_PLANNING_KEYS: [&str; 32] = [
+/// some of them as unset. Capacity's four raw keys and verified installation
+/// also participate in the versioned admission binding, without normalizing
+/// this map or changing recipe-content identities.
+pub(crate) const QUALITY_PLANNING_KEYS: [&str; 34] = [
     keys::HWACCEL,
     keys::DV_CONVERT,
     keys::DV_HDR_PROCESSING,
@@ -2571,6 +2571,8 @@ pub(crate) const QUALITY_PLANNING_KEYS: [&str; 32] = [
     keys::HLS_BURST_SECS,
     keys::SW_POOL_THREADS,
     keys::MAX_HW_SESSIONS,
+    keys::SW_POOL_THREADS_PROVENANCE,
+    keys::MAX_HW_SESSIONS_PROVENANCE,
     keys::HLS_AHEAD_MAX_SECS,
     keys::HLS_AHEAD_MAX_BYTES,
     keys::HLS_SCRATCH_MAX_BYTES,
@@ -2818,6 +2820,7 @@ mod snapshot_catalog_regression {
             file,
             probe_json: Some(document.to_string()),
             settings: Default::default(),
+            capacity: plurx_core::store::PlanningCapacity::unverified(&Default::default()),
             generation: 1,
             item_title: Some("source-quality control".into()),
         };
@@ -4918,7 +4921,9 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             .await
             .expect("snapshot")
             .expect("source");
-        assert_eq!(QUALITY_PLANNING_KEYS.len(), 32);
+        // 32 settings plus the two limit-provenance keys the frozen
+        // capacity authority reads (8ddae0e39).
+        assert_eq!(QUALITY_PLANNING_KEYS.len(), 34);
         assert!(QUALITY_PLANNING_KEYS.contains(&keys::DV_DISPLAY_TARGET));
         assert!(
             QUALITY_PLANNING_KEYS.len() <= plurx_core::store::PLANNING_SNAPSHOT_KEYS_MAX,

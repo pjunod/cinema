@@ -18,6 +18,14 @@ use sha2::{Digest as _, Sha256};
 
 use crate::transcode::{HlsSessionInfo, SessionKind};
 
+#[cfg(any(target_os = "linux", test))]
+#[path = "playback_control/finite_memory.rs"]
+mod finite_memory;
+#[cfg(target_os = "linux")]
+pub(crate) use finite_memory::arc_requested_layout;
+#[cfg(target_os = "linux")]
+use finite_memory::PreparedFiniteControl;
+
 pub(crate) const PROTOCOL_V1: &str = "plurx-playback-control-v1";
 pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_RELAY_BYTES: usize = 20 * 1024;
@@ -2619,17 +2627,60 @@ pub(crate) struct LocalControlResult {
     /// one implementation, and it is on `ControlState` precisely so both
     /// engines can answer it.
     pub selection: SelectionObservation,
+    /// The original finite control slot follows every cloned local result.
+    /// HTTP carries it into the final serialized body owner.
+    #[cfg(target_os = "linux")]
+    pub finite_client_slot:
+        Option<Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>>,
+}
+
+impl LocalControlResult {
+    pub(crate) fn try_clone_owned(&self) -> Result<Self, ControlStateError> {
+        #[cfg(target_os = "linux")]
+        let finite_client_slot = self
+            .finite_client_slot
+            .as_ref()
+            .map(|source| {
+                let bytes = self
+                    .requested_clone_heap_bytes()
+                    .ok_or(ControlStateError::Unavailable)?;
+                source
+                    .reserve_related(bytes)
+                    .map_err(|_| ControlStateError::Unavailable)
+            })
+            .transpose()?;
+        let result = self.clone();
+        #[cfg(target_os = "linux")]
+        let result = {
+            let mut result = result;
+            if let Some(slot) = finite_client_slot.as_ref() {
+                slot.validate_actual(
+                    result
+                        .requested_clone_heap_bytes()
+                        .ok_or(ControlStateError::Unavailable)?,
+                )
+                .expect("owned result clone exceeded its pre-reserved field projection");
+            }
+            result.finite_client_slot = finite_client_slot;
+            result
+        };
+        Ok(result)
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct TerminalResponseHandoff {
     pending: Arc<AtomicBool>,
+    _lifetime: ActorPayloadLifetime,
 }
 
 impl TerminalResponseHandoff {
-    pub(crate) fn new(pending: Arc<AtomicBool>) -> Self {
+    pub(crate) fn for_actor(pending: Arc<AtomicBool>, lifetime: ActorPayloadLifetime) -> Self {
         pending.store(true, Ordering::Release);
-        Self { pending }
+        Self {
+            pending,
+            _lifetime: lifetime,
+        }
     }
 
     pub(crate) fn complete(&self) {
@@ -2641,11 +2692,49 @@ impl TerminalResponseHandoff {
     }
 }
 
+type TerminalCommitValue = Option<Result<Arc<TerminalControlAnswer>, ()>>;
+type TerminalCommitSender = tokio::sync::watch::Sender<TerminalCommitValue>;
+
 #[derive(Clone)]
 pub(crate) struct TerminalCommitReceipt {
-    result: tokio::sync::watch::Receiver<Option<Result<ControlResponseV1, ()>>>,
+    result: tokio::sync::watch::Receiver<TerminalCommitValue>,
     retry: Option<Arc<TerminalCommitRetry>>,
     expiry: Arc<TerminalCommitExpiry>,
+}
+
+/// One immutable watch publication. Its DTO is shared between waiters; each
+/// waiter that needs an owned response reserves its own finite copy first.
+pub(crate) struct TerminalControlAnswer {
+    pub response: ControlResponseV1,
+    #[cfg(target_os = "linux")]
+    pub finite_slot:
+        Option<Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>>,
+}
+
+impl TerminalControlAnswer {
+    #[cfg(any(target_os = "linux", test))]
+    fn plain(response: ControlResponseV1) -> Self {
+        Self {
+            response,
+            #[cfg(target_os = "linux")]
+            finite_slot: None,
+        }
+    }
+
+    fn try_clone_owned(&self) -> Result<Self, ()> {
+        #[cfg(target_os = "linux")]
+        let finite_slot = if let Some(source) = self.finite_slot.as_ref() {
+            let bytes = self.response.requested_heap_bytes().ok_or(())?;
+            Some(source.reserve_related(bytes).map_err(|_| ())?)
+        } else {
+            None
+        };
+        Ok(Self {
+            response: self.response.clone(),
+            #[cfg(target_os = "linux")]
+            finite_slot,
+        })
+    }
 }
 
 struct TerminalCommitExpiry {
@@ -2700,7 +2789,7 @@ impl TerminalCommitExpiry {
 }
 
 struct TerminalCommitRetry {
-    result: tokio::sync::watch::Sender<Option<Result<ControlResponseV1, ()>>>,
+    result: tokio::sync::watch::Sender<Option<Result<Arc<TerminalControlAnswer>, ()>>>,
     running: Arc<AtomicBool>,
     transition: Arc<std::sync::Mutex<()>>,
     start: Arc<dyn Fn(TerminalCommitAttempt) + Send + Sync>,
@@ -2708,7 +2797,7 @@ struct TerminalCommitRetry {
 }
 
 pub(crate) struct TerminalCommitAttempt {
-    result: tokio::sync::watch::Sender<Option<Result<ControlResponseV1, ()>>>,
+    result: tokio::sync::watch::Sender<Option<Result<Arc<TerminalControlAnswer>, ()>>>,
     running: Arc<AtomicBool>,
     transition: Arc<std::sync::Mutex<()>>,
     expiry: Arc<TerminalCommitExpiry>,
@@ -2719,7 +2808,12 @@ impl TerminalCommitAttempt {
         self.expiry.set(expires_at_unix_ms);
     }
 
-    pub(crate) fn complete(self, mut outcome: Result<ControlResponseV1, ()>) {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn complete(self, outcome: Result<ControlResponseV1, ()>) {
+        self.complete_answer(outcome.map(TerminalControlAnswer::plain));
+    }
+
+    pub(crate) fn complete_answer(self, mut outcome: Result<TerminalControlAnswer, ()>) {
         let _transition = self
             .transition
             .lock()
@@ -2728,7 +2822,7 @@ impl TerminalCommitAttempt {
             outcome = Err(());
         }
         self.running.store(false, Ordering::Release);
-        let _ = self.result.send(Some(outcome));
+        let _ = self.result.send(Some(outcome.map(Arc::new)));
     }
 }
 
@@ -2761,10 +2855,7 @@ impl TerminalCommitRetry {
 }
 
 impl TerminalCommitReceipt {
-    pub(crate) fn pending() -> (
-        Self,
-        tokio::sync::watch::Sender<Option<Result<ControlResponseV1, ()>>>,
-    ) {
+    pub(crate) fn pending() -> (Self, TerminalCommitSender) {
         let (sender, result) = tokio::sync::watch::channel(None);
         (
             Self {
@@ -2845,14 +2936,14 @@ impl TerminalCommitReceipt {
         }
     }
 
-    pub(crate) async fn wait(&self) -> Result<ControlResponseV1, ()> {
+    pub(crate) async fn wait(&self) -> Result<TerminalControlAnswer, ()> {
         let mut result = self.result.clone();
         loop {
             if let Some(mut outcome) = result.borrow().clone() {
                 if outcome.is_ok() && self.expiry.expired() {
                     outcome = Err(());
                 }
-                return outcome;
+                return outcome.and_then(|answer| answer.try_clone_owned());
             }
             result.changed().await.map_err(|_| ())?;
         }
@@ -2902,6 +2993,7 @@ pub(crate) struct AcceptedControlFence {
     identity: AcceptedControlIdentity,
     desired_lifetime: u64,
     live: Arc<AtomicBool>,
+    _lifetime: ActorPayloadLifetime,
 }
 
 impl AcceptedControlFence {
@@ -2914,7 +3006,7 @@ pub(crate) type ObservationAnswer<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<AcceptedControlFence>> + Send + 'a>>;
 
 #[derive(Clone, Debug)]
-pub(crate) struct StagedObservationFence(Arc<AtomicBool>);
+pub(crate) struct StagedObservationFence(Arc<AtomicBool>, ActorPayloadLifetime);
 impl StagedObservationFence {
     pub(crate) fn still_live(&self) -> bool {
         self.0.load(Ordering::Acquire)
@@ -3032,19 +3124,20 @@ impl PreparationGate for RollingControlHandle {
         deadline: i64,
     ) -> StagedObservationAnswer<'a> {
         Box::pin(async move {
-            let (reply, response) = tokio::sync::oneshot::channel();
-            if self
-                .enqueue_command(RollingControlCommand::StagedObservationIsCurrent {
+            let response = match self
+                .request_command(|reply| RollingControlCommand::StagedObservationIsCurrent {
                     fence,
                     incarnation,
                     deadline,
                     reply,
                 })
                 .await
-                .is_err()
             {
-                return None;
-            }
+                Ok(response) => response,
+                Err(_) => {
+                    return None;
+                }
+            };
             response.await.ok().flatten()
         })
     }
@@ -3053,8 +3146,11 @@ impl PreparationGate for RollingControlHandle {
         identity: AcceptedControlIdentity,
     ) -> ObservationAnswer<'a> {
         Box::pin(async move {
-            let (reply, response) = tokio::sync::oneshot::channel();
-            self.enqueue_command(RollingControlCommand::AcceptedObservation { identity, reply })
+            let response = self
+                .request_command(|reply| RollingControlCommand::AcceptedObservation {
+                    identity,
+                    reply,
+                })
                 .await
                 .ok()?;
             response.await.ok().flatten()
@@ -3063,14 +3159,18 @@ impl PreparationGate for RollingControlHandle {
 
     fn observation_is_current<'a>(&'a self, fence: AcceptedControlFence) -> GateAnswer<'a> {
         Box::pin(async move {
-            let (reply, response) = tokio::sync::oneshot::channel();
-            if self
-                .enqueue_command(RollingControlCommand::ObservationIsCurrent { fence, reply })
+            let response = match self
+                .request_command(|reply| RollingControlCommand::ObservationIsCurrent {
+                    fence,
+                    reply,
+                })
                 .await
-                .is_err()
             {
-                return false;
-            }
+                Ok(response) => response,
+                Err(_) => {
+                    return false;
+                }
+            };
             response.await.unwrap_or(false)
         })
     }
@@ -3144,6 +3244,13 @@ impl PreparationGate for RollingControlHandle {
 }
 
 pub(crate) trait TerminalControlCommitter: Send + Sync {
+    /// Requested heap retained by this committer after the exchange. A finite
+    /// session requires an explicit measurement before accepting End; unknown
+    /// implementations may still serve the legacy unbudgeted path.
+    #[cfg(target_os = "linux")]
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        None
+    }
     /// Start the continuation synchronously. The returned receipt may be
     /// awaited by HTTP, but dropping every waiter cannot cancel the commit.
     fn start(&self, result: &LocalControlResult) -> TerminalCommitReceipt;
@@ -3988,6 +4095,21 @@ fn adopt_observation_token(
 }
 
 impl ControlState {
+    /// Owner-local identity of the newest newly accepted control exchange.
+    /// Replays do not advance this tuple, and a caller must also verify its
+    /// retained snapshot and current media owner before using client facts.
+    pub(crate) fn accepted_policy_identity(&self) -> Option<(uuid::Uuid, u64, u64, Instant)> {
+        if self.owner_epoch == 0 || self.last_sequence == 0 {
+            return None;
+        }
+        Some((
+            uuid::Uuid::parse_str(self.generation.as_deref()?).ok()?,
+            self.owner_epoch,
+            self.last_sequence,
+            self.last_accepted_at?,
+        ))
+    }
+
     /// The typed platform accepted for this session's current control epoch.
     pub(crate) fn client_platform(&self) -> Option<ClientPlatform> {
         self.client_platform
@@ -4004,7 +4126,12 @@ impl ControlState {
     ) -> Option<StagedObservationFence> {
         (self.staged_observation_is_current(fence, incarnation, deadline)
             && self.observational_stage_live.load(Ordering::Acquire))
-        .then(|| StagedObservationFence(Arc::clone(&self.observational_stage_live)))
+        .then(|| {
+            StagedObservationFence(
+                Arc::clone(&self.observational_stage_live),
+                ActorPayloadLifetime::default(),
+            )
+        })
     }
     pub(crate) fn staged_observation_is_current(
         &self,
@@ -4039,6 +4166,7 @@ impl ControlState {
             identity,
             desired_lifetime: self.observational_desired_lifetime?,
             live: Arc::clone(&self.observational_live),
+            _lifetime: ActorPayloadLifetime::default(),
         };
         (self.last_sequence == fence.identity.sequence
             && self.prior_request_fingerprint.as_deref()
@@ -5099,6 +5227,8 @@ pub(crate) struct RollingLeaseSnapshot {
     /// remain observation-only; opted-in transcode and copy producers expose
     /// their exact decision, proposal, and completion evidence here.
     pub producer_control: RollingProducerOperationalSnapshot,
+    // Last: escaping snapshot clones retain the same original application.
+    _lifetime: ActorPayloadLifetime,
 }
 
 /// The only producer-failure reasons that may be retained by the M4 actor.
@@ -6061,7 +6191,128 @@ pub(crate) enum PreparationCommitOutcome {
     Refused,
 }
 
+/// Private logical Store settlement evidence for an original preparation
+/// controller. This grants no native entry, closure, or resource refund.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreparationStoreOperation {
+    scope: [u8; 32],
+    request: [u8; 32],
+}
+
+pub(crate) struct PreparationStoreTerminal {
+    operation: PreparationStoreOperation,
+}
+impl PreparationStoreTerminal {
+    pub(crate) fn matches(&self, operation: PreparationStoreOperation) -> bool {
+        self.operation == operation
+    }
+}
+
+pub(crate) struct RetainedPreparationResult<T> {
+    pub(crate) value: T,
+    pub(crate) terminal: Option<PreparationStoreTerminal>,
+}
+
 impl PreparationExecutor {
+    /// Bind the exact request and Store predecessor fence without owning or
+    /// cloning any source payload. Neither digest grants settlement authority.
+    pub(crate) fn retained_operation_for_route(
+        route: &plurx_core::domain::MediaSessionRoute,
+        staged_incarnation_id: &str,
+        original_request_identity: &str,
+        request_fingerprint: &str,
+    ) -> PreparationStoreOperation {
+        let scope = Self::retained_scope(
+            &route.principal,
+            &route.playback_id,
+            &route.owner_node_id,
+            route.owner_epoch,
+            staged_incarnation_id,
+        );
+        let mut request = Sha256::new();
+        for value in [
+            original_request_identity.as_bytes(),
+            request_fingerprint.as_bytes(),
+        ] {
+            request.update((value.len() as u64).to_le_bytes());
+            request.update(value);
+        }
+        PreparationStoreOperation {
+            scope,
+            request: request.finalize().into(),
+        }
+    }
+
+    fn retained_scope(
+        principal: &plurx_core::playback_principal::PlaybackPrincipal,
+        playback_id: &str,
+        expected_owner: &str,
+        expected_epoch: i64,
+        staged_incarnation_id: &str,
+    ) -> [u8; 32] {
+        fn part(hash: &mut Sha256, bytes: &[u8]) {
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        let mut hash = Sha256::new();
+        part(&mut hash, b"preparation-controller-store-operation-v1");
+        match principal {
+            plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id } => {
+                part(&mut hash, b"local");
+                part(&mut hash, &user_id.to_le_bytes());
+            }
+            plurx_core::playback_principal::PlaybackPrincipal::Sharing {
+                grant_id,
+                viewer_key,
+            } => {
+                part(&mut hash, b"sharing");
+                part(&mut hash, grant_id.as_bytes());
+                part(&mut hash, viewer_key.as_str().as_bytes());
+            }
+        }
+        part(&mut hash, playback_id.as_bytes());
+        part(&mut hash, expected_owner.as_bytes());
+        part(&mut hash, &expected_epoch.to_le_bytes());
+        part(&mut hash, staged_incarnation_id.as_bytes());
+        hash.finalize().into()
+    }
+
+    fn store_terminal_for_route(
+        &self,
+        operation: Option<PreparationStoreOperation>,
+        staged_incarnation_id: &str,
+        route: &plurx_core::domain::MediaSessionRoute,
+        aborted: bool,
+    ) -> Option<PreparationStoreTerminal> {
+        let operation = operation?;
+        if operation.scope
+            != Self::retained_scope(
+                &self.principal,
+                &self.playback_id,
+                &self.expected_predecessor_owner_node_id,
+                self.expected_predecessor_owner_epoch,
+                staged_incarnation_id,
+            )
+        {
+            return None;
+        }
+        if route.principal != self.principal
+            || route.playback_id != self.playback_id
+            || route.incarnation_id != staged_incarnation_id
+            || if aborted {
+                route.state != "ended" || route.terminal_reason.as_deref() != Some("replaced")
+            } else {
+                route.state != "active"
+            }
+        {
+            return None;
+        }
+        // The Store transaction used this executor's exact predecessor fence.
+        // The returned route belongs to the successor, possibly on another
+        // worker; it must not be compared with the predecessor's owner.
+        Some(PreparationStoreTerminal { operation })
+    }
+
     pub(crate) fn new(
         store: std::sync::Arc<dyn plurx_core::store::Store>,
         control: std::sync::Arc<dyn PreparationGate>,
@@ -6183,6 +6434,7 @@ impl PreparationExecutor {
     /// generation and **never reaps the newer player generation** that won,
     /// which is why the predecessor is recorded at preparation time rather
     /// than read fresh at commit.
+    #[cfg(test)]
     pub(crate) async fn commit(
         &self,
         staged_incarnation_id: &str,
@@ -6190,6 +6442,26 @@ impl PreparationExecutor {
         lease_expires_at_ms: i64,
         control_receipt: Option<plurx_core::domain::MediaSessionTerminalAck>,
     ) -> Result<PreparationCommitOutcome, plurx_core::error::StoreError> {
+        self.commit_retained(
+            staged_incarnation_id,
+            now_ms,
+            lease_expires_at_ms,
+            control_receipt,
+            None,
+        )
+        .await
+        .map(|result| result.value)
+    }
+
+    pub(crate) async fn commit_retained(
+        &self,
+        staged_incarnation_id: &str,
+        now_ms: i64,
+        lease_expires_at_ms: i64,
+        control_receipt: Option<plurx_core::domain::MediaSessionTerminalAck>,
+        operation: Option<PreparationStoreOperation>,
+    ) -> Result<RetainedPreparationResult<PreparationCommitOutcome>, plurx_core::error::StoreError>
+    {
         if !self
             .control
             .may_commit_preparation_for_owner(
@@ -6198,7 +6470,10 @@ impl PreparationExecutor {
             )
             .await
         {
-            return Ok(PreparationCommitOutcome::Refused);
+            return Ok(RetainedPreparationResult {
+                value: PreparationCommitOutcome::Refused,
+                terminal: None,
+            });
         }
         let committed = self
             .store
@@ -6228,6 +6503,9 @@ impl PreparationExecutor {
                 },
             )
             .await?;
+        let terminal = committed.as_ref().and_then(|commit| {
+            self.store_terminal_for_route(operation, staged_incarnation_id, &commit.route, false)
+        });
         let outcome = match committed {
             Some(commit) if commit.predecessor.is_some() => {
                 PreparationCommitOutcome::Committed(commit)
@@ -6264,17 +6542,21 @@ impl PreparationExecutor {
                 )
                 .await;
         }
-        Ok(outcome)
+        Ok(RetainedPreparationResult {
+            value: outcome,
+            terminal,
+        })
     }
 
     /// Recover a commit reservation whose durable answer stayed transient.
     /// The exact actor token is converted to an abort before Store cleanup, so
     /// neither the ordinary deadline task nor a stale epoch can steal it.
-    pub(crate) async fn reject_commit(
+    pub(crate) async fn reject_commit_retained(
         &self,
         staged_incarnation_id: &str,
         now_ms: i64,
-    ) -> Result<bool, plurx_core::error::StoreError> {
+        operation: Option<PreparationStoreOperation>,
+    ) -> Result<RetainedPreparationResult<bool>, plurx_core::error::StoreError> {
         if !self
             .control
             .reject_preparation_commit_for_owner(
@@ -6283,9 +6565,13 @@ impl PreparationExecutor {
             )
             .await
         {
-            return Ok(false);
+            return Ok(RetainedPreparationResult {
+                value: false,
+                terminal: None,
+            });
         }
-        self.store
+        let aborted = self
+            .store
             .abort_media_session_preparation(
                 &self.principal,
                 &self.playback_id,
@@ -6306,7 +6592,13 @@ impl PreparationExecutor {
                 self.expected_predecessor_owner_epoch,
             )
             .await;
-        Ok(true)
+        let terminal = aborted.as_ref().and_then(|route| {
+            self.store_terminal_for_route(operation, staged_incarnation_id, route, true)
+        });
+        Ok(RetainedPreparationResult {
+            value: true,
+            terminal,
+        })
     }
 
     /// Discard a staged successor and leave the current stream authoritative.
@@ -6320,6 +6612,17 @@ impl PreparationExecutor {
         staged_incarnation_id: &str,
         now_ms: i64,
     ) -> Result<bool, plurx_core::error::StoreError> {
+        self.abort_retained(staged_incarnation_id, now_ms, None)
+            .await
+            .map(|result| result.value)
+    }
+
+    pub(crate) async fn abort_retained(
+        &self,
+        staged_incarnation_id: &str,
+        now_ms: i64,
+        operation: Option<PreparationStoreOperation>,
+    ) -> Result<RetainedPreparationResult<bool>, plurx_core::error::StoreError> {
         if !self
             .control
             .begin_abort_preparation_for_owner(
@@ -6328,7 +6631,10 @@ impl PreparationExecutor {
             )
             .await
         {
-            return Ok(false);
+            return Ok(RetainedPreparationResult {
+                value: false,
+                terminal: None,
+            });
         }
         let aborted = self
             .store
@@ -6344,8 +6650,11 @@ impl PreparationExecutor {
                     now_ms,
                 },
             )
-            .await?
-            .is_some();
+            .await?;
+        let terminal = aborted.as_ref().and_then(|route| {
+            self.store_terminal_for_route(operation, staged_incarnation_id, route, true)
+        });
+        let aborted = aborted.is_some();
         if aborted {
             self.control
                 .settle_preparation_for_owner(
@@ -6355,7 +6664,10 @@ impl PreparationExecutor {
                 )
                 .await;
         }
-        Ok(aborted)
+        Ok(RetainedPreparationResult {
+            value: aborted,
+            terminal,
+        })
     }
 }
 
@@ -6592,17 +6904,45 @@ pub(crate) fn classify_prepublication_attempt(
     }
 }
 
+/// Only outward decision aliases retain the original actor owner. The actor's
+/// pending/last Arc<ProducerDecision> remains free of strong backlinks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RetainedProducerDecision {
+    value: Arc<ProducerDecision>,
+    _lifetime: ActorPayloadLifetime,
+}
+impl AsRef<ProducerDecision> for RetainedProducerDecision {
+    fn as_ref(&self) -> &ProducerDecision {
+        self.value.as_ref()
+    }
+}
+impl std::ops::Deref for RetainedProducerDecision {
+    type Target = Arc<ProducerDecision>;
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+#[cfg(test)]
+impl From<Arc<ProducerDecision>> for RetainedProducerDecision {
+    fn from(value: Arc<ProducerDecision>) -> Self {
+        Self {
+            value,
+            _lifetime: ActorPayloadLifetime::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProducerDecisionPoll {
     Idle,
-    Decision(Arc<ProducerDecision>),
+    Decision(RetainedProducerDecision),
     ClassifyExit(RollingProducerExitProbe),
     Terminal(RollingTerminalCause),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RollingProducerExecutorPoll {
-    Decision(Arc<ProducerDecision>),
+    Decision(RetainedProducerDecision),
     ClassifyExit(RollingProducerExitProbe),
     Terminal(RollingTerminalCause),
     Unavailable,
@@ -7240,6 +7580,8 @@ struct RollingFirstMediaPublicationHandoffState {
     /// A timed-out request therefore cannot release admission while its
     /// unsettled handoff is still retained in the actor mailbox.
     _settlement_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    // Shared by the handoff and every waiter; never a command Sender.
+    lifetime: std::sync::OnceLock<ActorPayloadLifetime>,
 }
 
 pub(crate) struct RollingFirstMediaPublicationWaiter {
@@ -7255,6 +7597,7 @@ impl RollingFirstMediaPublicationHandoff {
                 notify: tokio::sync::Notify::new(),
                 prepublication_projection: None,
                 _settlement_permit: None,
+                lifetime: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -7269,6 +7612,7 @@ impl RollingFirstMediaPublicationHandoff {
                 notify: tokio::sync::Notify::new(),
                 prepublication_projection: Some(projection),
                 _settlement_permit: Some(settlement_permit),
+                lifetime: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -7368,6 +7712,7 @@ pub(crate) struct RollingMediaCommitHandoff {
     high_segment: Arc<AtomicI64>,
     fetched_end_ms: Arc<AtomicI64>,
     flow_sync: Arc<RollingFlowSync>,
+    _lifetime: ActorPayloadLifetime,
 }
 
 impl RollingMediaCommitHandoff {
@@ -7511,6 +7856,26 @@ pub(crate) struct RollingControlOutcome {
     /// on the first accepted exchange: a session that has just been created
     /// from an intent has not since departed from it.
     pub selection: SelectionObservation,
+    // Process-only role accounting; never a request/receipt capability.
+    pub(crate) allocation: Option<ActorPayloadAllocation>,
+    pub(crate) consumer_allocation: Option<ActorPayloadAllocation>,
+}
+
+impl RollingControlOutcome {
+    fn clone_with_allocation(
+        &self,
+        allocation: Option<ActorPayloadAllocation>,
+        consumer_allocation: Option<ActorPayloadAllocation>,
+    ) -> Result<Self, ()> {
+        #[cfg(target_os = "linux")]
+        if let Some(allocation) = allocation.as_ref() {
+            allocation.validate_actual(self.requested_clone_heap_bytes().ok_or(())?)?;
+        }
+        let mut cloned = self.clone();
+        cloned.allocation = allocation;
+        cloned.consumer_allocation = consumer_allocation;
+        Ok(cloned)
+    }
 }
 
 /// The immutable control facts transferred to the durable preparation owner.
@@ -7532,16 +7897,36 @@ pub(crate) struct PreparationControlOutcome {
     pub lease_timeout_ms: u32,
     pub lease_state: &'static str,
     pub selection: SelectionObservation,
+    // Process-only role accounting; never a request/receipt capability.
+    pub(crate) _allocation: Option<ActorPayloadAllocation>,
 }
 
 impl PreparationControlOutcome {
-    fn from_rolling(outcome: &RollingControlOutcome) -> Option<Self> {
-        Some(Self {
+    fn from_rolling(
+        outcome: &RollingControlOutcome,
+        allocation: Option<ActorPayloadAllocation>,
+    ) -> Result<Option<Self>, ()> {
+        let Some(directive) = outcome.preparation_directive.as_ref() else {
+            return Ok(None);
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(allocation) = allocation.as_ref() {
+            let bytes = std::mem::size_of::<Self>()
+                .checked_add(outcome.action.requested_heap_bytes().ok_or(())?)
+                .ok_or(())?
+                .checked_add(directive.requested_finite_heap_bytes())
+                .ok_or(())?
+                .checked_add(outcome.selection.requested_heap_bytes().ok_or(())?)
+                .ok_or(())?;
+            allocation.validate_actual(bytes)?;
+        }
+        Ok(Some(Self {
+            _allocation: allocation,
             disposition: outcome.disposition,
             accepted_sequence: outcome.accepted_sequence,
             action: outcome.action.clone(),
             action_suppressed: outcome.action_suppressed,
-            preparation_directive: outcome.preparation_directive.clone()?,
+            preparation_directive: directive.clone(),
             platform: outcome.platform,
             lease_expires_at_unix_ms: outcome.lease.expires_at_unix_ms(),
             lease_timeout_ms: outcome.lease.timeout_ms(),
@@ -7550,7 +7935,7 @@ impl PreparationControlOutcome {
                 .terminal
                 .map_or("active", RollingTerminalCause::status),
             selection: outcome.selection.clone(),
-        })
+        }))
     }
 }
 
@@ -8304,8 +8689,8 @@ impl RollingProducerIngress {
         self.notify.notify_one();
     }
 
-    fn take_blocks(state: &mut RollingProducerIngressState) -> Vec<RollingProducerIngressBlock> {
-        let mut pending = Vec::with_capacity(4 + state.flow.len());
+    fn take_blocks(state: &mut RollingProducerIngressState) -> RollingProducerIngressBlocks {
+        let mut pending = RollingProducerIngressBlocks::new();
         if let Some(exit) = state.exit.take() {
             pending.push(RollingProducerIngressBlock::Barrier(exit));
         }
@@ -8315,21 +8700,18 @@ impl RollingProducerIngress {
         if let Some(diagnostics) = state.diagnostics.take() {
             pending.push(RollingProducerIngressBlock::Barrier(diagnostics));
         }
-        pending.extend(
-            state
-                .flow
-                .drain(..)
-                .map(RollingProducerIngressBlock::Barrier),
-        );
+        for barrier in state.flow.drain(..) {
+            pending.push(RollingProducerIngressBlock::Barrier(barrier));
+        }
         if let Some(progress) = state.progress.take() {
             pending.push(RollingProducerIngressBlock::Progress(progress));
         }
-        pending.sort_by_key(RollingProducerIngressBlock::order_key);
+        pending.sort_by_order();
         pending
     }
 
     #[cfg(test)]
-    fn drain_blocks(&self) -> Vec<RollingProducerIngressBlock> {
+    fn drain_blocks(&self) -> RollingProducerIngressBlocks {
         let mut state = self
             .state
             .lock()
@@ -8352,11 +8734,22 @@ impl RollingProducerIngress {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sealed_flow_barriers = state.flow.len();
-        state.sealed_flow_barriers = state
-            .sealed_flow_barriers
-            .saturating_add(sealed_flow_barriers);
-        let preceding_producer = Self::take_blocks(&mut state);
+        #[cfg(target_os = "linux")]
+        let pure_probe = matches!(
+            &command,
+            RollingControlCommand::PreparationRequirement { .. }
+        );
+        #[cfg(not(target_os = "linux"))]
+        let pure_probe = false;
+        // A pure control probe must leave producer facts in the original
+        // ingress for its normal actor fold; consuming them would lose them.
+        let (sealed_flow_barriers, preceding_producer) = if pure_probe {
+            (0, RollingProducerIngressBlocks::new())
+        } else {
+            let count = state.flow.len();
+            state.sealed_flow_barriers = state.sealed_flow_barriers.saturating_add(count);
+            (count, Self::take_blocks(&mut state))
+        };
         state.next_sequence = state.next_sequence.saturating_add(1);
         let sequence = state.next_sequence;
         // Stamp only after both ingress fences are held. A publisher cannot
@@ -8649,7 +9042,19 @@ pub(crate) struct RollingControlHandle {
     /// final handle must close the actor rather than leave a self-owned task.
     #[allow(dead_code)]
     decision_transport: Arc<RollingDecisionTransport>,
+    original_actor: Arc<rolling_lifetime::OriginalRollingActorTask>,
+    #[cfg(target_os = "linux")]
+    reply_budget: Option<Arc<rolling_lifetime::ActorReplyBudget>>,
 }
+
+mod rolling_ingress;
+mod rolling_lifetime;
+use rolling_ingress::RollingProducerIngressBlocks;
+#[cfg(target_os = "linux")]
+pub(crate) use rolling_lifetime::RollingActorAccounting;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use rolling_lifetime::RollingControlActorJoin;
+pub(crate) use rolling_lifetime::{ActorPayloadAllocation, ActorPayloadLifetime};
 
 struct OwnedLocalControlRequest {
     generation: String,
@@ -8658,9 +9063,24 @@ struct OwnedLocalControlRequest {
     sequence: u64,
     snapshot: PlaybackDemandSnapshot,
     prepared_successor: PreparedSuccessorObservation,
+    #[cfg(target_os = "linux")]
+    consumer_metadata_bytes: Option<usize>,
+    // Last: queued cancellation destroys payload before its original slot.
+    _allocation: Option<ActorPayloadAllocation>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct PreparationRequirement {
+    pub(crate) needed: bool,
 }
 
 enum RollingControlCommand {
+    #[cfg(target_os = "linux")]
+    PreparationRequirement {
+        request: Box<OwnedLocalControlRequest>,
+        deadline_unix_ms: i64,
+        reply: tokio::sync::oneshot::Sender<Result<PreparationRequirement, ControlStateError>>,
+    },
     StagedObservationIsCurrent {
         fence: AcceptedControlFence,
         incarnation: String,
@@ -8880,6 +9300,8 @@ impl RollingControlCommand {
             Self::SettleProducerFlowSignal { .. } => Some(20),
             Self::StagePreparation { .. } => Some(21),
             Self::RecordDesiredPersisted { .. } => None,
+            #[cfg(target_os = "linux")]
+            Self::PreparationRequirement { .. } => None,
             Self::MayCommitPreparation { .. }
             | Self::BeginAbortPreparation { .. }
             | Self::RejectPreparationCommit { .. } => Some(22),
@@ -8905,7 +9327,7 @@ impl RollingControlCommand {
 struct RollingControlEnvelope {
     sequence: u64,
     published_at: Instant,
-    preceding_producer: Vec<RollingProducerIngressBlock>,
+    preceding_producer: RollingProducerIngressBlocks,
     sealed_flow_barriers: usize,
     command: RollingControlCommand,
 }
@@ -9054,7 +9476,6 @@ impl RollingDecisionTransport {
     }
 
     async fn poll_after(&self, after_sequence: u64) -> DecisionTransportPoll {
-        let (reply, response) = tokio::sync::oneshot::channel();
         let permit = match self.sender.reserve().await {
             Ok(permit) => permit,
             Err(_) => {
@@ -9065,6 +9486,7 @@ impl RollingDecisionTransport {
                     });
             }
         };
+        let (reply, response) = tokio::sync::oneshot::channel();
         let transition = self
             .producer_transition
             .lock()
@@ -9089,12 +9511,12 @@ impl RollingDecisionTransport {
     }
 
     async fn register_executor(&self) -> Result<(), ProducerAttemptRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
         let permit = self
             .sender
             .reserve()
             .await
             .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
+        let (reply, response) = tokio::sync::oneshot::channel();
         let transition = self
             .producer_transition
             .lock()
@@ -9110,12 +9532,12 @@ impl RollingDecisionTransport {
     }
 
     async fn settle_executor_expected(&self) -> Result<(), ProducerAttemptRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
         let permit = self
             .sender
             .reserve()
             .await
             .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
+        let (reply, response) = tokio::sync::oneshot::channel();
         let transition = self
             .producer_transition
             .lock()
@@ -9328,9 +9750,9 @@ struct RollingActorRuntime {
 }
 
 /// Publishes actor unavailability under the same transition fence used by
-/// every process signal. This local is created inside `run`, so Rust drops it
-/// before the receiver and actor parameters on return, cancellation, or
-/// unwind; `Sender::closed()` therefore cannot become externally visible
+/// every process signal. This owner covers the unpolled start latch and then
+/// becomes a local inside `run`, ahead of receiver/actor destruction on return,
+/// cancellation or unwind; `Sender::closed()` cannot become externally visible
 /// before the fail-closed retirement fence has linearized.
 struct RollingActorExitFence {
     retired: Arc<AtomicBool>,
@@ -9704,6 +10126,14 @@ impl PrepublicationProducerControl {
 
 struct RollingControlActor {
     control: ControlState,
+    original_owner: Weak<rolling_lifetime::OriginalRollingActorTask>,
+    application_owner: Weak<rolling_lifetime::ActorApplicationOwner>,
+    #[cfg(target_os = "linux")]
+    reply_budget: Option<Arc<rolling_lifetime::ActorReplyBudget>>,
+    #[cfg(target_os = "linux")]
+    prepared_control: Option<PreparedFiniteControl>,
+    #[cfg(target_os = "linux")]
+    adopted_prepared_control: bool,
     last_renewal: Instant,
     last_renewal_kind: &'static str,
     mode: RollingLeaseMode,
@@ -9760,9 +10190,15 @@ struct RollingControlActor {
     executor_loss_cutoff_pending: bool,
     last_flow_ticket: u64,
     hooks: Arc<dyn RollingControlHooks>,
+    #[cfg(target_os = "linux")]
+    control_allocation: Option<ActorPayloadAllocation>,
 }
 
 impl RollingControlActor {
+    fn payload_lifetime(&self) -> ActorPayloadLifetime {
+        ActorPayloadLifetime::from_weak(&self.original_owner, &self.application_owner)
+    }
+
     #[cfg(test)]
     fn new(now: Instant, initial_kind: &'static str, retired_fence: Arc<AtomicBool>) -> Self {
         let producer_transition = Arc::new(std::sync::Mutex::new(
@@ -9809,6 +10245,16 @@ impl RollingControlActor {
         } = runtime;
         Self {
             control: ControlState::default(),
+            original_owner: Weak::new(),
+            application_owner: Weak::new(),
+            #[cfg(target_os = "linux")]
+            reply_budget: None,
+            #[cfg(target_os = "linux")]
+            prepared_control: None,
+            #[cfg(target_os = "linux")]
+            adopted_prepared_control: false,
+            #[cfg(target_os = "linux")]
+            control_allocation: None,
             last_renewal: now,
             last_renewal_kind: initial_kind,
             mode: RollingLeaseMode::Legacy,
@@ -9879,6 +10325,7 @@ impl RollingControlActor {
                     .unwrap_or(i64::MAX);
         }
         RollingLeaseSnapshot {
+            _lifetime: self.payload_lifetime(),
             mode: self.mode,
             idle_for,
             remaining: deadline.saturating_duration_since(now),
@@ -10489,6 +10936,12 @@ impl RollingControlActor {
         now: Instant,
         request: OwnedLocalControlRequest,
     ) -> Result<RollingControlOutcome, ControlStateError> {
+        #[cfg(target_os = "linux")]
+        let prepared = self.prepared_control.take();
+        #[cfg(target_os = "linux")]
+        {
+            self.adopted_prepared_control = false;
+        }
         if !matches!(self.claim_expiry_at(now), RollingExpiryClaim::Live) {
             let replay = (self.terminal == Some(RollingTerminalCause::End)
                 && self.demand.as_ref().is_some_and(|snapshot| {
@@ -10513,6 +10966,8 @@ impl RollingControlActor {
                 ));
             };
             return Ok(RollingControlOutcome {
+                consumer_allocation: None,
+                allocation: None,
                 disposition,
                 accepted_sequence,
                 action,
@@ -10525,38 +10980,63 @@ impl RollingControlActor {
                 selection: SelectionObservation::default(),
             });
         }
-        let (disposition, accepted_sequence, action, platform, action_suppressed) =
-            self.control.accept_at(
-                now,
-                &request.generation,
-                request.owner_epoch,
-                &request.client_instance_id,
-                request.sequence,
-                ControlAcceptance::observed(
-                    request.snapshot.platform(),
-                    &request.prepared_successor,
-                    request.snapshot.acknowledgement.as_ref(),
-                    request.snapshot.request_fingerprint.as_deref(),
-                    &request.snapshot.selection,
-                    request.snapshot.capabilities.as_ref(),
-                ),
-            )?;
-        let preparation_directive = self.control.preparation_directive();
+        #[cfg(target_os = "linux")]
+        let precomputed = prepared.map(|plan| {
+            self.adopted_prepared_control = true;
+            plan.adopt(&mut self.control)
+        });
+        #[cfg(not(target_os = "linux"))]
+        let precomputed = None;
+        let (result, selection, preparation_directive) = match precomputed {
+            Some(step) => step,
+            None => {
+                let (disposition, accepted_sequence, action, platform, action_suppressed) =
+                    self.control.accept_at(
+                        now,
+                        &request.generation,
+                        request.owner_epoch,
+                        &request.client_instance_id,
+                        request.sequence,
+                        ControlAcceptance::observed(
+                            request.snapshot.platform(),
+                            &request.prepared_successor,
+                            request.snapshot.acknowledgement.as_ref(),
+                            request.snapshot.request_fingerprint.as_deref(),
+                            &request.snapshot.selection,
+                            request.snapshot.capabilities.as_ref(),
+                        ),
+                    )?;
+                let preparation_directive = self.control.preparation_directive();
+                // Delegated to `ControlState` rather than compared against
+                // `self.demand`, because both delivery engines hold a `ControlState`
+                // and only this one has an actor — see `ControlState::last_selection`.
+                // Only for an accepted exchange: a replay is the same exchange
+                // arriving twice.
+                let selection = if disposition == ControlDisposition::Accepted {
+                    self.control.observe(
+                        &request.snapshot.selection,
+                        request.snapshot.capabilities.as_ref(),
+                    )
+                } else {
+                    SelectionObservation::default()
+                };
+
+                (
+                    Ok::<_, ControlStateError>((
+                        disposition,
+                        accepted_sequence,
+                        action,
+                        platform,
+                        action_suppressed,
+                    )),
+                    selection,
+                    preparation_directive,
+                )
+            }
+        };
+        let (disposition, accepted_sequence, action, platform, action_suppressed) = result?;
         let accepted_end = disposition == ControlDisposition::Accepted
             && request.snapshot.demand == PlaybackDemand::End;
-        // Delegated to `ControlState` rather than compared against
-        // `self.demand`, because both delivery engines hold a `ControlState`
-        // and only this one has an actor — see `ControlState::last_selection`.
-        // Only for an accepted exchange: a replay is the same exchange
-        // arriving twice.
-        let selection = if disposition == ControlDisposition::Accepted {
-            self.control.observe(
-                &request.snapshot.selection,
-                request.snapshot.capabilities.as_ref(),
-            )
-        } else {
-            SelectionObservation::default()
-        };
         if disposition == ControlDisposition::Accepted {
             self.mode = RollingLeaseMode::Explicit;
             self.startup.observe_control(
@@ -10616,6 +11096,8 @@ impl RollingControlActor {
             self.last_flow_ticket
         };
         Ok(RollingControlOutcome {
+            consumer_allocation: None,
+            allocation: None,
             disposition,
             accepted_sequence,
             action,
@@ -10770,6 +11252,7 @@ impl RollingControlActor {
     }
 
     fn poll_producer_decision_at(&self, after_sequence: u64) -> ProducerDecisionPoll {
+        let lifetime = self.payload_lifetime();
         // Lifecycle terminal state is a higher-priority observation than a
         // retained decision. Polling never consumes either value.
         if let Some(cause) = self.terminal {
@@ -10781,7 +11264,10 @@ impl RollingControlActor {
             .filter(|decision| decision.decision_sequence() > after_sequence)
             .cloned()
         {
-            return ProducerDecisionPoll::Decision(decision);
+            return ProducerDecisionPoll::Decision(RetainedProducerDecision {
+                value: decision,
+                _lifetime: lifetime,
+            });
         }
         self.prepublication
             .as_ref()
@@ -11803,7 +12289,7 @@ impl RollingControlActor {
         }
     }
 
-    fn fold_producer_blocks_at(&mut self, now: Instant, blocks: Vec<RollingProducerIngressBlock>) {
+    fn fold_producer_blocks_at(&mut self, now: Instant, blocks: RollingProducerIngressBlocks) {
         if !matches!(self.claim_expiry_at(now), RollingExpiryClaim::Live) {
             for block in blocks {
                 self.handle_producer_block_at(now, block);
@@ -11815,11 +12301,7 @@ impl RollingControlActor {
         }
     }
 
-    fn handle_producer_blocks_at(
-        &mut self,
-        now: Instant,
-        blocks: Vec<RollingProducerIngressBlock>,
-    ) {
+    fn handle_producer_blocks_at(&mut self, now: Instant, blocks: RollingProducerIngressBlocks) {
         self.fold_producer_blocks_at(now, blocks);
         // Priority is exact: a lapsed action wins a same-instant tie with
         // running progress, so it is evaluated first. This is the live path —
@@ -12711,6 +13193,28 @@ impl RollingControlActor {
             sealed_flow_barriers,
             command,
         } = envelope;
+        // This probe computes a detached control plan only. In particular it
+        // must not fold producer facts, advance the accepted sequence, claim
+        // expiry, renew a lease, or adopt private observation tokens.
+        #[cfg(target_os = "linux")]
+        let command = match command {
+            RollingControlCommand::PreparationRequirement {
+                request,
+                deadline_unix_ms,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let result = if crate::media_sessions::unix_ms() < deadline_unix_ms {
+                        self.preparation_requirement(published_at, &request)
+                    } else {
+                        Err(ControlStateError::Unavailable)
+                    };
+                    let _ = reply.send(result);
+                }
+                return;
+            }
+            command => command,
+        };
         // Keep the non-Send transition guard inside a lexical scope rather
         // than relying on an explicit `drop` for async Send analysis.
         let (previous_decision_sequence, previous_probe_sequence, was_retired) = {
@@ -12782,6 +13286,10 @@ impl RollingControlActor {
                 ROLLING_CONTROL_COMMANDS[metric_index].fetch_add(1, Ordering::Relaxed);
             }
             match command {
+                #[cfg(target_os = "linux")]
+                RollingControlCommand::PreparationRequirement { .. } => {
+                    unreachable!("pure preparation probe returned before actor mutation")
+                }
                 #[cfg(test)]
                 RollingControlCommand::Renew {
                     kind,
@@ -12809,11 +13317,53 @@ impl RollingControlActor {
                         // Cancellation before actor application consumes the
                         // ordered barrier but must not mutate control state.
                     } else {
-                        let outcome = if crate::media_sessions::unix_ms() >= deadline_unix_ms {
+                        #[cfg(target_os = "linux")]
+                        let accounting = if crate::media_sessions::unix_ms() < deadline_unix_ms {
+                            self.prepare_finite_actor_accounting(
+                                published_at,
+                                &request,
+                                terminal_admission.is_some(),
+                                preparation_admission.is_some(),
+                            )
+                        } else {
+                            Err(())
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let accounting: Result<Option<()>, ()> = Ok(None);
+                        let outcome = if accounting.is_err()
+                            || crate::media_sessions::unix_ms() >= deadline_unix_ms
+                        {
+                            #[cfg(target_os = "linux")]
+                            {
+                                self.prepared_control.take();
+                            }
                             Err(ControlStateError::Unavailable)
                         } else {
                             self.control_at(published_at, *request)
                         };
+                        #[cfg(target_os = "linux")]
+                        let mut outcome = outcome;
+                        #[cfg(target_os = "linux")]
+                        let mut accounting = accounting.ok().flatten();
+                        #[cfg(target_os = "linux")]
+                        if let Some(accounting) = accounting.as_mut() {
+                            if self.adopted_prepared_control {
+                                self.control_allocation = Some(accounting.state.clone());
+                            }
+                            if let Ok(outcome) = outcome.as_mut() {
+                                accounting
+                                    .reply
+                                    .validate_actual(
+                                        outcome
+                                            .requested_clone_heap_bytes()
+                                            .expect("finite control output projection"),
+                                    )
+                                    .expect("pre-reserved source control output bound");
+                                outcome.allocation = Some(accounting.reply.clone());
+                                outcome.consumer_allocation = accounting.consumer.take();
+                            }
+                        }
+
                         if outcome.as_ref().is_ok_and(|outcome| {
                             outcome.disposition == ControlDisposition::Accepted
                                 && !outcome.lease.retired
@@ -12825,13 +13375,36 @@ impl RollingControlActor {
                         {
                             if outcome.lease.terminal == Some(RollingTerminalCause::End) {
                                 // Transfer ownership before the fallible reply send.
-                                admission.accepted(outcome.clone());
+                                #[cfg(target_os = "linux")]
+                                let allocation =
+                                    accounting.as_mut().and_then(|value| value.terminal.take());
+                                #[cfg(not(target_os = "linux"))]
+                                let allocation = None;
+                                #[cfg(target_os = "linux")]
+                                let consumer_allocation = accounting
+                                    .as_mut()
+                                    .and_then(|value| value.terminal_consumer.take());
+                                #[cfg(not(target_os = "linux"))]
+                                let consumer_allocation = None;
+                                admission.accepted(
+                                    outcome
+                                        .clone_with_allocation(allocation, consumer_allocation)
+                                        .expect("pre-reserved terminal control clone bound"),
+                                );
                             }
                         }
                         if let (Some(admission), Ok(outcome)) =
                             (preparation_admission, outcome.as_ref())
                         {
-                            if let Some(outcome) = PreparationControlOutcome::from_rolling(outcome)
+                            #[cfg(target_os = "linux")]
+                            let allocation = accounting
+                                .as_mut()
+                                .and_then(|value| value.preparation.take());
+                            #[cfg(not(target_os = "linux"))]
+                            let allocation = None;
+                            if let Some(outcome) =
+                                PreparationControlOutcome::from_rolling(outcome, allocation)
+                                    .expect("pre-reserved preparation control clone bound")
                             {
                                 // Transfer ownership before the fallible reply send.
                                 admission.accepted(outcome);
@@ -13171,6 +13744,7 @@ impl RollingControlActor {
                     deadline,
                     reply,
                 } => {
+                    let lifetime = self.payload_lifetime();
                     let answer = (!self.retired
                         && published_at < self.snapshot_at(published_at).deadline)
                         .then(|| {
@@ -13178,13 +13752,22 @@ impl RollingControlActor {
                                 .staged_observation_token(&fence, &incarnation, deadline)
                         })
                         .flatten();
+                    let answer = answer.map(|mut answer| {
+                        answer.1 = lifetime;
+                        answer
+                    });
                     let _ = reply.send(answer);
                 }
                 RollingControlCommand::AcceptedObservation { identity, reply } => {
+                    let lifetime = self.payload_lifetime();
                     let answer = (!self.retired
                         && published_at < self.snapshot_at(published_at).deadline)
                         .then(|| self.control.accepted_observation(identity))
                         .flatten();
+                    let answer = answer.map(|mut answer| {
+                        answer._lifetime = lifetime;
+                        answer
+                    });
                     let _ = reply.send(answer);
                 }
                 RollingControlCommand::ObservationIsCurrent { fence, reply } => {
@@ -13317,14 +13900,13 @@ impl RollingControlActor {
         None
     }
 
-    async fn run(mut self, mut receiver: tokio::sync::mpsc::Receiver<RollingControlEnvelope>) {
-        let _exit_fence = RollingActorExitFence {
-            retired: Arc::clone(&self.retired_fence),
-            producer_transition: Arc::clone(&self.producer_transition),
-            flow_sync: Arc::clone(&self.flow_sync),
-            producer_events: Arc::clone(&self.producer_events),
-            hooks: Arc::clone(&self.hooks),
-        };
+    async fn run(
+        mut self,
+        mut receiver: tokio::sync::mpsc::Receiver<RollingControlEnvelope>,
+        exit_fence: RollingActorExitFence,
+    ) {
+        // Keep this local ahead of receiver destruction, including unwind.
+        let _exit_fence = exit_fence;
         self.hooks.actor_run_started();
         loop {
             if self.retired {
@@ -13362,7 +13944,7 @@ impl RollingControlActor {
                     // plus the remaining producer blocks through it, retain
                     // precedence. Publishers released afterward are ordered
                     // behind the loss verdict.
-                    let (preceding_commands, preceding_producer, freed_flow_capacity, lost_at) = {
+                    let (mut preceding_commands, preceding_producer, freed_flow_capacity, lost_at) = {
                         let transition = Arc::clone(&self.producer_transition);
                         let mut transition = transition
                             .lock()
@@ -13374,11 +13956,11 @@ impl RollingControlActor {
                         // publish a child across observed executor loss.
                         self.executor_loss_cutoff_pending = true;
                         transition.install_authorization = None;
-                        let mut preceding_commands =
-                            Vec::with_capacity(ROLLING_ACTOR_MAILBOX_CAPACITY);
-                        while let Ok(command) = receiver.try_recv() {
-                            preceding_commands.push(command);
-                        }
+                        // Every publication completes under this transition
+                        // fence. Snapshot the FIFO prefix length without moving
+                        // its payloads into a second heap queue. There is only
+                        // one receiver; later publishers append behind it.
+                        let preceding_commands = receiver.len();
                         let producer_events = Arc::clone(&self.producer_events);
                         let mut ingress = producer_events
                             .state
@@ -13393,7 +13975,9 @@ impl RollingControlActor {
                             rolling_now(),
                         )
                     };
-                    for command in preceding_commands {
+                    while let Some(command) = rolling_ingress::next_before_cutoff(
+                        &mut receiver, &mut preceding_commands,
+                    ).await {
                         self.handle_command(command).await;
                     }
                     {
@@ -13427,20 +14011,133 @@ impl RollingControlActor {
 }
 
 impl RollingControlHandle {
+    pub(crate) fn reserve_context_payload(
+        &self,
+        bytes: Option<usize>,
+    ) -> Result<(Option<ActorPayloadAllocation>, ActorPayloadLifetime), ControlStateError> {
+        #[cfg(target_os = "linux")]
+        let allocation = self
+            .reply_budget
+            .as_ref()
+            .map(|budget| budget.reserve(bytes.ok_or(())?))
+            .transpose()
+            .map_err(|_| ControlStateError::Unavailable)?;
+        #[cfg(not(target_os = "linux"))]
+        let allocation = {
+            let _ = bytes;
+            None
+        };
+        Ok((allocation, self.payload_lifetime()))
+    }
+
+    pub(crate) fn payload_lifetime(&self) -> ActorPayloadLifetime {
+        ActorPayloadLifetime::from_original(&self.original_actor)
+    }
+
     /// Publish one command through the same bounded sequence as producer
     /// facts. Capacity is reserved before either synchronous fence is taken;
     /// after the transition fence is acquired there is no await or fallible
     /// mailbox operation before the sealed envelope is sent.
-    async fn enqueue_command(&self, command: RollingControlCommand) -> Result<(), ()> {
+    /// The mailbox permit and publication fence precede command-owned clones,
+    /// boxed requests and oneshot allocation. Awaiting callers may still own
+    /// their input DTOs; replies and trait-object future allocations remain a
+    /// separate, explicitly unknown lifetime/accounting boundary.
+    async fn request_command<R>(
+        &self,
+        build: impl FnOnce(tokio::sync::oneshot::Sender<R>) -> RollingControlCommand,
+    ) -> Result<tokio::sync::oneshot::Receiver<R>, ()> {
+        self.enqueue_command_factory(|| {
+            let (reply, response) = tokio::sync::oneshot::channel();
+            (build(reply), response)
+        })
+        .await
+    }
+
+    /// Private allocation connection to the already admitted selected copy
+    /// role. Legacy/VOD handles cannot manufacture a selected-copy partition.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reserve_selected_payload(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<ActorPayloadAllocation>, ControlStateError> {
+        self.reply_budget
+            .as_ref()
+            .map(|budget| budget.reserve(bytes))
+            .transpose()
+            .map_err(|_| ControlStateError::Unavailable)
+    }
+
+    /// The selected role's client-state high-water mark: every charge its
+    /// actor, inputs and replies actually filed, at their most simultaneous.
+    #[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+    pub(crate) fn selected_client_peak_bytes(&self) -> Option<usize> {
+        self.reply_budget
+            .as_ref()
+            .map(|budget| budget.client_peak_bytes())
+    }
+
+    async fn request_allocated_control<R>(
+        &self,
+        #[cfg(target_os = "linux")] payload_bytes: Option<usize>,
+        build: impl FnOnce(
+            tokio::sync::oneshot::Sender<R>,
+            Option<ActorPayloadAllocation>,
+        ) -> RollingControlCommand,
+    ) -> Result<tokio::sync::oneshot::Receiver<R>, ()> {
         let permit = self.sender.reserve().await.map_err(|_| ())?;
         let transition = self
             .producer_transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        let allocation = match self.reply_budget.as_ref() {
+            Some(budget) => Some(budget.reserve(payload_bytes.ok_or(())?)?),
+            None => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let allocation = None;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let command = build(reply, allocation);
         let envelope = self.producer_events.seal_command(command);
         permit.send(envelope);
         drop(transition);
-        Ok(())
+        Ok(response)
+    }
+
+    async fn request_command_before<R>(
+        &self,
+        build: impl FnOnce(tokio::sync::oneshot::Sender<R>) -> RollingControlCommand,
+        deadline: Instant,
+    ) -> Result<tokio::sync::oneshot::Receiver<R>, RollingCommandAdmissionError> {
+        self.enqueue_command_factory_before(
+            || {
+                let (reply, response) = tokio::sync::oneshot::channel();
+                (build(reply), response)
+            },
+            deadline,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn enqueue_command(&self, command: RollingControlCommand) -> Result<(), ()> {
+        self.enqueue_command_factory(|| (command, ())).await
+    }
+
+    async fn enqueue_command_factory<R>(
+        &self,
+        build: impl FnOnce() -> (RollingControlCommand, R),
+    ) -> Result<R, ()> {
+        let permit = self.sender.reserve().await.map_err(|_| ())?;
+        let transition = self
+            .producer_transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (command, result) = build();
+        let envelope = self.producer_events.seal_command(command);
+        permit.send(envelope);
+        drop(transition);
+        Ok(result)
     }
 
     /// Publish one command without allowing mailbox pressure or the
@@ -13448,11 +14145,11 @@ impl RollingControlHandle {
     /// deadline. Response commands carry the same deadline into actor dispatch;
     /// Terminal instead treats successful enqueue as the irreversible handoff
     /// and waits for settlement without a second deadline.
-    async fn enqueue_command_before(
+    async fn enqueue_command_factory_before<R>(
         &self,
-        command: RollingControlCommand,
+        build: impl FnOnce() -> (RollingControlCommand, R),
         deadline: Instant,
-    ) -> Result<(), RollingCommandAdmissionError> {
+    ) -> Result<R, RollingCommandAdmissionError> {
         if rolling_now() >= deadline {
             return Err(RollingCommandAdmissionError::Deadline);
         }
@@ -13473,10 +14170,16 @@ impl RollingControlHandle {
                         drop(transition);
                         return Err(RollingCommandAdmissionError::Deadline);
                     }
+                    let (command, result) = build();
+                    // Payload construction is synchronous but may consume the
+                    // remaining budget; never publish it after admission ends.
+                    if rolling_now() >= deadline {
+                        return Err(RollingCommandAdmissionError::Deadline);
+                    }
                     let envelope = self.producer_events.seal_command(command);
                     permit.send(envelope);
                     drop(transition);
-                    return Ok(());
+                    return Ok(result);
                 }
                 Err(std::sync::TryLockError::Poisoned(error)) => {
                     let transition = error.into_inner();
@@ -13484,10 +14187,16 @@ impl RollingControlHandle {
                         drop(transition);
                         return Err(RollingCommandAdmissionError::Deadline);
                     }
+                    let (command, result) = build();
+                    // Payload construction is synchronous but may consume the
+                    // remaining budget; never publish it after admission ends.
+                    if rolling_now() >= deadline {
+                        return Err(RollingCommandAdmissionError::Deadline);
+                    }
                     let envelope = self.producer_events.seal_command(command);
                     permit.send(envelope);
                     drop(transition);
-                    return Ok(());
+                    return Ok(result);
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     // The match temporary may contain a non-Send mutex
@@ -13518,6 +14227,8 @@ impl RollingControlHandle {
         initial_kind: &'static str,
         prepublication_transcode: bool,
         hooks: Arc<dyn RollingControlHooks>,
+        application: Option<rolling_lifetime::ActorApplication>,
+        #[cfg(target_os = "linux")] accounting: Option<RollingActorAccounting>,
     ) -> (Self, RollingSessionExecutorInbox, Arc<tokio::sync::Notify>) {
         let (sender, receiver) = tokio::sync::mpsc::channel(ROLLING_ACTOR_MAILBOX_CAPACITY);
         let retired = Arc::new(AtomicBool::new(false));
@@ -13560,9 +14271,34 @@ impl RollingControlHandle {
                 hooks: Arc::clone(&hooks),
             },
         );
-        let actor_task = tokio::spawn(actor.run(receiver));
+        let mut actor = actor;
+        let application = application.map(rolling_lifetime::ActorApplicationOwner::retain);
+        actor.application_owner = application.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        #[cfg(target_os = "linux")]
+        let reply_budget = accounting.map(|accounting| {
+            actor.control_allocation = Some(accounting.initial_state);
+            actor.reply_budget = Some(Arc::clone(&accounting.budget));
+            accounting.budget
+        });
+        let (start, registered) = tokio::sync::oneshot::channel();
+        let actor_task = tokio::spawn(rolling_lifetime::run_original_actor(
+            Some(registered),
+            Some(rolling_lifetime::OriginalRollingActorInput::new(
+                actor,
+                receiver,
+                application.clone(),
+            )),
+        ));
         hooks.actor_spawned(&actor_task);
-        drop(actor_task);
+        let original_actor = match application {
+            Some(application) => {
+                rolling_lifetime::OriginalRollingActorTask::registered_with_application(
+                    actor_task,
+                    Some(application),
+                )
+            }
+            None => rolling_lifetime::OriginalRollingActorTask::registered(actor_task),
+        };
         let handle = Self {
             sender,
             retired,
@@ -13571,7 +14307,12 @@ impl RollingControlHandle {
             flow_sync,
             producer_events,
             decision_transport,
+            original_actor,
+            #[cfg(target_os = "linux")]
+            reply_budget,
         };
+        // The original join handle is retained before the actor first polls.
+        let _ = start.send(Arc::downgrade(&handle.original_actor));
         (handle, executor_inbox, decision_notify)
     }
 
@@ -13583,8 +14324,14 @@ impl RollingControlHandle {
     }
 
     fn spawn_with_hooks(initial_kind: &'static str, hooks: Arc<dyn RollingControlHooks>) -> Self {
-        let (handle, executor_inbox, decision_notify) =
-            Self::spawn_unbound(initial_kind, false, hooks);
+        let (handle, executor_inbox, decision_notify) = Self::spawn_unbound(
+            initial_kind,
+            false,
+            hooks,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        );
         let _ = handle.decision_transport.executor_observation.register();
         let executor_task = handle.decision_transport.spawn_executor(
             Arc::downgrade(&handle.decision_transport),
@@ -13615,6 +14362,16 @@ impl RollingControlHandle {
         )
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn original_actor_join(&self) -> RollingControlActorJoin {
+        rolling_lifetime::OriginalRollingActorTask::select(&self.original_actor)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn original_actor_frame_bytes() -> Option<usize> {
+        rolling_lifetime::original_actor_frame_bytes()
+    }
+
     /// [`Self::spawn_prepublication_producer`] with the test hooks.
     #[cfg(test)]
     pub(crate) fn spawn_prepublication_producer_for_test(
@@ -13635,7 +14392,43 @@ impl RollingControlHandle {
         initial_kind: &'static str,
         hooks: Arc<dyn RollingControlHooks>,
     ) -> (Self, RollingProducerExecutorRegistration) {
-        let (handle, inbox, _decision_notify) = Self::spawn_unbound(initial_kind, true, hooks);
+        Self::spawn_prepublication_producer_with_application_owner(
+            initial_kind,
+            hooks,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_prepublication_producer_with_application(
+        initial_kind: &'static str,
+        application: rolling_lifetime::ActorApplication,
+        accounting: RollingActorAccounting,
+    ) -> (Self, RollingProducerExecutorRegistration) {
+        Self::spawn_prepublication_producer_with_application_owner(
+            initial_kind,
+            Arc::new(NoopRollingControlHooks),
+            Some(application),
+            Some(accounting),
+        )
+    }
+
+    fn spawn_prepublication_producer_with_application_owner(
+        initial_kind: &'static str,
+        hooks: Arc<dyn RollingControlHooks>,
+        application: Option<rolling_lifetime::ActorApplication>,
+        #[cfg(target_os = "linux")] accounting: Option<RollingActorAccounting>,
+    ) -> (Self, RollingProducerExecutorRegistration) {
+        let (handle, inbox, _decision_notify) = Self::spawn_unbound(
+            initial_kind,
+            true,
+            hooks,
+            application,
+            #[cfg(target_os = "linux")]
+            accounting,
+        );
         let registration = RollingProducerExecutorRegistration {
             transport: Arc::downgrade(&handle.decision_transport),
             terminal_projection: Arc::clone(&handle.decision_transport.terminal_projection),
@@ -13677,23 +14470,27 @@ impl RollingControlHandle {
             flow_sync: Arc::new(RollingFlowSync::new()),
             producer_events,
             decision_transport,
+            original_actor: rolling_lifetime::OriginalRollingActorTask::unavailable(),
+            #[cfg(target_os = "linux")]
+            reply_budget: None,
         }
     }
 
     #[cfg(test)]
     async fn renew(&self, kind: &'static str, source: RollingRenewalSource) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command(RollingControlCommand::Renew {
+        let response = match self
+            .request_command(|reply| RollingControlCommand::Renew {
                 kind,
                 source,
                 reply,
             })
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         response.await.unwrap_or(false)
     }
 
@@ -13835,8 +14632,8 @@ impl RollingControlHandle {
 
     #[cfg(test)]
     pub(crate) async fn begin_producer_attempt(&self) -> Result<u64, ProducerAttemptRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::BeginProducerAttempt { reply })
+        let response = self
+            .request_command(|reply| RollingControlCommand::BeginProducerAttempt { reply })
             .await
             .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
         response
@@ -13848,8 +14645,11 @@ impl RollingControlHandle {
         &self,
         policy: InitialProducerPolicy,
     ) -> Result<u64, ProducerAttemptRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::BeginInitialProducerAttempt { policy, reply })
+        let response = self
+            .request_command(|reply| RollingControlCommand::BeginInitialProducerAttempt {
+                policy,
+                reply,
+            })
             .await
             .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
         response
@@ -13867,14 +14667,16 @@ impl RollingControlHandle {
         presentation_contract_fingerprint: String,
         failure_fence: Arc<AtomicBool>,
     ) -> Result<(), ResponsePublicationRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::BindResponsePublicationContract {
-            presentation_contract_fingerprint,
-            failure_fence,
-            reply,
-        })
-        .await
-        .map_err(|_| ResponsePublicationRejection::ControlUnavailable)?;
+        let response = self
+            .request_command(
+                |reply| RollingControlCommand::BindResponsePublicationContract {
+                    presentation_contract_fingerprint,
+                    failure_fence,
+                    reply,
+                },
+            )
+            .await
+            .map_err(|_| ResponsePublicationRejection::ControlUnavailable)?;
         response
             .await
             .unwrap_or(Err(ResponsePublicationRejection::ControlUnavailable))
@@ -13886,18 +14688,21 @@ impl RollingControlHandle {
         handoff: Option<RollingFirstMediaPublicationHandoff>,
         deadline: Instant,
     ) -> Result<RollingResponseAuthorization, ResponsePublicationRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command_before(
-            RollingControlCommand::AuthorizeResponsePublication {
-                publication,
-                handoff,
+        if let Some(handoff) = handoff.as_ref() {
+            let _ = handoff.state.lifetime.set(self.payload_lifetime());
+        }
+        let response = self
+            .request_command_before(
+                |reply| RollingControlCommand::AuthorizeResponsePublication {
+                    publication,
+                    handoff,
+                    deadline,
+                    reply,
+                },
                 deadline,
-                reply,
-            },
-            deadline,
-        )
-        .await
-        .map_err(|_| ResponsePublicationRejection::ControlUnavailable)?;
+            )
+            .await
+            .map_err(|_| ResponsePublicationRejection::ControlUnavailable)?;
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response)
             .await
             .ok()
@@ -13910,14 +14715,14 @@ impl RollingControlHandle {
         decision_sequence: u64,
         recipe_fingerprint: &str,
     ) -> Result<u64, ProducerAttemptRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::AdmitProducerRetry {
-            decision_sequence,
-            recipe_fingerprint: recipe_fingerprint.to_owned(),
-            reply,
-        })
-        .await
-        .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
+        let response = self
+            .request_command(|reply| RollingControlCommand::AdmitProducerRetry {
+                decision_sequence,
+                recipe_fingerprint: recipe_fingerprint.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
         response
             .await
             .unwrap_or(Err(ProducerAttemptRejection::ControlUnavailable))
@@ -13928,14 +14733,14 @@ impl RollingControlHandle {
         decision_sequence: u64,
         installed_attempt: Option<u64>,
     ) -> Result<(), ProducerAttemptRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::DecisionApplied {
-            decision_sequence,
-            installed_attempt,
-            reply,
-        })
-        .await
-        .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
+        let response = self
+            .request_command(|reply| RollingControlCommand::DecisionApplied {
+                decision_sequence,
+                installed_attempt,
+                reply,
+            })
+            .await
+            .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
         response
             .await
             .unwrap_or(Err(ProducerAttemptRejection::ControlUnavailable))
@@ -13957,20 +14762,21 @@ impl RollingControlHandle {
         producer_attempt: u64,
         deadline: Instant,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command_before(
-                RollingControlCommand::SettleProducerFlowSignal {
+        let response = match self
+            .request_command_before(
+                |reply| RollingControlCommand::SettleProducerFlowSignal {
                     producer_attempt,
                     reply,
                 },
                 deadline,
             )
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response)
             .await
             .ok()
@@ -13991,10 +14797,9 @@ impl RollingControlHandle {
         desired_hold: bool,
         deadline: Instant,
     ) -> ProducerFlowIntentionOutcome {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command_before(
-                RollingControlCommand::ApplyProducerFlow {
+        let response = match self
+            .request_command_before(
+                |reply| RollingControlCommand::ApplyProducerFlow {
                     producer_attempt,
                     desired_hold,
                     reply,
@@ -14002,10 +14807,12 @@ impl RollingControlHandle {
                 deadline,
             )
             .await
-            .is_err()
         {
-            return ProducerFlowIntentionOutcome::Rejected;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return ProducerFlowIntentionOutcome::Rejected;
+            }
+        };
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response)
             .await
             .ok()
@@ -14018,17 +14825,17 @@ impl RollingControlHandle {
         evidence: RollingProducerCompletionEvidence,
         deadline: Instant,
     ) -> Result<RollingProducerCompletionDisposition, ProducerAttemptRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command_before(
-            RollingControlCommand::ClassifyProducerExit {
-                evidence,
+        let response = self
+            .request_command_before(
+                |reply| RollingControlCommand::ClassifyProducerExit {
+                    evidence,
+                    deadline,
+                    reply,
+                },
                 deadline,
-                reply,
-            },
-            deadline,
-        )
-        .await
-        .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
+            )
+            .await
+            .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response)
             .await
             .ok()
@@ -14045,18 +14852,18 @@ impl RollingControlHandle {
         classification: CopyProducerExitClassification,
         deadline: Instant,
     ) -> Result<(), ProducerAttemptRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command_before(
-            RollingControlCommand::ClassifyCopyProducerExit {
-                producer_attempt,
-                classification,
+        let response = self
+            .request_command_before(
+                |reply| RollingControlCommand::ClassifyCopyProducerExit {
+                    producer_attempt,
+                    classification,
+                    deadline,
+                    reply,
+                },
                 deadline,
-                reply,
-            },
-            deadline,
-        )
-        .await
-        .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
+            )
+            .await
+            .map_err(|_| ProducerAttemptRejection::ControlUnavailable)?;
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response)
             .await
             .ok()
@@ -14082,14 +14889,18 @@ impl RollingControlHandle {
         &self,
         decision: ProducerDecision,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command(RollingControlCommand::InstallProducerDecision { decision, reply })
+        let response = match self
+            .request_command(|reply| RollingControlCommand::InstallProducerDecision {
+                decision,
+                reply,
+            })
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         response.await.unwrap_or(false)
     }
 
@@ -14147,17 +14958,18 @@ impl RollingControlHandle {
         &self,
         producer_attempt: u64,
     ) -> Result<ProducerInstallAuthorization, ProducerAttemptRejection> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command(RollingControlCommand::AuthorizeProducerInstall {
+        let response = match self
+            .request_command(|reply| RollingControlCommand::AuthorizeProducerInstall {
                 producer_attempt,
                 reply,
             })
             .await
-            .is_err()
         {
-            return Err(ProducerAttemptRejection::ControlUnavailable);
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return Err(ProducerAttemptRejection::ControlUnavailable);
+            }
+        };
         response
             .await
             .unwrap_or(Err(ProducerAttemptRejection::ControlUnavailable))
@@ -14205,18 +15017,19 @@ impl RollingControlHandle {
         &self,
         observation: RollingPublicationObservation,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command(RollingControlCommand::ObservePublication {
+        let response = match self
+            .request_command(|reply| RollingControlCommand::ObservePublication {
                 observation,
                 deadline: None,
                 reply,
             })
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         response.await.unwrap_or(false)
     }
 
@@ -14230,10 +15043,9 @@ impl RollingControlHandle {
         observation: RollingPublicationObservation,
         deadline: Instant,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command_before(
-                RollingControlCommand::ObservePublication {
+        let response = match self
+            .request_command_before(
+                |reply| RollingControlCommand::ObservePublication {
                     observation,
                     deadline: Some(deadline),
                     reply,
@@ -14241,10 +15053,12 @@ impl RollingControlHandle {
                 deadline,
             )
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response)
             .await
             .ok()
@@ -14261,10 +15075,9 @@ impl RollingControlHandle {
         handoff: Option<RollingMediaCommitHandoff>,
         deadline: Instant,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command_before(
-                RollingControlCommand::CommitMedia {
+        let response = match self
+            .request_command_before(
+                |reply| RollingControlCommand::CommitMedia {
                     kind,
                     producer_attempt,
                     segment_index,
@@ -14276,10 +15089,12 @@ impl RollingControlHandle {
                 deadline,
             )
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response)
             .await
             .ok()
@@ -14293,10 +15108,9 @@ impl RollingControlHandle {
         kind: &'static str,
         deadline: Instant,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command_before(
-                RollingControlCommand::CommitGenerationMetadata {
+        let response = match self
+            .request_command_before(
+                |reply| RollingControlCommand::CommitGenerationMetadata {
                     presentation_contract_fingerprint: presentation_contract_fingerprint.to_owned(),
                     kind,
                     deadline,
@@ -14305,10 +15119,12 @@ impl RollingControlHandle {
                 deadline,
             )
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response)
             .await
             .ok()
@@ -14324,6 +15140,7 @@ impl RollingControlHandle {
         self.control_before(request, i64::MAX, None, None).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn control_before(
         &self,
         request: LocalControlRequest<'_>,
@@ -14331,32 +15148,110 @@ impl RollingControlHandle {
         terminal_admission: Option<Arc<dyn RollingTerminalAdmission>>,
         preparation_admission: Option<Arc<dyn PreparationSettlementAdmission>>,
     ) -> Result<RollingControlOutcome, ControlStateError> {
-        let request = OwnedLocalControlRequest {
-            generation: request.generation.to_owned(),
-            owner_epoch: request.owner_epoch,
-            client_instance_id: request.client_instance_id.to_owned(),
-            sequence: request.sequence,
-            snapshot: request.snapshot,
-            prepared_successor: request.prepared_successor,
-        };
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::Control {
-            request: Box::new(request),
+        self.control_before_with_consumer(
+            request,
             deadline_unix_ms,
             terminal_admission,
             preparation_admission,
-            reply,
+            None,
+        )
+        .await
+    }
+
+    /// Only a selected rolling owner pays this probe. The original client
+    /// partition and mailbox permit precede every snapshot/Box/oneshot clone.
+    /// The result grants no adoption authority; real Control recomputes it.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn preparation_requirement_before(
+        &self,
+        generation: &str,
+        owner_epoch: u64,
+        request: &ControlRequestV1,
+        deadline_unix_ms: i64,
+    ) -> Result<Option<PreparationRequirement>, ControlStateError> {
+        if self.reply_budget.is_none() {
+            return Ok(None);
+        }
+        let remaining =
+            inherited_exchange_budget(deadline_unix_ms, crate::media_sessions::unix_ms())
+                .ok_or(ControlStateError::Unavailable)?;
+        tokio::time::timeout(remaining, async {
+            let response = self
+                .request_allocated_control(
+                    OwnedLocalControlRequest::projected_wire_bytes(generation, request),
+                    |reply, allocation| RollingControlCommand::PreparationRequirement {
+                        request: Box::new(OwnedLocalControlRequest {
+                            generation: generation.to_owned(),
+                            owner_epoch,
+                            client_instance_id: request.client_instance_id.clone(),
+                            sequence: request.sequence,
+                            snapshot: PlaybackDemandSnapshot::from(request),
+                            prepared_successor: PreparedSuccessorObservation::Inactive,
+                            consumer_metadata_bytes: Some(0),
+                            _allocation: allocation,
+                        }),
+                        deadline_unix_ms,
+                        reply,
+                    },
+                )
+                .await
+                .map_err(|_| ControlStateError::Unavailable)?;
+            response
+                .await
+                .map_err(|_| ControlStateError::Unavailable)?
+                .map(Some)
         })
         .await
-        .map_err(|_| ControlStateError::Unavailable)?;
+        .map_err(|_| ControlStateError::Unavailable)?
+    }
+
+    pub(crate) async fn control_before_with_consumer(
+        &self,
+        request: LocalControlRequest<'_>,
+        deadline_unix_ms: i64,
+        terminal_admission: Option<Arc<dyn RollingTerminalAdmission>>,
+        preparation_admission: Option<Arc<dyn PreparationSettlementAdmission>>,
+        consumer_metadata_bytes: Option<usize>,
+    ) -> Result<RollingControlOutcome, ControlStateError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = consumer_metadata_bytes;
+        let response = self
+            .request_allocated_control(
+                #[cfg(target_os = "linux")]
+                OwnedLocalControlRequest::projected_borrowed_bytes(&request),
+                |reply, allocation| RollingControlCommand::Control {
+                    request: Box::new(OwnedLocalControlRequest {
+                        generation: request.generation.to_owned(),
+                        owner_epoch: request.owner_epoch,
+                        client_instance_id: request.client_instance_id.to_owned(),
+                        sequence: request.sequence,
+                        snapshot: request.snapshot,
+                        prepared_successor: request.prepared_successor,
+                        #[cfg(target_os = "linux")]
+                        consumer_metadata_bytes,
+                        _allocation: allocation,
+                    }),
+                    deadline_unix_ms,
+                    terminal_admission,
+                    preparation_admission,
+                    reply,
+                },
+            )
+            .await
+            .map_err(|_| ControlStateError::Unavailable)?;
         response.await.map_err(|_| ControlStateError::Unavailable)?
     }
 
     /// The durable desired row now names this ask.
     pub(crate) async fn record_desired_persisted(&self, digest: &str) {
         let _ = self
-            .enqueue_command(RollingControlCommand::RecordDesiredPersisted {
-                digest: digest.to_owned(),
+            .enqueue_command_factory(|| {
+                (
+                    RollingControlCommand::RecordDesiredPersisted {
+                        digest: digest.to_owned(),
+                    },
+                    (),
+                )
             })
             .await;
     }
@@ -14391,9 +15286,8 @@ impl RollingControlHandle {
         expected_owner_epoch: i64,
         desired_digest: Option<String>,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command(RollingControlCommand::StagePreparation {
+        let response = match self
+            .request_command(|reply| RollingControlCommand::StagePreparation {
                 staged_incarnation_id,
                 predecessor_incarnation_id,
                 deadline_ms,
@@ -14402,10 +15296,12 @@ impl RollingControlHandle {
                 reply,
             })
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         response.await.unwrap_or(false)
     }
 
@@ -14423,18 +15319,19 @@ impl RollingControlHandle {
         staged_incarnation_id: &str,
         expected_owner_epoch: i64,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command(RollingControlCommand::MayCommitPreparation {
+        let response = match self
+            .request_command(|reply| RollingControlCommand::MayCommitPreparation {
                 staged_incarnation_id: staged_incarnation_id.to_owned(),
                 expected_owner_epoch,
                 reply,
             })
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         response.await.unwrap_or(false)
     }
 
@@ -14443,18 +15340,19 @@ impl RollingControlHandle {
         staged_incarnation_id: &str,
         expected_owner_epoch: i64,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command(RollingControlCommand::BeginAbortPreparation {
+        let response = match self
+            .request_command(|reply| RollingControlCommand::BeginAbortPreparation {
                 staged_incarnation_id: staged_incarnation_id.to_owned(),
                 expected_owner_epoch,
                 reply,
             })
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         response.await.unwrap_or(false)
     }
 
@@ -14463,18 +15361,19 @@ impl RollingControlHandle {
         staged_incarnation_id: &str,
         expected_owner_epoch: i64,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command(RollingControlCommand::RejectPreparationCommit {
+        let response = match self
+            .request_command(|reply| RollingControlCommand::RejectPreparationCommit {
                 staged_incarnation_id: staged_incarnation_id.to_owned(),
                 expected_owner_epoch,
                 reply,
             })
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         response.await.unwrap_or(false)
     }
 
@@ -14484,18 +15383,19 @@ impl RollingControlHandle {
         staged_incarnation_id: &str,
         now_unix_ms: i64,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command(RollingControlCommand::ReservePreparationCommit {
+        let response = match self
+            .request_command(|reply| RollingControlCommand::ReservePreparationCommit {
                 staged_incarnation_id: staged_incarnation_id.to_owned(),
                 now_unix_ms,
                 reply,
             })
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         response.await.unwrap_or(false)
     }
 
@@ -14520,33 +15420,34 @@ impl RollingControlHandle {
         committed: bool,
         expected_owner_epoch: i64,
     ) -> bool {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        if self
-            .enqueue_command(RollingControlCommand::SettlePreparation {
+        let response = match self
+            .request_command(|reply| RollingControlCommand::SettlePreparation {
                 staged_incarnation_id: staged_incarnation_id.to_owned(),
                 committed,
                 expected_owner_epoch,
                 reply,
             })
             .await
-            .is_err()
         {
-            return false;
-        }
+            Ok(response) => response,
+            Err(_) => {
+                return false;
+            }
+        };
         response.await.unwrap_or(false)
     }
 
     pub(crate) async fn snapshot(&self) -> Option<RollingLeaseSnapshot> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::Snapshot { reply })
+        let response = self
+            .request_command(|reply| RollingControlCommand::Snapshot { reply })
             .await
             .ok()?;
         response.await.ok()
     }
 
     pub(crate) async fn claim_expiry(&self) -> Result<RollingExpiryClaim, ControlStateError> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::ClaimExpiry { reply })
+        let response = self
+            .request_command(|reply| RollingControlCommand::ClaimExpiry { reply })
             .await
             .map_err(|_| ControlStateError::Unavailable)?;
         response.await.map_err(|_| ControlStateError::Unavailable)
@@ -14556,8 +15457,8 @@ impl RollingControlHandle {
         &self,
         cause: RollingTerminalCause,
     ) -> Result<RollingTerminalOutcome, ControlStateError> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::Terminal { cause, reply })
+        let response = self
+            .request_command(|reply| RollingControlCommand::Terminal { cause, reply })
             .await
             .map_err(|_| ControlStateError::Unavailable)?;
         response.await.map_err(|_| ControlStateError::Unavailable)
@@ -14572,8 +15473,11 @@ impl RollingControlHandle {
         cause: RollingTerminalCause,
         deadline: Instant,
     ) -> Result<RollingTerminalOutcome, RollingTerminalRequestError> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command_before(RollingControlCommand::Terminal { cause, reply }, deadline)
+        let response = self
+            .request_command_before(
+                |reply| RollingControlCommand::Terminal { cause, reply },
+                deadline,
+            )
             .await
             .map_err(|error| match error {
                 RollingCommandAdmissionError::Deadline => {
@@ -14854,6 +15758,7 @@ impl RollingControlHandle {
         fetched_end_ms: Arc<AtomicI64>,
     ) -> RollingMediaCommitHandoff {
         RollingMediaCommitHandoff {
+            _lifetime: self.payload_lifetime(),
             producer_attempt,
             segment_index,
             segment_end_ms,
@@ -14882,8 +15787,8 @@ impl RollingControlHandle {
 
     #[cfg(test)]
     pub(crate) async fn set_renewal_for_test(&self, at: Instant, kind: &'static str) {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::SetRenewalForTest { at, kind, reply })
+        let response = self
+            .request_command(|reply| RollingControlCommand::SetRenewalForTest { at, kind, reply })
             .await
             .expect("rolling actor available");
         response.await.expect("rolling actor reply");
@@ -14891,8 +15796,8 @@ impl RollingControlHandle {
 
     #[cfg(test)]
     pub(crate) async fn mark_startup_presented_for_test(&self) {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.enqueue_command(RollingControlCommand::MarkStartupPresented { reply })
+        let response = self
+            .request_command(|reply| RollingControlCommand::MarkStartupPresented { reply })
             .await
             .expect("rolling actor available");
         response.await.expect("rolling actor reply");

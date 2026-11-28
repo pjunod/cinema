@@ -336,10 +336,12 @@ pub(crate) async fn publish_title_with_tools_for_control(
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
-    let admission = transcode
-        .admit_dv_title(false)
-        .await
-        .ok_or("title probe admission unavailable")?;
+    let admission = Arc::new(
+        transcode
+            .admit_dv_title(false)
+            .await
+            .ok_or("title probe admission unavailable")?,
+    );
     let scanner = tools.title_scanner_digest();
     let source = crate::fragment_index_cluster::open_source_playback_fence(file, None).await?;
     let mut demand = store

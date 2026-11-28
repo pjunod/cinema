@@ -1916,8 +1916,8 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
         let original = store
             .get_file_probe_json(file.id)
             .await
-            .expect("read source probe")
-            .expect("source probe exists");
+            .expect("read the existing file probe")
+            .expect("the file has its original probe");
         let mut stale = request(1_004);
         stale.request = q::FelRecipeRequest::new(
             recipe.backend_identity.clone(),
@@ -1959,8 +1959,8 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
         let queued = store
             .background_job(&id)
             .await
-            .expect("read background job")
-            .expect("background job exists");
+            .expect("read the requeued title job")
+            .expect("the original title job remains queued");
         assert_eq!(queued.state, JobState::Queued);
         let wrong_node = store
             .claim_job(ClaimJob {

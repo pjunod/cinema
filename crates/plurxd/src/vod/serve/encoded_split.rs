@@ -5,7 +5,6 @@ use plurx_core::transcode::split_master::{
 };
 use plurx_core::transcode::{OutputGrade, VodCopyLayout, VodSoundtrackIdentity};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 
 // An encoded segment is already bounded by the VOD segment plan. Bound the
 // additional scratch opened for its children, including tracked init buffers.
@@ -65,6 +64,9 @@ struct ProjectedFiles {
 }
 
 struct ProjectedObject {
+    #[cfg(target_os = "linux")]
+    file: std::fs::File,
+    #[cfg(not(target_os = "linux"))]
     file: tempfile::TempPath,
     etag: String,
     len: u64,
@@ -73,10 +75,15 @@ struct ProjectedObject {
 impl ProjectedObject {
     fn write(directory: &std::path::Path, bytes: &[u8]) -> Result<Self, VodError> {
         use std::io::Write;
+        #[cfg(target_os = "linux")]
+        let mut file = tempfile::tempfile_in(directory).map_err(projection_io)?;
+        #[cfg(not(target_os = "linux"))]
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(projection_io)?;
         file.write_all(bytes).map_err(projection_io)?;
+        #[cfg(not(target_os = "linux"))]
+        let file = file.into_temp_path();
         Ok(Self {
-            file: file.into_temp_path(),
+            file,
             etag: hex::encode(Sha256::digest(bytes)),
             len: bytes.len() as u64,
         })
@@ -88,10 +95,20 @@ impl ProjectedObject {
         observed_media_duration_ms: Option<u32>,
         scratch: Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<SegmentReady, VodError> {
+        #[cfg(target_os = "linux")]
+        let path = {
+            use std::os::fd::AsRawFd;
+            // Reopen the pinned anonymous file with an independent cursor
+            // for this response. Duplicating the fd shares its seek offset.
+            format!("/proc/self/fd/{}", self.file.as_raw_fd())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let path = &self.file;
         Ok(SegmentReady {
-            file: tokio::fs::File::open(&self.file)
+            file: tokio::fs::File::open(path)
                 .await
-                .map_err(projection_io)?,
+                .map_err(projection_io)?
+                .into(),
             len: self.len,
             etag: self.etag.clone(),
             observed_media_duration_ms,
@@ -111,17 +128,26 @@ fn invalid(reason: impl Into<String>) -> VodError {
     VodError::ProducerFailed(reason.into())
 }
 
-async fn read_projection_input(ready: SegmentReady, limit: u64) -> Result<Vec<u8>, VodError> {
+fn projection_busy() -> VodError {
+    VodError::CapacityUnavailable {
+        reason: "encoded split projection capacity is occupied".into(),
+        retry_after: PENDING_RETRY_AFTER,
+    }
+}
+
+async fn read_projection_input(
+    mut ready: SegmentReady,
+    limit: u64,
+    deadline: Instant,
+) -> Result<ReadyBytes, VodError> {
     if ready.len == 0 || ready.len > limit {
         return Err(invalid(
             "encoded split object exceeds its projection budget",
         ));
     }
-    let mut bytes = Vec::with_capacity(ready.len as usize);
-    ready
+    let bytes = ready
         .file
-        .take(ready.len + 1)
-        .read_to_end(&mut bytes)
+        .read_all_bounded(limit, deadline)
         .await
         .map_err(projection_io)?;
     if bytes.len() as u64 != ready.len {
@@ -374,11 +400,12 @@ impl EncodedVodProjection {
 
     async fn project_segment(
         &self,
-        rendition: &Rendition,
+        scratch_root: &Path,
         index: u32,
         source: SegmentReady,
         audio: bool,
         custody: Option<&crate::transcode::source_actor::resource::SourceResourceReadCustody>,
+        deadline: Instant,
     ) -> Result<SegmentReady, VodError> {
         let mut recent = self.recent.lock().await;
         let delivery = Arc::clone(&source.delivery);
@@ -390,24 +417,20 @@ impl EncodedVodProjection {
             // A replaced window no longer occupies this session's scratch.
             // Its open HTTP readers retain their own allowance.
             recent.take();
-            let busy = || VodError::CapacityUnavailable {
-                reason: "encoded split projection capacity is occupied".into(),
-                retry_after: PENDING_RETRY_AFTER,
-            };
             let worker = Arc::clone(&PROJECTION_WORKERS)
                 .try_acquire_owned()
-                .map_err(|_| busy())?;
+                .map_err(|_| projection_busy())?;
             let output_limit = source
                 .len
                 .checked_mul(2)
                 .filter(|_| source.len <= MAX_WINDOW_BYTES)
                 .ok_or_else(|| invalid("encoded window exceeds its projection budget"))?;
-            let mib = u32::try_from(output_limit.div_ceil(MIB)).map_err(|_| busy())?;
-            let scratch = reserve_projection_scratch(mib).ok_or_else(busy)?;
+            let mib = u32::try_from(output_limit.div_ceil(MIB)).map_err(|_| projection_busy())?;
+            let scratch = reserve_projection_scratch(mib).ok_or_else(projection_busy)?;
             let etag = source.etag.clone();
-            let bytes = read_projection_input(source, MAX_WINDOW_BYTES).await?;
+            let bytes = read_projection_input(source, MAX_WINDOW_BYTES, deadline).await?;
             let projector = Arc::clone(&self.projector);
-            let directory = rendition.dir.path().to_owned();
+            let directory = scratch_root.to_owned();
             let peak_bps = self.peak_bps;
             let custody = custody.cloned();
             let projected = tokio::task::spawn_blocking(move || {
@@ -448,6 +471,16 @@ impl EncodedVodProjection {
 }
 
 impl VodServe {
+    fn encoded_projection_root<'a>(&'a self, rendition: &'a Rendition) -> &'a Path {
+        if cfg!(target_os = "linux") {
+            // The projection has its own bounded scratch grant. Leave the
+            // finite producer directory exclusively to its original collector.
+            &self.shared.base
+        } else {
+            rendition.dir.path()
+        }
+    }
+
     async fn encoded_split_input(
         &self,
         session_id: &str,
@@ -533,7 +566,7 @@ impl VodServe {
             let ready = self
                 .encoded_split_input(&start.session_id, &found, &owner, None, budget, None)
                 .await?;
-            let bytes = read_projection_input(ready, MAX_INIT_BYTES).await?;
+            let bytes = read_projection_input(ready, MAX_INIT_BYTES, deadline).await?;
             let init_id = hex::encode(Sha256::digest(&bytes));
             let exact_init = if let Some(artifact) = owner.retained_output.as_ref() {
                 artifact.observation.served_init == init_id
@@ -566,7 +599,14 @@ impl VodServe {
             let projection =
                 EncodedVodProjection::new(&found.rendition, init, recipe.encoding.is_none())?;
             projection
-                .project_segment(&found.rendition, entry, first, false, None)
+                .project_segment(
+                    self.encoded_projection_root(&found.rendition),
+                    entry,
+                    first,
+                    false,
+                    None,
+                    deadline,
+                )
                 .await?;
             Ok::<_, VodError>(projection)
         };
@@ -744,21 +784,23 @@ impl VodServe {
                 if request.object.strip_suffix(".mp4") != Some(init_id) {
                     return Ok(None);
                 }
-                let file =
-                    tempfile::tempfile_in(found.rendition.dir.path()).map_err(projection_io)?;
+                let init_mib = (init.bytes.len() as u64).div_ceil(MIB) as u32;
+                let scratch = reserve_projection_scratch(init_mib).ok_or_else(projection_busy)?;
+                let directory = self.encoded_projection_root(&found.rendition);
+                let file = tempfile::tempfile_in(directory).map_err(projection_io)?;
                 let mut file = tokio::fs::File::from_std(file);
                 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
                 file.write_all(&init.bytes).await.map_err(projection_io)?;
                 file.rewind().await.map_err(projection_io)?;
                 return Ok(Some(SegmentReady {
-                    file,
+                    file: file.into(),
                     len: init.bytes.len() as u64,
                     etag: init_id.to_owned(),
                     observed_media_duration_ms: None,
                     delivery: found.delivery,
                     retained_lease: None,
                     cache_pin: None,
-                    projection_scratch: None,
+                    projection_scratch: Some(Arc::new(scratch)),
                 }));
             }
             let Some(index) = request
@@ -779,11 +821,12 @@ impl VodServe {
                 .await?;
             let ready = projection
                 .project_segment(
-                    &found.rendition,
+                    self.encoded_projection_root(&found.rendition),
                     index,
                     source,
                     request.role == "audio",
                     custody,
+                    deadline,
                 )
                 .await?;
             if self.source_changed(&found.rendition) {
@@ -806,4 +849,40 @@ impl VodServe {
         };
         Some(VodPublication { result, owner })
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn projected_window_keeps_independent_readers_without_a_directory_entry() {
+    let scratch = crate::test_tempdir().expect("projection fixture directory");
+    let object =
+        ProjectedObject::write(scratch.path(), b"projected bytes").expect("write projection");
+    assert!(std::fs::read_dir(scratch.path())
+        .expect("list fixture directory")
+        .next()
+        .is_none());
+    let allowance = Arc::new(reserve_projection_scratch(1).expect("fixture allowance"));
+    let delivery = Arc::new(crate::meter::Meter::for_method("transcode"));
+    let mut left = object
+        .open(Arc::clone(&delivery), None, Arc::clone(&allowance))
+        .await
+        .expect("open left");
+    let mut right = object
+        .open(delivery, None, allowance)
+        .await
+        .expect("open right");
+    drop(object);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let left = left
+        .file
+        .read_all_bounded(left.len, deadline)
+        .await
+        .expect("read left");
+    let right = right
+        .file
+        .read_all_bounded(right.len, deadline)
+        .await
+        .expect("read right");
+    assert_eq!(left.as_ref(), b"projected bytes");
+    assert_eq!(right.as_ref(), b"projected bytes");
 }

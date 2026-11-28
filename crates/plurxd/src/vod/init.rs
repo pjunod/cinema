@@ -124,8 +124,8 @@ async fn probe_init_head(
         .map_err(HeadRegenerationError::Failed)?;
     #[cfg(unix)]
     let descriptors = crate::producer_spawn::Descriptors::from_files(
-        Some(&source.handle),
-        audio_source.as_ref().map(|audio| &audio.handle),
+        Some(source.handle.as_ref()),
+        audio_source.as_ref().map(|audio| audio.handle.as_ref()),
         recipe
             .encoding
             .as_ref()
@@ -374,7 +374,13 @@ struct StoredIdentity {
 
 pub(super) async fn load_identity(path: &Path) -> Option<InitIdentity> {
     let bytes = tokio::fs::read(path).await.ok()?;
-    let stored: StoredIdentity = serde_json::from_slice(&bytes).ok()?;
+    decode_identity(&bytes)
+}
+
+/// Parse an already owned, bounded metadata payload. Finite recovery obtains
+/// these bytes through its counted retained reader, never a pathname reopen.
+pub(super) fn decode_identity(bytes: &[u8]) -> Option<InitIdentity> {
+    let stored: StoredIdentity = serde_json::from_slice(bytes).ok()?;
     Some(InitIdentity {
         muxer_init: stored.muxer_init,
         served_init: stored.served_init,
@@ -386,13 +392,14 @@ pub(super) async fn load_identity(path: &Path) -> Option<InitIdentity> {
 /// absent or complete, never partial.
 #[cfg(test)]
 pub(super) async fn store_identity(path: &Path, identity: &InitIdentity) -> io::Result<()> {
-    store_identity_observed(path, identity, None, None).await
+    store_identity_observed(path, identity, None, None, None).await
 }
 
 pub(super) async fn store_identity_observed(
     path: &Path,
     identity: &InitIdentity,
     allowance: Option<&Arc<super::copy_preparation::PreparationAllowance>>,
+    directory: Option<&RenditionDir>,
     resume_work: Option<&super::resume_preparation::ResumePreparation>,
 ) -> io::Result<()> {
     let stored = StoredIdentity {
@@ -405,6 +412,14 @@ pub(super) async fn store_identity_observed(
     if resume_work.is_some_and(|work| !work.charge(bytes.len() as u64)) {
         return Err(io::ErrorKind::OutOfMemory.into());
     }
+    #[cfg(unix)]
+    if let Some(directory) = directory.filter(|d| d.is_finite()) {
+        return directory
+            .write_finite_metadata("identity.json", bytes)
+            .await;
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
     let pending = allowance
         .map(|allowance| {
             allowance

@@ -107,6 +107,9 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # requested lane (docs/ci/REQUESTED-LANE.md): job conditions now key on
 # `lane_requested` and the merge train's named-test path is gone; every
 # compile and test command, image and resource bound is unchanged.
+# rust_units.py re-reviewed: a shard now gives its tests a temp directory on
+# the checkout's filesystem instead of the container overlay, which resource
+# custody refuses; the nextest commands, filters and bounds are unchanged.
 # main-fast-lane.yml re-reviewed for the TV navigation evidence retention
 # (90 -> 14 days on its upload step); no compile or test step changes.
 # main-fast-lane.yml re-reviewed for worker_control_proof moving into the
@@ -117,11 +120,14 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # [[dynamic]] declaration for media_identity_reads_go_through_media_io's
 # source walk; no shard, recipe or existing declaration changes.
 HARNESS = {'.config/nextest.toml': 'b68e6d071b1e441727237de221cb60ac32e78f0ddff3d9636d9004f1e8d38c81',
- '.github/workflows/main-fast-lane.yml': '1d145bca0a46ba2d1173ccb4f274fdb7cfcf6e55fa322ecbb4c0251e84020b3f',
- '.github/workflows/rust-units.yml': '9bac3e8aebfe7fc16025588bef9283799f3c396a68c318f4efcf559422488548',
+ '.github/workflows/main-fast-lane.yml': 'f3ad5b0f01d460c85a50fa827d4e3e9a10b931399b2d10aa86bdffeee8e6f727',
+# rust-units.yml re-reviewed for PLURX_BOUND_FFPROBE on the shard and merge-base
+# test steps. Both workflows retain current-main authority and public-mirror
+# gates, with the same pinned images, containers and test commands.
+ '.github/workflows/rust-units.yml': '82b1eb3257bf0bb8c676f578b1420b49a7dedd9e8c29355b498e6e69d5147a70',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
- 'validation/rust_units.py': 'ddab14543f580d1f5ed5005c438d705f78fba156d62d1fd5b71bed9792422294'}
+ 'validation/rust_units.py': '3f057e214dcb97ce231c02f3e14b5d8b69b93865d60074e80d3598281b68ce94'}
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

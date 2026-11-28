@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::background_jobs_copy_output::PUBLISH_COPY_OUTPUT_SQL;
 pub use super::background_jobs_copy_output::{
-    CopyOutputJobOutput, PublishCopyOutputJob, PublishEncodedOutputJob,
+    CopyOutputJobOutput, EncodedOutputPublicationRecord, PublishCopyOutputJob,
+    PublishEncodedOutputJob,
 };
 pub use super::background_jobs_delivery::{
     hydration_identity, DeliveryIntent, JobWaiter, WaiterCursor, WaiterPage, WaiterQuery,
@@ -2517,6 +2518,17 @@ pub struct JobToken {
 }
 
 impl JobToken {
+    /// A renewal may advance the revision and lease expiry while retaining
+    /// the original durable claim. This compares only that claim identity;
+    /// it is a negative binding check, not evidence of a live native owner.
+    pub fn same_claim_as(&self, other: &Self) -> bool {
+        self.job_id == other.job_id
+            && self.node_id == other.node_id
+            && self.boot_id == other.boot_id
+            && self.claim_id == other.claim_id
+            && self.fence == other.fence
+    }
+
     pub fn validate(&self) -> Result<(), StoreError> {
         if uuid::Uuid::parse_str(&self.job_id).is_err()
             || !identifier(&self.node_id)
@@ -2530,6 +2542,39 @@ impl JobToken {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn renewed_background_token_keeps_only_its_original_claim_identity() {
+    let original = JobToken {
+        job_id: uuid::Uuid::new_v4().to_string(),
+        node_id: "media1".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        fence: 7,
+        revision: 3,
+        lease_expires_ms: 1_000,
+    };
+    let mut renewed = original.clone();
+    renewed.revision += 1;
+    renewed.lease_expires_ms += 1_000;
+    assert!(renewed.same_claim_as(&original));
+    let mut foreign = renewed.clone();
+    foreign.job_id = uuid::Uuid::new_v4().to_string();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed.clone();
+    foreign.node_id = "media2".into();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed.clone();
+    foreign.boot_id = uuid::Uuid::new_v4().to_string();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed.clone();
+    foreign.claim_id = uuid::Uuid::new_v4().to_string();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed;
+    foreign.fence += 1;
+    assert!(!foreign.same_claim_as(&original));
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3554,6 +3599,13 @@ pub trait BackgroundJobStore: Send + Sync {
     ) -> Result<EnqueueOutcome, StoreError>;
     /// Authoritative single-job lookup for ownership-sensitive cleanup.
     async fn background_job(&self, id: &str) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Original immutable publication command for this exact claim ID.
+    /// A caller must compare its full request and positive result to the
+    /// retained artifact; the command grants no physical custody.
+    async fn encoded_output_publication(
+        &self,
+        claim_id: &str,
+    ) -> Result<Option<EncodedOutputPublicationRecord>, StoreError>;
     async fn background_staging_jobs(&self, node_id: &str) -> Result<Vec<String>, StoreError>;
     async fn enqueue_job(&self, request: EnqueueJob) -> Result<EnqueueOutcome, StoreError>;
     /// A fresh administrator interest, never resurrection of old consumers.
@@ -3626,6 +3678,13 @@ pub trait BackgroundJobStore: Send + Sync {
         file_id: i64,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    async fn placement_source_pressure(
+        &self,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        now_ms: i64,
+    ) -> Result<super::background_jobs_resources::SourcePlacementPressure, StoreError>;
     async fn list_foreground_source_owners(
         &self,
         node_id: &str,
@@ -4951,6 +5010,22 @@ LIMIT 1
         rows.first().map(|row| decode(row)).transpose()
     }
 
+    async fn encoded_output_publication(
+        &self,
+        claim_id: &str,
+    ) -> Result<Option<EncodedOutputPublicationRecord>, StoreError> {
+        if uuid::Uuid::parse_str(claim_id).is_err() {
+            return Err(invalid("invalid encoded publication claim id"));
+        }
+        let rows = self.queue_sql(
+            // The command row itself is transient (its trigger deletes it);
+            // the encoded publication record keeps the first positive one.
+            "SELECT json_object('request', json(request_json), 'result', json(result_json)) AS result_json FROM encoded_output_publications WHERE claim_id = json_extract($1, '$.claim_id')".into(),
+            encode(&serde_json::json!({"claim_id": claim_id}))?, false, true,
+        ).await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+
     async fn background_staging_jobs(&self, node_id: &str) -> Result<Vec<String>, StoreError> {
         if !identifier(node_id) {
             return Err(invalid("invalid background staging node"));
@@ -5993,6 +6068,22 @@ LIMIT 1
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::background_jobs_resources::foreground_pressure(self, file_id, now_ms).await
+    }
+    async fn placement_source_pressure(
+        &self,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        now_ms: i64,
+    ) -> Result<super::background_jobs_resources::SourcePlacementPressure, StoreError> {
+        super::background_jobs_resources::placement_source_pressure(
+            self,
+            file_id,
+            source_size,
+            source_mtime,
+            now_ms,
+        )
+        .await
     }
     async fn list_foreground_source_owners(
         &self,

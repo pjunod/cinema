@@ -166,6 +166,14 @@ pub fn no_source_tuner_spawn<T>(schemes: &'static [&'static str], spawn: impl Fn
     )
 }
 
+/// Keep the same pinned command manifest in scope through an awaited graph launch.
+pub async fn with_async_descriptors<T>(
+    manifest: Arc<DescriptorManifest>,
+    launch: impl Future<Output = T>,
+) -> T {
+    MANIFEST.scope(manifest, launch).await
+}
+
 /// Called by the single descriptor builder around only its final launcher.
 /// Detached tasks inherit neither declaration nor manifest.
 pub fn with_descriptors<T>(manifest: Arc<DescriptorManifest>, spawn: impl FnOnce() -> T) -> T {

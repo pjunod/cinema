@@ -4,10 +4,7 @@ use super::*;
 use crate::http::sharing_direct_wire::{DecodedSourceDirectStart, DirectMethod};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use serde_json::json;
-use std::{
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use super::super::{
     real_source_start_fixture_with, tests::actual_resource_request, RealSourceStartFixture,
@@ -401,7 +398,7 @@ async fn parked_body(
         .expect("direct headers");
     assert_eq!(response.status(), StatusCode::OK);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !gate.entered.load(Ordering::SeqCst) {
+        while !gate.entered() {
             tokio::task::yield_now().await;
         }
     })
@@ -475,7 +472,7 @@ async fn sharing_source_direct_read_join_before_end_receipt() {
         !ending.is_finished(),
         "dropping the response cannot release a live read job"
     );
-    assert!(!gate.complete.load(Ordering::SeqCst));
+    assert!(!gate.complete());
     gate.release();
     let receipt = tokio::time::timeout(Duration::from_secs(15), ending)
         .await
@@ -485,8 +482,8 @@ async fn sharing_source_direct_read_join_before_end_receipt() {
     assert_eq!(receipt["state"], "settled");
     assert_eq!(receipt["settled"], true);
     assert_eq!(receipt["session_id"], session.known["session_id"]);
-    assert!(gate.complete.load(Ordering::SeqCst));
-    assert!(gate.file_closed.load(Ordering::SeqCst));
+    assert!(gate.complete());
+    assert!(gate.file_closed());
     peer.stop().await;
     fixture.shutdown().await;
 }
@@ -571,6 +568,243 @@ async fn sharing_source_direct_symlink_or_resized_file_refuses() {
     recipe["session"]["playback_id"] = json!("direct-after-resize");
     let (status, _) = status_code(direct_start(&fixture, &recipe).await).await;
     assert_ne!(status, StatusCode::OK);
+    peer.stop().await;
+    fixture.shutdown().await;
+}
+
+/// Native/SQL End precedes original typed ticket settlement. Cached reply
+/// cache compacts to a genuine terminal observation, while an escaped actual
+/// actor retains its full application charge until final payload destruction.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_original_restart_admission_moves_to_retained_ticket() {
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
+    let session = started(&fixture).await;
+    let manager = &fixture.state.transcode;
+    assert_eq!(manager.fixture_source_direct_restart_custody(), (1, 0, 0));
+    let runtime = fixture
+        .state
+        .resource_runtime
+        .as_ref()
+        .expect("actual Direct runtime");
+    let escaped_actor = manager
+        .fixture_source_direct_actor()
+        .expect("actual independently retained actor alias");
+    let charged = runtime.accounting().expect("original Direct R").used;
+    assert!(charged.handles > 0);
+    let gate = Arc::new(SourceReadJobGate::default());
+    let peer = peer(&fixture, Some(Arc::clone(&gate))).await;
+    let response = parked_body(&fixture, &session, &peer, &gate).await;
+    let fence = fixture
+        .state
+        .cluster
+        .operations()
+        .prepare_restart_fence(crate::state::clock_ms() as u64 + 60_000)
+        .await
+        .expect("actual planned-outage fence");
+    let status = fixture.state.cluster.operations().drain_status(0).await;
+    assert_eq!(status.admissions_in_flight, 1);
+    assert!(!status.drained);
+    let client = reqwest::Client::builder().build().expect("End client");
+    let end_url = direct_url(peer.address, &fixture, &session, "end");
+    let headers = fixture.headers.clone();
+    let known = serde_json::to_vec(&session.known).expect("same known lineage");
+    let mut ending = tokio::spawn(async move {
+        client
+            .post(end_url)
+            .headers(headers)
+            .body(known)
+            .send()
+            .await
+            .expect("actual End")
+            .bytes()
+            .await
+            .expect("actual End receipt")
+    });
+    drop(response);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut ending)
+            .await
+            .is_err(),
+        "cancelled body/waiter must not settle the original parked native read"
+    );
+    assert!(!gate.complete());
+    assert_eq!(
+        runtime
+            .accounting()
+            .expect("native read still owns original R")
+            .used,
+        charged
+    );
+    assert_eq!(manager.fixture_source_direct_restart_custody(), (1, 0, 0));
+    assert_eq!(
+        fixture
+            .state
+            .cluster
+            .operations()
+            .drain_status(0)
+            .await
+            .admissions_in_flight,
+        1
+    );
+    gate.release();
+    let receipt = tokio::time::timeout(Duration::from_secs(15), ending)
+        .await
+        .expect("FAILURE watchdog: original read did not join")
+        .expect("actual End owner");
+    let receipt: Value = serde_json::from_slice(&receipt).expect("terminal receipt");
+    assert_eq!(receipt["settled"], true);
+    assert_eq!(receipt["session_id"], session.known["session_id"]);
+    assert!(gate.complete() && gate.file_closed());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            // Original maintenance positively joins the SAME worker and moves
+            // its actual ticket/guard; no synthetic completion is installed.
+            manager.reconcile_source_direct_tasks();
+            let custody = manager.fixture_source_direct_restart_custody();
+            if custody.1 == 1 {
+                assert_eq!(custody.0, 0);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("FAILURE watchdog: original direct ticket handoff missing");
+    let status = fixture.state.cluster.operations().drain_status(0).await;
+    assert_eq!(status.admissions_in_flight, 1);
+    assert!(
+        !status.drained,
+        "native/SQL End alone cannot discharge original ticket custody"
+    );
+    assert_eq!(fixture.active_source_sessions().await, 0);
+    assert_eq!(
+        runtime
+            .accounting()
+            .expect("same original resource accounting")
+            .used,
+        charged
+    );
+    assert!(runtime
+        .affected_owner_inventory()
+        .snapshot()
+        .expect("original owner census snapshot")
+        .records()
+        .any(|row| matches!(
+            row.kind,
+            plurx_core::adaptive_resources::owner_inventory::OwnerKind::Reference { .. }
+        )));
+    assert_eq!(escaped_actor.settlement_status(), Some(Ok(())));
+    // Terminal HTTP cache compaction drops only its own alias. This separately
+    // retained actual actor still owns charged rich allocations and the census.
+    let duplicate = reqwest::Client::new()
+        .post(direct_url(peer.address, &fixture, &session, "end"))
+        .headers(fixture.headers.clone())
+        .json(&session.known)
+        .send()
+        .await
+        .expect("actual terminal HTTP response");
+    assert_eq!(duplicate.status(), reqwest::StatusCode::OK);
+    let duplicate: Value = duplicate.json().await.expect("duplicate exact End receipt");
+    assert_eq!(duplicate["confirmation_id"], receipt["confirmation_id"]);
+    let status = reqwest::Client::new()
+        .post(direct_url(peer.address, &fixture, &session, "status"))
+        .headers(fixture.headers.clone())
+        .json(&session.known)
+        .send()
+        .await
+        .expect("actual terminal HTTP response");
+    assert_eq!(status.status(), reqwest::StatusCode::OK);
+    let terminal: Value = status
+        .json()
+        .await
+        .expect("actual terminal status projection");
+    assert_eq!(terminal["state"], "settled");
+    assert_eq!(terminal["session_id"], session.known["session_id"]);
+    assert_eq!(
+        runtime
+            .accounting()
+            .expect("same original resource accounting")
+            .used,
+        charged
+    );
+    let late_bytes = actual_resource_request(
+        peer.address,
+        false,
+        &direct_url(peer.address, &fixture, &session, "direct"),
+        fixture.headers.clone(),
+        direct_body(&session, &get_all()),
+    )
+    .await;
+    assert!(
+        !late_bytes.status().is_success(),
+        "terminal cache cannot reopen a direct body"
+    );
+    drop(late_bytes);
+    let recipe: Value =
+        serde_json::from_slice(&fixture.request).expect("original complete direct recipe");
+    if let Ok(replayed) = direct_start(&fixture, &recipe).await {
+        assert!(
+            !replayed.status().is_success(),
+            "terminal Start retry cannot admit a new original owner"
+        );
+    }
+    assert_eq!(
+        runtime
+            .accounting()
+            .expect("same original resource accounting")
+            .used,
+        charged
+    );
+    drop(escaped_actor);
+    // This exclusive fixture runs original maintenance explicitly. Even if
+    // the actual finalizer returned, no completion counter can disarm before
+    // maintenance positively joins that SAME handle's successful result.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let custody = manager.fixture_source_direct_restart_custody();
+            assert_eq!(custody.0, 0);
+            assert_eq!(custody.1, 1);
+            if custody.2 == 1 {
+                assert_eq!(
+                    fixture
+                        .state
+                        .cluster
+                        .operations()
+                        .drain_status(0)
+                        .await
+                        .admissions_in_flight,
+                    1
+                );
+                manager.reconcile_source_direct_tasks();
+                assert_eq!(
+                    manager.fixture_source_direct_restart_custody(),
+                    (0, 0, 0),
+                    "only original finalizer joined Ok may remove guarded ticket"
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("FAILURE watchdog: genuine original ticket/app settlement did not finish");
+    assert_eq!(
+        runtime
+            .accounting()
+            .expect("actual joined typed refund")
+            .used,
+        plurx_core::adaptive_resources::ResourceVector::default()
+    );
+    let settled = fixture.state.cluster.operations().drain_status(0).await;
+    assert_eq!(settled.admissions_in_flight, 0);
+    assert!(settled.drained);
+    fixture
+        .state
+        .cluster
+        .operations()
+        .cancel_outage_fence(fence, 0)
+        .await;
     peer.stop().await;
     fixture.shutdown().await;
 }

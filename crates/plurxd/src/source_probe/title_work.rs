@@ -780,6 +780,9 @@ async fn execute(
     active: ActiveBackgroundJob,
     shutdown: CancellationToken,
 ) -> bool {
+    // One new Arc allocation shares this SAME moved original admission with
+    // its native/pipe cleanup. This lifetime carrier is no finite peak bound.
+    let admission = Arc::new(admission);
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
     let reused = reused.or_else(|| {
@@ -990,7 +993,7 @@ async fn qualify_owned(
     file: &plurx_core::domain::MediaFile,
     demand: &TitleDemand,
     tools: &ToolSet,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     fence: &crate::background_jobs::JobFence,

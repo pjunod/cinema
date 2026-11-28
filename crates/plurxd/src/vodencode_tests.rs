@@ -291,6 +291,10 @@ async fn encoded_fixture(base: &Path) -> (MediaFile, Arc<crate::vodencode::Encod
         &crate::admission::Workload::of(&file, options.target_height),
     );
     let encoding = Arc::new(crate::vodencode::Encoding {
+        #[cfg(target_os = "linux")]
+        planning_metadata: None,
+        #[cfg(target_os = "linux")]
+        placement_request_digest: None,
         source_clock: plurx_core::transcode::VodSourceClock::ReportedOrigin(0),
         shared_audio: None,
         candidate_recipe: None,
@@ -339,7 +343,7 @@ async fn ordinary_auto_vod_start_registers_live_wait_over_background() {
     use crate::admission::{Priority, TranscodeResourceEstimate};
     let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
     let base = crate::test_tempdir().expect("ordinary Auto admission");
-    let serve = bare_serve(base.path());
+    let (serve, _serve_runtime) = bare_serve_with_runtime(base.path()).await;
     let (file, mut encoding) = encoded_fixture(base.path()).await;
     // This is the fresh encoding marker prepare_vod_encoding derives from
     // automatic + candidate_context. It describes possible Auto trials, not
@@ -372,32 +376,37 @@ async fn ordinary_auto_vod_start_registers_live_wait_over_background() {
     let mut req = request("ordinary-auto", 0.0);
     req.kind = SessionKind::Transcode { height: 144 };
     req.automatic = true;
-    serve
-        .try_create(
-            VodRecipeRequest {
-                admission_priority: Priority::Live,
-                encoding: Some(Arc::clone(&encoding)),
-                ..(&req).into()
-            },
-            &file,
-            &settings(),
-            VodAttribution {
-                user_name: "test",
-                item_title: "ordinary Auto",
-                supersession_user: "test",
-            },
-            "ordinary-auto".into(),
-        )
-        .await
-        .expect("ordinary attachment");
-    let rendition = rendition_of(&serve, "ordinary-auto").await;
-    assert_eq!(
-        rendition.readers.lock().await["ordinary-auto"].admission_priority,
-        Priority::Live
-    );
-    let init = tokio::spawn({
+    // The Live wait over background may be registered by the attachment
+    // itself (Linux's finite build admits its encoder at create) or by the
+    // first fetch (the lazily admitted legacy rendition). Either way the
+    // viewer's own Live purpose waits for background to yield, then is
+    // admitted; observe it across both steps.
+    let started = tokio::spawn({
         let serve = Arc::clone(&serve);
-        async move { fetched_bytes(&serve, "ordinary-auto", INIT_NAME).await }
+        let encoding = Arc::clone(&encoding);
+        let file = file.clone();
+        let req = req.clone();
+        async move {
+            serve
+                .try_create(
+                    VodRecipeRequest {
+                        admission_priority: Priority::Live,
+                        encoding: Some(encoding),
+                        ..(&req).into()
+                    },
+                    &file,
+                    &settings(),
+                    VodAttribution {
+                        user_name: "test",
+                        item_title: "ordinary Auto",
+                        supersession_user: "test",
+                    },
+                    "ordinary-auto".into(),
+                )
+                .await
+                .expect("ordinary attachment");
+            fetched_bytes(&serve, "ordinary-auto", INIT_NAME).await
+        }
     });
     wait_until(
         "ordinary Auto asks background to yield",
@@ -406,15 +415,20 @@ async fn ordinary_auto_vod_start_registers_live_wait_over_background() {
     )
     .await;
     assert!(
-        !init.is_finished(),
+        !started.is_finished(),
         "the real background permit still blocks admission"
     );
     drop(background);
-    assert!(!tokio::time::timeout(Duration::from_secs(20), init)
+    assert!(!tokio::time::timeout(Duration::from_secs(20), started)
         .await
         .expect("init after background settlement")
-        .expect("init task")
+        .expect("attach and init task")
         .is_empty());
+    let rendition = rendition_of(&serve, "ordinary-auto").await;
+    assert_eq!(
+        rendition.readers.lock().await["ordinary-auto"].admission_priority,
+        Priority::Live
+    );
     assert!(
         encoding.nonpreemptive_trial,
         "cached recipe metadata is not mutated"
@@ -434,7 +448,7 @@ async fn explicit_vod_attachment_priority_isolated_from_cached_auto_recipe() {
         } else {
             "cached-live"
         });
-        let serve = bare_serve(&cache);
+        let (serve, _serve_runtime) = bare_serve_with_runtime(&cache).await;
         let mut encoding = source
             .clone_with_admissions_for_test(crate::admission::Admissions::new())
             .await;
@@ -469,6 +483,107 @@ async fn explicit_vod_attachment_priority_isolated_from_cached_auto_recipe() {
         let mut prepared = request("prepared-purpose", 0.0);
         prepared.kind = SessionKind::Transcode { height: 144 };
         prepared.automatic = cached_trial;
+        if cfg!(target_os = "linux") {
+            // A finite build admits at attachment. Speculative admission uses
+            // only spare capacity, so a prepared attach is refused while
+            // background holds the pool, instead of registering: the typed,
+            // retryable capacity outcome, with nothing left behind.
+            let refused = serve
+                .try_create(
+                    VodRecipeRequest {
+                        admission_priority: Priority::Speculative,
+                        encoding: Some(Arc::clone(&encoding)),
+                        ..(&prepared).into()
+                    },
+                    &file,
+                    &settings(),
+                    VodAttribution {
+                        user_name: "test",
+                        item_title: "prepared",
+                        supersession_user: "test",
+                    },
+                    "prepared-purpose".into(),
+                )
+                .await
+                .expect_err("a prepared attach never takes background capacity");
+            assert!(
+                refused.contains("vod_family_capacity")
+                    && refused.contains("compatibility pool is occupied"),
+                "typed capacity, not a producer failure: {refused}"
+            );
+            assert!(!refused.contains("producer_failed"), "{refused}");
+            assert!(
+                !encoding.admissions.live_is_waiting(),
+                "preparation cannot preempt background work"
+            );
+            assert!(serve.shared.sessions.lock().await.is_empty(), "no reader");
+            assert!(
+                serve.shared.renditions.lock().await.is_empty(),
+                "no rendition or child"
+            );
+            assert_eq!(
+                encoding.admissions.software_in_use(),
+                1,
+                "only background's own reservation remains"
+            );
+            // The ordinary viewer's own Live purpose is what waits for
+            // background to yield; the cached Auto recipe does not lend it.
+            let mut active = request("active-purpose", 0.0);
+            active.kind = SessionKind::Transcode { height: 144 };
+            active.automatic = true;
+            let attach = tokio::spawn({
+                let serve = Arc::clone(&serve);
+                let encoding = Arc::clone(&encoding);
+                let file = file.clone();
+                async move {
+                    serve
+                        .try_create(
+                            VodRecipeRequest {
+                                admission_priority: Priority::Live,
+                                encoding: Some(encoding),
+                                ..(&active).into()
+                            },
+                            &file,
+                            &settings(),
+                            VodAttribution {
+                                user_name: "test",
+                                item_title: "active",
+                                supersession_user: "test",
+                            },
+                            "active-purpose".into(),
+                        )
+                        .await
+                }
+            });
+            wait_until(
+                "the active attachment waits Live over background",
+                Duration::from_secs(5),
+                async || encoding.admissions.live_is_waiting(),
+            )
+            .await;
+            drop(background);
+            tokio::time::timeout(Duration::from_secs(20), attach)
+                .await
+                .expect("admitted after background yields")
+                .expect("attach task")
+                .expect("active attachment");
+            let rendition = rendition_of(&serve, "active-purpose").await;
+            {
+                let readers = rendition.readers.lock().await;
+                assert_eq!(readers["active-purpose"].admission_priority, Priority::Live);
+                assert_eq!(
+                    reader_admission_priority(&serve.shared.pool, &rendition, &readers),
+                    Some(Priority::Live)
+                );
+            }
+            assert_eq!(
+                encoding.is_speculative(),
+                cached_trial,
+                "shared recipe state is unchanged"
+            );
+            serve.end("active-purpose", Terminal::Deleted).await;
+            continue;
+        }
         serve
             .try_create(
                 VodRecipeRequest {
@@ -629,14 +744,41 @@ async fn playback_info_stream_format_copy_does_not_relabel_source_hdr_as_output(
 
 async fn fetched_bytes(serve: &Arc<VodServe>, session: &str, name: &str) -> Vec<u8> {
     let mut ready = fetch(serve, session, name).await;
-    let mut bytes = Vec::new();
-    ready
+    let read = ready
         .file
-        .read_to_end(&mut bytes)
-        .await
-        .expect("read served file");
+        .read_all_bounded(
+            ready.len,
+            Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await;
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            // Name the exact file and, for a finite rendition, where its
+            // producer stood, so a lane failure localizes itself.
+            #[cfg(target_os = "linux")]
+            let producer = rendition_of(serve, session)
+                .await
+                .dir
+                .finite_producer()
+                .map(|producer| {
+                    format!(
+                        "{:?}, {}, start entry {}",
+                        producer.belief(),
+                        producer.idle_stage(),
+                        producer.start_entry()
+                    )
+                });
+            #[cfg(not(target_os = "linux"))]
+            let producer: Option<String> = None;
+            panic!(
+                "read served {name} ({} bytes): {error:?}; finite producer: {producer:?}",
+                ready.len
+            );
+        }
+    };
     assert_eq!(bytes.len() as u64, ready.len);
-    bytes
+    bytes.to_vec()
 }
 
 #[tokio::test]
@@ -670,11 +812,137 @@ async fn encoded_identity_never_shares_a_renderer_across_processes() {
 }
 
 #[tokio::test]
+async fn fresh_shared_audio_publication_reports_service_for_its_original_generation() {
+    use crate::vodgen::Sink as _;
+    use plurx_core::resource_observation::{ServiceUnit, WorkPhase};
+
+    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let base = crate::test_tempdir().expect("shared soundtrack service");
+    let (file, mut encoding) = encoded_fixture(base.path()).await;
+    let audio = Arc::get_mut(&mut encoding).expect("fresh soundtrack recipe");
+    audio.shared_audio = plurx_core::transcode::VodSharedAudioRecipe::from_plan(&audio.plan);
+    assert!(audio.shared_audio.is_some());
+    // The pool, not this host's core count, decides whether the recipe fits.
+    encoding
+        .store
+        .put_setting(
+            plurx_core::store::keys::SW_POOL_THREADS,
+            &encoding.resources().cpu_threads.max(1).to_string(),
+        )
+        .await
+        .expect("one recipe exactly fills the pool");
+    let (serve, _serve_runtime) = local_serve_with_runtime(
+        base.path().to_path_buf(),
+        Arc::new(SqliteStore::open_in_memory().expect("schedule store")),
+    )
+    .await;
+    let (_, first, next) = encoded_pair(&serve, &file, &encoding, 0).await;
+    let encoding = encoding
+        .clone_with_admissions_for_test(encoding.admissions.clone())
+        .await;
+    let mut rendition = synthetic_rendition(&base.path().join("audio-publication")).await;
+    let audio = Arc::get_mut(&mut rendition).expect("unattached soundtrack fixture");
+    audio.key = "a5".repeat(32);
+    audio.plan = encoding.media_plan(file.duration_ms.expect("source duration"));
+    audio.timescale = audio.plan.timescale;
+    audio.manifest = Mutex::new(Manifest::new(audio.plan.clone()));
+    audio.publication_versions = StdMutex::new(vec![None; audio.plan.len()]);
+    audio.recipe.file = file;
+    audio.recipe.encoding = Some(Arc::clone(&encoding));
+    let generation = rendition.gen_epoch.load(Relaxed);
+    encoding.reset_active_production(generation, true);
+    let sink = RenditionSink {
+        retirement: tokio_util::sync::CancellationToken::new(),
+        shared: Arc::clone(&serve.shared),
+        rendition: Arc::clone(&rendition),
+        epoch: generation,
+    };
+    sink.materialize(0, first.clone())
+        .await
+        .expect("fresh AAC publication");
+    let (event, observation) = encoding
+        .resource_service_sample(Instant::now())
+        .expect("AAC service sample");
+    let end = rendition
+        .plan
+        .entry(0)
+        .expect("first AAC interval")
+        .end_ticks();
+    assert_eq!(observation.generation, generation);
+    assert_eq!(observation.phase, WorkPhase::Producing);
+    assert_eq!(observation.unit, ServiceUnit::MediaMilliseconds);
+    assert_eq!(
+        observation.completed,
+        ticks_to_ms(end, rendition.timescale) as u64
+    );
+    assert!(encoding.active_production_evidence().is_none());
+
+    let parent = uuid::Uuid::new_v4().to_string();
+    let primary = synthetic_rendition(&base.path().join("audio-parent")).await;
+    insert_control_session(&serve, &parent, primary, Instant::now()).await;
+    serve
+        .shared
+        .sessions
+        .lock()
+        .await
+        .get_mut(&parent)
+        .expect("parent fixture")
+        .children
+        .push(ParentMediaReader {
+            versioned_family: true,
+            companion_bootstrap: false,
+            controlled: false,
+            candidate_id: None,
+            reader_id: uuid::Uuid::new_v4().to_string(),
+            rendition: Arc::clone(&rendition),
+            _reservation: None,
+        });
+    let status = serve.status(&parent).await.expect("parent status");
+    assert_eq!(status.audio_resource_service, Some(observation));
+    assert!(status.resource_service.is_none());
+
+    sink.materialize(0, first)
+        .await
+        .expect("retained AAC replay");
+    assert_eq!(
+        encoding
+            .resource_service_sample(Instant::now())
+            .expect("unchanged service sample")
+            .0
+            .at,
+        event.at
+    );
+    rendition.gen_epoch.fetch_add(1, Relaxed);
+    let stale = sink
+        .materialize(1, next)
+        .await
+        .expect_err("stale producer cannot publish");
+    assert_eq!(stale.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(
+        encoding
+            .resource_service_sample(Instant::now())
+            .expect("unchanged service sample")
+            .0
+            .at,
+        event.at
+    );
+    assert!(serve
+        .status(&parent)
+        .await
+        .expect("parent status")
+        .audio_resource_service
+        .is_none());
+    assert!(serve.end(&parent, Terminal::Deleted).await);
+}
+
+#[tokio::test]
 async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
     let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
     let base = crate::test_tempdir().expect("shared soundtrack");
+    let schedule_store = Arc::new(SqliteStore::open_in_memory().expect("schedule store"));
     let (file, mut encoding) = encoded_fixture(base.path()).await;
     let mutable = Arc::get_mut(&mut encoding).expect("unique recipe");
+    mutable.store = schedule_store.clone();
     let video_identity = mutable.identity(&file, 4.0);
     mutable.shared_audio = plurx_core::transcode::VodSharedAudioRecipe::from_plan(&mutable.plan);
     assert!(mutable.shared_audio.is_some());
@@ -786,12 +1054,12 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "3")
         .await
         .expect("bounded audio policy");
-    let schedule_store = Arc::new(SqliteStore::open_in_memory().expect("schedule store"));
-    let serve = local_serve(
+    let (serve, _serve_runtime) = local_serve_with_runtime(
         base.path().join("shared-audio-cache"),
         schedule_store.clone(),
-    );
-    let (cached_init, first, second) = encoded_pair(&serve, &file, &encoding, 0).await;
+    ).await;
+    // The soundtrack stays registered and dormant, as production caches it.
+    let (cached_init, first, second, _) = encoded_pair_kept(&serve, &file, &encoding, 0).await;
     let soundtrack = serve
         .shared
         .renditions
@@ -807,6 +1075,12 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         })
         .cloned()
         .expect("cached real soundtrack");
+    wait_until(
+        "cached soundtrack releases the fixture reader's encoder credit",
+        Duration::from_secs(5),
+        async || encoding.admissions.software_in_use() == 0,
+    )
+    .await;
     let parent = uuid::Uuid::new_v4().to_string();
     let other = uuid::Uuid::new_v4().to_string();
     let mut video = encoding
@@ -858,18 +1132,52 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         item_title: "paired continuous attachment",
         supersession_user: "test",
     };
+    let rendition_keys = async || {
+        serve
+            .shared
+            .renditions
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let refund_refused_family = async |
+        previous: &std::collections::HashSet<String>,
+        unrelated_threads: usize,
+    | {
+        let current = rendition_keys().await;
+        let new_keys = current.difference(previous).collect::<Vec<_>>();
+        // A finite rendition can finish building before family admission
+        // refuses. Collect those dormant builds while the unrelated credit
+        // remains live, and wait for their original close owners to refund.
+        wait_until(
+            "refused family returns its finite compatibility credits",
+            Duration::from_secs(5),
+            async || {
+                for key in &new_keys {
+                    serve.shared.purge_if_dormant(key, Duration::ZERO).await;
+                }
+                encoding.admissions.software_in_use() == unrelated_threads
+            },
+        )
+        .await;
+    };
     // Idle exclusive-family admission is legal; refusal requires real
     // unrelated work, while retaining the original one-thread-short budget.
     let unrelated_live = encoding
         .admissions
         .try_admit_software(budget - 1, 1, crate::admission::Priority::Live)
         .expect("unrelated live CPU credit");
+    assert_eq!(encoding.admissions.software_in_use(), unrelated_live.threads());
+    let previous = rendition_keys().await;
     assert!(serve
         .try_create(attach(), &file, &settings(), attribution, parent.clone())
         .await
         .is_err());
     assert!(!serve.shared.sessions.lock().await.contains_key(&parent));
     assert!(soundtrack.readers.lock().await.is_empty());
+    refund_refused_family(&previous, unrelated_live.threads()).await;
     drop(unrelated_live);
     assert_eq!(
         encoding.admissions.software_in_use(),
@@ -942,10 +1250,12 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         .expect("parent");
     let mut ready = publication.result.expect("init ready").expect("exact init");
     assert_eq!(ready.etag, init_sha);
-    let mut child_init = Vec::new();
-    ready
+    let child_init = ready
         .file
-        .read_to_end(&mut child_init)
+        .read_all_bounded(
+            ready.len,
+            Instant::now() + std::time::Duration::from_secs(30),
+        )
         .await
         .expect("verified open descriptor");
     assert_eq!(child_init, cached_init);
@@ -977,6 +1287,20 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             .await;
         assert!(rendition.readers.lock().await.is_empty());
     }
+    // On Linux the video role is finite: its dormant incarnation owns its
+    // claim until the dormant purge retires it, and that close waits for
+    // every strong alias. Hold only a Weak from here.
+    drop(publication.owner);
+    let video_key = video_rendition.key.clone();
+    let _legacy_alias = (!cfg!(target_os = "linux")).then(|| Arc::clone(&video_rendition));
+    let video_rendition = {
+        let strong = video_rendition;
+        Arc::downgrade(&strong)
+    };
+    serve
+        .shared
+        .purge_if_dormant(&video_key, Duration::ZERO)
+        .await;
     // End and slot reap do not join an in-flight driver preparation pass. Wait
     // for that pass to observe the removed demand and release its permit too.
     wait_until(
@@ -985,9 +1309,13 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         async || encoding.admissions.software_in_use() == 0,
     )
     .await;
-    for rendition in [&soundtrack, &video_rendition] {
+    assert!(
+        soundtrack.retained_admission.current().is_none(),
+        "cache owns no family credit"
+    );
+    if let Some(video_rendition) = video_rendition.upgrade() {
         assert!(
-            rendition.retained_admission.current().is_none(),
+            video_rendition.retained_admission.current().is_none(),
             "cache owns no family credit"
         );
     }
@@ -1033,6 +1361,47 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         soundtrack: Some(Arc::clone(&encoding)),
         companion: Some((companion_request.clone(), Arc::clone(&companion))),
     };
+    #[cfg(target_os = "linux")]
+    let retained_companion = {
+        // Resolve the same video recipe as a single reader. A finished,
+        // retained companion can attach to the family while a new primary
+        // owns the node's one unprofiled producer slot.
+        let session = uuid::Uuid::new_v4().to_string();
+        let mut prewarm = companion_request.clone();
+        prewarm.playback_id = session.clone();
+        prewarm.continuous_media = None;
+        serve
+            .try_create(
+                VodRecipeRequest {
+                    encoding: Some(Arc::clone(&companion)),
+                    ..VodRecipeRequest::from(&prewarm)
+                },
+                &file,
+                &settings(),
+                attribution,
+                session.clone(),
+            )
+            .await
+            .expect("companion prewarm attaches");
+        let rendition = rendition_of(&serve, &session).await;
+        let producer = rendition.dir.finite_producer().expect("finite companion");
+        let entries = u64::try_from(rendition.plan.len()).expect("companion entries");
+        let retained = Arc::downgrade(&rendition);
+        drop(rendition);
+        for index in 0..entries {
+            drop(fetch(&serve, &session, &segment_name(index)).await);
+        }
+        wait_until(
+            "the companion finishes and returns its own producer credit",
+            Duration::from_secs(30),
+            async || {
+                producer.retained_without_producer() && encoding.admissions.software_in_use() == 0
+            },
+        )
+        .await;
+        assert!(serve.end(&session, Terminal::Deleted).await);
+        retained
+    };
     encoding
         .store
         .put_setting(
@@ -1047,6 +1416,8 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         .admissions
         .try_admit_software(family_budget - 1, 1, crate::admission::Priority::Live)
         .expect("unrelated live CPU credit for autonomous refusal");
+    assert_eq!(encoding.admissions.software_in_use(), unrelated_live.threads());
+    let previous = rendition_keys().await;
     assert!(serve
         .try_create(
             autonomous(),
@@ -1057,13 +1428,15 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         )
         .await
         .is_err());
+    assert!(!serve.shared.sessions.lock().await.contains_key(&parent));
+    assert!(soundtrack.readers.lock().await.is_empty());
+    refund_refused_family(&previous, unrelated_live.threads()).await;
     drop(unrelated_live);
     assert_eq!(
         encoding.admissions.software_in_use(),
         0,
         "three-role refusal is atomic"
     );
-    assert!(soundtrack.readers.lock().await.is_empty());
     encoding
         .store
         .put_setting(
@@ -1089,6 +1462,18 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             .children
             .iter()
             .all(|child| child._reservation.is_some()));
+        #[cfg(target_os = "linux")]
+        {
+            let child = sessions[&parent]
+                .children
+                .iter()
+                .find(|child| child.candidate_id == Some(companion_id))
+                .expect("owned companion");
+            assert!(std::sync::Weak::ptr_eq(
+                &Arc::downgrade(&child.rendition),
+                &retained_companion,
+            ));
+        }
         sessions[&parent]
             .children
             .iter()
@@ -1485,7 +1870,9 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             .is_err(),
         "End refuses preparation"
     );
-    for rendition in &owned {
+    drop(master.owner);
+    let mut dormant = Vec::with_capacity(owned.len());
+    for rendition in owned {
         rendition.gen_epoch.fetch_add(1, Relaxed);
         let _ = rendition
             .slot
@@ -1497,14 +1884,22 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             )
             .await;
         assert!(rendition.readers.lock().await.is_empty());
+        dormant.push((rendition.key.clone(), Arc::downgrade(&rendition)));
     }
     wait_until(
         "autonomous family physically releases its credits",
-        Duration::from_secs(5),
-        async || encoding.admissions.software_in_use() == 0,
+        Duration::from_secs(30),
+        async || {
+            // The collector needs all rich aliases to drain before it can
+            // return the finite producer's original compatibility credit.
+            for (key, _) in &dormant {
+                serve.shared.purge_if_dormant(key, Duration::ZERO).await;
+            }
+            encoding.admissions.software_in_use() == 0
+        },
     )
     .await;
-    for rendition in &owned {
+    for rendition in dormant.iter().filter_map(|(_, rendition)| rendition.upgrade()) {
         assert!(
             rendition.retained_admission.current().is_none(),
             "cache owns no autonomous family credit"
@@ -1724,11 +2119,15 @@ async fn candidate_vod_cache_requires_exact_complete_present_members() {
         .candidate_recipe = Some(candidate);
     let file_id = file.id;
     let plan_digest = encoding.plan.plan_digest();
-    let serve = bare_serve(&base.path().join("renditions"));
+    let (serve, _serve_runtime) = bare_serve_with_runtime(&base.path().join("renditions")).await;
     let rendition = serve
         .shared
         .build_rendition(
-            "candidate-cache",
+            // Linux builds an ordinary encoded key as a finite producer that
+            // admits at build and owns its output directory; this exercises
+            // the lazily admitted legacy rendition that Source playback
+            // renditions still take in production.
+            "source-candidate-cache",
             None,
             Recipe {
                 audio_excluded: false,
@@ -1860,7 +2259,9 @@ async fn candidate_vod_cache_requires_exact_complete_present_members() {
     let legacy = serve
         .shared
         .build_rendition(
-            "legacy-candidate-cache",
+            // A source- key is the legacy directory Source renditions still
+            // take on Linux; any other key there is a finite producer's own.
+            "source-legacy-candidate-cache",
             None,
             Recipe {
                 audio_excluded: false,
@@ -2070,7 +2471,7 @@ async fn encoded_vod_resurrection_cannot_adopt_same_size_mtime_replacement() {
     );
     mutable.grid = plurx_core::transcode::VodFrameGrid::new(24, 1).expect("grid");
     let cache = base.path().join("renditions");
-    let old = bare_serve(&cache);
+    let (old, _old_runtime) = bare_serve_with_runtime(&cache).await;
     let mut req = request("source-replacement", 0.0);
     req.kind = SessionKind::Transcode { height: 64 };
     old.try_create(
@@ -2104,6 +2505,17 @@ async fn encoded_vod_resurrection_cannot_adopt_same_size_mtime_replacement() {
     let _ = fetched_bytes(&old, "old", "seg00000.m4s").await;
     let old_rendition = rendition_of(&old, "old").await;
     let old_key = old_rendition.key.clone();
+    // Both serves share this recipe's admissions. On Linux the old finite
+    // producer holds its admitted claim until it retains its whole output;
+    // let it finish, so the old cache is complete and intact on disk and the
+    // new attempt meets the identity check rather than an occupied pool.
+    #[cfg(target_os = "linux")]
+    wait_until(
+        "the old finite producer retains its output and returns its claim",
+        Duration::from_secs(30),
+        async || encoding.admissions.software_in_use() == 0,
+    )
+    .await;
     old.end("old", Terminal::Deleted).await;
     old_rendition.closed.store(true, Relaxed);
     old_rendition.kick();
@@ -2125,7 +2537,7 @@ async fn encoded_vod_resurrection_cannot_adopt_same_size_mtime_replacement() {
         .expect("replacement file")
         .set_times(std::fs::FileTimes::new().set_modified(modified))
         .expect("preserve exact old mtime");
-    let new = bare_serve(&cache);
+    let (new, _new_runtime) = bare_serve_with_runtime(&cache).await;
     let refused = new
         .try_create(
             VodRecipeRequest {
@@ -2152,6 +2564,10 @@ async fn encoded_vod_resurrection_cannot_adopt_same_size_mtime_replacement() {
         .expect_err("a captured old source cannot attach a new object");
     assert!(refused.contains("source changed"), "{refused}");
     let fresh = Arc::new(crate::vodencode::Encoding {
+        #[cfg(target_os = "linux")]
+        planning_metadata: None,
+        #[cfg(target_os = "linux")]
+        placement_request_digest: None,
         source_clock: plurx_core::transcode::VodSourceClock::ReportedOrigin(0),
         shared_audio: None,
         candidate_recipe: None,
@@ -2338,7 +2754,7 @@ async fn prepared_root_reuses_one_credit_without_private_readers_and_refuses_sub
         .await
         .expect("exact pool");
     let permit = encoding.try_permit().await.expect("one complete admission");
-    let serve = local_serve(base.path().join("vod"), Arc::clone(&encoding.store));
+    let (serve, _serve_runtime) = local_serve_with_runtime(base.path().join("vod"), Arc::clone(&encoding.store)).await;
     let mut req = request("prepared-root", 0.0);
     req.kind = SessionKind::Transcode {
         height: encoding.options.target_height,
@@ -2445,17 +2861,33 @@ async fn prepared_root_reuses_one_credit_without_private_readers_and_refuses_sub
             || {},
         )
         .await;
+    assert!(rendition.readers.lock().await.is_empty());
+    // A finite root stays a dormant owner of its claim after its last
+    // session ends; the daemon's dormant purge retires it. That close drains
+    // the rendition's own client allocations, which every rich alias keeps,
+    // so hold only a weak view while it retires. A legacy root (not Linux)
+    // has no such drain and keeps its alias for the checks below.
+    let key = rendition.key.clone();
+    let _legacy_alias = (!cfg!(target_os = "linux")).then(|| Arc::clone(&rendition));
+    // Move the strong handle in, so this test holds only the Weak after it.
+    let rendition = {
+        let strong = rendition;
+        Arc::downgrade(&strong)
+    };
+    serve.shared.purge_if_dormant(&key, Duration::ZERO).await;
     wait_until(
         "prepared root physically reaped",
         Duration::from_secs(5),
         async || encoding.admissions.software_in_use() == 0,
     )
     .await;
-    assert!(rendition.readers.lock().await.is_empty());
-    assert!(
-        rendition.retained_admission.current().is_none(),
-        "cache owns no credit"
-    );
+    if let Some(rendition) = rendition.upgrade() {
+        assert!(rendition.readers.lock().await.is_empty());
+        assert!(
+            rendition.retained_admission.current().is_none(),
+            "cache owns no credit"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2849,12 +3281,16 @@ async fn encoded_vod_held_capacity_keeps_cached_gets_open_and_rechecks_seek_afte
         .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "2")
         .await
         .expect("one recipe exactly fills the pool");
-    let serve = bare_serve(&base.path().join("renditions"));
+    let (serve, _serve_runtime) = bare_serve_with_runtime(&base.path().join("renditions")).await;
     let plan = encoding.grid.plan(96_000, 428_000);
     let rendition = serve
         .shared
         .build_rendition(
-            "held-admission",
+            // Linux builds an ordinary encoded key as a finite producer that
+            // admits at build and owns its output directory; this exercises
+            // the lazily admitted legacy rendition that Source playback
+            // renditions still take in production.
+            "source-held-admission",
             None,
             Recipe {
                 audio_excluded: false,
@@ -3012,12 +3448,15 @@ async fn an_expired_deadline_without_an_encoder_permit_is_capacity_not_producer_
         .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "2")
         .await
         .expect("one recipe exactly fills the pool");
-    let serve = bare_serve(&base.path().join("renditions"));
+    let (serve, _serve_runtime) = bare_serve_with_runtime(&base.path().join("renditions")).await;
     let plan = encoding.grid.plan(96_000, 0);
     let rendition = serve
         .shared
         .build_rendition(
-            "capacity-verdict",
+            // Linux builds an ordinary encoded key as a finite producer that
+            // admits at build; this exercises the lazily admitted driver that
+            // Source playback renditions still take in production.
+            "source-capacity-verdict",
             None,
             Recipe {
                 audio_excluded: false,
@@ -3139,12 +3578,15 @@ async fn an_expired_verdict_waits_for_the_producer_state_instead_of_guessing() {
         .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "2")
         .await
         .expect("one recipe exactly fills the pool");
-    let serve = bare_serve(&base.path().join("renditions"));
+    let (serve, _serve_runtime) = bare_serve_with_runtime(&base.path().join("renditions")).await;
     let plan = encoding.grid.plan(96_000, 0);
     let rendition = serve
         .shared
         .build_rendition(
-            "verdict-read",
+            // Linux builds an ordinary encoded key as a finite producer that
+            // admits at build; this exercises the lazily admitted driver that
+            // Source playback renditions still take in production.
+            "source-verdict-read",
             None,
             Recipe {
                 audio_excluded: false,
@@ -3479,6 +3921,32 @@ async fn encoded_pair(
     encoding: &Arc<crate::vodencode::Encoding>,
     entry: u32,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (init, first, next, key) = encoded_pair_kept(serve, file, encoding, entry).await;
+    // Force a fresh generation the way the daemon does: retire the dormant
+    // rendition (on Linux, its finite producer and output) so the next pair
+    // builds a new owner from its own entry rather than reusing this one.
+    // A dormant purge yields to a briefly held build gate; like the
+    // maintenance tick, ask again until the rendition is gone.
+    wait_until(
+        "the pair's rendition is retired",
+        Duration::from_secs(30),
+        async || {
+            serve.shared.purge_if_dormant(&key, Duration::ZERO).await;
+            !serve.shared.renditions.lock().await.contains_key(&key)
+        },
+    )
+    .await;
+    (init, first, next)
+}
+
+/// The pair's session ends, and its rendition stays registered and dormant
+/// as production keeps it within its TTL.
+async fn encoded_pair_kept(
+    serve: &Arc<VodServe>,
+    file: &MediaFile,
+    encoding: &Arc<crate::vodencode::Encoding>,
+    entry: u32,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, String) {
     let session = uuid::Uuid::new_v4().to_string();
     let start = f64::from(entry) * encoding.grid.segment_ticks() as f64
         / f64::from(encoding.grid.numerator);
@@ -3514,24 +3982,9 @@ async fn encoded_pair(
     let rendition = rendition_of(serve, &session).await;
     assert!(rendition.failure().is_none(), "{:?}", rendition.failure());
     serve.end(&session, Terminal::Deleted).await;
-    rendition.gen_epoch.fetch_add(1, Relaxed);
-    let _ = rendition
-        .slot
-        .perform(
-            Step::Terminate {
-                why: Termination::Idle,
-            },
-            || {},
-        )
-        .await;
-    let mut manifest = rendition.manifest.lock().await;
-    let freed = rendition
-        .dir
-        .make_room(&mut manifest, &[], u64::MAX)
-        .await
-        .expect("force fresh generation");
-    sub_saturating(&serve.shared.working_set, freed.bytes);
-    (init, first, next)
+    let key = rendition.key.clone();
+    drop(rendition);
+    (init, first, next, key)
 }
 
 fn audio_interval(init: &[u8], media: &[u8]) -> (u64, u64) {
@@ -3596,12 +4049,384 @@ async fn encoded_vod_aac_is_continuous_across_independently_regenerated_neighbor
     assert_encoded_neighbor_continuity(base.path(), &file, &encoding).await;
 }
 
+/// A cold start at a later position builds its finite producer at that
+/// entry: the first segment is served without encoding the entries before
+/// it, and the finished suffix is never retired, admitted or cached as the
+/// title. Its whole charge returns when it retires.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn encoded_vod_cold_resume_starts_its_finite_producer_at_the_resume_entry() {
+    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let base = crate::test_tempdir().expect("suffix start fixture");
+    let (file, encoding) = encoded_fixture(base.path()).await;
+    let (serve, serve_runtime) = bare_serve_with_runtime(&base.path().join("suffix-renditions")).await;
+    let runtime = serve_runtime
+        .as_ref()
+        .map(crate::test_runtime::RealRuntime::handle)
+        .expect("Linux fixture runtime");
+    let idle = runtime.accounting().expect("idle accounting").used;
+    let entry = 44_u32;
+    let session = uuid::Uuid::new_v4().to_string();
+    let start = f64::from(entry) * encoding.grid.segment_ticks() as f64
+        / f64::from(encoding.grid.numerator);
+    let mut req = request(&session, start);
+    req.kind = SessionKind::Transcode { height: 144 };
+    serve
+        .try_create(
+            VodRecipeRequest {
+                split_soundtracks: Vec::new(),
+                admission_priority: crate::admission::Priority::Live,
+                root_admission: None,
+                measured_candidate: None,
+                retained_capture: RetainedOutputCapture::New,
+                companion: None,
+                soundtrack: None,
+                request: &req,
+                encoding: Some(Arc::clone(&encoding)),
+            },
+            &file,
+            &settings(),
+            VodAttribution {
+                user_name: "test",
+                item_title: "Suffix start",
+                supersession_user: "test",
+            },
+            session.clone(),
+        )
+        .await
+        .expect("resume session");
+    // One producer deadline covers the first segment: nothing before it is
+    // owed or made.
+    let _ = fetched_bytes(&serve, &session, &segment_name(u64::from(entry))).await;
+    let rendition = rendition_of(&serve, &session).await;
+    let producer = rendition.dir.finite_producer().expect("finite producer");
+    // Still producing (positioned at the resume entry) or already finished.
+    match producer.belief() {
+        crate::prodexec::Producer::Running { positioned_at, .. }
+        | crate::prodexec::Producer::Stopped { positioned_at, .. } => {
+            assert_eq!(positioned_at, entry, "the producer starts at the resume entry");
+        }
+        crate::prodexec::Producer::Absent { .. } => {}
+    }
+    {
+        let manifest = rendition.manifest.lock().await;
+        for earlier in 0..entry {
+            assert!(
+                !manifest
+                    .state(earlier)
+                    .is_some_and(crate::titlestore::SegState::is_materialized),
+                "seg{earlier:05} is before the suffix and was never made"
+            );
+        }
+    }
+    // Read the suffix to the end of the title, as a player would.
+    for later in entry + 1..u32::try_from(rendition.plan.len()).expect("plan length") {
+        let _ = fetched_bytes(&serve, &session, &segment_name(u64::from(later))).await;
+    }
+    // The finished suffix retires its own range to a read-only S.
+    wait_until(
+        "the suffix producer retires its range",
+        Duration::from_secs(30),
+        async || producer.has_retained_output(),
+    )
+    .await;
+    assert!(
+        !producer.retained_without_producer(),
+        "a suffix S still lets an earlier entry reach a successor"
+    );
+    assert!(
+        !rendition.manifest.lock().await.is_admitted(),
+        "a suffix is never admitted as the complete title"
+    );
+    wait_until(
+        "the finished suffix returns its producer CPU (S holds none)",
+        Duration::from_secs(30),
+        async || {
+            runtime
+                .accounting()
+                .is_ok_and(|accounting| accounting.used.cpu_ns_per_second == idle.cpu_ns_per_second)
+        },
+    )
+    .await;
+    // It stays readable from S.
+    let _ = fetched_bytes(&serve, &session, &segment_name(u64::from(entry))).await;
+    serve.end(&session, Terminal::Deleted).await;
+    let key = rendition.key.clone();
+    drop((producer, rendition));
+    wait_until(
+        "the suffix rendition retires",
+        Duration::from_secs(30),
+        async || {
+            serve.shared.purge_if_dormant(&key, Duration::ZERO).await;
+            !serve.shared.renditions.lock().await.contains_key(&key)
+        },
+    )
+    .await;
+    wait_until(
+        "the suffix producer's whole charge returns",
+        Duration::from_secs(30),
+        async || runtime.accounting().is_ok_and(|accounting| accounting.used == idle),
+    )
+    .await;
+}
+
+/// A back-seek from a retired suffix S gets a successor generation: the S
+/// is evicted and the successor's R admitted in one ledger section.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn encoded_vod_back_seek_from_a_retired_suffix_gets_a_successor() {
+    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let base = crate::test_tempdir().expect("suffix S fixture");
+    let (file, encoding) = encoded_fixture(base.path()).await;
+    let (serve, serve_runtime) = bare_serve_with_runtime(&base.path().join("suffix-s")).await;
+    let runtime = serve_runtime
+        .as_ref()
+        .map(crate::test_runtime::RealRuntime::handle)
+        .expect("Linux fixture runtime");
+    let entry = 44_u32;
+    let session = encoded_session_at(&serve, &file, &encoding, entry).await;
+    let _ = fetched_bytes(&serve, &session, &segment_name(u64::from(entry))).await;
+    let suffix = rendition_of(&serve, &session).await;
+    let producer = suffix.dir.finite_producer().expect("suffix producer");
+    wait_until(
+        "the suffix retires to S",
+        Duration::from_secs(30),
+        async || producer.has_retained_output(),
+    )
+    .await;
+    drop((producer, suffix));
+    // An entry before the suffix: the successor starts there.
+    let _ = fetched_bytes(&serve, &session, &segment_name(0)).await;
+    let successor = rendition_of(&serve, &session).await;
+    assert_eq!(
+        successor.dir.finite_producer().expect("successor").start_entry(),
+        0
+    );
+    assert_eq!(
+        runtime.accounting().expect("accounting").unknown_peak_producers,
+        1,
+        "the successor's R replaced the S"
+    );
+    drop(successor);
+    serve.end(&session, Terminal::Deleted).await;
+}
+
+/// After a restart, a recovered suffix S is evicted rather than left to
+/// poison its key: a fresh create of the same recipe builds normally.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_restart_evicts_a_recovered_suffix_s_and_its_key_builds_fresh() {
+    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let base = crate::test_tempdir().expect("suffix restart fixture");
+    let (file, encoding) = encoded_fixture(base.path()).await;
+    let cache = base.path().join("suffix-restart");
+    {
+        let (serve, _runtime) = bare_serve_with_runtime(&cache).await;
+        let entry = 44_u32;
+        let session = encoded_session_at(&serve, &file, &encoding, entry).await;
+        let _ = fetched_bytes(&serve, &session, &segment_name(u64::from(entry))).await;
+        let suffix = rendition_of(&serve, &session).await;
+        let producer = suffix.dir.finite_producer().expect("suffix producer");
+        wait_until(
+            "the suffix retires to S",
+            Duration::from_secs(30),
+            async || producer.has_retained_output(),
+        )
+        .await;
+        drop((producer, suffix));
+        serve.end(&session, Terminal::Deleted).await;
+    }
+    let (serve, _runtime) = bare_serve_with_runtime(&cache).await;
+    let session = encoded_session_at(&serve, &file, &encoding, 0).await;
+    let _ = fetched_bytes(&serve, &session, &segment_name(0)).await;
+    assert_eq!(
+        rendition_of(&serve, &session)
+            .await
+            .dir
+            .finite_producer()
+            .expect("fresh producer")
+            .start_entry(),
+        0,
+        "the evicted suffix left the key to a fresh producer"
+    );
+    serve.end(&session, Terminal::Deleted).await;
+}
+
+/// One 144p encoded session whose first demand is at `entry`.
+#[cfg(target_os = "linux")]
+async fn encoded_session_at(
+    serve: &Arc<VodServe>,
+    file: &MediaFile,
+    encoding: &Arc<crate::vodencode::Encoding>,
+    entry: u32,
+) -> String {
+    let session = uuid::Uuid::new_v4().to_string();
+    let start = f64::from(entry) * encoding.grid.segment_ticks() as f64
+        / f64::from(encoding.grid.numerator);
+    let mut req = request(&session, start);
+    req.kind = SessionKind::Transcode { height: 144 };
+    serve
+        .try_create(
+            VodRecipeRequest {
+                split_soundtracks: Vec::new(),
+                admission_priority: crate::admission::Priority::Live,
+                root_admission: None,
+                measured_candidate: None,
+                retained_capture: RetainedOutputCapture::New,
+                companion: None,
+                soundtrack: None,
+                request: &req,
+                encoding: Some(Arc::clone(encoding)),
+            },
+            file,
+            &settings(),
+            VodAttribution {
+                user_name: "test",
+                item_title: "Successor generation",
+                supersession_user: "test",
+            },
+            session.clone(),
+        )
+        .await
+        .expect("encoded session");
+    session
+}
+
+/// A seek further than a restart costs, on a fresh finite rendition, is
+/// served by a successor generation at that entry, which holds the one
+/// rebound charge; retiring it returns the whole charge.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn encoded_vod_far_seek_is_served_by_a_successor_generation_with_one_charge() {
+    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let base = crate::test_tempdir().expect("far seek fixture");
+    let (file, encoding) = encoded_fixture(base.path()).await;
+    let (serve, serve_runtime) = bare_serve_with_runtime(&base.path().join("successor")).await;
+    let runtime = serve_runtime
+        .as_ref()
+        .map(crate::test_runtime::RealRuntime::handle)
+        .expect("Linux fixture runtime");
+    let idle = runtime.accounting().expect("idle accounting").used;
+    let pause = &serve.shared.test_hooks().finite_second_segment;
+    let incumbent_pause = pause.arm("predecessor waits after publishing its first segment");
+    let session = encoded_session_at(&serve, &file, &encoding, 0).await;
+    let _ = fetched_bytes(&serve, &session, &segment_name(0)).await;
+    let incumbent_hold = incumbent_pause.reached().await;
+    let predecessor = Arc::downgrade(&rendition_of(&serve, &session).await);
+    let held = runtime.accounting().expect("one producer").used;
+    let far = 44_u32;
+    let name = segment_name(u64::from(far));
+    let successor_pause = pause.arm("successor waits after publishing its first segment");
+    let _ = tokio::join!(fetched_bytes(&serve, &session, &name), async {
+        wait_until(
+            "the far seek closes its predecessor",
+            Duration::from_secs(10),
+            async || {
+                predecessor
+                    .upgrade()
+                    .is_none_or(|rendition| rendition.closed.load(Acquire))
+            },
+        )
+        .await;
+        drop(incumbent_hold);
+    });
+    let successor_hold = successor_pause.reached().await;
+    let successor = rendition_of(&serve, &session).await;
+    assert!(
+        !std::sync::Weak::ptr_eq(&predecessor, &Arc::downgrade(&successor)),
+        "a successor incarnation replaced the producer started at 0"
+    );
+    assert_eq!(
+        successor
+            .dir
+            .finite_producer()
+            .expect("successor producer")
+            .start_entry(),
+        far,
+        "the successor starts at the far entry"
+    );
+    let accounting = runtime.accounting().expect("successor accounting");
+    assert_eq!(accounting.unknown_peak_producers, 1, "exactly one live producer charge");
+    assert!(
+        accounting.used.cpu_ns_per_second <= held.cpu_ns_per_second,
+        "the successor holds the rebound charge, not a second one"
+    );
+    drop(successor_hold);
+    serve.end(&session, Terminal::Deleted).await;
+    let key = successor.key.clone();
+    drop(successor);
+    wait_until(
+        "the successor retires",
+        Duration::from_secs(30),
+        async || {
+            serve.shared.purge_if_dormant(&key, Duration::ZERO).await;
+            !serve.shared.renditions.lock().await.contains_key(&key)
+        },
+    )
+    .await;
+    wait_until(
+        "the successor's whole charge returns",
+        Duration::from_secs(30),
+        async || runtime.accounting().is_ok_and(|accounting| accounting.used == idle),
+    )
+    .await;
+}
+
+/// Two sessions share one suffix rendition. One seeks before the suffix;
+/// the successor generation starts there and both sessions keep playing on
+/// it, each with its reader re-reserved from the successor's lease.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn encoded_vod_two_sessions_both_play_after_one_seeks_before_the_suffix() {
+    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let base = crate::test_tempdir().expect("shared suffix fixture");
+    let (file, encoding) = encoded_fixture(base.path()).await;
+    let (serve, serve_runtime) = bare_serve_with_runtime(&base.path().join("shared-suffix")).await;
+    let runtime = serve_runtime
+        .as_ref()
+        .map(crate::test_runtime::RealRuntime::handle)
+        .expect("Linux fixture runtime");
+    let suffix = 10_u32;
+    let watcher = encoded_session_at(&serve, &file, &encoding, suffix).await;
+    let seeker = encoded_session_at(&serve, &file, &encoding, suffix).await;
+    let _ = fetched_bytes(&serve, &watcher, &segment_name(u64::from(suffix))).await;
+    let predecessor = rendition_of(&serve, &watcher).await;
+    assert!(Arc::ptr_eq(&predecessor, &rendition_of(&serve, &seeker).await));
+    drop(predecessor);
+    // The seeker wants the start of the title, before the suffix.
+    let _ = fetched_bytes(&serve, &seeker, &segment_name(0)).await;
+    let successor = rendition_of(&serve, &seeker).await;
+    assert_eq!(
+        successor.dir.finite_producer().expect("successor").start_entry(),
+        0
+    );
+    assert!(
+        Arc::ptr_eq(&successor, &rendition_of(&serve, &watcher).await),
+        "the watcher moved to the same successor"
+    );
+    {
+        let readers = successor.readers.lock().await;
+        assert!(readers.get(&watcher).is_some() && readers.get(&seeker).is_some());
+    }
+    drop(successor);
+    // Both keep playing on the successor.
+    let _ = fetched_bytes(&serve, &seeker, &segment_name(1)).await;
+    let _ = fetched_bytes(&serve, &watcher, &segment_name(u64::from(suffix + 1))).await;
+    assert_eq!(
+        runtime.accounting().expect("accounting").unknown_peak_producers,
+        1,
+        "one charge across both generations"
+    );
+    serve.end(&watcher, Terminal::Deleted).await;
+    serve.end(&seeker, Terminal::Deleted).await;
+}
+
 async fn assert_encoded_neighbor_continuity(
     base: &Path,
     file: &MediaFile,
     encoding: &Arc<crate::vodencode::Encoding>,
 ) {
-    let serve = bare_serve(&base.join("neighbor-renditions"));
+    let (serve, _serve_runtime) = bare_serve_with_runtime(&base.join("neighbor-renditions")).await;
     for entry in [0, 44] {
         let (init, old_first, old_next) = encoded_pair(&serve, file, encoding, entry).await;
         let (new_init, new_next, following) = encoded_pair(&serve, file, encoding, entry + 1).await;
@@ -3906,9 +4731,12 @@ async fn assert_encoded_restarts(
     Arc::get_mut(&mut encoding)
         .expect("new frozen fixture recipe")
         .subtitle_digest = digest;
-    let serve = bare_serve(&base.join("renditions"));
+    let (serve, _serve_runtime) = bare_serve_with_runtime(&base.join("renditions")).await;
     let mut init = None;
     let mut key = None;
+    let purge_restart_rendition = async |key: &str| {
+        serve.shared.purge_if_dormant(key, Duration::ZERO).await;
+    };
     for (ordinal, target) in [0.0, 90.09, 3.0].into_iter().enumerate() {
         let session = format!("encoded-{ordinal}");
         let mut req = request(&session, target);
@@ -3951,6 +4779,11 @@ async fn assert_encoded_restarts(
             key = Some(rendition.key.clone());
         }
         let entry = entry_containing(&rendition.plan, target);
+        let expected = rendition.plan.entry(entry).expect("entry");
+        let (start_ticks, duration_ticks) = (expected.start_ticks, expected.duration_ticks);
+        let timescale = rendition.plan.timescale;
+        // The GET can replace this generation and needs its rich owner to drain.
+        drop(rendition);
         let media = fetched_bytes(&serve, &session, &segment_name(u64::from(entry))).await;
         let head = fetched_bytes(&serve, &session, "init.mp4").await;
         if let Some(init) = &init {
@@ -3994,15 +4827,14 @@ async fn assert_encoded_restarts(
                 }
                 Unit::Fragment(fragment) => {
                     if let Some(video) = video_id.and_then(|id| fragment.track(id)) {
-                        let expected = rendition.plan.entry(entry).expect("entry");
-                        assert_eq!(video.base_decode_time, expected.start_ticks);
-                        assert_eq!(video.duration(), expected.duration_ticks);
+                        assert_eq!(video.base_decode_time, start_ticks);
+                        assert_eq!(video.duration(), duration_ticks);
                         plurx_core::fmp4::validate_encoded_grid(
                             &fragment,
                             parsed_init.as_ref().expect("init before media"),
-                            rendition.plan.timescale,
-                            expected.start_ticks,
-                            expected.duration_ticks,
+                            timescale,
+                            start_ticks,
+                            duration_ticks,
                             encoding.grid.denominator,
                         )
                         .expect("served fragment owns the exact presentation grid");
@@ -4013,9 +4845,7 @@ async fn assert_encoded_restarts(
                         );
                     }
                     if let Some(audio) = audio_id.and_then(|id| fragment.track(id)) {
-                        let expected = rendition.plan.entry(entry).expect("entry");
-                        let boundary =
-                            expected.start_ticks * 48000 / u64::from(rendition.plan.timescale);
+                        let boundary = start_ticks * 48000 / u64::from(timescale);
                         assert_eq!(
                             audio.base_decode_time,
                             boundary.div_ceil(1024) * 1024,
@@ -4037,8 +4867,7 @@ async fn assert_encoded_restarts(
         // legitimately choose a preceding source frame for that boundary.
         // Inspect the frame at the actual seek target so this assertion tests
         // destination content rather than the segment's leading preroll.
-        let entry_start_seconds = rendition.plan.entry(entry).expect("entry").start_ticks as f64
-            / f64::from(rendition.plan.timescale);
+        let entry_start_seconds = start_ticks as f64 / f64::from(timescale);
         let marker_offset = (target - entry_start_seconds).max(0.0);
         let marker_filter = format!("select='gte(t,{marker_offset:.9})',crop=2:2:8:8,format=rgb24");
         let pixel = tokio::process::Command::new(ffmpeg_bin())
@@ -4095,10 +4924,28 @@ async fn assert_encoded_restarts(
             distinct.len() >= encoding.grid.frames_per_segment as usize / 3,
             "encoder preroll must not appear as duplicated/frozen video: {checksums}"
         );
+        let rendition = rendition_of(&serve, &session).await;
         assert!(rendition.failure().is_none(), "{:?}", rendition.failure());
         // Cancel/reap the in-flight producer, then evict materialized media so
         // the same immutable URI must be regenerated on the following seek.
-        serve.end(&session, Terminal::Deleted).await;
+        assert!(serve.end(&session, Terminal::Deleted).await);
+        #[cfg(target_os = "linux")]
+        if rendition.dir.is_finite() {
+            let restart_key = rendition.key.clone();
+            drop(rendition);
+            wait_until(
+                "the exact finite rendition closes before the next restart",
+                Duration::from_secs(30),
+                async || {
+                    purge_restart_rendition(&restart_key).await;
+                    let published = serve.shared.renditions.lock().await.contains_key(&restart_key);
+                    let closing = serve.shared.finite_closing.lock().await.contains_key(&restart_key);
+                    !published && !closing && encoding.admissions.software_in_use() == 0
+                },
+            )
+            .await;
+            continue;
+        }
         rendition.gen_epoch.fetch_add(1, Relaxed);
         let _ = rendition
             .slot
@@ -4117,6 +4964,13 @@ async fn assert_encoded_restarts(
             .expect("evict after reader detach");
         sub_saturating(&serve.shared.working_set, freed.bytes);
     }
+    purge_restart_rendition(key.as_deref().expect("restart rendition key")).await;
+    wait_until(
+        "the dormant rendition retires its encoder",
+        Duration::from_secs(30),
+        async || encoding.admissions.software_in_use() == 0,
+    )
+    .await;
     assert_eq!(
         encoding.admissions.software_in_use(),
         0,
@@ -4521,14 +5375,236 @@ async fn continuous_family_start_preempts_background_and_cleans_up_cancelled_wai
     assert_eq!(pool.software_in_use(), 0);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn performed_encoded_driver_phases_preserve_original_frontier_and_event_time() {
+    use plurx_core::process::observation::{Metric, UnknownReason};
+    use plurx_core::resource_observation::WorkPhase;
+
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let (file, encoding) = encoded_fixture(base.path()).await;
+    let mut rendition = synthetic_rendition(base.path()).await;
+    let live = Arc::get_mut(&mut rendition).expect("unshared rendition");
+    live.recipe.file = file;
+    live.recipe.encoding = Some(Arc::clone(&encoding));
+    let generation = rendition.gen_epoch.load(Relaxed);
+    encoding.reset_active_production(generation, true);
+    // Seed this diagnostic boundary through the real accepted-segment API.
+    // The regression below exercises performed slot transitions; it supplies
+    // no native closure, admission, trial or production qualification proof.
+    encoding.note_active_segment(generation, 0, 12_000);
+    let initial = encoding
+        .resource_service_sample(Instant::now())
+        .expect("original accepted service event")
+        .0;
+    assert_eq!(
+        (initial.generation, initial.completed),
+        (generation, 12_000)
+    );
+
+    // The real empty slot refuses Stop. An unperformed transition cannot
+    // reset the window, change its phase/frontier or refresh its event time.
+    assert!(perform_driver_step(&serve.shared, &rendition, Step::Stop)
+        .await
+        .is_err());
+    let rejected = encoding
+        .resource_service_sample(Instant::now())
+        .expect("failed slot step retains the original accepted event")
+        .0;
+    assert_eq!(
+        (
+            rejected.at,
+            rejected.generation,
+            rejected.phase,
+            rejected.completed
+        ),
+        (
+            initial.at,
+            initial.generation,
+            initial.phase,
+            initial.completed
+        )
+    );
+
+    let mut command = tokio::process::Command::new("sleep");
+    command.arg("60").kill_on_drop(true);
+    let (child, job) = crate::process_control::spawn_job_owned(
+        &mut command,
+        crate::process_control::ChildWork::background("VOD service phase fixture"),
+    )
+    .expect("actual controllable slot child and original lifetime job");
+    let (child_generation, writers) = rendition
+        .slot
+        .attach_registered_job_owned(child, job, 0, None)
+        .await;
+    // This fixture launches no output writer or pipe reader. Its originally
+    // registered empty application boundary is complete; the slot must still
+    // positively kill/wait THIS child before issuing its generation receipt.
+    writers.settled();
+    for (step, phase) in [
+        (Step::Stop, WorkPhase::BufferPaced),
+        (Step::Resume, WorkPhase::Producing),
+    ] {
+        assert!(rendition
+            .slot
+            .try_wait_registered(&child_generation)
+            .await
+            .expect("same original live child before signal")
+            .is_none());
+        let before = Instant::now();
+        perform_driver_step(&serve.shared, &rendition, step)
+            .await
+            .expect("actual performed slot transition");
+        let after = Instant::now();
+        let (event, observation) = encoding
+            .resource_service_sample(after)
+            .expect("performed event survives legacy proof reset");
+        assert_eq!(
+            (event.generation, event.phase, event.completed),
+            (generation, phase, 12_000),
+            "same-generation transition keeps its accepted output frontier"
+        );
+        assert!(event.at >= before && event.at <= after);
+        assert_eq!(observation.interval_ms, 0);
+        assert_eq!(observation.advancing_samples, 0);
+        assert_eq!(
+            observation.units_per_second,
+            Metric::Unknown(UnknownReason::InsufficientEvidence)
+        );
+        // Cross the actual ServiceWindow cadence before replaying the same
+        // physical step. An accepted diagnostic poll must not hide the bug.
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::time::sleep(Duration::from_millis(1_100)),
+        )
+        .await
+        .expect("bounded actual observation cadence");
+        assert!(Instant::now().duration_since(event.at) >= Duration::from_secs(1));
+        assert!(rendition
+            .slot
+            .try_wait_registered(&child_generation)
+            .await
+            .expect("same original child remains alive across cadence")
+            .is_none());
+        let (ack, effect) = rendition
+            .slot
+            .perform_with_effect(step, || {
+                panic!("replayed step must not touch a signal clock")
+            })
+            .await
+            .expect("actual original slot acknowledges replay without signaling");
+        assert_eq!(ack, crate::prodrun::Performed::Done);
+        assert_eq!(effect, crate::prodrun::StepEffect::Unchanged);
+        assert_eq!(
+            perform_driver_step(&serve.shared, &rendition, step)
+                .await
+                .expect("same real driver acknowledges unperformed replay"),
+            crate::prodrun::Performed::Done,
+        );
+        let (replayed, _) = encoding
+            .resource_service_sample(Instant::now())
+            .expect("same original phase event after unperformed replay");
+        assert_eq!(
+            (
+                replayed.at,
+                replayed.generation,
+                replayed.phase,
+                replayed.completed
+            ),
+            (event.at, event.generation, event.phase, event.completed),
+            "a no-signal acknowledgment after cadence must not freshen the original event",
+        );
+        let (retained, stale) = encoding
+            .resource_service_sample(after + Duration::from_secs(30))
+            .expect("poll retains the same original event");
+        assert_eq!(retained.at, event.at);
+        assert_eq!(retained.completed, event.completed);
+        assert_eq!(retained.phase, event.phase);
+        assert_eq!(
+            stale.units_per_second,
+            Metric::Unknown(UnknownReason::Stale)
+        );
+    }
+
+    rendition.gen_epoch.fetch_add(1, Relaxed);
+    let successor = rendition.gen_epoch.load(Relaxed);
+    let before = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        perform_driver_step(&serve.shared, &rendition, Step::Restart { at: 12 }),
+    )
+    .await
+    .expect("original live sleep child must be killed and waited before its natural exit")
+    .expect("actual original child restart termination");
+    let after = Instant::now();
+    let (event, observation) = encoding
+        .resource_service_sample(after)
+        .expect("new-generation retry event survives proof reset");
+    assert_eq!(
+        (event.generation, event.phase, event.completed),
+        (successor, WorkPhase::Retrying, 0),
+        "a successor cannot inherit the old generation's frontier"
+    );
+    assert!(event.at >= before && event.at <= after);
+    assert_eq!(observation.interval_ms, 0);
+    assert_eq!(observation.advancing_samples, 0);
+    assert_eq!(
+        observation.units_per_second,
+        Metric::Unknown(UnknownReason::InsufficientEvidence)
+    );
+    let reap = tokio::time::timeout(
+        Duration::from_secs(5),
+        child_generation.wait_confirmed_reap(),
+    )
+    .await
+    .expect("actual original child wait and writer join");
+    assert!(reap.matches(&child_generation));
+    assert_eq!(reap.writers(), crate::prodrun::WriterSettlement::Settled);
+    assert!(matches!(
+        rendition.slot.belief().await,
+        Producer::Absent { .. }
+    ));
+    assert_eq!(encoding.admissions.snapshot().reservations, 0);
+}
+
 #[tokio::test]
 async fn controlled_continuous_start_defers_companion_until_primary_presentation() {
+    controlled_continuous_companion_case(true).await;
+}
+
+/// The parked companion holds no pool share, so the primary and soundtrack
+/// start under a pool that has no room left for the companion's encoder.
+#[tokio::test]
+async fn controlled_continuous_primary_admits_under_a_pool_the_companion_would_fill() {
+    controlled_continuous_companion_case(false).await;
+}
+
+/// The exact bytes a finite client slot reserved: the largest size its own
+/// validation accepts.
+#[cfg(target_os = "linux")]
+fn charged_slot_bytes(slot: &super::client_state::ClientSlot) -> usize {
+    let (mut low, mut high) = (0_usize, 1_usize << 34);
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if slot.validate_actual(middle).is_ok() {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    low
+}
+
+async fn controlled_continuous_companion_case(pool_includes_companion: bool) {
     use plurx_core::playback::continuous_quality::{
         QualityAttachment, QualityOperation, QualityTransitionRequest,
     };
     let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
     let base = crate::test_tempdir().expect("deferred continuous startup");
+    let store = Arc::new(SqliteStore::open_in_memory().expect("session store"));
     let (file, mut video) = encoded_fixture(base.path()).await;
+    Arc::get_mut(&mut video).expect("new primary recipe").store = store.clone();
     let mut soundtrack = video
         .clone_with_admissions_for_test(video.admissions.clone())
         .await;
@@ -4548,7 +5624,11 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
     refresh_encoded_plan(&file, optional);
     let budget = video.resources().cpu_threads
         + soundtrack.resources().cpu_threads
-        + companion.resources().cpu_threads;
+        + if pool_includes_companion {
+            companion.resources().cpu_threads
+        } else {
+            0
+        };
     video
         .store
         .put_setting(
@@ -4557,8 +5637,7 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
         )
         .await
         .expect("family capacity");
-    let store = Arc::new(SqliteStore::open_in_memory().expect("session store"));
-    let serve = local_serve(base.path().join("deferred-cache"), store.clone());
+    let (serve, _serve_runtime) = local_serve_with_runtime(base.path().join("deferred-cache"), store.clone()).await;
     let parent = uuid::Uuid::new_v4().to_string();
     let generation = uuid::Uuid::new_v4().to_string();
     let primary_id = plurx_core::playback::candidate::CandidateId([7; 16]);
@@ -4618,18 +5697,73 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
         )
         .await
         .expect("foreground pair attaches");
-    let optional_rendition = {
+    // The deferred companion is parked: no Rendition, reader, credit, R or
+    // compatibility permit exists for it before the primary is presented.
+    let companion_key = {
         let sessions = serve.shared.sessions.lock().await;
-        let child = sessions[&parent]
+        let session = &sessions[&parent];
+        assert!(!session
             .children
             .iter()
+            .any(|child| child.candidate_id == Some(companion_id)));
+        let parked = session
+            .parked_children
+            .iter()
             .find(|child| child.candidate_id == Some(companion_id))
-            .expect("companion");
-        assert!(child._reservation.is_none());
-        assert!(child.companion_bootstrap);
-        assert!(child.rendition.readers.lock().await[&child.reader_id].authority_only);
-        Arc::clone(&child.rendition)
+            .expect("parked companion");
+        assert!(parked.controlled);
+        // The parked intent the parent's session record charges: its key,
+        // boxed request with that request's own heap, and its recipe.
+        let parked_bytes = parked.requested_heap_bytes().expect("measurable parked child");
+        assert!(
+            parked_bytes
+                >= parked.rendition_key.capacity()
+                    + std::mem::size_of::<crate::transcode::SessionRequest>()
+                    + parked.request.requested_heap_bytes().expect("request bytes")
+                    + std::mem::size_of::<crate::vodencode::Encoding>()
+        );
+        parked.rendition_key.clone()
     };
+    let companion_is_parked = async || {
+        let parked = serve.shared.sessions.lock().await[&parent]
+            .parked_children
+            .iter()
+            .any(|child| child.rendition_key == companion_key);
+        parked && !serve.shared.renditions.lock().await.contains_key(&companion_key)
+    };
+    assert!(companion_is_parked().await);
+    // The first finite charge of the parent's record is the real one: it
+    // covers its children and the parked intent.
+    #[cfg(target_os = "linux")]
+    let create_charge = {
+        let sessions = serve.shared.sessions.lock().await;
+        let session = &sessions[&parent];
+        let charged = charged_slot_bytes(
+            session
+                .finite_session_slot
+                .as_ref()
+                .expect("a finite parent charges its record"),
+        );
+        let parked = session
+            .parked_children
+            .iter()
+            .map(|child| child.requested_heap_bytes().expect("measurable parked child"))
+            .sum::<usize>()
+            + session.parked_children.capacity()
+                * std::mem::size_of::<super::session::ParkedMediaReader>();
+        let children = session.children.capacity()
+            * std::mem::size_of::<super::session::ParentMediaReader>();
+        assert!(session.children.capacity() > 0, "children are in the record");
+        assert!(
+            charged >= std::mem::size_of::<super::session::Session>() + children + parked,
+            "create charge {charged} covers children {children} and parked intent {parked}"
+        );
+        charged
+    };
+    if !pool_includes_companion {
+        assert!(serve.end(&parent, Terminal::Deleted).await);
+        return;
+    }
     let deadline = || Instant::now() + Duration::from_secs(30);
     let first = serve
         .continuous_family_description_before(&parent, deadline())
@@ -4643,7 +5777,7 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
     assert_eq!(first["family_revision"], 1);
     assert_eq!(first["video"].as_array().expect("video").len(), 1);
     assert!(
-        !optional_rendition.dir.has_init().await,
+        companion_is_parked().await,
         "optional producer has no source demand before presentation"
     );
     let transaction = uuid::Uuid::new_v4().to_string();
@@ -4666,7 +5800,7 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
         transaction_id: transaction,
         operation: QualityOperation::Prepare {
             intent_revision: 1,
-            target_rendition_id: primary_key,
+            target_rendition_id: primary_key.clone(),
         },
     };
     let mut request = super::vod_serve_quality::QualityScheduleRequest {
@@ -4704,8 +5838,59 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
             .await
             .expect("accepted primary bytes");
         assert!(
-            !optional_rendition.dir.has_init().await,
+            companion_is_parked().await,
             "append facts alone do not start companion"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // A second unprofiled video cannot start while the primary owns an
+        // unknown native task peak. Keep the primary attached and serve it
+        // through completion so the optional start has real physical headroom.
+        let primary = rendition_of(&serve, &parent).await;
+        let producer = primary.dir.finite_producer().expect("finite primary");
+        let entries = u32::try_from(primary.plan.len()).expect("primary entries");
+        drop(primary);
+        for index in 0..entries {
+            let child = ChildMediaRequest {
+                role: "video".into(),
+                rendition: primary_key.clone(),
+                kind: "segment".into(),
+                object: format!("{index}.m4s"),
+            };
+            wait_until(
+                "primary video fragment is available",
+                Duration::from_secs(30),
+                async || {
+                    let publication = serve
+                        .child_segment_before(&parent, &child, deadline())
+                        .await
+                        .expect("primary parent");
+                    match publication.result {
+                        Ok(Some(_)) => {
+                            assert!(
+                                serve
+                                    .commit_resolved_media(&parent, &publication.owner, Some(index))
+                                    .await
+                            );
+                            true
+                        }
+                        Err(VodError::Pending { .. }) => false,
+                        other => panic!("primary fragment {index}: {:?}", other.map(|_| ())),
+                    }
+                },
+            )
+            .await;
+        }
+        wait_until(
+            "the complete primary retires to retained video",
+            Duration::from_secs(30),
+            async || producer.retained_without_producer(),
+        )
+        .await;
+        assert!(
+            companion_is_parked().await,
+            "completion alone leaves the companion parked"
         );
     }
     transition.sequence += 1;
@@ -4719,20 +5904,42 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
         .quality_schedule_before(&parent, &owner, &request, deadline())
         .await
         .expect("first-frame acknowledgement");
-    {
+    let optional_rendition = {
         let sessions = serve.shared.sessions.lock().await;
-        let child = sessions[&parent]
+        let session = &sessions[&parent];
+        assert!(session.parked_children.is_empty(), "presentation installs it");
+        let child = session
             .children
             .iter()
             .find(|child| child.candidate_id == Some(companion_id))
-            .expect("companion");
+            .expect("installed companion");
+        assert_eq!(child.rendition.key, companion_key);
+        assert!(child.companion_bootstrap);
         assert!(child._reservation.is_some());
         assert!(!child.rendition.readers.lock().await[&child.reader_id].authority_only);
-    }
+        #[cfg(target_os = "linux")]
+        {
+            let installed = charged_slot_bytes(
+                session
+                    .finite_session_slot
+                    .as_ref()
+                    .expect("the installed record stays charged"),
+            );
+            assert!(
+                installed < create_charge,
+                "installing the companion drops its parked intent from the charge"
+            );
+        }
+        Arc::clone(&child.rendition)
+    };
+    // Verified means published and observed: the init and its identity.
     wait_until(
         "companion verified init",
         Duration::from_secs(15),
-        async || optional_rendition.dir.has_init().await,
+        async || {
+            optional_rendition.dir.has_init().await
+                && optional_rendition.identity.lock().await.identity.is_some()
+        },
     )
     .await;
     let second = serve
@@ -4751,4 +5958,132 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
         .contains(&first["video"][0]));
     assert_eq!(second["audio"], first["audio"]);
     assert!(serve.end(&parent, Terminal::Deleted).await);
+}
+
+/// A finite rendition holds its own admitted claim from its build, so a
+/// permit wait on the shared Encoding belongs to another rendition of the
+/// recipe. Its expired verdict reads only its own producer state and names
+/// what that state knows: admitted, not started before the deadline.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_expired_finite_verdict_reads_its_own_producer_not_a_sibling_permit_wait() {
+    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let base = crate::test_tempdir().expect("finite verdict");
+    let (file, encoding) = encoded_fixture(base.path()).await;
+    encoding
+        .store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "2")
+        .await
+        .expect("one recipe exactly fills the pool");
+    let (serve, _serve_runtime) = bare_serve_with_runtime(&base.path().join("renditions")).await;
+    let rendition = serve
+        .shared
+        .build_rendition(
+            "finite-verdict",
+            None,
+            Recipe {
+                audio_excluded: false,
+                source_telemetry: false,
+                retained_logical: None,
+                measured_candidate: None,
+                file,
+                audio_index: None,
+                aac: true,
+                audio_delivery: None,
+                video: CopyVideoOptions::new(false, false),
+                dv_refit_gain: None,
+                source_object_version: Some(encoding.source_object_version.clone()),
+                cluster_cache_key: None,
+                copy_index_init_contract: None,
+                encoding: Some(Arc::clone(&encoding)),
+            },
+            encoding.grid.plan(96_000, 0),
+            &settings(),
+        )
+        .await
+        .expect("a finite rendition admitted at build");
+    assert!(rendition.dir.is_finite());
+    // The finite claim fills the pool, so a sibling's permit request on the
+    // same recipe is refused and left waiting.
+    assert!(encoding.try_permit().await.is_none());
+    assert!(encoding.is_waiting() && encoding.last_refusal().is_some());
+    let belief = rendition.producer_belief().await;
+    assert!(matches!(belief, Producer::Absent { .. }), "{belief:?}");
+    match rendition
+        .finite_materialize_verdict_bounded(1, belief)
+        .expect("bounded verdict")
+    {
+        MaterializeVerdict::Producer(cause) => assert!(
+            cause.contains("its admitted producer had not started before the deadline"),
+            "{cause}"
+        ),
+        other => panic!("a sibling's permit wait is not this rendition's capacity: {other:?}"),
+    }
+    encoding.cancel_wait();
+    let key = rendition.key.clone();
+    drop(rendition);
+    serve.shared.purge_if_dormant(&key, Duration::ZERO).await;
+    wait_until(
+        "the finite rendition returns its claim",
+        Duration::from_secs(30),
+        async || encoding.admissions.software_in_use() == 0,
+    )
+    .await;
+}
+
+/// A finite rendition is never a legacy candidate-cache source: its output is
+/// read only under its finite custody, and a completed finite output is
+/// offered through the retained registry's measured proof instead.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_finite_rendition_is_never_read_as_a_legacy_candidate_cache() {
+    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let base = crate::test_tempdir().expect("finite candidate cache");
+    let (file, mut encoding) = encoded_fixture(base.path()).await;
+    let candidate = [11; 32];
+    Arc::get_mut(&mut encoding)
+        .expect("unique recipe")
+        .candidate_recipe = Some(candidate);
+    let file_id = file.id;
+    let plan_digest = encoding.plan.plan_digest();
+    let (serve, _serve_runtime) = bare_serve_with_runtime(&base.path().join("renditions")).await;
+    let mut req = request("finite-candidate", 0.0);
+    req.kind = SessionKind::Transcode { height: 144 };
+    serve
+        .try_create(
+            VodRecipeRequest {
+                admission_priority: crate::admission::Priority::Live,
+                encoding: Some(Arc::clone(&encoding)),
+                ..(&req).into()
+            },
+            &file,
+            &settings(),
+            VodAttribution {
+                user_name: "test",
+                item_title: "finite candidate",
+                supersession_user: "test",
+            },
+            "finite-candidate".into(),
+        )
+        .await
+        .expect("finite attachment");
+    let rendition = rendition_of(&serve, "finite-candidate").await;
+    assert!(rendition.dir.is_finite());
+    assert!(!fetched_bytes(&serve, "finite-candidate", INIT_NAME)
+        .await
+        .is_empty());
+    for index in 0..rendition.plan.len() {
+        assert!(
+            !fetched_bytes(&serve, "finite-candidate", &segment_name(index as u64))
+                .await
+                .is_empty()
+        );
+    }
+    assert!(
+        !serve
+            .complete_candidate_cache(file_id, candidate, &plan_digest)
+            .await,
+        "a finite output is not read through its directory as a legacy cache"
+    );
+    serve.end("finite-candidate", Terminal::Deleted).await;
 }

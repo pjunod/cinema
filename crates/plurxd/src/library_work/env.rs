@@ -79,6 +79,8 @@ pub(super) struct TokioEnvironment<'a> {
     publisher: Option<PublicationStore<'a>>,
     cancellation: CancellationToken,
     lease: Option<Arc<ActiveJobLease>>,
+    // Same original admission, shared with existing native/FS workers.
+    // One requested Arc allocation is not a native/allocator peak bound.
     admission: Option<Arc<crate::transcode::FragmentAdmission>>,
     active: Option<crate::background_jobs::ActiveBackgroundJob>,
     // Plain data and borrows: no release order to preserve.
@@ -160,6 +162,7 @@ impl<'a> TokioEnvironment<'a> {
         let shutdown = queue_loss.clone();
         // The future owns its publisher and a domain reference. It stays in this
         // Option across RevokeDomain and CancelWork and is consumed by JoinWork.
+        // Its native/FS workers retain the same original admission keeper.
         self.work = Some(Box::pin(async move {
             // This is the library job's owned stop/read-join driver. Its
             // controller reaches the probe child and the private source bridge

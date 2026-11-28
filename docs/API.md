@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-24, plurx has 449 routes declared by the ordinary listener's
+As of 2026-11-25, plurx has 454 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 449 routes across the registered routers.
+plurx has 454 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -496,11 +496,11 @@ of never storing it.
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| GET | `/api/v1/settings` | admin | Full settings snapshot, from one store read |
+| GET | `/api/v1/settings` | admin | Full settings snapshot; capacity provenance includes a separate atomic revision snapshot |
 | PUT | `/api/v1/settings` | admin | Partial update; returns the new full snapshot |
+| PUT | `/api/v1/settings/transcode-capacity` | admin | Explicit Automatic/limit choices in one revision-CAS transaction; returns settings, or 409 on stale form/unavailable schema |
+| GET | `/api/v1/system` | admin | Environment diagnostics, counters and `resource_ownership` (node-local selected playback accounting, explicit Unknown peaks, startup custody and optional bounded planning-owner/cleanup counts and `copy_cleanup` holds with original reservation vectors and typed reasons; null means unavailable, an empty array means no holds observed, and restart alone grants no refund; not whole-node coverage) |
 
-Source readers (source-lease plan step 4) are configured per library root. `source_readers_per_root` (1–16, default 2) is the cluster-wide default maintenance budget for each root, plus one separate slot for live demand; playback is not counted. `source_readers_root_overrides` maps canonical `library_id/UPPERCASE_HEX_UTF8_ROOT_PATH` IDs to 1–16 or null (restore default). Numeric overrides name configured roots; null can clear a removed root. `storage_domain_source_readers` maps domain IDs to optional aggregate limits (1–16 or null); unset is unlimited, so merely mapping roots to one NAS does not serialize them. Lowering a limit saves without stopping existing readers; new admissions wait. `GET /api/v1/analysis/summary` reports `source_capacity` with `per_root`, `roots` (root ID, library/name/path, effective readers, override flag, occupancy and waiting-to-apply), informational `nodes` occupancy, and optional `domains` caps. `source_io_holders` identifies each lease/key, node, priority and live demand; `counts_against` is `root`, `domain`, `unrooted` or `none`. Current-root projection keeps existing readers and playback visible after root edits while retaining admitted physical scopes until they close.
-| GET | `/api/v1/system` | admin | Environment diagnostics and counters |
 | PUT | `/api/v1/system/transcoder` | admin | Saves this node's backend preference for its next restart |
 | POST | `/api/v1/system/transcoder` | admin | Starts an idle-node capability check and benchmark |
 | POST | `/api/v1/system/video-processing/reprobe` | admin | Requests a new node-local video-processing compatibility generation (macOS processing graphs, or Linux strict Dolby graphs with their per-graph refusal reasons) and returns the current reports. Saved preferences and running plans are unchanged |
@@ -532,6 +532,14 @@ Source readers (source-lease plan step 4) are configured per library root. `sour
 | DELETE | `/api/v1/activity/retained/{nonce}` | admin | Releases one retained rolling output this node holds |
 | DELETE | `/api/v1/activity/processes/{pid}` | admin | Kills one child process the Activity page lists |
 
+Source readers (source-lease plan step 4) are configured per library root. `source_readers_per_root` (1–16, default 2) is the cluster-wide default maintenance budget for each root, plus one separate slot for live demand; playback is not counted. `source_readers_root_overrides` maps canonical `library_id/UPPERCASE_HEX_UTF8_ROOT_PATH` IDs to 1–16 or null (restore default). Numeric overrides name configured roots; null can clear a removed root. `storage_domain_source_readers` maps domain IDs to optional aggregate limits (1–16 or null); unset is unlimited, so merely mapping roots to one NAS does not serialize them. Lowering a limit saves without stopping existing readers; new admissions wait. `GET /api/v1/analysis/summary` reports `source_capacity` with `per_root`, `roots` (root ID, library/name/path, effective readers, override flag, occupancy and waiting-to-apply), informational `nodes` occupancy, and optional `domains` caps. `source_io_holders` identifies each lease/key, node, priority and live demand; `counts_against` is `root`, `domain`, `unrooted` or `none`. Current-root projection keeps existing readers and playback visible after root edits while retaining admitted physical scopes until they close.
+
+`GET /api/v1/system` may include `resource_ownership.local_direct_service`.
+It reports bytes emitted from verified ranges by active, admitted local Linux
+file bodies. Deadline slack refers to the original read deadline. `null` means
+observation is unavailable and `[]` means no active bodies were observed.
+Cleanup continues under the original owner independently of this diagnostic.
+
 ### 5.1 Settings
 
 `GET` builds its response from **one** snapshot read, not per-key reads: on
@@ -558,6 +566,31 @@ defaults. Every fallible field is validated and normalized *before* the first
 write, because settings are persisted one at a time and a later bad field must
 not leave an earlier policy change in force —
 `dv_disk_keep_original = false` is the destructive case that forced the rule.
+
+`transcode_capacity_settings` is a read-only stored-provenance report for
+`hardware_sessions` and `software_pool_threads`: `state` is `absent`,
+`legacy_ambiguous`, `explicit` or `automatic`; `stored_present`, nullable
+`stored_value` and `provenance_valid` distinguish storage from defaults and
+malformed/binding-mismatched records. `zero_means` preserves hardware-disabled
+versus software-serialized semantics. GET performs no initialization or write.
+`transcode_capacity_revision` is the atomic revision for that report (null if
+the provenance schema cannot be verified); unverified companions cannot report
+Automatic. The two legacy numeric DTO fields still report resolved old limits.
+An unchanged numeric GET→PUT echo preserves absence and mode.
+
+`PUT /api/v1/settings/transcode-capacity` accepts `expected_revision` and only
+dirty `hardware_sessions` / `software_pool_threads` choices, each either
+`{"mode":"automatic"}` or `{"mode":"explicit","value":0}` (a nonnegative
+signed-storage integer). Unknown fields, empty choices and corrupt rollback
+caches are refused. Automatic preserves the stored numeric rollback cache; it
+never persists this node's resolved core count. Numeric legacy writes, even
+same-value raw UPSERT/REPLACE, invalidate old provenance and advance the revision.
+This mode writer does not itself prove measured capacity or authorize expansion.
+Recognized SQLite→cluster imports validate bound companions and load them last;
+unversioned/mismatched companions are omitted, numeric ceilings retained. The
+import receipt records hardware/software `capacity_provenance_preserved` flags;
+parity digests describe this explicitly normalized import. Intact versioned
+full-image restore retains matching records; schema-less restore is conservative.
 
 `macos_video_processing_enabled` and `macos_hevc_output_enabled` are
 admin-writable booleans, both defaulting to `false`. They independently choose
@@ -644,6 +677,22 @@ minute and anything shorter would be a lie dressed as a setting.
 applied at startup; `encoder_selected` and `tone_map` report what its probes
 actually selected. `hwaccel_requested` is the saved node preference, and
 `hwaccel_restart_required` distinguishes a pending change from active state.
+
+`resource_limits` reports node-local `available_threads`, `cpu_ns_per_second`,
+`memory_ceiling_bytes`, `open_file_ceiling` and `age_ms`. Dimensioned values use
+`{"state":"known","value":123}` or `{"state":"unknown","value":"reason"}`;
+unknown is never zero, idle, or permission to expand. Thread width is not measured
+CPU demand. Linux cgroup-v2 constraints include visible ancestor ceilings;
+inaccessible, hidden, unsupported or unbounded containment stays Unknown rather
+than falling back to host RAM/core counts. The read-only snapshot is cached for
+one second and does not change admission or configure the host.
+
+`resource_graphs` contains at most 64 current managed graphs plus `truncated`.
+Each row reports its daemon-local `graph`, `managed_children`, sum of member CPU
+ns per second and RSS bytes, and explicitly Unknown complete-graph CPU coverage.
+Member RSS may count shared pages more than once; it is not a peak-allocation
+bound. Group IDs are scoped to this daemon lifetime, not stable workload IDs or
+metric labels. A child leaving this diagnostic inventory is not proof of reap.
 
 `ffmpeg_support` reports `executable`, optional `expected_executable`,
 `required_package`, `expected_version`, `executable_version`,
@@ -899,6 +948,16 @@ program, the requested and kernel-reported `nice` / I/O / `oom_score_adj`,
 whether the class was applied, and whether it can be stopped. It lists this
 node's children only, not its peers'.
 
+Each process also carries `resources`: tagged identity-bound cumulative leader
+CPU nanoseconds/resident bytes, CPU ns per wall second, sample age and explicit
+incomplete-tree Unknown. A readable leader counter is not a graph-total,
+playable-output or spare-capacity claim. Samples share a one-second per-child
+cache; unavailable counters, pid reuse and stale windows never become zero.
+Optional `resource_graph` associates actual managed helper/encoder registrations
+within this daemon. It is diagnostic-only, not a serialized permit, graph-total
+measurement, descendant-closure proof or release receipt. An absent grouping is
+unknown; task-local association does not implicitly propagate to spawned tasks.
+
 Analysis progress may include paired `durable_job_id` and `durable_fence`
 fields for an explicitly correlated execution attempt. Job summaries include
 `fence`, the monotonic attempt number, and `library_id` for library work,
@@ -919,6 +978,14 @@ instantaneous admission observation, not a guarantee for a particular job.
 Older or unavailable peers have no entry. The signed internal Activity
 snapshot carries this optional projection within its existing byte bound;
 ordinary household responses do not expose it.
+
+Detailed Activity and its signed peer snapshot can include
+`live_tv[].output_service`. The object carries `generation`, `phase`
+(`input_paced`), `committed_segment_bytes` and `sample_age_ms`. The
+original producer counts each complete, verified segment when it first
+enters an accepted playlist. The sample age includes time in the peer
+cache. Older peers and rows without a current sample can omit the object.
+Output follows the live input, so encoder capacity remains unknown.
 
 `GET /api/v1/cluster/jobs` additionally returns `active_jobs` independently of
 the selected queue filter: up to 100 running and 100 cancelling assignments,
@@ -2176,6 +2243,19 @@ presentation, and its arm carries `producer_state`, `producer_hold`,
 `fetched_end_ms`, `ahead_seconds`, `materialized_segments`/`_bytes`,
 `planned_segments`/`_bytes`, `working_set_bytes` and its budget, `admitted`,
 `delivered_bytes`, `delivered_bps`, `suspended`, `final`.
+
+Selected finite software producers also expose optional `resource_service`:
+`generation`, `phase`, `unit`, `completed`, `units_per_second`, `interval_ms`,
+`advancing_samples`, `deadline_slack_ms` and `queued_bytes`. Metrics are tagged
+`{"state":"known","value":...}` or `{"state":"unknown","value":"reason"}`.
+Only fresh durable output advances this observation. Startup, pacing and
+retained-cache reads do not establish encoder capacity; unknown speed is never
+zero. Media-millisecond rates divided by 1000 give realtime multiples. The web
+player's Producer row displays this diagnostic when present; older responses
+retain their existing display. It conveys no reservation or compatibility proof.
+Continuous VOD may also report `audio_resource_service` with the same shape.
+It comes from the attached shared AAC producer and uses that soundtrack's
+media clock and generation.
 
 `published_end_ms` and `ready_ahead_end_ms` answer different questions.
 `published_end_ms` is how much of the title exists, measured from segment 0;
@@ -3477,8 +3557,15 @@ Runtime observation expires after 20 seconds. `attempt_bytes_written` and
 `write_bps` count successful application writes in the current attempt; they
 are not decoded-video, filesystem-sync or playable-duration claims. A
 `total_bytes_written` value exists only when the owner knows the distinct
-prior-attempt baseline. Every response in this block is private and
-`no-store`.
+prior-attempt baseline. The optional `observation.capture_service` describes
+an input-paced sample from that attempt. `sample_age_ms` gives the age of
+its completed write and `acknowledged_bytes` gives the cumulative bytes at
+that sample. `write_deadline_slack_ms` measures the remaining time on the
+write timeout at completion. `queued_write_bytes` counts outstanding bytes
+reserved by that sink after the write. `null` means the corresponding fact
+is unavailable or older than 15 seconds. Older owners and attempts without
+a positive sample omit `capture_service`. Every response in this block is
+private and `no-store`.
 
 The session routes take no account bearer at all, and an `Authorization`
 header on them is ignored. Two consequences follow: their capability values
@@ -3912,6 +3999,25 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | POST | `/api/v1/cluster/learner/join/{redeem,finalize}` | **learner token digest** | The same on the learner path |
 | GET | `/api/v1/cluster/artwork/{filename}` | **cluster HMAC** | Serves node-local artwork to a peer |
 
+`POST /api/v1/cluster/media/offers` reports `shared_source_pressure` once for
+the requested file. `foreground_window_protected` means the storage arbiter
+is protecting a foreground reader's window. `background_reader_slots_held`
+means two distinct background holders use the same applied domain.
+`unknown` covers unavailable or incomplete evidence. These are advisory
+facts about existing commitments. The worker still checks source access and
+admission when it prepares playback.
+
+`GET /api/v1/cluster/media` can include `nodes[].io.relay_ingress`.
+`POST /api/v1/cluster/media/offers` reports the answering ingress's
+optional `local_relay_ingress` separately from the worker offers. Each
+object reports `downstream_queue` and `upstream_body`, with `waits`,
+`waited_micros` and `no_progress_deadlines` for each. The first measures
+waiting for space in the relay queue. The second measures waiting for the
+peer's response body. `body_bytes_handed_to_http` counts bytes handed to
+the local HTTP body in the same 30-second observation window. Network and
+egress capacity remain unknown, and
+`network_capacity_bytes_per_second` is `null`.
+
 A fragment job retry retains its exact copy-video variant. If the source or
 pipeline changed so that variant cannot be resolved, it returns conflict; use
 the media detail analysis action to request a new current generation.
@@ -4293,6 +4399,9 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | POST | `/_internal/v1/live-tv/retire`, `/_internal/v1/live-tv/resume`, `/_internal/v1/live-tv/start-state` | 1 KiB | Retires a viewer's public start id on the owner, hands back the session it still owns, or reports what became of it. Three paths rather than one with a mode flag: `resume` selects a session, cancels the others and fences an id it has never seen, and a status read may do none of that. New paths rather than new fields on the signed start bodies: an owner that predates them answers 404, which an ingress renders as a typed answer that proves nothing about the tuner |
 | POST | `/internal/cluster/media/sessions/start`, `/internal/cluster/media/sessions/activate` | 96 / 128 KiB | Starts and confirms a remote media session |
 | POST | `/internal/cluster/media/sessions/prepare` | 96 KiB | Validates an already-reserved successor identity, primes its durable recipe on the target owner, and returns only after the existing actor slot accepts it |
+| POST | `/internal/cluster/media/adaptive-attempts/status` | 256 KiB | Authenticated peer read of the exact durable adaptive attempt and its separately reported local owner state; this status is not native cleanup proof |
+| POST | `/internal/cluster/media/adaptive-attempts/prepare` | 256 KiB | Authenticated original-worker replay; private causal v2 registration/grant retains the same charged P/M before ACK, fixes its worker cutoff from the original registration anchor, checks strict cluster clock evidence only when the grant is derived and accepted, and then closes admitted P/R entry on local clock evidence only |
+| POST | `/internal/cluster/media/adaptive-attempts/adopt`, `/internal/cluster/media/adaptive-attempts/cancel` | 256 KiB | Authenticated exact-operation adoption or fencing of a registered finite worker; the Store row coordinates identity while the original local owner retains physical cleanup |
 | POST | `/internal/cluster/media/sessions/abort`, `/internal/cluster/media/sessions/relay` | 96 KiB | Settles an abort; relays one owned HLS resource |
 | POST | `/internal/cluster/media/sessions/control` | 20 KiB | Relays one playback-control exchange |
 | POST | `/internal/media-sessions/sharing-ingress-close` | 2 KiB | Exact-request member authentication and current durable ownership authorize closure of one registered Source/B ingress driver. Binds principal, incarnation, owner identity/epoch, ingress boot, physical driver and registration sequence. Returns an exact member-signed receipt bound to the request nonce and path only after actual accepted-driver closure; absence, restart and timeout remain unavailable. |

@@ -390,6 +390,26 @@ missing = "fail"
 timeout_seconds = 600
 
 [[checks]]
+id = "finite-software-vod-lifecycle"
+title = "Ordinary Linux software VOD native custody, counted response, and retained refund"
+command = "cargo test -p plurxd --features cluster-integration-tests vodserve::tests::ordinary_selected_finite_vod_retains_s_reuses_producer_claim_and_refunds_on_evict -- --exact --nocapture"
+profiles = ["nightly"]
+platforms = ["linux"]
+requires = ["cargo", "ffmpeg", "ffprobe"]
+missing = "fail"
+timeout_seconds = 1800
+
+[[checks]]
+id = "finite-software-vod-restart"
+title = "Ordinary Linux software VOD recovers charged dormant output after process restart"
+command = "cargo test -p plurxd --features cluster-integration-tests vodserve::tests::ordinary_selected_finite_vod_reuses_dormant_s_after_process_restart -- --exact --nocapture"
+profiles = ["nightly"]
+platforms = ["linux"]
+requires = ["cargo", "ffmpeg", "ffprobe"]
+missing = "fail"
+timeout_seconds = 1800
+
+[[checks]]
 id = "live-tv-hardware"
 title = "A real HDHomeRun tunes, reports its own busy tuners, and hands them back"
 command = "scripts/live-tv-hardware --self-host --device \"$PLURX_LIVE_TV_DEVICE\" --tuners \"${PLURX_LIVE_TV_TUNERS:-1}\" --out target/live-tv-hardware"
@@ -491,9 +511,68 @@ paths = [
   # each plan and its cold and warm timings on both backends' schemas.
   "crates/plurx-core/examples/query_plans/{main,calls,bench}.rs",
   "crates/plurx-core/src/{cluster,config,domain,error,fs_secure,fs_secure_windows,lib,media_io,testfixtures}.rs",
+  "crates/plurx-core/src/fs_secure/**",
+  "crates/plurx-core/src/source_identity.rs",
   "crates/plurx-core/src/config/**",
   "crates/plurx-core/src/content_analysis.rs",
+  "crates/plurx-core/src/resource_limits.rs",
+  "crates/plurx-core/src/resource_limits/admission.rs",
+  "crates/plurx-core/src/resource_history.rs",
+  "crates/plurx-core/src/resource_observation.rs",
+  "crates/plurx-core/src/resource_policy.rs",
+  "crates/plurx-core/src/resource_settings.rs",
+  "crates/plurx-core/src/store/resource_settings_schema.rs",
+  "crates/plurx-core/src/store/planning_capacity.rs",
+  "crates/plurx-core/src/store/planning_capacity/tests.rs",
+  "crates/plurx-core/tests/store_contract/planning_capacity.rs",
+  "crates/plurx-core/src/store/hiqlite_import/resource_settings_tests.rs",
+  "crates/plurx-core/tests/store_contract/resource_settings.rs",
+  "crates/plurxd/src/http/tests/resource_capacity.rs",
+  "crates/plurx-core/src/adaptive_resources.rs",
+  "crates/plurx-core/src/adaptive_resources/capacity.rs",
+  "crates/plurx-core/src/adaptive_resources/claim_tests.rs",
+  "crates/plurx-core/src/adaptive_resources/memory_claim.rs",
+  "crates/plurx-core/src/adaptive_resources/finalization_support.rs",
+  "crates/plurx-core/src/adaptive_resources/finalization_support/**",
+  "crates/plurx-core/src/adaptive_resources/task_claim.rs",
+  "crates/plurx-core/src/adaptive_resources/history_mix.rs",
+  "crates/plurx-core/src/adaptive_resources/history_mix/**",
+  "crates/plurx-core/src/adaptive_resources/owner_inventory.rs",
+  "crates/plurx-core/src/adaptive_resources/owner_inventory/**",
+  "crates/plurx-core/src/adaptive_resources/retained.rs",
+  "crates/plurx-core/src/adaptive_resources/retained/**",
+  "crates/plurx-core/src/adaptive_resources/successor.rs",
+  "crates/plurx-core/src/adaptive_resources/successor/**",
+  "crates/plurx-core/src/adaptive_resources/physical_graph.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/child.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/finite_native.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/never_acquired.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/fixed_probe.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/fixed_engine.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/copy_vod.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/copy_vod/syscall_fixture.rs",
+  "crates/plurx-core/src/process/fixed_planning_engine.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/budgets.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/live_close.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/live_close/**",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/live_jobs.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/live_jobs/**",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/tests.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/source_files.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/finite_pipes.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/finite_vod.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/source_files/tests.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/source_files/tests/**",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/pipe_drains.rs",
+  "crates/plurx-core/src/adaptive_resources/physical_graph/pipe_drains/**",
+  "crates/plurx-core/src/adaptive_resources/runtime.rs",
+  "crates/plurx-core/src/adaptive_resources/runtime/operations/finite_vod.rs",
+  "crates/plurx-core/src/adaptive_resources/runtime/**",
+  "crates/plurx-core/src/resource_custody.rs",
+  "crates/plurx-core/src/resource_custody/**",
   "crates/plurx-core/src/store/mod.rs",
+  "crates/plurx-core/src/store/adaptive_resource_attempts.rs",
+  "crates/plurx-core/src/store/adaptive_resource_attempts/**",
   "crates/plurx-core/src/store/scan_identity_repair.rs",
   "crates/plurx-core/src/store/dv_conversion.rs",
   "crates/plurx-core/src/store/hiqlite_dv_conversion.rs",
@@ -528,6 +607,7 @@ paths = [
   "crates/plurx-core/src/store/background_jobs_source_service.sql",
   "crates/plurx-core/src/store/source_checkpoints.sql",
   "crates/plurx-core/src/store/hiqlite_background_jobs.rs",
+  "crates/plurx-core/src/store/encoded_output_publications.{rs,sql}",
   "crates/plurx-core/src/store/sqlite/background_jobs.rs",
   "crates/plurx-core/src/store/hiqlite_sessions.rs",
   "crates/plurx-core/src/store/quality_cancellation.rs",
@@ -739,6 +819,7 @@ paths = [
   "crates/plurx-core/src/store/background_jobs_source_service.sql",
   "crates/plurx-core/src/store/source_checkpoints.sql",
   "crates/plurx-core/src/store/hiqlite_background_jobs.rs",
+  "crates/plurx-core/src/store/encoded_output_publications.{rs,sql}",
   "crates/plurx-core/src/store/sqlite/background_jobs.rs",
   "crates/plurx-core/src/store/hiqlite_reading.rs",
   "crates/plurx-core/src/store/hiqlite_annotations.rs",
@@ -896,6 +977,10 @@ id = "cluster.media-observation"
 title = "Authenticated media snapshots and bounded offers"
 contract = "Exact voter media requests bind sender, target, timestamp, random nonce, method, normalized route, and the raw-body digest; forged, stale, replayed, cross-target, mutated, household-bearer, redirected, oversized, or deadline-exceeding requests fail closed without rejecting identical concurrent requests that carry distinct signed nonces. Successful capability snapshots are privacy-safe and private/no-store, poll every bounded reachable peer immediately under one common transport deadline, and retain only the remainder of their signed fifteen-second lifetime. Heterogeneous peers are shortlisted from memory before diagnostics-only offers run under one common 200 ms deadline. Offers reserve nothing, never open a candidate source path, validate requested tracks against the exact file snapshot, read an age-limited fail-closed seqlock-published background scratch sample, and require a fenced byte-verified generation before claiming a cache hit. When reachable remote candidates exist, tracked library-root probe children convert supported relative roots into command-safe absolute paths, force symlinks to resolve as directories, and provide age-limited readability evidence under one common deadline; timed-out probes remain registered until reaped, the exact deadline cannot promote delayed success, and the fixed child ceiling reserves one complete replacement generation beyond the configured-root limit. Recent file availability is the other source signal. Incapable, scratch-full, stale-source, saturated-egress, or otherwise ineligible nodes cannot outrank an eligible peer. Observation does not change which node starts a live session. The rollout precondition counts the committed voters this node can actually see, so a committed learner — which sees every voter in the peer directory and none of itself — satisfies it and may both accept and originate a remote placement."
 paths = [
+  "crates/plurxd/tests/adaptive_two_node.rs",
+  "crates/plurxd/tests/adaptive_two_node/singleton_trial.rs",
+  "crates/plurxd/tests/adaptive_two_node/cold_fel.rs",
+  "crates/plurxd/tests/adaptive_two_node/hardware_fallback.rs",
   "crates/plurxd/src/http/test_agents.rs",
   "crates/plurxd/src/http/tests.rs",
   "crates/plurxd/src/startup_tests.rs",
@@ -931,6 +1016,7 @@ paths = [
   "crates/plurxd/src/subtitle_work.rs",
   "crates/plurxd/src/background_job_metrics.rs",
   "crates/plurxd/src/background_job_faults.rs",
+  "crates/plurxd/src/background_job_controller_tests.rs",
   "crates/plurxd/src/transcode.rs",
   "crates/plurxd/src/transcode/**",
 ]
@@ -1019,6 +1105,7 @@ paths = [
   "crates/plurxd/src/{cachekeep,https,logbuf,main,panics,redact,schedule,state,storeprobe,telemetry}.rs",
   "crates/plurxd/src/https/**",
   "crates/plurxd/src/subtitle_models/*.rs",
+  "crates/plurxd/src/subtitle_models/admitted_work/**",
   "crates/plurxd/src/http/tests/subtitle_generation.rs",
   "tests/fixtures/subtitle-recognition/{base-film.raw.vtt,base-film.provenance.json}",
   "crates/plurxd/src/dv_disk.rs",
@@ -1186,6 +1273,15 @@ paths = [
   "crates/plurxd/src/ffmpeg/linux_dolby.rs",
   "crates/plurxd/src/ffmpeg/output_pipe.rs",
   "crates/plurx-core/src/fmp4.rs",
+  "crates/plurx-core/src/fmp4/child_iter.rs",
+  "crates/plurx-core/src/fmp4/init_view.rs",
+  "crates/plurx-core/src/fmp4/bounded_reader.rs",
+  "crates/plurx-core/src/fmp4/memory.rs",
+  "crates/plurx-core/src/fmp4/merge_budget.rs",
+  "crates/plurx-core/src/fmp4/finite_segmenter.rs",
+  "crates/plurx-core/src/fmp4/prefix_budget.rs",
+  "crates/plurx-core/src/fmp4/finish_budget.rs",
+  "crates/plurx-core/src/vod_generation/**",
   "crates/plurx-core/src/fmp4/hdr10_index.rs",
   "crates/plurx-core/src/fmp4/dvh1.rs",
   "crates/plurx-core/src/fmp4/dvh1_tests.rs",
@@ -1232,7 +1328,16 @@ paths = [
   "vendor/bitvec_helpers/**",
   "crates/plurxd/src/{admission,bounded_process,copyseg,decode_facts,decoder_health,delivery,dv_segment,dvpipe,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,pgs_overlay,pipeprobe,playback_cache,playback_control,playstart,process_control,prodexec,prodrun,prodsched,produce,producer_spawn,progressive,renditiondir,rolling_output,rolling_provenance,scratch_ledger,scratch_put,seam_hooks,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,titlestore,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve,waitpool}.rs",
   "crates/plurxd/src/playback_control/**",
+  "crates/plurxd/src/fragment_index_cluster/**",
+  "crates/plurxd/src/prodrun/**",
+  "crates/plurxd/src/renditiondir/**",
+  "crates/plurxd/src/resource_runtime.rs",
+  "crates/plurxd/src/test_runtime.rs",
+  "crates/plurxd/src/decoder_health/**",
   "crates/plurxd/src/decode_facts/**",
+  "crates/plurx-core/src/process/fixed_probe.rs",
+  "crates/plurx-core/src/process/fixed_probe/**",
+  "crates/plurx-core/src/copy_segmenter.rs",
   "crates/plurxd/src/pipeprobe/**",
   "crates/plurxd/src/transcode/**",
   "crates/plurxd/src/source_custody.rs",
@@ -1362,6 +1467,7 @@ paths = [
   "scripts/live-tv-browser",
   "scripts/live-tv-endless",
   "crates/plurxd/tests/live_tv_two_node.rs",
+  "crates/plurxd/tests/support/hdhomerun_fixture.rs",
   "scripts/live-tv-hardware",
   "scripts/live-tv-caption-audit",
   "docs/features/HDHOMERUN-LIVE-TV-*.md",
@@ -1403,6 +1509,8 @@ title = "Recording from the tuner, and reminders"
 contract = "Recording rules and one-off requests materialise one row per airing, identified by channel and start for that airing's whole life, so a cancelled recording is never resurrected by a rule that still matches it. The owner node alone opens tuner transports and writes the live and terminal states, recording back-to-back airings on one channel through a single tuner GET; a viewer is never refused a tuner by a recording without being told which recording holds it and offered a way to stop it. Every capture is an Activity row with a reason and a stop, recordings scan into a library from their own sidecars with no provider lookups, and reminders fire from a loop that needs neither the tuner nor the recording switch. Readiness facts in Developer settings are advisory and never gate enablement."
 paths = [
   "crates/plurxd/src/live_tv/dvr/tests.rs",
+  "crates/plurxd/src/live_tv/dvr/capture_owner.rs",
+  "crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs",
   "crates/plurxd/src/live_tv/dvr/lifecycle_tests.rs",
   "crates/plurx-core/src/dvr.rs",
   "crates/plurx-core/src/store/hiqlite_dvr.rs",
@@ -1818,6 +1926,7 @@ paths = [
   "crates/plurx-core/tests/store_contract/sharing_receiver_sessions.rs",
   "crates/plurx-core/src/sharing_source_sessions.rs",
   "crates/plurx-core/src/store/sharing_source_sessions.rs",
+  "crates/plurx-core/src/store/sharing_source_layout.rs",
   "crates/plurx-core/src/store/sharing_source_ingress_custody.rs",
   "crates/plurx-core/src/store/sharing_source_schema.rs",
   "crates/plurx-core/src/store/sharing_source_legacy_schema.json",
@@ -1905,6 +2014,7 @@ paths = [
   "crates/plurxd/src/http/sharing_direct_wire.rs",
   "crates/plurxd/src/http/shared_source_direct.rs",
   "crates/plurxd/src/http/shared_source_direct_tests.rs",
+  "crates/plurxd/src/http/direct_start_failure_tests.rs",
   "crates/plurxd/src/http/shared_receiver_direct.rs",
   "crates/plurxd/src/http/shared_receiver_successor.rs",
   "crates/plurxd/src/http/shared_receiver_successor_tests.rs",
@@ -2018,6 +2128,22 @@ contract = "An eligible local graphical session exposes native server status, li
 paths = ["crates/plurx-tray/**", "vendor/ksni/**"]
 checks = ["rust-gate", "rust-gate-ci", "operations-contract"]
 depends_on = ["desktop.control"]
+
+[[points]]
+id = "playback.finite-software-vod"
+title = "Ordinary finite software VOD lifecycle"
+contract = "An ordinary selected Linux software VOD keeps its actual source, process, files, counted responses, and retained asset under durable resource custody; retirement frees the producer claim while the asset remains charged. A subsequent process in the same boot reopens that exact dormant asset without a fresh encoder, and exact native eviction refunds it."
+paths = [
+  "crates/plurxd/src/vod/tests/finite_software.rs",
+  "crates/plurxd/src/vod/tests/finite_software_restart.rs",
+  "crates/plurxd/src/admission/playback_trial.rs",
+  "crates/plurxd/src/vod/finite_software.rs",
+  "crates/plurxd/src/vod/finite_profile.rs",
+  "crates/plurxd/src/vod/succession.rs",
+  "crates/plurx-core/src/adaptive_resources/runtime/finite_vod.rs",
+]
+checks = ["rust-gate", "rust-gate-ci", "finite-software-vod-lifecycle", "finite-software-vod-restart"]
+depends_on = ["playback.pipeline"]
 
 [[points]]
 id = "desktop.linux-player"

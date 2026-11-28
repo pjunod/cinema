@@ -291,11 +291,55 @@ pub struct SelectedStore {
     applied: AppliedView,
     local_client: Option<Client>,
     source_schema_startup_consumed: bool,
+    resource_custody_startup_consumed: bool,
     _daemon_lock: File,
 }
 
 #[cfg(feature = "hiqlite-store")]
 impl SelectedStore {
+    /// Startup-only custody inputs bound to this ACTUAL retained daemon lock.
+    /// Call before scratch cleanup/probes and open on the blocking executor.
+    /// Paths and installation context come from startup, never an RPC request.
+    pub fn resource_custody_options(
+        &mut self,
+        data_dir: PathBuf,
+        excluded_roots: Vec<PathBuf>,
+        installation: crate::resource_custody::InstallationContext,
+    ) -> Result<crate::resource_custody::OpenOptions, StoreError> {
+        if self.resource_custody_startup_consumed {
+            return Err(StoreError::Migration(
+                "resource custody startup owner already consumed".into(),
+            ));
+        }
+        self.resource_custody_startup_consumed = true;
+        let held = crate::fs_secure::std_file_identity(&self._daemon_lock).map_err(|_| {
+            StoreError::Migration("resource custody lock identity unavailable".into())
+        })?;
+        let expected = crate::fs_secure::regular_file_identity_nofollow_blocking(
+            &data_dir.join(DAEMON_LOCK_FILENAME),
+        )
+        .map_err(|_| StoreError::Migration("resource custody lock path unavailable".into()))?;
+        if !held.same_inode(expected) {
+            return Err(StoreError::Migration(
+                "resource custody data root does not match retained daemon lock".into(),
+            ));
+        }
+        let file = self._daemon_lock.try_clone().map_err(|_| {
+            StoreError::Migration("resource custody daemon lock retention failed".into())
+        })?;
+        Ok(crate::resource_custody::OpenOptions {
+            data_dir,
+            excluded_roots,
+            installation,
+            owner: crate::adaptive_resources::runtime::daemon_owner(
+                self.identity.node_id.clone(),
+                self.identity.cluster_id.clone(),
+            ),
+            daemon_lock: crate::resource_custody::DaemonLockGuard::from_held_lock(file),
+            queue_capacity: 64,
+        })
+    }
+
     /// Read-only watch-state replication projection for the server API.
     #[must_use]
     pub fn replication_monitor(&self) -> status::ReplicationMonitor {
@@ -653,6 +697,7 @@ pub async fn select_daemon_store_observing(
             applied,
             local_client: None,
             source_schema_startup_consumed: false,
+            resource_custody_startup_consumed: false,
             _daemon_lock: daemon_lock,
         });
     }
@@ -882,7 +927,7 @@ async fn join_fresh_store(
         );
         let catalogue = CatalogueReader::replicated(
             Arc::clone(&store),
-            concrete_store,
+            concrete_store.clone(),
             replication.metrics_handle(),
             config.cluster.bounded_replica_reads,
             config.cluster.bounded_replica_max_lag_entries,
@@ -913,6 +958,16 @@ async fn join_fresh_store(
         let (membership_manager, activation_admission) =
             complete_startup_observation(&client, membership_manager, &identity, role, observer)
                 .await?;
+        if role == ClusterRole::Voter {
+            let admit_next = || {
+                activation_admission
+                    .revalidate()
+                    .map_err(|error| StoreError::Database(error.to_string()))
+            };
+            concrete_store
+                .install_adaptive_playback_authority(Some(&admit_next))
+                .await?;
+        }
         activation_admission
             .revalidate()
             .map_err(|error| StoreError::Database(error.to_string()))?;
@@ -943,6 +998,7 @@ async fn join_fresh_store(
             applied,
             local_client: Some(client),
             source_schema_startup_consumed: false,
+            resource_custody_startup_consumed: false,
             _daemon_lock: daemon_lock,
         };
         finalize_pending_join_best_effort(config, &selected).await;
@@ -3097,6 +3153,16 @@ async fn open_active_store_with_key(
         let (membership, activation_admission) =
             complete_startup_observation(&client, membership, &identity, role, observer).await?;
         if role == ClusterRole::Voter {
+            // The owning membership initializer has now completed; install
+            // the replicated adjunct under this exact startup admission.
+            let admit_next = || {
+                activation_admission
+                    .revalidate()
+                    .map_err(|error| StoreError::Database(error.to_string()))
+            };
+            concrete_store
+                .install_adaptive_playback_authority(Some(&admit_next))
+                .await?;
             // A desired voter that booted as a learner cannot migrate until
             // the actual local watch has proved its committed promotion.
             if !actual_voter {
@@ -3201,6 +3267,7 @@ async fn open_active_store_with_key(
             applied,
             local_client: Some(client),
             source_schema_startup_consumed: false,
+            resource_custody_startup_consumed: false,
             _daemon_lock: daemon_lock,
         })
     }
@@ -5651,6 +5718,9 @@ fn migration_io(action: &str, path: &Path, error: std::io::Error) -> StoreError 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "hiqlite-store"))]
+mod resource_custody_tests;
 
 #[cfg(feature = "hiqlite-store")]
 pub mod status {

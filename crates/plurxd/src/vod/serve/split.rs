@@ -194,6 +194,7 @@ impl VodServe {
         budget: Duration,
         delivery: Arc<crate::meter::Meter>,
     ) -> Result<Option<SplitChild>, VodError> {
+        let deadline = Instant::now() + budget;
         let mut ready = self.serve_init(rendition, budget, delivery).await?;
         let expected = rendition
             .identity
@@ -205,7 +206,8 @@ impl VodServe {
         let Some(expected) = expected else {
             return Ok(None);
         };
-        let Some(bytes) = super::vod_serve_delivery::read_child_init(&mut ready, &expected).await?
+        let Some(bytes) =
+            super::vod_serve_delivery::read_child_init(&mut ready, &expected, deadline).await?
         else {
             return Ok(None);
         };
@@ -238,6 +240,8 @@ impl VodServe {
         let Some(expected) = expected else {
             return Ok(None);
         };
+        // The child init read is bounded by the same budget its serving gets.
+        let deadline = Instant::now() + found.block_budget;
         let mut ready = self
             .serve_init(
                 &found.rendition,
@@ -245,7 +249,8 @@ impl VodServe {
                 Arc::clone(&found.delivery),
             )
             .await?;
-        let Some(bytes) = super::vod_serve_delivery::read_child_init(&mut ready, &expected).await?
+        let Some(bytes) =
+            super::vod_serve_delivery::read_child_init(&mut ready, &expected, deadline).await?
         else {
             return Ok(None);
         };
