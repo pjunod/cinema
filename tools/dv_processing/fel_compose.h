@@ -282,7 +282,11 @@ static inline void fel_compose_pack(const struct fel_compose_params *p, int el_s
 static const char fel_compose_glsl_header[] =
   "int fc_code(sampler2D t, int ch, int shift, ivec2 p) {\n"
   "  p = clamp(p, ivec2(0), textureSize(t, 0) - 1);\n"
-  "  return int(round(texelFetch(t, p, 0)[ch] * 65535.0)) >> shift;\n"
+  // For the admitted shifts 6 and 8, one raw UNORM16 step is at
+  // least 1/256 code. The bias absorbs two FP32 roundings at <= 1024
+  // codes and stays below the nearest lower code's fractional gap.
+  "  float step = 65535.0 / float(1 << shift);\n"
+  "  return int(texelFetch(t, p, 0)[ch] * step + 0.0009765625);\n"
   "}\n"
   "int fc_bl(int c, ivec2 p) {\n"
   "  int sh = fc[1].z;\n"
