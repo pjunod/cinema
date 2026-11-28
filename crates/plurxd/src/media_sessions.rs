@@ -2203,6 +2203,11 @@ impl SessionRequest {
             && matches!(self.kind, crate::transcode::SessionKind::Transcode { .. })
             && self.subtitle_burn.is_none()
             && self.continuous_media.is_none()
+            && matches!(
+                self.vod_copy_layout.as_ref(),
+                None | Some(crate::transcode::VodCopyLayout::EncodedMuxed)
+            )
+            && self.rolling_hls_layout.is_none()
             && !self.passive_vod
     }
 
@@ -2216,7 +2221,14 @@ impl SessionRequest {
 
     /// Actual inline request fields, excluding independently retained planning.
     pub(crate) fn adaptive_request_base_heap_bytes(&self) -> Option<usize> {
-        if self.continuous_media.is_some() || self.quality_catalog.is_some() {
+        if self.continuous_media.is_some()
+            || self.quality_catalog.is_some()
+            || !matches!(
+                self.vod_copy_layout.as_ref(),
+                None | Some(crate::transcode::VodCopyLayout::EncodedMuxed)
+            )
+            || self.rolling_hls_layout.is_some()
+        {
             return None;
         }
         let mut bytes = self
@@ -3134,7 +3146,15 @@ impl From<StartInfo> for RemoteStartResponse {
 impl RemoteStartResponse {
     #[cfg(target_os = "linux")]
     pub(crate) fn adaptive_preview_requested_heap_bytes(&self) -> Option<usize> {
-        if self.retained_output.is_some() {
+        // This preview binds the single muxed index. Negotiated layouts have
+        // their own publication proof and do not enter its charged partition.
+        if self.retained_output.is_some()
+            || !matches!(
+                self.vod_copy_layout.as_ref(),
+                None | Some(crate::transcode::VodCopyLayout::EncodedMuxed)
+            )
+            || self.rolling_hls_layout.is_some()
+        {
             return None;
         }
         self.session_id

@@ -502,6 +502,8 @@ impl PreparedAttemptRendition {
         }
         let height = encoding.options.target_height;
         let preview = crate::media_sessions::RemoteStartResponse {
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
             processed_dv_profile: None,
             processed_fel: None,
             retained_output: None,
@@ -549,6 +551,8 @@ impl PreparedAttemptRendition {
     ) -> Result<VodStart, String> {
         if !envelope.is_valid()
             || envelope.request.continuous_media.is_some()
+            || envelope.request.vod_copy_layout.is_some()
+            || envelope.request.rolling_hls_layout.is_some()
             || envelope.retained_output.is_some()
         {
             return Err("adaptive selected route is outside the finite AVC profile".into());

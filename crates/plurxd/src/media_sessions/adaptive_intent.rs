@@ -130,6 +130,8 @@ impl RemoteStartRequest {
             || request.hdr10
             || request.dv_processing_destination.is_some()
             || request.continuous_media.is_some()
+            || request.vod_copy_layout.is_some()
+            || request.rolling_hls_layout.is_some()
             || self.library_channel.is_some()
             || self.retained_output.is_some()
             || self.candidate_id.is_some()

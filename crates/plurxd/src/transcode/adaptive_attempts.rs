@@ -4034,7 +4034,7 @@ impl super::TranscodeManager {
                 pending.planned_preview(&session_id, entry.serving_generation())?
             }
             PreparedWorkerProduct::ProcessedFel(pending) => {
-                pending.preview(&session_id, entry.serving_generation())
+                pending.preview(&session_id, entry.serving_generation())?
             }
         };
         rich.preview_json = Some(preview.bounded_adaptive_preview_json()?);
@@ -6081,10 +6081,10 @@ mod tests {
         );
         let session_id = Uuid::new_v4();
         let adopted = unobserved_scalar_output_after_original_destruction(false, move || {
-            AdaptiveAdopted::from_start(crate::vodserve::VodStart {
-                session_id: session_id.to_string(),
-                duration_ms: 1234,
-            })
+            AdaptiveAdopted::from_start(crate::vodserve::VodStart::fixture_muxed(
+                session_id.to_string(),
+                1234,
+            ))
         })
         .await
         .expect("same original success, scalar after its task");

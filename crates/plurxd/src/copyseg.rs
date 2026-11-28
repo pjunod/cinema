@@ -26,9 +26,11 @@
 use std::path::{Path, PathBuf};
 
 use plurx_core::domain::MediaFile;
-use plurx_core::fmp4::{self, Init, Published, SegmentCounts};
 #[cfg(test)]
-use plurx_core::fmp4::{FragmentReader, TrackKind, Unit};
+use plurx_core::fmp4::TrackKind;
+use plurx_core::fmp4::{self, Init, Published, SegmentCounts};
+#[cfg(any(test, target_os = "linux"))]
+use plurx_core::fmp4::{FragmentReader, Unit};
 #[cfg(test)]
 use plurx_core::transcode::COPY_SEGMENT_SECONDS;
 use tokio::io::AsyncRead;

@@ -310,6 +310,8 @@ fn session_request(v: &crate::transcode::SessionRequest) -> Option<usize> {
     // Exhaustive inventory: an added field must force accounting review.
     let crate::transcode::SessionRequest {
         split_audio: _,
+        vod_copy_layout,
+        rolling_hls_layout,
         continuous_media: _,
         quality_catalog: _,
         candidate_context: _,
@@ -364,6 +366,12 @@ fn session_request(v: &crate::transcode::SessionRequest) -> Option<usize> {
     }
     if let Some(ask) = accepted_processed_ask {
         n = add(n, processed_upgrade_ask(ask)?)?;
+    }
+    if let Some(layout) = vod_copy_layout {
+        n = add(n, crate::transcode::vod_copy_layout_heap_bytes(layout)?)?;
+    }
+    if let Some(layout) = rolling_hls_layout {
+        n = add(n, crate::transcode::rolling_hls_layout_heap_bytes(layout)?)?;
     }
     Some(n)
 }

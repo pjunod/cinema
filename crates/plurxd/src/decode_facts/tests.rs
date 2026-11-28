@@ -1,8 +1,5 @@
 use super::*;
-use plurx_core::process::fixed_probe::fixtures::{
-    build_static_probe, HeldProbeWorker, JoinedProbeFixture,
-};
-use std::sync::atomic::{AtomicBool, Ordering};
+use plurx_core::process::fixed_probe::fixtures::build_static_probe;
 use std::time::Duration;
 
 const TEST_FACT_WORK: crate::process_control::ChildWork =

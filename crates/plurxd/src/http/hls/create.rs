@@ -6085,6 +6085,10 @@ async fn create_with_purpose_attempt(
             && !request.hdr10
             && !native_subtitles
             && request.continuous_media.is_none()
+            // The adaptive software preparation produces a muxed index. A
+            // negotiated layout needs the ordinary layout settlement path.
+            && request.vod_copy_layout.is_none()
+            && request.rolling_hls_layout.is_none()
             && library_channel.is_none()
             && file.dolby_vision.is_empty()
     });
@@ -6200,6 +6204,7 @@ async fn create_with_purpose_attempt(
             request.audio_index,
             request.subtitle_burn,
             request.hdr10,
+            crate::transcode::split_copy_eligible(&request, file),
         ) {
             Ok(offer) => {
                 let offers = if exact_local_hardware {
@@ -9628,6 +9633,8 @@ mod funded_origin_response_tests {
             library_channel: None,
             request: crate::transcode::SessionRequest {
                 split_audio: false,
+                vod_copy_layout: None,
+                rolling_hls_layout: None,
                 dv_processing_destination: None,
                 dv_refit_digest: None,
                 source_telemetry: None,

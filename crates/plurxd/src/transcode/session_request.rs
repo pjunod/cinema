@@ -1729,7 +1729,7 @@ fn continuous_family_heap_bytes(
     Some(bytes)
 }
 
-fn vod_copy_layout_heap_bytes(layout: &VodCopyLayout) -> Option<usize> {
+pub(crate) fn vod_copy_layout_heap_bytes(layout: &VodCopyLayout) -> Option<usize> {
     fn soundtrack_heap_bytes(
         soundtrack: &plurx_core::transcode::VodSoundtrackIdentity,
     ) -> Option<usize> {
@@ -1774,7 +1774,7 @@ fn vod_copy_layout_heap_bytes(layout: &VodCopyLayout) -> Option<usize> {
     }
 }
 
-fn rolling_hls_layout_heap_bytes(layout: &RollingHlsLayout) -> Option<usize> {
+pub(crate) fn rolling_hls_layout_heap_bytes(layout: &RollingHlsLayout) -> Option<usize> {
     match layout {
         RollingHlsLayout::FragmentedMuxedV1 => Some(0),
         RollingHlsLayout::SplitV1 {

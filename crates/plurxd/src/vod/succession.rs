@@ -89,6 +89,7 @@ struct ParkedReaderState {
     control_required: bool,
     quality_required: bool,
     authority_only: bool,
+    on_demand_only: bool,
     nonpreemptive_trial: bool,
     preparation_frontier: Option<u32>,
     last_served: Option<u32>,
@@ -104,6 +105,7 @@ impl ParkedReaderState {
             control_required: reader.control_required,
             quality_required: reader.quality_required,
             authority_only: reader.authority_only,
+            on_demand_only: reader.on_demand_only,
             nonpreemptive_trial: reader.nonpreemptive_trial,
             preparation_frontier: reader.preparation_frontier,
             last_served: reader.last_served,
@@ -118,6 +120,7 @@ impl ParkedReaderState {
         reader.control_required = self.control_required;
         reader.quality_required = self.quality_required;
         reader.authority_only = self.authority_only;
+        reader.on_demand_only = self.on_demand_only;
         reader.nonpreemptive_trial = self.nonpreemptive_trial;
         reader.preparation_frontier = self.preparation_frontier;
         reader.last_served = self.last_served;

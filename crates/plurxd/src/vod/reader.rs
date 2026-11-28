@@ -194,6 +194,7 @@ impl Reader {
                 admission_priority,
                 nonpreemptive_trial: false,
                 authority_only: false,
+                on_demand_only: false,
                 draining_after_prepared_commit: false,
                 frontier,
                 preparation_frontier: None,

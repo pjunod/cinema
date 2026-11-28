@@ -1,7 +1,15 @@
 //! The worker's verified first window and its original processed admission.
 use super::*;
-use crate::transcode::TranscodeManager;
+use crate::transcode::{SessionRequest, TranscodeManager, VodCopyLayout};
 use sha2::{Digest, Sha256};
+
+fn muxed_vod_layout(request: &SessionRequest) -> Result<Option<VodCopyLayout>, String> {
+    match (&request.vod_copy_layout, &request.rolling_hls_layout) {
+        (None, None) => Ok(None),
+        (Some(VodCopyLayout::EncodedMuxed), None) => Ok(Some(VodCopyLayout::EncodedMuxed)),
+        _ => Err("adaptive processed playback requires a muxed VOD layout".into()),
+    }
+}
 
 pub(super) struct PreparedProcessedFel {
     trial: super::super::ProcessedUpgradeTrial,
@@ -72,10 +80,12 @@ impl PreparedProcessedFel {
         &self,
         session_id: &str,
         serving_generation: u64,
-    ) -> crate::media_sessions::RemoteStartResponse {
+    ) -> Result<crate::media_sessions::RemoteStartResponse, String> {
         let encoding = &self.trial.root.encoding;
         let height = encoding.options.target_height;
-        crate::media_sessions::RemoteStartResponse {
+        Ok(crate::media_sessions::RemoteStartResponse {
+            vod_copy_layout: muxed_vod_layout(&self.trial.request)?,
+            rolling_hls_layout: None,
             processed_dv_profile: Some(8),
             processed_fel: Some(true),
             retained_output: None,
@@ -92,7 +102,7 @@ impl PreparedProcessedFel {
             vod: true,
             control_lease_timeout_ms: crate::playback_control::VOD_LEASE_TIMEOUT_MS,
             activation_generation: Some(serving_generation),
-        }
+        })
     }
 
     pub(super) fn binding(&self) -> Result<(String, String), String> {
@@ -147,6 +157,7 @@ impl PreparedProcessedFel {
     ) -> Result<crate::vodserve::VodStart, String> {
         let request = &self.trial.request;
         let root = &self.trial.root;
+        let layout = muxed_vod_layout(request)?;
         let context = request
             .candidate_context
             .as_deref()
@@ -154,6 +165,7 @@ impl PreparedProcessedFel {
         if envelope.candidate_id != Some(context.candidate_id)
             || envelope.request.request_id != request.request_id
             || envelope.request.playback_id != request.playback_id
+            || muxed_vod_layout(&envelope.request)? != layout
         {
             return Err("processed Adopt changed its exact original intent".into());
         }
@@ -164,10 +176,22 @@ impl PreparedProcessedFel {
                 .as_ref()
                 .is_some_and(|encoding| Arc::ptr_eq(encoding, &root.encoding))
             {
-                return Ok(crate::vodserve::VodStart {
-                    session_id,
-                    duration_ms: self.duration_ms,
-                });
+                let start = manager
+                    .vod
+                    .recovered_start(&session_id)
+                    .await
+                    .ok_or("processed Adopt original session is no longer available")?
+                    .start;
+                if start.split
+                    || start.vod_copy_layout != layout
+                    || !manager
+                        .vod
+                        .response_owner_is_live(&session_id, &facts.response_owner)
+                        .await
+                {
+                    return Err("processed Adopt original owner or muxed layout changed".into());
+                }
+                return Ok(start);
             }
             return Err("processed Adopt session already has another owner".into());
         }
@@ -227,6 +251,7 @@ impl TranscodeManager {
     ) -> Result<PreparedProcessedFel, String> {
         use plurx_core::transcode::dv_processing::DvDestination;
 
+        muxed_vod_layout(&envelope.request)?;
         let catalog = envelope
             .candidate_catalog
             .as_ref()

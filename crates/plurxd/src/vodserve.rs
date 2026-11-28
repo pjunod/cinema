@@ -991,6 +991,19 @@ pub struct VodStart {
     pub(crate) vod_copy_layout: Option<crate::transcode::VodCopyLayout>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl VodStart {
+    pub(crate) fn fixture_muxed(session_id: String, duration_ms: i64) -> Self {
+        Self {
+            incarnation: Arc::new(()),
+            session_id,
+            duration_ms,
+            split: false,
+            vod_copy_layout: None,
+        }
+    }
+}
+
 /// Actual init-verified media and exact catalog provenance for one parent.
 pub(crate) struct VerifiedContinuousFamily {
     pub versioned: bool,
