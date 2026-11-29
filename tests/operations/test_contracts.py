@@ -3431,7 +3431,7 @@ assert.equal(context.ACT_TIMER, null);
         # contracts from the dead-Raft-core exit (10af9426b) and the two
         # generation-odd restore/install contracts from patch 27 (88b29a2fc).
         self.assertIn("PLURX_EXPECT_TEST_COUNT=17", snapshot_metrics[0])
-        self.assertIn("run: make cluster-daemon-check", workflow)
+        self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', workflow)
 
     def test_split_cluster_lanes_execute_and_propagate_the_exact_inventory(self):
         workflow = read(".github/workflows/ci.yml")
@@ -3573,6 +3573,14 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn("--memory 20g --memory-swap 20g --cpus 4", options)
         self.assertIn("--cpuset-cpus 0-3 --pids-limit 4096", options)
+        run = workflow_step_blocks(job)["Run real-daemon activation and activity contracts"]
+        commands = workflow_step_literal(run, "run")
+        self.assertIn('workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"', commands)
+        self.assertIn('scratch="$(mktemp -d -- "$workspace/.plurx-cluster-daemon.XXXXXXXX")"', commands)
+        self.assertIn("""trap 'rm -rf --one-file-system -- "$scratch"' EXIT""", commands)
+        self.assertIn("""read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")""", commands)
+        self.assertIn("  ef53|58465342|9123683e|2fc12fc1) ;;", commands)
+        self.assertEqual(commands[-1], 'TMPDIR="$scratch" make cluster-daemon-check')
 
     def test_release_package_smoke_binds_the_host_identity_its_unit_binds(self):
         # v0.9.1's Linux packages failed their install smoke because plurxd,
@@ -4389,7 +4397,7 @@ assert.equal(context.ACT_TIMER, null);
             "  python3 -m validation.qualification_unit_continuation --compile-units wal",
             "else", "  make cluster-wal-check", "fi",
         ])
-        self.assertIn("run: make cluster-daemon-check", daemon)
+        self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', daemon)
         self.assertIn("name: Verify the cluster fixture generator", daemon)
         self.assertIn("command -v ffmpeg", daemon)
         self.assertNotIn("spikes/hiqlite-m0/target", workflow)
