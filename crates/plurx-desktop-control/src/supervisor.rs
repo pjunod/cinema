@@ -433,8 +433,8 @@ pub fn start(i: &InstallationV1) -> Result<Observation> {
 
 /// Submit the start for a caller that will confirm readiness and identity.
 /// A launchd wrapper can exit between kickstart and a single process lookup.
-pub(crate) fn request_start(i: &InstallationV1) -> Result<()> {
-    submit_start(observe(i)?, || launch(i)).map(drop)
+pub(crate) fn request_start(i: &InstallationV1) -> Result<bool> {
+    submit_start(observe(i)?, || launch(i)).map(|existing| existing.is_none())
 }
 
 fn submit_start(

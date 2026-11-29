@@ -258,34 +258,72 @@ pub(crate) fn authorize_start(store: &TransactionStore, j: &mut JournalV1) -> Re
 }
 /// Identity is already authenticated by BoundDaemon; readiness additionally pins
 /// source/version and the pre-stop node rather than trusting systemctl's exit.
+fn readiness_problem(
+    expected_version: &str,
+    expected_commit: Option<&str>,
+    expected_node: Option<&str>,
+    id: &DaemonIdentityV1,
+) -> Option<&'static str> {
+    if id.version != expected_version {
+        Some("authenticated daemon reports a different version")
+    } else if expected_commit.is_some_and(|commit| id.build != commit) {
+        Some("authenticated daemon reports a different build")
+    } else if expected_node.is_some_and(|node| id.node_id != node) {
+        Some("authenticated daemon reports a different node")
+    } else if !id.ready {
+        Some("authenticated daemon matches the expected identity but is not ready; check /readyz and the daemon log, then retry recovery once the daemon is ready")
+    } else {
+        None
+    }
+}
+#[cfg(test)]
 pub(crate) fn readiness_matches(
     i: &InstallationV1,
     j: &JournalV1,
     id: &DaemonIdentityV1,
     expected_commit: Option<&str>,
 ) -> bool {
-    id.ready
-        && id.version == i.current_version
-        && expected_commit.is_none_or(|c| id.build == c)
-        && j.expected_node_id
-            .as_ref()
-            .is_none_or(|node| node == &id.node_id)
+    readiness_problem(
+        &i.current_version,
+        expected_commit,
+        j.expected_node_id.as_deref(),
+        id,
+    )
+    .is_none()
 }
+
 pub(crate) fn wait_ready(
     i: &InstallationV1,
     j: &JournalV1,
     expected_commit: Option<&str>,
 ) -> Result<()> {
+    wait_bound_ready(i, j, expected_commit).map(drop)
+}
+
+fn wait_bound_ready(
+    i: &InstallationV1,
+    j: &JournalV1,
+    expected_commit: Option<&str>,
+) -> Result<BoundDaemon> {
     let until = Instant::now() + Duration::from_secs(60);
     loop {
-        if let Ok(bound) = BoundDaemon::connect(i) {
-            let id = bound.identity;
-            if readiness_matches(i, j, &id, expected_commit) {
-                return Ok(());
-            }
-        }
+        let detail = match BoundDaemon::connect(i) {
+            Ok(bound) => match readiness_problem(
+                &i.current_version,
+                expected_commit,
+                j.expected_node_id.as_deref(),
+                &bound.identity,
+            ) {
+                None => return Ok(bound),
+                Some(problem) => problem.to_string(),
+            },
+            Err(error) => format!(
+                "could not verify the daemon through native control: {}",
+                error.message
+            ),
+        };
         if Instant::now() >= until {
-            return Err(Error::new(ErrorCode::RecoveryRequired, "candidate did not prove expected build/node/readiness; no database/Raft restore attempted"));
+            return Err(Error::new(ErrorCode::RecoveryRequired, detail));
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -819,6 +857,7 @@ fn restore_promoted_native(
     let observed = transaction::revalidate_policy(i, j)?;
     let restore_running = native::restore_running(store, j)?;
     if restore_running.unwrap_or(j.initial_running) {
+        let mut start_requested = false;
         if observed.stopped() {
             if restore_running.is_none() {
                 return Err(Error::new(
@@ -827,22 +866,78 @@ fn restore_promoted_native(
                 ));
             }
             authorize_start(store, j)?;
-            supervisor::request_start(i)?;
+            start_requested = supervisor::request_start(i)?;
         }
-        wait_ready(i, j, Some(&i.current_commit))?;
+        let bound = match wait_bound_ready(i, j, Some(&i.current_commit)) {
+            Err(_)
+                if restore_running == Some(true)
+                    && !start_requested
+                    && transaction::revalidate_policy(i, j)?.stopped() =>
+            {
+                // The previous observation can be a wrapper that later exits.
+                // Start only after rechecking policy and confirming it is gone.
+                authorize_start(store, j)?;
+                supervisor::request_start(i)?;
+                wait_bound_ready(i, j, Some(&i.current_commit))?
+            }
+            result => result?,
+        };
+        transaction::revalidate_policy(i, j)?;
+        bound.revalidate()?;
     } else if !observed.stopped() {
         return Err(Error::new(
             ErrorCode::RecoveryRequired,
             "candidate must remain stopped according to the recorded restoration policy",
         ));
     }
-    transaction::revalidate_policy(i, j)?;
     j.transition(Phase::Committed)?;
     j.start_permit_expires = None;
     j.detail = None;
     store.save(j)?;
     native::retire_after_commit(i, store, j);
     Ok(())
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+
+    #[test]
+    fn matched_candidate_waits_for_readiness_and_mismatches_are_diagnosed() {
+        let mut identity = DaemonIdentityV1 {
+            schema_version: 1,
+            installation_id: String::new(),
+            process: ProcessIdentityV1 {
+                pid: 1,
+                uid: 501,
+                start_generation: String::new(),
+                nonce: String::new(),
+            },
+            node_id: "node".into(),
+            instance_id: String::new(),
+            version: "0.9.3".into(),
+            build: "commit".into(),
+            browser_origin: String::new(),
+            supervisor: SupervisorIdentityV1 {
+                kind: SupervisorKind::Launchd,
+                name: String::new(),
+                invocation_id: String::new(),
+            },
+            ready: false,
+        };
+        let problem = |identity: &DaemonIdentityV1| {
+            readiness_problem("0.9.3", Some("commit"), Some("node"), identity)
+        };
+        assert!(problem(&identity).is_some_and(|detail| detail.contains("/readyz")));
+        identity.ready = true;
+        assert_eq!(problem(&identity), None);
+        identity.node_id = "other".into();
+        assert!(problem(&identity).is_some_and(|detail| detail.contains("different node")));
+        identity.build = "other".into();
+        assert!(problem(&identity).is_some_and(|detail| detail.contains("different build")));
+        identity.version = "0.9.4".into();
+        assert!(problem(&identity).is_some_and(|detail| detail.contains("different version")));
+    }
 }
 
 #[cfg(test)]
