@@ -1130,8 +1130,6 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // guard. Fixed code performs one authenticated request; the exact physical
     // request count proves coalescing without delaying that request inside the
     // real two-second peer deadline.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let before_burst = proxy.request_count();
     let auth_refusals_before = metric_value(
         &client,
         &b_base,
@@ -1144,14 +1142,67 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         "plurx_cluster_activity_key_lookup_refusals_total",
     )
     .await;
-    let burst =
-        futures_util::future::join_all((0..8).map(|_| activity_detail(&client, &a_base, &token)))
-            .await;
-    assert_eq!(
-        proxy.request_count() - before_burst,
-        1,
-        "eight public callers created more than one physical peer request"
-    );
+    let mut zero_request_waves = Vec::new();
+    let burst = loop {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let before_burst = proxy.request_count();
+        let burst = futures_util::future::join_all(
+            (0..8).map(|_| activity_detail(&client, &a_base, &token)),
+        )
+        .await;
+        let requests = proxy.request_count() - before_burst;
+        if requests == 1 {
+            break burst;
+        }
+        let peer_views = burst
+            .iter()
+            .map(|detail| &detail["activity_nodes"])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            requests,
+            0,
+            "eight public callers generated duplicate peer requests: {peer_views:?}\n\
+             node A log:\n{}\nnode B log:\n{}",
+            node_a.diagnostics(),
+            node_b.diagnostics(),
+        );
+        let temporarily_unavailable = burst.iter().all(|detail| {
+            let remote = detail["activity_nodes"]
+                .as_array()
+                .expect("activity nodes")
+                .iter()
+                .find(|node| node["node_id"] == remote_node);
+            let unavailable = remote.is_none_or(|node| {
+                matches!(
+                    node["status"].as_str(),
+                    Some("unhealthy" | "unreachable" | "timed_out" | "local_unavailable")
+                )
+            });
+            unavailable
+                && !detail["deliveries"]
+                    .as_array()
+                    .expect("deliveries")
+                    .iter()
+                    .any(|delivery| delivery["node_id"] == remote_node)
+        });
+        assert!(
+            temporarily_unavailable,
+            "a zero-request burst reported a non-transient peer result: {peer_views:?}\n\
+             node A log:\n{}\nnode B log:\n{}",
+            node_a.diagnostics(),
+            node_b.diagnostics(),
+        );
+        // The peer was temporarily unavailable before the proxy observed a
+        // request. Only a fresh wave with a healthy peer can pass the test.
+        zero_request_waves.push(peer_views.into_iter().cloned().collect::<Vec<_>>());
+        assert!(
+            zero_request_waves.len() < 3,
+            "no fresh burst reached node B's proxy: {zero_request_waves:?}\n\
+             node A log:\n{}\nnode B log:\n{}",
+            node_a.diagnostics(),
+            node_b.diagnostics(),
+        );
+    };
     for (reader, detail) in burst.iter().enumerate() {
         assert!(
             detail["activity_nodes"]
