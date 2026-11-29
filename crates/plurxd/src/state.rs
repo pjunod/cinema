@@ -1029,6 +1029,8 @@ const UNSIGNALLED_TRANSFER_READS_PER_TICK: usize = 16;
 const HDR10PLUS_FRAME_PURPOSE: &str = "catalogue HDR10+ re-probe of titles catalogued plain HDR10";
 
 /// Frame reads one tick of that walk may start: each opens and decodes media.
+/// Candidate pages a generation tick reads past unreadable titles.
+const HDR10PLUS_GENERATION_PAGES_PER_TICK: usize = 8;
 const HDR10PLUS_FRAME_READS_PER_TICK: usize = 16;
 
 /// Where a first-frame walk's cursor ends after a page whose every attempted
@@ -9053,86 +9055,116 @@ impl JobManager {
             }
         };
         let lost = lease.loss_token();
-        let candidates = match self
-            .store
-            .hdr10plus_generation_candidates(0, VERSION, 16)
-            .await
-        {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                tracing::warn!(%error, "listing titles for HDR10+ generation");
-                let _ = lease.release().await;
-                return;
-            }
-        };
-        for candidate in candidates {
-            if lost.is_cancelled() {
-                break;
-            }
-            let path = PathBuf::from(&candidate.path);
-            match scan::file_stat(&path).await {
-                Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
-                // Changed or unreachable: the next library scan settles it.
-                _ => continue,
-            }
-            let Ok(Some(file)) = self.store.get_file(candidate.id).await else {
-                continue;
-            };
-            let started = std::time::Instant::now();
-            let outcome = crate::hdr10plus_generation::scan_title(
-                std::path::Path::new(&crate::ffmpeg::ffmpeg_bin()),
-                crate::hdr10plus_generation::ScanTitle::of(&file, &candidate.probe_json),
-                // The runtime cache only places GPU driver caches, which the
-                // scan's software decode never uses (and which are disabled).
-                &std::env::temp_dir(),
-                &lost,
-            )
-            .await;
-            if lost.is_cancelled() {
-                break;
-            }
-            let generation = match outcome {
-                Ok((time_base, shots)) => {
-                    tracing::info!(
-                        file_id = candidate.id,
-                        shots = shots.len(),
-                        seconds = started.elapsed().as_secs(),
-                        "HDR10+ generation: scanned"
-                    );
-                    Hdr10PlusGeneration::succeeded(
-                        candidate.id,
-                        candidate.size,
-                        candidate.mtime,
-                        VERSION,
-                        time_base,
-                        shots,
-                    )
-                }
-                Err(why) => {
-                    tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: scan failed");
-                    Hdr10PlusGeneration::failed(
-                        candidate.id,
-                        candidate.size,
-                        candidate.mtime,
-                        VERSION,
-                        &why,
-                    )
-                }
-            };
-            if let Err(error) = self
+        // Page past candidates this tick cannot read (an offline root, a
+        // file changed but not yet rescanned, one backing off after a
+        // transient fault), so they never hide the titles behind them.
+        let mut after = 0;
+        'pages: for _ in 0..HDR10PLUS_GENERATION_PAGES_PER_TICK {
+            let candidates = match self
                 .store
-                .put_hdr10plus_generation(
-                    &generation,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |at| at.as_millis() as i64),
-                )
+                .hdr10plus_generation_candidates(after, VERSION, 16)
                 .await
             {
-                tracing::warn!(%error, file_id = candidate.id, "recording an HDR10+ generation scan");
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    tracing::warn!(%error, "listing titles for HDR10+ generation");
+                    break;
+                }
+            };
+            if candidates.is_empty() {
+                break;
             }
-            // One title a tick: a scan decodes the whole title.
-            break;
+            for candidate in candidates {
+                after = candidate.id;
+                if lost.is_cancelled() {
+                    break 'pages;
+                }
+                if crate::hdr10plus_generation::backing_off(candidate.id) {
+                    continue;
+                }
+                let path = PathBuf::from(&candidate.path);
+                match scan::file_stat(&path).await {
+                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                    // Changed or unreachable: the next library scan settles it.
+                    _ => continue,
+                }
+                let Ok(Some(file)) = self.store.get_file(candidate.id).await else {
+                    continue;
+                };
+                let started = std::time::Instant::now();
+                let outcome = crate::hdr10plus_generation::scan_title(
+                    std::path::Path::new(&crate::ffmpeg::ffmpeg_bin()),
+                    crate::hdr10plus_generation::ScanTitle::of(&file, &candidate.probe_json),
+                    // The runtime cache only places GPU driver caches, which the
+                    // scan's software decode never uses (and which are disabled).
+                    &std::env::temp_dir(),
+                    &lost,
+                )
+                .await;
+                if lost.is_cancelled() {
+                    break 'pages;
+                }
+                let generation = match outcome {
+                    Ok((time_base, shots)) => {
+                        tracing::info!(
+                            file_id = candidate.id,
+                            shots = shots.len(),
+                            seconds = started.elapsed().as_secs(),
+                            "HDR10+ generation: scanned"
+                        );
+                        Hdr10PlusGeneration::succeeded(
+                            candidate.id,
+                            candidate.size,
+                            candidate.mtime,
+                            VERSION,
+                            time_base,
+                            shots,
+                        )
+                    }
+                    Err(crate::hdr10plus_generation::ScanError::Title(why)) => {
+                        tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: no shots for this title");
+                        Hdr10PlusGeneration::failed(
+                            candidate.id,
+                            candidate.size,
+                            candidate.mtime,
+                            VERSION,
+                            &why,
+                        )
+                    }
+                    Err(crate::hdr10plus_generation::ScanError::Transient(why)) => {
+                        // Not a fact about the title: nothing is recorded, and
+                        // the title is tried again after a back-off.
+                        tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: scan interrupted");
+                        crate::hdr10plus_generation::back_off(candidate.id);
+                        break 'pages;
+                    }
+                };
+                // A scan can take hours: record it only for the bytes it read.
+                match scan::file_stat(&path).await {
+                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                    _ => {
+                        tracing::info!(
+                            file_id = candidate.id,
+                            "HDR10+ generation: the file changed during its scan"
+                        );
+                        break 'pages;
+                    }
+                }
+                if let Err(error) = self
+                    .store
+                    .put_hdr10plus_generation(
+                        &generation,
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |at| at.as_millis() as i64),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, file_id = candidate.id, "recording an HDR10+ generation scan");
+                }
+                // One title a tick: a scan decodes the whole title.
+                break 'pages;
+            }
         }
         let _ = lease.release().await;
     }
