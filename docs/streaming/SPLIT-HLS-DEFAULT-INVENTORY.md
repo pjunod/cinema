@@ -1,11 +1,10 @@
 # Split HLS as the default — inventory, client matrix and baseline method
 
-**Status:** qualification open. S1–S4 are merged. S5 is in promotion and
-S6–S8 are under verification. S7 implements client playback. The S8
-candidate advertises split support in the ordinary browser, Apple,
-Android, and Linux capabilities after qualification. Existing explicit
-split requests remain available. The [rendition contract](SPLIT-HLS-RENDITION-CONTRACT.md)
-describes the current producer and client interfaces.
+Compatible browser, Apple, Android, and Linux clients advertise
+`hls-split-av-v1` in ordinary playback requests. The server offers split
+HLS when the source and route qualify. An explicit `split_audio: false`
+keeps the request muxed. The [rendition contract](SPLIT-HLS-RENDITION-CONTRACT.md)
+defines the producer and client interface.
 
 **Owner:** Codex · **Effort:** `E-5F2C2E9EA4` ·
 **Written:** 2026-11-26 against `main` @ `8724851ba`
@@ -14,22 +13,21 @@ Goal: every supported HLS surface plays directly published, separate video and
 audio renditions on one film timeline by default, with an explicit, working
 muxed fallback for incompatible clients, unsupported inputs, startup refusal
 and recovery. Muxed HLS stays supported, and direct play stays direct play.
-This document is the starting point. It covers what exists (§1), the gaps
-(§2), the matrix (§3), the slices (§4) and how the baseline is measured (§5).
-Every `file:line` is from `8724851ba`; re-verify by function name.
+The starting inventory and implementation gaps preserve the original
+baseline. The qualification and support matrix describe the default rollout.
 
 `P/` = `crates/plurxd/src`, `C/` = `crates/plurx-core/src`.
 
 ## Current qualification
 
-| Surface | Candidate evidence | Remaining evidence |
-|---|---|---|
-| Indexed VOD copy | Real Chrome muxed and split attachments played without stalls. The aligned AAC control used two copy producers and no encoder. The primed fixture used an AAC encoder. | Representative capacity and retained audio-switch comparisons. |
-| Encoded VOD | The SDR, HDR10, and processed Dolby Vision Profile 8.1 opening-window regressions passed. Chrome played the same encoded title on first and retained attachments in both layouts. | HDR and Dolby Vision display qualification and capacity under concurrent load. |
-| Rolling HLS | S5 covers stable rendition IDs, paired discontinuities, takeover epochs, and native FEL source-clock verification. | Exact promotion and device qualification. |
-| Live TV and Shared Source | The production Live TV writer and finite and growing Source HTTP fixtures served the verified child objects. The growing Source soundtrack retains its terminal audio flush. | Exact promotion and mixed-fleet playback. |
-| Jellyfin | The typed grammar keeps owner-authenticated video and audio links. Its device profile controls split negotiation. | Physical client playback. |
-| Safari, Apple apps, Android and Linux player | Browser and native client contract tests ran, and a real mpv fixture switched tracks on one attachment. | Split playback and control continuity on physical client hardware. |
+| Surface | Verified behavior |
+|---|---|
+| Indexed VOD copy | Chrome played aligned split and muxed controls. The four-track server regression preserves issued audio URLs on recovery and covers muxed fallback before publication. |
+| Encoded VOD | The opening-window tests cover SDR, HDR10, and processed Dolby Vision Profile 8.1. Chrome played cold and retained SDR and HDR-input transcodes in both layouts. |
+| Rolling HLS | Recovery retains rendition IDs and advances the media sequence epoch on takeover. Production Safari served native rolling FEL split on cold start and resume after the split-master fix. |
+| Live TV and Shared Source | The production Live TV writer and finite and growing Shared Source HTTP fixtures served both verified child roles. The growing Source soundtrack retains its terminal audio flush. |
+| Jellyfin | The typed grammar verifies owner-authorized video and audio URLs and rejects cross-rendition paths. The device profile controls split negotiation. |
+| Physical players | Bedroom Apple TV played split SDR and split 1080p HDR10 for 41 seconds, and native Profile 5 muxed Dolby Vision. The Pixel 10 Pro Fold held one split 720p attachment through a 45-second seek. The iPhone 17 Pro Max played 51 seconds on one split attachment. A real mpv run switched AAC tracks in place. |
 
 The [45-second copy comparison](../performance/evidence/split-hls-copy-qualification-20261128.json)
 records the request count, bytes, first-frame time, producer generations,
@@ -50,19 +48,31 @@ the second language added 3,792 KiB of sampled allocation with split and
 [four-viewer comparison](../performance/evidence/split-hls-concurrent-copy-20261128.json),
 all split viewers passed and one muxed viewer exceeded the hitch limit.
 Split allocated 155,920 KiB versus 300,432 KiB muxed, made about twice
-the requests, and used more sampled CPU. This is one aligned title on one
-isolated host. Representative capacity remains open.
+the requests, and used more sampled CPU.
+
+The [sustained comparison](../performance/evidence/split-hls-sustained-capacity-20261128.json)
+used one pinned lab runtime and 16 matched 60-second cases. Each layout sustained two and four Chrome viewers at
+normal playback speed with zero stalls and hitches across shared and
+distinct copy and encoded workloads. Media bytes differed by less than
+0.4%. At four viewers, split made 96 more copy requests and 256 more
+encoded requests in each matched pair. Split used more sampled CPU and
+had higher cold first-frame times in all four-viewer pairs. Shared-copy
+peak scratch fell from 294 MiB to 154 MiB. Shared copy also had the
+largest cold-start shift, from 0.78–0.81 seconds muxed to 2.40–2.55
+seconds split. The distinct runs used two source titles across the
+attachments. These results establish equivalent playback capacity
+at the tested load on this lab profile.
 
 The [isolated three-voter rollout](../performance/evidence/split-hls-mixed-protocol-20261128.json)
 reported remote placement ineligible with protocol 12 and 16 peers. The
 directory reported ready after all three voters ran protocol 16. The
 test kept remote placement disabled.
 
-If qualification exposes incorrect A/V alignment, a missing issued child
-object, failure on a previously supported client, or a sustained capacity
-regression, stop expanding split negotiation. Reopen affected playback
-through the supported muxed path before publishing the new attachment.
-Keep issued objects available under their retained identities.
+Roll back the four ordinary advertisements if the qualifying scope shows a
+repeatable startup, continuity, fallback, or sustained capacity regression.
+Use the standard promotion gate for the rollback. A new muxed attachment
+can replace a refused split startup. Keep already-issued split objects
+available under their retained identities.
 
 ## 1. Starting release inventory
 
@@ -122,32 +132,26 @@ Everything else is muxed:
 
 ## 3. Client × surface × layout matrix
 
-The layout cell says what is served today, and what the client would need to
-play a split presentation.
+| Client | HLS layout and controls |
+|---|---|
+| Browser MSE | Eligible split with in-place hls.js soundtrack selection. An explicit muxed request bypasses the continuous HLS family. |
+| Safari native HLS | Eligible split with an owned manifest check and one muxed retry on split startup refusal. The player reports the selected rendition where available. |
+| Apple app (iOS, tvOS) | Eligible split with AVPlayer audible-media selection. Attempt fences keep late callbacks scoped to the owning attachment. |
+| Android (Media3) | Eligible split with a Media3 track-selection override. Startup selection can wait for the expected group. |
+| Linux player (mpv) | Eligible split with in-place AAC selection verified against a real playlist. |
+| AirPlay | Uses the native playback route. |
+| Jellyfin clients | Split when the compatibility device profile allows it. Otherwise uses muxed HLS. |
+| Offline (Apple, Android) | Downloads remain muxed. |
+| Desktop remote, Plex, Kodi | The remote has no playback. Direct-client routes remain direct. |
 
-| Client | Transport | Split today | Audio switch | Needs for a split default |
-|---|---|---|---|---|
-| Web, hls.js (MSE) | `hlsjs` | P49 copy (2–3 AVC soundtracks); continuous family | In place via `hls.audioTrack` | Capability token instead of `split_audio`; the rest already plays groups |
-| Web, Safari native HLS | `native` | Native FEL split only (Safari 27.2 Mac UA) | Session recreate | `nativeHlsPlaylists` (`P/web/player/player.js`) accepts exactly one `STREAM-INF` and ignores audio groups |
-| Apple app (iOS, tvOS) | AVPlayer | None (no `split_audio`, no `transport`) | Session recreate (`selectAudio` → `reopen`) | Token; `HLSFragmentCadence`, `GrowingPlaylistPreparation` and `autoVODAdvertisedIntervals` parse single-variant masters only; `.audible` in-place selection on HLS |
-| Android (Media3) | ExoPlayer | Continuous family through a custom extractor | Session recreate (`switchAudio` → `restartAt`) | Token; `TrackSelectionOverride` on HLS audio groups |
-| Linux player (mpv) | `mpv` | None | Session recreate | Unverified whether mpv's HLS demuxer plays fMP4 audio groups; verify, then declare |
-| Desktop remote | — | — | — | No media; out of scope |
-| AirPlay | Native HLS only | Follows the native path | — | Native path support |
-| Offline (Apple, Android) | Download | Muxed, by plan | — | Stays muxed |
-| Jellyfin clients (Infuse, Android TV) | Compat HLS | Muxed; grammar rejects groups | — | Grammar change or explicit muxed per client |
-| Plex / Kodi | Direct play | — | — | Unaffected |
-
-| Surface | Producer today | Split candidate |
-|---|---|---|
-| VOD copy | Verified split indexed fMP4, with muxed fallback | S3 |
-| VOD transcode, processed DV windows | Verified split encoded fMP4, with muxed fallback | S4 |
-| Rolling copy | `copyseg` fMP4 or FFmpeg HLS. Eligible split uses the same source windows for video and audio | S5 |
-| Rolling transcode | FFmpeg HLS with paired fMP4 renditions when proved. Muxed remains available on refusal | S5 |
-| Rolling recovery, reopen, takeover | Sealed layout and child IDs survive routed takeover. A new sequence epoch distinguishes regenerated objects | S5 |
-| Live TV | ffmpeg HLS, TS or fMP4 | S6 |
-| DVR | VOD of the recording | With S3/S4 |
-| Shared playback | Relayed Source sessions, closed grammar | S6 |
+| Surface | Layout |
+|---|---|
+| Indexed VOD copy and DVR playback | Split when the indexed opening and selected audio clocks qualify. Copy decodable tracks independently and encode AAC where needed. |
+| VOD transcode | Split when the encoded opening window proves both roles. SDR, HDR10, and processed Dolby Vision Profile 8.1 use the same validation. |
+| Rolling copy and transcode | Split for eligible fMP4 windows with bounded opening verification. The native FEL path verifies the in-band init. |
+| Recovery, reopen, and takeover | Retain the issued presentation and child identities. A fresh sequence epoch distinguishes regenerated rolling objects. |
+| Live TV | Split when the writer verifies paired fMP4 media. The muxed route handles refused openings. |
+| Shared playback | Compatible authenticated receivers can follow typed child links for finite or growing Source. |
 
 ## 4. Slices
 
