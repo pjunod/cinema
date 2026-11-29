@@ -10,12 +10,20 @@
 //! Index workers resolve this prerequisite only after admission. Foreground
 //! copy can still resolve it when playback races analysis. Both store the
 //! verdict against the same catalog revision. Measured on the NAS-mounted
-//! library: seven samples of a cold 2160p film cost about a second. A census
-//! that fails or overruns records nothing and answers with the stored probe
-//! unchanged, which is the copy path's behaviour before this existed. A run
-//! with any failed sample is incomplete and can only record a disagreement it
-//! actually saw. A failure is not retried for [`RETRY_AFTER_FAILURE`] so a file
-//! that cannot be read does not charge every request for the attempt.
+//! library: seven samples of a cold 2160p film cost about a second. A run
+//! with any failed or overrun sample is incomplete and can only record a
+//! disagreement it actually saw; otherwise it records
+//! [`hevc_census::Verdict::Inconclusive`] against the same revision, and the
+//! copy keeps its historical decision. That record answers every later copy
+//! start, so a start waits on the census at most once per source revision
+//! and no clock decides when one is tried again. Background index work
+//! measures an inconclusive revision again on its own turns, at most
+//! [`hevc_census::INDEX_ATTEMPTS`] times, counted in the record; a replaced
+//! file is a new revision and is measured afresh. Nothing is recorded for a
+//! run cancelled with its start, one whose source changed while it was read,
+//! or a start whose source is not there as the scanned revision: the copy it
+//! decides cannot read it either, and an absent mount says nothing about the
+//! revision.
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Seek;
@@ -32,28 +40,17 @@ use plurx_core::transcode::hevc_census::{self, Census};
 /// One keyframe copy. A cold NAS seek plus one 4K keyframe is well under a
 /// second; this is the ceiling for a stalled mount.
 const SAMPLE_WALL_TIME: Duration = Duration::from_secs(5);
-/// Every sample, concurrently. The playback request waits on this at most once
-/// per source revision.
+/// Every sample of a run a copy start waits on: concurrently for playback,
+/// in turn for a Source start. A start waits on this at most once per source
+/// revision. Index work, which nobody waits on, has no run budget: each
+/// sample keeps its own bound, and the claim's cancellation ends the run.
 const CENSUS_BUDGET: Duration = Duration::from_secs(6);
 /// One keyframe of the largest source plus its moov.
 const SAMPLE_MAX_BYTES: usize = 64 * 1024 * 1024;
-const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(600);
 
 /// One census per file at a time: concurrent requests for the same title wait
 /// for the first and then read its record.
 static IN_FLIGHT: LazyLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum CensusScope {
-    Playback,
-    Index,
-    Source,
-}
-
-/// Successful verdicts are shared. The two admission paths have different
-/// read and execution budgets, so a failure only suppresses its own path.
-type FailedRevision = (i64, i64, i64, CensusScope);
-static FAILED: LazyLock<Mutex<HashMap<FailedRevision, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The file's stored probe, with its HEVC parameter-set census recorded first
@@ -80,9 +77,7 @@ pub(crate) async fn probe_json_for_copy_from(
     file: &MediaFile,
     probe_json: Option<String>,
 ) -> Result<Option<String>, StoreError> {
-    if !hevc_census::needs_census(file, probe_json.as_deref())
-        || recently_failed(file, CensusScope::Playback)
-    {
+    if !hevc_census::needs_census(file, probe_json.as_deref()) {
         return Ok(probe_json);
     }
     let lock = {
@@ -118,25 +113,19 @@ async fn measure_and_record(
 ) -> Result<Option<String>, StoreError> {
     // Another request may have recorded it while this one waited.
     let probe_json = store.get_file_probe_json(file.id).await?;
-    if !hevc_census::needs_census(file, probe_json.as_deref())
-        || recently_failed(file, CensusScope::Playback)
-    {
+    if !hevc_census::needs_census(file, probe_json.as_deref()) {
+        return Ok(probe_json);
+    }
+    // The held paths open the source before sampling and record nothing
+    // when they cannot; the playback census does the same, so an absent
+    // mount is not written down as a verdict about the revision.
+    if let Err(reason) = crate::fragment_index_cluster::inspect_source(file).await {
+        tracing::debug!(file_id = file.id, %reason, "playback census source unavailable");
         return Ok(probe_json);
     }
     let started = Instant::now();
-    let Some(census) = measure(file).await else {
-        note_failure(file, CensusScope::Playback);
-        return Ok(probe_json);
-    };
-    record_census(
-        store,
-        file,
-        probe_json,
-        census,
-        started,
-        CensusScope::Playback,
-    )
-    .await
+    let census = measure(file).await;
+    record_census(store, file, probe_json, census, started).await
 }
 
 async fn record_census(
@@ -145,7 +134,6 @@ async fn record_census(
     probe_json: Option<String>,
     census: Census,
     started: Instant,
-    scope: CensusScope,
 ) -> Result<Option<String>, StoreError> {
     match store
         .merge_file_probe_hevc_parameter_sets(file.id, file.size, file.mtime, &census.to_json())
@@ -163,24 +151,28 @@ async fn record_census(
             store.get_file_probe_json(file.id).await
         }
         Ok(false) => {
-            // The row no longer describes the revision measured: a rescan
-            // replaced it, or its probe was cleared. The next copy measures
-            // the revision it finds.
+            // The row no longer describes the revision measured (a rescan
+            // replaced it, or its probe was cleared, and the next copy
+            // measures the revision it finds), or another node's verdict for
+            // it stands and an inconclusive run may not replace it. Either
+            // way the stored probe is the answer.
             tracing::info!(
                 file_id = file.id,
-                "HEVC parameter-set census not recorded: the file changed while it was measured"
+                verdict = ?census.verdict,
+                "HEVC parameter-set census not recorded: the row changed or holds a verdict"
             );
-            note_failure(file, scope);
-            Ok(probe_json)
+            store.get_file_probe_json(file.id).await
         }
+        // The store refused the write; the start that follows reads and
+        // writes the same store, so it is not a census fault to remember.
         Err(error) => {
             tracing::warn!(file_id = file.id, %error, "recording the HEVC parameter-set census");
-            note_failure(file, scope);
             Ok(probe_json)
         }
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum IndexCensus {
     Ready,
     Deferred,
@@ -190,18 +182,21 @@ pub(crate) enum IndexCensus {
 /// Resolve the HEVC recipe prerequisite under an admitted index source
 /// owner. A cluster analysis claim already supplies the shared read budget;
 /// the node-local pass supplies its heavy-lane admission and a held source.
+///
+/// Unlike a copy start, index work measures a revision whose record is
+/// inconclusive: its identities follow the recipe. Each such run happens on
+/// an index turn (the local pass's next wrap over the file, or a claimed
+/// analysis request), and one that ends inconclusive counts itself in the
+/// record, so a revision gets at most [`hevc_census::INDEX_ATTEMPTS`] of them
+/// on every node together; after that the index takes the historical recipe
+/// its copies use. A start never retries it.
 pub(crate) async fn ensure_index_census(
     store: &dyn Store,
     file: &MediaFile,
 ) -> Result<IndexCensus, StoreError> {
     let probe = store.get_file_probe_json(file.id).await?;
-    if !hevc_census::needs_census(file, probe.as_deref()) {
+    if !hevc_census::needs_conclusive_census(file, probe.as_deref()) {
         return Ok(IndexCensus::Ready);
-    }
-    // Foreground measurement may be in progress. Let it finish without
-    // holding up its reader or duplicating reads under two owners.
-    if recently_failed(file, CensusScope::Index) {
-        return Ok(IndexCensus::Deferred);
     }
     let lock = {
         let mut in_flight = IN_FLIGHT
@@ -210,13 +205,16 @@ pub(crate) async fn ensure_index_census(
         Arc::clone(in_flight.entry(file.id).or_default())
     };
     let answer = async {
+        // Foreground measurement may be in progress. Let it finish without
+        // holding up its reader or duplicating reads under two owners.
         let Ok(_measuring) = lock.try_lock() else {
             return Ok(IndexCensus::Deferred);
         };
         let probe = store.get_file_probe_json(file.id).await?;
-        if !hevc_census::needs_census(file, probe.as_deref()) {
+        if !hevc_census::needs_conclusive_census(file, probe.as_deref()) {
             return Ok(IndexCensus::Ready);
         }
+        let previous = hevc_census::stored(file, probe.as_deref());
         let started = Instant::now();
         let census = match measure_for_index(file).await {
             Ok(census) => census,
@@ -225,20 +223,21 @@ pub(crate) async fn ensure_index_census(
                 return Ok(IndexCensus::Failed);
             }
         };
+        // Never finished: cancelled with the claim, or the source changed
+        // under the read and the rescan's revision is the one to measure.
+        // Neither is an attempt at this revision.
         let Some(census) = census else {
-            if plurx_core::process::bounded::check_cancellation().is_err() {
-                return Ok(IndexCensus::Deferred);
-            }
-            note_failure(file, CensusScope::Index);
-            return Ok(IndexCensus::Failed);
+            return Ok(IndexCensus::Deferred);
         };
-        let recorded =
-            record_census(store, file, probe, census, started, CensusScope::Index).await?;
-        Ok(if hevc_census::needs_census(file, recorded.as_deref()) {
-            IndexCensus::Failed
-        } else {
-            IndexCensus::Ready
-        })
+        let census = census.counted_for_index(previous.as_ref());
+        let recorded = record_census(store, file, probe, census, started).await?;
+        Ok(
+            if hevc_census::needs_conclusive_census(file, recorded.as_deref()) {
+                IndexCensus::Failed
+            } else {
+                IndexCensus::Ready
+            },
+        )
     }
     .await;
     forget_census_lock(file.id, &lock);
@@ -258,17 +257,18 @@ pub(crate) async fn ensure_index_census(
 /// and killed with the future when a start's deadline abandons it. Like the
 /// local playback census, it runs before the copy's admission: seven
 /// one-keyframe copies within `CENSUS_BUDGET`. A local playback or index
-/// census already measuring the file is waited for rather than duplicated. A run that fails or concludes nothing leaves
-/// the stored decision, and the copy's own HEVC trace then refuses a
-/// configuration change as `hevc_configuration_unsupported`.
+/// census already measuring the file is waited for rather than duplicated.
+/// A run that concludes nothing records that, as every copy start does, so
+/// the next Source start of this revision does not measure it again; the
+/// copy keeps the stored decision and its own HEVC trace then refuses a
+/// configuration change as `hevc_configuration_unsupported` until index work
+/// measures the revision conclusively.
 pub(crate) async fn ensure_source_census(
     store: &dyn Store,
     file: &MediaFile,
 ) -> Result<(), StoreError> {
     let probe = store.get_file_probe_json(file.id).await?;
-    if !hevc_census::needs_census(file, probe.as_deref())
-        || recently_failed(file, CensusScope::Source)
-    {
+    if !hevc_census::needs_census(file, probe.as_deref()) {
         return Ok(());
     }
     let lock = {
@@ -281,9 +281,7 @@ pub(crate) async fn ensure_source_census(
         let _measuring = lock.lock().await;
         // Another owner may have recorded it while this one waited.
         let probe = store.get_file_probe_json(file.id).await?;
-        if !hevc_census::needs_census(file, probe.as_deref())
-            || recently_failed(file, CensusScope::Source)
-        {
+        if !hevc_census::needs_census(file, probe.as_deref()) {
             return Ok(());
         }
         let started = Instant::now();
@@ -291,21 +289,18 @@ pub(crate) async fn ensure_source_census(
             file,
             // A viewer on the receiver waits on the copy this decides.
             plurx_core::process::ChildWork::realtime("HEVC Source census"),
+            Some(CENSUS_BUDGET),
         )
         .await
         {
             Ok(Some(census)) => {
-                record_census(store, file, probe, census, started, CensusScope::Source).await?;
+                record_census(store, file, probe, census, started).await?;
             }
-            // As for the index census: an inconclusive complete run is
-            // remembered, a cancelled one and an unreadable source are not,
-            // so a transient mount fault does not cost the next start its
-            // census.
-            Ok(None) => {
-                if plurx_core::process::bounded::check_cancellation().is_ok() {
-                    note_failure(file, CensusScope::Source);
-                }
-            }
+            // Cancelled with the start, or the source changed under the
+            // read: nothing was measured for this revision.
+            Ok(None) => {}
+            // The source could not be opened, so the copy this start decides
+            // cannot read it either; the next start that can open it measures.
             Err(reason) => {
                 tracing::debug!(file_id = file.id, %reason, "Source census source unavailable");
             }
@@ -325,15 +320,17 @@ async fn measure_for_index(file: &MediaFile) -> Result<Option<Census>, String> {
     measure_held(
         file,
         plurx_core::process::ChildWork::background("HEVC index census"),
+        None,
     )
     .await
 }
 
 /// [`measure_for_index`]'s held-source read, with the children classed for
-/// whoever waits on the answer.
+/// whoever waits on the answer and, for a start, its run budget.
 async fn measure_held(
     file: &MediaFile,
     work: plurx_core::process::ChildWork,
+    run_budget: Option<Duration>,
 ) -> Result<Option<Census>, String> {
     use plurx_core::process::bounded;
     let object = crate::fragment_index_cluster::inspect_source(file).await?;
@@ -359,13 +356,15 @@ async fn measure_held(
         if let Some(input) = &input {
             input.seal_read_ceiling(128 * 1024 * 1024)?;
         }
-        let deadline = Instant::now() + CENSUS_BUDGET;
+        let deadline = run_budget.map(|budget| Instant::now() + budget);
         let cancel = bounded::cancellation();
         let mut observations = Vec::new();
         let mut failures = Vec::new();
         let mut timed_out = false;
         for at in hevc_census::sample_points(file.duration_ms) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.map_or(SAMPLE_WALL_TIME, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
             if remaining.is_zero() || bounded::check_cancellation().is_err() {
                 timed_out = true;
                 break;
@@ -385,15 +384,18 @@ async fn measure_held(
             }
         }
         Ok(
-            if bounded::check_cancellation().is_ok()
-                && source.unchanged().await
-                && !input
-                    .as_ref()
-                    .is_some_and(|input| input.source_read_failed())
-            {
-                conclude(file, &observations, &failures, timed_out)
-            } else {
+            if bounded::check_cancellation().is_err() || !source.unchanged().await {
                 None
+            } else if input
+                .as_ref()
+                .is_some_and(|input| input.source_read_failed())
+            {
+                // What the children saw came through a failed read; keep none
+                // of it, but the run finished and concluded nothing.
+                failures.push("the held source read failed".to_owned());
+                Some(conclude(file, &[], &failures, true))
+            } else {
+                Some(conclude(file, &observations, &failures, timed_out))
             },
         )
     }
@@ -459,21 +461,8 @@ async fn sample_for_index(
     hevc_census::observe(&output.stdout)
 }
 
-fn recently_failed(file: &MediaFile, scope: CensusScope) -> bool {
-    let mut failed = FAILED.lock().unwrap_or_else(|poison| poison.into_inner());
-    failed.retain(|_, at| at.elapsed() < RETRY_AFTER_FAILURE);
-    failed.contains_key(&(file.id, file.size, file.mtime, scope))
-}
-
-fn note_failure(file: &MediaFile, scope: CensusScope) {
-    FAILED
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert((file.id, file.size, file.mtime, scope), Instant::now());
-}
-
-/// Sample the film and conclude, or `None` when nothing conclusive came back.
-async fn measure(file: &MediaFile) -> Option<Census> {
+/// Sample the film and conclude.
+async fn measure(file: &MediaFile) -> Census {
     let mut samples = tokio::task::JoinSet::new();
     for at in hevc_census::sample_points(file.duration_ms) {
         let args = hevc_census::sample_args(&file.path, at);
@@ -504,16 +493,17 @@ async fn measure(file: &MediaFile) -> Option<Census> {
 /// A sample that failed is a part of the film the census did not see, so the
 /// run is incomplete whether it failed fast or overran the budget: a later
 /// keyframe is exactly where a chunk-encoded film redefines what its opening
-/// one repeated. Only a disagreement survives a partial run.
+/// one repeated. Only a disagreement survives a partial run; otherwise the
+/// run is recorded as inconclusive.
 fn conclude(
     file: &MediaFile,
     observations: &[InBandParameterSets],
     failures: &[String],
     timed_out: bool,
-) -> Option<Census> {
+) -> Census {
     let complete = !timed_out && failures.is_empty();
     let census = Census::from_observations(file, observations, complete);
-    if census.is_none() {
+    if !census.is_conclusive() {
         tracing::warn!(
             file_id = file.id,
             observed = observations.len(),
@@ -691,7 +681,7 @@ mod tests {
             .await
             .expect("held index source")
             .expect("index census");
-        let playback = measure(&file).await.expect("playback census");
+        let playback = measure(&file).await;
         // Recipes read the verdict for the measured revision. The sample count
         // is how far each run got inside its wall-clock budget: the index
         // census samples serially, so a loaded host stops it sooner.
@@ -833,9 +823,9 @@ mod tests {
 
         // The census: a film that only repeats its record agrees with it; one
         // that redefines PPS 0 does not.
-        let stable_census = measure(&stable).await.expect("stable census");
+        let stable_census = measure(&stable).await;
         assert_eq!(stable_census.verdict, hevc_census::Verdict::Constant);
-        let changing_census = measure(&changing).await.expect("changing census");
+        let changing_census = measure(&changing).await;
         assert_eq!(changing_census.verdict, hevc_census::Verdict::Varying);
         assert!(changing_census.differing >= 1, "{changing_census:?}");
 
@@ -906,7 +896,7 @@ mod tests {
         let temp = crate::test_tempdir().expect("tempdir");
         let (_, changing_path) = changing_pps_fixture(temp.path());
         let changing = hevc_file(&changing_path, 4_000);
-        let census = measure(&changing).await.expect("census");
+        let census = measure(&changing).await;
         assert_eq!(census.verdict, hevc_census::Verdict::Varying);
         let probe = format!(
             r#"{{"streams":[],"{}":{}}}"#,
@@ -990,18 +980,25 @@ mod tests {
 
     #[test]
     fn a_census_with_a_failed_sample_cannot_conclude_constant() {
+        use hevc_census::Verdict;
         use InBandParameterSets::*;
         let file = hevc_file_at(std::path::PathBuf::from("/m/film.mkv"));
         let failed = ["ffmpeg exited Some(1): seek failed".to_owned()];
         // Every sample agreed and none failed: agreement.
         assert_eq!(
-            conclude(&file, &[MatchSampleEntry, Absent], &[], false).map(|c| c.verdict),
-            Some(hevc_census::Verdict::Constant)
+            conclude(&file, &[MatchSampleEntry, Absent], &[], false).verdict,
+            Verdict::Constant
         );
         // The opening keyframe agreed but a later one was never seen.
-        assert_eq!(conclude(&file, &[MatchSampleEntry], &failed, false), None);
+        assert_eq!(
+            conclude(&file, &[MatchSampleEntry], &failed, false).verdict,
+            Verdict::Inconclusive
+        );
         // Or the budget ran out before it was.
-        assert_eq!(conclude(&file, &[MatchSampleEntry], &[], true), None);
+        assert_eq!(
+            conclude(&file, &[MatchSampleEntry], &[], true).verdict,
+            Verdict::Inconclusive
+        );
         // A disagreement that was seen stands either way.
         assert_eq!(
             conclude(
@@ -1010,29 +1007,210 @@ mod tests {
                 &failed,
                 true
             )
-            .map(|c| c.verdict),
-            Some(hevc_census::Verdict::Varying)
+            .verdict,
+            Verdict::Varying
         );
     }
 
+    /// An in-memory store holding one probed HEVC file at `path`, recorded
+    /// as the revision `(size, mtime)`.
+    async fn census_store(
+        path: &std::path::Path,
+        size: i64,
+        mtime: i64,
+    ) -> (plurx_core::store::SqliteStore, MediaFile) {
+        use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+        use plurx_core::store::{LibraryStore, MediaStore, SqliteStore};
+
+        let store = SqliteStore::open_in_memory().expect("store");
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Census verdicts".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Census verdicts".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let probe = ProbeResult {
+            duration_ms: Some(4_000),
+            video_codec: Some("hevc".into()),
+            raw_json: Some("{}".into()),
+            ..Default::default()
+        };
+        let id = store
+            .upsert_file(
+                item,
+                path.to_str().expect("utf-8 path"),
+                size,
+                mtime,
+                &probe,
+            )
+            .await
+            .expect("file");
+        let file = store.get_file(id).await.expect("query").expect("source");
+        (store, file)
+    }
+
+    /// The changing-PPS fixture's revision, and at `path` bytes of the same
+    /// size and mtime that no sample can read: a revision whose census
+    /// cannot conclude, every time it is measured.
+    fn unreadable_revision(
+        dir: &std::path::Path,
+        path: &std::path::Path,
+    ) -> (i64, i64, std::path::PathBuf) {
+        let (_, fixture) = changing_pps_fixture(dir);
+        let metadata = std::fs::metadata(&fixture).expect("fixture metadata");
+        std::fs::write(path, vec![0x5a_u8; metadata.len() as usize]).expect("unreadable bytes");
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("unreadable file")
+            .set_modified(metadata.modified().expect("fixture mtime"))
+            .expect("same mtime");
+        let mtime = metadata
+            .modified()
+            .expect("fixture mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("fixture epoch")
+            .as_secs() as i64;
+        (metadata.len() as i64, mtime, fixture)
+    }
+
+    /// Index work that another test's census holds the lock of (stores in
+    /// this binary share file ids) is deferred; ask again rather than flake.
+    async fn index_census(store: &plurx_core::store::SqliteStore, file: &MediaFile) -> IndexCensus {
+        loop {
+            match ensure_index_census(store, file)
+                .await
+                .expect("index census")
+            {
+                IndexCensus::Deferred => tokio::task::yield_now().await,
+                answer => return answer,
+            }
+        }
+    }
+
+    /// The census used to forget an inconclusive run and suppress the next
+    /// attempt for ten minutes, per scope, in memory. It is recorded against
+    /// the revision instead: no later copy start (playback or Source)
+    /// measures that revision again, however much later it comes, while
+    /// index work does and replaces the record with a conclusive one. No
+    /// clock is read.
     #[tokio::test]
-    async fn an_unreadable_file_records_nothing_and_is_not_retried_at_once() {
+    async fn an_inconclusive_census_is_recorded_once_and_measured_again_only_by_the_index() {
+        use hevc_census::Verdict;
+        use plurx_core::store::MediaStore;
+
         let temp = crate::test_tempdir().expect("tempdir");
-        let missing = temp.path().join("gone.mkv");
-        let mut file = hevc_file_at(missing);
-        file.id = 4191;
-        testfixtures::require_ffmpeg();
-        assert_eq!(measure(&file).await, None);
-        note_failure(&file, CensusScope::Index);
-        assert!(recently_failed(&file, CensusScope::Index));
-        assert!(!recently_failed(&file, CensusScope::Playback));
-        note_failure(&file, CensusScope::Playback);
-        assert!(recently_failed(&file, CensusScope::Playback));
+        let path = temp.path().join("film.mkv");
+        let (size, mtime, fixture) = unreadable_revision(temp.path(), &path);
+        let (store, file) = census_store(&path, size, mtime).await;
+        let verdict = |probe: Option<String>| {
+            hevc_census::stored(&file, probe.as_deref()).map(|census| census.verdict)
+        };
+
+        // A playback start whose samples cannot read the revision concludes
+        // nothing and says so in the stored probe, against this revision.
+        let probe = probe_json_for_copy(&store, &file).await.expect("probe");
+        assert_eq!(verdict(probe.clone()), Some(Verdict::Inconclusive));
+        assert!(!hevc_census::needs_census(&file, probe.as_deref()));
+        assert!(!hevc_census::in_band_parameter_sets_vary(
+            &file,
+            probe.as_deref()
+        ));
+
+        // The same revision's bytes become readable (same size and mtime).
+        // Measured, it would be Varying; neither a playback nor a Source start
+        // measures it again.
+        std::fs::rename(&fixture, &path).expect("readable bytes");
+        let probe = probe_json_for_copy(&store, &file).await.expect("probe");
+        assert_eq!(verdict(probe), Some(Verdict::Inconclusive));
+        ensure_source_census(&store, &file)
+            .await
+            .expect("Source census");
+        let probe = store.get_file_probe_json(file.id).await.expect("probe");
+        assert_eq!(
+            verdict(probe),
+            Some(Verdict::Inconclusive),
+            "a Source start does not measure a revision a start already concluded nothing about"
+        );
+
+        // Index work does measure it, and its conclusive record replaces the
+        // inconclusive one for every copy path.
+        assert!(matches!(
+            index_census(&store, &file).await,
+            IndexCensus::Ready
+        ));
+        let probe = store.get_file_probe_json(file.id).await.expect("probe");
+        assert_eq!(verdict(probe.clone()), Some(Verdict::Varying));
+        assert!(hevc_census::in_band_parameter_sets_vary(
+            &file,
+            probe.as_deref()
+        ));
+
+        // A replaced file is a new revision, measured afresh by a start.
         let mut replaced = file.clone();
         replaced.mtime += 1;
-        assert!(
-            !recently_failed(&replaced, CensusScope::Playback),
-            "a new revision is measured afresh"
-        );
+        assert!(hevc_census::needs_census(&replaced, probe.as_deref()));
+    }
+
+    /// Index work measures an inconclusive revision on each of its turns,
+    /// counting the attempts in the record, and stops at the bound: a
+    /// revision no run can read does not take the heavy lane forever, on any
+    /// node, and no clock is read to decide that.
+    #[tokio::test]
+    async fn index_census_attempts_at_an_unreadable_revision_are_counted_and_bounded() {
+        use plurx_core::store::MediaStore;
+
+        let temp = crate::test_tempdir().expect("tempdir");
+        let path = temp.path().join("film.mkv");
+        let (size, mtime, _) = unreadable_revision(temp.path(), &path);
+        let (store, file) = census_store(&path, size, mtime).await;
+        let attempts = |probe: Option<String>| {
+            hevc_census::stored(&file, probe.as_deref()).map(|census| census.index_attempts)
+        };
+
+        // Each run that concludes nothing counts itself; the one that
+        // reaches the bound leaves the index free to take the historical
+        // recipe, as copies do.
+        for attempt in 1..=hevc_census::INDEX_ATTEMPTS {
+            let answer = index_census(&store, &file).await;
+            let probe = store.get_file_probe_json(file.id).await.expect("probe");
+            let expected_failed = attempt < hevc_census::INDEX_ATTEMPTS;
+            assert_eq!(
+                matches!(answer, IndexCensus::Failed),
+                expected_failed,
+                "attempt {attempt}: {answer:?}, stored probe {probe:?}"
+            );
+            assert_eq!(attempts(probe), Some(attempt));
+        }
+        // Past the bound it does not measure again.
+        assert!(matches!(
+            index_census(&store, &file).await,
+            IndexCensus::Ready
+        ));
+        let probe = store.get_file_probe_json(file.id).await.expect("probe");
+        assert_eq!(attempts(probe.clone()), Some(hevc_census::INDEX_ATTEMPTS));
+        assert!(!hevc_census::in_band_parameter_sets_vary(
+            &file,
+            probe.as_deref()
+        ));
+
+        // A playback start's inconclusive run does not reset the count.
+        let probe = probe_json_for_copy(&store, &file).await.expect("probe");
+        assert_eq!(attempts(probe), Some(hevc_census::INDEX_ATTEMPTS));
     }
 }

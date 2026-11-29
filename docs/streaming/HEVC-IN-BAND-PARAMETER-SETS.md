@@ -62,8 +62,53 @@ file's size and mtime. It runs on the playback copy decision path the first
 time a file without a current record is played as a copy; encodes, direct
 plays and background index discovery do not measure, so the library is never
 swept. A run in which any sample failed or overran can record a disagreement
-it saw but never agreement; otherwise it records nothing and the copy keeps
-the historical behaviour. The record is not a source fact, so the held-source
+it saw but never agreement; otherwise it records an `inconclusive` verdict
+against the same revision and the copy keeps the historical behaviour.
+
+**An inconclusive run is recorded, not timed.** Until 2026-11-28 an
+inconclusive run recorded nothing and an in-memory map suppressed the next
+attempt for 600 s per node and per path, so every start after that window
+paid the census again and a node restart forgot it. A run is inconclusive
+only when a sample failed or the budget ran out: a complete run always
+concludes, because every sample point is either observed or a failure. The
+causes are of two kinds. A property of the revision (ffmpeg cannot copy that
+keyframe, its output exceeds the 64 MiB sample ceiling, the fragment it
+writes cannot be compared) fails the same way on every attempt. A fault of
+the moment (a stalled or dropped mount, a host loaded past the per-sample
+bound, a failed held read) may not. Neither is a reason for a copy start to
+measure again: the start waits on the census at most once per revision. So
+any run that finished is recorded, and `needs_census` (copy starts:
+playback, HLS create, Source) is false for an inconclusive record, while
+`needs_conclusive_census` (index discovery, the local index pass, the
+cluster analysis claim) is true for it until `INDEX_ATTEMPTS` (5) index runs
+have ended inconclusive. Each such run happens on an index turn and counts
+itself in the record (`index_attempts`), so the bound holds across nodes and
+across the local and cluster paths, and no clock decides when the next one
+comes; past it, index work takes the historical recipe its copies use. A
+conclusive index run replaces the record for every copy path, and the store
+never lets an inconclusive record replace a verdict, or a record with more
+index attempts, for the same revision (two nodes' runs are not serialised).
+A replaced file is a new revision and is measured afresh. Nothing is
+recorded for a run cancelled with its start or claim, one whose source
+changed under a held read, or a start whose source is not there as the
+scanned revision: an absent mount says nothing about the revision, and the
+copy it decides cannot read it either. Older builds read an `inconclusive`
+record as absent and measure, as they did before.
+
+`CENSUS_BUDGET` (6 s for the run) and `SAMPLE_WALL_TIME` (5 s per ffmpeg
+child) came with the census in `47dd3a4ed`, sized from the measured cost of
+about a second for seven cold 2160p samples. They are bounds on one unit of
+work, of the same kind as every `process::bounded` child limit: they cap how
+long a start waits and kill a child that overruns, and nothing happens later
+because of them. Expiring one makes that run incomplete, which is recorded
+like any other incomplete run. They do not schedule a retry or decide one;
+the 600 s memo did, and it is gone. The run budget belongs to a start, so
+index work, which nobody waits on and which samples serially at background
+priority, no longer carries it: each of its samples keeps the per-child
+bound and the claim's cancellation ends the run, so load on the host does
+not turn into spent index attempts.
+
+The record is not a source fact, so the held-source
 probe comparison ignores it, and so does the shared-library file revision
 (`FILE_REVISION_PROJECTION_SQL` projects the probe without it).
 
