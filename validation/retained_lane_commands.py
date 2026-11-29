@@ -245,6 +245,17 @@ JVM_PLAYBACK_TAGS_OWNERSHIP_FILES = {
 }
 
 
+# The merged HEVC census updates only the server ownership ledger. The
+# Android fixtures loaded from this tree retain their exact bytes.
+JVM_PLAYBACK_HEVC_OWNERSHIP_TREES = ('7d7626a5b66de6508839fe46d918491b7e956bea',
+                                    '490a5dd1bb33c2e057314db4e2f4805b888656fc')
+JVM_PLAYBACK_HEVC_OWNERSHIP_FILES = {
+    'rolling-producer-owners.toml': (
+        '72d0defc690e5a597b8bd8f85f5be17f48bed4199aef095b50ff0518db8b29d6',
+        'c03acb2107de34e11cdefd2a936724dd3d26a8b6d47325ca54bf0c6abff3e836'),
+}
+
+
 def same_jvm_fixture_tree(prior, candidate, path, read_source):
     trees = tree_id(prior, path), tree_id(candidate, path)
     if trees[0] == trees[1]:
@@ -254,6 +265,7 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
     reviewed_files = {
         JVM_PLAYBACK_SOURCE_ONLY_TREES: JVM_PLAYBACK_SOURCE_ONLY_FILES,
         JVM_PLAYBACK_TAGS_OWNERSHIP_TREES: JVM_PLAYBACK_TAGS_OWNERSHIP_FILES,
+        JVM_PLAYBACK_HEVC_OWNERSHIP_TREES: JVM_PLAYBACK_HEVC_OWNERSHIP_FILES,
     }.get(trees)
     if reviewed_files is not None:
         return all(tuple(hashlib.sha256(raw).hexdigest() if raw is not None else None
