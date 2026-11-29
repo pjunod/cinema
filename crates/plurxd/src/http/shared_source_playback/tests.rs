@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
 
+mod captions;
 mod resume;
 
 /// The Source actor emits this worker result only for a validated pending

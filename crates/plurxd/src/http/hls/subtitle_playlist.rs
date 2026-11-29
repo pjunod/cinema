@@ -873,11 +873,14 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
         // request made them lead the picture by up to a whole GOP (1–6 s on a
         // 4K film) on every resumed or seeked copy session, which is the
         // flagship Apple path.
+        // A local session's map is unchanged: its timeline is the one the
+        // map has always assumed, decode time zero at the playlist's start.
         slice_webvtt(
             &bytes,
             context.media_origin_seconds,
             segment_start,
             segment_end,
+            0,
         ),
     )
         .into_response();
