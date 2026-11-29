@@ -104,11 +104,12 @@ pub(crate) fn admin_router(state: AppState) -> Router<AppState> {
         )
         .route("/sharing/connection", post(connection))
         .route("/sharing/endpoints", get(manifest).put(save_manifest))
-        .route("/sharing/invitations", post(invite))
+        .route("/sharing/invitations", get(open_invitations).post(invite))
         .route("/sharing/invitations/{id}", delete(cancel_invite))
         .route("/sharing/exports", get(exports))
         .route("/sharing/exports/{id}/approve", post(approve))
         .route("/sharing/exports/{id}/libraries", put(scope))
+        .route("/sharing/exports/{id}/name", put(export_name))
         .route("/sharing/exports/{id}", delete(revoke))
         .route("/sharing/imports", get(imports).post(create_import))
         .route("/sharing/imports/{id}/re-pair", post(re_pair))
@@ -129,6 +130,7 @@ pub(crate) fn peer_router(state: AppState) -> Router {
         .route("/sharing/v1/identity", get(identity))
         .route("/sharing/v1/claims", post(claim))
         .route("/sharing/v1/grant", get(grant))
+        .route("/sharing/v1/grant/end", post(end_grant))
         .route("/sharing/v1/endpoints", get(peer_manifest))
         .route("/sharing/v1/grant/rotation", post(rotate))
         .route("/sharing/v1/grant/rotation/{id}", get(rotation_status))
@@ -257,7 +259,7 @@ async fn identity(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         .await
         .map_err(authority)?;
     Ok(Json(
-        json!({"server_id":source.server_id,"catalogue_epoch":source.catalogue_epoch,"name":name(&state).await?,"protocol_min":1,"protocol_max":1,"features":[crate::sharing_client::START_BUDGET_FEATURE]}),
+        json!({"server_id":source.server_id,"catalogue_epoch":source.catalogue_epoch,"name":name(&state).await?,"protocol_min":1,"protocol_max":1,"features":crate::sharing_client::SOURCE_FEATURES}),
     ))
 }
 #[derive(Deserialize)]
@@ -329,6 +331,37 @@ async fn grant(State(state): State<AppState>, headers: HeaderMap) -> Result<Json
     // Media capabilities are advertised only once S4/S5 implement them.
     value["supported_media"] = json!([]);
     Ok(Json(value))
+}
+/// The recipient ended its import. Idempotent: an already ended grant answers
+/// the same, so a receiver retrying a lost reply converges.
+async fn end_grant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let secret = credential(&headers)?;
+    let hash = secret_hash(SecretDomain::Grant, &secret);
+    let summary = state
+        .store
+        .sharing_grant_status(&hash)
+        .await
+        .map_err(authority)?;
+    match state
+        .store
+        .end_share_by_recipient(&hash, clock_ms())
+        .await
+        .map_err(authority)?
+    {
+        RecipientEndOutcome::Ended => {
+            let name = summary.map(|s| s.recipient_name).unwrap_or_default();
+            tracing::info!(target: "plurx::sharing", "{name} stopped using the libraries you shared with them");
+            Ok(Json(json!({"ended":true})))
+        }
+        RecipientEndOutcome::AlreadyEnded => Ok(Json(json!({"ended":true}))),
+        RecipientEndOutcome::NotFound => Err(failure(
+            StatusCode::UNAUTHORIZED,
+            "sharing_peer_auth_failed",
+        )),
+    }
 }
 async fn peer_manifest(
     State(state): State<AppState>,
@@ -611,6 +644,17 @@ async fn invite(
         json!({"id":invitation_id,"invitation":blob.expose(),"expires_at_ms":expires_at_ms}),
     ))
 }
+async fn open_invitations(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let invitations = state
+        .store
+        .sharing_open_invitations(clock_ms())
+        .await
+        .map_err(authority)?;
+    Ok(Json(json!({"invitations":invitations})))
+}
 async fn cancel_invite(
     _admin: AdminUser,
     State(state): State<AppState>,
@@ -640,7 +684,18 @@ async fn exports(
     } else {
         None
     };
-    Ok(Json(json!({"exports":exports,"next":next})))
+    // Ended grants are never list rows. A grant the recipient ended is shown
+    // once as a notice until the owner dismisses it (DELETE).
+    let ended = if after.is_none() {
+        state
+            .store
+            .sharing_recipient_ended_exports()
+            .await
+            .map_err(authority)?
+    } else {
+        Vec::new()
+    };
+    Ok(Json(json!({"exports":exports,"next":next,"ended":ended})))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -716,23 +771,44 @@ async fn revoke(
     State(state): State<AppState>,
     Path(value): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let grant_id = id(&value)?;
+    let previous = Uuid::from_u128(grant_id.as_u128().saturating_sub(1));
+    let live = state
+        .store
+        .sharing_exports(Some(previous))
+        .await
+        .map_err(authority)?
+        .into_iter()
+        .find(|e| e.grant.id == grant_id);
     state
         .store
-        .revoke_share(id(&value)?, clock_ms())
+        .revoke_share(grant_id, clock_ms())
         .await
         .map_err(authority)?;
+    if let Some(export) = live {
+        tracing::info!(target: "plurx::sharing", "Deleted the share with {}", export.recipient_name);
+    }
     Ok(Json(json!({"revoked":true})))
 }
 async fn imports(
     _admin: AdminUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
+    // Deleted imports are hidden; one the Source ended is a notice until the
+    // owner dismisses it (DELETE), never a row.
     let summaries = state.store.sharing_imports().await.map_err(authority)?;
     let mut imports = Vec::with_capacity(summaries.len());
+    let mut ended = Vec::new();
     for summary in summaries {
-        imports.push(import_status(&state, summary.id).await?);
+        match summary.state.as_str() {
+            "claiming" | "pending" | "active" => {
+                imports.push(import_status(&state, summary.id).await?)
+            }
+            "revoked" => ended.push(json!({"id":summary.id,"source_name":summary.source_name})),
+            _ => {}
+        }
     }
-    Ok(Json(json!({"imports":imports})))
+    Ok(Json(json!({"imports":imports,"ended":ended})))
 }
 async fn assignment_snapshot(
     _admin: AdminUser,
@@ -857,26 +933,34 @@ async fn disconnect(
     State(state): State<AppState>,
     Path(value): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
+    let import_id = id(&value)?;
+    let before = state
         .store
-        .disable_share_import(id(&value)?, clock_ms())
+        .sharing_import(import_id)
         .await
         .map_err(authority)?;
+    state
+        .store
+        .disable_share_import(import_id, clock_ms())
+        .await
+        .map_err(authority)?;
+    if let Some(before) = before.filter(|i| i.summary.state != "disabled") {
+        if before.summary.state != "revoked" {
+            tracing::info!(target: "plurx::sharing", "Deleted the share from {}", before.summary.source_name);
+        }
+        // The claim loop owns the end outbox; wake it so the Source is told now.
+        state.sharing.wake_claims();
+    }
     Ok(Json(json!({"disabled":true})))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ImportNameRequest {
+struct ShareNameRequest {
     expected_name: String,
     name: String,
 }
-async fn import_name(
-    _admin: AdminUser,
-    State(state): State<AppState>,
-    Path(value): Path<String>,
-    raw: Body,
-) -> Result<Json<Value>, ApiError> {
-    let request: ImportNameRequest = body(raw).await?;
+/// The trimmed new label, or a refusal; both directions use the same rule.
+fn share_name(request: &ShareNameRequest) -> Result<&str, ApiError> {
     let name = request.name.trim();
     if name.is_empty()
         || name.len() > 128
@@ -886,6 +970,32 @@ async fn import_name(
     {
         return Err(invalid());
     }
+    Ok(name)
+}
+async fn export_name(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    Path(value): Path<String>,
+    raw: Body,
+) -> Result<Json<Value>, ApiError> {
+    let request: ShareNameRequest = body(raw).await?;
+    let name = share_name(&request)?;
+    mutation(
+        state
+            .store
+            .rename_share_export(id(&value)?, &request.expected_name, name, clock_ms())
+            .await
+            .map_err(authority)?,
+    )
+}
+async fn import_name(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    Path(value): Path<String>,
+    raw: Body,
+) -> Result<Json<Value>, ApiError> {
+    let request: ShareNameRequest = body(raw).await?;
+    let name = share_name(&request)?;
     mutation(
         state
             .store
@@ -1090,13 +1200,127 @@ async fn import_status(state: &AppState, import_id: Uuid) -> Result<Value, ApiEr
     );
     Ok(json!({"import":import.summary,"pairing_code":code}))
 }
+/// A new invitation from a Source whose share was deleted here or ended by
+/// it pairs into that same hidden row (one row per Source identity), as a
+/// fresh claim with no old viewers. A live row stays a conflict.
+async fn accept_into_ended(
+    state: &AppState,
+    existing: Uuid,
+    request: ImportRequest,
+) -> Result<Json<Value>, ApiError> {
+    let conflict = || {
+        ApiError::typed_detail(
+            StatusCode::CONFLICT,
+            "already_imported",
+            "Source is already imported",
+            json!({"import_id":existing}),
+        )
+    };
+    let Some(hidden) = state
+        .store
+        .sharing_import(existing)
+        .await
+        .map_err(authority)?
+        .filter(|i| matches!(i.summary.state.as_str(), "disabled" | "revoked"))
+    else {
+        return Err(conflict());
+    };
+    // Re-accepting is a new share: it must fit the live limit like any other.
+    let live = state
+        .store
+        .sharing_imports()
+        .await
+        .map_err(authority)?
+        .iter()
+        .filter(|i| matches!(i.state.as_str(), "claiming" | "pending" | "active"))
+        .count();
+    if live >= 32 {
+        return Err(failure(StatusCode::TOO_MANY_REQUESTS, "sharing_capacity"));
+    }
+    // A share the Source ended still holds its viewers until dismissed:
+    // dismiss it first, so the new share starts with nobody assigned.
+    if hidden.summary.state == "revoked" {
+        state
+            .store
+            .disable_share_import(existing, clock_ms())
+            .await
+            .map_err(authority)?;
+    }
+    // An undelivered end of the old grant goes first. A transient failure
+    // refuses the re-accept (nothing else changed; try again), so the old
+    // grant is never orphaned. A Source too old to accept the end keeps its
+    // grant until its owner deletes it, and the log says so.
+    let hidden = state
+        .store
+        .sharing_import(existing)
+        .await
+        .map_err(authority)?
+        .ok_or_else(conflict)?;
+    if hidden.summary.remote_grant_id.is_some() {
+        match state
+            .sharing
+            .deliver_import_end(state, hidden.clone())
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(target: "plurx::sharing", "{} runs an older Cinema that cannot be told the previous share ended; it stays listed there until its owner deletes it", hidden.summary.source_name)
+            }
+            Err(error) => return Err(peer_error(error)),
+        }
+    }
+    let name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned);
+    let import = verified_import(state, request, existing).await?;
+    let lifecycle = state
+        .store
+        .sharing_import(existing)
+        .await
+        .map_err(authority)?
+        .ok_or_else(conflict)?
+        .summary
+        .lifecycle_generation;
+    match state
+        .store
+        .re_pair_share_import(import, lifecycle)
+        .await
+        .map_err(authority)?
+    {
+        MutationOutcome::Applied => {}
+        _ => return Err(conflict()),
+    }
+    if let Some(name) = name.filter(|n| *n != hidden.summary.source_name) {
+        // A store failure is reported; a lost CAS means another rename of
+        // this share won, which is equally fine for the accepted invitation.
+        let _renamed: MutationOutcome = state
+            .store
+            .rename_share_import(existing, &hidden.summary.source_name, &name, clock_ms())
+            .await
+            .map_err(authority)?;
+    }
+    if let Some(import) = state
+        .store
+        .sharing_import(existing)
+        .await
+        .map_err(authority)?
+    {
+        let _ = state.sharing.resume_import(state, import).await;
+    }
+    Ok(Json(import_status(state, existing).await?))
+}
 async fn create_import(
     _admin: AdminUser,
     State(state): State<AppState>,
     raw: Body,
 ) -> Result<Json<Value>, ApiError> {
+    let raw = to_bytes(raw, BODY_LIMIT).await.map_err(|_| invalid())?;
+    let request = || serde_json::from_slice::<ImportRequest>(&raw).map_err(|_| invalid());
     let import_id = Uuid::new_v4();
-    let import = verified_import(&state, body(raw).await?, import_id)
+    let import = verified_import(&state, request()?, import_id)
         .await
         .inspect_err(|error| {
             tracing::warn!(
@@ -1113,12 +1337,9 @@ async fn create_import(
         .map_err(authority)?
     {
         ImportOutcome::Capacity => Err(failure(StatusCode::TOO_MANY_REQUESTS, "sharing_capacity")),
-        ImportOutcome::AlreadyImported(existing) => Err(ApiError::typed_detail(
-            StatusCode::CONFLICT,
-            "already_imported",
-            "Source is already imported",
-            json!({"import_id":existing}),
-        )),
+        ImportOutcome::AlreadyImported(existing) => {
+            accept_into_ended(&state, existing, request()?).await
+        }
         ImportOutcome::Created => {
             if let Some(import) = state
                 .store
