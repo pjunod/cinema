@@ -3712,6 +3712,50 @@ fn equal_sequence_replays_but_lower_sequence_and_other_client_are_stale() {
 }
 
 #[test]
+fn staging_platform_requires_an_accepted_exchange_in_the_exact_owner_epoch() {
+    let request = request();
+    let mut state = ControlState::default();
+    let started = Instant::now();
+    let platform = Some(ClientPlatform::Android);
+
+    assert_eq!(
+        state.accept_at(
+            started,
+            &request.generation,
+            1,
+            &request.client_instance_id,
+            1,
+            ControlAcceptance::unavailable(platform),
+        ),
+        Err(ControlStateError::Unavailable)
+    );
+    assert_eq!(
+        state.client_platform_for_owner(&request.generation, 1),
+        None
+    );
+
+    state
+        .accept_at(
+            started,
+            &request.generation,
+            1,
+            &request.client_instance_id,
+            1,
+            ControlAcceptance::new(platform, None),
+        )
+        .expect("first exchange accepted");
+    assert_eq!(
+        state.client_platform_for_owner(&request.generation, 1),
+        platform
+    );
+    assert_eq!(
+        state.client_platform_for_owner(&request.generation, 2),
+        None
+    );
+    assert_eq!(state.client_platform_for_owner("other-generation", 1), None);
+}
+
+#[test]
 fn equal_sequence_requires_the_exact_request_fingerprint() {
     let request = request();
     let mut state = ControlState::default();
