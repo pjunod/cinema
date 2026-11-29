@@ -86,8 +86,8 @@ pub(crate) mod shared_receiver_ingress;
 #[allow(dead_code)] // Owner remains unregistered until relay/control qualify.
 pub(crate) mod shared_receiver_playback;
 pub(crate) mod shared_source_assets;
-pub(crate) mod shared_start_qualifier;
 pub(crate) mod shared_source_playback;
+pub(crate) mod shared_start_qualifier;
 // Candidate projection helpers remain unregistered until Source/B lifecycle
 // authority and actual delivery binding are qualified.
 pub(crate) mod sharing;

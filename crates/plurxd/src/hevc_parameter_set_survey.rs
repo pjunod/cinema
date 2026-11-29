@@ -336,10 +336,7 @@ mod tests {
         assert_eq!(parameter_set_key(&sps(2, 1)), Some((SPS, 1)));
         // pps_pic_parameter_set_id 0 and 5 (`00110`).
         assert_eq!(parameter_set_key(&nal(PPS, &[0xc0])), Some((PPS, 0)));
-        assert_eq!(
-            parameter_set_key(&nal(PPS, &[0b0011_0100])),
-            Some((PPS, 5))
-        );
+        assert_eq!(parameter_set_key(&nal(PPS, &[0b0011_0100])), Some((PPS, 5)));
         // A slice, and a set cut off before its id.
         assert_eq!(parameter_set_key(&nal(19, &[0xff])), None);
         assert_eq!(parameter_set_key(&nal(SPS, &[0x01, 0x55])), None);

@@ -427,10 +427,9 @@ impl TranscodeManager {
             .reopen(file)
             .await
             .map_err(|reason| refuse(E::Unavailable, reason))?;
-        let input =
-            crate::source_input::SourceInput::open_background_held(reopened, mime, budget)
-                .await
-                .map_err(|reason| refuse(E::Unavailable, reason))?;
+        let input = crate::source_input::SourceInput::open_background_held(reopened, mime, budget)
+            .await
+            .map_err(|reason| refuse(E::Unavailable, reason))?;
         *stage = "growing.eligible_window";
         // As `run_source_growing_owner`: a fresh shared start is at 1x.
         let policy = if request.transport.as_deref() == Some("hlsjs") {

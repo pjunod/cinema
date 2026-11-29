@@ -8,11 +8,11 @@ mod growing;
 #[path = "source_actor/start_rehearsal.rs"]
 mod start_rehearsal;
 #[cfg(unix)]
-pub(crate) use start_rehearsal::StartRehearsalVerdict;
-#[cfg(unix)]
 pub(crate) use growing::{
     SourceGrowingBacking, SourceGrowingPreparation, GROWING_LEASE_TIMEOUT_MS,
 };
+#[cfg(unix)]
+pub(crate) use start_rehearsal::StartRehearsalVerdict;
 
 /// A selected-caption window's own answer: still preparing (`Deadline`) or
 /// over its concurrent-work bound (`Capacity`) passes; anything else is this

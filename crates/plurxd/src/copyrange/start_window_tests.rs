@@ -68,8 +68,19 @@ fn encode(path: &Path, seconds: u32, video: &[&str]) {
         .args(["-map", "0:v:0", "-map", "1:a:0"])
         .args(video)
         .args([
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-threads:a", "1", "-ac", "2", "-ar", "48000",
-            "-shortest", "-f", "matroska",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-threads:a",
+            "1",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-shortest",
+            "-f",
+            "matroska",
         ])
         .arg(path);
     plurx_core::testfixtures::run(&mut command);
@@ -163,8 +174,20 @@ async fn an_sdr_title_reaches_its_first_window() {
         &path,
         30,
         &[
-            "-c:v", "libx264", "-preset", "ultrafast", "-profile:v", "high", "-g", "48",
-            "-keyint_min", "48", "-sc_threshold", "0", "-bf", "0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-profile:v",
+            "high",
+            "-g",
+            "48",
+            "-keyint_min",
+            "48",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
         ],
     );
     let file = media_file(path, "h264", "High", 30_000);
@@ -190,8 +213,20 @@ async fn a_title_shorter_than_the_window_starts_once_complete() {
         &path,
         8,
         &[
-            "-c:v", "libx264", "-preset", "ultrafast", "-profile:v", "high", "-g", "48",
-            "-keyint_min", "48", "-sc_threshold", "0", "-bf", "0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-profile:v",
+            "high",
+            "-g",
+            "48",
+            "-keyint_min",
+            "48",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
         ],
     );
     let file = media_file(path, "h264", "High", 8_000);
@@ -220,17 +255,26 @@ async fn a_title_whose_parameter_sets_change_is_refused_hevc_configuration_unsup
         encode(
             &fixture.path().join(name),
             12,
-            &["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", &params],
+            &[
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-x265-params",
+                &params,
+            ],
         );
     }
     let list = fixture.path().join("parts.txt");
     std::fs::write(&list, "file 'a.mkv'\nfile 'b.mkv'\n").expect("concat list");
     let path = fixture.path().join("varying.mkv");
     let mut join = std::process::Command::new(plurx_core::testfixtures::ffmpeg());
-    join.args(["-nostdin", "-v", "error", "-f", "concat", "-safe", "0", "-i"])
-        .arg(&list)
-        .args(["-c", "copy", "-f", "matroska"])
-        .arg(&path);
+    join.args([
+        "-nostdin", "-v", "error", "-f", "concat", "-safe", "0", "-i",
+    ])
+    .arg(&list)
+    .args(["-c", "copy", "-f", "matroska"])
+    .arg(&path);
     plurx_core::testfixtures::run(&mut join);
     let file = media_file(path, "hevc", "Main", 24_000);
     let census = plurx_core::transcode::hevc_census::Census {

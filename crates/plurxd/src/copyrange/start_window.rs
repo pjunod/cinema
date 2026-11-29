@@ -245,7 +245,14 @@ pub(crate) async fn rehearse_start_window(
     if complete && !receipt.exit_success() {
         return Err("copy_child_failed".into());
     }
-    match start_window_state(origin, seconds, segments, complete, requested_ms, forward_ms) {
+    match start_window_state(
+        origin,
+        seconds,
+        segments,
+        complete,
+        requested_ms,
+        forward_ms,
+    ) {
         StartWindowState::Eligible => Ok(StartWindow {
             media_origin_ms: origin.unwrap_or(0),
             produced_ms: (seconds * 1000.0).round().max(0.0) as u64,
@@ -271,7 +278,10 @@ mod tests {
     fn the_window_rule_is_the_production_rule() {
         // Nothing projected yet, or no segment committed: wait.
         assert_eq!(start_window_state(None, 60.0, 4, false, 0, 16_000), Pending);
-        assert_eq!(start_window_state(Some(0), 0.0, 0, false, 0, 16_000), Pending);
+        assert_eq!(
+            start_window_state(Some(0), 0.0, 0, false, 0, 16_000),
+            Pending
+        );
         // The forward window is measured from the request, not the origin.
         assert_eq!(
             start_window_state(Some(0), 15.9, 2, false, 0, 16_000),
@@ -306,7 +316,10 @@ mod tests {
             start_window_state(Some(0), 9.0, 1, true, 9_000, 48_000),
             PastEnd
         );
-        assert_eq!(start_window_state(Some(0), 0.0, 0, true, 0, 48_000), PastEnd);
+        assert_eq!(
+            start_window_state(Some(0), 0.0, 0, true, 0, 48_000),
+            PastEnd
+        );
     }
 }
 
