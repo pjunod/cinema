@@ -380,3 +380,29 @@ test("Start over forces the beginning and a failed Play shows the not-reachable 
  page.elements.get("shared-play-note").innerHTML="";page.context.location.hash="#/shared";
  await button.onclick();assert.equal(page.elements.get("shared-play-note").innerHTML,"","a changed route publishes no failure note");
 });
+test("a TV library offers no watch filter (history is per episode) and never sends one",async()=>{
+ const groups=[{...ref,name:"TV Shows"}];
+ const fixture=harness(async path=>{
+  if(path==="/shared/libraries")return reply({libraries:groups.map(g=>({...g,source_name:"Anna"}))});
+  if(/\/libraries$/.test(path))return reply({...ref,libraries:[{library_id:ref.library_id,name:"TV Shows",kind:"shows"}]});
+  return reply({...ref,items:[],next_cursor:null,sorts:["title"]});
+ },["shared-sort"]);
+ fixture.context.location.hash=libraryHref("?show=watched");
+ await fixture.h.view(1);
+ assert.ok(!fixture.elements.get("shared-catalogue").innerHTML.includes('id="shared-show"'));
+ assert.ok(fixture.requests.find(path=>path.includes("/items")).endsWith("/items?limit=100"),"no show parameter reaches the server");
+});
+test("the index reads one Source's libraries one at a time, then the history rail",async()=>{
+ const groups=[{...ref,name:"Movies"},{...ref,library_id:"7",name:"Kids"}];let active=0,peak=0;const order=[];
+ const fixture=harness(async path=>{
+  if(path==="/shared/libraries")return reply({libraries:groups.map(g=>({...g,source_name:"Anna"}))});
+  if(path==="/shared/continue-watching?limit=200"){order.push("history");return reply({groups:[]});}
+  if(/\/libraries$/.test(path))return reply({...ref,libraries:groups.map(g=>({library_id:g.library_id,name:g.name}))});
+  if(path.includes("/items")){active++;peak=Math.max(peak,active);await new Promise(r=>setTimeout(r,5));active--;order.push("items");return reply({...ref,items:[],next_cursor:null});}
+  return reply({});
+ });
+ fixture.context.location.hash="#/shared";
+ await fixture.h.view(1);await settle();
+ assert.equal(peak,1,"the receiver admits one catalogue read per import at a time");
+ assert.deepEqual([...order],["items","items","history"]);
+});

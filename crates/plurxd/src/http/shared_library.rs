@@ -1787,6 +1787,10 @@ async fn viewer_page(
     q: BrowseQuery,
 ) -> Result<Response, ApiError> {
     use plurx_core::sharing_catalogue::CatalogueSort;
+    // `browse` is the peer form; a viewer asks with `sort` and `show`.
+    if q.browse.is_some() {
+        return Err(invalid());
+    }
     let show = q.show.clone().unwrap_or_else(|| "all".into());
     // Watched and in progress come from this server's own history, resolved
     // through the Source so each title is authorized again.
@@ -1811,10 +1815,13 @@ async fn viewer_page(
     let mut items = Vec::new();
     let mut summary = None;
     let mut last = None;
+    let mut first_total = None;
+    let had_cursor = cursor.is_some();
     // Unwatched skips this viewer's finished titles; a short page with a
-    // cursor is ordinary keyset paging. At most four Source pages per call.
-    for _ in 0..if unwatched { 4 } else { 1 } {
-        let had_cursor = cursor.is_some();
+    // cursor is ordinary keyset paging. At most four Source pages per call,
+    // each asking only for the room left, so a reply never exceeds `limit`
+    // and its cursor is exactly where the last Source page ended.
+    for round in 0..if unwatched { 4 } else { 1 } {
         let (s, reply) = state
             .sharing
             .read_catalogue(
@@ -1826,7 +1833,7 @@ async fn viewer_page(
                     parent: parent.clone(),
                     q: q.q.clone().unwrap_or_default(),
                     cursor: cursor.clone(),
-                    limit,
+                    limit: limit - items.len(),
                     sort,
                 },
             )
@@ -1835,6 +1842,9 @@ async fn viewer_page(
         let crate::sharing::CatalogueReply::Page(page) = reply else {
             return Err(invalid());
         };
+        if round == 0 {
+            first_total = page.total;
+        }
         let ids = page
             .items
             .iter()
@@ -1858,7 +1868,7 @@ async fn viewer_page(
         }
         summary = Some(s);
         last = Some(page);
-        if items.len() >= limit / 2 || cursor.is_none() {
+        if items.len() >= limit / 2 || items.len() >= limit || cursor.is_none() {
             break;
         }
     }
@@ -1875,7 +1885,7 @@ async fn viewer_page(
     let scope = receiver_scope(&summary, vec![scope_library], tuples, Vec::new())?;
     // A browse v2 Source answers the first root page with a total; that is
     // also how this server knows which orders it can offer.
-    let v2 = first && scope_parent.is_none() && page.total.is_some();
+    let v2 = first && scope_parent.is_none() && first_total.is_some();
     let mut value = json!({"items":items.into_iter().map(|(item,watch)|shared_list_item(&summary,item,watch,user,art_key.as_ref())).collect::<Vec<_>>(),"next_cursor":cursor,"catalogue_revision":page.catalogue_revision,"scope_generation":page.scope_generation,"catalogue_generation":page.catalogue_generation});
     if first && scope_parent.is_none() {
         value["sorts"] = if v2 {
@@ -1885,7 +1895,7 @@ async fn viewer_page(
         };
     }
     if v2 && show == "all" {
-        value["total"] = json!(page.total);
+        value["total"] = json!(first_total);
     }
     receiver_json(state, token, user, vec![scope], value).await
 }
@@ -1922,6 +1932,29 @@ async fn viewer_watch_list(
     if q.cursor.is_some() {
         return Err(invalid());
     }
+    let limit = q.limit.unwrap_or(DEFAULT_PAGE_SIZE).min(200);
+    let current = state
+        .store
+        .sharing_import(import)
+        .await
+        .map_err(unavailable)?
+        .filter(|i| i.summary.state == "active")
+        .ok_or_else(missing)?
+        .summary;
+    if !state
+        .store
+        .assigned_catalogue_libraries(
+            import,
+            user,
+            current.lifecycle_generation,
+            current.assignment_generation,
+        )
+        .await
+        .map_err(unavailable)?
+        .contains(&library)
+    {
+        return Err(missing());
+    }
     let art_key = super::shared_artwork::receiver_key(state).await?;
     let ids = state
         .store
@@ -1936,16 +1969,8 @@ async fn viewer_watch_list(
         .into_iter()
         .map(|(id, watch)| (id.as_str().to_owned(), watch))
         .collect::<std::collections::HashMap<_, _>>();
-    let (summary, items) = if ids.is_empty() {
-        let summary = state
-            .store
-            .sharing_import(import)
-            .await
-            .map_err(unavailable)?
-            .filter(|i| i.summary.state == "active")
-            .ok_or_else(missing)?
-            .summary;
-        (summary, Vec::new())
+    let (summary, mut items) = if ids.is_empty() {
+        (current, Vec::new())
     } else {
         let (summary, reply) = state
             .sharing
@@ -1970,6 +1995,7 @@ async fn viewer_watch_list(
             .collect::<Vec<_>>();
         (summary, items)
     };
+    items.truncate(limit);
     let tuples = items
         .iter()
         .map(|i| (i.library_id.clone(), i.item_id.clone()))
@@ -1982,7 +2008,16 @@ async fn viewer_watch_list(
             shared_list_item(&summary, item, watch, user, art_key.as_ref())
         })
         .collect::<Vec<_>>();
-    receiver_json(state,token,user,vec![scope],json!({"items":rows,"next_cursor":null,"catalogue_revision":0,"scope_generation":summary.lifecycle_generation,"catalogue_generation":summary.assignment_generation})).await
+    // Newest history first: no Source order applies, and no Source counters
+    // exist for a list built from this server's own history.
+    receiver_json(
+        state,
+        token,
+        user,
+        vec![scope],
+        json!({"items":rows,"next_cursor":null,"sorts":[]}),
+    )
+    .await
 }
 async fn viewer_batch(
     State(state): State<AppState>,
