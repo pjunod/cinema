@@ -3665,7 +3665,7 @@ impl TranscodeManager {
                     })?;
                 plurx_core::transcode::SubtitleBurn::for_codec(index, &stream.codec)
                     .map_err(|refusal| {
-                        vod_refusal_error("vod_subtitle_undeliverable", &refusal.to_string())
+                        vod_refusal_error("vod_subtitle_undeliverable", refusal.to_string())
                     })
             })
             .transpose()?;
