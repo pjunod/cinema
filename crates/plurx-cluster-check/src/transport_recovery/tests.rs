@@ -1835,9 +1835,17 @@ fn a_leadership_change_is_read_in_the_new_role() {
     for cycle in &mut value.voter.cycles {
         let moved = cycle.cycle >= 9;
         for record in &mut cycle.node_resources {
-            let leads = if moved { record.node_id == 2 } else { record.node_id == 1 };
+            let leads = if moved {
+                record.node_id == 2
+            } else {
+                record.node_id == 1
+            };
             record.post_quiescence_leader = leads;
-            record.post_quiescence = if leads { leader.clone() } else { counts(12, 8, 10) };
+            record.post_quiescence = if leads {
+                leader.clone()
+            } else {
+                counts(12, 8, 10)
+            };
         }
     }
     value.voter.resource_envelopes =
@@ -1862,7 +1870,8 @@ fn a_leadership_change_is_read_in_the_new_role() {
     });
     let error = validate_transport_recovery_artifact(&leaked).expect_err("a leak as leader");
     assert!(
-        format!("{error:#}").contains("node 2 sockets outside Raft streams rose 8 -> 9 at cycle 15"),
+        format!("{error:#}")
+            .contains("node 2 sockets outside Raft streams rose 8 -> 9 at cycle 15"),
         "{error:#}"
     );
 }
@@ -1913,7 +1922,10 @@ fn inconsistent_resource_samples_are_refused() {
         (|record: &mut RecoveryNodeResourceEvidence| {
             record.post_quiescence.raft_stream_sockets = record.post_quiescence.sockets + 1;
         }) as fn(&mut RecoveryNodeResourceEvidence),
-        |record| record.post_quiescence.raft_stream_async_tasks = record.post_quiescence.owned_async_tasks + 1,
+        |record| {
+            record.post_quiescence.raft_stream_async_tasks =
+                record.post_quiescence.owned_async_tasks + 1
+        },
         |record| {
             record.post_quiescence.raft_stream_sockets = 2;
             record.post_quiescence.raft_streams_in_use = 3;
@@ -1936,8 +1948,14 @@ fn a_sample_needs_one_agreed_leader() {
         raft_connections: Vec::new(),
         raft_leader: leader,
     };
-    assert_eq!(agreed_leader(&[(1, sample(Some(1))), (2, sample(Some(1)))]), Some(1));
-    assert_eq!(agreed_leader(&[(1, sample(Some(1))), (2, sample(Some(2)))]), None);
+    assert_eq!(
+        agreed_leader(&[(1, sample(Some(1))), (2, sample(Some(1)))]),
+        Some(1)
+    );
+    assert_eq!(
+        agreed_leader(&[(1, sample(Some(1))), (2, sample(Some(2)))]),
+        None
+    );
     assert_eq!(agreed_leader(&[(1, sample(None)), (2, sample(None))]), None);
     let report = describe_resource_wait(&[], &[], true, &[resource_counts(1, 10, 10, 10)], None, 0);
     assert_eq!(report, "the nodes to agree on one database Raft leader");
@@ -1996,7 +2014,14 @@ fn raft_streams_are_paired_across_the_sampled_nodes() {
         ]
     );
     let current = vec![resource_counts(1, 10, 10, 10)];
-    let report = describe_resource_wait(&[], &unpaired_raft_streams(&half_open), false, &current, None, 0);
+    let report = describe_resource_wait(
+        &[],
+        &unpaired_raft_streams(&half_open),
+        false,
+        &current,
+        None,
+        0,
+    );
     assert!(
         report.starts_with("Raft streams open on one end only (node 1 -> node 2 sqlite"),
         "{report}"

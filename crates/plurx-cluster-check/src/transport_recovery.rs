@@ -2157,7 +2157,10 @@ async fn exercise_role_campaign(
             ),
         )
         .await?;
-        match baseline_resources.as_ref().map(|(baseline, _)| baseline.as_slice()) {
+        match baseline_resources
+            .as_ref()
+            .map(|(baseline, _)| baseline.as_slice())
+        {
             None => println!(
                 "cluster-check: {} baseline resources {}",
                 role.label(),
@@ -3446,9 +3449,17 @@ fn resource_envelope_verdict(
                             "node {} was sampled as {} at cycle {} and as {} at the baseline; \
                              that cycle is its reference in that role",
                             node.node_id,
-                            if record.post_quiescence_leader { "leader" } else { "follower" },
+                            if record.post_quiescence_leader {
+                                "leader"
+                            } else {
+                                "follower"
+                            },
                             cycle.cycle,
-                            if record.baseline_leader { "leader" } else { "follower" },
+                            if record.baseline_leader {
+                                "leader"
+                            } else {
+                                "follower"
+                            },
                         ));
                     }
                     continue;
