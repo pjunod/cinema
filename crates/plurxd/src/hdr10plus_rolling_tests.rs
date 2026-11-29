@@ -298,3 +298,21 @@ fn parse(stream: &[u8]) -> (Init, Vec<Fragment>) {
     }
     (init.expect("init"), fragments)
 }
+
+/// A re-create reads what a session's writer reports now: nothing before a
+/// published segment, carried once one is, and nothing once the writer is
+/// gone or has stopped.
+#[test]
+fn a_re_created_session_reports_its_writers_current_state() {
+    let session = format!("hdr10plus-registry-{}", std::process::id());
+    let (sender, receiver) = report();
+    register(&session, &receiver, true);
+    assert_eq!(current(&session), (false, false));
+    sender.send_replace(RollingHdr10PlusState::Carrying);
+    assert_eq!(current(&session), (true, true));
+    sender.send_replace(RollingHdr10PlusState::NotCarried("hdr10plus_decode_gap"));
+    assert_eq!(current(&session), (false, false));
+    sender.send_replace(RollingHdr10PlusState::Carrying);
+    drop(sender);
+    assert_eq!(current(&session), (false, false), "the writer is gone");
+}

@@ -1928,6 +1928,7 @@ impl TranscodeManager {
         // Claimed only once a published segment carries it.
         let hdr10plus_carried = match hdr10plus_report {
             Some(report) => {
+                crate::hdr10plus_rolling::register(&session_id, &report, false);
                 crate::hdr10plus_rolling::carried_by(
                     report,
                     replacement_deadline
@@ -2238,7 +2239,10 @@ impl TranscodeManager {
         // peak, from the title's current scan. Its picture clock needs a
         // timestamped container: `-copyts` passes a transport stream's
         // timestamp jumps through to the copy.
+        // The picture clock that times it runs only on Linux: elsewhere no
+        // writer is built, and the copy keeps its retained output.
         let hdr10plus_generation = if options.hdr10plus_generated
+            && cfg!(target_os = "linux")
             && segmenting
             && !video_options.preserves_dolby_vision()
             && crate::hdr10plus_copy_serving::eligible(&file)
@@ -3059,6 +3063,7 @@ impl TranscodeManager {
         // says a stream carries what its writer could not prove.
         let hdr10plus_generated = match hdr10plus_report {
             Some(report) => {
+                crate::hdr10plus_rolling::register(&session_id, &report, true);
                 crate::hdr10plus_rolling::carried_by(
                     report,
                     replacement_deadline

@@ -85,8 +85,15 @@ carry it too (`hdr10plus_rolling::RollingCarriedHdr10Plus`):
   rather than assuming it, and gives each output picture the message of the
   source picture the rate grid shows there. A picture off the grid stops it
   for good, and the stream goes on as plain HDR10.
-- The source is read ahead in 30 s spans on its raw timeline. The start
-  waits for the first published segment and claims carriage only then.
+- The source is read ahead in 30 s spans on its raw timeline. A read that
+  would hold the first segment past 8 s, or a later one past 5 s, stops
+  the writer rather than the stream. The start waits for the first
+  published segment and claims carriage only then.
+- Playback info is computed at the start. If a writer stops later (a gap,
+  a late read, or a stall reopen, which runs FFmpeg's own HLS muxer), the
+  rest of the stream is plain HDR10 while the start's row still says
+  carried; an idempotent re-create reads the writer's state now and says
+  not carried.
 - Evidence: real re-encodes of the tagged fixture, after a keyframe seek
   and a mid-GOP seek, map every output picture to the source picture it
   shows, through real source reads. A 29.97 fps re-encode stays on its grid.

@@ -804,11 +804,9 @@ impl ObservedCopyMux {
                     &mut canonical,
                     &mut av,
                 )? {
-                    // Nothing of this pair was written: the copy goes on as
-                    // plain HDR10 from here.
-                    tracing::info!(target: "plurxd::hdr10plus", reason,
-                        "a Source copy stopped carrying generated HDR10+");
-                    self.hdr10plus = None;
+                    // The range's identity names the scan: plain bytes from
+                    // here would be served under it, so the copy fails.
+                    return Err(format!("copy_hdr10plus_untimed:{reason}"));
                 }
             }
             let av_video = normalizers.av_init().video().ok_or("copy_video_missing")?;
@@ -1578,9 +1576,9 @@ mod hold_tests {
 }
 
 /// Write the generated message into both twins of one pair. `Ok(Err(_))`:
-/// the pair cannot be timed or written and was left as it was. `Err(_)`:
-/// the canonical twin was written but the AV twin refused, so the pair no
-/// longer matches and the copy must fail.
+/// the pair cannot be timed or written and was left as it was (the caller
+/// fails the copy, whose identity names the scan). `Err(_)`: the canonical
+/// twin was written but the AV twin refused, so the pair no longer matches.
 fn write_generated_pair(
     generation: &plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration,
     clock: &SourceFragmentClock,
