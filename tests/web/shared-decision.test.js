@@ -478,5 +478,6 @@ test("every refusal that offers Convert says so, and a refused source declaratio
  assert.ok(line);
  const offered=[...line.matchAll(/error\.code==="([a-z_]+)"/g)].map(m=>m[1]),decision=fs.readFileSync(WEB+"core/shared-decision.js","utf8");
  assert.ok(offered.includes("source_declaration_unsupported"));
+ assert.ok(offered.includes("copy_recipe_disagrees"));
  for(const code of offered){const m=decision.match(new RegExp(code+':"([^"]+)"'));assert.ok(m,code);assert.ok(m[1].endsWith("Convert it to play."),code);}
 });

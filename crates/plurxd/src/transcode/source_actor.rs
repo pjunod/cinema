@@ -4,6 +4,19 @@ use crate::fragment_index_cluster::HeldSource as _;
 #[cfg(unix)]
 #[path = "source_actor/growing.rs"]
 mod growing;
+
+/// Records why a start stage refused, for the one "Source producer startup
+/// failed" line, and answers with the refusal's class.
+fn refused_because<E: std::fmt::Display>(
+    reason: &mut Option<String>,
+    class: SourceWorkerError,
+) -> impl FnOnce(E) -> SourceWorkerError + '_ {
+    move |error| {
+        *reason = Some(error.to_string());
+        class
+    }
+}
+
 #[cfg(unix)]
 pub(crate) use growing::{
     SourceGrowingBacking, SourceGrowingPreparation, GROWING_LEASE_TIMEOUT_MS,
@@ -355,6 +368,10 @@ pub(crate) enum SourceWorkerError {
     /// ([`crate::http::hls::CopyHeadRefusal::condition`]). A rescan reads the
     /// same bytes, so this is never `RescanRequired`.
     SourceDeclarationUnsupported(&'static str),
+    /// The copy head disagrees with what this delivery's copy recipe asked
+    /// for, named by its condition: possibly the recipe's fault, not the
+    /// file's.
+    CopyRecipeDisagrees(&'static str),
     Capacity,
     Conflict,
     Deadline,
@@ -371,6 +388,7 @@ impl From<&crate::http::hls::CopyHeadRefusal> for SourceWorkerError {
             Class::ScanFactMissing => Self::RescanRequired,
             Class::SourceDeclaration => Self::SourceDeclarationUnsupported(refusal.condition()),
             Class::Client => Self::Unsupported,
+            Class::CopyRecipe => Self::CopyRecipeDisagrees(refusal.condition()),
         }
     }
 }
@@ -672,6 +690,12 @@ struct SourceViewerState {
     finished: bool,
     bodies: usize,
     planned_session: Option<String>,
+    /// The stage a start that did not publish failed at, one of
+    /// [`crate::http::shared_source_playback::SOURCE_START_STAGES`]: recorded
+    /// once, beside the one "Source producer startup failed" line.
+    startup_failure_stage: Option<&'static str>,
+    /// The underlying error that line logged as `reason`, when it had one.
+    startup_failure_reason: Option<String>,
     /// A direct owner's published session, in place of `start`.
     direct_start:
         Option<Result<crate::http::sharing_direct_wire::SourceDirectStart, SourceWorkerError>>,
@@ -807,6 +831,23 @@ impl TranscodeManager {
     }
 }
 impl SourceViewerActor {
+    /// The stage this owner's start failed at, if it failed before publishing.
+    pub(crate) fn startup_failure_stage(&self) -> Option<&'static str> {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .startup_failure_stage
+    }
+    /// The underlying error this owner's start failed with, as it was logged.
+    pub(crate) fn startup_failure_reason(&self) -> Option<String> {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .startup_failure_reason
+            .clone()
+    }
     /// Transport bookkeeping only. This observes the real physical/body/SQL
     /// result; a missing actor, lease expiry or acknowledgement cannot mint it.
     pub(crate) fn settlement_status(&self) -> Option<Result<(), SourceWorkerError>> {
@@ -2005,6 +2046,8 @@ impl TranscodeManager {
                 finished: false,
                 bodies: 0,
                 planned_session: None,
+                startup_failure_stage: None,
+                startup_failure_reason: None,
                 native: None,
                 presentation_probe: None,
                 direct_start: None,
@@ -2506,6 +2549,7 @@ impl TranscodeManager {
                 Err(_) => {
                     tracing::warn!(target: "plurxd::transcode", stage = "preparation_custody", error_class = ?SourceWorkerError::Unavailable, "Source producer startup failed");
                     let mut current = owner.state.lock().expect("Source worker state");
+                    current.startup_failure_stage = Some("preparation_custody");
                     current.start = Some(Err(SourceWorkerError::Unavailable));
                     current.settled = Some(Err(SourceWorkerError::Unavailable));
                     current.finished = true;
@@ -2523,6 +2567,7 @@ impl TranscodeManager {
         let mut processed_root = None;
         let mut unowned_existing = true;
         let mut startup_stage = "deadline";
+        let mut startup_reason = None;
         // Retirement (a Source End, a drain, a revocation) ends a start that
         // has not published at its next stage boundary: after the route
         // proof, after native tracks, after recipe preparation, and after
@@ -2552,7 +2597,10 @@ impl TranscodeManager {
                         &owner.assignment.binding().incarnation_id().to_string(),
                     )
                     .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unresolved,
+                    ))?
                     .is_some()
                 {
                     unowned_existing = true;
@@ -2568,7 +2616,10 @@ impl TranscodeManager {
                 let startup_budget = self
                     .source_start_budget_for_request(prepared.request())
                     .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?;
                 let deadline = deadline.min(Instant::now() + startup_budget);
                 // The HTTP preparation refused these with typed reasons before
                 // factory admission; this owner rechecks the same prepared facts
@@ -2590,7 +2641,10 @@ impl TranscodeManager {
                 let settings = self
                     .vod_settings(prepared.request())
                     .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?
                     .ok_or(SourceWorkerError::Unavailable)?;
                 if prepared.native_subtitles().0 {
                     let tracks = super::source_subtitles::SourceNativeTracks::prepare(
@@ -2599,7 +2653,10 @@ impl TranscodeManager {
                         prepared.native_subtitles().1,
                         state.subs_dir.clone(),
                     )
-                    .map_err(|_| SourceWorkerError::Unsupported)?;
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unsupported,
+                    ))?;
                     owner.state.lock().expect("Source native actor").native =
                         Some(Arc::new(tracks));
                 }
@@ -2648,12 +2705,18 @@ impl TranscodeManager {
                     processed_root.take(),
                 ))
                 .await
-                .map_err(|_| SourceWorkerError::Unavailable)?;
+                .map_err(refused_because(
+                    &mut startup_reason,
+                    SourceWorkerError::Unavailable,
+                ))?;
                 startup_stage = "vod_reservation";
                 reserved = Some(
                     self.vod
                         .reserve_source_vod(admitted)
-                        .map_err(|_| SourceWorkerError::Unavailable)?,
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?,
                 );
                 if owner
                     .state
@@ -2677,13 +2740,22 @@ impl TranscodeManager {
                 }
                 let facts = reservation
                     .start_info(&session_id)
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?;
                 let incarnation = owner.assignment.binding().incarnation_id().to_string();
                 startup_stage = "response_projection";
                 let response =
                     Box::pin(prepared.start_response(&state, facts.start_info(), &incarnation, 1))
                         .await
-                        .map_err(|_| SourceWorkerError::Unavailable)?;
+                        // `ApiError` has no `Display`; its debug form names
+                        // the typed code and message.
+                        .map_err(|error| format!("{error:?}"))
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?;
                 // Capacity waiting invalidates the caller's earlier snapshot. Mint
                 // actual current authority after admission and response construction.
                 startup_stage = "activation_members";
@@ -2692,7 +2764,10 @@ impl TranscodeManager {
                     .source_members
                     .observe()
                     .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?
                     .ok_or(SourceWorkerError::Unavailable)?;
                 startup_stage = "activation_authority";
                 let SourceWriteAuthorityRead::Ready(authority) = self
@@ -2703,7 +2778,10 @@ impl TranscodeManager {
                         &members,
                     )
                     .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unresolved,
+                    ))?
                 else {
                     return Err(SourceWorkerError::Unavailable);
                 };
@@ -2720,10 +2798,13 @@ impl TranscodeManager {
                     request_id: Some(binding.request_id().into()),
                     request_fingerprint: prepared.fingerprint().into(),
                     owner_node_id: owner.assignment.owner_node_id().into(),
-                    recipe_json: serde_json::to_string(prepared.request())
-                        .map_err(|_| SourceWorkerError::Unavailable)?,
-                    response_json: serde_json::to_string(&response)
-                        .map_err(|_| SourceWorkerError::Unavailable)?,
+                    recipe_json: serde_json::to_string(prepared.request()).map_err(
+                        refused_because(&mut startup_reason, SourceWorkerError::Unavailable),
+                    )?,
+                    response_json: serde_json::to_string(&response).map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?,
                     publication_ready_at_ms: MEDIA_SESSION_PUBLICATION_BLOCKED,
                     media_origin_ms: response.media_origin_ms.unwrap_or(0),
                     now_ms: now,
@@ -2740,7 +2821,10 @@ impl TranscodeManager {
                     .store
                     .activate_source_media_session(&authority, &activation)
                     .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unresolved,
+                    ))?
                     .ok_or(SourceWorkerError::Unavailable)?;
                 if outcome.route.session_id != session_id {
                     return Err(SourceWorkerError::Conflict);
@@ -2748,7 +2832,10 @@ impl TranscodeManager {
                 owner.gate.activated(&outcome.route);
                 authority
                     .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?;
                 if owner
                     .state
                     .lock()
@@ -2765,11 +2852,17 @@ impl TranscodeManager {
                     &self.admissions,
                 ))
                 .await
-                .map_err(|_| SourceWorkerError::Unavailable)?;
+                .map_err(refused_because(
+                    &mut startup_reason,
+                    SourceWorkerError::Unavailable,
+                ))?;
                 startup_stage = "physical_readiness";
                 let physical = Box::pin(reservation.wait_ready(&self.vod, deadline))
                     .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?;
                 if !physical.matches(&owner.assignment) {
                     return Err(SourceWorkerError::Conflict);
                 }
@@ -2782,14 +2875,20 @@ impl TranscodeManager {
                             .settle_source_vod_split(attached, projection_deadline),
                     )
                     .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?;
                 }
                 let members = owner
                     .gate
                     .source_members
                     .observe()
                     .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?
                     .ok_or(SourceWorkerError::Unavailable)?;
                 startup_stage = "publication_authority";
                 let SourcePublicationAuthorityRead::Ready(proof) = self
@@ -2800,7 +2899,10 @@ impl TranscodeManager {
                         &members,
                     )
                     .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unresolved,
+                    ))?
                 else {
                     return Err(SourceWorkerError::Unavailable);
                 };
@@ -2809,11 +2911,17 @@ impl TranscodeManager {
                     .store
                     .complete_source_media_session_publication(&proof)
                     .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unresolved,
+                    ))?
                     .ok_or(SourceWorkerError::Unavailable)?;
                 proof
                     .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?;
                 if route.session_id != response.session_id || route.publication_ready_at_ms != 0 {
                     return Err(SourceWorkerError::Conflict);
                 }
@@ -2824,7 +2932,12 @@ impl TranscodeManager {
         .unwrap_or(Err(SourceWorkerError::Deadline));
         // Every start that does not publish ends here with its stage, once.
         if let Err(error) = &start {
-            tracing::warn!(target: "plurxd::transcode", stage = startup_stage, error_class = ?error, retirement_requested = owner.state.lock().expect("Source worker state").retirement_requested, "Source producer startup failed");
+            tracing::warn!(target: "plurxd::transcode", stage = startup_stage, error_class = ?error, reason = startup_reason.as_deref(), retirement_requested = owner.state.lock().expect("Source worker state").retirement_requested, "Source producer startup failed");
+            {
+                let mut current = owner.state.lock().expect("Source worker state");
+                current.startup_failure_stage = Some(startup_stage);
+                current.startup_failure_reason = startup_reason.clone();
+            }
         }
         if start.is_ok() {
             // Readiness helpers have returned; join their independent owners

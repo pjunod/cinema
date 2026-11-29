@@ -17,6 +17,12 @@ pub(crate) const RECEIVER_HEADER_VALUE: &str = "bounded-range-v1";
 /// Start it would refuse.
 pub(crate) const DOLBY_VISION_RECEIVER_HEADER: &str = "x-plurx-receiver-dynamic-range";
 pub(crate) const DOLBY_VISION_RECEIVER_HEADER_VALUE: &str = "dolby-vision-v1";
+/// A receiver that reads the failing `stage` of a typed Start refusal says
+/// so with this header. Today's receivers decode a refusal body strictly
+/// (`code` and `message` only), so a Source adds `stage` only for a receiver
+/// that affirms it; an older receiver never sends it.
+pub(crate) const START_REFUSAL_RECEIVER_HEADER: &str = "x-plurx-receiver-start-refusal";
+pub(crate) const START_REFUSAL_RECEIVER_HEADER_VALUE: &str = "stage-v1";
 pub(crate) const SPLIT_RECEIVER_HEADER: &str = "x-plurx-receiver-hls";
 pub(crate) const SPLIT_RECEIVER_HEADER_VALUE: &str = plurx_core::playback::HLS_SPLIT_AV_TRANSPORT;
 
@@ -97,6 +103,15 @@ pub(crate) fn authenticated_receiver_processed_upgrade(headers: &axum::http::Hea
     values
         .next()
         .is_some_and(|value| value.as_bytes() == PROCESSED_UPGRADE_RECEIVER_HEADER_VALUE.as_bytes())
+        && values.next().is_none()
+}
+
+/// Exactly one affirmation with the exact value; a duplicate is absent.
+pub(crate) fn authenticated_receiver_start_refusal_stage(headers: &axum::http::HeaderMap) -> bool {
+    let mut values = headers.get_all(START_REFUSAL_RECEIVER_HEADER).iter();
+    values
+        .next()
+        .is_some_and(|value| value.as_bytes() == START_REFUSAL_RECEIVER_HEADER_VALUE.as_bytes())
         && values.next().is_none()
 }
 
