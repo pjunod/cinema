@@ -351,6 +351,37 @@ def require_native_inputs(inputs):
         'Historical Rust job may not adopt earlier unit outcomes')
 
 
+def authenticate_native_inputs(api, inputs, binding, candidate, prior):
+    digest = inputs.get('retained_units_sha256')
+    attachment = inputs.get('retained_units_attachment_id')
+    uuid = inputs.get('retained_units_attachment_uuid')
+    if not any((digest, attachment, uuid)):
+        require_native_inputs(inputs)
+        return
+
+    # Retaining Android-only commands cannot replace the historical Rust
+    # command. Authenticate the producer's actual proof before accepting it.
+    receipts.require(binding.get('schema') == 1
+                     and not inputs.get('workspace_rust_evidence')
+                     and not inputs.get('python_unit_evidence')
+                     and inputs.get('promotion_base_sha') == binding['base_sha']
+                     and isinstance(digest, str) and retention.DIGEST.fullmatch(digest)
+                     and isinstance(attachment, str) and attachment.isascii()
+                     and attachment.isdecimal() and isinstance(uuid, str),
+                     'Historical Rust job may retain only authenticated Android units')
+    attachment_id = receipts.positive(int(attachment))
+    raw = retention.attachment_bytes(api, binding['pull_request'], attachment_id, uuid, digest)
+    document, _, _, _ = retention.verify_identity(
+        api, raw, digest, binding, candidate, attachment_id, uuid,
+    )
+    lanes = document.get('lanes')
+    receipts.require(document.get('version') == 1 and document.get('source_commit') == prior
+                     and document.get('windows_waiver') is None and isinstance(lanes, dict)
+                     and lanes and set(lanes) <= {'android_device', 'android_jvm'},
+                     'Historical Rust job may retain only authenticated Android units')
+    retention.validate(document, prior)
+
+
 def authenticate(api, descriptor, binding, candidate, *, current_run=None):
     receipts.require(set(descriptor) == {'sha256', 'attachment_id', 'attachment_uuid'},
                      'Unknown workspace continuation descriptor')
@@ -380,7 +411,7 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
                      and run['prettyref'] == record['branch'] and inputs['promotion_head_sha'] == prior
                      and str(record['pr']) == str(inputs['promotion_pr']),
                      'Historical Rust promotion identity differs')
-    require_native_inputs(inputs)
+    authenticate_native_inputs(api, inputs, binding, candidate, prior)
     jobs = [j for j in api.pages(f'/actions/runs/{run_id}/jobs')
             if j['name'] == 'Rust unit and SQLite contracts']
     receipts.require(len(jobs) == 1 and jobs[0]['id'] == job_id and jobs[0]['run_id'] == run_id

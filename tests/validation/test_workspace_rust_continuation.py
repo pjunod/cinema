@@ -110,6 +110,35 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             with self.subTest(change=changed[-80:]), self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(changed, proof.HISTORICAL_JOBS)
 
+    def test_historical_promotion_accepts_only_authenticated_android_retention(self):
+        api = object()
+        candidate, prior, base = 'b' * 40, 'a' * 40, 'c' * 40
+        binding = {'schema': 1, 'pull_request': 2011, 'base_sha': base}
+        inputs = {'retained_units_sha256': 'd' * 64, 'retained_units_attachment_id': '191',
+                  'retained_units_attachment_uuid': '00000000-0000-0000-0000-000000000001',
+                  'promotion_base_sha': base}
+        android = {'version': 1, 'source_commit': prior, 'windows_waiver': None,
+                   'lanes': {'android_device': [], 'android_jvm': []}}
+        with patch.object(proof.retention, 'attachment_bytes', return_value=b'proof') as fetch, \
+             patch.object(proof.retention, 'verify_identity', return_value=(android, None, None, [1])) as verify, \
+             patch.object(proof.retention, 'validate') as validate:
+            proof.authenticate_native_inputs(api, inputs, binding, candidate, prior)
+            fetch.assert_called_once_with(api, 2011, 191, inputs['retained_units_attachment_uuid'],
+                                          inputs['retained_units_sha256'])
+            verify.assert_called_once_with(api, b'proof', inputs['retained_units_sha256'],
+                                           binding, candidate, 191, inputs['retained_units_attachment_uuid'])
+            validate.assert_called_once_with(android, prior)
+            with self.assertRaises(receipts.ReceiptError):
+                proof.authenticate_native_inputs(api, dict(inputs, workspace_rust_evidence='other'),
+                                                 binding, candidate, prior)
+            for invalid in (dict(android, lanes={'rust': []}), dict(android, source_commit=candidate)):
+                verify.return_value = (invalid, None, None, [1])
+                with self.assertRaises(receipts.ReceiptError):
+                    proof.authenticate_native_inputs(api, inputs, binding, candidate, prior)
+            verify.side_effect = receipts.ReceiptError('unattested proof')
+            with self.assertRaisesRegex(receipts.ReceiptError, 'unattested proof'):
+                proof.authenticate_native_inputs(api, inputs, binding, candidate, prior)
+
     def test_reviewed_historical_jobs_do_not_relax_current_admission(self):
         from pathlib import Path
         current = mirror_guard.read_file('.github/workflows/ci.yml')
