@@ -431,15 +431,9 @@ impl SourceGrowingBacking {
         authority.refresh(&control).await?;
         let target = control.snapshot.buffer_anchor_ms();
         let files = self.production.files.lock().await;
-        let origin = files
-            .media_origin_ms()
+        let range = crate::copyrange::ProducedRange::of(&files)
             .ok_or_else(|| growing_refused("origin", None))?;
-        let seconds = files
-            .segments()
-            .iter()
-            .map(|segment| segment.seconds)
-            .sum::<f64>();
-        let (start, end) = super::status::growing_range_bounds(origin, seconds)
+        let (start, end) = super::status::growing_range_bounds(Some(range))
             .map_err(|_| growing_refused("range_bounds", None))?;
         if target < start
             || target > end

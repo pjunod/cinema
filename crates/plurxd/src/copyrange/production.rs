@@ -127,6 +127,27 @@ impl ProducedRange {
     pub(crate) fn end_ms(&self) -> f64 {
         self.origin_ms as f64 + self.produced_ms
     }
+    /// The produced range a viewer's position may be inside, as whole
+    /// milliseconds clamped at zero, for Status and control: `None` when
+    /// either bound is outside the wire's safe integers.
+    pub(crate) fn bounds_ms(&self) -> Option<(i64, i64)> {
+        const MAX_SAFE: i64 = 9_007_199_254_740_991;
+        if !(-MAX_SAFE..=MAX_SAFE).contains(&self.origin_ms)
+            || !self.produced_ms.is_finite()
+            || self.produced_ms < 0.0
+        {
+            return None;
+        }
+        let produced = self.produced_ms.floor();
+        if produced > MAX_SAFE as f64 {
+            return None;
+        }
+        let end = self
+            .origin_ms
+            .checked_add(produced as i64)
+            .filter(|end| *end <= MAX_SAFE)?;
+        Some((self.origin_ms.max(0), end.max(0)))
+    }
 }
 
 /// Whether a range can answer a Start that asked to begin at a film time.

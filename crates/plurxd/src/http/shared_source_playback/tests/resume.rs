@@ -143,13 +143,17 @@ async fn resumed(start_seconds: f64) -> Result<Resumed, String> {
             panic!("the first segment is a fragment");
         };
         let video = init.video().expect("video track");
-        let first_decode_ms = (fragment
-            .track(video.id)
-            .expect("video fragment")
-            .base_decode_time as f64
-            * 1000.0
-            / f64::from(video.timescale))
-        .round() as i64;
+        // Truncated, as the origin's own projection is.
+        let first_decode_ms = i64::try_from(
+            u128::from(
+                fragment
+                    .track(video.id)
+                    .expect("video fragment")
+                    .base_decode_time,
+            ) * 1000
+                / u128::from(video.timescale),
+        )
+        .expect("a decode time in range");
         let duration_ms = start.duration_ms.expect("fixture duration");
         Ok(Resumed {
             declared_origin_ms: start.media_origin_ms.expect("signed bounded origin"),
@@ -196,6 +200,13 @@ async fn sharing_source_a_resumed_copy_measures_its_range_from_its_landing() {
     if resumed.declared_origin_ms != resumed.range_origin_ms {
         wrong.push("Start declared another origin than the range holds");
     }
+    // A player puts the first served fragment's earliest decode time at its
+    // own zero, so that is the film time the origin must name. The fixture's
+    // container starts at zero, its copy keeps the source's clock and carries
+    // video alone, so that decode time is the film time itself.
+    if resumed.declared_origin_ms != resumed.first_decode_ms {
+        wrong.push("the origin is not the first served fragment's decode time");
+    }
     // Everything after the landing was produced, so the range ends where
     // the film does.
     let film_end = resumed.duration_ms - 200..=resumed.duration_ms;
@@ -208,11 +219,7 @@ async fn sharing_source_a_resumed_copy_measures_its_range_from_its_landing() {
     if resumed.tail.is_err() {
         wrong.push("a request for the last half second is not eligible");
     }
-    assert!(
-        wrong.is_empty(),
-        "{wrong:?}: {resumed:?}; the first served fragment decodes from {} ms",
-        resumed.first_decode_ms
-    );
+    assert!(wrong.is_empty(), "{wrong:?}: {resumed:?}");
 }
 
 /// A resume past the middle of the title: less media follows the landing
@@ -224,7 +231,8 @@ async fn sharing_source_a_resume_past_the_titles_middle_starts() {
     // The keyframe at 2 s is the landing; two seconds of media follow it.
     let resumed = resumed(2.5).await.expect("a resume the title contains");
     assert!(
-        (1_800..=2_000).contains(&resumed.range_origin_ms),
+        (1_800..=2_000).contains(&resumed.range_origin_ms)
+            && resumed.declared_origin_ms == resumed.first_decode_ms,
         "{resumed:?}"
     );
 }

@@ -393,15 +393,7 @@ impl SourceGrowingBacking {
             .ok_or(SourceWorkerError::Unavailable)?;
         let facts = plurx_core::fmp4::copy_video_sample_entry_facts(&init)
             .map_err(|_| SourceWorkerError::Unavailable)?;
-        let origin = files
-            .media_origin_ms()
-            .ok_or(SourceWorkerError::Unavailable)?;
-        let seconds = files
-            .segments()
-            .iter()
-            .map(|segment| segment.seconds)
-            .sum::<f64>();
-        let (start, end) = growing_range_bounds(origin, seconds)?;
+        let (start, end) = growing_range_bounds(crate::copyrange::ProducedRange::of(&files))?;
         let bytes = files
             .segments()
             .iter()
@@ -494,41 +486,42 @@ impl SourceGrowingBacking {
     }
 }
 
+/// The produced range a viewer may be inside, from the range's one
+/// produced-end figure ([`crate::copyrange::ProducedRange`]), so Status,
+/// control and Start never disagree about where production stands.
 #[cfg(unix)]
 pub(super) fn growing_range_bounds(
-    origin: i64,
-    seconds: f64,
+    range: Option<crate::copyrange::ProducedRange>,
 ) -> Result<(i64, i64), SourceWorkerError> {
-    const MAX_SAFE: i64 = 9_007_199_254_740_991;
-    if !(-MAX_SAFE..=MAX_SAFE).contains(&origin) || !seconds.is_finite() || seconds < 0.0 {
-        return Err(SourceWorkerError::Unavailable);
-    }
-    let milliseconds = (seconds * 1000.0).floor();
-    if milliseconds > MAX_SAFE as f64 {
-        return Err(SourceWorkerError::Unavailable);
-    }
-    let end = origin
-        .checked_add(milliseconds as i64)
-        .filter(|end| *end <= MAX_SAFE)
-        .ok_or(SourceWorkerError::Unavailable)?;
-    Ok((origin.max(0), end.max(0)))
+    range
+        .and_then(|range| range.bounds_ms())
+        .ok_or(SourceWorkerError::Unavailable)
 }
 
 #[cfg(all(test, unix))]
 mod growing_status_tests {
     use super::*;
+    fn range(origin_ms: i64, produced_ms: f64) -> Option<crate::copyrange::ProducedRange> {
+        Some(crate::copyrange::ProducedRange {
+            origin_ms,
+            produced_ms,
+            segments: 1,
+            complete: false,
+        })
+    }
     #[test]
     fn growing_bounds_preserve_signed_origin_and_reject_overflow() {
         assert_eq!(
-            growing_range_bounds(-83, 1.0).expect("negative preroll origin"),
+            growing_range_bounds(range(-83, 1_000.0)).expect("negative preroll origin"),
             (0, 917)
         );
         assert_eq!(
-            growing_range_bounds(5_400_000, 16.0).expect("ninety-minute bounded range"),
+            growing_range_bounds(range(5_400_000, 16_000.0)).expect("ninety-minute bounded range"),
             (5_400_000, 5_416_000)
         );
-        assert!(growing_range_bounds(9_007_199_254_740_991, 0.001).is_err());
-        assert!(growing_range_bounds(0, f64::INFINITY).is_err());
-        assert!(growing_range_bounds(0, -1.0).is_err());
+        assert!(growing_range_bounds(range(9_007_199_254_740_991, 1.0)).is_err());
+        assert!(growing_range_bounds(range(0, f64::INFINITY)).is_err());
+        assert!(growing_range_bounds(range(0, -1.0)).is_err());
+        assert!(growing_range_bounds(None).is_err());
     }
 }
