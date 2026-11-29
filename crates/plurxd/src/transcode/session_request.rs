@@ -1127,6 +1127,25 @@ impl SessionKind {
 }
 
 impl SessionRequest {
+    pub(crate) fn native_fel_split_requested(&self) -> bool {
+        self.transport.as_deref() == Some("native")
+            && self.automatic
+            && self
+                .candidate_context
+                .as_deref()
+                .and_then(|context| context.canonical_caps.as_ref())
+                .is_some_and(|caps| {
+                    // For a split-capable client, HTTP normalizes omission to true.
+                    // A false value is its muxed retry. Tokenless HEV1 clients
+                    // still use the legacy native FEL admission rule.
+                    (self.split_audio || !caps.plays_split_av())
+                        && caps
+                            .hls_hevc_sample_entries
+                            .as_ref()
+                            .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
+                })
+    }
+
     /// Negotiate a private split attempt for a fresh finite VOD request.
     pub(crate) fn prepare_vod_copy_layout(&mut self) {
         self.vod_copy_layout = if self.split_audio

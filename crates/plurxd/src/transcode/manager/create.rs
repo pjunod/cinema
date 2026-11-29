@@ -11,18 +11,6 @@ struct SourceProcessedInput<'a> {
     authority: Arc<crate::transcode::source_actor::SourceProducerAuthority>,
 }
 
-fn native_fel_transport(req: &SessionRequest) -> bool {
-    cfg!(target_os = "linux")
-        && req.transport.as_deref() == Some("native")
-        && req.automatic
-        && req
-            .candidate_context
-            .as_deref()
-            .and_then(|context| context.canonical_caps.as_ref())
-            .and_then(|caps| caps.hls_hevc_sample_entries.as_ref())
-            .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
-}
-
 #[cfg(target_os = "linux")]
 fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
     req.start_seconds == 0.0 && may_start_native_fel(req)
@@ -32,7 +20,7 @@ fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
 fn may_start_native_fel(req: &SessionRequest) -> bool {
     use plurx_core::playback::{audio::AudioAction, candidate::CandidateRoute};
 
-    native_fel_transport(req)
+    req.native_fel_split_requested()
         && req.presentation == Presentation::Vod
         && !req.vod_only
         && !req.passive_vod
@@ -1529,7 +1517,8 @@ impl TranscodeManager {
                     req.audio_delivery.as_ref(),
                     req.retain_output,
                     req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
-                    native_fel_transport(req)
+                    cfg!(target_os = "linux")
+                        && req.native_fel_split_requested()
                         && (initial_native_fel
                             || (req.start_seconds == 0.0 && replacement_deadline.is_none())),
                     req.split_audio,

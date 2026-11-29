@@ -5,8 +5,9 @@
 Compatible browser, Apple, Android, and Linux clients advertise
 `hls-split-av-v1` in ordinary playback requests. The server offers split
 HLS when the source and route qualify. An explicit `split_audio: false`
-disables ordinary split negotiation. Eligible native Safari Profile 7 FEL
-copy uses a separate admission rule. The
+disables ordinary split negotiation and selects muxed output for new
+native Profile 7 FEL starts from split-capable clients. Tokenless native
+FEL requests still use the legacy admission rule. The
 [rendition contract](SPLIT-HLS-RENDITION-CONTRACT.md) defines the producer
 and client interface.
 
