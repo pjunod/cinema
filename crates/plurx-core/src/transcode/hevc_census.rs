@@ -42,6 +42,13 @@ pub const PROBE_KEY: &str = "plurx_hevc_parameter_sets";
 /// is treated as absent, so the next copy of that file measures it again.
 pub const REVISION: u32 = 1;
 
+/// How many index measurements an inconclusive revision gets before index
+/// work accepts it as it stands: the same count the analysis queue gives any
+/// charged request by default. A revision that five background runs, each
+/// on its own index turn, could not read through is not going to be read by
+/// a sixth; a new revision starts again from none.
+pub const INDEX_ATTEMPTS: u32 = 5;
+
 /// Where in the film the census looks, as fractions of its duration.
 ///
 /// Spread rather than clustered: the files this exists for change their
@@ -61,6 +68,13 @@ pub enum Verdict {
     /// At least one observed in-band parameter set redefines what the sample
     /// entry says. The decoder has to receive them.
     Varying,
+    /// A run that finished without seeing all of the film (a sample failed
+    /// or the budget ran out) and saw no disagreement in what it did see.
+    /// Copies keep the historical decision, exactly as with no record; the
+    /// record exists so that a copy start does not measure this revision
+    /// again. Background index work measures it again, at most
+    /// [`INDEX_ATTEMPTS`] times ([`needs_conclusive_census`]).
+    Inconclusive,
 }
 
 /// The stored census record for one source revision.
@@ -75,6 +89,16 @@ pub struct Census {
     /// Keyframes observed, and how many of them disagreed with the record.
     pub samples: u32,
     pub differing: u32,
+    /// For an inconclusive record, how many index measurements of this
+    /// revision ended inconclusive. A copy start's record has none. Absent
+    /// from the stored JSON when zero, so every conclusive record keeps its
+    /// shape.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub index_attempts: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 impl Census {
@@ -84,12 +108,12 @@ impl Census {
     /// definition the record does not contain cannot be un-observed. Agreement
     /// is only concluded from a complete run with at least one observation,
     /// because an interrupted census that saw nothing wrong has not shown that
-    /// nothing is wrong.
+    /// nothing is wrong; that run is [`Verdict::Inconclusive`].
     pub fn from_observations(
         source: &MediaFile,
         observations: &[InBandParameterSets],
         complete: bool,
-    ) -> Option<Census> {
+    ) -> Census {
         let differing = observations
             .iter()
             .filter(|observed| **observed == InBandParameterSets::DifferFromSampleEntry)
@@ -99,16 +123,35 @@ impl Census {
         } else if complete && !observations.is_empty() {
             Verdict::Constant
         } else {
-            return None;
+            Verdict::Inconclusive
         };
-        Some(Census {
+        Census {
             revision: REVISION,
             verdict,
             size: source.size,
             mtime: source.mtime,
             samples: u32::try_from(observations.len()).unwrap_or(u32::MAX),
             differing: u32::try_from(differing).unwrap_or(u32::MAX),
-        })
+            index_attempts: 0,
+        }
+    }
+
+    /// This index measurement's record, given the one it is replacing: an
+    /// inconclusive result counts one more index attempt at the revision.
+    pub fn counted_for_index(mut self, previous: Option<&Census>) -> Census {
+        if !self.is_conclusive() {
+            self.index_attempts = previous
+                .filter(|previous| !previous.is_conclusive())
+                .map_or(0, |previous| previous.index_attempts)
+                .saturating_add(1);
+        }
+        self
+    }
+
+    /// Whether this record decides the copy recipe rather than standing in
+    /// for a measurement that has yet to see the whole film.
+    pub fn is_conclusive(&self) -> bool {
+        self.verdict != Verdict::Inconclusive
     }
 
     /// The record as the JSON value stored under [`PROBE_KEY`].
@@ -140,9 +183,24 @@ pub fn stored(source: &MediaFile, probe_json: Option<&str>) -> Option<Census> {
 /// Whether a copy of this file should measure it before deciding its argv.
 ///
 /// Only HEVC with a stored probe: the record is grafted onto that document,
-/// and a file whose probe never succeeded has nothing to graft onto.
+/// and a file whose probe never succeeded has nothing to graft onto. Any
+/// record for this revision answers a copy start, an inconclusive one
+/// included, so a start waits on the census at most once per revision.
 pub fn needs_census(source: &MediaFile, probe_json: Option<&str>) -> bool {
     is_hevc(source) && probe_json.is_some() && stored(source, probe_json).is_none()
+}
+
+/// Whether background index work should measure this file: it has no record
+/// for this revision, or an inconclusive one that fewer than
+/// [`INDEX_ATTEMPTS`] index runs have tried. Index identities are derived
+/// from the recipe, so they wait for that; the retry is index work's own,
+/// on its own turns, never a copy start's. Past the count, index work takes
+/// the historical recipe, the one every copy of the revision uses.
+pub fn needs_conclusive_census(source: &MediaFile, probe_json: Option<&str>) -> bool {
+    is_hevc(source)
+        && probe_json.is_some()
+        && stored(source, probe_json)
+            .is_none_or(|census| !census.is_conclusive() && census.index_attempts < INDEX_ATTEMPTS)
 }
 
 /// Whether this file's copies must keep their in-band parameter sets.
@@ -301,29 +359,72 @@ mod tests {
         use InBandParameterSets::*;
         let file = hevc();
         let varying =
-            Census::from_observations(&file, &[MatchSampleEntry, DifferFromSampleEntry], false)
-                .expect("a disagreement is conclusive even from an interrupted run");
-        assert_eq!(varying.verdict, Verdict::Varying);
+            Census::from_observations(&file, &[MatchSampleEntry, DifferFromSampleEntry], false);
+        assert_eq!(
+            varying.verdict,
+            Verdict::Varying,
+            "a disagreement is conclusive even from an interrupted run"
+        );
         assert_eq!((varying.samples, varying.differing), (2, 1));
 
-        let constant = Census::from_observations(&file, &[MatchSampleEntry, Absent], true)
-            .expect("a complete run that agreed");
-        assert_eq!(constant.verdict, Verdict::Constant);
+        let constant = Census::from_observations(&file, &[MatchSampleEntry, Absent], true);
+        assert_eq!(
+            constant.verdict,
+            Verdict::Constant,
+            "a complete run that agreed"
+        );
 
         assert_eq!(
-            Census::from_observations(&file, &[MatchSampleEntry], false),
-            None,
+            Census::from_observations(&file, &[MatchSampleEntry], false).verdict,
+            Verdict::Inconclusive,
             "an interrupted run that saw nothing wrong has not shown nothing is wrong"
         );
-        assert_eq!(Census::from_observations(&file, &[], true), None);
+        assert_eq!(
+            Census::from_observations(&file, &[], true).verdict,
+            Verdict::Inconclusive
+        );
+    }
+
+    /// An inconclusive record answers a copy start for its revision, decides
+    /// nothing about the recipe, and leaves background index work to measure
+    /// again; a replaced file is measured afresh by both.
+    #[test]
+    fn an_inconclusive_record_answers_starts_but_not_the_index() {
+        let file = hevc();
+        let census =
+            Census::from_observations(&file, &[InBandParameterSets::MatchSampleEntry], false);
+        let probe = probe_with(&census);
+        assert_eq!(stored(&file, Some(&probe)), Some(census.clone()));
+        assert!(!needs_census(&file, Some(&probe)));
+        assert!(needs_conclusive_census(&file, Some(&probe)));
+        assert!(!in_band_parameter_sets_vary(&file, Some(&probe)));
+
+        let mut replaced = file.clone();
+        replaced.size += 1;
+        assert!(needs_census(&replaced, Some(&probe)));
+        assert!(needs_conclusive_census(&replaced, Some(&probe)));
+
+        // Index runs count themselves against the revision and stop at the
+        // bound; a conclusive run clears the count.
+        let mut record = census.clone();
+        for attempt in 1..=INDEX_ATTEMPTS {
+            assert!(needs_conclusive_census(&file, Some(&probe_with(&record))));
+            record = census.clone().counted_for_index(Some(&record));
+            assert_eq!(record.index_attempts, attempt);
+        }
+        assert!(!needs_conclusive_census(&file, Some(&probe_with(&record))));
+        let conclusive =
+            Census::from_observations(&file, &[InBandParameterSets::DifferFromSampleEntry], true)
+                .counted_for_index(Some(&record));
+        assert_eq!(conclusive.index_attempts, 0);
+        assert!(!conclusive.to_json().contains("index_attempts"));
     }
 
     #[test]
     fn a_record_counts_only_for_the_revision_it_measured() {
         let file = hevc();
         let census =
-            Census::from_observations(&file, &[InBandParameterSets::DifferFromSampleEntry], true)
-                .expect("census");
+            Census::from_observations(&file, &[InBandParameterSets::DifferFromSampleEntry], true);
         let probe = probe_with(&census);
         assert!(in_band_parameter_sets_vary(&file, Some(&probe)));
         assert!(!needs_census(&file, Some(&probe)));

@@ -2007,6 +2007,7 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
         mtime: file.mtime,
         samples: 7,
         differing: 1,
+        index_attempts: 0,
     };
     assert!(store
         .merge_file_probe_hevc_parameter_sets(file_id, file.size, file.mtime, &verdict.to_json())
