@@ -173,6 +173,13 @@ struct BrowseQuery {
     q: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
+    /// Browse v2 opt-in (`browse=2`), sent only by a receiver that saw the
+    /// Source advertise [`crate::sharing_client::CATALOGUE_BROWSE_FEATURE`].
+    /// It may add `sort` and receives `total` and per-item `resolution`.
+    browse: Option<u8>,
+    sort: Option<String>,
+    /// Receiver-side watch filter; never sent to a Source.
+    show: Option<String>,
 }
 fn query(raw: Option<&str>) -> Result<BrowseQuery, ApiError> {
     let raw = raw.unwrap_or("");
@@ -211,6 +218,13 @@ fn query(raw: Option<&str>) -> Result<BrowseQuery, ApiError> {
             .as_ref()
             .is_some_and(|s| s.len() > MAX_CURSOR_BYTES)
         || q.limit.is_some_and(|n| !(1..=MAX_PAGE_SIZE).contains(&n))
+        || q.browse.is_some_and(|v| v != 2)
+        || q.sort
+            .as_deref()
+            .is_some_and(|s| plurx_core::sharing_catalogue::CatalogueSort::parse(s).is_none())
+        || q.show
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "all" | "unwatched" | "inprogress" | "watched"))
     {
         return Err(invalid());
     }
@@ -294,14 +308,36 @@ async fn browse(
     query: BrowseQuery,
 ) -> Result<Response, ApiError> {
     let (hash, grant) = authority(state, headers).await?;
+    // The watch filter is receiver state and never reaches a Source; a sort
+    // is part of the browse v2 form only.
+    if query.show.is_some() || (query.sort.is_some() && query.browse.is_none()) {
+        return Err(invalid());
+    }
     let identity = state
         .store
         .sharing_identity(clock_ms())
         .await
         .map_err(unavailable)?;
+    let browse_v2 = query.browse == Some(2);
+    let sort = query
+        .sort
+        .as_deref()
+        .and_then(plurx_core::sharing_catalogue::CatalogueSort::parse)
+        .filter(|_| parent_id.is_none())
+        .unwrap_or_default();
     let search = query.q.unwrap_or_default();
-    let filter = serde_json::to_vec(&(parent_id.as_ref(), &search, "binary-numeric-v1"))
-        .map_err(|_| invalid())?;
+    // The title order keeps its v1 digest, so existing cursors stay valid.
+    let filter = if sort == plurx_core::sharing_catalogue::CatalogueSort::Title {
+        serde_json::to_vec(&(parent_id.as_ref(), &search, "binary-numeric-v1"))
+    } else {
+        serde_json::to_vec(&(
+            parent_id.as_ref(),
+            &search,
+            "binary-numeric-v1",
+            sort.label(),
+        ))
+    }
+    .map_err(|_| invalid())?;
     let context = CursorContext {
         server_id: identity.server_id,
         catalogue_epoch: identity.catalogue_epoch,
@@ -330,6 +366,8 @@ async fn browse(
             query: search,
             boundary,
             limit: query.limit.unwrap_or(DEFAULT_PAGE_SIZE),
+            sort,
+            count: browse_v2,
         })
         .await
         .map_err(unavailable)?
@@ -358,8 +396,18 @@ async fn browse(
         .iter()
         .map(|record| (record.item.library_id.clone(), record.item.item_id.clone()))
         .collect();
-    let artwork_items = super::shared_artwork::source_records(state, grant, page.records).await?;
-    source_json(state,grant,json!({"items":artwork_items,"next_cursor":next_cursor,"catalogue_revision":page.counters.library_revision,"scope_generation":page.counters.scope_generation,"catalogue_generation":page.counters.catalogue_generation}),vec![library_id],visible).await
+    let total = page.total.filter(|_| browse_v2);
+    let mut records = page.records;
+    for record in &mut records {
+        // A v1 receiver rejects unknown item fields: present only on opt-in.
+        record.item.resolution = record.resolution.filter(|_| browse_v2);
+    }
+    let artwork_items = super::shared_artwork::source_records(state, grant, records).await?;
+    let mut value = json!({"items":artwork_items,"next_cursor":next_cursor,"catalogue_revision":page.counters.library_revision,"scope_generation":page.counters.scope_generation,"catalogue_generation":page.counters.catalogue_generation});
+    if let Some(total) = total {
+        value["total"] = json!(total);
+    }
+    source_json(state, grant, value, vec![library_id], visible).await
 }
 async fn item(
     State(state): State<AppState>,
@@ -1507,6 +1555,9 @@ fn shared_item(
         .find(|a| a["kind"] == "backdrop" && a["variant"] == "w780")
         .map(|a| a["url"].clone());
     let mut value = json!({"source":"shared","reference":reference,"parent":parent,"title":item.title,"sort_title":item.sort_title,"kind":item.kind,"year":item.year,"overview":item.overview,"genres":item.genres,"season_number":item.season_number,"episode_number":item.episode_number});
+    if let Some(height) = item.resolution {
+        value["resolution"] = json!(height);
+    }
     if !art.is_empty() {
         value["art"] = json!(art);
     }
@@ -1735,43 +1786,238 @@ async fn viewer_page(
     parent: Option<SourceId>,
     q: BrowseQuery,
 ) -> Result<Response, ApiError> {
+    use plurx_core::sharing_catalogue::CatalogueSort;
+    // `browse` is the peer form; a viewer asks with `sort` and `show`.
+    if q.browse.is_some() {
+        return Err(invalid());
+    }
+    let show = q.show.clone().unwrap_or_else(|| "all".into());
+    // Watched and in progress come from this server's own history, resolved
+    // through the Source so each title is authorized again.
+    if parent.is_none() && matches!(show.as_str(), "watched" | "inprogress") {
+        return viewer_watch_list(state, token, user, import, library, q, show == "watched").await;
+    }
     let art_key = super::shared_artwork::receiver_key(state).await?;
     let scope_library = library.clone();
     let scope_parent = parent.clone();
-    let had_cursor = q.cursor.is_some();
-    let (summary, reply) = state
-        .sharing
-        .read_catalogue(
-            state,
-            import,
-            user,
-            crate::sharing::CatalogueRead::Page {
-                library,
-                parent,
-                q: q.q.unwrap_or_default(),
-                cursor: q.cursor,
-                limit: q
-                    .limit
-                    .unwrap_or(DEFAULT_PAGE_SIZE)
-                    .min(if scope_parent.is_some() { 199 } else { 200 }),
-            },
-        )
-        .await
-        .map_err(|error| page_failure(error, had_cursor))?;
-    let crate::sharing::CatalogueReply::Page(page) = reply else {
+    let sort = q
+        .sort
+        .as_deref()
+        .and_then(CatalogueSort::parse)
+        .unwrap_or_default();
+    let first = q.cursor.is_none();
+    let unwatched = parent.is_none() && show == "unwatched";
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .min(if scope_parent.is_some() { 199 } else { 200 });
+    let mut cursor = q.cursor;
+    let mut items = Vec::new();
+    let mut summary = None;
+    let mut last = None;
+    let mut first_total = None;
+    let had_cursor = cursor.is_some();
+    // Unwatched skips this viewer's finished titles; a short page with a
+    // cursor is ordinary keyset paging. At most four Source pages per call,
+    // each asking only for the room left, so a reply never exceeds `limit`
+    // and its cursor is exactly where the last Source page ended.
+    for round in 0..if unwatched { 4 } else { 1 } {
+        let (s, reply) = state
+            .sharing
+            .read_catalogue(
+                state,
+                import,
+                user,
+                crate::sharing::CatalogueRead::Page {
+                    library: library.clone(),
+                    parent: parent.clone(),
+                    q: q.q.clone().unwrap_or_default(),
+                    cursor: cursor.clone(),
+                    limit: limit - items.len(),
+                    sort,
+                },
+            )
+            .await
+            .map_err(|error| page_failure(error, had_cursor))?;
+        let crate::sharing::CatalogueReply::Page(page) = reply else {
+            return Err(invalid());
+        };
+        if round == 0 {
+            first_total = page.total;
+        }
+        let ids = page
+            .items
+            .iter()
+            .map(|i| i.item_id.clone())
+            .collect::<Vec<_>>();
+        let watches = state
+            .store
+            .remote_watch_page(import, scope_library.clone(), &ids, user)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .map(|(id, watch)| (id.as_str().to_owned(), watch))
+            .collect::<std::collections::HashMap<_, _>>();
+        cursor = page.next_cursor.clone();
+        for item in page.items.iter().cloned() {
+            let watch = watches.get(item.item_id.as_str()).cloned();
+            if unwatched && watch.as_ref().is_some_and(|w| w.watched) {
+                continue;
+            }
+            items.push((item, watch));
+        }
+        summary = Some(s);
+        last = Some(page);
+        if items.len() >= limit / 2 || items.len() >= limit || cursor.is_none() {
+            break;
+        }
+    }
+    let (Some(summary), Some(page)) = (summary, last) else {
         return Err(invalid());
     };
-    let mut tuples = page
-        .items
+    let mut tuples = items
         .iter()
-        .map(|i| (i.library_id.clone(), i.item_id.clone()))
+        .map(|(i, _)| (i.library_id.clone(), i.item_id.clone()))
         .collect::<Vec<_>>();
-    if let Some(parent) = scope_parent {
+    if let Some(parent) = scope_parent.clone() {
         tuples.push((scope_library.clone(), parent));
     }
     let scope = receiver_scope(&summary, vec![scope_library], tuples, Vec::new())?;
-    receiver_json(state,token,user,vec![scope],
-        json!({"items":page.items.into_iter().map(|item|shared_item(&summary,item,user,art_key.as_ref())).collect::<Vec<_>>(),"next_cursor":page.next_cursor,"catalogue_revision":page.catalogue_revision,"scope_generation":page.scope_generation,"catalogue_generation":page.catalogue_generation})).await
+    // A browse v2 Source answers the first root page with a total; that is
+    // also how this server knows which orders it can offer.
+    let v2 = first && scope_parent.is_none() && first_total.is_some();
+    let mut value = json!({"items":items.into_iter().map(|(item,watch)|shared_list_item(&summary,item,watch,user,art_key.as_ref())).collect::<Vec<_>>(),"next_cursor":cursor,"catalogue_revision":page.catalogue_revision,"scope_generation":page.scope_generation,"catalogue_generation":page.catalogue_generation});
+    if first && scope_parent.is_none() {
+        value["sorts"] = if v2 {
+            json!(["title", "added", "year", "resolution"])
+        } else {
+            json!(["title"])
+        };
+    }
+    if v2 && show == "all" {
+        value["total"] = json!(first_total);
+    }
+    receiver_json(state, token, user, vec![scope], value).await
+}
+/// A list row: the shared item plus its resolution and this viewer's history.
+fn shared_list_item(
+    summary: &plurx_core::sharing::ImportSummary,
+    item: SourceCatalogueItem,
+    watch: Option<plurx_core::store::sharing_catalogue::RemoteWatch>,
+    user: i64,
+    art_key: Option<&plurx_core::sharing_file_locators::FileLocatorKey>,
+) -> Value {
+    let watchable = matches!(
+        item.kind,
+        plurx_core::sharing_catalogue::SourceItemKind::Movie
+            | plurx_core::sharing_catalogue::SourceItemKind::Episode
+    );
+    let mut value = shared_item(summary, item, user, art_key);
+    if let (true, Some(watch)) = (watchable, watch) {
+        value["watch"] = json!({"position_ms":watch.position_ms,"duration_ms":watch.duration_ms,"watched":watch.watched});
+    }
+    value
+}
+/// Watched or in-progress titles of one library for this viewer, newest
+/// first, at most 200, each re-authorized through one Source batch read.
+async fn viewer_watch_list(
+    state: &AppState,
+    token: &str,
+    user: i64,
+    import: uuid::Uuid,
+    library: SourceId,
+    q: BrowseQuery,
+    watched: bool,
+) -> Result<Response, ApiError> {
+    if q.cursor.is_some() {
+        return Err(invalid());
+    }
+    let limit = q.limit.unwrap_or(DEFAULT_PAGE_SIZE).min(200);
+    let current = state
+        .store
+        .sharing_import(import)
+        .await
+        .map_err(unavailable)?
+        .filter(|i| i.summary.state == "active")
+        .ok_or_else(missing)?
+        .summary;
+    if !state
+        .store
+        .assigned_catalogue_libraries(
+            import,
+            user,
+            current.lifecycle_generation,
+            current.assignment_generation,
+        )
+        .await
+        .map_err(unavailable)?
+        .contains(&library)
+    {
+        return Err(missing());
+    }
+    let art_key = super::shared_artwork::receiver_key(state).await?;
+    let ids = state
+        .store
+        .remote_watch_items(import, library.clone(), user, watched)
+        .await
+        .map_err(unavailable)?;
+    let watches = state
+        .store
+        .remote_watch_page(import, library.clone(), &ids, user)
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .map(|(id, watch)| (id.as_str().to_owned(), watch))
+        .collect::<std::collections::HashMap<_, _>>();
+    let (summary, mut items) = if ids.is_empty() {
+        (current, Vec::new())
+    } else {
+        let (summary, reply) = state
+            .sharing
+            .read_catalogue(
+                state,
+                import,
+                user,
+                crate::sharing::CatalogueRead::Batch(MetadataBatch { item_ids: ids }),
+            )
+            .await
+            .map_err(peer_failure)?;
+        let crate::sharing::CatalogueReply::Batch(batch) = reply else {
+            return Err(invalid());
+        };
+        let needle = q.q.as_deref().unwrap_or("").to_lowercase();
+        let items = batch
+            .items
+            .into_iter()
+            .filter_map(|entry| entry.item)
+            .filter(|item| item.library_id == library && item.parent_id.is_none())
+            .filter(|item| needle.is_empty() || item.title.to_lowercase().contains(&needle))
+            .collect::<Vec<_>>();
+        (summary, items)
+    };
+    items.truncate(limit);
+    let tuples = items
+        .iter()
+        .map(|i| (i.library_id.clone(), i.item_id.clone()))
+        .collect::<Vec<_>>();
+    let scope = receiver_scope(&summary, vec![library], tuples, Vec::new())?;
+    let rows = items
+        .into_iter()
+        .map(|item| {
+            let watch = watches.get(item.item_id.as_str()).cloned();
+            shared_list_item(&summary, item, watch, user, art_key.as_ref())
+        })
+        .collect::<Vec<_>>();
+    // Newest history first: no Source order applies, and no Source counters
+    // exist for a list built from this server's own history.
+    receiver_json(
+        state,
+        token,
+        user,
+        vec![scope],
+        json!({"items":rows,"next_cursor":null,"sorts":[]}),
+    )
+    .await
 }
 async fn viewer_batch(
     State(state): State<AppState>,
