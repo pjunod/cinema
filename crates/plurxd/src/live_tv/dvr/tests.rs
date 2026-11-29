@@ -1026,7 +1026,7 @@ async fn a_join_crosses_a_settings_generation_but_not_a_device_or_serving_change
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_ready_tuner_burst_does_not_evict_a_reading_viewer() {
-    let chunk_count = VIEWER_QUEUE_CHUNKS * 3;
+    let chunk_count = 1_536;
     let chunk = bytes::Bytes::from_static(&[0x47; 188]);
     assert!(chunk_count * chunk.len() < VIEWER_QUEUE_BYTES as usize);
     assert_ready_tuner_burst_is_fair(chunk_count, chunk).await;
@@ -1036,7 +1036,6 @@ async fn a_ready_tuner_burst_does_not_evict_a_reading_viewer() {
 async fn a_ready_large_chunk_burst_does_not_evict_a_reading_viewer() {
     let chunk = bytes::Bytes::from(vec![0x47; 64 * 1024]);
     let chunk_count = VIEWER_QUEUE_BYTES as usize / chunk.len() + 1;
-    assert!(chunk_count < VIEWER_QUEUE_CHUNKS);
     assert_ready_tuner_burst_is_fair(chunk_count, chunk).await;
 }
 
@@ -1055,9 +1054,8 @@ async fn assert_ready_tuner_burst_is_fair(chunk_count: usize, chunk: bytes::Byte
     let (stalled, _stalled_feed, _stalled_cancel) = attach_test_viewer(&transport, "stalled");
     let drained = tokio::spawn(async move {
         let mut total = 0;
-        while let Some(bytes) = feed.rx.recv().await {
-            feed.queued_bytes
-                .fetch_sub(bytes.len() as u64, Ordering::AcqRel);
+        while let Some(bytes) = feed.recv().await {
+            feed.written(bytes.len());
             total += bytes.len();
         }
         total
@@ -1082,12 +1080,82 @@ async fn assert_ready_tuner_burst_is_fair(chunk_count: usize, chunk: bytes::Byte
         "a runnable reader must get CPU before its chunk queue is called stalled"
     );
     assert_eq!(received, expected_bytes, "the reader receives every byte");
-    assert_eq!(
-        stalled.evicted(),
-        Some("backlog"),
-        "fair scheduling must not remove the stalled reader's chunk bound"
-    );
+    let expected_eviction = (expected_bytes as u64 > VIEWER_QUEUE_BYTES).then_some("backlog");
+    assert_eq!(stalled.evicted(), expected_eviction);
     assert!(matches!(result, Err(LiveTvError::StreamFailed(_))));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_fragmented_start_survives_an_in_flight_prefix_write() {
+    use futures_util::StreamExt as _;
+
+    let serving = super::super::LiveTvAuthority::always_ready();
+    let transport = test_transport_with(
+        Vec::new(),
+        serving.admit().expect("serving generation"),
+        Arc::new(LiveTvMetrics::default()),
+        0,
+    );
+    let (viewer, mut feed, _cancel) = attach_test_viewer(&transport, "opener");
+    let prefix = bytes::Bytes::from(vec![0x47; 6 * 1024 * 1024]);
+    let fragments = (0..1_536)
+        .map(|i| bytes::Bytes::from(vec![(i % 251) as u8; 188]))
+        .collect::<Vec<_>>();
+    let expected = [prefix.as_ref(), &fragments.concat()].concat();
+    let (write_started, wait_for_write) = tokio::sync::oneshot::channel();
+    let input = LiveTunerInput {
+        prefix,
+        queued: None,
+        remainder: futures_util::stream::once(wait_for_write)
+            .flat_map(move |started| {
+                started.expect("prefix write started");
+                futures_util::stream::iter(fragments.into_iter().map(Ok))
+            })
+            .boxed(),
+    };
+    let fanout = tokio::spawn(pump_tuner_fanout(
+        input,
+        serving,
+        Arc::clone(&transport),
+        None,
+    ));
+
+    // Hold the first dequeued block in flight until all the small fragments
+    // have been offered. A per-fragment channel evicts this viewer at 512
+    // pending fragments even though the total is below its byte budget.
+    let first_write = tokio::time::timeout(std::time::Duration::from_secs(5), feed.recv())
+        .await
+        .expect("prefix available")
+        .expect("prefix");
+    write_started.send(()).expect("fan-out waiting");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), fanout)
+        .await
+        .expect("fan-out ends")
+        .expect("fan-out");
+    assert!(matches!(result, Err(LiveTvError::StreamFailed(_))));
+    assert_eq!(viewer.evicted(), None);
+    transport.finish(&result);
+
+    let mut received = first_write.to_vec();
+    feed.written(first_write.len());
+    while let Some(bytes) = feed.recv().await {
+        received.extend_from_slice(&bytes);
+        feed.written(bytes.len());
+    }
+    assert!(received == expected, "prefix and fragments arrive in order");
+}
+
+#[tokio::test]
+async fn an_in_flight_block_counts_against_the_viewer_byte_limit() {
+    let (viewer, mut feed) = ViewerConsumer::new("viewer".to_owned(), CancellationToken::new());
+    let limit = 16;
+    viewer.enqueue(&[0; 12], limit).expect("first write");
+    let writing = feed.recv().await.expect("first block");
+    viewer.enqueue(&[1; 4], limit).expect("fits exactly");
+    assert_eq!(viewer.enqueue(&[2], limit), Err(limit));
+    feed.written(writing.len());
+    viewer.enqueue(&[2], limit).expect("room after write");
+    assert_eq!(feed.recv().await.as_deref(), Some(&[1, 1, 1, 1, 2][..]));
 }
 
 #[tokio::test]
@@ -1104,9 +1172,8 @@ async fn a_stalled_viewer_is_evicted_and_its_sibling_continues() {
     let (stalled, _stalled_feed, _stalled_cancel) = attach_test_viewer(&transport, "stalled");
     let drained = tokio::spawn(async move {
         let mut total = 0usize;
-        while let Some(bytes) = feed.rx.recv().await {
-            feed.queued_bytes
-                .fetch_sub(bytes.len() as u64, Ordering::AcqRel);
+        while let Some(bytes) = feed.recv().await {
+            feed.written(bytes.len());
             total += bytes.len();
         }
         total
@@ -1309,7 +1376,9 @@ async fn closing_a_shared_transport_ends_every_viewer_and_joins_its_reader() {
     );
     for feed in [&mut a_feed, &mut b_feed] {
         let ended = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while feed.rx.recv().await.is_some() {}
+            while let Some(bytes) = feed.recv().await {
+                feed.written(bytes.len());
+            }
         })
         .await;
         assert!(ended.is_ok(), "every viewer's feed ends with the transport");
@@ -1689,9 +1758,8 @@ async fn the_opener_of_a_full_rate_channel_takes_its_whole_prefix() {
         .collect::<Vec<_>>();
     let reader = tokio::spawn(async move {
         let mut total = 0usize;
-        while let Some(bytes) = feed.rx.recv().await {
-            feed.queued_bytes
-                .fetch_sub(bytes.len() as u64, Ordering::AcqRel);
+        while let Some(bytes) = feed.recv().await {
+            feed.written(bytes.len());
             total += bytes.len();
         }
         total
