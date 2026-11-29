@@ -698,7 +698,7 @@ async fn sharing_source_direct_original_restart_admission_moves_to_retained_tick
     let charged = runtime.accounting().expect("original Direct R").used;
     assert!(charged.handles > 0);
     let gate = Arc::new(SourceReadJobGate::default());
-    let peer = peer(&fixture, Some(Arc::clone(&gate))).await;
+    let peer = peer(&fixture.state, Some(Arc::clone(&gate))).await;
     let response = parked_body(&fixture, &session, &peer, &gate).await;
     let fence = fixture
         .state
