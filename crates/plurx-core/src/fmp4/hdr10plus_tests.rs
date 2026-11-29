@@ -337,3 +337,38 @@ fn a_real_b_frame_pipe_carries_each_pictures_own_payload() {
         );
     }
 }
+
+/// One AV1 OBU with a size field.
+fn obu(kind: u8, payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() < 128, "a one-byte leb128 size");
+    let mut out = vec![(kind << 3) | 0x02, payload.len() as u8];
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn an_av1_metadata_obu_yields_its_payload_and_keeps_its_zero_bytes() {
+    // A payload ending in zero bytes: only the trailing-bits byte is removed.
+    let mut payload = st2094_40(5);
+    payload.extend([0, 0]);
+    let mut metadata = vec![4]; // metadata_type ITUT_T35
+    metadata.extend_from_slice(&payload);
+    metadata.push(0x80);
+    let mut unit = obu(2, &[]); // temporal delimiter
+    unit.extend(obu(5, &metadata));
+    unit.extend(obu(6, &[0x10, 0x20, 0x30])); // a frame OBU
+    assert_eq!(
+        av1_st2094_40(&unit).expect("a well-formed test value"),
+        Some(payload)
+    );
+
+    // HDR10 static metadata (type 1) and unrelated T.35 are not HDR10+.
+    let mut cll = obu(5, &[1, 0x03, 0xE8, 0x01, 0x90, 0x80]);
+    cll.extend(obu(6, &[1]));
+    assert_eq!(av1_st2094_40(&cll).expect("a well-formed test value"), None);
+
+    let mut misaligned = vec![4];
+    misaligned.extend_from_slice(&st2094_40(5));
+    misaligned.push(0x40);
+    assert!(av1_st2094_40(&obu(5, &misaligned)).is_err());
+}

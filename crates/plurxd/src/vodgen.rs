@@ -1794,6 +1794,7 @@ mod tests {
             Box::pin(async move {
                 let reads = vod_hdr10plus::hdr10plus_span_reads(
                     &input,
+                    vod_hdr10plus::Hdr10PlusCodec::Hevc,
                     VodSourceClock::ReportedOrigin(0),
                     0,
                     start,
@@ -1814,7 +1815,11 @@ mod tests {
                 let listing = vod_hdr10plus::parse_hdr10plus_listing(&String::from_utf8_lossy(
                     &run(reads.listing).await?,
                 ))?;
-                vod_hdr10plus::assemble_hdr10plus_span(&listing, &run(reads.payloads).await?)
+                vod_hdr10plus::assemble_hdr10plus_span(
+                    vod_hdr10plus::Hdr10PlusCodec::Hevc,
+                    &listing,
+                    &run(reads.payloads).await?,
+                )
             })
         });
         let report = std::sync::Arc::new(Hdr10PlusReport::default());

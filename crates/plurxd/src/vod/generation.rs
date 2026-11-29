@@ -1445,6 +1445,9 @@ fn hdr10plus_carriage(
     let film_seconds = rendition.recipe.file.duration_ms.unwrap_or(0).max(0) as f64 / 1_000.0;
     let program = recipe_program(&rendition.recipe);
     let clock = encoding.source_clock;
+    let codec = plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::from_scan(
+        rendition.recipe.file.video_codec.as_deref(),
+    )?;
     let stream = encoding.plan.decode().input_video_stream() as usize;
     let runtime_cache = shared.runtime_cache.clone();
     let owner = Arc::clone(rendition);
@@ -1458,6 +1461,7 @@ fn hdr10plus_carriage(
             read_hdr10plus_span(
                 &program,
                 &rendition,
+                codec,
                 clock,
                 stream,
                 start,
@@ -1482,6 +1486,7 @@ fn hdr10plus_carriage(
 async fn read_hdr10plus_span(
     program: &std::path::Path,
     rendition: &Rendition,
+    codec: plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec,
     clock: plurx_core::transcode::VodSourceClock,
     stream: usize,
     start: f64,
@@ -1500,7 +1505,7 @@ async fn read_hdr10plus_span(
     } else {
         rendition.recipe.file.path.to_string_lossy().into_owned()
     };
-    let reads = carriage::hdr10plus_span_reads(&input, clock, stream, start, duration);
+    let reads = carriage::hdr10plus_span_reads(&input, codec, clock, stream, start, duration);
     let listing = run_hdr10plus_read(
         program,
         &reads.listing,
@@ -1520,7 +1525,7 @@ async fn read_hdr10plus_span(
     )
     .await?;
     let listing = carriage::parse_hdr10plus_listing(&String::from_utf8_lossy(&listing))?;
-    carriage::assemble_hdr10plus_span(&listing, &payloads)
+    carriage::assemble_hdr10plus_span(codec, &listing, &payloads)
 }
 
 /// A span's listing: two short lines per picture.

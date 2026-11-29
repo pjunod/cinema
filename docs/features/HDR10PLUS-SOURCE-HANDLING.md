@@ -1,6 +1,6 @@
 # HDR10+ source media: what happens today, and the plan
 
-**Effort:** `E-3EDECE2CA6` · **Owner:** Claude · **Updated:** 2026-11-28 · **Backlog:** D08
+**Effort:** `E-3EDECE2CA6` · **Owner:** Claude · **Updated:** 2026-11-29 · **Backlog:** D08
 
 The goal: a title whose only dynamic metadata is HDR10+ (SMPTE ST 2094-40)
 reaches an HDR10+ display with that metadata on every delivery route,
@@ -21,7 +21,7 @@ devices are not yet checked.**
 | Route choice | HDR10+ routes exactly like HDR10. | `playback::decide` |
 | Direct play | The file's bytes reach the client unchanged. | `http/stream.rs` |
 | Copy, HLS copy, remux | **Kept, bit-exact**: 48 of 48 SEI NAL units, same hash. `filter_units=remove_types=32-34` removes parameter sets, not SEI. | `transcode/mod.rs` `hevc_copy_bsf_for_copy_retaining` |
-| Re-encode | **Dropped on every frame** by libx265 (`hdr10=1:repeat-headers=1`) and by VideoToolbox. The client gets static HDR10. | `transcode/encoder.rs` |
+| Re-encode | **Dropped on every frame** by every encoder: no FFmpeg encoder wrapper (upstream or jellyfin-ffmpeg) forwards ST 2094-40 frame side data, whatever the x265 build. The client got static HDR10. VOD re-encodes now carry it; see task 2. | `transcode/encoder.rs`, `libavcodec/libx265.c` |
 | Playback info | Shows the scan label. It never says that dynamic metadata was lost. | `web/detail/dynamic-range.js`, `MediaFacts.kt`, `PlayerView.swift` |
 
 ## Built: detection (task 1)
@@ -37,14 +37,58 @@ devices are not yet checked.**
   (`catalogue:hdr10plus-frames`). It is a sibling of the unsignalled-transfer
   walk, with the same lease, cursor, fence and per-digest completion stamp.
 
+## Built: re-encode carriage (task 2)
+
+Design decision: plurx writes the metadata itself after the encoder (ask
+`A-4B2704D9`). The alternatives were x265's whole-title `dhdr10-info` JSON
+(libx265 only, re-serialised) and a patched FFmpeg shipped for all playback.
+
+- **What is carried:** each source picture's ST 2094-40 T.35 payload, byte
+  for byte, never re-serialised. Recognition is the T.35 registration the
+  standard states (country 0xB5, provider 0x003C, oriented code 0x0001,
+  application 4). `fmp4/hdr10plus.rs`.
+- **Where:** VOD encodings of the HDR10 passthrough grade over an HEVC or
+  AV1 source labelled HDR10+ (AV1 keeps the same T.35 bytes in a metadata
+  OBU; the encoded output is HEVC) (`vodencode::carries_hdr10plus`). The recipe hashes
+  a carriage tag into its identity only when carrying, so carrying and
+  non-carrying segments never share a URI and every other identity is
+  unchanged.
+- **Source read:** per 30 s film span, prefetched, two stream-copy reads with
+  the producer's own input clock (`-copyts -itsoffset <origin>`): a
+  `framecrc` listing of every picture and of the SEI-only packets, then the
+  SEI-only bytes, cut apart by the listed sizes. Nothing is decoded. Measured
+  on Matroska and MP4: MP4 and NUT stream copies shift timestamps, `framecrc`
+  keeps them exactly, negative film times included.
+  `transcode/vod_hdr10plus.rs`.
+- **Re-timing:** the VOD graph is `trim` then `fps` onto the frame grid. Each
+  encoded picture takes the payload of the source picture FFmpeg's `fps`
+  filter shows (nearest-rounded, latest at or before, leading repeat after
+  the trim). A source picture without a payload gives its encoded picture
+  none; nothing is invented.
+- **Writing:** `vodgen` inserts the payload as a prefix SEI before each
+  encoded picture's first slice, after the grid check, removing any message
+  the encoder wrote. A refusal fails the generation rather than publish a
+  segment its identity misdescribes.
+- **Evidence:** an end-to-end test re-encodes a real 24 fps HDR10+ source onto
+  a 24000/1001 grid through the real publisher. Every published frame
+  carries the payload of the picture FFmpeg's filter chose, as FFprobe
+  decodes it.
+
+Not covered yet:
+
+| Route | Today | Why |
+|---|---|---|
+| Rolling split (fMP4, takeover sessions) | Not carried | Its muxer rebases each generation to zero, so the source origin must be observed, not assumed. |
+| Rolling MPEG-TS lanes, retries, pre-transcode cache parts | Not carried | plurx never parses the TS it serves. |
+| Tone-mapped, SDR or Dolby Vision processed output | Not carried, by design | The metadata describes the source picture, not the changed one. |
+
 ## Still to do
 
 1. Real titles: confirm detection and route survival with the deployed
    FFmpeg on real HDR10+ files. This includes whether any real encode omits
    the record on its first frame.
-2. Re-encode: carry each frame's ST 2094-40 across, re-timed to the output
-   frames, into libx265. For encoders that cannot carry it, say so in
-   Playback info. Reimplement from the specification; take nothing from CB1.
+2. Re-encode: the routes in the table above. Where a route cannot carry
+   it, Playback info must say so.
 3. A client capability for an HDR10+ display, and a Playback info line that
    says whether HDR10+ reached the display.
 4. Device checks on a real HDR10+ display.

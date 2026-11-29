@@ -470,11 +470,11 @@ fn source_audio_copy_requires_contiguous_full_packets_on_the_held_clock() {
 /// No FFmpeg encoder wrapper forwards ST 2094-40 frame side data, so without
 /// this every re-encode of an HDR10+ title delivered plain HDR10. It applies
 /// where the encoded pictures are the source's PQ pictures, re-encoded: the
-/// HDR10 passthrough grade of an HEVC source the scan found HDR10+. A tone
+/// HDR10 passthrough grade of a source the scan found HDR10+. A tone
 /// map, a Dolby Vision graph or an SDR grade changes the picture the metadata
 /// describes, so those carry none; a soundtrack-only producer has no video.
-/// AV1 sources keep their metadata in OBUs, which this read does not parse
-/// yet, so their re-encodes still deliver plain HDR10.
+/// HEVC sources carry it in SEI and AV1 sources in metadata OBUs; both are
+/// read (`plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec`).
 pub(crate) fn carries_hdr10plus(
     file: &MediaFile,
     options: &TranscodeOptions,
@@ -488,7 +488,10 @@ pub(crate) fn carries_hdr10plus(
         )
         && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
         && file.hdr_format.as_deref() == Some("HDR10+")
-        && file.video_codec.as_deref() == Some("hevc")
+        && plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::from_scan(
+            file.video_codec.as_deref(),
+        )
+        .is_some()
 }
 
 /// Resolved once before attachment. A restart cannot silently change encoder,

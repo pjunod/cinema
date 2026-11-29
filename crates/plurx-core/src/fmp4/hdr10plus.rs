@@ -61,6 +61,83 @@ pub fn annexb_st2094_40(access_unit: &[u8]) -> Result<Option<Vec<u8>>, Fmp4Error
     )
 }
 
+/// [`sample_st2094_40`] for one AV1 temporal unit in the low-overhead OBU
+/// format MP4, Matroska and FFmpeg packets use.
+///
+/// AV1 carries ITU-T T.35 messages in a metadata OBU (`OBU_METADATA`,
+/// `metadata_type` 4). Its payload is the same T.35 bytes an HEVC SEI
+/// message carries, followed by the OBU's trailing bits: a one bit and zero
+/// padding. The T.35 bytes are byte-aligned, so the trailing bits begin a
+/// byte: the last non-zero byte must be exactly 0x80, and the bytes before it
+/// (zeros included) are the message.
+pub fn av1_st2094_40(temporal_unit: &[u8]) -> Result<Option<Vec<u8>>, Fmp4Error> {
+    const OBU_METADATA: u8 = 5;
+    const METADATA_TYPE_ITUT_T35: u64 = 4;
+    let mut found: Option<Vec<u8>> = None;
+    let mut at = 0;
+    while at < temporal_unit.len() {
+        let header = temporal_unit[at];
+        if header & 0x80 != 0 {
+            return malformed("AV1 OBU forbidden bit is set");
+        }
+        let kind = (header >> 3) & 0x0F;
+        let extension = header & 0x04 != 0;
+        let has_size = header & 0x02 != 0;
+        at += 1 + usize::from(extension);
+        let size = if has_size {
+            let (size, used) = leb128(&temporal_unit[at.min(temporal_unit.len())..])?;
+            at += used;
+            usize::try_from(size)
+                .map_err(|_| Fmp4Error::Malformed("AV1 OBU size overflows".into()))?
+        } else {
+            temporal_unit.len().saturating_sub(at)
+        };
+        let end = at
+            .checked_add(size)
+            .filter(|end| *end <= temporal_unit.len())
+            .ok_or_else(|| Fmp4Error::Malformed("AV1 OBU runs past its temporal unit".into()))?;
+        if kind == OBU_METADATA {
+            let payload = &temporal_unit[at..end];
+            let (metadata_type, used) = leb128(payload)?;
+            if metadata_type == METADATA_TYPE_ITUT_T35 {
+                let body = &payload[used..];
+                let last = body.iter().rposition(|byte| *byte != 0).ok_or_else(|| {
+                    Fmp4Error::Malformed("AV1 T.35 metadata has no trailing bits".into())
+                })?;
+                if body[last] != 0x80 {
+                    return malformed("AV1 T.35 metadata does not end on a byte");
+                }
+                let message = &body[..last];
+                if is_st2094_40(message) {
+                    match &found {
+                        Some(previous) if previous.as_slice() != message => {
+                            return malformed(
+                                "one temporal unit carries two different ST 2094-40 messages",
+                            );
+                        }
+                        Some(_) => {}
+                        None => found = Some(message.to_vec()),
+                    }
+                }
+            }
+        }
+        at = end;
+    }
+    Ok(found)
+}
+
+/// An AV1 `leb128()` value and the bytes it used.
+fn leb128(bytes: &[u8]) -> Result<(u64, usize), Fmp4Error> {
+    let mut value = 0u64;
+    for (index, byte) in bytes.iter().take(8).enumerate() {
+        value |= u64::from(byte & 0x7F) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Ok((value, index + 1));
+        }
+    }
+    malformed("AV1 leb128 value is truncated or too long")
+}
+
 /// NAL units between `00 00 01` start codes, each with the trailing zero
 /// bytes of the next start code (`00 00 00 01`) removed.
 fn annexb_nals(bytes: &[u8]) -> Vec<&[u8]> {

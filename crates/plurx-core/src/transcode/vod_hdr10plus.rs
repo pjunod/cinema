@@ -10,7 +10,8 @@
 //! base. Neither decodes anything.
 //!
 //! - The *listing* writes one `framecrc` line per source picture, and one per
-//!   packet of the same stream filtered down to its SEI NAL units.
+//!   packet of the same stream filtered down to its metadata units (HEVC SEI
+//!   NAL units, or AV1 metadata OBUs).
 //! - The *payload* read writes those filtered packets' bytes, back to back.
 //!
 //! Demuxing is deterministic, so the payload read's packets are the
@@ -29,7 +30,7 @@
 //! `fps` filter chose for it ([`Hdr10PlusFrames::for_rate_grid`]).
 use std::sync::Arc;
 
-use crate::fmp4::{annexb_st2094_40, Hdr10PlusFrames, Hdr10PlusTimeline};
+use crate::fmp4::{annexb_st2094_40, av1_st2094_40, Hdr10PlusFrames, Hdr10PlusTimeline};
 
 use super::{VodFrameGrid, VodSourceClock};
 
@@ -47,6 +48,42 @@ pub const HDR10PLUS_SPAN_LEAD_SECONDS: f64 = 2.0;
 /// that a B-frame structure decodes after it.
 pub const HDR10PLUS_SPAN_TAIL_SECONDS: f64 = 3.0;
 
+/// The source codec, which decides how its metadata is found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hdr10PlusCodec {
+    /// Prefix and suffix SEI NAL units, read as Annex B.
+    Hevc,
+    /// Metadata OBUs, in the low-overhead format packets already use.
+    Av1,
+}
+
+impl Hdr10PlusCodec {
+    /// The codec named by a scanned `video_codec`, if its metadata is read.
+    pub fn from_scan(video_codec: Option<&str>) -> Option<Self> {
+        match video_codec? {
+            "hevc" => Some(Self::Hevc),
+            "av1" => Some(Self::Av1),
+            _ => None,
+        }
+    }
+
+    /// The bitstream filter that keeps only the metadata-carrying units.
+    fn metadata_only(self) -> &'static str {
+        match self {
+            Self::Hevc => "hevc_mp4toannexb,filter_units=pass_types=39-40",
+            Self::Av1 => "filter_units=pass_types=5",
+        }
+    }
+
+    fn payload(self, unit: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::Hevc => annexb_st2094_40(unit),
+            Self::Av1 => av1_st2094_40(unit),
+        }
+        .map_err(|error| error.to_string())
+    }
+}
+
 /// Both reads of one span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hdr10PlusSpanReads {
@@ -59,6 +96,7 @@ pub struct Hdr10PlusSpanReads {
 /// descriptor or loopback URL: whatever the producer reads).
 pub fn hdr10plus_span_reads(
     input: &str,
+    codec: Hdr10PlusCodec,
     source_clock: VodSourceClock,
     stream: usize,
     start: f64,
@@ -67,7 +105,7 @@ pub fn hdr10plus_span_reads(
     let read_start = (start - HDR10PLUS_SPAN_LEAD_SECONDS).max(0.0);
     let read_duration = duration + (start - read_start) + HDR10PLUS_SPAN_TAIL_SECONDS;
     let map = format!("0:{stream}");
-    let sei_only = "hevc_mp4toannexb,filter_units=pass_types=39-40";
+    let sei_only = codec.metadata_only();
     let input_args = |args: &mut Vec<String>| {
         args.extend(
             [
@@ -188,6 +226,7 @@ pub fn parse_hdr10plus_listing(framecrc: &str) -> Result<Hdr10PlusListing, Strin
 
 /// Cut the payload read's bytes by the listing and record every picture.
 pub fn assemble_hdr10plus_span(
+    codec: Hdr10PlusCodec,
     listing: &Hdr10PlusListing,
     payloads: &[u8],
 ) -> Result<Hdr10PlusTimeline, String> {
@@ -206,7 +245,7 @@ pub fn assemble_hdr10plus_span(
     for (pts, size) in &listing.sei_packets {
         let unit = &payloads[at..at + size];
         at += size;
-        if let Some(payload) = annexb_st2094_40(unit).map_err(|error| error.to_string())? {
+        if let Some(payload) = codec.payload(unit)? {
             timeline
                 .insert(*pts, &payload)
                 .map_err(|error| error.to_string())?;

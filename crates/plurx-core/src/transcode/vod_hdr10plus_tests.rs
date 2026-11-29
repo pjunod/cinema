@@ -26,7 +26,7 @@ fn a_payload_read_that_disagrees_with_its_listing_is_refused() {
         pictures: vec![0, 42],
         sei_packets: vec![(0, 10)],
     };
-    assert!(assemble_hdr10plus_span(&listing, &[0; 9]).is_err());
+    assert!(assemble_hdr10plus_span(Hdr10PlusCodec::Hevc, &listing, &[0; 9]).is_err());
 }
 
 #[test]
@@ -105,11 +105,12 @@ fn a_span_read_recovers_every_pictures_payload_at_its_film_time() {
         (VodSourceClock::ReportedOrigin(0), 0.0),
         (VodSourceClock::ReportedOrigin(250_000), 0.25),
     ] {
-        let reads = hdr10plus_span_reads(&input, clock, 0, 0.0, 60.0);
+        let reads = hdr10plus_span_reads(&input, Hdr10PlusCodec::Hevc, clock, 0, 0.0, 60.0);
         let listing = parse_hdr10plus_listing(&String::from_utf8_lossy(&run(&reads.listing)))
             .expect("a readable listing");
         let timeline =
-            assemble_hdr10plus_span(&listing, &run(&reads.payloads)).expect("a consistent span");
+            assemble_hdr10plus_span(Hdr10PlusCodec::Hevc, &listing, &run(&reads.payloads))
+                .expect("a consistent span");
         let frames = timeline.freeze();
         assert_eq!(frames.pictures(), decoded.len());
         assert_eq!(frames.carrying(), decoded.len());
