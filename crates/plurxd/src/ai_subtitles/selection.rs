@@ -45,8 +45,8 @@ fn audio_track(file: &MediaFile) -> Option<&AudioStream> {
         .or_else(|| file.audio_streams.first())
 }
 
-fn full_text(track: &SubtitleStream) -> bool {
-    !track_is_forced(track) && !plurx_core::tracks::is_bitmap_subtitle(&track.codec)
+pub(crate) fn full_text(track: &SubtitleStream) -> bool {
+    !track_is_forced(track) && plurx_core::tracks::is_text_subtitle(&track.codec)
 }
 
 pub(crate) fn existing_english(file: &MediaFile) -> Option<i64> {

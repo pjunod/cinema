@@ -1625,8 +1625,20 @@ so a transcode verdict is not an exemption.
 `selection.subtitle_route` is additive and names how the selected track's cues
 are produced: `"overlay"` when the PGS overlay is serving it, `"native"` when
 the codec can be an HLS WebVTT rendition, `"sidecar"` for text that cannot be a
-rendition (ASS/SSA, `mov_text` — a manual pick only), and `"burn"` otherwise.
-It is absent when no subtitle is selected, and it says nothing about which
+rendition (ASS/SSA, `mov_text` — a manual pick only), `"burn"` for an image
+format with no overlay route (VobSub, XSUB, DVB, PGS without the overlay), and
+`"unavailable"` for a codec no decoder on this server can read (teletext,
+ARIB, TTML, or any unclassified name). Such a track is left out of
+`subtitles`, whose `index` values may therefore skip it, because every client
+reads `text: false` as a burn and a burn of it can only be refused. Asked for
+by index anyway, `GET /files/{id}/subs/{i}.vtt` answers 400 and a session that
+selects it is refused with `vod_subtitle_undeliverable` (422). An explicit
+text request to `POST /files/{id}/ai-subtitles` answers `subtitle_not_text`
+when the available subtitles are all images or undecodable. The Jellyfin facade still lists it
+(its stream indexes are global) as a non-text track, and no transcode output
+offers to deliver it. Every
+route reads one classification, `plurx_core::tracks::SubtitleKind`. It is
+absent when no subtitle is selected, and it says nothing about which
 transport carries the result. Older clients ignore it.
 
 The server's own default is filtered by deliverability, and it surfaces in the

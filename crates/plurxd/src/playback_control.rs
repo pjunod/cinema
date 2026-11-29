@@ -2924,7 +2924,18 @@ pub(crate) type StagedObservationAnswer<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Option<StagedObservationFence>> + Send + 'a>,
 >;
 
+pub(crate) type ClientPlatformAnswer<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<ClientPlatform>> + Send + 'a>>;
+
 pub(crate) trait PreparationGate: Send + Sync {
+    fn accepted_client_platform<'a>(
+        &'a self,
+        _generation: String,
+        _owner_epoch: i64,
+    ) -> ClientPlatformAnswer<'a> {
+        Box::pin(async { None })
+    }
+
     fn staged_observation_is_current<'a>(
         &'a self,
         _fence: AcceptedControlFence,
@@ -3025,6 +3036,24 @@ pub(crate) trait PreparationGate: Send + Sync {
 }
 
 impl PreparationGate for RollingControlHandle {
+    fn accepted_client_platform<'a>(
+        &'a self,
+        generation: String,
+        owner_epoch: i64,
+    ) -> ClientPlatformAnswer<'a> {
+        Box::pin(async move {
+            let (reply, response) = tokio::sync::oneshot::channel();
+            self.enqueue_command(RollingControlCommand::AcceptedClientPlatform {
+                generation,
+                owner_epoch,
+                reply,
+            })
+            .await
+            .ok()?;
+            response.await.ok().flatten()
+        })
+    }
+
     fn staged_observation_is_current<'a>(
         &'a self,
         fence: AcceptedControlFence,
@@ -3991,6 +4020,20 @@ impl ControlState {
     /// The typed platform accepted for this session's current control epoch.
     pub(crate) fn client_platform(&self) -> Option<ClientPlatform> {
         self.client_platform
+    }
+
+    pub(crate) fn client_platform_for_owner(
+        &self,
+        generation: &str,
+        owner_epoch: i64,
+    ) -> Option<ClientPlatform> {
+        if self.generation.as_deref() != Some(generation)
+            || u64::try_from(owner_epoch).ok() != Some(self.owner_epoch)
+        {
+            return None;
+        }
+        self.last_accepted_at?;
+        self.client_platform()
     }
 
     pub(crate) fn invalidate_observational_attachment(&mut self) {
@@ -8661,6 +8704,11 @@ struct OwnedLocalControlRequest {
 }
 
 enum RollingControlCommand {
+    AcceptedClientPlatform {
+        generation: String,
+        owner_epoch: i64,
+        reply: tokio::sync::oneshot::Sender<Option<ClientPlatform>>,
+    },
     StagedObservationIsCurrent {
         fence: AcceptedControlFence,
         incarnation: String,
@@ -8890,7 +8938,8 @@ impl RollingControlCommand {
             Self::CommitMedia { .. } => Some(5),
             Self::CommitGenerationMetadata { .. } => Some(14),
             Self::Snapshot { .. } => Some(6),
-            Self::AcceptedObservation { .. }
+            Self::AcceptedClientPlatform { .. }
+            | Self::AcceptedObservation { .. }
             | Self::ObservationIsCurrent { .. }
             | Self::StagedObservationIsCurrent { .. } => None,
             Self::ClaimExpiry { .. } => Some(7),
@@ -13179,6 +13228,20 @@ impl RollingControlActor {
                         })
                         .flatten();
                     let _ = reply.send(answer);
+                }
+                RollingControlCommand::AcceptedClientPlatform {
+                    generation,
+                    owner_epoch,
+                    reply,
+                } => {
+                    let platform = (!self.retired
+                        && published_at < self.snapshot_at(published_at).deadline)
+                        .then(|| {
+                            self.control
+                                .client_platform_for_owner(&generation, owner_epoch)
+                        })
+                        .flatten();
+                    let _ = reply.send(platform);
                 }
                 RollingControlCommand::AcceptedObservation { identity, reply } => {
                     let answer = (!self.retired

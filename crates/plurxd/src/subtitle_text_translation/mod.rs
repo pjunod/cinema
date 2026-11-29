@@ -143,7 +143,7 @@ pub(crate) async fn input_bytes(
         || file
             .subtitle_streams
             .get(index as usize)
-            .is_none_or(|track| plurx_core::tracks::is_bitmap_subtitle(&track.codec))
+            .is_none_or(|track| !plurx_core::tracks::is_text_subtitle(&track.codec))
     {
         return Err("subtitle_not_text".into());
     }

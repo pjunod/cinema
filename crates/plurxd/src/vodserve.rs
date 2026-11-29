@@ -677,9 +677,21 @@ impl ResponseOwner {
             return None;
         }
         let rendition = self.rendition.as_ref()?;
-        // A nominal encode grid does not prove the shortest quantized MP4
-        // sample. Keep this unknown until that output has measured cadence.
         if rendition.recipe.encoding.is_some() {
+            // Processed output proves its grid on the actual encoded samples
+            // before admitting its first window. Other encoded output has
+            // no attachment-owned cadence proof here.
+            #[cfg(target_os = "linux")]
+            {
+                let encoding = rendition.recipe.encoding.as_ref()?;
+                let runtime = encoding.dv_runtime.as_ref()?;
+                return crate::transcode::prepared_encoded_frame_rate_bound(
+                    encoding.grid,
+                    runtime.verified_output_grid,
+                    rendition.plan.timescale,
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
             return None;
         }
         let index = rendition.index.as_ref()?;

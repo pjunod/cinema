@@ -257,9 +257,10 @@ pub(crate) fn next_provider_attempt(now: i64, failure: Option<&ApiError>) -> i64
 }
 
 fn missing_language(tracks: &[plurx_core::domain::SubtitleStream], language: &str) -> bool {
-    !tracks
-        .iter()
-        .any(|s| !s.forced && plurx_core::tracks::lang_matches(&s.language, language))
+    !tracks.iter().any(|track| {
+        crate::ai_subtitles::selection::full_text(track)
+            && plurx_core::tracks::lang_matches(&track.language, language)
+    })
 }
 
 pub(crate) async fn configured(state: &AppState) -> Result<bool, ApiError> {
@@ -641,12 +642,21 @@ mod tests {
     fn forced_tracks_do_not_satisfy_a_missing_full_language() {
         let mut track = plurx_core::domain::SubtitleStream {
             language: Some("eng".into()),
+            codec: "subrip".into(),
             forced: true,
             ..Default::default()
         };
-        assert!(missing_language(&[track.clone()], "en"));
+        assert!(missing_language(std::slice::from_ref(&track), "en"));
         track.forced = false;
-        assert!(!missing_language(&[track.clone()], "en"));
+        track.title = Some("English (Forced)".into());
+        assert!(missing_language(std::slice::from_ref(&track), "en"));
+        track.title = None;
+        for codec in ["dvb_subtitle", "dvb_teletext"] {
+            track.codec = codec.into();
+            assert!(missing_language(std::slice::from_ref(&track), "en"));
+        }
+        track.codec = "subrip".into();
+        assert!(!missing_language(std::slice::from_ref(&track), "en"));
         assert!(missing_language(&[track], "fr"));
     }
 }

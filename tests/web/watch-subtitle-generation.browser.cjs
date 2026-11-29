@@ -39,7 +39,7 @@ test('AI item action publishes a stable stored track without reopening playback'
    answer.files[0].subtitle_streams=[...existing,...(generationPublished?[stored]:[])];
   }
   else if(k.includes('/decision')){
-   decisions.push(k.split('/')[2]);
+   decisions.push({file:k.split('/')[2],subtitle:u.searchParams.get('subtitle')});
    answer={method:'direct_play',play_url:'/fixture.mp4',source:{video_codec:'h264',width:640,height:360,duration_ms:120000},
     audio:[{index:0,language:'eng',default:true}],subtitles:[...existing,...(generationPublished?[stored]:[])],ladder:[],reasons:[],delivered_dynamic_range:'sdr'};
   }
@@ -66,7 +66,15 @@ test('AI item action publishes a stable stored track without reopening playback'
   await page.waitForFunction(()=>WATCH_ITEM_PAGE?.item.id==='20');
   await page.locator('.btnplay').first().click();
   await page.waitForFunction(()=>WATCH?.accepted==='20'&&PLAYER.started&&document.getElementById('video').readyState>=2);
-  await page.evaluate(()=>{window.watchGenerationVideo=document.getElementById('video');window.watchGenerationOwner=PLAYER;window.watchGenerationAttachment=PLAYER.mediaAttachment;});
+  await page.evaluate(()=>{
+    const video=document.getElementById('video');
+    window.watchGenerationVideo=video;
+    window.watchGenerationSource=video.currentSrc;
+    window.watchGenerationLoadStarts=0;
+    window.watchGenerationOwner=PLAYER;
+    window.watchGenerationAttachment=PLAYER.mediaAttachment;
+    video.addEventListener('loadstart',()=>window.watchGenerationLoadStarts++);
+  });
   const ledger=page.locator('#watch-ledger');
   await ledger.getByRole('button',{name:'+ English',exact:true}).click();
   await ledger.getByRole('button',{name:'Create from the audio',exact:true}).click();
@@ -77,7 +85,9 @@ test('AI item action publishes a stable stored track without reopening playback'
   assert.equal(Object.hasOwn(mutations[0],'playback_id'),false,'item generation carries no viewer demand');
   assert.equal(await page.evaluate(()=>PLAYER.curSub),-1,'item generation preserves Off');
   assert.equal(await page.evaluate(()=>watchGenerationVideo===document.getElementById('video')&&watchGenerationOwner===PLAYER&&watchGenerationAttachment===PLAYER.mediaAttachment),true,'stored captions leave the existing video attached');
-  assert.equal(decisions.length,generationOpens,'publishing the track does not open another playback');
+  await page.waitForFunction(id=>PLAYER.subs.some(track=>track.downloaded_subtitle_id===id),stored.track_id);
+  assert.deepEqual(decisions.slice(generationOpens),[{file:'120',subtitle:'-1'}],'refreshes the catalog with subtitles Off');
+  assert.equal(await page.evaluate(()=>watchGenerationVideo.currentSrc===watchGenerationSource&&watchGenerationLoadStarts===0),true,'refresh does not reload the video');
   assert.equal(await ledger.locator('[data-watch-generate]').count(),0,'the retired generation panel is absent');
   if(output)await page.screenshot({path:path.join(output,'watch-ai-subtitle-ready.png'),fullPage:true});
   assert.deepEqual(errors,[]);

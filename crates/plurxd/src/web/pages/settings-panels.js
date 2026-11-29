@@ -64,7 +64,7 @@ let SETTINGS_SHOWN_TAB=null;
 // the live DOM node, so an unsaved edit, the Save it enabled, an open readiness
 // disclosure and focus all survive; the card's own Save replaces it from the
 // server's answer, and a fresh visit to the section draws it anew.
-const SETTINGS_KEPT_MOUNTS={subtitles:["subtitle-preferences","ai-subtitle-settings"],cluster:["cluster-settings","cluster-backup"],analysis:["subbackfillcard"]};
+const SETTINGS_KEPT_MOUNTS={integrations:["cinema-api-tokens"],subtitles:["subtitle-preferences","ai-subtitle-settings"],cluster:["cluster-settings","cluster-backup"],analysis:["subbackfillcard"]};
 let SETTINGS_PENDING_KEEP=null;
 function captureSettingsMounts(tab){
   const nodes=(SETTINGS_KEPT_MOUNTS[tab]||[]).map(id=>document.getElementById(id))
@@ -729,7 +729,71 @@ function metadataPanel(settings,readiness){
 // calendar seam; both are the opposite direction of the Metadata providers,
 // which is why they no longer share a page with them.
 function integrationsPanel(settings,trakt){
-  return `${setHead("Integrations","Other services plurx talks to.")}${traktCardHtml(trakt)}${monarrCardHtml()}${jellyfinCompatibilityCard(settings,SETTINGS_DATA.developerReadiness)}`;
+  return `${setHead("Integrations","Other services plurx talks to.")}${apiTokenCard()}${traktCardHtml(trakt)}${monarrCardHtml()}${jellyfinCompatibilityCard(settings,SETTINGS_DATA.developerReadiness)}`;
+}
+
+function apiTokenCard(){
+  return `<section class="card" id="cinema-api-tokens">
+    ${cardHead("Cinema API access tokens","Give another application access to the Cinema API.")}
+    <div style="padding:16px">
+      <form onsubmit="event.preventDefault();generateApiToken(this)">
+        <label for="cinema-token-name">Token name</label>
+        <input id="cinema-token-name" name="tokenName" placeholder="e.g. Curator" required autocomplete="off">
+        <fieldset><legend>Permissions</legend>
+          <div><label class="chk"><input type="checkbox" name="scope" value="scan:trigger"> Trigger library scans</label></div>
+          <div><label class="chk"><input type="checkbox" name="scope" value="status:read"> Read status of scans requested by this token</label></div>
+          <div><label class="chk"><input type="checkbox" name="scope" value="playback:read"> Read playback device capabilities</label></div>
+        </fieldset>
+        <button type="submit" class="sm">Generate token</button>
+        <p role="status"></p>
+      </form>
+      <div class="token-result" hidden>
+        <label>API access token · copy it now. Cinema shows it once.
+          <input readonly autocomplete="off" spellcheck="false" onclick="this.select()">
+        </label>
+        <button class="ghost sm" onclick="dismissApiToken(this)">Done</button>
+      </div>
+    </div></section>`;
+}
+
+async function generateApiToken(form){
+  const button=form.querySelector('button[type="submit"]');
+  if(button.disabled)return;
+  const data=new FormData(form);
+  const name=String(data.get("tokenName")||"").trim(),scopes=data.getAll("scope");
+  const status=form.querySelector('[role="status"]');
+  if(!name||!scopes.length){
+    status.textContent=!name?"Enter a token name.":"Select at least one permission.";
+    return;
+  }
+  button.disabled=true;
+  status.textContent="Generating token…";
+  try{
+    const created=await api("/keys",{method:"POST",body:{name,scopes}});
+    if(!form.isConnected)return;
+    const result=form.parentElement.querySelector(".token-result");
+    const input=result.querySelector("input");
+    input.value=created.key_secret;
+    status.textContent="";
+    form.reset();
+    form.hidden=true;
+    result.hidden=false;
+    input.focus();
+    input.select();
+  }catch(error){
+    status.textContent=error.message||"Could not generate token.";
+  }finally{
+    button.disabled=false;
+  }
+}
+
+function dismissApiToken(button){
+  const result=button.closest(".token-result");
+  result.querySelector("input").value="";
+  result.hidden=true;
+  const form=result.parentElement.querySelector("form");
+  form.hidden=false;
+  form.querySelector("input").focus();
 }
 
 async function openSubtitleProvider(button){

@@ -3149,6 +3149,20 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             enhancement.requires_effective_processing = true;
         }
     }
+    // An automatic processed upgrade can be triggered outside an exchange.
+    // Read the predecessor's accepted platform from the same fenced owner
+    // that holds the preparation slot.
+    let platform = if platform.is_none() && processing.is_some() {
+        tokio::time::timeout(
+            PREPARATION_STORE_BUDGET,
+            gate.accepted_client_platform(route.incarnation_id.clone(), route.owner_epoch),
+        )
+        .await
+        .ok()
+        .flatten()
+    } else {
+        platform
+    };
     // Media3 reads variant frame rate from a multivariant playlist. Freeze
     // the Android successor's envelope beside its capability so the serving
     // owner uses the same shape through preparation, commit and takeover.

@@ -116,6 +116,19 @@ pub(crate) async fn start(
                 "Choose the audio route to override AI quality".into(),
             ));
         }
+        if input.route == selection::Route::Text
+            && !file.subtitle_streams.is_empty()
+            && !file
+                .subtitle_streams
+                .iter()
+                .any(|track| plurx_core::tracks::is_text_subtitle(&track.codec))
+        {
+            return Err(ApiError::typed(
+                StatusCode::BAD_REQUEST,
+                "subtitle_not_text",
+                "Only a text subtitle can be translated; available tracks are images or have no decoder",
+            ));
+        }
         let matched = if options.download_match
             && input.route == selection::Route::Auto
             && language.is_none()
@@ -686,7 +699,7 @@ async fn published_cues(
         return Ok(Vec::new());
     } else {
         crate::subtitle_text_translation::text::parse(caption.vtt.as_bytes())
-            .map_err(|error| ApiError::Internal(error.into()))?
+            .map_err(ApiError::Internal)?
             .into_iter()
             .filter(|cue| cue.start_ms < original_to && cue.end_ms > original_from)
             .map(|cue| (cue.start_ms, cue.end_ms, cue.text))
