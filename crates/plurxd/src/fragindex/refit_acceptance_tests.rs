@@ -349,6 +349,7 @@ async fn publish(
         Box::new(move || Box::pin(async move { Ok(time) }))
     });
     let generation = crate::vodgen::Generation {
+        hdr10plus: None,
         plan: plan.clone(),
         index: Some(index.clone()),
         landing_clock,

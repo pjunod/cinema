@@ -1,47 +1,7 @@
 use super::*;
-use crate::fmp4::{self, FragmentReader, SampleTime, Unit};
 use crate::testfixtures;
 
-/// One-window ST 2094-40 message whose average_maxrgb is `tag`, written from
-/// the standard's syntax (see `fmp4::hdr10plus` tests for the field list).
-fn st2094_40(tag: u32) -> Vec<u8> {
-    let mut bits: Vec<(u32, u32)> = vec![
-        (0xB5, 8),
-        (0x003C, 16),
-        (0x0001, 16),
-        (4, 8),
-        (1, 8),
-        (1, 2),
-        (1000, 27),
-        (0, 1),
-        (tag, 17),
-        (50_000, 17),
-        (40_000, 17),
-        (tag, 17),
-        (2, 4),
-        (1, 7),
-        (100, 17),
-        (99, 7),
-        (90_000, 17),
-        (0, 10),
-        (0, 1),
-        (0, 1),
-        (0, 1),
-    ];
-    let mut out = Vec::new();
-    let mut used = 0u32;
-    for (value, width) in bits.drain(..) {
-        for bit in (0..width).rev() {
-            if used.is_multiple_of(8) {
-                out.push(0);
-            }
-            let last = out.last_mut().expect("a byte was pushed");
-            *last |= (((value >> bit) & 1) as u8) << (7 - used % 8);
-            used += 1;
-        }
-    }
-    out
-}
+use crate::testfixtures::st2094_40;
 
 #[test]
 fn a_listing_separates_pictures_from_sei_packets() {
@@ -92,37 +52,6 @@ fn an_encoded_frame_maps_through_the_trim_and_the_fps_grid() {
     assert!(vod_hdr10plus_payload(&frames, grid, 1000, 0).is_err());
 }
 
-fn read(stream: &[u8]) -> (fmp4::Init, Vec<fmp4::Fragment>) {
-    let mut reader = FragmentReader::new();
-    reader.push(stream);
-    let mut init = None;
-    let mut fragments = Vec::new();
-    while let Some(unit) = reader.next_unit().expect("parsing the pipe") {
-        match unit {
-            Unit::Init(parsed) => init = Some(parsed),
-            Unit::Fragment(fragment) => fragments.push(fragment),
-            Unit::Trailer => {}
-        }
-    }
-    (init.expect("the pipe carried an init"), fragments)
-}
-
-/// An HDR10+ source file whose every picture's payload is tagged with its own
-/// presentation time, as a real B-frame HEVC stream with audio.
-fn hdr10plus_source(path: &std::path::Path) {
-    let (init, mut fragments) = read(&testfixtures::pipe("open-gop"));
-    let mut bytes = init.bytes.clone();
-    for fragment in &mut fragments {
-        fmp4::write_st2094_40_fragment(fragment, &init, |time: SampleTime| {
-            let tag = u32::try_from(time.presentation()).expect("small fixture") % 100_000;
-            Ok(Some(Arc::from(st2094_40(tag))))
-        })
-        .expect("writes");
-        bytes.extend_from_slice(&fragment.bytes);
-    }
-    std::fs::write(path, bytes).expect("writing the fixture");
-}
-
 fn run(args: &[String]) -> Vec<u8> {
     testfixtures::run(std::process::Command::new(testfixtures::ffmpeg()).args(args))
 }
@@ -167,9 +96,7 @@ fn decoded_tags(path: &std::path::Path) -> Vec<(i64, String)> {
 #[test]
 fn a_span_read_recovers_every_pictures_payload_at_its_film_time() {
     testfixtures::require_ffmpeg();
-    let path = testfixtures::fixture_dir()
-        .join(format!("hdr10plus-span-source-{}.mp4", std::process::id()));
-    hdr10plus_source(&path);
+    let path = testfixtures::hdr10plus_source();
     let decoded = decoded_tags(&path);
     assert!(decoded.len() > 40);
     let input = path.to_string_lossy().into_owned();
@@ -197,5 +124,4 @@ fn a_span_read_recovers_every_pictures_payload_at_its_film_time() {
             assert_eq!(maxrgb, &format!("{tag}/100000"));
         }
     }
-    std::fs::remove_file(&path).ok();
 }

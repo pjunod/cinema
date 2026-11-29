@@ -4458,7 +4458,15 @@ impl TranscodeManager {
             if copy_attempt && retained.4.is_none() { return Ok(None); }
             retained
         };
+        let hdr10plus = crate::vodencode::carries_hdr10plus(
+            file,
+            &options,
+            &dv_processing,
+            shared_audio.is_some(),
+        )
+        .then(Arc::default);
         let mut encoding = crate::vodencode::Encoding {
+            hdr10plus,
             source_clock,
             shared_audio,
             source_object_version,

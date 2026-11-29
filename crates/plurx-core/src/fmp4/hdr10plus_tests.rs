@@ -2,58 +2,7 @@ use super::*;
 use crate::fmp4::{FragmentReader, Unit};
 use crate::testfixtures;
 
-/// An ST 2094-40 application 4 message with one processing window, written
-/// field by field from the standard's syntax. `tag` is stored in the first
-/// maxscl component and in average_maxrgb, so a decoder that parses the
-/// message reports which picture it came from.
-fn st2094_40(tag: u32) -> Vec<u8> {
-    let mut bits = BitWriter::default();
-    bits.put(0xB5, 8); // itu_t_t35_country_code
-    bits.put(0x003C, 16); // itu_t_t35_terminal_provider_code
-    bits.put(0x0001, 16); // itu_t_t35_terminal_provider_oriented_code
-    bits.put(4, 8); // application_identifier
-    bits.put(1, 8); // application_version
-    bits.put(1, 2); // num_windows
-    bits.put(1000, 27); // targeted_system_display_maximum_luminance
-    bits.put(0, 1); // targeted_system_display_actual_peak_luminance_flag
-    for component in [tag, 50_000, 40_000] {
-        bits.put(component, 17); // maxscl[w][i]
-    }
-    bits.put(tag, 17); // average_maxrgb
-    bits.put(2, 4); // num_distribution_maxrgb_percentiles
-    for (percentage, percentile) in [(1, 100), (99, 90_000)] {
-        bits.put(percentage, 7);
-        bits.put(percentile, 17);
-    }
-    bits.put(0, 10); // fraction_bright_pixels
-    bits.put(0, 1); // mastering_display_actual_peak_luminance_flag
-    bits.put(0, 1); // tone_mapping_flag
-    bits.put(0, 1); // color_saturation_mapping_flag
-    bits.finish()
-}
-
-#[derive(Default)]
-struct BitWriter {
-    bytes: Vec<u8>,
-    used: u32,
-}
-
-impl BitWriter {
-    fn put(&mut self, value: u32, width: u32) {
-        for bit in (0..width).rev() {
-            if self.used.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            let last = self.bytes.last_mut().expect("a byte was pushed");
-            *last |= (((value >> bit) & 1) as u8) << (7 - self.used % 8);
-            self.used += 1;
-        }
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.bytes
-    }
-}
+use crate::testfixtures::st2094_40;
 
 fn framed(nal: &[u8]) -> Vec<u8> {
     let mut out = (nal.len() as u32).to_be_bytes().to_vec();

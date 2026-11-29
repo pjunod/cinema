@@ -137,6 +137,111 @@ pub type LandingClock = Box<
 
 pub use plurx_core::segplan::LandingTime;
 
+/// Reads the source's HDR10+ payloads for film seconds `[start, start +
+/// duration)`: every picture presenting there, each with its ST 2094-40
+/// message or none (`plurx_core::transcode::vod_hdr10plus`).
+pub type Hdr10PlusSpans = std::sync::Arc<
+    dyn Fn(
+            f64,
+            f64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<plurx_core::fmp4::Hdr10PlusTimeline, String>,
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+/// What an encoded generation needs to carry its source's HDR10+ metadata.
+pub struct Hdr10PlusCarriage {
+    pub spans: Hdr10PlusSpans,
+    pub grid: plurx_core::transcode::VodFrameGrid,
+    /// Film seconds the title runs for; no span is read past it.
+    pub film_seconds: f64,
+    /// Shared with whoever reports the session, so Playback info can say
+    /// whether the metadata reached the encoded pictures.
+    pub report: std::sync::Arc<Hdr10PlusReport>,
+}
+
+/// Encoded pictures written so far, across a rendition's generations.
+#[derive(Debug, Default)]
+pub struct Hdr10PlusReport {
+    /// Pictures that carry their source picture's ST 2094-40 message.
+    pub carried: std::sync::atomic::AtomicU64,
+    /// Pictures whose source picture carried none.
+    pub uncovered: std::sync::atomic::AtomicU64,
+}
+
+/// One generation's progress through the source's HDR10+ timeline.
+struct Hdr10PlusState {
+    carriage: Hdr10PlusCarriage,
+    /// Film ticks the generation's trim starts at.
+    first_ticks: u64,
+    timeline: plurx_core::fmp4::Hdr10PlusTimeline,
+    /// Film seconds read so far, from the generation's start.
+    covered: f64,
+    next: Option<tokio::task::JoinHandle<Result<plurx_core::fmp4::Hdr10PlusTimeline, String>>>,
+}
+
+impl Hdr10PlusState {
+    fn new(carriage: Hdr10PlusCarriage, first_ticks: u64) -> Self {
+        let covered = first_ticks as f64 / f64::from(carriage.grid.numerator);
+        let mut state = Self {
+            carriage,
+            first_ticks,
+            timeline: plurx_core::fmp4::Hdr10PlusTimeline::default(),
+            covered,
+            next: None,
+        };
+        // Overlap the first read with the encoder's start-up.
+        state.prefetch();
+        state
+    }
+
+    fn prefetch(&mut self) {
+        if self.next.is_none() && self.covered < self.carriage.film_seconds {
+            let spans = std::sync::Arc::clone(&self.carriage.spans);
+            let start = self.covered;
+            self.next = Some(tokio::spawn(async move {
+                spans(
+                    start,
+                    plurx_core::transcode::vod_hdr10plus::HDR10PLUS_SPAN_SECONDS,
+                )
+                .await
+            }));
+        }
+    }
+
+    /// Read spans until film second `until` is covered (or the title ends).
+    async fn cover(&mut self, until: f64) -> Result<(), String> {
+        while self.covered < until && self.covered < self.carriage.film_seconds {
+            self.prefetch();
+            let span = self
+                .next
+                .take()
+                .expect("a span is in flight while coverage is short")
+                .await
+                .map_err(|error| format!("the HDR10+ source read stopped: {error}"))??;
+            self.timeline
+                .extend(span)
+                .map_err(|error| error.to_string())?;
+            self.covered += plurx_core::transcode::vod_hdr10plus::HDR10PLUS_SPAN_SECONDS;
+        }
+        self.prefetch();
+        Ok(())
+    }
+}
+
+impl Drop for Hdr10PlusState {
+    fn drop(&mut self) {
+        if let Some(next) = self.next.take() {
+            next.abort();
+        }
+    }
+}
+
 /// Why the landing time did not place an ambiguous landing.
 #[derive(Debug, Clone)]
 enum TimeRefusal {
@@ -218,6 +323,9 @@ pub struct Generation {
     /// at or before this entry's start).
     pub start_entry: u32,
     pub policy: CutPolicy,
+    /// Carry the source's HDR10+ metadata into this encoded generation's
+    /// pictures. `None` for copy generations, which keep it in place.
+    pub hdr10plus: Option<Hdr10PlusCarriage>,
 }
 
 /// Where film-indexed segments go. Implemented by the rendition layer
@@ -263,7 +371,12 @@ where
     let mut reader = FragmentReader::new();
     let encoded_entry = generation.start_entry;
     let landing_clock = generation.landing_clock.take();
+    let hdr10plus = generation.hdr10plus.take().and_then(|carriage| {
+        let first = generation.plan.entry(generation.start_entry)?.start_ticks;
+        Some(Hdr10PlusState::new(carriage, first))
+    });
     let mut state = GenerationRun {
+        hdr10plus,
         generation,
         landing_clock,
         fitted_landing_time: None,
@@ -393,6 +506,7 @@ struct GenerationRun<'a, S> {
     encoded_entry: u32,
     encoded_init: Option<Init>,
     audio_segmenter: Option<plurx_core::fmp4::PlannedAudioSegmenter>,
+    hdr10plus: Option<Hdr10PlusState>,
 }
 
 /// Select a fully proven suffix; the only omitted rows are identified preroll
@@ -537,6 +651,7 @@ impl<S: Sink> GenerationRun<'_, S> {
         let mut fragment = fragment;
         self.place_reconstructed_video(&mut fragment)?;
         self.validate_encoded_fragment(&fragment)?;
+        self.carry_hdr10plus(&mut fragment).await?;
         self.place_encoded_audio(&mut fragment)?;
         if let Some(segmenter) = self.audio_segmenter.as_mut() {
             if fragment.tracks.is_empty() {
@@ -645,6 +760,77 @@ impl<S: Sink> GenerationRun<'_, S> {
             }
         }
         self.warn_memory(reader_held);
+        Ok(())
+    }
+
+    /// Write each encoded picture's source HDR10+ message into it.
+    ///
+    /// The encoder dropped the metadata (no FFmpeg encoder wrapper forwards
+    /// it), so the generation puts it back after the muxer, the way `dvpipe`
+    /// rewrites Dolby Vision RPUs. A refusal fails the generation: its
+    /// rendition identity promises the metadata, and publishing a segment
+    /// without it would serve media that identity does not describe.
+    async fn carry_hdr10plus(&mut self, fragment: &mut Fragment) -> Result<(), Outcome> {
+        let (Some(state), Some(init)) = (self.hdr10plus.as_mut(), self.encoded_init.as_ref())
+        else {
+            return Ok(());
+        };
+        let Some(track) = init.video().and_then(|video| fragment.track(video.id)) else {
+            return Ok(());
+        };
+        let failed =
+            |why: String| Outcome::Failed(Failure::Stream(format!("HDR10+ carriage: {why}")));
+        let origin = self
+            .generation
+            .plan
+            .entry(self.generation.start_entry)
+            .expect("start entry")
+            .start_ticks;
+        let grid = state.carriage.grid;
+        if self.generation.plan.timescale != grid.numerator {
+            return Err(failed(format!(
+                "the plan's {}-tick clock is not the {}-tick frame grid",
+                self.generation.plan.timescale, grid.numerator
+            )));
+        }
+        let timescale = f64::from(grid.numerator);
+        let start = origin + track.base_decode_time;
+        let end = start + track.duration();
+        state
+            .cover(
+                end as f64 / timescale
+                    + plurx_core::transcode::vod_hdr10plus::HDR10PLUS_SPAN_TAIL_SECONDS,
+            )
+            .await
+            .map_err(failed)?;
+        // Pictures more than a span before this fragment cannot be shown again.
+        let (num, den) = state.timeline.time_base();
+        if num != 0 {
+            let keep = (start as f64 / timescale
+                - plurx_core::transcode::vod_hdr10plus::HDR10PLUS_SPAN_LEAD_SECONDS)
+                * f64::from(den)
+                / f64::from(num);
+            state.timeline.forget_before(keep.floor() as i64);
+        }
+        let frames = state.timeline.frozen();
+        let first = state.first_ticks;
+        let written = plurx_core::fmp4::write_st2094_40_fragment(fragment, init, |time| {
+            let film = u64::try_from(i128::from(origin) + time.presentation()).map_err(|_| {
+                plurx_core::fmp4::Fmp4Error::Unsupported(
+                    "encoded picture precedes film zero".into(),
+                )
+            })?;
+            plurx_core::transcode::vod_hdr10plus::vod_hdr10plus_payload(&frames, grid, film, first)
+                .map_err(plurx_core::fmp4::Fmp4Error::Unsupported)
+        })
+        .map_err(|error| failed(error.to_string()))?;
+        let report = &state.carriage.report;
+        report
+            .carried
+            .fetch_add(written.carried, std::sync::atomic::Ordering::Relaxed);
+        report
+            .uncovered
+            .fetch_add(written.uncovered, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1370,6 +1556,7 @@ mod tests {
             InitIdentity::establish(&init, Default::default()).expect("encoded init identity");
         let grid = plurx_core::transcode::VodFrameGrid::new(24, 1).expect("video clock");
         let generation = Generation {
+            hdr10plus: None,
             plan: grid.plan(4_000, 0),
             index: None,
             landing_clock: None,
@@ -1511,6 +1698,7 @@ mod tests {
         let init = muxer_init(&feed);
         let grid = plurx_core::transcode::VodFrameGrid::new(24000, 1001).expect("grid");
         let generation = Generation {
+            hdr10plus: None,
             plan: grid.plan(125, 0),
             index: None,
             landing_clock: None,
@@ -1538,6 +1726,211 @@ mod tests {
             "P81 publisher outcome: {outcome:?}"
         );
         assert_eq!(sink.taken().len(), 1);
+    }
+
+    /// A real encoded generation of a real HDR10+ title: the encoder drops
+    /// every HDR10+ message, and the carriage puts each picture's back.
+    ///
+    /// The source is 24 fps and the grid 24000/1001, so the `fps` filter
+    /// resamples: each published frame must carry the message of the source
+    /// picture FFmpeg's filter chose for it, worked out here from the
+    /// source's own packet times rather than from the carriage's code.
+    /// FFmpeg's decoder reads the published segments independently.
+    #[tokio::test]
+    async fn an_encoded_generation_carries_each_shown_pictures_hdr10plus_message() {
+        use plurx_core::transcode::vod_hdr10plus;
+        use plurx_core::transcode::{VodFrameGrid, VodSourceClock};
+        testfixtures::require_ffmpeg();
+        let source = testfixtures::hdr10plus_source();
+        let grid = VodFrameGrid::new(24_000, 1001).expect("grid");
+        let plan = grid.plan(10_000, 0);
+        let end = plan
+            .entries
+            .last()
+            .map(|entry| entry.start_ticks + entry.duration_ticks)
+            .expect("entries");
+        let frames = end / 1001;
+        let keyint = grid.frames_per_segment;
+        let mut encode = std::process::Command::new(testfixtures::ffmpeg());
+        encode
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args([
+                "-copyts",
+                "-noaccurate_seek",
+                "-itsoffset",
+                "0.000000",
+                "-i",
+            ])
+            .arg(&source)
+            .args(["-map", "0:v:0", "-an", "-vf"])
+            .arg("trim=start=0,fps=24000/1001:start_time=0")
+            .args(["-c:v", "libx265", "-preset", "ultrafast", "-x265-params"])
+            .arg(format!(
+                "keyint={keyint}:min-keyint={keyint}:scenecut=0:bframes=0:open-gop=0:\
+                 repeat-headers=1:log-level=none"
+            ))
+            .args(["-frames:v", &frames.to_string(), "-tag:v", "hvc1"])
+            .args([
+                "-f",
+                "mp4",
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+            ])
+            .args([
+                "-use_editlist",
+                "0",
+                "-video_track_timescale",
+                "24000",
+                "pipe:1",
+            ]);
+        let feed = testfixtures::run(&mut encode);
+        let init = muxer_init(&feed);
+        let identity = InitIdentity::establish(&init, Default::default()).expect("identity");
+        let served = identity.served_init_for(&init).expect("served init");
+
+        let input = source.to_string_lossy().into_owned();
+        let spans: Hdr10PlusSpans = std::sync::Arc::new(move |start, duration| {
+            let input = input.clone();
+            Box::pin(async move {
+                let reads = vod_hdr10plus::hdr10plus_span_reads(
+                    &input,
+                    VodSourceClock::ReportedOrigin(0),
+                    0,
+                    start,
+                    duration,
+                );
+                let run = |args: Vec<String>| async move {
+                    let output = tokio::process::Command::new(testfixtures::ffmpeg())
+                        .args(args)
+                        .output()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if output.status.success() {
+                        Ok(output.stdout)
+                    } else {
+                        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+                    }
+                };
+                let listing = vod_hdr10plus::parse_hdr10plus_listing(&String::from_utf8_lossy(
+                    &run(reads.listing).await?,
+                ))?;
+                vod_hdr10plus::assemble_hdr10plus_span(&listing, &run(reads.payloads).await?)
+            })
+        });
+        let report = std::sync::Arc::new(Hdr10PlusReport::default());
+        let generation = Generation {
+            hdr10plus: Some(Hdr10PlusCarriage {
+                spans,
+                grid,
+                film_seconds: 12.0,
+                report: std::sync::Arc::clone(&report),
+            }),
+            plan: plan.clone(),
+            index: None,
+            landing_clock: None,
+            encoded_frame_ticks: Some(1001),
+            encoded_audio_anchor: None,
+            source_audio: None,
+            encoded_video_origin: None,
+            identity,
+            start_entry: 0,
+            policy: CutPolicy::new(2, 2, 48_000_000, 15, 24000),
+            convert_dolby_vision: false,
+            dv_refit: None,
+            retain_hevc_parameter_sets: false,
+        };
+        let sink = MemSink::default();
+        let outcome = run(&feed[..], generation, &sink, "hdr10plus-carriage").await;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Ran {
+                    produced_through: Some(_)
+                }
+            ),
+            "{outcome:?}"
+        );
+        use std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(report.carried.load(Relaxed), frames);
+        assert_eq!(report.uncovered.load(Relaxed), 0);
+
+        // The source pictures' own times, and the published frames' payloads.
+        let probe = |path: &std::path::Path, entries: &str| -> serde_json::Value {
+            let output = testfixtures::run(
+                std::process::Command::new(testfixtures::ffprobe())
+                    .args(["-v", "error", "-select_streams", "v:0"])
+                    .args(["-show_entries", entries, "-of", "json"])
+                    .args(if entries.starts_with("frame") {
+                        vec!["-show_frames"]
+                    } else {
+                        vec!["-show_packets"]
+                    })
+                    .arg(path),
+            );
+            serde_json::from_slice(&output).expect("ffprobe json")
+        };
+        let source_probe = probe(&source, "stream=time_base:packet=pts");
+        let (num, den) = source_probe["streams"][0]["time_base"]
+            .as_str()
+            .and_then(|base| base.split_once('/'))
+            .map(|(num, den)| {
+                (
+                    num.parse::<i128>().expect("num"),
+                    den.parse::<i128>().expect("den"),
+                )
+            })
+            .expect("time base");
+        let mut pictures: Vec<i64> = source_probe["packets"]
+            .as_array()
+            .expect("packets")
+            .iter()
+            .map(|packet| packet["pts"].as_i64().expect("pts"))
+            .collect();
+        pictures.sort_unstable();
+        // fps: round(pts · tb · 24000/1001) to nearest, halves away from zero.
+        let rounded =
+            |pts: i64| (2 * i128::from(pts) * num * 24_000 + den * 1001) / (2 * den * 1001);
+        let expected = |frame: i64| {
+            let chosen = pictures
+                .iter()
+                .rev()
+                .find(|pts| rounded(**pts) <= i128::from(frame))
+                .unwrap_or(&pictures[0]);
+            format!("{}/100000", chosen % 100_000)
+        };
+
+        let mut published = served.bytes.clone();
+        for (_, bytes) in sink.taken() {
+            published.extend_from_slice(&bytes);
+        }
+        let path = testfixtures::fixture_dir()
+            .join(format!("hdr10plus-published-{}.mp4", std::process::id()));
+        std::fs::write(&path, &published).expect("published copy");
+        let frames_probe = probe(&path, "frame=pts:frame_side_data");
+        std::fs::remove_file(&path).ok();
+        let decoded = frames_probe["frames"].as_array().expect("frames");
+        assert_eq!(decoded.len() as u64, frames);
+        let mut resampled = 0;
+        for frame in decoded {
+            let index = frame["pts"].as_i64().expect("pts") / 1001;
+            let side = frame["side_data_list"]
+                .as_array()
+                .and_then(|list| {
+                    list.iter().find(|sd| {
+                        sd["side_data_type"]
+                            .as_str()
+                            .is_some_and(|kind| kind.contains("2094-40"))
+                    })
+                })
+                .unwrap_or_else(|| panic!("frame {index} carries no HDR10+: {frame}"));
+            assert_eq!(
+                side["average_maxrgb"].as_str(),
+                Some(expected(index).as_str()),
+                "frame {index}"
+            );
+            resampled += usize::from(expected(index) != expected(index - 1));
+        }
+        assert!(resampled > 0);
     }
 
     /// A sink that remembers what it was handed and can start refusing.
@@ -2222,6 +2615,7 @@ mod tests {
 
     fn generation(film: &Film, start_entry: u32) -> Generation {
         Generation {
+            hdr10plus: None,
             convert_dolby_vision: false,
             dv_refit: None,
             retain_hevc_parameter_sets: false,
@@ -2712,6 +3106,7 @@ mod tests {
         let identity = InitIdentity::establish(&init, film.index.promotion.clone())
             .expect("establishing identity");
         let generation = Generation {
+            hdr10plus: None,
             convert_dolby_vision: false,
             dv_refit: None,
             retain_hevc_parameter_sets: false,
