@@ -1,0 +1,123 @@
+# Shared-start qualification — how to rehearse shared Source starts
+
+Companion to [PLAYBACK-TESTING.md](../PLAYBACK-TESTING.md), which covers playback fixtures and browser replays.
+
+Shared playback has one engine and no fallback: a title the copy cannot carry
+is a refusal the viewer sees. The lab above cannot find those titles, because
+they are properties of real files (a container header that disagrees with its
+own pictures, parameter sets that change mid-film). The shared-start qualifier
+finds them before a viewer does. It replaces "deploy, then replay the title".
+
+It rehearses the shared Source start for every title and client, through the
+production code and in the production order, and records where each one
+would be refused:
+
+```text
+ catalogue file × client ──▶ shared planning ──▶ census ──▶ copy head ──▶ contract ──▶ head validation ──▶ first window
+                              (decision, asks)   stored or   one keyframe   from_head     against the        until Start
+                                                 measured    + clock        + begin       client's caps      would answer
+```
+
+A rehearsal creates no Source session, grant, lease or custody, and writes
+nothing to the store or to disk. It measures a missing HEVC census without
+recording it. It does not rehearse the stages that only write (range files,
+activation, publication), so a pass says the copy engine carries the title,
+not that authority and capacity will be there on the day.
+
+## Run it
+
+Run it on the Source node that reads the library's files, with an admin
+token in an owner-only file:
+
+```bash
+plurxd sharing qualify-start --token-file ~/.plurx-admin-token --library 3 --scope hdr --file 1421 > qualify.ndjson
+```
+
+- `--library N` takes every file of a library; `--scope hdr` keeps the files
+  scanned as HDR or Dolby Vision. `--file ID` (repeatable) adds a title
+  whatever the scope says: name at least one SDR title that plays, as the
+  control.
+- `--client NAME` (repeatable) narrows the clients. The default is all five:
+  `safari-macos` (native HLS, Dolby Vision profiles 5 and 8), `chrome-hlsjs`
+  (HDR10, no Dolby Vision), `tvos`, `ios` and `android`. Each is the
+  capability document that client's own builder emits for a current Dolby
+  Vision device, kept in
+  [`http/shared_start_qualifier/clients/`](../../crates/plurxd/src/http/shared_start_qualifier/clients).
+- `--server URL` reaches a node other than `http://127.0.0.1:32400`.
+
+It prints one JSON line per title and client, with a summary on standard
+error. The CLI follows the run ID returned by the node. A replaced run or an
+empty file selection produces an error. The same run is `POST`/`GET
+/api/v1/analysis/shared-start` ([API.md §16](../API.md)).
+
+| Field | Meaning |
+|---|---|
+| `file_id`, `client` | The title and the client asked as |
+| `verdict` | `pass` · `refused` · `not_applicable` (the decision for this client is a transcode, so no copy starts) · `yielded` or `stopped` (the run ended here; no verdict on the title) |
+| `stage` | The production stage reached, by its log name (`growing.copy_head_caps`, `growing.eligible_window`, …); `qualifier.plan` when shared planning itself refused |
+| `class`, `reason` | The start's error class and the refusing check's own code (`hevc_configuration_unsupported`, `copy_range_start_deadline`, …) |
+| `head` | What the copy head's sample entry declares (codec, profile, size, bit depth, transfer, Dolby Vision record), once it was read |
+| `census`, `census_wall_ms` | `stored`, `measured` (for this run only), `inconclusive`, `unavailable` or `not_needed`, and what measuring cost |
+| `parameter_sets` | Only for a title whose sampled keyframes redefine a parameter set. One entry per VPS, SPS and PPS id: `definitions` (how many distinct ones), `sample_entry` (which one the `hvcC` holds), `samples` (`[seconds, definition]` for each of the seven census keyframes) and `changes_at_s` (the samples whose definition differs from the sample before). It is a sample, not the whole film: a change lies in the gap before the sample that shows it |
+| `first_window_needed_ms` | The media this client's transport needs before Start answers (48,000 native HLS, 16,000 hls.js) |
+| `first_window_wall_ms`, `first_window_rate` | How long the copy took to produce it, and media seconds per wall second |
+
+Exit status is 0 when the run finished with no refusal, 1 when it finished
+with at least one, and 3 when it did not finish.
+
+## Run it in a quiet window
+
+The run takes the node's background turn for each title: the heavy lane an
+index pass takes, background copy memory and background-classed children.
+When playback wants the node its reads end, the run stops with `yielded`,
+and the command prints the `--from-file` to start again from. Nothing resumes
+it on a timer.
+
+That admission is node-local (`"arbitration": "node_local"` in the status).
+The run's reads are not arbitrated against a viewer's reads of the same disk
+the way a background job's are, because that arbitration is replicated
+custody and a rehearsal writes none. So a run belongs in a window where
+nobody is watching from that Source, and its `first_window_*` figures mean
+something only on a rig that is otherwise idle.
+
+## What blocks a landing
+
+A change to the shared start path lands only with a qualification of the
+candidate build beside one of the base it branched from, on the same node,
+over the same titles: every HDR and Dolby Vision file of each shared
+library, plus the SDR control, for all five clients.
+
+The shared start path is `transcode/source_actor*`, `copyrange/**`,
+`copy_normalization*`, `hevc_census.rs`, `plurx-core/src/fmp4/**`,
+`plurx-core/src/hevc_configuration.rs`, `http/shared_source_playback*`,
+`http/shared_receiver_playback*`, and the Source half of
+`http/hls/create.rs`.
+
+| Result | Landing |
+|---|---|
+| A line that is `pass` on the base and `refused` on the candidate | **Blocked.** |
+| A `refused` line whose `reason` does not name the failing condition | **Blocked** until the check says which condition failed. |
+| The SDR control is not `pass` for every client | **Blocked**: the run measured the rig, not the change. |
+| The candidate run did not finish (`yielded`, `stopped`, `failed`) | **No verdict.** Finish it from `--from-file`. |
+| A line `refused` on both, same stage and reason | Not a regression. It stays on the list of titles the engine cannot carry, and the pull request says so. |
+| A line `refused` on the base and `pass` on the candidate | The fix the change claims; quote the two lines in the pull request. |
+
+A refusal with a deadline reason (`copy_head_deadline`,
+`copy_range_start_deadline`) or a `first_window_rate` below 1 is a fact about
+the rig until it repeats in a quiet window. A refusal is not a fact about a
+file until its reason is captured and reproduced offline on that file's
+bytes.
+
+Three titles from the original share are the known answers a healthy run must give
+until the engine changes them (2026-11-28):
+
+| File | Client | Expected |
+|---|---|---|
+| 7020 (Air, Dolby Vision Profile 5) | `safari-macos` | `refused` at `growing.copy_head_caps`: the head's `bit_depth` is 8, the scan's is 10 |
+| 7018 (A Family Affair, as HDR10) | `chrome-hlsjs` | `refused` at `growing.eligible_window`, `hevc_configuration_unsupported` |
+| 1421 (Countdown, SDR) | all | `pass` |
+
+Their models run without the cluster:
+`http::hls::create::source_start_rehearsal_plan::tests` (the 7020 head) and
+`copyrange::start_window::engine_tests` (7018 and 1421, on generated media
+through the real copy engine).

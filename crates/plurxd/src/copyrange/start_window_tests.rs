@@ -162,7 +162,7 @@ async fn rehearse(
     .await
 }
 
-/// Countdown (m6 file 1421, 2026-11-28): an SDR H.264 title is the one that
+/// Countdown (shared-library file 1421, 2026-11-28): an SDR H.264 title is the one that
 /// played. Its rehearsed start reaches the hls.js forward window, and the
 /// window is real media measured from the request.
 #[tokio::test]
@@ -237,7 +237,7 @@ async fn a_title_shorter_than_the_window_starts_once_complete() {
     assert!(window.produced_ms < 48_000);
 }
 
-/// A Family Affair (m6 file 7018, 2026-11-28, HDR10 copy for Chrome): its
+/// A Family Affair (shared-library file 7018, 2026-11-28, HDR10 copy for Chrome): its
 /// census recorded `Varying` (6 of 7 keyframes differ) and the copy's own
 /// HEVC trace then refused the start as `hevc_configuration_unsupported`.
 /// The fixture is two HEVC encodes with different parameter sets joined

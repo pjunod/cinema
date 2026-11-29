@@ -76,7 +76,7 @@ pub(crate) async fn plan_source_start_rehearsal(
 mod tests {
     use super::*;
 
-    /// Air (m6 file 7020, 2026-11-28): a Dolby Vision Profile 5 title the
+    /// Air (shared-library file 7020, 2026-11-28): a Dolby Vision Profile 5 title the
     /// scan reads as 10-bit, whose copy head carries a `dvh1` record with
     /// 8-bit depth fields over a 10-bit SPS.
     fn air() -> MediaFile {

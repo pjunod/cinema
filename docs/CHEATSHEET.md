@@ -108,7 +108,7 @@ response requires checking the job status before trying again.
 
 Before a shared playback change lands, qualify the shared titles on the
 Source node, in a window where nobody is watching from it
-([PLAYBACK-TESTING.md](PLAYBACK-TESTING.md#shared-start-qualification--the-landing-gate-for-shared-playback)):
+([the shared-start qualifier guide](streaming/SHARED-START-QUALIFICATION.md)):
 
 ```bash
 plurxd sharing qualify-start --token-file ~/.plurx-admin-token --library 3 --scope hdr --file 1421 > qualify.ndjson
