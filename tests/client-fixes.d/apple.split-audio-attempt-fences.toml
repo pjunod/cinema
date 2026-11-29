@@ -5,3 +5,11 @@ source = "clients/apple/Sources/PlayerController.swift"
 source_anchor = "attemptStillCurrent(attempt, fence: .audioReopenAfterControl)"
 test = "clients/apple/Tests/AttemptScopesTests.swift"
 test_anchor = "func testEveryMigratedFenceRefusesAContinuationFromThePreviousTitle()"
+
+[[fixes]]
+id = "android.split-audio-startup-track-readiness"
+commits = ["c7587b5c578024a0c1ed35b98b63503ad817be6a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "val options = splitAudioOptions() ?: return"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/SplitHlsAudioTest.kt"
+test_anchor = "fun sourceOrdinalsFollowStableIdsFromTheActualMedia3Manifest()"
