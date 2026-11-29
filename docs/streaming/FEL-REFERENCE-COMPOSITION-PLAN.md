@@ -1,8 +1,9 @@
 # FEL reference composition — build plan
 
-**Status:** in progress — owner approved milestones 5.1–5.2 on 2026-11-24;
-5.1 built (section 8); 5.2 measured on real titles and the synthetic
-controls with a **go** result (section 9) · **Written:** 2026-11-23 · **Owner:** Claude ·
+**Status:** in progress. 5.1 and 5.2 landed in #1900. 5.3 passed parity
+and worker-GPU timing on 2026-11-28 (section 10). 5.4 admits clamp-binding
+titles under `pq-ccm001-*` (section 11). Requalification and Linux player
+parity remain open. · **Written:** 2026-11-23 · **Owner:** Codex ·
 **Source baseline:** `bb2f165`
 
 Companion to [FEL-P81-RECONSTRUCTION.md](FEL-P81-RECONSTRUCTION.md) (the
@@ -246,6 +247,12 @@ capture later disagrees.
   down-sampling averages two rows; the measured streams signal top-left
   siting. The oracle follows the text as written, which puts its EL chroma
   ⅛ of an EL chroma row from the renderer's top-left sampling.
+- **R12. Coefficient ranges.** Clauses 5.3.3.2 and 5.3.3.3 bound the
+  integer parts (polynomial −64…63, MMR −65 536…65 535). Both the reference
+  and the stage refuse coefficients outside them; inside them the
+  reference's polynomial sum stays below 2^60 (exact in int64). The 5.3
+  parity control found the reference overflowing on out-of-range input
+  before this check.
 
 The risk in section 6 about an erratum in one MMR index was checked against
 the text alone: the term table in 5.4.2.3.3 is internally consistent (each
@@ -331,3 +338,161 @@ as clause 5.4.3.3 does.
   `capture_layers` (packet timing) and are not measured.
 - Limits: measured on macOS (MoltenVK, Homebrew libplacebo 7.387), not
   the worker's pinned build; two frames per title, three per control.
+
+## 10. The matching stage (milestone 5.3)
+
+[`fel_compose.h`](../../tools/dv_processing/fel_compose.h) is Cinema's own
+pass set, shared like `dv_dm.h`, selected by the new identities
+`pq-ccm001-rgb48-v1` and `pq-ccm001-yuv420p10-v1`; the existing
+`pq-bilinear-*` identities are untouched (their output is byte-identical to
+the 5.2 build). The server still requests `pq-bilinear-*`, so nothing served
+switches composition until 5.5 requalifies on the new identity. Deploying
+the new helper bundle changes the backend digest used in the per-title
+FEL recipe. Playback uses the existing pending or fallback route until
+a matching verdict is available. Stage qualification before rollout.
+
+**Design.** Exact integers throughout, on the 4:2:0 grids:
+
+- For half-size EL and polynomial chroma, compute workgroups reuse
+  neighboring EL samples for Annex B's vertical and horizontal filters.
+  The separable passes cover MMR and devices without the needed storage
+  image or workgroup support.
+- A signed integer table maps polynomial BL codes and applies LINEAR_DZ
+  with `vdr_in_max` on each possible filtered EL code. Identical composition
+  parameters reuse the table. MMR retains the shader's exact 96-bit
+  accumulation across the clause 5.3.3 coefficient ranges.
+- Clause 5.4.3.3's rounding produces the 12-bit 4:2:0 picture. libplacebo
+  then gets it as a Dolby
+  Vision frame with no pivots, no NLQ and no enhancement layer, so it does
+  only chroma up-sampling and the RPU matrices (5.2's display path).
+- Parameters come from FFmpeg's `AVDOVIMetadata` at admission; the stage
+  never includes the reference.
+
+**Parity.** [`run_fel_compose_parity.py`](../../tools/dv_processing/controls/run_fel_compose_parity.py)
+runs [`fel_compose_control.c`](../../tools/dv_processing/controls/fel_compose_control.c)
+and the reference on the same inputs and requires identical codes, which is
+stricter than this milestone's 1 code: a 1-code allowance passes a shader
+that drops the output rounding or the floor of negative residuals (both
+caught by mutating it). On the Apple GPU (MoltenVK): 200 seeded synthetic
+vectors (2–9 pivots, polynomial and MMR orders 1–3, coefficients at the
+clause 5.3.3 bounds, binding and non-binding clamps, both EL sizes, 8/10-bit
+layers, 10/12-bit output, denominators 15–32, half with Cb and Cr in one
+texture as a mapped P010 surface delivers them) and 13 frames (*Michael* 0
+and 24, b2-29, b2-19 with MMR chroma, the synthetic valid and binding-tight
+controls) all match; 13 out-of-range vectors are refused by both. Eight
+shader mutations each fail it. CI runs the shader's GLSL compiled as C++
+([`fel_compose_cpu_port.py`](../../tools/dv_processing/controls/fel_compose_cpu_port.py),
+`tests/operations/test_fel_compose_stage.py`). Result:
+`diagnostics/fel_quality/results/fel-compose-stage-20261125.json`.
+
+**End to end** (helper render against the reference, 5.2's tool):
+
+| Title | ΔE_ITP mean / max | < 0.1 nit mean | Y RMS (code) | Was (5.2, total) |
+|---|---|---|---|---|
+| *Michael* 5400 | 0.027 / 0.06 | 0.013 | 0.02–0.03 | 0.40–0.49 / 2.1–4.5 |
+| b2-29 | 0.015 / 0.04 | 0.012 | 0.03 | 0.28–0.30 / 2.3–2.6 |
+| b2-19 | 0.023 / 0.05 | 0.010 | 0.02 | 0.16–0.17 / 1.1–1.2 |
+
+What remains is the measurement's own display path (the CPU model's floor in
+5.2 was ΔE_ITP 0.03–0.04), not composition.
+
+**Frame time.** 4K *Michael*, 48 frames, per-frame render loop: 30.8 ms
+against 28.8 ms for `pq-bilinear-rgb48-v1` (+7.1 %, median of five
+alternating runs) on this Mac. GPU time per frame: the stage's passes
+2.0 ms, libplacebo's pass 0.44 ms (was 0.88 ms with the EL). The first
+version computed the polynomial per pixel and the EL filters inline
+(+14 %); the table and the separate vertical pass brought it inside 10 %.
+On 2026-11-28, lab6's AMD Phoenix iGPU ran the same 48-frame 4K *Michael*
+window with VA-API decoding and RADV. Both export identities used the same
+helper from integration tree `3282cc4eed672d61b243faf37160a6187012528c`.
+The test alternated the order across two runs per identity and measured
+elapsed time from `gpu_ready` to `rendered` per frame.
+
+| Export identity | Run 1 (ms/frame) | Run 2 (ms/frame) | Median (ms/frame) |
+|---|---:|---:|---:|
+| `pq-bilinear-rgb48-v1` | 146.301 | 93.530 | 119.916 |
+| `pq-ccm001-rgb48-v1` | 115.451 | 105.063 | 110.257 |
+
+The initial median was 8.05% lower (`EV-87777bd41f`). Five warmed
+pairs then exceeded the 10% limit by 0.45 percentage points on RGB48
+and 29.92 points on YUV420P10 (`EV-d31895cd34`). GPU profiling identified
+the extra EL filter and composition passes as the largest added cost.
+
+The corrected helper at `789272ec3` reused filter samples and integer
+tables. The worker used the same VA-API and RADV path with the source
+and test sidecars in memory, alternating each pair after a warm-up run
+per identity and format. Time still covers `gpu_ready` through `rendered`.
+
+| Export format | Bilinear median (ms/frame) | CCM 001 median (ms/frame) | Change |
+|---|---:|---:|---:|
+| RGB48 | 101.429 | 81.250 | −19.89% |
+| YUV420P10 | 8.882 | 9.637 | +8.50% |
+
+Both medians pass the 10% allowance. Individual RGB48 pairs varied
+substantially, and individual YUV420P10 increases ranged from 7.52% to
+10.72%. The full records are in effort `E-9D8E2CE6D2`. Phase 5.5 still
+owns requalification before deployment.
+
+**Also found.** libplacebo refuses a pass that binds one texture twice and
+says so only in its log, so a mapped P010 surface (Cb and Cr in one
+texture) would have composed garbage; the stage binds each texture once,
+and the control fails on any libplacebo error.
+
+## 11. Clamp-binding titles (milestone 5.4)
+
+[`nlq_clipping.h`](../../tools/dv_processing/nlq_clipping.h) now has two
+predicates. `nlq_clip_is_bounded` holds the field bounds the stage
+implements (offset an EL code, slope and threshold below 1, `vdr_in_max`
+below 2). `nlq_clip_is_nonbinding` adds the all-code proof that the clamp
+cannot bind. `pq-ccm001-*` admits by the first, because
+[`fel_compose.h`](../../tools/dv_processing/fel_compose.h) clamps as clause
+5.4.3.2 does. `pq-bilinear-*` keeps the second, because it has no clamp.
+The helper and `dv_map_metadata` (`DV_FEL_CLAMPED` / `DV_FEL_UNCLAMPED`)
+choose by identity. The server still requests `pq-bilinear-*`, and so does
+its Rust planner's admission (`DvFelMetadata`). Serving these titles waits
+for 5.5's move to the new identity.
+
+**Tests.** `test_nlq_clipping` runs five clamp-binding limits through the
+reference's NLQ_LINEAR_DZ for every 10-bit EL code. `pq-bilinear` refuses
+each limit and `pq-ccm001` admits it. The clamp sets the affected codes'
+residual exactly to the limit and leaves every other code unchanged. The
+exact-equality limit (refused only for its rounding reserve) changes no
+code. `test_decoded_metadata` admits a binding limit only under the clamped
+mode, and the field bounds still hold there.
+
+**End to end** (this Mac, frames 0, 5, 11, against the reference):
+
+| Control | `vdr_in_max` | `pq-bilinear-rgb48-v1` | `pq-ccm001-rgb48-v1`, ΔE_ITP mean / max |
+|---|---|---|---|
+| `binding-max` | 524288 | refused | 0.030 / 0.039 |
+| `binding-tight` | 4096 (binds on all luma) | refused | 0.030–0.031 / 0.039 |
+
+0.03 is the measurement's display-path floor that section 10 already
+records; without the clamp, `binding-tight` was 1.1–2.1 (section 9). On
+the `valid` control, output under all three identities is byte-identical
+to 5.3's build.
+
+**Library census**
+([`fel_clamp_census.py`](../../tools/dv_processing/diagnostics/fel_quality/fel_clamp_census.py),
+result `diagnostics/fel_quality/results/fel-clamp-census-20261125.json`,
+titles redacted). The census covered 2,222 files on the library share and
+found 15 dual-layer Profile 7 titles. Each title was read at 12 evenly
+spaced positions and judged with the helper's own predicates:
+
+| | Titles | NLQ parameters (offset / slope / threshold / `vdr_in_max`) | Refused for the clamp before | After |
+|---|---|---|---|---|
+| FEL | 4 | 512 / 2048 / 0 / 1048576 | 0 | 0 |
+| MEL (zero residual) | 11 | 0 / 0 / 0 / 8388608 | 0 | 0 |
+
+Neither predicate refused a clamp among the 15 detected and sampled
+titles. The `binding-tight` control exercises a title whose limit binds.
+The census did not count probe failures separately, and a title's parameters
+can change between the 12 sampled positions.
+
+**Also found.** Since 5.3, `fel_renderer.h` includes `fel_compose.h`, but
+the helper's source identity (the daemon's list and `bundle-manifest.py`)
+left it out. A bundle with a stale stage would have been accepted. Both
+lists now include it. The existing
+`test_every_source_compiled_into_the_bundle_is_in_its_identity` catches it.
+5.3 missed it because the task gate only compiles and that test was not
+among 5.3's local runs. The main-bound fast lane would have failed on it.
