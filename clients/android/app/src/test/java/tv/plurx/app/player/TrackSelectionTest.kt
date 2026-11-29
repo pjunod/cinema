@@ -9,6 +9,8 @@ import org.junit.Test
 import tv.plurx.app.data.AudioTrack
 import tv.plurx.app.data.Decision
 import tv.plurx.app.data.PlaybackQuality
+import tv.plurx.app.data.SubTrack
+import tv.plurx.app.data.SubtitleStream
 
 /**
  * The pre-play half of the track contract: what travels on the route, what the
@@ -16,6 +18,26 @@ import tv.plurx.app.data.PlaybackQuality
  * before a single frame is decoded.
  */
 class TrackSelectionTest {
+    @Test fun deletedAITrackDoesNotShiftTheSelectedProviderOntoAnotherSubtitle() {
+        val provider = SubtitleStream(index = 4, track_id = "provider:7")
+        val ai = SubtitleStream(index = 3, track_id = "a".repeat(64), ai = true)
+        val before = listOf(ai, provider)
+        val after = listOf(provider.copy(index = 3))
+        val picked = PreplayTracks(1, SubtitleChoice(4, provider.track_id))
+        assertEquals(picked, picked.withCurrentSubtitles(before))
+        val moved = picked.withCurrentSubtitles(after)
+        assertEquals(SubtitleChoice(3, provider.track_id), moved.subtitle)
+        assertEquals("?audio=1&subtitle=3&subtitleId=provider%3A7", preplayRouteQuery(moved))
+        val routed = preplayTracksFromRoute("1", "3", "provider:7")
+        assertEquals(moved, routed)
+        assertEquals(mapOf("audio" to "1", "subtitle" to "-1"), preplayQueryParams(routed))
+        val decision = listOf(SubTrack(3, "webvtt", downloaded_subtitle_id = "other"),
+            SubTrack(6, "webvtt", downloaded_subtitle_id = "provider:7"))
+        assertEquals(6L, routed.subtitle!!.resolve(decision))
+        assertNull(routed.subtitle.resolve(decision.take(1)))
+        assertEquals(SubtitleChoice(null), PreplayTracks(subtitle = SubtitleChoice(3, ai.track_id)).withCurrentSubtitles(after).subtitle)
+        assertEquals(SubtitleChoice(null), preplayTracksFromRoute(null, "-1", "provider:7").subtitle)
+    }
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
     @Test

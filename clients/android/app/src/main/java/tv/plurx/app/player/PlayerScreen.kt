@@ -176,7 +176,9 @@ import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Surface
 
-private data class Plan(
+// Each accepted load owns a new controller, even when a refreshed session's
+// decision fields match and only its newly generated HLS master has changed.
+private class Plan(
     override val title: String,
     val subtitle: String?,
     val releaseDate: String?,
@@ -651,7 +653,20 @@ fun PlayerScreen(
                 retainedSubtitle = playbackSubtitle,
                 progressiveCaptionIntent = progressiveCaptionIntent,
                 subtitleTextIntent = subtitleTextIntent,
-                onSubtitleChanged = { playbackSubtitle = SubtitleChoice(it) },
+                onSubtitleChanged = { playbackSubtitle = it },
+                onStoredPlan = refresh@{ incumbent, choice, id, embeddedIndex ->
+                    val previous = plan ?: return@refresh
+                    val refreshed = loadPlan(vm, itemId, fileId, PreplayTracks(playbackAudio, SubtitleChoice(null)),
+                        requestedQuality, presentationTarget, playbackAudioOffset, admittedDisplayPeak)
+                    if (plan !== previous || !incumbent.progressiveCaptions.ownsAI(choice)) return@refresh
+                    val stored = refreshed.subtitles.singleOrNull { it.matchesAITrack(id, embeddedIndex) } ?: return@refresh
+                    choice.storedTrack = stored
+                    resumeAt = incumbent.positionForPlaybackIntent()
+                    startReason = "ai-subtitles"
+                    attemptOpenedAtMs = monotonicNowMs()
+                    progressiveCaptionIntent.prepareOwnerTransfer()
+                    plan = refreshed
+                },
                 onReload = { position, reason, quality ->
                     progressiveCaptionIntent.prepareOwnerTransfer()
                     resumeAt = position
@@ -826,7 +841,8 @@ private fun PlayerContent(
     retainedSubtitle: SubtitleChoice?,
     progressiveCaptionIntent: ProgressiveCaptionIntent,
     subtitleTextIntent: SubtitleTextTranslationIntent,
-    onSubtitleChanged: (Long?) -> Unit,
+    onSubtitleChanged: (SubtitleChoice) -> Unit,
+    onStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     onReload: (Long, String, PlaybackQuality) -> Unit,
     onPlayNext: (PlaybackTarget) -> Unit,
     onExit: () -> Unit,
@@ -870,6 +886,7 @@ private fun PlayerContent(
             retainedSubtitle = retainedSubtitle,
             progressiveCaptionIntent = progressiveCaptionIntent,
             subtitleTextIntent = subtitleTextIntent,
+            refreshStoredPlan = onStoredPlan,
             replan = onReload,
         )
     }
@@ -1240,9 +1257,9 @@ private fun PlayerContent(
             }
         }
         if (plan.subtitles.isNotEmpty()) {
-            result += OwnedTrack("subtitles", "subtitles-off", "Off", controller.selectedSubtitle == null && controller.progressiveCaptions.selected == null && !controller.progressiveCaptions.aiSelected) { if (controller.switchSubtitle(null)) { onSubtitleChanged(null); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }
+            result += OwnedTrack("subtitles", "subtitles-off", "Off", controller.selectedSubtitle == null && controller.progressiveCaptions.selected == null && !controller.progressiveCaptions.aiSelected) { if (controller.switchSubtitle(null)) { onSubtitleChanged(SubtitleChoice(null)); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }
             plan.subtitles.forEach { track -> result += OwnedTrack("subtitles", "server-subtitle:${track.index}", track.title ?: track.language ?: "Subtitle ${track.index}", controller.selectedSubtitle == track.index) {
-                if (controller.switchSubtitle(track.index)) { onSubtitleChanged(track.index); RemoteOutcome.Applied } else RemoteOutcome.Unavailable
+                if (controller.switchSubtitle(track.index)) { onSubtitleChanged(SubtitleChoice(track.index, track.downloaded_subtitle_id)); RemoteOutcome.Applied } else RemoteOutcome.Unavailable
             } }
         } else {
             val text = controller.player.currentTracks.groups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
@@ -1819,7 +1836,7 @@ private fun PlayerContent(
                 selectedServerAudio = controller.selectedAudio,
                 selectedServerSubtitle = controller.selectedSubtitle,
                 progressiveCaptions = controller.progressiveCaptions,
-                onAISubtitles = { route, language -> onSubtitleChanged(null); controller.toggleAISubtitles(route, language, onSubtitleChanged) },
+                onAISubtitles = { route, language -> onSubtitleChanged(SubtitleChoice(null)); controller.toggleAISubtitles(route, language, onSubtitleChanged) },
                 onServerAudio = {
                     onAudioChanged(it)
                     controller.switchAudio(it)
@@ -1828,7 +1845,8 @@ private fun PlayerContent(
                     focus(panelOpener)
                 },
                 onServerSubtitle = {
-                    if (controller.switchSubtitle(it)) onSubtitleChanged(it)
+                    if (controller.switchSubtitle(it)) onSubtitleChanged(SubtitleChoice(it,
+                        plan.subtitles.firstOrNull { track -> track.index == it }?.downloaded_subtitle_id))
                     panel = null
                     poke()
                     focus(panelOpener)

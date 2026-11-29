@@ -2,6 +2,8 @@ package tv.plurx.app.player
 
 import tv.plurx.app.data.AudioTrack
 import tv.plurx.app.data.Decision
+import tv.plurx.app.data.SubtitleStream
+import java.net.URLEncoder
 
 /**
  * The pre-play half of the track contract, as pure functions.
@@ -32,6 +34,13 @@ data class PreplayTracks(
      */
     val subtitleQuery: Long? get() = subtitle?.let { it.index ?: OFF_SUBTITLE }
 
+    fun withCurrentSubtitles(streams: List<SubtitleStream>): PreplayTracks {
+        val pick = subtitle ?: return this
+        val id = pick.downloadedId ?: return this
+        val current = streams.singleOrNull { it.track_id == id }?.index
+        return copy(subtitle = if (current == null) SubtitleChoice(null) else SubtitleChoice(current, id))
+    }
+
     companion object {
         const val OFF_SUBTITLE = -1L
         val NONE = PreplayTracks()
@@ -47,6 +56,7 @@ internal fun preplayRouteQuery(tracks: PreplayTracks): String {
     val parts = buildList {
         tracks.audio?.let { add("audio=$it") }
         tracks.subtitleQuery?.let { add("subtitle=$it") }
+        tracks.subtitle?.downloadedId?.let { add("subtitleId=${URLEncoder.encode(it, "UTF-8")}") }
     }
     return if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
 }
@@ -56,7 +66,7 @@ internal fun preplayRouteQuery(tracks: PreplayTracks): String {
  * unparseable value is treated as absent rather than as Off — a broken deep
  * link must not silently switch a viewer's subtitles off.
  */
-internal fun preplayTracksFromRoute(audio: String?, subtitle: String?): PreplayTracks {
+internal fun preplayTracksFromRoute(audio: String?, subtitle: String?, subtitleId: String? = null): PreplayTracks {
     val audioIndex = audio?.toLongOrNull()?.takeIf { it >= 0 }
     val subtitleIndex = subtitle?.toLongOrNull()
     return PreplayTracks(
@@ -64,7 +74,7 @@ internal fun preplayTracksFromRoute(audio: String?, subtitle: String?): PreplayT
         subtitle = when {
             subtitleIndex == null -> null
             subtitleIndex < 0 -> SubtitleChoice(null)
-            else -> SubtitleChoice(subtitleIndex)
+            else -> SubtitleChoice(subtitleIndex, subtitleId?.takeIf { it.isNotBlank() })
         },
     )
 }
@@ -77,7 +87,9 @@ internal fun preplayTracksFromRoute(audio: String?, subtitle: String?): PreplayT
  */
 internal fun preplayQueryParams(tracks: PreplayTracks): Map<String, String> = buildMap {
     tracks.audio?.let { put("audio", it.toString()) }
-    tracks.subtitleQuery?.let { put("subtitle", it.toString()) }
+    // A saved ID is resolved against the decision's own catalog. Sending its
+    // old ordinal could request a different rendition or even a bitmap burn.
+    tracks.subtitleQuery?.let { put("subtitle", if (tracks.subtitle?.downloadedId == null) it.toString() else "-1") }
 }
 
 /**

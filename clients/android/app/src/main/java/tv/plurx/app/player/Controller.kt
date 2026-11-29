@@ -102,8 +102,11 @@ import java.util.UUID
  * "Off". Distinct from no wrapper at all, which means nobody has chosen yet
  * and the server's own pick still applies.
  */
-@JvmInline
-value class SubtitleChoice(val index: Long?)
+data class SubtitleChoice(val index: Long?, val downloadedId: String? = null) {
+    internal fun resolve(tracks: List<SubTrack>): Long? = if (downloadedId != null) {
+        tracks.singleOrNull { it.downloaded_subtitle_id == downloadedId }?.index
+    } else index?.takeIf { wanted -> tracks.any { it.index == wanted } }
+}
 
 /**
  * Bridges plurx's delivery plan to one ExoPlayer, executing the mode the
@@ -147,6 +150,7 @@ class Controller internal constructor(
     retainedSubtitle: SubtitleChoice? = null,
     private val progressiveCaptionIntent: ProgressiveCaptionIntent = ProgressiveCaptionIntent(),
     subtitleTextIntent: SubtitleTextTranslationIntent = SubtitleTextTranslationIntent(),
+    private val refreshStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     private val replan: (Long, String, PlaybackQuality) -> Unit,
 ) {
     internal val diagnosticAuthorizationGeneration = Session.playbackAuthorization().generation
@@ -350,11 +354,7 @@ class Controller internal constructor(
             }?.index
             pendingAI != null -> null
             retainedSubtitle == null -> autoSubtitleSelection(plan.subtitles)
-            // "Off" is a choice; only a track that vanished falls back to policy.
-            retainedSubtitle.index == null -> null
-            else -> retainedSubtitle.index.takeIf { index ->
-                plan.subtitles.any { it.index == index }
-            }
+            else -> retainedSubtitle.resolve(plan.subtitles)
         }
         val track = plan.subtitles.firstOrNull { it.index == selected }
         selected.takeUnless {
@@ -1111,7 +1111,8 @@ class Controller internal constructor(
     internal val progressiveCaptions = ProgressiveCaptions(
         api = { vm.api() }, scope = scope, cleanupScope = vm.viewModelScope,
         fileId = plan.fileId, intent = progressiveCaptionIntent,
-        sourceAudio = { selectedAudio }, sourcePosition = ::realPosition,
+        sourceAudio = { selectedAudio ?: plan.audio.singleOrNull()?.index }, sourcePosition = ::realPosition,
+        aiPosition = ::positionForPlaybackIntent,
         playerPosition = ::playerTimelinePositionMs, player = { player },
         authorized = run {
             val generation = diagnosticAuthorizationGeneration
@@ -1135,7 +1136,7 @@ class Controller internal constructor(
         progressiveCaptions.select(selection)
     }
 
-    internal fun toggleAISubtitles(route: String = "auto", language: String? = null, onStoredTrack: (Long) -> Unit) {
+    internal fun toggleAISubtitles(route: String = "auto", language: String? = null, onStoredTrack: (SubtitleChoice) -> Unit) {
         if (!playbackControlBootstrapFence.isActive()) return
         if (progressiveCaptions.aiSelected && route == "auto") {
             switchSubtitle(null)
@@ -1143,25 +1144,21 @@ class Controller internal constructor(
         }
         if (!switchSubtitle(null, clearProgressive = false)) return
         persistAIStoredTrack = onStoredTrack
-        progressiveCaptions.startAI(route, language) { choice, id, embeddedIndex ->
-            useStoredAISubtitle(choice, id, embeddedIndex, onStoredTrack)
-        }
+        progressiveCaptions.startAI(route, language, ::useStoredAISubtitle)
     }
 
-    internal fun resumeAISubtitles(onStoredTrack: (Long) -> Unit) {
+    internal fun resumeAISubtitles(onStoredTrack: (SubtitleChoice) -> Unit) {
         persistAIStoredTrack = onStoredTrack
-        progressiveCaptions.resumeAI { choice, id, embeddedIndex ->
-            useStoredAISubtitle(choice, id, embeddedIndex, onStoredTrack)
-        }
+        progressiveCaptions.resumeAI(::useStoredAISubtitle)
     }
 
     private var aiHandoffRequested: AISubtitlePlayback? = null
-    private var persistAIStoredTrack: ((Long) -> Unit)? = null
+    private var persistAIStoredTrack: ((SubtitleChoice) -> Unit)? = null
     private var renderedAIRecipe: PlaybackRecipeOwnership.Claim? = null
     private var readyEmbeddedAIRecipe: PlaybackRecipeOwnership.Claim? = null
 
     private suspend fun useStoredAISubtitle(
-        choice: AISubtitlePlayback, id: String?, embeddedIndex: Long?, onStoredTrack: (Long) -> Unit,
+        choice: AISubtitlePlayback, id: String?, embeddedIndex: Long?,
     ): Boolean {
         if (!progressiveCaptions.ownsAI(choice)) return false
         val existing = plan.subtitles.singleOrNull { it.matchesAITrack(id, embeddedIndex) }
@@ -1170,22 +1167,21 @@ class Controller internal constructor(
             if (aiHandoffRequested !== choice && selectedSubtitle != existing.index) {
                 if (!switchSubtitle(existing.index, clearProgressive = false)) return false
                 aiHandoffRequested = choice
-                onStoredTrack(existing.index)
             }
-            return acknowledgeStoredAISubtitle()
+            if (acknowledgeStoredAISubtitle()) return true
+            // A published decision row alone cannot prove the attached native
+            // master contains it. Once the master actually arrives, a missing
+            // rendition may use the same single refresh as a missing plan row.
+            val playlist = (player.currentManifest as? HlsManifest)?.multivariantPlaylist
+            if (id == null || directTransport || playlist == null ||
+                playlist.storedSubtitleFormatId(id) != null) return false
         }
-        if (aiHandoffRequested === choice) return false
-        return try {
-            val fresh = vm.api().decisionV2ForContext(fileContext, emptyMap(), tv.plurx.app.data.DecisionCapsReq(decisionCaps))
-            if (!progressiveCaptions.ownsAI(choice)) return false
-            val track = fresh.subtitles.singleOrNull { it.matchesAITrack(id, embeddedIndex) } ?: return false
-            choice.storedTrack = track
-            aiHandoffRequested = choice
-            onStoredTrack(track.index)
-            replan(positionForPlaybackIntent(), "ai-subtitles", playbackIntent.desiredQuality)
-            false
-        } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { false }
+        if (choice.requestStoredReplan()) scope.launch {
+            try { refreshStoredPlan(this@Controller, choice, id, embeddedIndex) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* The incumbent continues to show live cues. */ }
+        }
+        return false
     }
 
     private fun acknowledgeStoredAISubtitle(): Boolean {
@@ -1199,12 +1195,16 @@ class Controller internal constructor(
             if (renderedAIRecipe != applied) return false
         } else {
             if (!player.currentTracks.isTypeSelected(C.TRACK_TYPE_TEXT)) return false
+            if (selected.downloaded_subtitle_id != null && storedTextTarget(selected)?.let { (group, index) ->
+                player.currentTracks.groups.any { it.mediaTrackGroup == group && it.isTrackSelected(index) }
+            } != true) return false
             if (applied.recipe.subtitleDelivery == SubtitleDelivery.NativeSession &&
                 selected.downloaded_subtitle_id == null && readyEmbeddedAIRecipe != applied) return false
         }
         val persist = persistAIStoredTrack ?: return false
-        persist(selected.index)
+        persist(SubtitleChoice(selected.index, selected.downloaded_subtitle_id))
         progressiveCaptions.off()
+        progressiveCaptions.loadAIOptions()
         return true
     }
 
@@ -1929,7 +1929,7 @@ class Controller internal constructor(
         stallGuard.viewerSeek {
             playbackControl.clearVerdict()
             val pending = begin()
-            progressiveCaptions.viewerSeek(pending.targetMs)
+            progressiveCaptions.viewerSeek()
             sampleTargetPresentationDeadline()
             val publicationEpoch = mediaMutationEpoch
             seekJob?.cancel()
@@ -3182,8 +3182,12 @@ class Controller internal constructor(
     /** All downloaded tracks attach once, so selecting them stays an in-place renderer change. */
     private fun directMediaItem(uri: String): MediaItem = MediaItem.Builder().setUri(uri)
         .setSubtitleConfigurations(plan.subtitles.filter { it.source == "downloaded" && it.text }.map { track ->
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(Session.url(fileContext.path("subs/${track.index}.vtt"))))
-                .setId(downloadedCaptionId(track.index)).setMimeType(androidx.media3.common.MimeTypes.TEXT_VTT)
+            val id = track.downloaded_subtitle_id
+            val path = if (id != null && fileContext.reference == null)
+                fileContext.path("subs/stored.vtt", mapOf("track_id" to id))
+            else fileContext.path("subs/${track.index}.vtt")
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(Session.url(path)))
+                .setId(downloadedCaptionId(track.index, id)).setMimeType(androidx.media3.common.MimeTypes.TEXT_VTT)
                 .setLanguage(track.language).setLabel(track.title).build()
         }).build()
 
@@ -3229,12 +3233,17 @@ class Controller internal constructor(
                 .build()
             return
         }
-        val downloaded = trackFor(index)?.takeIf { it.source == "downloaded" && directTransport }
+        val downloaded = trackFor(index)?.takeIf { it.source == "downloaded" &&
+            (directTransport || it.downloaded_subtitle_id != null && fileContext.reference == null) }
         val target = if (downloaded != null) {
-            player.currentTracks.groups.asSequence().filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
-                (0 until group.length).asSequence().filter { group.getTrackFormat(it).id == downloadedCaptionId(index) }
-                    .map { group.mediaTrackGroup to it }
-            }.singleOrNull()
+            storedTextTarget(downloaded) ?: run {
+                // The master can predate publication of this track. Suppress a
+                // manifest default while the requested identity is unavailable.
+                if (!player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                return
+            }
         } else {
             val ordinal = if (recipe.subtitleDelivery == SubtitleDelivery.NativeSession) {
                 nativeSubtitleOrdinal(index, plan.subtitles)
@@ -3250,6 +3259,16 @@ class Controller internal constructor(
             .setOverrideForType(TrackSelectionOverride(target.first, target.second))
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .build()
+    }
+
+    private fun storedTextTarget(track: SubTrack): Pair<TrackGroup, Int>? {
+        val id = track.downloaded_subtitle_id
+        val formatId = if (directTransport) downloadedCaptionId(track.index, id) else {
+            if (id == null) return null
+            val playlist = (player.currentManifest as? HlsManifest)?.multivariantPlaylist ?: return null
+            playlist.storedSubtitleFormatId(id) ?: return null
+        }
+        return player.currentTracks.exactTextTrack(formatId)
     }
 
     /**

@@ -3,6 +3,7 @@ package tv.plurx.app.ui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -21,6 +22,7 @@ import tv.plurx.app.data.AISubtitleTiming
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.data.Session
 import tv.plurx.app.player.PreplayTracks
+import tv.plurx.app.player.SubtitleChoice
 import tv.plurx.app.player.captionRead
 import tv.plurx.app.ui.components.TvTextButton
 import tv.plurx.app.ui.theme.Muted
@@ -33,10 +35,12 @@ internal fun AISubtitleItemSection(
     enabled: Boolean,
     tracks: PreplayTracks,
     refresh: () -> Unit,
-    choose: (Long) -> Unit,
+    choose: (SubtitleChoice) -> Unit,
 ) {
     val auth = Session.playbackAuthorization().generation
     val scope = rememberCoroutineScope()
+    val currentTracks by rememberUpdatedState(tracks)
+    val currentChoose by rememberUpdatedState(choose)
     var opened by remember(file.id, auth) { mutableStateOf(false) }
     var settings by remember(file.id, auth) { mutableStateOf<AISubtitleOptions?>(null) }
     var operation by remember(file.id, auth) { mutableStateOf<AISubtitleOperation?>(null) }
@@ -86,7 +90,7 @@ internal fun AISubtitleItemSection(
                     done.track_id?.let { track.downloaded_subtitle_id == it } ?: (track.index == done.track_index)
                 }
                 if (current() && track != null) {
-                    choose(track.index)
+                    currentChoose(SubtitleChoice(track.index, track.downloaded_subtitle_id))
                     refresh()
                 }
             }
@@ -128,7 +132,7 @@ internal fun AISubtitleItemSection(
                         try {
                             val downloaded = vm.api().aiSubtitleDownload(file.id, AISubtitleDownload(match.file_id, match.language))
                             if (current()) {
-                                choose(downloaded.subtitle_index)
+                                currentChoose(SubtitleChoice(downloaded.subtitle_index, "provider:${match.file_id}"))
                                 refresh()
                                 status = "Subtitle downloaded."
                             }
@@ -172,12 +176,11 @@ internal fun AISubtitleItemSection(
                             check(response.isSuccessful) { "Could not delete the subtitle." }
                             if (current()) {
                                 removed = removed + stable
-                                val selected = file.subtitle_streams.firstOrNull { it.index == tracks.subtitle?.index }
-                                if (selected?.track_id == stable) choose(-1)
-                                else if (selected?.track_id != null) {
-                                    val next = vm.decision(file.id).subtitles.firstOrNull { it.downloaded_subtitle_id == selected.track_id }
-                                    if (current()) choose(next?.index ?: -1)
-                                }
+                                val pick = currentTracks.subtitle
+                                // A server predating provider IDs cannot prove
+                                // which later ordinal survived the deletion.
+                                if (pick?.downloadedId == stable || pick?.downloadedId == null &&
+                                    pick?.index?.let { it >= index } == true) currentChoose(SubtitleChoice(null))
                                 refresh()
                                 status = "AI subtitle deleted."
                             }

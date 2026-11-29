@@ -12,6 +12,37 @@ import tv.plurx.app.data.*
 import java.util.UUID
 
 class CaptionContinuityTest {
+    @Test fun aStoredHandoffGetsOnePlanRefreshAcrossControllersAndExplicitOffEndsItsAuthority() {
+        val intent = ProgressiveCaptionIntent()
+        val releases = mutableListOf<String>()
+        val choice = AISubtitlePlayback(41, AISubtitleStart("request", target = "en", playback_id = "viewer")) { id, _ ->
+            releases += id
+        }
+        intent.ai = choice
+        choice.started(AISubtitleOperation("operation", "complete", 1.0, route = "audio"))
+        val oldOwner = intent.producer.claim()
+        assertTrue(choice.requestStoredReplan())
+        intent.prepareOwnerTransfer()
+        val newOwner = intent.producer.claim()
+        intent.producer.release(oldOwner)
+        assertTrue(intent.producer.owns(newOwner))
+        assertSame(choice, intent.ai)
+        assertFalse(choice.requestStoredReplan())
+        assertTrue(releases.isEmpty())
+        intent.retireAI()
+        assertNull(intent.ai)
+        assertFalse(choice.requestStoredReplan())
+        assertEquals(listOf("operation"), releases)
+    }
+
+    @Test fun terminalOperationErrorsDistinguishSourceChangeAndExpiryFromTemporaryConflicts() {
+        fun refused(status: Int, code: String?) = RefusalException(status, code, "request failed", null)
+        assertTrue(terminalAIOperationError(refused(404, null)))
+        assertTrue(terminalAIOperationError(refused(409, "source_changed")))
+        assertTrue(terminalAIOperationError(refused(403, "forbidden")))
+        assertFalse(terminalAIOperationError(refused(409, "lease_conflict")))
+        assertFalse(terminalAIOperationError(refused(503, "busy")))
+    }
     private fun continuity(): CaptionContinuity {
         var next = 0L
         return CaptionContinuity { UUID(0, ++next).toString() }
