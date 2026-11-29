@@ -22,7 +22,7 @@
     "voter"
   ],
   "properties": {
-    "schema_version": { "const": 2 },
+    "schema_version": { "const": 3 },
     "evidence_scope": { "const": "linux_separate_process_recovery" },
     "build_sha": { "$ref": "#/$defs/gitSha" },
     "platform": { "const": "linux" },
@@ -84,11 +84,21 @@
     "resources": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["threads", "sockets", "owned_async_tasks"],
+      "required": [
+        "threads",
+        "sockets",
+        "owned_async_tasks",
+        "raft_stream_sockets",
+        "raft_stream_async_tasks",
+        "raft_streams_in_use"
+      ],
       "properties": {
         "threads": { "type": "integer", "minimum": 1 },
         "sockets": { "type": "integer", "minimum": 1 },
-        "owned_async_tasks": { "type": "integer", "minimum": 1 }
+        "owned_async_tasks": { "type": "integer", "minimum": 1 },
+        "raft_stream_sockets": { "type": "integer", "minimum": 0 },
+        "raft_stream_async_tasks": { "type": "integer", "minimum": 0 },
+        "raft_streams_in_use": { "type": "integer", "minimum": 0 }
       }
     },
     "resourceNodeKind": {

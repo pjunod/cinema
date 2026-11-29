@@ -87,11 +87,17 @@ fn role_campaign_with_cycles(
                             threads: 12,
                             sockets: 8,
                             owned_async_tasks: 10,
+                            raft_stream_sockets: 0,
+                            raft_stream_async_tasks: 0,
+                            raft_streams_in_use: 0,
                         },
                         post_quiescence: ProcessResourceCount {
                             threads: 12,
                             sockets: 8,
                             owned_async_tasks: 10,
+                            raft_stream_sockets: 0,
+                            raft_stream_async_tasks: 0,
+                            raft_streams_in_use: 0,
                         },
                     })
                     .collect(),
@@ -132,6 +138,9 @@ fn counts(threads: u64, sockets: u64, owned_async_tasks: u64) -> ProcessResource
         threads,
         sockets,
         owned_async_tasks,
+        raft_stream_sockets: 0,
+        raft_stream_async_tasks: 0,
+        raft_streams_in_use: 0,
     }
 }
 
@@ -339,11 +348,12 @@ fn pending_snapshot_status(snapshot_index: Option<u64>) -> RecoveryRuntimeStatus
             observing_node_id: 1,
             observed_at_unix_ms: 0,
             owned_async_tasks: 0,
+            raft_connection_async_tasks: 0,
+            raft_connections: Vec::new(),
             observations: Vec::new(),
             local_request_started_at: None,
             local_receipt_at: None,
         },
-        idle_raft_connections: 0,
     }
 }
 
@@ -1827,6 +1837,9 @@ fn resource_counts(
             threads,
             sockets,
             owned_async_tasks: tasks,
+            raft_stream_sockets: 0,
+            raft_stream_async_tasks: 0,
+            raft_streams_in_use: 0,
         },
     )
 }
@@ -1857,27 +1870,6 @@ fn an_expired_resource_wait_names_every_node_still_owning_work() {
         rendered.contains("node(s) 1, 3 still owning transport work"),
         "{rendered}"
     );
-}
-
-/// A node whose recovery finished but whose Raft client pool still holds
-/// connections is not released: the sample would count the pool. Past the
-/// horizon that is a parked connection outliving its idle deadline, and the
-/// report has to say so rather than call the cluster idle.
-#[test]
-fn an_expired_resource_wait_names_nodes_still_holding_parked_connections() {
-    let current = vec![
-        resource_counts(1, 10, 10, 10),
-        resource_counts(2, 10, 10, 10),
-    ];
-    let report = describe_resource_wait(&[], &[(1, 7), (2, 1)], &current, None, 0);
-    assert!(
-        report.contains("idle Raft connections still parked past their release on node(s) 1 (7), 2 (1)"),
-        "{report}"
-    );
-    assert!(!report.contains("every node idle"), "{report}");
-    // Owning work outranks a parked pool: it is the recovery that never ended.
-    let report = describe_resource_wait(&[3], &[(1, 7)], &current, None, 0);
-    assert!(report.contains("node(s) 3 still owning transport work"), "{report}");
 }
 
 /// Whether a longer horizon would help is decided by what moved, so the

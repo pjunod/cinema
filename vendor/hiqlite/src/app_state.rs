@@ -63,8 +63,6 @@ pub(crate) struct AppState {
     pub nodes: Vec<crate::Node>,
     pub addr_api: String,
     pub snapshot_transport: crate::LocalSnapshotTransportStatus,
-    /// Plurx patch 28: the Raft client pool both groups' factories park in.
-    pub(crate) idle_raft_connections: Arc<crate::network::raft_client::IdleConnections>,
     #[cfg(feature = "sqlite")]
     pub raft_db: StateRaftDB,
     #[cfg(feature = "cache")]

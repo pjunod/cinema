@@ -39,8 +39,8 @@ use crate::transport_recovery_diagnostics::{
 /// margins with the campaign envelope comparison and its allowances. No version 1
 /// artifact was ever produced: the per-cycle contract never completed a
 /// campaign.
-pub const TRANSPORT_RECOVERY_ARTIFACT_SCHEMA_VERSION: u32 = 2;
-pub const TRANSPORT_RECOVERY_ROLE_REPORT_SCHEMA_VERSION: u32 = 1;
+pub const TRANSPORT_RECOVERY_ARTIFACT_SCHEMA_VERSION: u32 = 3;
+pub const TRANSPORT_RECOVERY_ROLE_REPORT_SCHEMA_VERSION: u32 = 2;
 pub const TRANSPORT_RECOVERY_CYCLES_PER_ROLE: u32 = 20;
 pub const TRANSPORT_RECOVERY_SMALL_IMAGE_BYTES: u64 = 88_559_616;
 pub const TRANSPORT_RECOVERY_LARGE_IMAGE_BYTES: u64 = 177_119_232;
@@ -291,6 +291,30 @@ pub struct ProcessResourceCount {
     pub threads: u64,
     pub sockets: u64,
     pub owned_async_tasks: u64,
+    /// Of `sockets`, those held by Raft WebSocket streams, inbound and
+    /// outbound, as hiqlite's connection ledger counts them.
+    pub raft_stream_sockets: u64,
+    /// Of `owned_async_tasks`, those belonging to Raft streams.
+    pub raft_stream_async_tasks: u64,
+    /// Outbound Raft streams held by a live Raft client rather than parked in
+    /// the idle pool: the connections Raft is actually using.
+    pub raft_streams_in_use: u64,
+}
+
+impl ProcessResourceCount {
+    /// Sockets that are not Raft streams: listeners, API connections and
+    /// anything else. Nothing a recovery does should leave one behind.
+    #[must_use]
+    pub fn sockets_outside_raft_streams(&self) -> u64 {
+        self.sockets.saturating_sub(self.raft_stream_sockets)
+    }
+
+    /// Owned async tasks that do not belong to a Raft stream.
+    #[must_use]
+    pub fn async_tasks_outside_raft_streams(&self) -> u64 {
+        self.owned_async_tasks
+            .saturating_sub(self.raft_stream_async_tasks)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -521,11 +545,6 @@ pub struct RecoveryRuntimeStatus {
     pub last_install_observed_at_unix_ms: Option<u64>,
     pub last_install_elapsed_nanos: Option<u64>,
     pub transport: hiqlite::SnapshotTransportStatus,
-    /// Idle Raft client connections the node still keeps for reuse. Each is a
-    /// socket and its tasks held until it is leased again or its 30 s idle
-    /// deadline passes, so resources sampled while this is above zero
-    /// include the pool rather than only what the recovery left behind.
-    pub idle_raft_connections: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2645,25 +2664,22 @@ async fn wait_for_applied_index(
     }
 }
 
-/// Sample every node once the recovery's transports are released on all of
-/// them, and their counts have held still for [`RESOURCE_STABLE_SAMPLES`]
-/// consecutive samples.
+/// Sample every node once the recovery's transports are released and the
+/// counts have held still for [`RESOURCE_STABLE_SAMPLES`] consecutive samples.
 ///
-/// Released means two facts hiqlite reports, on every node at once: no
-/// snapshot transport observation owns work, and no idle Raft client
-/// connection is parked for reuse. The second is what used to be sampled as
-/// noise. A dropped Raft client parks its socket for up to 30 s
-/// (`vendor/hiqlite` patch 28), so the counts taken when
-/// `operation_owns_work` cleared included however many connections the
-/// recovery's reads had parked: one per peer, or tens on the leader after a
-/// burst. A follower's inbound side of those connections closes when the
-/// leader's pool does, which is why the wait is for every node together.
+/// Released means two facts hiqlite reports: no snapshot transport
+/// observation owns work, and every Raft stream is accounted for on both
+/// ends — each node's outbound streams to a peer, per group, equal that
+/// peer's inbound streams from it. A stream half-closed on one side never
+/// pairs up, runs the horizon out, and fails the cycle.
 ///
-/// This is still a *sample*, not a verdict: it does not wait for the counts
-/// to come under any ceiling. The leak question is asked once per campaign,
-/// by [`resource_envelope_verdict`]. A pool that never empties — a parked
-/// connection that outlives its idle deadline — runs the horizon out and
-/// fails the cycle, which is the leak it would be.
+/// Released does not mean the Raft client's idle pool is empty: it never is.
+/// A dropped client parks its socket for up to 30 s for the next client to
+/// reuse (`vendor/hiqlite` patch 28), so an idle cluster's stream count moves
+/// by a connection or three every minute or so with no recovery in flight.
+/// That was the noise the campaign used to sample. The sample now carries
+/// the ledger's own count of those streams, and [`resource_envelope_verdict`]
+/// asserts exactly on what is left once they are taken out.
 async fn wait_for_stable_idle_resources(
     cluster: &mut ClusterProcesses,
     node_ids: &[u64],
@@ -2680,9 +2696,9 @@ async fn wait_for_stable_idle_resources(
             Ok(remaining) => remaining,
             Err(error) => return Err(annotate_resource_wait(error, waiting_on.as_deref())),
         };
-        let (busy_nodes, pooled_nodes, current) = tokio::time::timeout(remaining, async {
+        let (busy_nodes, unpaired_streams, current) = tokio::time::timeout(remaining, async {
             let mut busy_nodes = Vec::new();
-            let mut pooled_nodes = Vec::new();
+            let mut streams = Vec::with_capacity(node_ids.len());
             for &node_id in node_ids {
                 let status = request_status(cluster, node_id).await?;
                 if status
@@ -2692,13 +2708,12 @@ async fn wait_for_stable_idle_resources(
                     .any(|observation| observation.operation_owns_work)
                 {
                     busy_nodes.push(node_id);
-                } else if status.idle_raft_connections > 0 {
-                    pooled_nodes.push((node_id, status.idle_raft_connections));
                 }
+                streams.push((node_id, status.transport.raft_connections));
             }
             Ok::<_, anyhow::Error>((
                 busy_nodes,
-                pooled_nodes,
+                unpaired_raft_streams(&streams),
                 request_resources_for_nodes(cluster, node_ids).await?,
             ))
         })
@@ -2709,12 +2724,7 @@ async fn wait_for_stable_idle_resources(
                 waiting_on.as_deref().unwrap_or("its first complete sample")
             )
         })??;
-        let idle = busy_nodes.is_empty() && pooled_nodes.is_empty();
-        let unreleased_nodes = busy_nodes
-            .iter()
-            .copied()
-            .chain(pooled_nodes.iter().map(|&(node_id, _)| node_id))
-            .collect::<Vec<_>>();
+        let idle = busy_nodes.is_empty() && unpaired_streams.is_empty();
         if idle && previous.as_ref() == Some(&current) {
             stable_samples = stable_samples.saturating_add(1);
         } else if idle {
@@ -2724,7 +2734,7 @@ async fn wait_for_stable_idle_resources(
         }
         diagnostics.record_resource_sample(
             cycle,
-            &unreleased_nodes,
+            &busy_nodes,
             &current,
             stable_samples,
             RESOURCE_STABLE_SAMPLES,
@@ -2734,7 +2744,7 @@ async fn wait_for_stable_idle_resources(
         }
         waiting_on = Some(describe_resource_wait(
             &busy_nodes,
-            &pooled_nodes,
+            &unpaired_streams,
             &current,
             previous.as_deref(),
             stable_samples,
@@ -2765,9 +2775,46 @@ fn annotate_resource_wait(error: anyhow::Error, waiting_on: Option<&str>) -> any
     }
 }
 
+/// Every Raft stream that one end counts and the other does not, as
+/// `node A -> node B <group>: A outbound n, B inbound m`. Only pairs of
+/// sampled nodes are compared; a stream to a node outside `streams` has no
+/// counterpart to check.
+fn unpaired_raft_streams(streams: &[(u64, Vec<hiqlite::RaftConnectionCount>)]) -> Vec<String> {
+    use hiqlite::RaftConnectionDirection::{Inbound, Outbound};
+    let sampled = streams.iter().map(|(node_id, _)| *node_id).collect::<BTreeSet<_>>();
+    let mut ends: BTreeMap<(u64, u64, String), (u64, u64)> = BTreeMap::new();
+    for (node_id, counts) in streams {
+        for count in counts {
+            if !sampled.contains(&count.peer_node_id) {
+                continue;
+            }
+            match count.direction {
+                Outbound => {
+                    ends.entry((*node_id, count.peer_node_id, count.raft_group.clone()))
+                        .or_default()
+                        .0 += count.open;
+                }
+                Inbound => {
+                    ends.entry((count.peer_node_id, *node_id, count.raft_group.clone()))
+                        .or_default()
+                        .1 += count.open;
+                }
+            }
+        }
+    }
+    ends.into_iter()
+        .filter(|(_, (outbound, inbound))| outbound != inbound)
+        .map(|((from, to, group), (outbound, inbound))| {
+            format!(
+                "node {from} -> node {to} {group}: {from} outbound {outbound}, {to} inbound {inbound}"
+            )
+        })
+        .collect()
+}
+
 fn describe_resource_wait(
     busy_nodes: &[u64],
-    pooled_nodes: &[(u64, u64)],
+    unpaired_streams: &[String],
     current: &[(u64, ProcessResourceCount)],
     previous: Option<&[(u64, ProcessResourceCount)]>,
     stable_samples: usize,
@@ -2782,17 +2829,13 @@ fn describe_resource_wait(
                 .join(", ")
         );
     }
-    if !pooled_nodes.is_empty() {
-        // Parked connections close at their 30 s idle deadline whether or not
-        // anything touches the pool again; one still parked when the horizon
-        // ends has outlived it.
+    if !unpaired_streams.is_empty() {
+        // Streams open and close every minute or so, so a mismatch between
+        // two reads is ordinary; one that outlives the horizon is a stream
+        // held open on one end only.
         return format!(
-            "idle Raft connections still parked past their release on node(s) {}",
-            pooled_nodes
-                .iter()
-                .map(|(node_id, parked)| format!("{node_id} ({parked})"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "Raft streams open on one end only ({})",
+            unpaired_streams.join("; ")
         );
     }
     let moved = previous.map(|previous| sample_movement(previous, current));
@@ -2865,8 +2908,13 @@ fn describe_resource_sample(sample: &[(u64, ProcessResourceCount)]) -> String {
         .iter()
         .map(|(node_id, counts)| {
             format!(
-                "node {node_id} {}/{}/{}",
-                counts.threads, counts.sockets, counts.owned_async_tasks
+                "node {node_id} {}/{}/{} (Raft streams {} sockets, {} tasks, {} in use)",
+                counts.threads,
+                counts.sockets,
+                counts.owned_async_tasks,
+                counts.raft_stream_sockets,
+                counts.raft_stream_async_tasks,
+                counts.raft_streams_in_use
             )
         })
         .collect::<Vec<_>>()
@@ -2929,6 +2977,10 @@ impl ResourceBand {
             floor.threads = floor.threads.min(sample.threads);
             floor.sockets = floor.sockets.min(sample.sockets);
             floor.owned_async_tasks = floor.owned_async_tasks.min(sample.owned_async_tasks);
+            floor.raft_stream_sockets = floor.raft_stream_sockets.min(sample.raft_stream_sockets);
+            floor.raft_stream_async_tasks =
+                floor.raft_stream_async_tasks.min(sample.raft_stream_async_tasks);
+            floor.raft_streams_in_use = floor.raft_streams_in_use.min(sample.raft_streams_in_use);
         }
         let kth_highest = |pick: fn(&ProcessResourceCount) -> u64| {
             let mut values = samples.iter().map(pick).collect::<Vec<_>>();
@@ -2941,6 +2993,9 @@ impl ResourceBand {
                 threads: kth_highest(|sample| sample.threads),
                 sockets: kth_highest(|sample| sample.sockets),
                 owned_async_tasks: kth_highest(|sample| sample.owned_async_tasks),
+                raft_stream_sockets: kth_highest(|sample| sample.raft_stream_sockets),
+                raft_stream_async_tasks: kth_highest(|sample| sample.raft_stream_async_tasks),
+                raft_streams_in_use: kth_highest(|sample| sample.raft_streams_in_use),
             },
         })
     }
@@ -3254,15 +3309,48 @@ fn resource_envelope_verdict(
     ordered.sort_by_key(|cycle| cycle.cycle);
     let mut verdict = ResourceEnvelopeVerdict::default();
     for (position, node) in envelopes.nodes.iter().enumerate() {
-        let resources: [(&str, ResourcePick, u64); 3] = [
-            ("threads", |count| count.threads, allowances.threads),
-            ("sockets", |count| count.sockets, allowances.sockets),
+        // Exact, every cycle against the warmup baseline. With Raft streams
+        // taken out by hiqlite's ledger, nothing here moves between
+        // recoveries, so any rise is something a recovery left behind,
+        // whenever it happened, including a single connection in the last
+        // cycle.
+        let exact: [(&str, ResourcePick, u64); 3] = [
             (
-                "owned async tasks",
-                |count| count.owned_async_tasks,
+                "sockets outside Raft streams",
+                ProcessResourceCount::sockets_outside_raft_streams,
+                allowances.sockets,
+            ),
+            (
+                "owned async tasks outside Raft streams",
+                ProcessResourceCount::async_tasks_outside_raft_streams,
                 allowances.owned_async_tasks,
             ),
+            (
+                "Raft streams in use",
+                |count| count.raft_streams_in_use,
+                allowances.sockets,
+            ),
         ];
+        for (resource, pick, allowance) in exact {
+            for cycle in &ordered {
+                let Some(record) = cycle.node_resources.get(position) else {
+                    continue;
+                };
+                let before = pick(&record.baseline);
+                let after = pick(&record.post_quiescence);
+                if after > before.saturating_add(allowance) {
+                    verdict.leaks.push(format!(
+                        "node {} {resource} rose {before} -> {after} at cycle {} (allowance {allowance})",
+                        node.node_id, cycle.cycle
+                    ));
+                }
+            }
+        }
+        // Threads jitter with no recovery in flight (pool behaviour, §2.3 of
+        // the decision record), so they keep the envelope and the exact trend
+        // and step tests.
+        let resources: [(&str, ResourcePick, u64); 1] =
+            [("threads", |count| count.threads, allowances.threads)];
         for (resource, pick, allowance) in resources {
             let rises = [
                 (
@@ -3314,13 +3402,17 @@ fn resource_envelope_verdict(
 
 fn describe_band(band: &ResourceBand) -> String {
     format!(
-        "{}-{}/{}-{}/{}-{}",
+        "{}-{}/{}-{}/{}-{} (Raft streams {}-{} sockets, {}-{} in use)",
         band.floor.threads,
         band.ceiling.threads,
         band.floor.sockets,
         band.ceiling.sockets,
         band.floor.owned_async_tasks,
-        band.ceiling.owned_async_tasks
+        band.ceiling.owned_async_tasks,
+        band.floor.raft_stream_sockets,
+        band.ceiling.raft_stream_sockets,
+        band.floor.raft_streams_in_use,
+        band.ceiling.raft_streams_in_use
     )
 }
 
@@ -3919,7 +4011,6 @@ pub(super) async fn recovery_runtime_status(client: &Client) -> Result<RecoveryR
             .map(|last| last.observed_at_unix_ms),
         last_install_elapsed_nanos: snapshot_metrics.last_install.map(|last| last.elapsed_nanos),
         transport: client.local_snapshot_transport_status()?.snapshot(),
-        idle_raft_connections: u64::try_from(client.local_idle_raft_connections()?)?,
     })
 }
 
@@ -3937,13 +4028,23 @@ pub(super) fn process_resources(_client: &Client) -> Result<ProcessResourceCount
                 sockets = sockets.saturating_add(1);
             }
         }
-        let owned_async_tasks = _client
-            .local_snapshot_transport_status()?
-            .owned_async_task_count();
+        let transport = _client.local_snapshot_transport_status()?.snapshot();
+        let mut raft_stream_sockets = 0_u64;
+        let mut raft_streams_in_use = 0_u64;
+        for stream in &transport.raft_connections {
+            raft_stream_sockets = raft_stream_sockets.saturating_add(stream.open);
+            if stream.direction == hiqlite::RaftConnectionDirection::Outbound {
+                raft_streams_in_use =
+                    raft_streams_in_use.saturating_add(stream.open.saturating_sub(stream.parked));
+            }
+        }
         Ok(ProcessResourceCount {
             threads,
             sockets,
-            owned_async_tasks,
+            owned_async_tasks: transport.owned_async_tasks,
+            raft_stream_sockets,
+            raft_stream_async_tasks: transport.raft_connection_async_tasks,
+            raft_streams_in_use,
         })
     }
     #[cfg(not(target_os = "linux"))]

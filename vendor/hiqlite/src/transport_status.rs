@@ -119,6 +119,35 @@ pub struct SnapshotTransportObservation {
     pub operation_owns_work: bool,
 }
 
+/// Which end of a Raft WebSocket stream a [`RaftConnectionCount`] counts.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaftConnectionDirection {
+    /// Accepted by this node's Raft listener from `peer_node_id`.
+    Inbound,
+    /// Dialed by this node's Raft client to `peer_node_id`, in use or parked
+    /// for reuse.
+    Outbound,
+}
+
+/// Raft WebSocket streams open on this node for one direction, group and
+/// peer. A stream is counted from its authenticated handshake until both of
+/// its socket halves are dropped, so the count is the sockets it holds. Each
+/// outbound stream on one node is an inbound stream on its peer: a cluster
+/// whose counts do not pair up holds a half-open connection.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RaftConnectionCount {
+    pub direction: RaftConnectionDirection,
+    pub raft_group: String,
+    pub peer_node_id: u64,
+    pub open: u64,
+    /// Of an outbound `open`, how many sit in the Raft client's idle pool
+    /// (Plurx patch 28) rather than with a live client. The difference is the
+    /// streams Raft is using. Always zero inbound: a server cannot tell.
+    #[serde(default)]
+    pub parked: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SnapshotTransportStatus {
     pub schema_version: u32,
@@ -126,6 +155,14 @@ pub struct SnapshotTransportStatus {
     pub observed_at_unix_ms: u64,
     #[serde(default)]
     pub owned_async_tasks: u64,
+    /// The part of `owned_async_tasks` that belongs to Raft streams: a
+    /// client's supervisor, reader and writer, and a server's handler, reader
+    /// and writer. The rest are API, snapshot-executor and other tasks.
+    #[serde(default)]
+    pub raft_connection_async_tasks: u64,
+    /// Open Raft streams by direction, group and peer; empty entries omitted.
+    #[serde(default)]
+    pub raft_connections: Vec<RaftConnectionCount>,
     pub observations: Vec<SnapshotTransportObservation>,
     /// Process-local receipt time assigned by an authenticated collector.
     ///
@@ -254,8 +291,14 @@ struct Inner {
     next_outbound_attempt: AtomicU64,
     next_outbound_connection: AtomicU64,
     owned_async_tasks: AtomicU64,
+    raft_connection_async_tasks: AtomicU64,
+    raft_connections: Mutex<BTreeMap<RaftConnectionKey, u64>>,
+    /// The node's one Raft client pool, shared by both groups' factories.
+    idle_raft_connections: Arc<crate::network::raft_client::IdleConnections>,
     state: Mutex<State>,
 }
+
+type RaftConnectionKey = (RaftConnectionDirection, &'static str, u64);
 
 /// Lifetime token for an async transport task owned by this node.
 ///
@@ -265,11 +308,42 @@ struct Inner {
 /// that merely stopped holding a socket.
 pub(crate) struct OwnedAsyncTaskGuard {
     inner: Arc<Inner>,
+    raft_connection: bool,
 }
 
 impl Drop for OwnedAsyncTaskGuard {
     fn drop(&mut self) {
+        if self.raft_connection {
+            self.inner
+                .raft_connection_async_tasks
+                .fetch_sub(1, Ordering::AcqRel);
+        }
         self.inner.owned_async_tasks.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// One open Raft stream in this node's connection ledger. Create it once the
+/// handshake has authenticated the peer and share it, through an `Arc`, with
+/// every task that owns a half of the socket: the stream is counted until the
+/// last of them drops it, which is when the socket closes.
+pub(crate) struct RaftConnectionGuard {
+    inner: Arc<Inner>,
+    key: RaftConnectionKey,
+}
+
+impl Drop for RaftConnectionGuard {
+    fn drop(&mut self) {
+        let mut connections = self
+            .inner
+            .raft_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(open) = connections.get_mut(&self.key) {
+            *open = open.saturating_sub(1);
+            if *open == 0 {
+                connections.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -292,6 +366,9 @@ impl LocalSnapshotTransportStatus {
                 next_outbound_attempt: AtomicU64::new(0),
                 next_outbound_connection: AtomicU64::new(0),
                 owned_async_tasks: AtomicU64::new(0),
+                raft_connection_async_tasks: AtomicU64::new(0),
+                raft_connections: Mutex::new(BTreeMap::new()),
+                idle_raft_connections: Arc::default(),
                 state: Mutex::new(State {
                     next_inbound_attempt: 0,
                     next_inbound_socket_epoch: 0,
@@ -389,7 +466,77 @@ impl LocalSnapshotTransportStatus {
         self.inner.owned_async_tasks.fetch_add(1, Ordering::AcqRel);
         OwnedAsyncTaskGuard {
             inner: Arc::clone(&self.inner),
+            raft_connection: false,
         }
+    }
+
+    /// An owned task that belongs to a Raft stream: counted in
+    /// `owned_async_tasks` and in `raft_connection_async_tasks`.
+    pub(crate) fn owned_raft_connection_task(&self) -> OwnedAsyncTaskGuard {
+        self.inner.owned_async_tasks.fetch_add(1, Ordering::AcqRel);
+        self.inner
+            .raft_connection_async_tasks
+            .fetch_add(1, Ordering::AcqRel);
+        OwnedAsyncTaskGuard {
+            inner: Arc::clone(&self.inner),
+            raft_connection: true,
+        }
+    }
+
+    /// Count one authenticated Raft stream until the returned guard's last
+    /// owner drops it.
+    pub(crate) fn raft_connection(
+        &self,
+        direction: RaftConnectionDirection,
+        raft_group: &'static str,
+        peer_node_id: u64,
+    ) -> Arc<RaftConnectionGuard> {
+        let key = (direction, raft_group, peer_node_id);
+        *self
+            .inner
+            .raft_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert(0) += 1;
+        Arc::new(RaftConnectionGuard {
+            inner: Arc::clone(&self.inner),
+            key,
+        })
+    }
+
+    /// The Raft client pool every factory of this node parks in, so that what
+    /// it holds is reported beside the streams it holds them on.
+    pub(crate) fn idle_raft_connections(
+        &self,
+    ) -> Arc<crate::network::raft_client::IdleConnections> {
+        Arc::clone(&self.inner.idle_raft_connections)
+    }
+
+    /// Open Raft streams by direction, group and peer, with how many outbound
+    /// ones are parked in the pool.
+    #[must_use]
+    pub fn raft_connection_counts(&self) -> Vec<RaftConnectionCount> {
+        let parked = self.inner.idle_raft_connections.live_by_target();
+        self.inner
+            .raft_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(&(direction, raft_group, peer_node_id), &open)| RaftConnectionCount {
+                direction,
+                raft_group: raft_group.to_owned(),
+                peer_node_id,
+                open,
+                parked: match direction {
+                    RaftConnectionDirection::Outbound => parked
+                        .get(&(raft_group, peer_node_id))
+                        .copied()
+                        .unwrap_or(0),
+                    RaftConnectionDirection::Inbound => 0,
+                },
+            })
+            .collect()
     }
 
     #[must_use]
@@ -492,6 +639,11 @@ impl LocalSnapshotTransportStatus {
             observing_node_id: self.inner.observing_node_id,
             observed_at_unix_ms,
             owned_async_tasks: self.owned_async_task_count(),
+            raft_connection_async_tasks: self
+                .inner
+                .raft_connection_async_tasks
+                .load(Ordering::Acquire),
+            raft_connections: self.raft_connection_counts(),
             observations,
             local_request_started_at: None,
             local_receipt_at: None,
@@ -1489,6 +1641,53 @@ mod tests {
             Membership::new(vec![voters], nodes),
         ));
         metrics
+    }
+
+    #[test]
+    fn raft_connection_ledger_counts_a_stream_until_its_last_half_drops() {
+        let status = LocalSnapshotTransportStatus::new(1, BTreeSet::from([2]));
+        let first = status.raft_connection(RaftConnectionDirection::Outbound, "sqlite", 2);
+        let second = status.raft_connection(RaftConnectionDirection::Outbound, "sqlite", 2);
+        let inbound = status.raft_connection(RaftConnectionDirection::Inbound, "cache", 2);
+        let reader_half = Arc::clone(&first);
+        let counts = status.snapshot().raft_connections;
+        assert_eq!(
+            counts,
+            vec![
+                RaftConnectionCount {
+                    direction: RaftConnectionDirection::Inbound,
+                    raft_group: "cache".into(),
+                    peer_node_id: 2,
+                    open: 1,
+                    parked: 0,
+                },
+                RaftConnectionCount {
+                    direction: RaftConnectionDirection::Outbound,
+                    raft_group: "sqlite".into(),
+                    peer_node_id: 2,
+                    open: 2,
+                    parked: 0,
+                },
+            ]
+        );
+        drop(first);
+        assert_eq!(status.raft_connection_counts()[1].open, 2, "a half still owns the socket");
+        drop(reader_half);
+        assert_eq!(status.raft_connection_counts()[1].open, 1);
+        drop(second);
+        drop(inbound);
+        assert!(status.snapshot().raft_connections.is_empty());
+
+        let task = status.owned_raft_connection_task();
+        let other = status.owned_async_task();
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot.owned_async_tasks, 2);
+        assert_eq!(snapshot.raft_connection_async_tasks, 1);
+        drop(task);
+        drop(other);
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot.owned_async_tasks, 0);
+        assert_eq!(snapshot.raft_connection_async_tasks, 0);
     }
 
     #[test]

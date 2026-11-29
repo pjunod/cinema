@@ -13,7 +13,7 @@ use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, WebSocketWri
 use openraft::error::RPCError;
 use openraft::error::RemoteError;
 use openraft::error::Unreachable;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -219,22 +219,21 @@ impl IdleConnections {
         drop(rejected);
     }
 
-    /// Connections parked here that still hold their socket: alive, not
-    /// reset or shut down, and inside their idle deadline. Each one is a
-    /// socket and its supervisor's tasks, held on purpose until it is leased
-    /// again or its `IDLE_CONNECTION_TTL` passes. A caller measuring the
-    /// process's sockets and tasks reads this to know whether a count still
-    /// includes the pool.
-    pub(crate) fn live(&self) -> usize {
-        self.by_target
-            .lock()
-            .map(|by_target| {
-                by_target
-                    .values()
-                    .map(|parked| parked.iter().filter(|idle| idle.is_live()).count())
-                    .sum()
-            })
-            .unwrap_or(0)
+    /// Parked connections that still hold their socket (alive, not reset or
+    /// shut down, inside their idle deadline), by group and target. An entry
+    /// whose socket already closed waits for the next pool access to be
+    /// removed and is not counted.
+    pub(crate) fn live_by_target(&self) -> BTreeMap<(&'static str, NodeId), u64> {
+        let mut live = BTreeMap::new();
+        if let Ok(by_target) = self.by_target.lock() {
+            for ((raft_group, target, _), parked) in by_target.iter() {
+                let count = parked.iter().filter(|idle| idle.is_live()).count() as u64;
+                if count > 0 {
+                    *live.entry((*raft_group, *target)).or_insert(0) += count;
+                }
+            }
+        }
+        live
     }
 
     #[cfg(test)]
@@ -815,7 +814,7 @@ impl NetworkStreaming {
             transport_connection_id,
         );
         let task = tokio::task::spawn(Box::pin(async move {
-            let _task_guard = task_status.owned_async_task();
+            let _task_guard = task_status.owned_raft_connection_task();
             handler.await;
         }));
 
@@ -986,17 +985,27 @@ impl NetworkStreaming {
             // IMPORTANT: the reader is NOT CANCEL SAFE in v0.8!
             let read = FragmentCollectorRead::new(read);
 
+            // Counted until both socket halves are gone, i.e. until the socket closes.
+            let connection = snapshot_transport.raft_connection(
+                crate::transport_status::RaftConnectionDirection::Outbound,
+                raft_group,
+                node.id,
+            );
             let (tx_reader_finished, mut rx_reader_finished) = oneshot::channel();
             let reader_task_status = snapshot_transport.clone();
+            let reader_connection = Arc::clone(&connection);
             let handle_read = task::spawn(Box::pin(async move {
-                let _task_guard = reader_task_status.owned_async_task();
+                let _task_guard = reader_task_status.owned_raft_connection_task();
+                let _connection = reader_connection;
                 let outcome = Self::stream_reader(read, tx_read).await;
                 let _ = tx_reader_finished.send(outcome);
             }));
             let (tx_writer_finished, mut rx_writer_finished) = oneshot::channel();
             let writer_task_status = snapshot_transport.clone();
+            let writer_connection = connection;
             let handle_write = task::spawn(Box::pin(async move {
-                let _task_guard = writer_task_status.owned_async_task();
+                let _task_guard = writer_task_status.owned_raft_connection_task();
+                let _connection = writer_connection;
                 Self::stream_writer(write, rx_write, tx_writer_finished).await;
             }));
 
@@ -2765,6 +2774,9 @@ mod tests {
                 .await
                 .expect("serve authenticated idle-reuse route");
         });
+        // As in production, the factory parks in the pool its status reports.
+        let snapshot_transport =
+            crate::LocalSnapshotTransportStatus::new(1, std::collections::BTreeSet::from([2]));
         let factory = NetworkStreaming {
             node_id: 1,
             tls_config: None,
@@ -2774,11 +2786,8 @@ mod tests {
             is_raft_stopped: Arc::new(AtomicBool::new(false)),
             is_startup_finished: Arc::new(AtomicBool::new(true)),
             snapshot_budgets: test_snapshot_budgets(),
-            snapshot_transport: crate::LocalSnapshotTransportStatus::new(
-                1,
-                std::collections::BTreeSet::from([2]),
-            ),
-            idle_connections: Default::default(),
+            idle_connections: snapshot_transport.idle_raft_connections(),
+            snapshot_transport,
         };
         let node = Node {
             id: 2,
@@ -3435,7 +3444,6 @@ mod tests {
         let shutdown = Arc::clone(&first.shutdown);
         drop(first);
         assert!(shutdown.is_parked());
-        assert_eq!(factory.idle_connections.live(), 1, "a parked socket is held");
         shutdown.park(time::Instant::now() + Duration::from_millis(100));
         tokio::time::timeout(Duration::from_secs(2), async {
             while reset.is_connected() {
@@ -3444,10 +3452,6 @@ mod tests {
         })
         .await
         .expect("expired parked socket must close without a pool access");
-        // The entry waits for the next pool access to be removed, but it no
-        // longer holds a socket, so the pool reports nothing held.
-        assert_eq!(factory.idle_connections.parked(&idle_key(&node)), 1);
-        assert_eq!(factory.idle_connections.live(), 0);
         assert!(
             tokio::time::timeout(Duration::from_millis(300), accepted_rx.recv_async())
                 .await
@@ -3458,6 +3462,31 @@ mod tests {
         drop(factory);
         server.abort();
         let _ = server.await;
+    }
+
+    /// This node's ledger entry for its outbound SQLite streams to `node`, once
+    /// it reads `(open, parked)`; the socket halves close asynchronously.
+    #[cfg(feature = "sqlite")]
+    async fn outbound_ledger_reaches(factory: &NetworkStreaming, node: &Node, expected: (u64, u64)) {
+        let read = || {
+            factory
+                .snapshot_transport
+                .raft_connection_counts()
+                .into_iter()
+                .find(|count| {
+                    count.direction == crate::RaftConnectionDirection::Outbound
+                        && count.raft_group == "sqlite"
+                        && count.peer_node_id == node.id
+                })
+                .map_or((0, 0), |count| (count.open, count.parked))
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while read() != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("outbound ledger stayed {:?}, expected {expected:?}", read()));
     }
 
     #[cfg(feature = "sqlite")]
@@ -3475,9 +3504,10 @@ mod tests {
         let first = connected_client(&mut factory, &node, &accepted_rx, 1).await;
         let first_reset = Arc::clone(&first.reset);
         let first_id = first.transport_connection_id;
+        outbound_ledger_reaches(&factory, &node, (1, 0)).await;
         drop(first);
         assert_eq!(factory.idle_connections.parked(&idle_key(&node)), 1);
-        assert_eq!(factory.idle_connections.live(), 1);
+        outbound_ledger_reaches(&factory, &node, (1, 1)).await;
 
         for _ in 0..3 {
             let leased = <NetworkStreaming as RaftNetworkFactory<TypeConfigSqlite>>::new_client(
@@ -3490,7 +3520,7 @@ mod tests {
             assert_eq!(leased.transport_connection_id, first_id);
             assert!(leased.task.is_some(), "lease must own the supervisor");
             assert_eq!(factory.idle_connections.parked(&idle_key(&node)), 0);
-            assert_eq!(factory.idle_connections.live(), 0, "a leased socket is not idle");
+            outbound_ledger_reaches(&factory, &node, (1, 0)).await;
             drop(leased);
         }
         assert!(
@@ -3553,7 +3583,9 @@ mod tests {
         })
         .await
         .expect("server close must reach the parked supervisor");
-        assert_eq!(factory.idle_connections.live(), 0, "an ended socket is not held");
+        // The pool still has the entry until its next access, but the socket
+        // is gone: the ledger counts neither an open stream nor a parked one.
+        outbound_ledger_reaches(&factory, &node, (0, 0)).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(500), accepted_rx.recv_async())
                 .await

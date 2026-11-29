@@ -10,6 +10,7 @@ use openraft::error::{Fatal, InstallSnapshotError, RaftError};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::ops::Deref;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
@@ -208,8 +209,8 @@ pub async fn stream_cache(
     advertise_pre_vote(&mut response);
     let task_status = state.snapshot_transport.clone();
     tokio::task::spawn(Box::pin(async move {
-        let _task_guard = task_status.owned_async_task();
-        if let Err(err) = handle_socket(state, socket).await {
+        let _task_guard = task_status.owned_raft_connection_task();
+        if let Err(err) = handle_socket(state, socket, "cache").await {
             debug!("Cache WebSocket stream closed: {}", err);
         }
     }));
@@ -241,8 +242,8 @@ pub async fn stream_sqlite(
     advertise_pre_vote(&mut response);
     let task_status = state.snapshot_transport.clone();
     tokio::task::spawn(Box::pin(async move {
-        let _task_guard = task_status.owned_async_task();
-        if let Err(err) = handle_socket(state, socket).await {
+        let _task_guard = task_status.owned_raft_connection_task();
+        if let Err(err) = handle_socket(state, socket, "sqlite").await {
             debug!("SQLite WebSocket stream closed: {}", err);
         }
     }));
@@ -253,6 +254,7 @@ pub async fn stream_sqlite(
 async fn handle_socket(
     state: AppStateExt,
     socket: upgrade::UpgradeFut,
+    raft_group: &'static str,
 ) -> Result<(), fastwebsockets::WebSocketError> {
     let mut ws = socket.await?;
     ws.set_auto_close(true);
@@ -267,6 +269,12 @@ async fn handle_socket(
         }
     };
     let socket_epoch = state.snapshot_transport.next_inbound_socket_epoch();
+    // Counted until both socket halves are gone, i.e. until the socket closes.
+    let connection = state.snapshot_transport.raft_connection(
+        crate::transport_status::RaftConnectionDirection::Inbound,
+        raft_group,
+        peer_node_id,
+    );
 
     let (tx_write, rx_write) = flume::bounded::<WsWriteMsg>(1);
     let (rx, write) = ws.split(tokio::io::split);
@@ -277,8 +285,10 @@ async fn handle_socket(
     let (tx_writer_finished, mut rx_writer_finished) = oneshot::channel();
     let writer_connection_closed = tx_connection_closed.clone();
     let writer_task_status = state.snapshot_transport.clone();
+    let writer_connection = Arc::clone(&connection);
     let handle_write = task::spawn(async move {
-        let _task_guard = writer_task_status.owned_async_task();
+        let _task_guard = writer_task_status.owned_raft_connection_task();
+        let _connection = writer_connection;
         raft_response_writer(
             write,
             rx_write,
@@ -294,8 +304,10 @@ async fn handle_socket(
     let reader_snapshot_transport = state.snapshot_transport.clone();
     let reader_admission_budgets = SnapshotAdmissionBudgets::from_state(&state);
     let reader_task_status = state.snapshot_transport.clone();
+    let reader_connection = connection;
     let handle_read = task::spawn(async move {
-        let _task_guard = reader_task_status.owned_async_task();
+        let _task_guard = reader_task_status.owned_raft_connection_task();
+        let _connection = reader_connection;
         let outcome = loop {
             let frame = match read
                 .read_frame(&mut |frame| async move {
