@@ -159,6 +159,10 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case stallRecovery = "stall_recovery"
     /// `handleItemFailure`: the failure ladder after its control ask.
     case itemFailureLadder = "item_failure_ladder"
+    case startupSurfaceFrame = "startup_surface_frame"
+    case displaySwitchObservation = "display_switch_observation"
+    case displaySwitchRetry = "display_switch_retry"
+    case displaySwitchFallback = "display_switch_fallback"
     case blackFrameDecoderAcknowledgement = "black_frame_decoder_acknowledgement"
     case itemDecoderAcknowledgement = "item_decoder_acknowledgement"
     case stallCandidateAcknowledgement = "stall_candidate_acknowledgement"
@@ -234,6 +238,10 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .blackFrameDecodeFailure: return [.lifecycle, .viewerAction]
         case .stallRecovery: return [.open, .viewerAction]
         case .itemFailureLadder: return [.open, .viewerAction]
+        case .startupSurfaceFrame: return [.open, .viewerAction]
+        case .displaySwitchObservation: return [.open, .viewerAction]
+        case .displaySwitchRetry: return [.open, .viewerAction]
+        case .displaySwitchFallback: return [.open, .viewerAction]
         case .blackFrameDecoderAcknowledgement: return [.lifecycle, .viewerAction]
         case .itemDecoderAcknowledgement: return [.open, .viewerAction]
         case .stallCandidateAcknowledgement: return [.open, .viewerAction]

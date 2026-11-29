@@ -1194,8 +1194,7 @@ final class PlayerController: ObservableObject {
     private var surfaceHasPresented = false
     private struct StartupSurfaceDestination {
         let item: ObjectIdentifier
-        let generation: Int
-        let action: Int
+        let attempt: Attempt
         let positionMs: Int
         let expiresAt: ContinuousClock.Instant
     }
@@ -4656,9 +4655,7 @@ final class PlayerController: ObservableObject {
         isChangingStream = false
         if case .normal = intent, !surfaceHasPresented, isVOD, sessionId != nil,
            startMs > 0, seekAfterAttach != nil, wantsPlayback, decision.source?.videoCodec != nil {
-            observeStartupSurface(
-                item: item, generation: generation, positionMs: startMs
-            )
+            observeStartupSurface(item: item, positionMs: startMs)
         }
         updateNowPlaying()
         // The status observer holds its fire while `isChangingStream` is up,
@@ -6752,10 +6749,10 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    private func observeStartupSurface(item: AVPlayerItem, generation: Int, positionMs: Int) {
+    private func observeStartupSurface(item: AVPlayerItem, positionMs: Int) {
         retireStartupSurfaceObservation()
         startupSurfaceDestination = StartupSurfaceDestination(
-            item: ObjectIdentifier(item), generation: generation, action: viewerActionEpoch,
+            item: ObjectIdentifier(item), attempt: snapshotAttempt(),
             positionMs: positionMs, expiresAt: ContinuousClock.now + .seconds(2)
         )
         let target = StartupSurfaceDisplayTarget()
@@ -6778,8 +6775,8 @@ final class PlayerController: ObservableObject {
               ContinuousClock.now < destination.expiresAt,
               let item = player.currentItem,
               destination.item == ObjectIdentifier(item),
-              destination.generation == surface.attached, destination.generation == openGeneration,
-              destination.action == viewerActionEpoch,
+              destination.attempt.open == surface.attached,
+              attemptStillCurrent(destination.attempt, fence: .startupSurfaceFrame),
               started, wantsPlayback, !surfaceHasPresented, !isChangingStream, !isPlaybackBlocked,
               seekState.pendingMs == nil, seekPresentationTask == nil, resumeAttempt == nil,
               !player.isExternalPlaybackActive, !pictureInPictureIsActive,
@@ -7394,7 +7391,7 @@ final class PlayerController: ObservableObject {
               !establishedHDRRetryAttempted,
               deliveredRange?.lowercased() == "dolby_vision",
               decisionCaps?.display.dolbyVision == true,
-              surface.attached == openGeneration,
+              let attached = surface.attached, !isSuperseded(attached),
               let display = localDisplaySwitchState(), display.switching else { return nil }
         return display.manager
     }
@@ -7407,7 +7404,7 @@ final class PlayerController: ObservableObject {
     ) async -> Bool {
         noteSurfaceLogOnly("display_match_switch")
         while ContinuousClock.now < deadline {
-            guard !Task.isCancelled, attemptStillCurrent(attempt, fence: .itemFailureLadder),
+            guard !Task.isCancelled, attemptStillCurrent(attempt, fence: .displaySwitchObservation),
                   player.currentItem === item, sessionId == session, !isChangingStream else { return true }
             guard wantsPlayback, resumeAttempt == nil,
                   !establishedHDRRetryAttempted,
@@ -7417,7 +7414,7 @@ final class PlayerController: ObservableObject {
                 // Attaching the replacement retires the failed item's observer
                 // and cancels its task. The replacement owns its own seek.
                 return await Task { @MainActor in
-                    guard !Task.isCancelled, attemptStillCurrent(attempt, fence: .itemFailureLadder),
+                    guard !Task.isCancelled, attemptStillCurrent(attempt, fence: .displaySwitchRetry),
                           player.currentItem === item, sessionId == session, !isChangingStream else { return true }
                     guard ContinuousClock.now < deadline, wantsPlayback, resumeAttempt == nil,
                           !establishedHDRRetryAttempted,
@@ -7565,7 +7562,7 @@ final class PlayerController: ObservableObject {
                 deadline: displayDeadline, position: Self.compatibilityRetryPositionMs(lastObservedMs: currentMs)
             ) { return }
             guard !Task.isCancelled, player.currentItem === item, sessionId == displaySession,
-                  attemptStillCurrent(failureAttempt, fence: .itemFailureLadder),
+                  attemptStillCurrent(failureAttempt, fence: .displaySwitchFallback),
                   !isChangingStream else { return }
         }
         #endif
