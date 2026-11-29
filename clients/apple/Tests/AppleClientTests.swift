@@ -8597,6 +8597,19 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(result.sent["max_nits"] as? Int, 600)
     }
 
+    #if os(tvOS)
+    func testDisplaySwitchFailureRecognizesTheExternalDisplayErrorInTheChain() {
+        let code = AVError.Code.noCompatibleAlternatesForExternalDisplay.rawValue
+        let underlying = NSError(domain: AVFoundationErrorDomain, code: code)
+        let wrapped = NSError(domain: NSURLErrorDomain, code: -1008, userInfo: [NSUnderlyingErrorKey: underlying])
+        XCTAssertTrue(PlayerController.isExternalDisplayFailure(wrapped))
+        XCTAssertFalse(PlayerController.isExternalDisplayFailure(NSError(domain: NSURLErrorDomain, code: code)))
+        XCTAssertFalse(PlayerController.isExternalDisplayFailure(
+            NSError(domain: AVFoundationErrorDomain, code: AVError.Code.decodeFailed.rawValue)
+        ))
+    }
+    #endif
+
     @MainActor
     func testRetryBeforeFirstDecisionKeepsTheCapabilitiesCapturedAtPlay() async throws {
         let suite = "tv.plurx.tests.\(UUID().uuidString)"
