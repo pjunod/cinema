@@ -7603,7 +7603,9 @@ impl CopyHeadRefusal {
             | Self::BitDepth { scan: None, .. }
             | Self::DolbyVisionProfileMissing => ScanFactMissing,
             Self::NotACopy | Self::ClientDecoder { .. } | Self::ClientSampleEntry { .. } => Client,
-            Self::DolbyVisionConfig { .. } | Self::Transfer { .. } => CopyRecipe,
+            Self::DolbyVisionConfig { .. }
+            | Self::Transfer { .. }
+            | Self::DolbyVisionSampleEntry { .. } => CopyRecipe,
             Self::HeadUnreadable(_)
             | Self::CodecProfileUnknown { .. }
             | Self::EmptyRaster { .. }
@@ -7614,8 +7616,7 @@ impl CopyHeadRefusal {
             | Self::BitDepth { .. }
             | Self::ChromaFormat { .. }
             | Self::DeliveredRangeUnknown { .. }
-            | Self::SampleEntryUnreadable { .. }
-            | Self::DolbyVisionSampleEntry { .. } => SourceDeclaration,
+            | Self::SampleEntryUnreadable { .. } => SourceDeclaration,
         }
     }
 }
@@ -7691,112 +7692,25 @@ impl std::fmt::Display for CopyHeadRefusal {
     }
 }
 
-/// The copy-head conditions every copy start checks, the shared Source start
-/// and local rolling copy alike: the head's codec and raster agree with the
-/// scan row its playback was planned from, and a Dolby Vision sample entry
-/// rides only on a Dolby Vision delivery. These cannot refuse bytes that
-/// play: ffmpeg's stream copy writes the scanned codec, width and height into
-/// the sample entry, which W1 measured equal under conformance cropping,
-/// anamorphic SAR, interlacing and a rotation matrix. The profile is not
-/// compared here, because ffprobe names some playable profiles outside the
-/// table ("High 10 Intra" for profile_idc 110, "Rext").
+/// Checks only declared decoder configuration/raster/color. Missing facts do
+/// not acquire an optimistic source or decoder qualification. Each condition
+/// refuses with its own [`CopyHeadRefusal`], in a fixed order that the
+/// refusal class depends on (pinned by `copy_head_refusal_order_is_pinned`).
 ///
-/// Returns the head's named codec and profile, or `None` when its profile is
-/// outside the table a copy is checked for; the codec comparison is then
-/// skipped, and the shared start refuses the head on its own
-/// (see [`validate_prepared_copy_head`]).
-///
-/// A refusal of class [`CopyHeadRefusalClass::ScanFactMissing`] means the scan
-/// row lacks the fact; a local start, which never required it, ignores it.
-pub(crate) fn copy_head_agrees_with_scan(
-    file: &MediaFile,
-    preserve_dolby_vision: bool,
-    facts: &plurx_core::fmp4::CopyVideoSampleEntryFacts,
-) -> Result<Option<(&'static str, &'static str)>, CopyHeadRefusal> {
-    use plurx_core::{fmp4::VideoCodec, playback::PlaybackMethod, transcode::OutputGrade};
-    let named = match (facts.codec, facts.profile_idc) {
-        (VideoCodec::H264, 66) => Some(("h264", "baseline")),
-        (VideoCodec::H264, 77) => Some(("h264", "main")),
-        (VideoCodec::H264, 88) => Some(("h264", "extended")),
-        (VideoCodec::H264, 100) => Some(("h264", "high")),
-        (VideoCodec::H264, 110) => Some(("h264", "high10")),
-        (VideoCodec::Hevc, 1) => Some(("hevc", "main")),
-        (VideoCodec::Hevc, 2) => Some(("hevc", "main10")),
-        _ => None,
-    };
-    if facts.width == 0 || facts.height == 0 {
-        return Err(CopyHeadRefusal::EmptyRaster {
-            width: facts.width,
-            height: facts.height,
-        });
-    }
-    if let Some((codec, _)) = named {
-        if file.video_codec.as_deref() != Some(codec) {
-            return Err(CopyHeadRefusal::Codec {
-                head: codec,
-                scan: file.video_codec.clone(),
-            });
-        }
-    }
-    // A copy delivers the source's own pictures, and the Start reports the
-    // scanned source height as its output, so the geometry checked here is
-    // the source's. The plan's resolved height is a rung (an explicit ask
-    // snapped, or Auto under this node's transcode ceiling, which a Dolby
-    // Vision reshape keeps below 2160) that a processed upgrade encodes to;
-    // it never names a copy's geometry and is not an input here.
-    if file.width != Some(i64::from(facts.width)) {
-        return Err(CopyHeadRefusal::Width {
-            head: facts.width,
-            scan: file.width,
-        });
-    }
-    if file.height != Some(i64::from(facts.height)) {
-        return Err(CopyHeadRefusal::Height {
-            head: facts.height,
-            scan: file.height,
-        });
-    }
-    if facts.codec == VideoCodec::Hevc {
-        let tag = std::str::from_utf8(&facts.sample_entry).map_err(|_| {
-            CopyHeadRefusal::SampleEntryUnreadable {
-                head: facts.sample_entry,
-            }
-        })?;
-        // Only a Dolby Vision delivery may carry a Dolby Vision sample entry;
-        // both paths choose the tag with `hevc_copy_tag_for_source`.
-        let dolby_vision_delivery = plurx_core::playback::delivered_dynamic_range(
-            file,
-            PlaybackMethod::Remux,
-            preserve_dolby_vision,
-            OutputGrade::Sdr,
-        ) == "dolby_vision";
-        if matches!(tag, "dvh1" | "dvhe") && !dolby_vision_delivery {
-            return Err(CopyHeadRefusal::DolbyVisionSampleEntry {
-                head: tag.to_owned(),
-            });
-        }
-    }
-    Ok(named)
-}
-
-/// The shared Source start's copy-head check: the common conditions of
-/// [`copy_head_agrees_with_scan`], then the ones only this start applies.
-/// Missing facts do not acquire an optimistic source or decoder
-/// qualification. Each condition refuses with its own [`CopyHeadRefusal`].
-///
-/// Shared-only, each a named exception that local rolling copy does not
-/// check, because local would then refuse copies that play today:
-/// - `codec_profile_unknown`: local copies HEVC RExt and H.264 High 4:2:2.
-/// - `profile`: ffprobe names a playable H.264 profile_idc 110 file "High 10
-///   Intra", which this table names "high10".
-/// - `bit_depth`: compares the `hvcC` header byte, not the SPS; it moves
-///   once W3's `hvcC` repair covers every copy init.
-/// - `chroma_format`: local copies 4:2:2 and 4:4:4 that some clients decode.
-/// - `dolby_vision_config`, `dolby_vision_profile_missing`,
-///   `delivered_range_unknown`, `transfer`: local plays a head without a
-///   `colr` box (colour in the SPS) or a preserve that lost its record.
-/// - `client_decoder`, `client_sample_entry`: local trusts the client's own
-///   copy request; their eventual home is planning, for both paths.
+/// Only the shared Source start runs this, and every condition is
+/// shared-specific (W1 Task 2). A head that disagrees with the scan is a fact
+/// about the file here only because the start holds a fence on the scanned
+/// object (`growing.object_version`), and these checks protect what only the
+/// shared path does: its Start response declares the scanned facts to another
+/// server. Local rolling copy has no such identity check, and a file replaced
+/// before its rescan, a Matroska `PixelCrop` on a newer ffmpeg, or a row from
+/// an older ffprobe plays there today; a refusal would end it as a terminal
+/// `producer_ended`. Several conditions also refuse heads local plays
+/// knowingly: profiles ffprobe names outside this table ("High 10 Intra",
+/// "Rext"), 4:2:2 and 4:4:4 chroma, a head with no `colr` box. `bit_depth`
+/// compares the `hvcC` header byte, not the SPS, until W3's repair covers
+/// every copy init. The two client-capability checks belong in planning, for
+/// both paths (follow-up).
 ///
 /// A Dolby Vision delivery (a preserve, or the Profile 7 → 8.1 conversion,
 /// which also preserves) is checked against the client's Dolby Vision claim
@@ -7814,15 +7728,41 @@ fn validate_prepared_copy_head(
     facts: &plurx_core::fmp4::CopyVideoSampleEntryFacts,
 ) -> Result<(), CopyHeadRefusal> {
     use plurx_core::{
+        fmp4::VideoCodec,
         playback::{PlaybackMethod, Transfer},
         transcode::OutputGrade,
     };
-    let (codec, profile) = copy_head_agrees_with_scan(file, preserve_dolby_vision, facts)?.ok_or(
-        CopyHeadRefusal::CodecProfileUnknown {
-            codec: facts.codec,
-            profile_idc: facts.profile_idc,
-        },
-    )?;
+    let (codec, profile) = match (facts.codec, facts.profile_idc) {
+        (VideoCodec::H264, 66) => ("h264", "baseline"),
+        (VideoCodec::H264, 77) => ("h264", "main"),
+        (VideoCodec::H264, 88) => ("h264", "extended"),
+        (VideoCodec::H264, 100) => ("h264", "high"),
+        (VideoCodec::H264, 110) => ("h264", "high10"),
+        (VideoCodec::Hevc, 1) => ("hevc", "main"),
+        (VideoCodec::Hevc, 2) => ("hevc", "main10"),
+        (codec, profile_idc) => {
+            return Err(CopyHeadRefusal::CodecProfileUnknown { codec, profile_idc })
+        }
+    };
+    if facts.width == 0 || facts.height == 0 {
+        return Err(CopyHeadRefusal::EmptyRaster {
+            width: facts.width,
+            height: facts.height,
+        });
+    }
+    // The scan names these codecs either way; the rest of the copy path
+    // accepts both (`copy_video_args`, `copyseg::supports`).
+    let scanned_codec = match file.video_codec.as_deref() {
+        Some("h265") => Some("hevc"),
+        Some("avc") => Some("h264"),
+        other => other,
+    };
+    if scanned_codec != Some(codec) {
+        return Err(CopyHeadRefusal::Codec {
+            head: codec,
+            scan: file.video_codec.clone(),
+        });
+    }
     let normalized_profile = file.video_profile.as_deref().map(|profile| {
         profile
             .chars()
@@ -7840,6 +7780,24 @@ fn validate_prepared_copy_head(
         return Err(CopyHeadRefusal::Profile {
             head: profile,
             scan: file.video_profile.clone(),
+        });
+    }
+    // A copy delivers the source's own pictures, and the Start reports the
+    // scanned source height as its output, so the geometry checked here is
+    // the source's. The plan's resolved height is a rung (an explicit ask
+    // snapped, or Auto under this node's transcode ceiling, which a Dolby
+    // Vision reshape keeps below 2160) that a processed upgrade encodes to;
+    // it never names a copy's geometry and is not an input here.
+    if file.width != Some(i64::from(facts.width)) {
+        return Err(CopyHeadRefusal::Width {
+            head: facts.width,
+            scan: file.width,
+        });
+    }
+    if file.height != Some(i64::from(facts.height)) {
+        return Err(CopyHeadRefusal::Height {
+            head: facts.height,
+            scan: file.height,
         });
     }
     if file.bit_depth != Some(i64::from(facts.bit_depth)) {
@@ -7940,21 +7898,29 @@ fn validate_prepared_copy_head(
         });
     }
     if codec == "hevc" {
-        // The common check refused an unreadable tag and a Dolby Vision entry
-        // on a delivery that is not Dolby Vision; a Dolby Vision entry here is
-        // admitted by the profile claim checked above.
-        let tag = std::str::from_utf8(&facts.sample_entry).unwrap_or_default();
-        if !matches!(tag, "dvh1" | "dvhe") {
-            if let Some(accepted) = caps
-                .hls_hevc_sample_entries
-                .as_ref()
-                .filter(|entries| !entries.iter().any(|entry| entry == tag))
-            {
-                return Err(CopyHeadRefusal::ClientSampleEntry {
+        let tag = std::str::from_utf8(&facts.sample_entry).map_err(|_| {
+            CopyHeadRefusal::SampleEntryUnreadable {
+                head: facts.sample_entry,
+            }
+        })?;
+        let dolby_vision_entry = matches!(tag, "dvh1" | "dvhe");
+        if dolby_vision_entry {
+            // Only a Dolby Vision delivery may carry a Dolby Vision sample
+            // entry, and the profile claim checked above is what admits it.
+            if dolby_vision_profile.is_none() {
+                return Err(CopyHeadRefusal::DolbyVisionSampleEntry {
                     head: tag.to_owned(),
-                    accepted: accepted.clone(),
                 });
             }
+        } else if let Some(accepted) = caps
+            .hls_hevc_sample_entries
+            .as_ref()
+            .filter(|entries| !entries.iter().any(|entry| entry == tag))
+        {
+            return Err(CopyHeadRefusal::ClientSampleEntry {
+                head: tag.to_owned(),
+                accepted: accepted.clone(),
+            });
         }
     }
     Ok(())
@@ -8354,53 +8320,53 @@ mod source_copy_head_tests {
             SourceWorkerError::CopyRecipeDisagrees("transfer")
         );
     }
-    /// The conditions local rolling copy shares with the shared start refuse
-    /// a head that disagrees with its scan, and never a profile outside the
-    /// table: local copies those, so only the shared start refuses them.
+    /// The order of the conditions decides the refusal class when a head
+    /// fails two: #2058's order is kept. An unknown profile is the file's
+    /// declaration even when the scan has no width, and a scan with no
+    /// profile asks for a rescan even when the width also disagrees.
     #[test]
-    fn the_common_copy_head_check_compares_with_the_scan_and_admits_any_profile() {
-        let good = facts();
+    fn copy_head_refusal_order_is_pinned() {
+        use crate::transcode::source_actor::SourceWorkerError;
+        let mut unknown_profile = facts();
+        unknown_profile.profile_idc = 122;
+        let mut no_width = file();
+        no_width.width = None;
+        let refusal =
+            validate_prepared_copy_head(&no_width, &caps(), (false, false), &unknown_profile)
+                .expect_err("an unknown profile is refused");
+        assert_eq!(refusal.condition(), "codec_profile_unknown");
         assert_eq!(
-            copy_head_agrees_with_scan(&file(), false, &good),
-            Ok(Some(("h264", "high")))
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::SourceDeclarationUnsupported("codec_profile_unknown")
         );
-        let mut wider = good.clone();
+        let mut unprofiled = file();
+        unprofiled.video_profile = None;
+        let mut wider = facts();
         wider.width = 1280;
+        let refusal = validate_prepared_copy_head(&unprofiled, &caps(), (false, false), &wider)
+            .expect_err("a scan with no profile cannot confirm the head");
+        assert_eq!(refusal.condition(), "profile");
         assert_eq!(
-            copy_head_agrees_with_scan(&file(), false, &wider).map_err(|r| r.condition()),
-            Err("width")
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::RescanRequired
         );
-        let mut high422 = good.clone();
-        high422.profile_idc = 122;
+    }
+    /// The scan names H.264 and HEVC either way, as the rest of the copy
+    /// path accepts (`copy_video_args`, `copyseg::supports`).
+    #[test]
+    fn copy_head_codec_accepts_the_scans_alias() {
+        let mut avc = file();
+        avc.video_codec = Some("avc".into());
         assert_eq!(
-            copy_head_agrees_with_scan(&file(), false, &high422),
-            Ok(None)
+            validate_prepared_copy_head(&avc, &caps(), (false, false), &facts()),
+            Ok(())
         );
+        let mut vp9 = file();
+        vp9.video_codec = Some("vp9".into());
         assert_eq!(
-            validate_prepared_copy_head(&file(), &caps(), (false, false), &high422)
+            validate_prepared_copy_head(&vp9, &caps(), (false, false), &facts())
                 .map_err(|r| r.condition()),
-            Err("codec_profile_unknown")
-        );
-        // The profile is the shared start's alone: a playable "High 10 Intra"
-        // scan disagrees with the table's name for profile_idc 110.
-        let mut intra = file();
-        intra.video_profile = Some("High 10 Intra".into());
-        let mut high10 = good.clone();
-        high10.profile_idc = 110;
-        assert_eq!(
-            copy_head_agrees_with_scan(&intra, false, &high10),
-            Ok(Some(("h264", "high10")))
-        );
-        let mut unheighted = file();
-        unheighted.height = None;
-        let refusal = copy_head_agrees_with_scan(&unheighted, false, &good)
-            .expect_err("a scan row with no height cannot confirm the head");
-        assert_eq!(refusal.class(), CopyHeadRefusalClass::ScanFactMissing);
-        let mut empty = good.clone();
-        empty.width = 0;
-        assert_eq!(
-            copy_head_agrees_with_scan(&file(), false, &empty).map_err(|r| r.condition()),
-            Err("empty_raster")
+            Err("codec")
         );
     }
     #[test]

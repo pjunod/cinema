@@ -351,6 +351,7 @@ impl TranscodeManager {
                 bodies: 0,
                 planned_session: None,
                 startup_failure_stage: None,
+                startup_failure_reason: None,
                 native: None,
                 presentation_probe: None,
                 direct_start: None,
