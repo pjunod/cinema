@@ -1,5 +1,6 @@
 """Only actual, applicable target-qualified passes can skip a Rust body."""
 from validation import mirror_guard
+import json
 import unittest
 from unittest.mock import patch
 
@@ -112,32 +113,39 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
     def test_historical_promotion_accepts_only_authenticated_android_retention(self):
         api = object()
-        candidate, prior, base = 'b' * 40, 'a' * 40, 'c' * 40
-        binding = {'schema': 1, 'pull_request': 2011, 'base_sha': base}
+        prior, old_base, current_base = 'a' * 40, 'b' * 40, 'c' * 40
+        binding = {'schema': 1, 'pull_request': 2011, 'base_sha': current_base,
+                   'head_ref': 'effort/subtitles'}
         inputs = {'retained_units_sha256': 'd' * 64, 'retained_units_attachment_id': '191',
                   'retained_units_attachment_uuid': '00000000-0000-0000-0000-000000000001',
-                  'promotion_base_sha': base}
-        android = {'version': 1, 'source_commit': prior, 'windows_waiver': None,
+                  'promotion_base_sha': old_base}
+        android = {'version': 1, 'source_commit': prior, 'base_sha': old_base,
+                   'repository': 13, 'pr': 2011, 'branch': 'effort/subtitles', 'windows_waiver': None,
                    'lanes': {'android_device': [], 'android_jvm': []}}
-        with patch.object(proof.retention, 'attachment_bytes', return_value=b'proof') as fetch, \
-             patch.object(proof.retention, 'verify_identity', return_value=(android, None, None, [1])) as verify, \
+        with patch.object(proof.subprocess, 'run') as git, \
+             patch.object(proof.retention, 'attachment_bytes', return_value=json.dumps(android).encode()) as fetch, \
+             patch.object(proof.retention, 'verify_attachment_attestation') as attest, \
              patch.object(proof.retention, 'validate') as validate:
-            proof.authenticate_native_inputs(api, inputs, binding, candidate, prior)
+            git.return_value.returncode = 0
+            proof.authenticate_native_inputs(api, inputs, binding, 13, prior)
+            self.assertEqual(git.call_args.args[0],
+                             ['git', 'merge-base', '--is-ancestor', old_base, current_base])
             fetch.assert_called_once_with(api, 2011, 191, inputs['retained_units_attachment_uuid'],
                                           inputs['retained_units_sha256'])
-            verify.assert_called_once_with(api, b'proof', inputs['retained_units_sha256'],
-                                           binding, candidate, 191, inputs['retained_units_attachment_uuid'])
+            attest.assert_called_once_with(api, 13, 2011, inputs['retained_units_sha256'],
+                                           191, inputs['retained_units_attachment_uuid'])
             validate.assert_called_once_with(android, prior)
             with self.assertRaises(receipts.ReceiptError):
                 proof.authenticate_native_inputs(api, dict(inputs, workspace_rust_evidence='other'),
-                                                 binding, candidate, prior)
-            for invalid in (dict(android, lanes={'rust': []}), dict(android, source_commit=candidate)):
-                verify.return_value = (invalid, None, None, [1])
+                                                 binding, 13, prior)
+            for invalid in (dict(android, lanes={'rust': []}), dict(android, base_sha=current_base),
+                            dict(android, source_commit=current_base)):
+                fetch.return_value = json.dumps(invalid).encode()
                 with self.assertRaises(receipts.ReceiptError):
-                    proof.authenticate_native_inputs(api, inputs, binding, candidate, prior)
-            verify.side_effect = receipts.ReceiptError('unattested proof')
+                    proof.authenticate_native_inputs(api, inputs, binding, 13, prior)
+            attest.side_effect = receipts.ReceiptError('unattested proof')
             with self.assertRaisesRegex(receipts.ReceiptError, 'unattested proof'):
-                proof.authenticate_native_inputs(api, inputs, binding, candidate, prior)
+                proof.authenticate_native_inputs(api, inputs, binding, 13, prior)
 
     def test_reviewed_historical_jobs_do_not_relax_current_admission(self):
         from pathlib import Path
