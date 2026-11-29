@@ -49,7 +49,11 @@ function translationAudioOrdinal(player){
   const ordinal=typeof selectedAudioIndex==="function"?selectedAudioIndex(player):track.index;
   return Number.isSafeInteger(ordinal)&&ordinal>=0&&ordinal===track.index?ordinal:null;
 }
-function translationAttachedAudioOrdinal(player){return Number.isSafeInteger(player?.mediaAttachment?.audioOrdinal)?player.mediaAttachment.audioOrdinal:translationAudioOrdinal(player);}
+function playbackCaptionAttachment(player){return player?.mediaAttachment||player?.retainedCaptionAttachment;}
+function translationAttachedAudioOrdinal(player){
+  const ordinal=playbackCaptionAttachment(player)?.audioOrdinal;
+  return Number.isSafeInteger(ordinal)?ordinal:translationAudioOrdinal(player);
+}
 function translationOwnsPlayer(state){
   if(PLAYER===state.player)return true;
   // Preparation has not committed a replacement attachment. The predecessor

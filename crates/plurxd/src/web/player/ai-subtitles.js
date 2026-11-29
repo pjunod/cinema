@@ -9,6 +9,9 @@ function aiCaptionPath(file,query={}){return playbackFileApiPath(playbackFileCon
 function aiCaptionOperationPath(id){return `/ai-subtitles/operations/${encodeURIComponent(id)}`;}
 function aiCaptionLocal(file){return !!file?.available&&!!file.video_codec&&playbackFileContextForFile(file).source_ref.kind==="local";}
 function aiCaptionActive(operation){return operation?.state==="queued"||operation?.state==="working";}
+function aiCaptionTerminalError(error){
+  return [401,403,404].includes(error.status)||(error.status===409&&error.code==="source_changed");
+}
 
 function aiCaptionPlayerFile(){
   const player=PLAYER;
@@ -43,7 +46,7 @@ function aiCaptionReadOptions(file,audio=null,target="en"){
 }
 
 function aiCaptionMenu(file){
-  if(!aiCaptionLocal(file)||!PLAYER?.mediaAttachment)return "";
+  if(!aiCaptionLocal(file)||!playbackCaptionAttachment(PLAYER))return "";
   const current=AI_CAPTION_PLAYBACK;
   if(current?.player===PLAYER){
     const alternatives=current.operation?.route==="text"
@@ -75,9 +78,10 @@ function aiCaptionOwnsSession(session){
   return AI_CAPTION_PLAYBACK===session&&AUTH_GENERATION===session.auth;
 }
 function aiCaptionPlaybackCurrent(session){
-  return aiCaptionOwnsSession(session)&&!session.rebinding&&
-    PLAYER===session.player&&PLAYER?.mediaAttachment===session.attachment&&
-    PLAYER.captionIntentSerial===session.serial&&document.getElementById("video")===session.video;
+  const player=session.player;
+  return aiCaptionOwnsSession(session)&&!session.rebinding&&translationOwnsPlayer(session)&&
+    playbackCaptionAttachment(player)===session.attachment&&player.captionIntentSerial===session.serial&&
+    document.getElementById("video")===session.video;
 }
 function aiCaptionPosition(session){
   return Math.max(0,Math.min(14399999,Math.floor(positionForPlaybackIntent(session.video,session.player)*1000)));
@@ -85,7 +89,7 @@ function aiCaptionPosition(session){
 function aiCaptionRelease(session,id){
   if(id&&session.auth===AUTH_GENERATION){
     const path=aiCaptionOperationPath(id);
-    void api(`${path}/viewer?playback_id=${encodeURIComponent(session.playbackId)}`,{method:"DELETE"}).catch(()=>{});
+    void api(`${path}/viewer?playback_id=${encodeURIComponent(session.playbackId)}`,{method:"DELETE",keepalive:session.releaseOnPageHide===true}).catch(()=>{});
   }
 }
 function aiCaptionCoverage(session,result){
@@ -102,10 +106,11 @@ function aiCaptionCoverage(session,result){
     bar.style.removeProperty("--ai-caption-start");
   }
 }
-function aiCaptionRetirePlayback(){
+function aiCaptionRetirePlayback(pageHide=false){
   const session=AI_CAPTION_PLAYBACK;
   if(!session)return;
   AI_CAPTION_PLAYBACK=null;
+  session.releaseOnPageHide=pageHide;
   clearTimeout(session.timer);
   session.controller.abort();
   session.video.removeEventListener("seeked",session.seek);
@@ -162,7 +167,7 @@ function aiCaptionAttachmentPositionReady(player,token){
 function aiCaptionAdoptMediaElement(player,video){
   const session=AI_CAPTION_PLAYBACK;
   if(!session||!aiCaptionOwnsSession(session)||PLAYER!==player||session.player!==player||
-     session.attachment!==player.mediaAttachment||session.serial!==player.captionIntentSerial||
+     session.attachment!==playbackCaptionAttachment(player)||session.serial!==player.captionIntentSerial||
      video===session.video||document.getElementById("video")!==video)return;
   aiCaptionInvalidateWindow(session);
   aiCaptionBindVideo(session,video);
@@ -179,13 +184,28 @@ function aiCaptionStopPlayback(){
 
 async function aiCaptionStartPlayback(route="auto",spokenLanguage=null){
   const player=PLAYER,file=aiCaptionPlayerFile();
-  if(!player?.mediaAttachment||!aiCaptionLocal(file)||player.pendingMediaChange)return;
+  const attachment=playbackCaptionAttachment(player);
+  if(!attachment||!aiCaptionLocal(file)||player.pendingMediaChange||typeof play==="function"&&play.pendingIntent)return;
   closeMenu();
-  const auth=AUTH_GENERATION,attachment=player.mediaAttachment;
+  const auth=AUTH_GENERATION,removingBurn=player.burnedSub!=null;
   const deselect=setSub(-1),serial=player.captionIntentSerial;
+  if(removingBurn){
+    // Off starts a full open for new frames. Only its successful attachment
+    // may start the request. A refused or superseded open drops the callback.
+    const open=play.pendingIntent;
+    if(open?.predecessor===player)open.afterSubtitleBurnRemoval=next=>{
+      if(next.mediaAttachment&&next.burnedSub==null&&next.curSub===-1)
+        void aiCaptionStartOnAttachment(next,file,next.mediaAttachment,next.captionIntentSerial,auth,route,spokenLanguage);
+    };
+    await deselect;
+    return;
+  }
   await deselect;
+  return aiCaptionStartOnAttachment(player,file,attachment,serial,auth,route,spokenLanguage);
+}
+async function aiCaptionStartOnAttachment(player,file,attachment,serial,auth,route,spokenLanguage){
   const video=document.getElementById("video");
-  if(!video||PLAYER!==player||player.mediaAttachment!==attachment||player.captionIntentSerial!==serial||AUTH_GENERATION!==auth)return;
+  if(!video||PLAYER!==player||playbackCaptionAttachment(player)!==attachment||player.captionIntentSerial!==serial||AUTH_GENERATION!==auth)return;
   const session={
     player,video,attachment,auth,file,serial,
     audioIndex:translationAttachedAudioOrdinal(player),
@@ -212,11 +232,11 @@ async function aiCaptionStartPlayback(route="auto",spokenLanguage=null){
     // The start may have committed if the viewer switches tracks during the
     // request. Keep its receipt long enough to release that viewer.
     const operation=await api(aiCaptionPath(file),{method:"POST",body});
-    if(!aiCaptionOwnsSession(session)){aiCaptionRelease(session,operation.id);return;}
+    if(!aiCaptionOwnsSession(session)){if(operation.route!=="download")aiCaptionRelease(session,operation.id);return;}
     session.operation=operation;
     void aiCaptionPoll(session);
   }catch(error){
-    if(aiCaptionPlaybackCurrent(session)){aiCaptionRetirePlayback();toast(error.message);}
+    if(aiCaptionOwnsSession(session)){aiCaptionRetirePlayback();toast(error.message);}
   }
 }
 
@@ -284,13 +304,13 @@ async function aiCaptionPollWindow(session){
   clearTimeout(session.timer);
   const windowId=++session.window;
   const current=()=>aiCaptionPlaybackCurrent(session)&&windowId===session.window;
+  // A handoff writes the active player's selection and fetches its sidecar.
+  // Keep reading and renewing the displayed decoder while an open is pending.
+  const canSelect=()=>current()&&PLAYER===session.player&&!(typeof play==="function"&&play.pendingIntent);
   const pos=aiCaptionPosition(session),path=aiCaptionOperationPath(session.operation.id);
+  const download=session.operation.route==="download";
   try{
-    if(session.operation.state==="complete"&&session.operation.route==="download"){
-      if(await aiCaptionUseStored(session,session.operation,current))return;
-      throw Error("The downloaded subtitle is unavailable.");
-    }
-    if(Date.now()>=session.heartbeat&&(aiCaptionActive(session.operation)||session.operation.state==="complete")){
+    if(!download&&Date.now()>=session.heartbeat&&(aiCaptionActive(session.operation)||session.operation.state==="complete")){
       const operation=await api(path+"/viewer",{method:"PUT",signal:session.controller.signal,body:{
         playback_id:session.playbackId,position_ms:pos,
         playback_rate:Math.max(0.25,Math.min(4,session.video.playbackRate||1))
@@ -300,26 +320,26 @@ async function aiCaptionPollWindow(session){
       session.heartbeat=Date.now()+10000;
     }
     const query=new URLSearchParams({from_ms:String(Math.max(0,pos-10000)),to_ms:String(Math.min(14400000,pos+35000))});
-    const result=await api(path+`/cues?${query}`,{signal:session.controller.signal});
+    const result=await api(download?path:path+`/cues?${query}`,{signal:session.controller.signal});
     if(!current())return;
     if(result.state==="failed"||result.state==="stopped"){
       aiCaptionRetirePlayback();
       toast(result.state==="failed"?"AI subtitles could not finish.":"AI subtitles stopped.");
       return;
     }
-    const saved=result.state==="complete"&&result.track_id;
-    if(!saved||result.cues?.length){
+    const saved=result.state==="complete"&&(result.track_id||download&&result.track_index!=null);
+    if(!download&&(!saved||result.cues?.length)){
       session.status=result.ready_to_ms>pos?"Working":"Preparing…";
       aiCaptionCoverage(session,result);
       aiCaptionPaint(session,result.cues);
     }
-    if(saved){
-      if(await aiCaptionUseStored(session,result,current))return;
+    if(saved&&canSelect()){
+      if(await aiCaptionUseStored(session,result,canSelect))return;
       if(current())session.status="Reconnecting…";
     }
   }catch(error){
     if(!current())return;
-    if(error.status===401||error.status===403||(error.status===409&&error.code==="source_changed")){
+    if(aiCaptionTerminalError(error)){
       aiCaptionRetirePlayback();
       return;
     }
@@ -339,7 +359,13 @@ async function aiCaptionUseStored(session,result,current){
       : result.route==="download"&&track.index===result.track_index&&!track.downloaded_subtitle_id);
     if(!track)return null;
     const response=await fetch(subUrl(track.index,track),{signal});
-    if(!response.ok||signal.aborted||!current())return null;
+    if(signal.aborted||!current())return null;
+    if(!response.ok){
+      // A live producer can still serve cues while its new sidecar propagates.
+      if(response.status===401||response.status===403||response.status===404&&result.route==="download")
+        throw Object.assign(Error("The saved subtitle is unavailable."),{status:response.status});
+      return null;
+    }
     return {decision,track,text:await response.text()};
   };
   // The live viewer has a 15-second lease and heartbeats every 10 seconds.
@@ -360,7 +386,10 @@ async function aiCaptionUseStored(session,result,current){
   const {decision,track,text}=acquired;
   if(!/^\uFEFF?WEBVTT(?:[ \t][^\r\n]*)?(?:\r?\n|$)/.test(text))return false;
   const off=player.offset||0;
-  if(!renderPlaybackVtt(video,text,off))return false;
+  // The server applied the track's saved timing to this VTT. The viewer's
+  // live adjustment belongs to this playback and adds to that same timeline.
+  const delayMs=result.track_id?(session.delayMs||0):0;
+  if(!renderPlaybackVtt(video,text,off-delayMs/1000))return false;
   // The current element has accepted the whole saved track, including valid
   // empty WebVTT. Only now retire the live track and its viewer receipt.
   player.subs=decision.subtitles;
@@ -368,6 +397,9 @@ async function aiCaptionUseStored(session,result,current){
   player._subOff=off;
   translationSelectSource(player,track.index);
   rememberPlaybackSelection("subtitle",track.index);
+  if(delayMs){
+    player.preplay.subtitleTiming={auth:session.auth,fileId:session.file.id,trackId:result.track_id,delayMs};
+  }
   aiCaptionRetirePlayback();
   notifyPlaybackControl();
   return true;
@@ -479,14 +511,23 @@ function aiCaptionBindItem(node,file,preplay=null){
   const poll=async()=>{
     if(itemState.polling||!ownsFile()||!aiCaptionActive(itemState.operation))return;
     itemState.polling=true;
+    const id=itemState.operation.id;
     try{
-      const id=itemState.operation.id;
       const operation=await api(aiCaptionOperationPath(id));
       if(!ownsFile()||itemState.operation.id!==id||operation.id!==id)return;
       itemState.operation=operation;
       show();
       if(operation.state==="complete")await refreshTracks();
-    }catch(error){if(current())status.textContent=error.message;}
+    }catch(error){
+      if(ownsFile()&&itemState.operation?.id===id){
+        if(aiCaptionTerminalError(error)){
+          itemState.operation=null;
+          AI_CAPTION_OPTIONS.delete(file);
+          show();
+        }
+        if(current())status.textContent=error.message;
+      }
+    }
     finally{
       if(aiCaptionActive(itemState.operation)){
         setTimeout(()=>{itemState.polling=false;void itemState.poll();},4000);

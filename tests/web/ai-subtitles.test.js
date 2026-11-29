@@ -120,6 +120,8 @@ test("quality reopen resolves a saved subtitle against its own decision after an
     vm.runInContext(source(name), c);
   }
   c.rememberPlaybackSelection("subtitle", 3);
+  const timing = { auth: 1, fileId: 3, trackId: id, delayMs: 500 };
+  player.preplay.subtitleTiming = timing;
   c.rememberPlaybackSelection("audio", 7);
   const reopen = async () => {
     const attempt = { fileId: 3, selection: c.playbackSelection(player, 3),
@@ -131,12 +133,14 @@ test("quality reopen resolves a saved subtitle against its own decision after an
   const moved = await reopen();
   assert.equal(moved.applied.textSub, 4);
   assert.equal(moved.preplay.subtitleTrackId, id);
+  assert.equal(moved.preplay.subtitleTiming, timing);
   assert.equal(moved.preplay.audio, 7);
   assert.equal(c.nativeHlsSubtitleOrdinal({ ...player, preplay: moved.preplay, subs: catalog }, 4), -1);
   catalog = [catalog[1], embedded];
   const gone = await reopen();
   assert.equal(gone.applied.subtitle, -1);
   assert.equal(gone.preplay.subtitleTrackId, undefined);
+  assert.equal(gone.preplay.subtitleTiming, undefined);
   c.rememberPlaybackSelection("subtitle", 0);
   assert.equal((await reopen()).applied.textSub, 0);
   c.rememberPlaybackSelection("subtitle", -1);
@@ -254,4 +258,30 @@ test("item AI description and start use the file's selected audio", async () => 
   await handlers.open();
   handlers.start();
   assert.deepEqual(calls, [["GET", 2], ["POST", 2]]);
+});
+
+test("an expired item operation frees the control for another explicit request", async () => {
+  const file = { id: 3 }, status = { isConnected: true };
+  const mount = { isConnected: true, querySelectorAll: () => [],
+    querySelector: selector => selector === "[data-ai-caption-status]" ? status : null };
+  const state = { operation: { id: "expired", state: "working" } };
+  const options = new WeakMap([[file, {}]]);
+  const c = vm.createContext({
+    AUTH_GENERATION: 1, WATCH: {}, watchCurrentFile: () => file,
+    AI_CAPTION_ITEM: new WeakMap([[file, state]]), AI_CAPTION_OPTIONS: options,
+    aiCaptionLocal: () => true, aiCaptionOperationPath: id => id,
+    api: async id => {
+      assert.equal(id, "expired");
+      throw Object.assign(Error("Operation expired"), { status: 404 });
+    },
+    setTimeout: () => assert.fail("an expired operation must not retry"),
+  });
+  for (const name of ["aiCaptionActive", "aiCaptionTerminalError", "aiCaptionBindItem"])
+    vm.runInContext(source(name), c);
+  c.aiCaptionBindItem({ querySelector: () => mount }, file);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.operation, null);
+  assert.equal(state.polling, false);
+  assert.equal(options.has(file), false);
+  assert.equal(status.textContent, "Operation expired");
 });

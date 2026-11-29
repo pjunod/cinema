@@ -159,7 +159,7 @@ function captionHarness() {
   Object.assign(c, { AbortController, URLSearchParams, AUTH_GENERATION: 1,
     wirePlayerMedia() {}, armHitchDetector() {}, setupAirplay() {}, probeDecode() {},
     clearInterval() {}, setInterval() {}, pbTick() {}, pbSyncPlayIcon() {}, pbSyncSubIcon() {},
-    closeMenu() {}, toast() {}, translationAttachedAudioOrdinal: () => 0, translationLiteral: String,
+    closeMenu() {}, toast() {}, translationLiteral: String,
     tok: value => value, subLabelFor: () => "English" });
   vm.runInContext(fs.readFileSync(path.join(root, "core/file-context.js"), "utf8"), c);
   vm.runInContext(fs.readFileSync(path.join(root, "player/ai-subtitles.js"), "utf8"), c);
@@ -167,17 +167,130 @@ function captionHarness() {
     ["player/prepared-switch-measurement.js", ["adoptPlaybackMediaElement"]],
     ["player/audio-sync.js", ["subUrl", "clearSubs", "attachPlaybackSubtitle", "renderPlaybackVtt",
       "vttTime", "vttParse", "rememberPlaybackSelection"]],
-    ["player/subtitle-translation.js", ["translationSelectSource"]],
+    ["player/subtitle-translation.js", ["translationSelectSource", "translationAudioOrdinal",
+      "playbackCaptionAttachment", "translationAttachedAudioOrdinal", "translationOwnsPlayer"]],
+    ["player/session.js", ["selectedAudioIndex"]],
     ["player/directed-change.js", ["nativeHlsSubtitleOrdinal"]],
     ["player/transport.js", ["positionForPlaybackIntent"]],
   ]) for (const name of names) vm.runInContext(source(file, name), c);
   let ordinal = 0;
   Object.assign(c, { aiCaptionPlayerFile: () => ({ id: h.p.fileId }), aiCaptionLocal: () => true,
     aiCaptionPath: () => "/start", translationUuid: () => String(++ordinal),
-    setSub: async index => { h.p.curSub = index; h.p.captionIntentSerial++; } });
+    setSub: async index => { c.PLAYER.curSub = index; c.translationSelectSource(c.PLAYER, index); } });
   h.p.captionIntentSerial = 0;
+  h.p.curAudio = 0;
+  h.p.audio = [{ index: 0 }];
+  h.p.mediaAttachment.audioOrdinal = 0;
   return h;
 }
+
+function enableCaptionReplacement(h) {
+  const c = h.context;
+  const getElement = c.document.getElementById;
+  c.document.getElementById = id => id === "modal" ? { classList: { contains: () => true } } : getElement(id);
+  Object.assign(c, {
+    play() {}, WATCH_CLOSE_PROMISE: null, PENDING_LIBRARY_CHANNEL_PLAYBACK: null,
+    PLAY_OPEN_GATE: { begin: () => ({}), current: () => true },
+    cancelNextEpisodePreparation() {}, beginPlaybackPreparation: () => ({ finish() {} }),
+    samePlaybackFile: (p, id) => p?.fileId === id, playbackSelection: p => p.preplay,
+    rememberPlaybackTransportIntent() {}, showSessionOpenFailure: () => true,
+  });
+  vm.runInContext(source("player/decode-tiers.js", "beginPlayAttempt"), c);
+}
+
+test("refusing a replacement open preserves incumbent cue reads and heartbeats until actual source teardown", async () => {
+  const h = captionHarness(), c = h.context, renewals = [], releases = [];
+  const operation = { id: "live", route: "audio", state: "working" }, read = deferred();
+  let reads = 0;
+  enableCaptionReplacement(h);
+  c.Date = { now: c.performance.now };
+  c.api = async (_path, { method, body } = {}) => {
+    if (method === "POST") return operation;
+    if (method === "PUT") { renewals.push([c.Date.now(), body]); return operation; }
+    if (method === "DELETE") { releases.push(body); return; }
+    if (++reads === 1) await read.promise;
+    return { ...operation, cues: [{ start_ms: 2256000, end_ms: 2319000, text: String(reads) }] };
+  };
+  await c.aiCaptionStartPlayback(); await flush();
+  const replacement = c.beginPlayAttempt(9, "Next", 0, 120000, {});
+  assert.equal(h.p.mediaAttachment, null, "the old command owner is fenced");
+  c.PLAYER = { fileId: 9, mediaPredecessor: h.p };
+  read.resolve(); await flush();
+  assert.equal(h.incumbent._aiCaptionTrack.cues[0].text, "1");
+  for (let tick = 0; tick < 5; tick++) await h.advance(2500);
+  replacement.failPreparation(Error("refused"), {});
+  assert.equal(c.PLAYER, h.p);
+  for (let tick = 0; tick < 5; tick++) await h.advance(2500);
+  assert.equal(reads, 11);
+  assert.equal(h.incumbent._aiCaptionTrack.cues[0].text, "11");
+  assert.deepEqual(renewals.map(([when]) => when), [100000, 110000, 120000]);
+  assert.equal(new Set(renewals.map(([, body]) => body.playback_id)).size, 1);
+  assert.equal(releases.length, 0);
+  Object.assign(c, { cancelHlsStartup() {}, pausePlaybackInternally() {} });
+  vm.runInContext(source("player/decode-margin.js", "resetMediaSource"), c);
+  c.resetMediaSource(h.incumbent);
+  await h.advance(15000);
+  assert.equal(reads, 11);
+  assert.equal(renewals.length, 3);
+});
+
+test("a completed predecessor cannot select its saved track on the next playback", async () => {
+  const h = captionHarness(), c = h.context, body = deferred(), releases = [];
+  const operation = { id: "old", route: "audio", state: "working" };
+  enableCaptionReplacement(h);
+  const saved = "a".repeat(64);
+  c.api = async (path, { method } = {}) => {
+    if (method === "POST" || method === "PUT") return operation;
+    if (method === "DELETE") { releases.push(path); return; }
+    return { ...operation, state: "complete", track_id: saved, cues: [] };
+  };
+  c.askDecision = async () => ({ subtitles: [{ downloaded_subtitle_id: saved, index: 3 }] });
+  c.fetch = async () => ({ ok: true, text: () => body.promise });
+  await c.aiCaptionStartPlayback(); await flush();
+  c.beginPlayAttempt(9, "Next", 0, 120000, {});
+  c.PLAYER = { fileId: 9, mediaPredecessor: h.p };
+  body.resolve("WEBVTT\n"); await flush();
+  assert.equal(h.incumbent._vsubs, undefined);
+  assert.equal(c.PLAYER.preplay, undefined);
+  c.aiCaptionAttachmentWillChange(c.PLAYER);
+  c.PLAYER.mediaAttachment = {};
+  await h.advance(15000);
+  assert.equal(releases.length, 1);
+  assert.equal(vm.runInContext("AI_CAPTION_PLAYBACK", c), null);
+});
+
+test("the requested AI soundtrack changes only on a confirmed in-place HLS switch", async () => {
+  const h = captionHarness(), c = h.context, p = h.p, starts = [];
+  p.audio.push({ index: 4 });
+  const hls = p.hls;
+  p.requestedAudio = { index: 1, track: 2, hls };
+  c.langName = () => "French";
+  vm.runInContext(source("player/audio-sync.js", "splitAudioSwitched"), c);
+  c.splitAudioSwitched(p, hls, 1);
+  assert.equal(c.translationAttachedAudioOrdinal(p), 0);
+  c.splitAudioSwitched(p, hls, 2);
+  assert.equal(c.translationAttachedAudioOrdinal(p), 4);
+  c.api = async (_path, { method, body }) => {
+    assert.equal(method, "POST");
+    starts.push(body.audio_index);
+    throw Error("capacity");
+  };
+  await c.aiCaptionStartPlayback();
+  assert.deepEqual(starts, [4]);
+});
+
+test("refusing a pending AI start during a same-source rebind clears the selection", async () => {
+  const h = captionHarness(), c = h.context, start = deferred(), messages = [];
+  c.api = () => start.promise;
+  c.toast = message => messages.push(message);
+  const pending = c.aiCaptionStartPlayback(); await flush();
+  c.aiCaptionAttachmentWillChange(h.p);
+  assert.equal(vm.runInContext("AI_CAPTION_PLAYBACK.rebinding", c), true);
+  start.reject(Object.assign(Error("Capacity reached"), { status: 429 }));
+  await pending;
+  assert.equal(vm.runInContext("AI_CAPTION_PLAYBACK", c), null);
+  assert.deepEqual(messages, ["Capacity reached"]);
+});
 
 test("live AI cues follow prepared exposure and rollback with one viewer receipt", async () => {
   const h = captionHarness(), c = h.context, attachment = h.p.mediaAttachment;
@@ -308,6 +421,74 @@ test("AI completion retains live cues and the viewer until this element acquires
   assert.equal(releases, 1);
 });
 
+test("a live timing adjustment follows only its exact saved track across element swaps", async () => {
+  const h = captionHarness(), c = h.context, id = "a".repeat(64);
+  const operation = { id: "op", route: "audio", state: "working" };
+  const track = { index: 7, downloaded_subtitle_id: id, native: true };
+  const cue = { start_ms: 2256000, end_ms: 2319000, text: "Caption" };
+  let complete = false, releases = 0;
+  c.api = async (path, { method } = {}) => {
+    if (method === "POST" || method === "PUT") { assert.ok(!path.includes("/timing")); return operation; }
+    if (method === "DELETE") { releases++; return; }
+    return complete ? { state: "complete", track_id: id, cues: [cue] } : { state: "working", cues: [cue] };
+  };
+  c.askDecision = async () => ({ subtitles: [track] });
+  c.fetch = async () => ({ ok: true, text: async () => "WEBVTT\n\n00:37:36.000 --> 00:38:39.000\nCaption" });
+  await c.aiCaptionStartPlayback(); await flush();
+  c.aiCaptionShift(500);
+  assert.equal(h.incumbent._aiCaptionTrack.cues[0].startTime, 56.5);
+  complete = true;
+  await h.advance(2500);
+  assert.equal(releases, 1);
+  assert.equal(h.incumbent._vsubs.cues[0].startTime, 56.5);
+  h.expose(); await flush();
+  assert.equal(h.successor._vsubs.cues[0].startTime, 2256.5);
+  h.rollback(); await flush();
+  assert.equal(h.incumbent._vsubs.cues[0].startTime, 56.5);
+  c.AUTH_GENERATION++;
+  await c.attachPlaybackSubtitle(h.incumbent, h.p, 7);
+  assert.equal(h.incumbent._vsubs.cues[0].startTime, 56, "a new account has its own timing");
+  c.AUTH_GENERATION--;
+  h.p.subs = [{ ...track, downloaded_subtitle_id: "b".repeat(64) }];
+  c.rememberPlaybackSelection("subtitle", 7);
+  await c.attachPlaybackSubtitle(h.incumbent, h.p, 7);
+  assert.equal(h.incumbent._vsubs.cues[0].startTime, 56, "a different track at this ordinal has its own timing");
+});
+
+test("page hide sends one authenticated keepalive for the viewer, including a late start receipt", async () => {
+  for (const scenario of ["stop", "pagehide", "late", "new account"]) {
+    const h = captionHarness(), c = h.context, start = deferred(), requests = [];
+    Object.assign(c, {
+      API: "/api/v1", TOKEN: "test-viewer", WATCH_CLOSE_PROMISE: Promise.resolve(), beginPlaybackPreparation() {},
+      readAfterRequest: () => ({ index: "" }), forgetReadAfter() {}, observeDiagnosticRequest() {},
+      fetch: async (url, options) => { requests.push({ url, ...options }); return { ok: true, status: 204 }; },
+    });
+    for (const [file, name] of [["core/api.js", "startupRemainingHeaders"], ["core/api.js", "api"],
+      ["player/stats.js", "closePlayer"], ["player/transport.js", "closeVodForPageHide"]])
+      vm.runInContext(source(file, name), c);
+    const release = c.api, operation = { id: "caption-op", route: "audio", state: "working" };
+    let playbackId;
+    c.api = async (path, options = {}) => {
+      if (options.method === "POST") { playbackId = options.body.playback_id; return start.promise; }
+      if (options.method === "DELETE") return release(path, options);
+      return { ...operation, cues: [] };
+    };
+    const starting = c.aiCaptionStartPlayback(); await flush();
+    if (scenario === "stop" || scenario === "pagehide") { start.resolve(operation); await starting; }
+    if (scenario === "stop") c.aiCaptionStopPlayback(); else c.closeVodForPageHide();
+    if (scenario === "new account") c.AUTH_GENERATION++;
+    start.resolve(operation); await starting; await flush();
+    if (scenario === "new account") { assert.equal(requests.length, 0); continue; }
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    assert.equal(request.url, `/api/v1/ai-subtitles/operations/caption-op/viewer?playback_id=${playbackId}`);
+    assert.equal(request.method, "DELETE");
+    assert.equal(request.headers.authorization, "Bearer test-viewer");
+    assert.equal(request.body, null);
+    assert.equal(request.keepalive, scenario !== "stop");
+  }
+});
+
 test("a stalled saved response body expires while live cues and the viewer keep advancing", async () => {
   const h = captionHarness(), c = h.context, id = "a".repeat(64), reads = [], renewals = [];
   const operation = { id: "op", route: "audio", state: "complete" };
@@ -343,7 +524,8 @@ test("a stalled saved response body expires while live cues and the viewer keep 
   assert.equal(reads.at(-1).signal.aborted, true);
 });
 
-for (const route of ["viewer", "cues"]) test(`source_changed on ${route} retires the exact live viewer`, async () => {
+for (const route of ["viewer", "cues"]) for (const [status, code] of [[409, "source_changed"], [404, null]])
+test(`${code || status} on ${route} retires the exact live viewer`, async () => {
   const h = captionHarness(), c = h.context, releases = [];
   const operation = { id: "changed", route: "audio", state: "working" };
   let changed = false, reads = 0, playbackId;
@@ -351,7 +533,7 @@ for (const route of ["viewer", "cues"]) test(`source_changed on ${route} retires
     if (method === "POST") { playbackId = body.playback_id; return operation; }
     if (method === "DELETE") { releases.push(path); return; }
     if (changed && path.includes("/" + route))
-      throw Object.assign(new Error("The media source changed"), { status: 409, code: "source_changed" });
+      throw Object.assign(new Error("This operation is unavailable"), { status, code });
     if (method === "PUT") return operation;
     reads++;
     return { ...operation, cues: [{ start_ms: 2256000, end_ms: 2319000, text: "old source" }] };
@@ -366,6 +548,62 @@ for (const route of ["viewer", "cues"]) test(`source_changed on ${route} retires
   assert.equal(h.incumbent._aiCaptionTrack.mode, "disabled");
   await h.advance(20000);
   assert.equal(reads, 1);
+});
+
+test("a downloaded track that disappears ends selection without renewing a viewer", async () => {
+  const h = captionHarness(), c = h.context;
+  const operation = { id: "downloaded", route: "download", state: "complete", track_index: 4 };
+  const methods = [];
+  c.api = async (_path, { method = "GET" } = {}) => {
+    methods.push(method);
+    return operation;
+  };
+  c.askDecision = async () => ({ subtitles: [{ index: 4 }] });
+  c.fetch = async () => ({ ok: false, status: 404 });
+  await c.aiCaptionStartPlayback(); await flush();
+  await h.advance(20000);
+  assert.deepEqual(methods, ["POST", "GET"]);
+  assert.equal(vm.runInContext("AI_CAPTION_PLAYBACK", c), null);
+});
+
+for (const accepted of [false, true]) test(`selecting AI over a burn waits for its ${accepted ? "accepted" : "refused"} subtitle-off reopen`, async () => {
+  const h = captionHarness(), c = h.context, starts = [];
+  enableCaptionReplacement(h);
+  Object.assign(h.p, { burnedSub: 2, curSub: 2, subs: [{ index: 2 }], meta: {} });
+  const attachment = h.p.mediaAttachment;
+  Object.assign(c, { PENDING_ATTEMPT_REASON: "", PENDING_DEFAULT_SUB_OFF: false, endWait() {},
+    beginPlaybackControlSeek() {}, supersedePlaybackControlIntent() {}, restartPendingPlaybackOpen: () => false,
+    watchAccept() {}, samplePlaybackPresentationClock() {}, armPlaybackSampling() {}, playerActivity() {} });
+  c.PlaybackPolicy.subtitleBurnAction = () => "off";
+  for (const name of ["setSub", "burnSub"]) vm.runInContext(source("player/audio-sync.js", name), c);
+  vm.runInContext(source("player/decode-tiers.js", "finishPlayAttach"), c);
+  let attempt;
+  c.play = (id, title, resume, duration, meta) => {
+    attempt = c.beginPlayAttempt(id, title, resume, duration, meta);
+  };
+  c.api = async (_path, { method, body }) => {
+    assert.equal(method, "POST");
+    starts.push(body);
+    throw Error("Capacity");
+  };
+  await c.aiCaptionStartPlayback("audio", "fr");
+  assert.equal(c.PENDING_ATTEMPT_REASON, "subtitle-off");
+  assert.equal(starts.length, 0);
+  const next = { ...h.p, mediaAttachment: { audioOrdinal: 0 }, retainedCaptionAttachment: null,
+    curSub: -1, burnedSub: null, captionIntentSerial: 0 };
+  c.PLAYER = next;
+  if (accepted) {
+    c.finishPlayAttach({ ...attempt, fileId: next.fileId, video: h.incumbent }, { applied: {} }, next, () => true);
+    await flush();
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].spoken_language, "fr");
+    assert.equal(starts[0].route, "audio");
+  } else {
+    attempt.failPreparation(Error("refused"), {});
+    await flush();
+    assert.equal(starts.length, 0);
+    assert.equal(c.playbackCaptionAttachment(c.PLAYER), attachment);
+  }
 });
 
 for (const playlist of ["index", "master"]) test(`prepared ${playlist} uses stable WebVTT and restores the predecessor's rendition on rollback`, async () => {

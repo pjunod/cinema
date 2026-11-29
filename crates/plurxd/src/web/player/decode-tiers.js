@@ -897,6 +897,8 @@ async function play(fileId, title, resumeMs, knownDurMs, meta, reservedOpenAttem
   if(attached!==true && !await attached) return;
   finishPlayAttach(attempt,prepared,openedPlayer,openIsAttached);
 }
+/** @type {{attempt:any,fileId:Player["fileId"],predecessor:Player|null,wantsPlayback:boolean,afterSubtitleBurnRemoval?:(player:Player)=>void}|null} */
+play.pendingIntent=null;
 function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAttempt,retryIntent){
   WATCH_CLOSE_PROMISE=null;
   cancelNextEpisodePreparation(PLAYER);
@@ -978,6 +980,9 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
     // decoder callbacks cannot attach over its loading phase.
     PLAYER._seekToken=(PLAYER._seekToken||0)+1;
     PLAYER.pendingMediaChange=null;
+    // Fence callbacks that can change the stream immediately. The predecessor
+    // still presents this attachment's picture and captions until teardown.
+    if(PLAYER===predecessor&&PLAYER.mediaAttachment)PLAYER.retainedCaptionAttachment=PLAYER.mediaAttachment;
     PLAYER.mediaAttachment=null;
     PLAYER.retiringOpenAttempt=openAttempt;
   }
@@ -1118,7 +1123,10 @@ async function decideForPlay(attempt){
   if(selection?.subtitleTrackId){
     const track=decision.subtitles?.find(row=>row.downloaded_subtitle_id===selection.subtitleTrackId);
     resolved={...selection,subtitle:track?.index??-1};
-    if(!track)delete resolved.subtitleTrackId;
+    if(!track){
+      delete resolved.subtitleTrackId;
+      delete resolved.subtitleTiming;
+    }
   }
   return {decision,retestDecodeLimit,learnedLimitView,selection:resolved};
 }
@@ -1503,6 +1511,7 @@ function finishPlayAttach(attempt,prepared,openedPlayer,openIsAttached){
   video.onended=()=>{ handleEnded(fileId).catch(()=>{}); };
   pbTick(); pbSyncPlayIcon();   // seed the transport (total time, play icon) at once
   playerActivity();
+  fullIntent.afterSubtitleBurnRemoval?.(openedPlayer);
 }
 // Audio correction needs server muxing even if the file itself is directly
 // playable. Re-reading /decision must not undo that delivery requirement.

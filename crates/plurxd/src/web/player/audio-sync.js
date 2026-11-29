@@ -91,6 +91,7 @@ function rememberPlaybackSelection(kind, index){
   if(kind==="subtitle"){
     const track=PLAYER.subs?.find(row=>row.index===index);
     const id=track?.downloaded_subtitle_id||track?.track_id;
+    if(selection.subtitleTiming?.trackId!==id)delete selection.subtitleTiming;
     if(id)selection.subtitleTrackId=id;
     else delete selection.subtitleTrackId;
   }
@@ -153,6 +154,9 @@ async function attachPlaybackSubtitle(v,me,index){
   const off=me.offset||0;
   me._subOff=off;                       // set before awaiting: stops pbTick re-firing
   const s=(me.subs||[]).find(x=>x.index===index);
+  const timing=me.preplay?.subtitleTiming;
+  const delayMs=timing&&auth!=null&&timing.auth===auth&&String(timing.fileId)===String(me.fileId)
+    &&timing.trackId===s?.downloaded_subtitle_id?timing.delayMs:0;
   const nativeOrdinal=nativeHlsSubtitleOrdinal(me,index);
   if(me.sessionId&&nativeOrdinal>=0){
     if(me.hls){
@@ -181,7 +185,7 @@ async function attachPlaybackSubtitle(v,me,index){
     }
     return;
   }
-  if(!off){
+  if(!off&&!delayMs){
     const tr=document.createElement("track");
     tr.kind="subtitles"; tr.dataset.idx=index; tr.label=subLabelFor(s,index); tr.srclang=(s&&s.language)||"und";
     tr.src=subUrl(index);
@@ -200,7 +204,7 @@ async function attachPlaybackSubtitle(v,me,index){
     return;
   }
   if(PLAYER!==me || document.getElementById("video")!==v || me.curSub!==index || me.captionIntentSerial!==captionSerial || me.mediaAttachment!==attachment || (auth!=null&&auth!==AUTH_GENERATION) || (me.offset||0)!==off) return;  // switched away mid-fetch
-  renderPlaybackVtt(v,text,off);
+  renderPlaybackVtt(v,text,off-delayMs/1000);
 }
 function renderPlaybackVtt(v,text,off){
   const Cue=window.VTTCue||window.TextTrackCue;
@@ -305,6 +309,8 @@ function splitAudioSwitched(me,hls,trackId){
   if(typeof translationRetire==="function")translationRetire("audio changed");
   me.curAudio=want.index;
   const track=me.audio[want.index];
+  const attachment=me.mediaAttachment||me.retainedCaptionAttachment;
+  if(attachment&&track)attachment.audioOrdinal=track.index;
   rememberPlaybackSelection("audio", track?track.index:want.index);
   renderPlayerInfo();
   toast("Audio: "+(langName(track&&track.language)||("Track "+(want.index+1))));
