@@ -40,7 +40,10 @@ impl CopyClockCensus {
             wanted_ms,
         )
     }
-    /// The canonical row is clock-associated, not a timestamp read from a
+    /// The film time, from the container's format start, of decode time zero
+    /// on an output whose sample at `av_dts` is the canonical row at
+    /// `canonical_dts`; with `av_dts` 0, that row's own film time. The
+    /// canonical row is clock-associated, not a timestamp read from a
     /// rebased output. Keep exact rational arithmetic until the wire's final
     /// millisecond representation. A B-frame head can produce origin -83ms.
     pub(crate) fn media_origin_ms(
@@ -57,9 +60,39 @@ impl CopyClockCensus {
             canonical_title_start,
             av_dts,
             timescale,
+            (0, 1),
+        )
+    }
+    /// A range's media origin: the film time a player puts at its own time
+    /// zero. A player places the first fragment's earliest decode time, over
+    /// all of its tracks, at the playlist's start (hls.js 1.6 sets `initPTS`
+    /// from it), and the playback output keeps the source's clock, so a
+    /// seeked range's first fragment begins at its landing, not at zero. The
+    /// origin is therefore the film time of that earliest decode time,
+    /// `av_start` (ticks, in that track's timescale), not of decode time
+    /// zero.
+    pub(crate) fn range_origin_ms(
+        &self,
+        canonical_dts: u64,
+        canonical_title_start: u64,
+        av_dts: u64,
+        timescale: u32,
+        av_start: (u64, u32),
+    ) -> Result<i64, String> {
+        project_media_origin_ms(
+            self.first_dts,
+            self.format_start,
+            canonical_dts,
+            canonical_title_start,
+            av_dts,
+            timescale,
+            av_start,
         )
     }
 }
+/// `first_dts + (canonical_dts - canonical_title_start - av_dts) / timescale
+/// + av_start - format_start`, in milliseconds, exact until the final
+/// truncation.
 fn project_media_origin_ms(
     first_dts: SourceTimestamp,
     format_start: Option<SourceTimestamp>,
@@ -67,35 +100,49 @@ fn project_media_origin_ms(
     canonical_title_start: u64,
     av_dts: u64,
     timescale: u32,
+    av_start: (u64, u32),
 ) -> Result<i64, String> {
-    if timescale == 0 {
+    let (start_ticks, start_timescale) = av_start;
+    if timescale == 0 || start_timescale == 0 {
         return Err("copy_clock_invalid".into());
     }
     let format = format_start.ok_or("copy_format_start_unknown")?;
+    // Every term over first.den * timescale * format.den * start_timescale.
+    let scale = i128::from(start_timescale);
     let source = i128::from(first_dts.dts)
         .checked_mul(i128::from(first_dts.time_base_num))
         .and_then(|value| value.checked_mul(i128::from(timescale)))
         .and_then(|value| value.checked_mul(i128::from(format.time_base_den)))
+        .and_then(|value| value.checked_mul(scale))
         .ok_or("copy_clock_overflow")?;
     let delta = i128::from(canonical_dts)
         .checked_sub(i128::from(canonical_title_start))
         .and_then(|value| value.checked_sub(i128::from(av_dts)))
         .and_then(|value| value.checked_mul(i128::from(first_dts.time_base_den)))
         .and_then(|value| value.checked_mul(i128::from(format.time_base_den)))
+        .and_then(|value| value.checked_mul(scale))
+        .ok_or("copy_clock_overflow")?;
+    let start = i128::from(start_ticks)
+        .checked_mul(i128::from(first_dts.time_base_den))
+        .and_then(|value| value.checked_mul(i128::from(timescale)))
+        .and_then(|value| value.checked_mul(i128::from(format.time_base_den)))
         .ok_or("copy_clock_overflow")?;
     let zero = i128::from(format.dts)
         .checked_mul(i128::from(format.time_base_num))
         .and_then(|value| value.checked_mul(i128::from(first_dts.time_base_den)))
         .and_then(|value| value.checked_mul(i128::from(timescale)))
+        .and_then(|value| value.checked_mul(scale))
         .ok_or("copy_clock_overflow")?;
     let numerator = source
         .checked_add(delta)
+        .and_then(|value| value.checked_add(start))
         .and_then(|value| value.checked_sub(zero))
         .and_then(|value| value.checked_mul(1000))
         .ok_or("copy_clock_overflow")?;
     let denominator = i128::from(first_dts.time_base_den)
         .checked_mul(i128::from(timescale))
         .and_then(|value| value.checked_mul(i128::from(format.time_base_den)))
+        .and_then(|value| value.checked_mul(scale))
         .ok_or("copy_clock_overflow")?;
     let millis = numerator
         .checked_div(denominator)
@@ -370,6 +417,9 @@ mod clock_projection_tests {
             time_base_den: den,
         }
     }
+    /// Decode time zero of the output, as every caller but a range's origin
+    /// asks it.
+    const ZERO: (u64, u32) = (0, 1);
     #[test]
     fn signed_origin_uses_container_zero_and_canonical_dts_not_video_pts() {
         assert_eq!(
@@ -379,7 +429,8 @@ mod clock_projection_tests {
                 0,
                 0,
                 0,
-                90000
+                90000,
+                ZERO
             )
             .expect("projected media origin"),
             -83
@@ -391,13 +442,14 @@ mod clock_projection_tests {
                 0,
                 0,
                 0,
-                90000
+                90000,
+                ZERO
             )
             .expect("projected media origin"),
             -62
         );
         assert_eq!(
-            project_media_origin_ms(stamp(-7500, 1, 90000), None, 0, 0, 0, 90000)
+            project_media_origin_ms(stamp(-7500, 1, 90000), None, 0, 0, 0, 90000, ZERO)
                 .expect_err("negative origin without a format start refuses"),
             "copy_format_start_unknown"
         );
@@ -407,25 +459,80 @@ mod clock_projection_tests {
         let source = stamp(-7500, 1, 90000);
         let format = Some(stamp(0, 1, 1000000));
         assert_eq!(
-            project_media_origin_ms(source, format, 486000000, 0, 0, 90000)
+            project_media_origin_ms(source, format, 486000000, 0, 0, 90000, ZERO)
                 .expect("projected media origin"),
             5399916
         );
         assert_eq!(
-            project_media_origin_ms(source, format, 486000000, 0, 486000000, 90000)
+            project_media_origin_ms(source, format, 486000000, 0, 486000000, 90000, ZERO)
                 .expect("projected media origin"),
             -83
         );
-        assert!(project_media_origin_ms(source, format, 0, 0, 0, 0).is_err());
+        assert!(project_media_origin_ms(source, format, 0, 0, 0, 0, ZERO).is_err());
+        assert!(project_media_origin_ms(source, format, 0, 0, 0, 90000, (0, 0)).is_err());
         assert!(project_media_origin_ms(
             stamp(i64::MAX, u32::MAX, u32::MAX),
             Some(stamp(0, 1, u32::MAX)),
             u64::MAX,
             0,
             0,
-            u32::MAX
+            u32::MAX,
+            ZERO
         )
         .is_err());
+    }
+    /// Avatar's resume (2026-11-28): the playback output keeps the source's
+    /// clock, so a range seeked to 90 minutes begins its first fragment at its
+    /// landing. Its origin is that landing, where a player puts time zero,
+    /// not the film time of decode time zero (the title's head).
+    #[test]
+    fn a_seeked_range_origin_is_its_first_fragments_earliest_decode_time() {
+        let source = stamp(-7500, 1, 90000);
+        let format = Some(stamp(0, 1, 1000000));
+        // The landing row and its playback sample: the source's own decode
+        // time, 5399.917 s.
+        let (canonical, av_video) = (486_000_000, 485_992_500);
+        assert_eq!(
+            project_media_origin_ms(source, format, canonical, 0, av_video, 90000, ZERO)
+                .expect("decode time zero"),
+            0,
+            "decode time zero of a source-clock output is the head"
+        );
+        assert_eq!(
+            project_media_origin_ms(
+                source,
+                format,
+                canonical,
+                0,
+                av_video,
+                90000,
+                (av_video, 90000)
+            )
+            .expect("range origin"),
+            5399916
+        );
+        // AAC that begins one 1024-sample frame before the video at 48 kHz:
+        // a player starts at the audio, so the origin does too.
+        assert_eq!(
+            project_media_origin_ms(
+                source,
+                format,
+                canonical,
+                0,
+                av_video,
+                90000,
+                (259_194_976, 48000)
+            )
+            .expect("range origin with an audio lead"),
+            5399895
+        );
+        // A head start whose output was shifted to begin at zero keeps the
+        // origin it always had.
+        assert_eq!(
+            project_media_origin_ms(source, format, 0, 0, 0, 90000, (0, 48000))
+                .expect("head origin"),
+            -83
+        );
     }
     #[test]
     fn seek_landing_is_bounded_in_format_film_pts_and_delayed_video_needs_exact_head() {

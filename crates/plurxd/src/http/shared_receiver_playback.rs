@@ -1990,8 +1990,10 @@ async fn run_owner(
     }
     entry.state.lock().expect("receiver owner").claim =
         ReceiverClaimStage::Assigned(state.node_id.clone());
-    // Full-film Source copy is anchored at zero; requested resume is retained
-    // only in the actual complete client request, never invented as an origin.
+    // This row's origin is the receiver session's own, not the Source copy's:
+    // the resume travels only in the client's complete request, and the
+    // Source's declared `media_origin_ms` (a seeked copy's landing) reaches
+    // the client in the Start response unchanged.
     let now = clock_ms();
     let activation = MediaSessionActivation {
         incarnation_id: incarnation.to_string(),
