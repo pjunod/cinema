@@ -117,8 +117,9 @@ BUILD_SPECS = {
     # plurx#1979 changes only the docker-up deploy recipe (fleet-image
     # pull/push around `docker compose up`) and its comment; no native recipe
     # changes.
-    # AI subtitles adds its Node regression to web-unit-check. Native recipes are unchanged.
-    'Makefile': '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # AI subtitles extends the Node inventory. The Raft stream ledger
+    # changes the transport and WAL recipes. Native recipes stay unchanged.
+    'Makefile': 'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

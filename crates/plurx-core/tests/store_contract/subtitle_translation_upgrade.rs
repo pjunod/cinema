@@ -86,7 +86,12 @@ SELECT id,1,100,20,json_object('source_size',100,'source_mtime',20,'provider_fil
         .read_subtitle_translation(query())
         .await
         .expect("source stored WebVTT");
-    assert!(original[0].as_str().unwrap().contains("The same saved cue"));
+    assert!(
+        original[0]
+            .as_str()
+            .expect("stored subtitle is WebVTT text")
+            .contains("The same saved cue")
+    );
 
     let prepared = prepare_sqlite_import(dir.path()).expect("source backup");
     let report = target
@@ -107,14 +112,19 @@ SELECT id,1,100,20,json_object('source_size',100,'source_mtime',20,'provider_fil
                 .tables
                 .iter()
                 .find(|table| table.table == name)
-                .unwrap()
+                .expect("subtitle table in import report")
                 .row_count,
             1,
             "{name}"
         );
     }
-    let file = target.get_file(1).await.expect("imported file").unwrap();
-    assert_eq!(file.downloaded_subtitle(0).unwrap().stable_id(), asset_id);
+    let file = target
+        .get_file(1)
+        .await
+        .expect("read imported file")
+        .expect("imported file exists");
+    let subtitle = file.downloaded_subtitle(0).expect("imported subtitle track");
+    assert_eq!(subtitle.stable_id(), asset_id);
     assert_eq!(
         target
             .read_subtitle_translation(query())

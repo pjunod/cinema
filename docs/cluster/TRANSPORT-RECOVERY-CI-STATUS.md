@@ -257,7 +257,7 @@ and no pass is inferred from it.
 |---|---|
 | `crates/plurx-cluster-check/src/transport_recovery.rs` | Role runner, report validation, assembly, journals, and timings |
 | `crates/plurx-cluster-check/src/lib.rs` | CLI dispatch and process lifecycle plumbing |
-| `benchmarks/` | Closed role-report schema; canonical schema remains version 2 |
+| `benchmarks/` | Closed role-report schema; canonical schema version 3 since the Raft stream ledger (2026-11-29) |
 | `Makefile` | Contracts, role, smoke, and compatible full targets |
 | `.github/workflows/ci.yml` | Independent jobs, aggregate evidence, and promotion cancellation policy |
 | `validation/` | Same-run, first-attempt, exact-candidate receipts |

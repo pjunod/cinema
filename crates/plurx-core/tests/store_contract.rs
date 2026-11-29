@@ -39449,14 +39449,14 @@ async fn offline_saved_subtitle_identity_is_preserved_and_fences_a_different_ret
             store
                 .create_offline_package(&different, 10, 100_000, 100_000)
                 .await
-                .unwrap(),
+                .expect("check conflicting saved-subtitle request"),
             OfflineCreateOutcome::RequestConflict
         ));
         let claimed = store
             .claim_next_offline_package("offline-node")
             .await
-            .unwrap()
-            .unwrap();
+            .expect("claim pending saved-subtitle package")
+            .expect("saved-subtitle package available");
         assert_eq!(
             claimed.subtitle_cache_identity,
             request.subtitle_cache_identity

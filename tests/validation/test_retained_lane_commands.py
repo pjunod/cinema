@@ -171,6 +171,20 @@ class NativeCommandCase(unittest.TestCase):
         with patch.object(retention, 'android_device_inputs', side_effect=[{'input': 'old'}, {'input': 'new'}]), self.assertRaises(ReceiptError):
             native.record_contract(lane, suite, record, CANDIDATE, raw, source)
 
+    def test_android_whole_command_reuses_only_reviewed_makefile_digests(self):
+        before = '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e'
+        after = 'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0'
+        raw, lane, suite, record = fixture(native.DEVICE_FORMAT)
+        original = {'make-complete': before, 'make-android': 'same'}
+        reviewed = {'make-complete': after, 'make-android': 'same'}
+        with patch.object(retention, 'android_device_inputs', side_effect=[original, reviewed]):
+            native.record_contract(lane, suite, record, CANDIDATE, raw, source)
+        for changed in ({'make-complete': 'f' * 64, 'make-android': 'same'},
+                        {'make-complete': after, 'make-android': 'changed'}):
+            with patch.object(retention, 'android_device_inputs', side_effect=[original.copy(), changed]):
+                with self.assertRaisesRegex(ReceiptError, 'consumed inputs changed'):
+                    native.record_contract(lane, suite, record, CANDIDATE, raw, source)
+
     def test_authentication_requires_canonical_workflow_job_success_and_first_attempt(self):
         for fmt, name in ((native.DEVICE_FORMAT, 'Android instrumented UI tests'),
                           (native.JVM_FORMAT, 'Android JVM tests and lint'),
@@ -277,7 +291,8 @@ class NativeWorkflowScopeCase(unittest.TestCase):
                 # A valid Make recipe is unnecessary here: pin the returned
                 # projection while exercising the actual normalized reader.
                 def inputs(reader, commit):
-                    return native.scoped_workflow(reader(commit, '.github/workflows/ci.yml'), 'android_device')
+                    workflow = reader(commit, '.github/workflows/ci.yml')
+                    return {'workflow-device': native.scoped_workflow(workflow, 'android_device')}
                 with patch.object(retention, 'android_device_inputs', side_effect=inputs):
                     native.record_contract(lane, suite, record, CANDIDATE, raw, revised)
 

@@ -267,8 +267,25 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
     return before is not None and after is not None and tomllib.loads(before.decode()) == tomllib.loads(after.decode())
 
 
-def record_contract(lane, suite, record, candidate, raw, read_source):
+# The transport recovery ledger adds WAL regressions and changes the transport
+# contract test count. Android recipes, variables and includes are identical.
+ANDROID_MAKEFILE_EQUIVALENTS = {
+    'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+}
+
+
+def android_command_inputs(read_source, commit):
     from validation import promotion_unit_retention as retention
+
+    values = retention.android_device_inputs(android_source(read_source), commit)
+    makefile = values.get('make-complete')
+    if makefile in ANDROID_MAKEFILE_EQUIVALENTS:
+        values['make-complete'] = ANDROID_MAKEFILE_EQUIVALENTS[makefile]
+    return values
+
+
+def record_contract(lane, suite, record, candidate, raw, read_source):
     device = record['format'] == DEVICE_FORMAT
     jvm = record['format'] == JVM_FORMAT
     spec = SPECS[record['format']]
@@ -283,8 +300,8 @@ def record_contract(lane, suite, record, candidate, raw, read_source):
                      'Native whole-command scope, source or chronology differs')
     prior = record['source_commit']
     if device or jvm:
-        receipts.require(retention.android_device_inputs(android_source(read_source), prior)
-                         == retention.android_device_inputs(android_source(read_source), candidate),
+        receipts.require(android_command_inputs(read_source, prior)
+                         == android_command_inputs(read_source, candidate),
                          'Native instrumentation command consumed inputs changed')
         if jvm:
             for path in ('tests/contracts', 'tests/playback', 'tests/sharing',
