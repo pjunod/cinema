@@ -119,7 +119,7 @@ function settingsPanel(tab,d){
   if(tab==="users")        return usersPanel(d.users,d.settings);
   if(tab==="system")       return systemPanel(d.sys,httpsSettingsMount(d.https),sourceLaunchMount(d.sourceLaunch));
   if(tab==="cluster")      return clusterPanel(d);
-  if(tab==="sharing")      return sharingManagementPanel(d)+cinemaSharingCard(d.settings,d.developerReadiness);
+  if(tab==="sharing")      return sharingManagementPanel(d);
   if(tab==="remotes")      return remotesPanel(d.settings,d.developerReadiness);
   if(tab==="integrations") return integrationsPanel(d.settings,d.trakt);
   if(tab==="developer")    return developerPanel(d.settings,d.developerReadiness);
