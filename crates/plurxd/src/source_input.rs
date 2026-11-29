@@ -271,6 +271,9 @@ struct InputState {
     /// or the object ended early. Unlike a revoked budget, an exhausted pause
     /// or a closed service, retrying the same bytes may fail the same way.
     physical_read_failed: std::sync::atomic::AtomicBool,
+    /// A read was refused because the input's sealed read ceiling was spent.
+    /// The same reads of the same file spend it the same way.
+    read_ceiling_exhausted: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     read_gate: Option<Arc<tests::ReadGate>>,
 }
@@ -410,6 +413,7 @@ impl SourceInput {
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             read_failed: std::sync::atomic::AtomicBool::new(false),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_gate: None,
@@ -478,6 +482,7 @@ impl SourceInput {
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             read_failed: std::sync::atomic::AtomicBool::new(false),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_gate: None,
@@ -531,6 +536,7 @@ impl SourceInput {
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             read_failed: std::sync::atomic::AtomicBool::new(false),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_gate: None,
@@ -731,11 +737,15 @@ impl SourceInput {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Whether a failed read was the storage itself (see `physical_read_failed`).
-    // Only the Linux complete-title scan classifies its reads.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn source_physical_read_failed(&self) -> bool {
         self.state
             .physical_read_failed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Whether a read was refused at the input's sealed read ceiling.
+    pub(crate) fn source_read_ceiling_exhausted(&self) -> bool {
+        self.state
+            .read_ceiling_exhausted
             .load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Publish only for this physical input's lifetime. A cached rendition may
@@ -989,6 +999,16 @@ async fn read_source(
         {
             bootstrap
                 .refused_read
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if state
+            .read_ceiling
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .saturating_sub(budget.operation_used)
+            == 0
+        {
+            state
+                .read_ceiling_exhausted
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         return Err(std::io::Error::other(
