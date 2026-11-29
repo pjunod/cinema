@@ -5907,6 +5907,8 @@ class Controller internal constructor(
             sessionId = successorSession
             startStatusPolling(successorSession)
         }
+        // The staged player may already have selected its tracks before we listened.
+        confirmSplitAudio(successor.currentTracks)
         // MediaSession.setPlayer waits for the successor's own proven frame
         // (settleCommitOnFirstFrame): until then the system transport keeps
         // the predecessor, which stays paused and is the rollback authority.
@@ -6107,6 +6109,7 @@ class Controller internal constructor(
         retiredPlayer = failedSuccessor
         retiredParkedAtMs = monotonicNowMs()
         player = predecessor.player
+        confirmSplitAudio(predecessor.player.currentTracks)
         mediaSessionRebindAwaitsFrame = false
         rebindMediaSessionTransport()
         preparedVideoSurfaces?.expose(predecessor.player) { collectRetiredPlayer() }
