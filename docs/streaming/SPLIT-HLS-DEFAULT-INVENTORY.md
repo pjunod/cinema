@@ -5,8 +5,10 @@
 Compatible browser, Apple, Android, and Linux clients advertise
 `hls-split-av-v1` in ordinary playback requests. The server offers split
 HLS when the source and route qualify. An explicit `split_audio: false`
-keeps the request muxed. The [rendition contract](SPLIT-HLS-RENDITION-CONTRACT.md)
-defines the producer and client interface.
+disables ordinary split negotiation. Eligible native Safari Profile 7 FEL
+copy uses a separate admission rule. The
+[rendition contract](SPLIT-HLS-RENDITION-CONTRACT.md) defines the producer
+and client interface.
 
 **Owner:** Codex · **Effort:** `E-5F2C2E9EA4` ·
 **Written:** 2026-11-26 against `main` @ `8724851ba`
@@ -26,10 +28,14 @@ baseline. The qualification and support matrix describe the default rollout.
 |---|---|
 | Indexed VOD copy | Chrome played aligned split and muxed controls. The four-track server regression preserves issued audio URLs on recovery and covers muxed fallback before publication. |
 | Encoded VOD | The opening-window tests cover SDR, HDR10, and processed Dolby Vision Profile 8.1. Chrome played cold and retained SDR and HDR-input transcodes in both layouts. |
-| Rolling HLS | Recovery retains rendition IDs and advances the media sequence epoch on takeover. Production Safari served native rolling FEL split on cold start and resume after the split-master fix. |
+| Rolling HLS | Recovery retains rendition IDs and advances the media sequence epoch on takeover. After the split-master fix, production Safari received native rolling FEL split masters and presented frames on cold start and resume. |
 | Live TV and Shared Source | The production Live TV writer and finite and growing Shared Source HTTP fixtures served both verified child roles. The growing Source soundtrack retains its terminal audio flush. |
 | Jellyfin | The typed grammar verifies owner-authorized video and audio URLs and rejects cross-rendition paths. The device profile controls split negotiation. |
-| Physical players | Bedroom Apple TV played split SDR and split 1080p HDR10 for 41 seconds, and native Profile 5 muxed Dolby Vision. The Pixel 10 Pro Fold held one split 720p attachment through a 45-second seek. The iPhone 17 Pro Max played 51 seconds on one split attachment. A real mpv run switched AAC tracks in place. |
+| Physical players | Apple TV advanced for 41 seconds on one split 1080p HDR10 attachment with a PQ stream grade. It also played split SDR and native Profile 5 muxed Dolby Vision. On the Pixel 10 Pro Fold, the muted instrumented test rendered split 720p and held one attachment through a 45-second seek. The iPhone 17 Pro Max played 51 seconds on one split attachment. A real mpv run switched AAC tracks in place. |
+
+Default activation requires the paired production Safari checks for the
+split child start hint. Cold start must present the beginning and Resume
+must present the saved film position on the same active producer attempt.
 
 The [45-second copy comparison](../performance/evidence/split-hls-copy-qualification-20261128.json)
 records the request count, bytes, first-frame time, producer generations,
@@ -53,8 +59,8 @@ Split allocated 155,920 KiB versus 300,432 KiB muxed, made about twice
 the requests, and used more sampled CPU.
 
 The [sustained comparison](../performance/evidence/split-hls-sustained-capacity-20261128.json)
-used one pinned lab runtime and 16 matched 60-second cases. Each layout sustained two and four Chrome viewers at
-normal playback speed with zero stalls and hitches across shared and
+used one pinned lab runtime and 16 matched 60-second cases. Each layout
+sustained two and four Chrome viewers at normal playback speed with zero stalls and hitches across shared and
 distinct copy and encoded workloads. Media bytes differed by less than
 0.4%. At four viewers, split made 96 more copy requests and 256 more
 encoded requests in each matched pair. Split used more sampled CPU and
@@ -72,8 +78,9 @@ test kept remote placement disabled.
 
 Roll back the four ordinary advertisements if the qualifying scope shows a
 repeatable startup, continuity, fallback, or sustained capacity regression.
-Use the standard promotion gate for the rollback. A new muxed attachment
-can replace a refused split startup. Keep already-issued split objects
+Use the standard promotion gate for the rollback. The Safari player requests one muxed
+retry when it detects separate audio on the current startup attempt. Keep
+already-issued split objects
 available under their retained identities.
 
 ## 1. Starting release inventory
@@ -137,7 +144,7 @@ Everything else is muxed:
 | Client | HLS layout and controls |
 |---|---|
 | Browser MSE | Eligible split with in-place hls.js soundtrack selection. An explicit muxed request bypasses the continuous HLS family. |
-| Safari native HLS | Eligible split with an owned manifest check and one muxed retry on split startup refusal. The player reports the selected rendition where available. |
+| Safari native HLS | Eligible split with a manifest check scoped to the current attachment. After refusal the player requests one muxed retry if the master declared separate audio. It reports the selected rendition where available. |
 | Apple app (iOS, tvOS) | Eligible split with AVPlayer audible-media selection. Attempt fences keep late callbacks scoped to the owning attachment. |
 | Android (Media3) | Eligible split with a Media3 track-selection override. Startup selection can wait for the expected group. |
 | Linux player (mpv) | Eligible split with in-place AAC selection verified against a real playlist. |
