@@ -597,7 +597,11 @@ async fn sharing_source_ingress_supersession_requires_a_current_replacement_hear
             );
             assert_eq!(current.state.open().count(), 2);
         } else {
-            assert!(result.is_err(), "{case}: the guarded CAS must fail");
+            assert_eq!(
+                result.expect("the guarded update can refuse without a Store fault"),
+                SourceCustodyWrite::Refused,
+                "{case}"
+            );
             assert_eq!(current.revision, original.revision, "{case}");
             assert_eq!(current.state.open().count(), 3, "{case}");
         }
@@ -609,6 +613,17 @@ async fn sharing_source_ingress_supersession_requires_a_current_replacement_hear
             .expect("exact supersession replay"),
         SourceCustodyWrite::ExactReplay
     );
+    let fault = AdmissionInterleavedStore {
+        store: &store,
+        assignment: &assignment,
+        action: std::sync::Mutex::new(Some(AdmissionInterleave::SqlFault)),
+        writes: None,
+        second: second.clone(),
+    };
+    assert!(fault
+        .supersede_source_ingress_custody(&assignment, &second)
+        .await
+        .is_err());
     let interleaved = AdmissionInterleavedStore {
         store: &store,
         assignment: &assignment,
@@ -637,11 +652,12 @@ async fn sharing_source_ingress_supersession_requires_a_current_replacement_hear
         )])
         .await
         .expect("remove the fixture member");
-    assert!(
+    assert_eq!(
         store
             .supersede_source_ingress_custody(&assignment, &third)
             .await
-            .is_err(),
+            .expect("removed ingress is a refusal"),
+        SourceCustodyWrite::Refused,
         "removal forbids supersession even with a matching fresh replacement marker"
     );
     let remaining = store

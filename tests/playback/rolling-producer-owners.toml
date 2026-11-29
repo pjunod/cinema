@@ -4993,7 +4993,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/shared_receiver_retirement.rs" = 7
 "crates/plurxd/src/http/shared_source_direct_tests.rs" = 7
 "crates/plurxd/src/http/shared_source_forwarding.rs" = 16
-"crates/plurxd/src/http/shared_source_forwarding_tests.rs" = 14
+"crates/plurxd/src/http/shared_source_forwarding_tests.rs" = 16
 "crates/plurxd/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd/src/http/shared_source_playback.rs" = 7
 # Fixture-only polling observes the committed terminal soundtrack flush.

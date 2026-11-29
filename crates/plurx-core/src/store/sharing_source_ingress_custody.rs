@@ -485,9 +485,6 @@ pub trait SharingSourceIngressCustodyStore: Send + Sync {
         assignment: &SourceDispatchAssignment,
         registration: &IngressRegistration,
     ) -> Result<SourceCustodyWrite, StoreError>;
-    /// Fresh registered boot markers used as a change signal. Settlement
-    /// independently checks each exact owner and slot in the Store.
-    async fn observed_source_ingress_boots(&self) -> Result<Vec<(String, String)>, StoreError>;
     async fn current_source_ingress_owner(
         &self,
         incarnation: Uuid,
@@ -718,46 +715,31 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
                 CustodyMutation::Applied => {}
             }
             let guard = superseded_boot_guard(registration)?;
-            match replace(self, assignment, &observed, &next, &guard, vec![]).await {
-                Ok(outcome) => return Ok(outcome),
-                Err(error) => {
-                    // A real closure ACK may land between the read and this
-                    // CAS. Recompute only when the exact ledger moved.
+            let mut write = ledger::compare_and_swap(&observed, &next)?;
+            // A still-current ingress boot is an ordinary refusal. Keep
+            // both authority checks in the exact update so a false predicate
+            // affects zero rows without turning it into a Store fault.
+            write.0.push_str(&format!(
+                " AND ({}) AND ({guard})",
+                source_guard(assignment)
+            ));
+            match self.sharing_txn(vec![write]).await?.as_slice() {
+                [1] => return Ok(SourceCustodyWrite::Applied),
+                [0] => {
+                    // An actual ACK can race the CAS. Recompute only if
+                    // the exact ledger changed; otherwise nothing was proved.
                     let Some(current) = snapshot(self, assignment).await? else {
-                        return Err(error);
+                        return Ok(SourceCustodyWrite::Refused);
                     };
                     if current.revision == observed.revision {
-                        return Err(error);
+                        return Ok(SourceCustodyWrite::Refused);
                     }
                     observed = current;
                 }
+                _ => return Err(invalid()),
             }
         }
         Err(invalid())
-    }
-    async fn observed_source_ingress_boots(&self) -> Result<Vec<(String, String)>, StoreError> {
-        #[cfg(feature = "hiqlite-store")]
-        {
-            use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
-            let observed_at = super::sharing::wall_clock_ms()?;
-            let cutoff = observed_at.saturating_sub(NODE_REACHABLE_WINDOW_MS);
-            self.sharing_read(
-                "SELECT json_array(n.node_id,c.capability) AS payload
-                     FROM cluster_nodes n JOIN cluster_node_capabilities c
-                       ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at
-                     WHERE n.removed_at IS NULL AND n.last_seen_at>0
-                       AND n.last_seen_at BETWEEN $1 AND $2
-                       AND c.capability GLOB 'sharing_ingress_boot_v1:*'
-                     ORDER BY n.node_id,c.capability",
-                vec![cutoff.into(), observed_at.into()],
-            )
-            .await?
-            .iter()
-            .map(|row| serde_json::from_str(row).map_err(|_| invalid()))
-            .collect()
-        }
-        #[cfg(not(feature = "hiqlite-store"))]
-        Ok(Vec::new())
     }
     async fn current_source_ingress_owner(
         &self,

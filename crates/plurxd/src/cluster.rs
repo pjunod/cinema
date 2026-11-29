@@ -997,6 +997,12 @@ impl Cluster {
         Some(mark.watch(&[mark.slot("cluster_node_capabilities")?]))
     }
 
+    pub(crate) async fn observed_local_ingress_boots(
+        &self,
+    ) -> Result<Vec<(String, String)>, MembershipError> {
+        self.membership.observed_local_ingress_boots().await
+    }
+
     /// Change notification over the same local applied membership as role().
     pub(crate) fn standing_watch(&self) -> StandingWatch {
         // Subscribe before sampling so a transition cannot fall between them.

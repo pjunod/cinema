@@ -99,13 +99,18 @@ activation, and the terminal row alone cannot attest to their shutdown.
 
 `crates/plurxd/src/http/shared_source_superseded.rs` observes pending
 incarnations at startup and on a change to applied ingress boot markers.
-A signed ACK can finish settlement after the last live ingress closes.
+The embedded Source member reads its locally applied markers to detect
+changes. The Store checks supersession against the authoritative state
+when writing the receipt. Transient Store errors leave the scan eligible
+for retry on the next applied event. A signed ACK can finish settlement
+after the last live ingress closes.
 Only an explicit End may request a graceful drain of an active connection.
 
 1. Check the exact media owner and writer lifetime before changing custody.
 2. Seal the ledger and record supersession for slots whose old boots are
    gone. The Store checks the fresh replacement marker in the same
-   compare-and-swap write.
+   compare-and-swap write. Without fresh replacement evidence, the slot
+   remains open and eligible for the normal drain.
 3. Wait for natural close acknowledgements or drain the live ingress on
    explicit End. Record actual closure receipts from the close exchange.
 4. End the exact media route after custody settles.
@@ -117,9 +122,10 @@ Cleanup Status verifies the known lineage and reports the durable state. It
 does not settle custody.
 
 **What stays fail-closed.**
-- A slot whose node still publishes the slot's boot, or that has stopped
-  heartbeating, stays open, and End stays unresolved, because that custody
-  is real.
+- A slot whose node still publishes the slot's boot needs a real close
+  receipt. End can request a drain and settles after the ingress confirms
+  the close. If a node stops heartbeating, End remains unresolved until
+  there is a close receipt or fresh proof of a replacement boot.
 - Start, media and Register never take this path.
 - A request this node never assigned finds no row.
 - A forwarded control or ACK takes this path only when its signed authority
