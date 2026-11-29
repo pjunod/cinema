@@ -76,8 +76,26 @@ Revised after Astra review R-3B9AA7CB round 1 (findings F-1 to F-6).
     response answers, not when the response arrived. Using it charges transit,
     relay queueing and response processing to the client, never past the
     owner's deadline.
-  - Clocks: web `performance.now()`; Apple the injected monotonic clock
-    (`PlayerController.swift:783`); Android `System.nanoTime`.
+  - **The deadline clock must keep counting while the device sleeps** (review
+    round 2). The server's deadline runs through a client's sleep, so a clock that
+    pauses can still see budget after the offer is reaped. The clocks already used
+    for control timing pause: Apple's `PlaybackControlSession.monotonicMs` uses
+    `ProcessInfo.systemUptime`, and Android's `System.nanoTime` excludes deep
+    sleep. So the deadline uses a sleep-inclusive monotonic clock:
+    - **Apple:** Swift `ContinuousClock`, which continues through sleep. It is
+      injected next to the existing clock (`PlayerController.swift:783`) so tests
+      can drive it.
+    - **Android:** `SystemClock.elapsedRealtime()` / `elapsedRealtimeNanos()`,
+      which includes deep sleep.
+    - **Web:** no browser guarantees that `performance.now()` advances through
+      sleep. The client counts elapsed time as the larger of the
+      `performance.now()` and `Date.now()` deltas, so a sleep or a frozen tab
+      always shortens the budget and never extends it. After any suspension it
+      cannot measure (`visibilitychange` to visible, `pageshow` from the cache, a
+      `resume` event, or a timer firing late by more than a second), it treats
+      elapsed time as unknown. It revalidates before resuming any reversible work:
+      it either receives a fresh response for the same `action_id`, which renders a
+      new remaining time, or it withdraws.
   - `commit_reserve` is a fixed, tunable bound on the commit's own round trip
     (initially 3 s). It is a heuristic, not a guarantee, and is named as such in
     code.
@@ -91,7 +109,9 @@ Revised after Astra review R-3B9AA7CB round 1 (findings F-1 to F-6).
   resumes from suspension or backgrounding, and at the last reversible point
   before the switch. A budget already exhausted at any check means withdrawing
   immediately. A timer firing late after suspension does the same; it never starts
-  a fresh relative timer.
+  a fresh relative timer. On every client, when elapsed time across a suspension
+  cannot be trusted, the client revalidates with the server before any reversible
+  work resumes. None of this changes the exposure and settlement fences below.
 
 ### Who owns cleanup when (F-1)
 
@@ -167,6 +187,10 @@ change.
   - A duplicate offer with a smaller value shortens the running timer.
   - A response that arrives late, or a resume after suspension, withdraws
     immediately when the budget is exhausted.
+  - The server's elapsed time advances while the client's uptime clock stands
+    still (simulated sleep): Apple `ContinuousClock` and Android
+    `elapsedRealtime` still expire the budget. Web, with `performance.now()`
+    frozen and `Date.now()` advanced, withdraws or revalidates before resuming.
   - A timer callback already queued does nothing after the phase moves on.
   - Apple's shared projection carries the field.
 
