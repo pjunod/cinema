@@ -2623,7 +2623,7 @@ async fn sparse_subtitle_input_optional(
     let indexed = tokio::task::spawn_blocking(move || {
         advise_random_access(&source.handle);
         let reader = SparseReadSource {
-            source: &source.handle,
+            source: source.handle.as_ref(),
             budget: read_budget,
             foreground: read_foreground,
             cancellation: &read_cancellation,
@@ -2681,7 +2681,7 @@ async fn sparse_subtitle_input_optional(
     let read_cancellation = cancellation.clone();
     let built = tokio::task::spawn_blocking(move || {
         let reader = SparseReadSource {
-            source: &source.handle,
+            source: source.handle.as_ref(),
             budget: read_budget,
             foreground: read_foreground,
             cancellation: &read_cancellation,

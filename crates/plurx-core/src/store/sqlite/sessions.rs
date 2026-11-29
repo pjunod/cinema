@@ -16,15 +16,73 @@ use crate::domain::{
 use crate::error::StoreError;
 use crate::store::MediaSessionStore;
 
+use crate::store::adaptive_resource_attempts::{
+    schema as attempt_schema, transactions as attempts,
+};
+
+attempts::impl_attempt_store!(SqliteStore);
+
+#[cfg(test)]
+#[path = "../adaptive_resource_attempts/tests.rs"]
+mod adaptive_attempt_tests;
+
+#[async_trait]
+impl attempts::Backend for SqliteStore {
+    async fn attempt_layout(&self) -> Result<attempt_schema::Layout, StoreError> {
+        self.with_conn(|conn| {
+            Ok(if route_projection(conn)? == PRINCIPAL_ROUTE_COLS {
+                attempt_schema::Layout::Principal
+            } else {
+                attempt_schema::Layout::Legacy
+            })
+        })
+        .await
+    }
+
+    async fn attempt_read(&self, sql: String) -> Result<Vec<String>, StoreError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            route_projection(&tx)?;
+            let rows = tx
+                .prepare(&sql)?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            tx.commit()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn attempt_transaction(&self, statements: Vec<String>) -> Result<(), StoreError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            route_projection(&tx)?;
+            for sql in statements {
+                tx.execute(&sql, [])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn attempt_activate(
+        &self,
+        plan: &attempts::AdoptionPlan,
+    ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
+        activate_with_authority(self, &plan.input.activation, None, None, Some(plan)).await
+    }
+}
+
 const MAX_IN_FLIGHT_PER_USER: i64 = 32;
-const MAX_CURRENT_PER_USER: i64 = 64;
+const MAX_CURRENT_PER_USER: i64 = crate::store::MEDIA_SESSION_MAX_CURRENT_PER_USER;
 const MAX_REQUEST_ROWS_PER_USER: i64 = 4_096;
-const MAX_SESSION_ROWS_PER_USER: i64 = 4_096;
+const MAX_SESSION_ROWS_PER_USER: i64 = crate::store::MEDIA_SESSION_MAX_SESSION_ROWS_PER_USER;
 const MAX_RENEWALS: usize = 256;
 const MAX_TAKEOVER_CANDIDATES: usize = 64;
-const MAX_OWNED: i64 = 4_096;
+const MAX_OWNED: i64 = crate::store::MEDIA_SESSION_MAX_OWNED;
 const MAINTENANCE_BATCH: i64 = 256;
-const MAX_MEDIA_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_000;
+const MAX_MEDIA_MILLIS: i64 = crate::store::MEDIA_SESSION_MAX_MEDIA_MILLIS;
 const MAX_TERMINAL_ACK_BYTES: usize = 64 * 1024;
 const TAKEOVER_RECOVERY_MS: i64 = 60 * 1_000;
 const FAILED_RETENTION_MS: i64 = 60 * 60 * 1_000;
@@ -1028,7 +1086,20 @@ async fn activate_with_authority(
     activation: &MediaSessionActivation,
     authority: Option<&crate::sharing_source_sessions::SourceSessionWriteAuthority>,
     receiver: Option<&crate::sharing_receiver_sessions::ReceiverSessionWriteAuthority>,
+    adaptive: Option<&crate::store::adaptive_resource_attempts::transactions::AdoptionPlan>,
 ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
+    if let Some(plan) = adaptive {
+        if authority.is_some() || receiver.is_some() || activation != &plan.input.activation {
+            return Err(StoreError::Task(
+                "conflicting adaptive activation authority".into(),
+            ));
+        }
+        validate_activation(activation)?;
+        return crate::store::adaptive_resource_attempts::transactions::commit_adoption(
+            store, plan,
+        )
+        .await;
+    }
     let activation = activation.clone();
     let authority = authority.cloned();
     let receiver = receiver.cloned();
@@ -1638,9 +1709,13 @@ impl MediaSessionStore for SqliteStore {
                 expires,
             )) = existing
             {
+                let installed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_resource_requests')",[],|row|row.get(0))?;
+                let adaptive_held = installed && tx.query_row("SELECT EXISTS(SELECT 1 FROM media_resource_requests WHERE owner_key='local:'||?1 AND request_id=?2)",params![user_id,request_id],|row|row.get::<_,bool>(0))?;
                 let outcome =
                     if fingerprint != request_fingerprint || existing_playback != playback_id {
                         MediaSessionRequestClaim::Conflict
+                    } else if adaptive_held && state != "resolved" {
+                        MediaSessionRequestClaim::InFlight { incarnation_id: existing_incarnation, owner_node_id: owner, claim_expires_at_ms: expires }
                     } else if state == "failed" || (state == "starting" && expires <= now_ms) {
                         let reacquired = tx.execute(
                             &format!("UPDATE media_session_requests
@@ -1911,7 +1986,7 @@ impl MediaSessionStore for SqliteStore {
         activation: &MediaSessionActivation,
     ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
         validate_activation(activation)?;
-        activate_with_authority(self, activation, None, None).await
+        activate_with_authority(self, activation, None, None, None).await
     }
 
     async fn activate_receiver_media_session(
@@ -1927,7 +2002,7 @@ impl MediaSessionStore for SqliteStore {
         {
             return Err(crate::sharing::invalid());
         }
-        activate_with_authority(self, activation, None, Some(authority)).await
+        activate_with_authority(self, activation, None, Some(authority), None).await
     }
 
     async fn activate_source_media_session(
@@ -1942,7 +2017,7 @@ impl MediaSessionStore for SqliteStore {
         ) {
             return Err(crate::sharing::invalid());
         }
-        activate_with_authority(self, activation, Some(authority), None).await
+        activate_with_authority(self, activation, Some(authority), None, None).await
     }
 
     async fn settle_media_session_activation(
@@ -2957,6 +3032,29 @@ impl MediaSessionStore for SqliteStore {
                     control_receipt,
                 }));
             };
+            let adaptive_claim = tx
+                .query_row(attempts::VIEWER_COMMIT_SCHEMA, [], |row| row.get::<_, String>(0))?
+                .eq("1")
+                .then(|| {
+                    let layout = if rebuilt {
+                        attempt_schema::Layout::Principal
+                    } else {
+                        attempt_schema::Layout::Legacy
+                    };
+                    attempts::viewer_commit_claim(
+                        layout,
+                        attempt_schema::OutageFence::Standalone,
+                        &staged,
+                        &request,
+                    )
+                });
+            let adaptive_pointer_guard = match &adaptive_claim {
+                Some(claim) => {
+                    tx.execute(&claim.open, [])?;
+                    &claim.pointer_guard
+                }
+                None => "",
+            };
             // The CAS this whole milestone exists for. The predecessor comes
             // from the ledger, never from a fresh read of the pointer: a
             // pointer that moved since the preparation means a newer player
@@ -3001,7 +3099,8 @@ impl MediaSessionStore for SqliteStore {
                       JOIN quality_cancellation_receipts receipt ON receipt.receipt_key = owner.cancellation_key
                       WHERE owner.staged_incarnation_id = ?1)
                     AND (?8 = 0 OR NOT EXISTS (SELECT 1 FROM media_playback_desired
-                      WHERE {owner_3} AND playback_id = ?4 AND revision != ?8))"),
+                      WHERE {owner_3} AND playback_id = ?4 AND revision != ?8))
+                    {adaptive_pointer_guard}"),
                 params![
                     staged.staged_incarnation_id,
                     now_ms,
@@ -3014,6 +3113,9 @@ impl MediaSessionStore for SqliteStore {
                     request.control_receipt.as_ref().map(|receipt|receipt.session_id.as_str()),
                 ],
             )?;
+            if let Some(claim) = adaptive_claim {
+                tx.execute(&claim.close, [])?;
+            }
             if pointer_advanced != 1 {
                 // A newer generation exists. Abort the staged successor rather
                 // than reap it — see the trait doc; this branch is the reason
@@ -3066,10 +3168,10 @@ impl MediaSessionStore for SqliteStore {
                 tx.commit()?;
                 return Ok(None);
             }
-            let staged_owner: String = tx.query_row(
-                "SELECT owner_node_id FROM media_sessions WHERE incarnation_id = ?1",
+            let (staged_owner, staged_epoch): (String, i64) = tx.query_row(
+                "SELECT owner_node_id, owner_epoch FROM media_sessions WHERE incarnation_id = ?1",
                 [staged.staged_incarnation_id.as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             let predecessor = tx
                 .query_row(
@@ -3123,7 +3225,7 @@ impl MediaSessionStore for SqliteStore {
             tx.execute(
                 &format!("UPDATE job_leases
                     SET expires_at_ms = ?1, revision = revision + 1, updated_at_ms = ?2
-                  WHERE resource = ?3 AND owner_node_id = ?4 AND fence = 1
+                  WHERE resource = ?3 AND owner_node_id = ?4 AND fence = ?6
                     AND revision < 9223372036854775807
                     AND EXISTS(SELECT 1 FROM media_sessions
                       WHERE ('session:' || incarnation_id)=job_leases.resource AND {owner_5})"),
@@ -3133,6 +3235,7 @@ impl MediaSessionStore for SqliteStore {
                     format!("session:{}", staged.staged_incarnation_id),
                     staged_owner,
                     user_id,
+                    staged_epoch,
                 ],
             )?;
             tx.execute(
@@ -4681,6 +4784,17 @@ impl MediaSessionStore for SqliteStore {
                 "user_id"
             };
             let failed_cutoff = now_ms.saturating_sub(FAILED_RETENTION_MS);
+            let adaptive: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_resource_requests')", [], |row| row.get(0))?;
+            let adaptive_layout = if owner_column == "owner_key" { attempt_schema::Layout::Principal } else { attempt_schema::Layout::Legacy };
+            let any_adaptive: bool = tx.query_row(&format!("SELECT NOT({})",attempt_schema::absent_guard()),[],|row|row.get(0))?;
+            if any_adaptive && (!adaptive || !attempt_schema::sqlite_ready(&tx,adaptive_layout)?) {
+                return Err(StoreError::Migration("adaptive maintenance authority unavailable".into()));
+            }
+            let ordinary_request = attempt_schema::ordinary_request_filter(adaptive_layout,"media_session_requests",adaptive);
+            let ordinary_request_alias = attempt_schema::ordinary_request_filter(adaptive_layout,"request",adaptive);
+            let ordinary_route = attempt_schema::ordinary_route_filter("media_sessions",adaptive);
+            let ordinary_route_alias = attempt_schema::ordinary_route_filter("session",adaptive);
+            let ordinary_lease = attempt_schema::ordinary_lease_filter("lease",adaptive);
             let retained_cutoff = now_ms.saturating_sub(RESOLVED_RETENTION_MS);
             let retire_before = now_ms.saturating_sub(TAKEOVER_RECOVERY_MS);
             // Compiling a media_sessions UPDATE expands its trigger graph even
@@ -4842,23 +4956,23 @@ impl MediaSessionStore for SqliteStore {
                 params![MAINTENANCE_BATCH],
             )?;
             tx.execute(
-                "DELETE FROM media_session_requests WHERE rowid IN (
+                &format!("DELETE FROM media_session_requests WHERE rowid IN (
                    SELECT rowid FROM media_session_requests
-                    WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'starting' AND claim_expires_at_ms <= ?1
-                    ORDER BY claim_expires_at_ms, rowid LIMIT ?2)",
+                    WHERE {ordinary_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'starting' AND claim_expires_at_ms <= ?1
+                    ORDER BY claim_expires_at_ms, rowid LIMIT ?2)"),
                 params![now_ms, MAINTENANCE_BATCH],
             )?;
             tx.execute(
-                "DELETE FROM media_session_requests WHERE rowid IN (
+                &format!("DELETE FROM media_session_requests WHERE rowid IN (
                    SELECT rowid FROM media_session_requests
-                    WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'failed' AND updated_at_ms < ?1
-                    ORDER BY updated_at_ms, rowid LIMIT ?2)",
+                    WHERE {ordinary_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'failed' AND updated_at_ms < ?1
+                    ORDER BY updated_at_ms, rowid LIMIT ?2)"),
                 params![failed_cutoff, MAINTENANCE_BATCH],
             )?;
             tx.execute(
                 &format!("DELETE FROM media_session_requests WHERE rowid IN (
                    SELECT request.rowid FROM media_session_requests request
-                    WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=request.incarnation_id) AND request.state = 'resolved' AND request.updated_at_ms < ?1
+                    WHERE {ordinary_request_alias} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=request.incarnation_id) AND request.state = 'resolved' AND request.updated_at_ms < ?1
                       AND NOT EXISTS (SELECT 1 FROM media_sessions session
                         WHERE session.incarnation_id = request.incarnation_id
                           AND session.{owner_column} = request.{owner_column}
@@ -4868,12 +4982,12 @@ impl MediaSessionStore for SqliteStore {
                 params![retained_cutoff, now_ms, MAINTENANCE_BATCH],
             )?;
             tx.execute(
-                "DELETE FROM job_leases WHERE rowid IN (
+                &format!("DELETE FROM job_leases WHERE rowid IN (
                    SELECT lease.rowid FROM job_leases lease
                    JOIN media_sessions session
                      ON lease.resource = 'session:' || session.incarnation_id
-                    WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=session.incarnation_id) AND session.state = 'ended' AND session.updated_at_ms < ?1
-                    ORDER BY session.updated_at_ms, lease.rowid LIMIT ?2)",
+                    WHERE {ordinary_route_alias} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=session.incarnation_id) AND session.state = 'ended' AND session.updated_at_ms < ?1
+                    ORDER BY session.updated_at_ms, lease.rowid LIMIT ?2)"),
                 params![retained_cutoff, MAINTENANCE_BATCH],
             )?;
             tx.execute(
@@ -4903,19 +5017,19 @@ impl MediaSessionStore for SqliteStore {
                 ORDER BY receipt.updated_at_ms, receipt.receipt_key LIMIT ?2)",
                 params![now_ms.saturating_sub(60_000), MAINTENANCE_BATCH])?;
             tx.execute(
-                "DELETE FROM media_sessions WHERE rowid IN (
+                &format!("DELETE FROM media_sessions WHERE rowid IN (
                    SELECT rowid FROM media_sessions
-                    WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_sessions.incarnation_id) AND state = 'ended' AND updated_at_ms < ?1
-                    ORDER BY updated_at_ms, rowid LIMIT ?2)",
+                    WHERE {ordinary_route} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_sessions.incarnation_id) AND state = 'ended' AND updated_at_ms < ?1
+                    ORDER BY updated_at_ms, rowid LIMIT ?2)"),
                 params![retained_cutoff, MAINTENANCE_BATCH],
             )?;
             tx.execute(
-                "DELETE FROM job_leases WHERE rowid IN (
+                &format!("DELETE FROM job_leases WHERE rowid IN (
                    SELECT lease.rowid FROM job_leases lease
-                    WHERE lease.resource LIKE 'session:%' AND lease.updated_at_ms < ?1
+                    WHERE {ordinary_lease} AND lease.resource LIKE 'session:%' AND lease.updated_at_ms < ?1
                       AND NOT EXISTS (SELECT 1 FROM media_sessions session
                         WHERE lease.resource = 'session:' || session.incarnation_id)
-                    ORDER BY lease.updated_at_ms, lease.rowid LIMIT ?2)",
+                    ORDER BY lease.updated_at_ms, lease.rowid LIMIT ?2)"),
                 params![retained_cutoff, MAINTENANCE_BATCH],
             )?;
             tx.commit()?;

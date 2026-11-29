@@ -743,7 +743,7 @@ to the requirement for an active grant.
 | POST `/grant/rotation`, GET `/grant/rotation/{id}` | §3.3; old credential status-only after swap |
 | POST `/grant/end` | The credential holder ends its own grant (pending or active → `disabled`); idempotent. Advertised as identity feature `grant_end_v1`; a receiver sends it only to a Source that advertises it |
 | GET `/libraries` | This grant's local movie/show libraries |
-| GET `/libraries/{id}/items` | §6 paginated browse/search |
+| GET `/libraries/{id}/items` | §6 paginated browse/search. Browse v2 (identity feature `catalogue_browse_v2`): `browse=2` with optional `sort` (`added`, `year`, `resolution`; title is the default and keeps its cursor digest) answers the first page with `total` and every movie or episode with `resolution` (best stored file height). A receiver sends that form only to a Source that advertises it; a v1 Source answers in title order with neither field |
 | GET `/items/{id}`, GET `/items/{id}/children` | Grant-checked metadata and hierarchy |
 | POST `/items:batch` | At most 200 IDs; per-ID current metadata/authorization outcome, no out-of-scope metadata; §6 |
 | GET `/art/{resource}` | Grant-bound opaque artwork resource; no filename lookup supplied by B |

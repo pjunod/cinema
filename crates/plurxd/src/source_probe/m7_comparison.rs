@@ -93,7 +93,7 @@ pub(super) struct TitleContext<'a> {
     pub file: &'a MediaFile,
     pub demand: &'a TitleDemand,
     pub tools: &'a ToolSet,
-    pub admission: &'a FragmentAdmission,
+    pub admission: &'a Arc<FragmentAdmission>,
     pub fence: &'a JobFence,
     pub cancel: &'a CancellationToken,
     pub shutdown: &'a CancellationToken,

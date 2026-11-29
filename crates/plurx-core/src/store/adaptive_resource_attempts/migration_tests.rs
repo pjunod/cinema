@@ -1,0 +1,212 @@
+//! Synthetic SQL audit-history fixtures, never physical-close proof or API.
+use super::*;
+
+fn evaluate(conn: &rusqlite::Connection, predicate: &str) -> bool {
+    conn.query_row(&format!("SELECT ({predicate})"), [], |row| row.get(0))
+        .expect("exact schema predicate")
+}
+
+#[tokio::test]
+async fn synthetic_closed_audit_keeps_three_worker_sequence_and_epoch_bound() {
+    let (store, first) = fixture().await;
+    let claimed = match store.claim_adaptive_attempt(&first).await.expect("first") {
+        AttemptMutation::Applied(s) => s,
+        other => panic!("{other:?}"),
+    };
+    let next = |status: &RequestStatus| {
+        let mut claim = first.clone();
+        claim.context.operation_id = Uuid::new_v4();
+        claim.context.expected_request_sequence = status.sequence;
+        claim.key.attempt_id = Uuid::new_v4();
+        claim.key.route_incarnation_id = Uuid::new_v4();
+        claim.key.session_id = Uuid::new_v4();
+        claim.key.ordinal = status.next_ordinal;
+        claim.key.owner_epoch = i64::from(status.next_ordinal);
+        claim.key.worker_node_id = Uuid::new_v4().to_string();
+        claim.domains = vec![claim.key.worker_node_id.clone()];
+        claim
+    };
+    let second = next(&claimed);
+    let two = match store.claim_adaptive_attempt(&second).await.expect("second") {
+        AttemptMutation::Applied(s) => s,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        store
+            .claim_adaptive_attempt(&next(&two))
+            .await
+            .expect("third unresolved"),
+        AttemptMutation::Refused(AttemptRefusal::Bound)
+    );
+    store
+        .with_conn(|conn| {
+            // Isolated no-resource fixture seeding, not a production close API.
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DROP TRIGGER media_resource_attempt_update", [])?;
+            tx.execute("UPDATE media_resource_attempts SET phase='closed'", [])?;
+            let (_, sql) = schema::trigger_objects(schema::Layout::Legacy)
+                .into_iter()
+                .find(|(name, _)| name == "media_resource_attempt_update")
+                .expect("exact trigger");
+            tx.execute(&sql, [])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .expect("synthetic terminal audits");
+    let status = store
+        .adaptive_request_status(&first.binding.key, &first.binding.principal)
+        .await
+        .expect("authority")
+        .expect("frozen sequence");
+    let third = next(&status);
+    let three = match store
+        .claim_adaptive_attempt(&third)
+        .await
+        .expect("third total")
+    {
+        AttemptMutation::Applied(s) => s,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(three.attempts.len(), 3);
+    assert_eq!(three.attempts[2].key.owner_epoch, 3);
+    assert_eq!(three.next_ordinal, 4);
+    assert!(
+        store.claim_adaptive_attempt(&next(&three)).await.is_err(),
+        "no hidden fourth ordinal or wrap"
+    );
+}
+
+#[tokio::test]
+async fn expired_unknown_attempt_refuses_source_rebuild_and_preserves_history() {
+    let (store, claim) = fixture().await;
+    store
+        .claim_adaptive_attempt(&claim)
+        .await
+        .expect("committed obligation");
+    store
+        .with_conn(|conn| {
+            assert!(
+                !evaluate(conn, &schema::migration_drained_guard()),
+                "expired starting route never proves physical closure"
+            );
+            let transaction = conn.unchecked_transaction()?;
+            assert!(transaction
+                .execute(&schema::assertion(&schema::migration_drained_guard()), [])
+                .is_err());
+            transaction.rollback()?;
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM media_resource_attempts", [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM media_resource_operations", [], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+                1
+            );
+            Ok(())
+        })
+        .await
+        .expect("migration refusal");
+}
+
+#[tokio::test]
+#[cfg(feature = "hiqlite-store")]
+async fn drained_source_rebind_preserves_synthetic_terminal_audit_bytes_and_operations() {
+    let (store, claim) = fixture().await;
+    store
+        .claim_adaptive_attempt(&claim)
+        .await
+        .expect("actual coordination");
+    store.with_conn(|conn| {
+        // No worker or resource ever exists in this fixture. Directly seed a
+        // terminal audit fact after detaching guards in THIS disposable DB;
+        // this is not a physical receipt and introduces no production writer.
+        let tx=conn.unchecked_transaction()?;
+        for (name,_) in schema::trigger_objects(schema::Layout::Legacy) { tx.execute(&format!("DROP TRIGGER {name}"),[])?; }
+        tx.execute("UPDATE media_resource_attempts SET phase='closed'",[])?;
+        tx.execute("UPDATE media_session_requests SET state='failed'",[])?;
+        tx.execute("UPDATE media_sessions SET state='ended',terminal_reason='replaced',lease_expires_at_ms=1",[])?;
+        tx.execute("UPDATE job_leases SET expires_at_ms=1",[])?;
+        for (_,sql) in schema::trigger_objects(schema::Layout::Legacy) {tx.execute(&sql,[])?;}
+        tx.commit()?;
+        assert!(evaluate(conn,&schema::migration_drained_guard()));
+        let before:(String,String,String)=conn.query_row("SELECT binding_json,key_json,payload_digest FROM media_resource_requests r JOIN media_resource_attempts a USING(owner_key,request_id,request_incarnation_id) JOIN media_resource_operations o ON o.attempt_id=a.attempt_id",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let tx=conn.unchecked_transaction()?;
+        tx.execute(&schema::assertion(&schema::migration_drained_guard()),[])?;
+        for sql in crate::store::sharing_source_layout::provisioned_adaptive_layout_statements() {tx.execute(&sql,[])?;}
+        tx.commit()?;
+        assert!(schema::sqlite_ready(conn,schema::Layout::Principal)?);
+        let after:(String,String,String)=conn.query_row("SELECT binding_json,key_json,payload_digest FROM media_resource_requests r JOIN media_resource_attempts a USING(owner_key,request_id,request_incarnation_id) JOIN media_resource_operations o ON o.attempt_id=a.attempt_id",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!(before,after,"immutable request/attempt/op history survives actual rebuild");
+        conn.execute("CREATE TRIGGER unrecognized_principal_writer AFTER UPDATE ON media_sessions BEGIN SELECT 1; END",[])?;
+        assert!(!schema::sqlite_ready(conn,schema::Layout::Principal)?);
+        Ok(())
+    }).await.expect("real source rebuild transaction");
+}
+
+#[test]
+fn partial_future_and_extra_schema_objects_remain_unavailable_without_repair() {
+    for mode in ["partial", "future", "extra"] {
+        let conn = rusqlite::Connection::open_in_memory().expect("fixture");
+        SqliteStore::apply_migrations_for_test(&conn, crate::store::SQLITE_SCHEMA_VERSION)
+            .expect("legacy");
+        schema::install_sqlite_checked(&conn).expect("install");
+        match mode {
+            "partial" => {
+                conn.execute("DROP TRIGGER media_resource_route_update", [])
+                    .expect("partial fixture");
+            }
+            "future" => {
+                conn.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE media_resource_schema SET version=2; PRAGMA ignore_check_constraints=OFF;").expect("synthetic future marker");
+            }
+            _ => {
+                conn.execute("CREATE TRIGGER unknown_writer AFTER UPDATE ON media_sessions BEGIN SELECT 1; END",[]).expect("extra writer");
+            }
+        }
+        let before=conn.query_row("SELECT group_concat(name||coalesce(sql,''),'|') FROM (SELECT name,sql FROM sqlite_master ORDER BY name)",[],|row|row.get::<_,String>(0)).expect("schema before");
+        assert!(!schema::sqlite_ready(&conn, schema::Layout::Legacy).expect("unavailable"));
+        schema::install_sqlite_checked(&conn).expect("preserve partial/future, never rebuild");
+        let after=conn.query_row("SELECT group_concat(name||coalesce(sql,''),'|') FROM (SELECT name,sql FROM sqlite_master ORDER BY name)",[],|row|row.get::<_,String>(0)).expect("schema after");
+        assert_eq!(before, after, "{mode}: no destructive repair");
+    }
+}
+
+#[tokio::test]
+async fn exact_v1_attempt_adjunct_upgrades_without_rewriting_history() {
+    let (store, claim) = fixture().await;
+    store
+        .claim_adaptive_attempt(&claim)
+        .await
+        .expect("historical operation");
+    store.with_conn(|conn| {
+        let before: (String,String,String,String) = conn.query_row("SELECT r.binding_json,a.key_json,a.last_payload_digest,o.payload_digest FROM media_resource_requests r JOIN media_resource_attempts a USING(owner_key,request_id,request_incarnation_id) JOIN media_resource_operations o ON o.operation_id=a.last_operation_id", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+        let old = schema::legacy_objects(schema::Layout::Legacy);
+        let current = schema::objects(schema::Layout::Legacy);
+        let tx = conn.unchecked_transaction()?;
+        for (name, sql) in &current {
+            match old.iter().find(|(candidate, _)| candidate == name) {
+                Some((_, historical)) if historical != sql => {
+                    tx.execute(&format!("DROP TRIGGER {name}"), [])?;
+                    tx.execute(historical, [])?;
+                }
+                None if name != "media_resource_close_operations" => {
+                    tx.execute(&format!("DROP TRIGGER {name}"), [])?;
+                }
+                _ => {}
+            }
+        }
+        tx.execute("DROP TABLE media_resource_close_operations", [])?;
+        tx.execute("UPDATE media_resource_schema SET revision=0", [])?;
+        tx.commit()?;
+        let rows = conn.prepare(schema::CATALOG_SQL)?.query_map([], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<Result<Vec<(String,String)>,_>>()?;
+        assert!(schema::verify_legacy_shape(&rows,schema::Layout::Legacy));
+        schema::install_sqlite_checked(conn)?;
+        assert!(schema::sqlite_ready(conn,schema::Layout::Legacy)?);
+        let after: (String,String,String,String) = conn.query_row("SELECT r.binding_json,a.key_json,a.last_payload_digest,o.payload_digest FROM media_resource_requests r JOIN media_resource_attempts a USING(owner_key,request_id,request_incarnation_id) JOIN media_resource_operations o ON o.operation_id=a.last_operation_id", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+        assert_eq!(before,after,"immutable v1 rows survived exact additive upgrade");
+        Ok(())
+    }).await.expect("recognized v1 upgrade");
+}

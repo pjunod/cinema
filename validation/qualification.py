@@ -180,6 +180,12 @@ def bind_manual_scope(environment, repository):
     return binding
 
 
+def _require(condition: object) -> None:
+    """An explicit check that Python's optimization mode cannot strip."""
+    if not condition:
+        raise AssertionError
+
+
 def _ensure_task_history_tips(environment: Mapping[str, str], repository: Path,
                               tips: tuple[str, str]) -> None:
     """Full checkout normally has both API tips. Fetch exact objects if a ref advanced."""
@@ -237,26 +243,27 @@ def resolve_effort_history_binding(environment: Mapping[str, str], repository: P
         pr = api_document(environment, "/pulls/" + str(scope["pr"]))
         head = pr["head"]
         base = pr["base"]
-        assert pr["number"] == scope["pr"] and pr["state"] == "open" and pr.get("merged") is False
-        assert head["repo"]["id"] == base["repo"]["id"] == scope["repository"]
-        assert head["ref"] == branch and head["sha"] == commit
-        assert base["ref"] == scope["base"] and base["ref"].startswith("effort/")
+        _require(pr["number"] == scope["pr"] and pr["state"] == "open" and pr.get("merged") is False)
+        _require(head["repo"]["id"] == base["repo"]["id"] == scope["repository"])
+        _require(head["ref"] == branch and head["sha"] == commit)
+        _require(base["ref"] == scope["base"] and base["ref"].startswith("effort/"))
         head_tip = api_document(environment, "/branches/" + urllib.parse.quote(branch, safe=""))["commit"]["id"]
         # Forgejo reports the effort tip and task fork in one PR snapshot.
         # A second read of the moving effort branch can see a later merge.
         base_tip = base["sha"]
         main_tip = api_document(environment, "/branches/main")["commit"]["id"]
-        assert head_tip == commit
+        _require(head_tip == commit)
         task_base = pr["merge_base"]
-        assert all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base_tip, main_tip, task_base))
+        _require(all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base_tip, main_tip, task_base)))
         _ensure_task_history_tips(environment, repository, (base_tip, main_tip))
-        assert _unique_merge_base(repository, commit, base_tip) == task_base
+        _require(_unique_merge_base(repository, commit, base_tip) == task_base)
         # Audit the main history incorporated by this task's own effort fork.
         # Main and the effort can both receive other merges after dispatch.
-        landed_base = _unique_merge_base(repository, task_base, main_tip)
+        included_main = _unique_merge_base(repository, task_base, main_tip)
     except (ReceiptError, KeyError, TypeError, AssertionError, subprocess.TimeoutExpired) as exc:
         raise QualificationError("effort task identity, live tips or fork ancestry mismatch") from exc
-    return dict(base_sha=landed_base, effort_sha=task_base, head_sha=commit, pull_request=scope["pr"])
+    return dict(base_sha=included_main, main_sha=main_tip, effort_sha=task_base,
+                head_sha=commit, pull_request=scope["pr"])
 
 
 def build_receipt(

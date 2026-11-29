@@ -118,3 +118,11 @@ test("retirement during the Retry-After wait cancels the retry",async()=>{
  f.h.hydrate(f.root);for(let n=0;n<20;n++)await new Promise(r=>setTimeout(r,1));f.h.retire();await f.idle();
  assert.equal(calls,1);assert.equal(canvas.draws,0);assert.equal(f.h.snapshot().compressed.bytes,0);
 });
+test("metadata routes allow only the closed sort, show and limit values on library item lists",async()=>{
+ const f=harness(),base="/shared/imports/"+ref.import_id+"/libraries/"+ref.library_id+"/items";
+ f.setMetadata(async()=>({items:[],next_cursor:null}));
+ for(const query of ["?limit=12","?limit=100&sort=added","?limit=200&sort=year&show=inprogress","?limit=100&sort=resolution&show=watched&q=x","?show=unwatched"])await f.h.metadata(base+query,f.capture);
+ for(const query of ["?limit=13","?limit=50","?sort=title","?sort=name","?show=all","?show=seen","?sort=year&sort=added","?show=watched&show=watched"])await assert.rejects(f.h.metadata(base+query,f.capture),query);
+ // sort and show are never accepted on item reads, children or history.
+ for(const path of ["/shared/imports/"+ref.import_id+"/items/5/children?sort=year","/shared/imports/"+ref.import_id+"/items/5?show=watched","/shared/continue-watching?sort=year","/shared/imports/"+ref.import_id+"/libraries?show=watched"])await assert.rejects(f.h.metadata(path,f.capture),path);
+});
