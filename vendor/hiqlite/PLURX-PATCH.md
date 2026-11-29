@@ -1,9 +1,9 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries thirty-seven patches for clustered deployments. An
+Apache-2.0. Plurx carries thirty-eight patches for clustered deployments. An
 upstream release can retire the twelve generic bugs and the one dependency-only
-constraint; the other twenty-four patches encode Plurx policies.
+constraint. Twenty-five patches encode Plurx policies.
 
 **Owner:** Paul Junod (repository owner). `pending M6` means the generic fix
 still needs a public upstream issue or pull request; it is deliberately not a
@@ -48,6 +48,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 35 | Bounded passive DB AppendEntries timing observations | plurx policy | — | Never; Plurx needs bounded source/term/endpoint-scoped passive observations. An equivalent upstream mechanism may replace this implementation after the same contracts pass. |
 | 36 | `NodeConfig::listeners`: serve on caller-owned Raft and API sockets | generic bug | pending M6 | Upstream accepts and validates both caller-owned listeners without closing and rebinding their addresses. |
 | 37 | Negotiated Raft pre-vote transport | plurx policy | — | Never; Plurx's C4 remedy needs pre-vote negotiated per Raft stream so a rolling upgrade never resets a stream. Retire the transport half only when native OpenRaft pre-vote travels on an equally negotiated, authenticated RPC. |
+| 38 | Stable SQLite plans on the replicated writer | plurx policy | — | Never; use an upstream writer-only configuration once it provides binding-stable plans and preserves schema invalidation. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -699,13 +700,19 @@ patch description remains the historical/local contract; row 19 stays
   `s3-simple`, so the fork's own lock and test lanes build the patched engine
   for both itself and `hiqlite-wal`.
   Files: `src/network/raft_server.rs`, `src/network/raft_client.rs`, `src/network/web_socket_connect.rs`, `Cargo.toml`, `Cargo.lock`.
+- SQLite's query planner stability guarantee keeps a reused statement from
+  recompiling its triggers on the serialized Raft writer when bindings change.
+  Read connections keep SQLite's default policy. The
+  `bind_stable_writer_reprepares_after_trigger_ddl` test verifies stable bindings
+  and checks that a new trigger still invalidates an existing statement.
+  Source is `src/store/state_machine/sqlite/state_machine.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
 upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34 and 36: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
-(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35 and 37) still needs a patch. Their
-drop condition is `Never` by design (ARCHITECTURE §7 decision 10), so no
+(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37 and 38)
+still needs a patch. Their drop condition is `Never` by design (ARCHITECTURE §7 decision 10), so no
 upstream release retires them on its own: a policy row leaves only when
 upstream offers a way to express it without patching this source, or when the
 owner decides Plurx no longer needs it, recorded as a change to that row. Until
