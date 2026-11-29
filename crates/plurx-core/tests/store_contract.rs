@@ -34870,6 +34870,92 @@ async fn media_contract_runs_through_dyn_store() {
             grafted.get("chapters").is_some(),
             "the graft keeps the rest of the probe"
         );
+        // A census run on another node that concluded nothing does not undo
+        // a verdict for the same revision; for a revision the verdict does
+        // not describe, or after more index attempts, it is written.
+        let inconclusive = r#"{"revision":1,"verdict":"inconclusive","size":0,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(!store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                inconclusive
+            )
+            .await
+            .expect("inconclusive over a verdict"));
+        let census_verdict = |probe: Option<String>| -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(&probe.expect("probe JSON"))
+                .expect("probe JSON parses")["plurx_hevc_parameter_sets"]
+                .clone()
+        };
+        assert_eq!(
+            census_verdict(store.get_file_probe_json(movie_file).await.expect("probe"))["verdict"],
+            "varying"
+        );
+        let other_revision = r#"{"revision":1,"verdict":"inconclusive","size":1,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                other_revision
+            )
+            .await
+            .expect("inconclusive for another revision"));
+        let counted = r#"{"revision":1,"verdict":"inconclusive","size":1,"mtime":0,"samples":1,"differing":0,"index_attempts":1}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, counted)
+            .await
+            .expect("a counted index attempt"));
+        assert!(!store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                other_revision
+            )
+            .await
+            .expect("an uncounted run over a counted one"));
+        assert_eq!(
+            census_verdict(store.get_file_probe_json(movie_file).await.expect("probe"))
+                ["index_attempts"],
+            1
+        );
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
+            .await
+            .expect("a verdict over an inconclusive record"));
+        // A record this build cannot read (a later build's verdict) answers
+        // nothing here, so it does not hold back an inconclusive record.
+        let unknown = r#"{"revision":1,"verdict":"later","size":2,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, unknown)
+            .await
+            .expect("an unknown verdict"));
+        let after_unknown = r#"{"revision":1,"verdict":"inconclusive","size":2,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                after_unknown
+            )
+            .await
+            .expect("inconclusive over an unknown verdict"));
+        let no_verdict = r#"{"revision":1,"size":3,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, no_verdict)
+            .await
+            .expect("a record with no verdict"));
+        let after_none = r#"{"revision":1,"verdict":"inconclusive","size":3,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, after_none)
+            .await
+            .expect("inconclusive over a record with no verdict"));
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
+            .await
+            .expect("the verdict again"));
         assert!(!store
             .merge_file_probe_hevc_parameter_sets(empty_file, 2_000, 20, census)
             .await

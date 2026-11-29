@@ -1557,6 +1557,8 @@ mod tests {
             observing_node_id: 2,
             observed_at_unix_ms: 17,
             owned_async_tasks: 0,
+            raft_connection_async_tasks: 0,
+            raft_connections: Vec::new(),
             observations: Vec::new(),
             local_request_started_at: None,
             local_receipt_at: None,

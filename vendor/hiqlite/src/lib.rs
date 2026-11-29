@@ -86,8 +86,9 @@ pub use crate::store::state_machine::sqlite::state_machine::{
 };
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub use crate::transport_status::{
-    LocalSnapshotTransportStatus, SnapshotTransportDirection, SnapshotTransportObservation,
-    SnapshotTransportPhase, SnapshotTransportStatus,
+    LocalSnapshotTransportStatus, RaftConnectionCount, RaftConnectionDirection,
+    SnapshotTransportDirection, SnapshotTransportObservation, SnapshotTransportPhase,
+    SnapshotTransportStatus,
 };
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub use crate::{client::Client, error::Error};

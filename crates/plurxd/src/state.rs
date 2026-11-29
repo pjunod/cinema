@@ -9699,7 +9699,10 @@ impl JobManager {
                     self.settle_index_priority(&transcode, file_id);
                     continue;
                 };
-                if plurx_core::transcode::hevc_census::needs_census(&file, probe.as_deref()) {
+                if plurx_core::transcode::hevc_census::needs_conclusive_census(
+                    &file,
+                    probe.as_deref(),
+                ) {
                     let Some(held) =
                         admit_local_fragment_work(&transcode, &mut took_queued_turn).await
                     else {
@@ -9709,7 +9712,7 @@ impl JobManager {
                     let established = local_index_until_foreground(
                         &transcode,
                         &held,
-                        crate::hevc_census::ensure_index_census(self.store.as_ref(), &file),
+                        crate::hevc_census::ensure_local_index_census(self.store.as_ref(), &file),
                     )
                     .await;
                     match established {
@@ -10369,7 +10372,10 @@ impl JobManager {
                 let Ok(probe) = self.store.get_file_probe_json(file.id).await else {
                     continue;
                 };
-                if plurx_core::transcode::hevc_census::needs_census(&file, probe.as_deref()) {
+                if plurx_core::transcode::hevc_census::needs_conclusive_census(
+                    &file,
+                    probe.as_deref(),
+                ) {
                     match self
                         .request_file_analysis_for_identity(
                             file_id,

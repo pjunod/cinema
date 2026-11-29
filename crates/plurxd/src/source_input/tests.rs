@@ -89,6 +89,7 @@ async fn input_with_observer(
         cache_hits: AtomicU64::new(0),
         read_failed: std::sync::atomic::AtomicBool::new(false),
         physical_read_failed: std::sync::atomic::AtomicBool::new(false),
+        read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
         cached_bytes: std::sync::atomic::AtomicUsize::new(0),
         read_gate,
     });
@@ -168,6 +169,7 @@ async fn companion_read_window_tracks_selected_purpose_at_physical_read() {
         cache_hits: AtomicU64::new(0),
         read_failed: std::sync::atomic::AtomicBool::new(false),
         physical_read_failed: std::sync::atomic::AtomicBool::new(false),
+        read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
         cached_bytes: std::sync::atomic::AtomicUsize::new(0),
         read_gate: Some(Arc::clone(&gate)),
     });
@@ -539,11 +541,16 @@ async fn census_input_ceiling_is_immutable_and_cannot_borrow_a_later_inputs_budg
         .expect("bounded source read");
     assert_eq!(first.len(), SOURCE_HTTP_CHUNK);
     assert_eq!(census.observation().source_bytes, SOURCE_HTTP_CHUNK as u64);
+    assert!(!census.source_read_ceiling_exhausted());
     assert!(
         read_source(&census.state, SOURCE_HTTP_CHUNK as u64, bytes.len() as u64)
             .await
             .is_err()
     );
+    // The census tells a spent ceiling (the same reads spend it again) from
+    // a read the moment stopped.
+    assert!(census.source_read_ceiling_exhausted());
+    assert!(!census.source_physical_read_failed());
     let (primary, _primary_file, _primary_budget) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
     assert_ne!(primary.url(), census.url());
     assert_eq!(
@@ -559,6 +566,7 @@ async fn census_input_ceiling_is_immutable_and_cannot_borrow_a_later_inputs_budg
             .is_err(),
         "late census URL never sees primary allowance"
     );
+    assert!(!primary.source_read_ceiling_exhausted());
     census.close_and_wait().await.expect("join census input");
     primary.close_and_wait().await.expect("join primary input");
 }
