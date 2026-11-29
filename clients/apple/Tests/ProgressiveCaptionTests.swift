@@ -743,7 +743,7 @@ final class ProgressiveCaptionTests: XCTestCase {
             default: false, forced: false, text: true, native: true, downloadedSubtitleId: fixture.asset)
         var refreshed = initial
         refreshed.subtitles = [saved]
-        let caps = Caps.snapshot().document, player = CaptionHandoffPlayer()
+        let caps = Caps.snapshot(displayPeak: .nits1000).document, player = CaptionHandoffPlayer()
         player.allowsExternalPlayback = true
         var decisions = 0, starts = 0, exactPreparations = 0, nativeCommits = 0
         var allowSaved = false
@@ -757,6 +757,10 @@ final class ProgressiveCaptionTests: XCTestCase {
             makePlayerItem: { _ in CaptionHandoffItem(asset: AVMutableComposition()) },
             requestPlaybackDecision: { _, _, _, _ in
                 decisions += 1
+                if decisions > 1 {
+                    XCTAssertEqual(Caps.PresentationContext.admittedDisplay, caps.display,
+                        "Refreshing the stored subtitle must retain the display peak of the playing title")
+                }
                 return (decisions == 1 ? initial : refreshed, caps)
             },
             mediaSelectionPreparation: .init(native: { index, _, _ in

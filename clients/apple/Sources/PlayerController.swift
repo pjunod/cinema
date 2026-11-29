@@ -4817,8 +4817,10 @@ final class PlayerController: ObservableObject {
         guard ownsSelection() else { return false }
         do {
             let quality: PlaybackQuality = selectedHeight.map(Self.initialQuality(height:)) ?? (selectedQualityIsOriginal ? .original : .auto)
-            let refreshed = try await requestPlaybackDecision(model, context,
-                PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: PrePlaySelection.subtitleOff), quality)
+            let refreshed = try await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display) {
+                try await requestPlaybackDecision(model, context,
+                    PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: PrePlaySelection.subtitleOff), quality)
+            }
             guard ownsSelection(), !isChangingStream, player.currentItem === incumbent,
                   refreshed.decision.fileId == fileId, let tracks = refreshed.decision.subtitles else { return false }
             decision?.subtitles = tracks
