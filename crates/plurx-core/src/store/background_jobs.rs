@@ -3851,6 +3851,13 @@ pub trait BackgroundJobStore: Send + Sync {
 
     async fn job_attempts(&self, job_id: &str) -> Result<Vec<JobAttemptObservation>, StoreError>;
     async fn list_jobs(&self, query: JobQuery) -> Result<JobPage, StoreError>;
+    /// The newest queued, running or cancelling job of `kind` for `file_id`,
+    /// read through the file-scoped index; `None` when none is in flight.
+    async fn active_file_job(
+        &self,
+        kind: JobKind,
+        file_id: i64,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
     async fn job_candidates(&self, query: CandidateQuery) -> Result<CandidatePage, StoreError>;
     async fn renew_jobs(&self, request: RenewJobs) -> Result<Vec<RenewOutcome>, StoreError>;
     /// Node-local continuation artifacts still referenced by live jobs or
@@ -6451,6 +6458,28 @@ LIMIT 1
             jobs,
             next_after_id,
         })
+    }
+
+    async fn active_file_job(
+        &self,
+        kind: JobKind,
+        file_id: i64,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        let rows = self
+            .queue_sql(
+                format!(
+                    "SELECT {JOB_JSON} AS result_json FROM background_jobs
+              WHERE kind = json_extract($1, '$.kind')
+                AND json_extract(payload_json, '$.file_id') = json_extract($1, '$.file_id')
+                AND state IN ('queued', 'running', 'cancelling')
+              ORDER BY updated_at_ms DESC LIMIT 1"
+                ),
+                encode(&serde_json::json!({"kind": kind, "file_id": file_id}))?,
+                false,
+                false,
+            )
+            .await?;
+        rows.first().map(|row| decode(row)).transpose()
     }
 }
 

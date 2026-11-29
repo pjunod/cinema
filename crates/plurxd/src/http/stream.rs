@@ -947,8 +947,7 @@ pub(super) fn caps_limit_geometry(caps: Option<&playback::DeviceCaps>) -> bool {
 /// limits still in force at `now_ms` ([`Caps::profile`]), this node's
 /// producers narrowed to the transports the document offers
 /// ([`decision_render_caps`]), and the decoder geometry measured from the
-/// source (`geometry`, when the document limits it). Pure: the decision
-/// route and the title page's per-device line both reach their answer here.
+/// source (`geometry`, when the document limits it). Pure.
 fn capability_verdict(
     file: &MediaFile,
     q: &Caps,
@@ -989,40 +988,6 @@ fn capability_verdict(
             "the measured coded frame exceeds the current decoder geometry or cadence".to_owned(),
         );
     }
-    decision
-}
-
-/// What Play's verdict reads besides the file and the device's document.
-pub(super) struct PlayVerdictInputs {
-    /// This node's producers ([`render_caps`]).
-    pub node: playback::RenderCaps,
-    /// The server's language policy, which picks the audio track judged.
-    pub prefs: plurx_core::tracks::LangPrefs,
-    /// The Developer switch for Dolby Vision-enhanced HDR10.
-    pub dv_hdr_processing: bool,
-    pub now_ms: i64,
-}
-
-/// The verdict Play would give a device with `caps` for `file` when the
-/// viewer picks no audio or subtitle track — the same steps
-/// [`decision_for_file`] takes, through the same functions, so a title page
-/// that shows it cannot disagree with Play. `geometry` is the source's
-/// measured decode facts, needed only when [`caps_limit_geometry`].
-pub(super) fn default_play_verdict(
-    file: &MediaFile,
-    caps: &playback::DeviceCaps,
-    inputs: &PlayVerdictInputs,
-    geometry: Option<&plurx_core::transcode::DecodeFacts>,
-) -> Decision {
-    let mut file = file.clone();
-    let audio = policy_audio_index(&file, &inputs.prefs);
-    set_selected_audio_default(&mut file.audio_streams, audio);
-    let q = Caps {
-        caps_v2: Some(caps.clone()),
-        ..Caps::default()
-    };
-    let mut decision = capability_verdict(&file, &q, inputs.node, inputs.now_ms, geometry);
-    apply_processed_hdr10(&mut decision, &file, Some(caps), inputs.dv_hdr_processing);
     decision
 }
 
@@ -1077,6 +1042,11 @@ pub struct DecisionResponse {
     /// reconcile it with their active playback format. HLS supplies its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enhancement: Option<plurx_core::playback::enhancement::PlaybackEnhancement>,
+    /// The item window's Picture row for this caller's device: what plays
+    /// now and what an enhancement would add (`super::picture`). Additive;
+    /// absent for a file without video.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<plurx_core::playback::picture::PictureOutlook>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_aware_auto_protocol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3158,6 +3128,14 @@ async fn decision_for_file(
                 })
         }
     });
+    let picture = super::picture::picture_for_decision(
+        state,
+        &file,
+        &decision,
+        q.caps_v2.as_ref(),
+        probe_json.as_deref(),
+    )
+    .await;
     Ok(DecisionResponse {
         enhancement: direct_enhancement(
             &file,
@@ -3169,6 +3147,7 @@ async fn decision_for_file(
                 ),
             ),
         ),
+        picture,
         display_aware_auto_protocol: Some("route-v1".to_owned()),
         quality_candidate_id,
         quality_candidates,

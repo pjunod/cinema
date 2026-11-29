@@ -59,6 +59,7 @@ mod offline;
 pub(crate) mod peer_transport;
 mod pgs_overlay;
 mod photos;
+mod picture;
 mod plex;
 pub(crate) use plex::looks_like_plex;
 #[cfg(test)]

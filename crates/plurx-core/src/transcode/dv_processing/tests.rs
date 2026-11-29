@@ -2240,3 +2240,96 @@ fn completed_profile81_signalling_uses_authored_level_instead_of_source_geometry
     );
     // This is a retained declaration-only control, not pixel/decoder acceptance.
 }
+
+fn p7_fel_catalog() -> DolbyVisionFacts {
+    DolbyVisionFacts {
+        profile: Some(7),
+        level: Some(6),
+        bl_compat_id: Some(1),
+        el_present: Some(true),
+        rpu_present: Some(true),
+    }
+}
+
+fn destination_inputs(
+    catalog: &DolbyVisionFacts,
+    preferences: DvPreferences,
+) -> ProcessedDestinationInputs<'_> {
+    ProcessedDestinationInputs {
+        preferences,
+        display_target_enabled: false,
+        sdr_display: false,
+        copy_preserves_dv: false,
+        copy_converts_dv: false,
+        catalog,
+    }
+}
+
+#[test]
+fn a_processed_destination_is_admitted_or_names_the_setting_that_keeps_it_off() {
+    let catalog = p7_fel_catalog();
+    let on = DvPreferences {
+        hdr_processing: true,
+        fel_reencode: true,
+        ..DvPreferences::default()
+    };
+    assert_eq!(
+        processed_destination(&destination_inputs(&catalog, on)),
+        ProcessedDestination::Admitted(DvDestination::Hdr10)
+    );
+    assert_eq!(
+        processed_destination(&destination_inputs(&catalog, DvPreferences::default())),
+        ProcessedDestination::Disabled {
+            destination: DvDestination::Hdr10,
+            setting: crate::store::keys::DV_HDR_PROCESSING,
+        }
+    );
+    let converted = ProcessedDestinationInputs {
+        copy_preserves_dv: true,
+        copy_converts_dv: true,
+        ..destination_inputs(&catalog, DvPreferences::default())
+    };
+    assert_eq!(
+        processed_destination(&converted),
+        ProcessedDestination::Disabled {
+            destination: DvDestination::Profile81,
+            setting: crate::store::keys::DV_FEL_REENCODE,
+        }
+    );
+    assert_eq!(
+        processed_destination(&ProcessedDestinationInputs {
+            preferences: on,
+            ..converted
+        }),
+        ProcessedDestination::Admitted(DvDestination::Profile81)
+    );
+    let sdr = ProcessedDestinationInputs {
+        sdr_display: true,
+        display_target_enabled: true,
+        ..destination_inputs(&catalog, on)
+    };
+    assert_eq!(
+        processed_destination(&sdr),
+        ProcessedDestination::Admitted(DvDestination::Sdr)
+    );
+}
+
+#[test]
+fn a_native_dolby_vision_copy_or_a_plain_source_has_no_processed_destination() {
+    let catalog = p7_fel_catalog();
+    let on = DvPreferences {
+        hdr_processing: true,
+        fel_reencode: true,
+        ..DvPreferences::default()
+    };
+    let native = ProcessedDestinationInputs {
+        copy_preserves_dv: true,
+        ..destination_inputs(&catalog, on)
+    };
+    assert_eq!(processed_destination(&native), ProcessedDestination::None);
+    let plain = DolbyVisionFacts::default();
+    assert_eq!(
+        processed_destination(&destination_inputs(&plain, on)),
+        ProcessedDestination::None
+    );
+}
