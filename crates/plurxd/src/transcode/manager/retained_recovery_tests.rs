@@ -67,6 +67,21 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
     assert!(may_start_native_fel(&resume));
     assert!(!may_prefer_prepared_native_fel(&resume));
 
+    let mut negotiated = resume;
+    negotiated
+        .candidate_context
+        .as_mut()
+        .and_then(|context| context.canonical_caps.as_mut())
+        .expect("native HLS capabilities")
+        .transports
+        .push("hls-split-av-v1".into());
+    assert!(!negotiated.split_audio);
+    assert!(!may_start_native_fel(&negotiated));
+    negotiated.start_seconds = 0.0;
+    assert!(!may_prefer_prepared_native_fel(&negotiated));
+    negotiated.split_audio = true;
+    assert!(may_prefer_prepared_native_fel(&negotiated));
+
     let exclusions: [fn(&mut SessionRequest); 8] = [
         |req| req.vod_only = true,
         |req| req.passive_vod = true,
