@@ -147,6 +147,24 @@ pub trait SharingCatalogueStore: Send + Sync {
         item: SourceId,
         user: i64,
     ) -> Result<Option<RemoteWatch>, StoreError>;
+    /// This viewer's history for up to 200 items of one assigned library, in
+    /// one read under the same import and assignment authority.
+    async fn remote_watch_page(
+        &self,
+        import: Uuid,
+        library: SourceId,
+        items: &[SourceId],
+        user: i64,
+    ) -> Result<Vec<(SourceId, RemoteWatch)>, StoreError>;
+    /// Items of one assigned library this viewer finished (`watched`) or has
+    /// started and not finished, most recent first; at most 200.
+    async fn remote_watch_items(
+        &self,
+        import: Uuid,
+        library: SourceId,
+        user: i64,
+        watched: bool,
+    ) -> Result<Vec<SourceId>, StoreError>;
     /// Explicit viewer watched-state override. One guarded statement takes the
     /// next global Source/epoch/item/user sequence, so every progress beat that
     /// was issued before the override (at or below that sequence) is stale or
@@ -363,6 +381,61 @@ impl<T: Backend> SharingCatalogueStore for T {
             .map(|row| decode_watch(row))
             .transpose()
     }
+    async fn remote_watch_page(
+        &self,
+        import: Uuid,
+        library: SourceId,
+        items: &[SourceId],
+        user: i64,
+    ) -> Result<Vec<(SourceId, RemoteWatch)>, StoreError> {
+        if user <= 0 || items.len() > 200 {
+            return Err(invalid());
+        }
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[derive(serde::Deserialize)]
+        struct Row {
+            item_id: SourceId,
+            watch: serde_json::Value,
+        }
+        let ids = serde_json::to_string(items).map_err(|_| invalid())?;
+        let sql=format!("SELECT json_object('item_id',w.remote_item_id,'watch',json_object('position_ms',w.position_ms,'duration_ms',w.duration_ms,'watched',json(CASE WHEN w.watched=1 THEN 'true' ELSE 'false' END),'sequence',w.sequence,'updated_at_ms',w.updated_at_ms)) AS payload FROM sharing_watch w WHERE w.source_server_id=(SELECT i.source_server_id {AUTH}) AND w.catalogue_epoch=(SELECT i.catalogue_epoch {AUTH}) AND w.remote_library_id=$2 AND w.user_id=$4 AND w.remote_item_id IN (SELECT value FROM json_each($3)) LIMIT 201");
+        let rows = self
+            .sharing_read(&sql, params_with(import, &library, ids, user))
+            .await?;
+        if rows.len() > items.len() {
+            return Err(invalid());
+        }
+        rows.iter()
+            .map(|row| {
+                let row: Row = serde_json::from_str(row).map_err(|_| invalid())?;
+                Ok((row.item_id, decode_watch(&row.watch.to_string())?))
+            })
+            .collect()
+    }
+    async fn remote_watch_items(
+        &self,
+        import: Uuid,
+        library: SourceId,
+        user: i64,
+        watched: bool,
+    ) -> Result<Vec<SourceId>, StoreError> {
+        if user <= 0 {
+            return Err(invalid());
+        }
+        let state = if watched {
+            "w.watched=1"
+        } else {
+            "w.watched=0 AND w.position_ms>0"
+        };
+        let sql=format!("SELECT json_quote(w.remote_item_id) AS payload FROM sharing_watch w WHERE w.source_server_id=(SELECT i.source_server_id {AUTH}) AND w.catalogue_epoch=(SELECT i.catalogue_epoch {AUTH}) AND w.remote_library_id=$2 AND w.user_id=$4 AND length(w.remote_item_id)<=19 AND {state} AND json_type($3)='null' ORDER BY w.updated_at_ms DESC,CAST(w.remote_item_id AS INTEGER) DESC LIMIT 200");
+        self.sharing_read(&sql, params_with(import, &library, "null".into(), user))
+            .await?
+            .iter()
+            .map(|row| serde_json::from_str(row).map_err(|_| invalid()))
+            .collect()
+    }
     async fn set_remote_watched(
         &self,
         update: RemoteWatchedOverride,
@@ -413,6 +486,15 @@ impl<T: Backend> SharingCatalogueStore for T {
             (RemoteProgressOutcome::Conflict, None)
         })
     }
+}
+/// The AUTH parameter order with `$3` carrying a JSON value instead of an item.
+fn params_with(import: Uuid, library: &SourceId, third: String, user: i64) -> Vec<Value> {
+    vec![
+        import.into(),
+        library.as_str().to_owned().into(),
+        third.into(),
+        user.into(),
+    ]
 }
 fn params(import: Uuid, library: &SourceId, item: &SourceId, user: i64) -> Vec<Value> {
     vec![
