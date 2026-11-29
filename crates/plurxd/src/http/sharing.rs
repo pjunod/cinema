@@ -1294,10 +1294,13 @@ async fn accept_into_ended(
         _ => return Err(conflict()),
     }
     if let Some(name) = name.filter(|n| *n != hidden.summary.source_name) {
-        let _ = state
+        // A store failure is reported; a lost CAS means another rename of
+        // this share won, which is equally fine for the accepted invitation.
+        let _renamed: MutationOutcome = state
             .store
             .rename_share_import(existing, &hidden.summary.source_name, &name, clock_ms())
-            .await;
+            .await
+            .map_err(authority)?;
     }
     if let Some(import) = state
         .store
