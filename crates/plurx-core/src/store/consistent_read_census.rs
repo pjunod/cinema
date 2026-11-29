@@ -69,7 +69,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Analysis source scope checks its view shape and marker: two more.
     // Source leases check the lease shape and the contract readiness: two more.
     // M7 startup verifies committed attempt, supersession, and outcome schema shapes.
-    ("hiqlite.rs", 97),
+    // Offline subtitle receipt and rolling AI policy upgrades each check committed shape.
+    ("hiqlite.rs", 99),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -607,6 +608,8 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("settle_migration_attempt", STARTUP),
     ("shared_caption_schema_version", STARTUP),
     ("source_arbitration_shape", STARTUP),
+    ("ai_subtitle_compat_installed", STARTUP),
+    ("has_offline_stored_subtitle_column", STARTUP),
     ("source_leases_schema_version", STARTUP),
     ("storage_domain_pending_schema_version", STARTUP),
     ("install_adaptive_attempt_schema", STARTUP),

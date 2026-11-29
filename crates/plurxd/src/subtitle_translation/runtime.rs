@@ -5,6 +5,7 @@
 //! fenced operation here. Every exit awaits its hash/child before scratch and
 //! the caller's admission can retire.
 
+use super::artifacts;
 use crate::{
     background_jobs::JobFence,
     fragment_index_cluster::{open_source_playback_fence, SourceFence},
@@ -758,8 +759,8 @@ struct OwnedCues {
 /// empty result. At the source's first and last core there is no context on
 /// the outer side, so nothing can be attributed past the file's ends.
 #[cfg(unix)]
-fn signal_core_cues(owned: OwnedCues) -> Result<Vec<TranslationCue>, StoreError> {
-    if owned.recognized == 0 {
+fn signal_core_cues(owned: OwnedCues, vad_empty: bool) -> Result<Vec<TranslationCue>, StoreError> {
+    if owned.recognized == 0 && !vad_empty {
         return Err(failure("output_invalid"));
     }
     Ok(owned.cues)
@@ -1183,6 +1184,259 @@ async fn decode_window(
 }
 
 #[cfg(unix)]
+fn detected_language(output: &[u8]) -> Option<(&str, f32)> {
+    std::str::from_utf8(output).ok()?.lines().find_map(|line| {
+        let (_, detected) = line.split_once("detected language:")?;
+        let (language, probability) = detected.trim().split_once("(p")?;
+        let language = language.trim();
+        let probability = probability
+            .trim_start()
+            .strip_prefix('=')?
+            .trim_end()
+            .strip_suffix(')')?
+            .trim()
+            .parse::<f32>()
+            .ok()?;
+        (plurx_core::store::background_jobs_transcription::whisper_language(language)
+            && (0.0..=1.0).contains(&probability))
+        .then_some((language, probability))
+    })
+}
+
+pub(crate) struct LanguageProbe {
+    pub audio_index: i64,
+    pub threads: usize,
+    pub use_vad: bool,
+    pub playhead_ms: Option<i64>,
+}
+
+#[cfg(unix)]
+fn language_probe_windows(
+    audio_start_ms: i64,
+    duration_ms: i64,
+    playhead_ms: Option<i64>,
+) -> Vec<(i64, i64)> {
+    const WINDOW_MS: i64 = 30_000;
+    let start = audio_start_ms.max(0);
+    let last = (duration_ms - WINDOW_MS).max(start);
+    let later = if last - start < 2 * WINDOW_MS {
+        (start + WINDOW_MS).min(last)
+    } else {
+        start + (last - start) / 2
+    };
+    let tail = if last - start < 3 * WINDOW_MS {
+        (start + 2 * WINDOW_MS).min(last)
+    } else {
+        last
+    };
+    let mut starts = Vec::with_capacity(3);
+    for begin in playhead_ms
+        .map(|position| position.clamp(start, last))
+        .into_iter()
+        .chain([start, later, tail])
+    {
+        if begin < duration_ms
+            && starts
+                .iter()
+                .all(|&prior: &i64| (prior - begin).abs() >= WINDOW_MS / 2)
+        {
+            starts.push(begin);
+        }
+        if starts.len() == 3 {
+            break;
+        }
+    }
+    starts
+        .into_iter()
+        .map(|begin| (begin, (begin + WINDOW_MS).min(duration_ms)))
+        .collect()
+}
+
+#[cfg(unix)]
+pub(crate) async fn detect_spoken_language(
+    state: &AppState,
+    file: &MediaFile,
+    source: &VerifiedSource,
+    probe: LanguageProbe,
+    spec: &artifacts::CatalogModel,
+    fence: &JobFence,
+    cancel: &CancellationToken,
+) -> Result<String, StoreError> {
+    use plurx_core::store::background_jobs_transcription::{whisper_language, SubtitlePhase};
+    let LanguageProbe {
+        audio_index,
+        threads,
+        use_vad,
+        playhead_ms,
+    } = probe;
+    let hint = file
+        .audio_streams
+        .iter()
+        .find(|audio| audio.index == audio_index)
+        .and_then(|audio| audio.language.as_deref())
+        .map(crate::subtitle_transcription::normalized_language)
+        .filter(|language| whisper_language(language));
+    let engine = artifacts::inspect_engine()
+        .await
+        .map_err(StoreError::Task)?;
+    let model = artifacts::open_model_cancellable(&state.subtitle_models.root, spec, cancel)
+        .await
+        .map_err(StoreError::Task)?;
+    let vad = if use_vad {
+        Some(
+            artifacts::open_model_cancellable(
+                &state.subtitle_models.root,
+                &super::profile::vad_spec(),
+                cancel,
+            )
+            .await
+            .map_err(StoreError::Task)?,
+        )
+    } else {
+        None
+    };
+    let clock = selected_clock(
+        source,
+        audio_index,
+        file.duration_ms
+            .ok_or_else(|| failure("source_clock_unsupported"))?,
+        cancel,
+    )
+    .await?;
+    let root = state.runtime_cache_dir.join("subtitle-translation");
+    let _reservation = crate::playback_cache::reserve(&root, scratch_allowance(&engine, 0))
+        .await
+        .map_err(|_| failure("output_invalid"))?;
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(|_| failure("output_invalid"))?;
+    let scratch = crate::subtitle_transcription::private_attempt(&root)
+        .map_err(|_| failure("output_invalid"))?;
+    let invocation =
+        crate::subtitle_transcription::engine_invocation(&engine, scratch.path(), cancel).await?;
+    let mut best = None;
+    for (begin, end) in language_probe_windows(
+        clock.audio_start_samples / 16,
+        clock.duration_ms,
+        playhead_ms,
+    ) {
+        source.recheck(state, file, cancel).await?;
+        phase(fence, SubtitlePhase::Decoding, cancel).await?;
+        let decoded = decode_window(
+            &source.fence.handle,
+            Window {
+                purpose: Purpose::Range,
+                core_begin_ms: begin,
+                core_end_ms: end,
+                begin_ms: begin,
+                end_ms: end,
+                audio_index,
+                audio_start_samples: clock.audio_start_samples,
+            },
+            scratch.path(),
+            &crate::ffmpeg::ffmpeg_bin(),
+            cancel,
+        )
+        .await?;
+        if !decoded.has_signal {
+            continue;
+        }
+        phase(fence, SubtitlePhase::Transcribing, cancel).await?;
+        crate::subtitle_transcription::managed_artifacts_unchanged(&engine, &model)?;
+        rewind(&decoded.file)?;
+        rewind(&model.handle)?;
+        let mut command = tokio::process::Command::new(&invocation.program);
+        command.args([
+            "--detect-language",
+            "--language",
+            "auto",
+            "--threads",
+            &threads.to_string(),
+            "--no-gpu",
+            "--model",
+            "/dev/fd/5",
+            "--file",
+            "/dev/fd/3",
+        ]);
+        configure_recognizer(&mut command, &decoded, &model, &engine, vad.as_ref())?;
+        let output = child_output(&mut command, Duration::from_secs(45), 64 * 1024, true).await?;
+        check_vad(vad.as_ref())?;
+        if !invocation.unchanged()
+            || local_file_identity(&decoded.file).ok() != Some(decoded.identity)
+        {
+            return Err(failure("artifact_changed"));
+        }
+        crate::subtitle_transcription::managed_artifacts_unchanged(&engine, &model)?;
+        source.recheck(state, file, cancel).await?;
+        if vad.is_some() && vad_reports_no_speech(&output.stderr) {
+            continue;
+        }
+        if let Some((language, probability)) =
+            detected_language(&output.stderr).or_else(|| detected_language(&output.stdout))
+        {
+            if probability >= 0.7 {
+                return Ok(language.to_owned());
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(_, previous)| probability > *previous)
+            {
+                best = Some((language.to_owned(), probability));
+            }
+        }
+    }
+    source.recheck(state, file, cancel).await?;
+    hint.or_else(|| best.map(|(language, _)| language))
+        .ok_or_else(|| failure("spoken_language_unknown"))
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn detect_spoken_language(
+    _state: &AppState,
+    _file: &MediaFile,
+    _source: &VerifiedSource,
+    _probe: LanguageProbe,
+    _spec: &artifacts::CatalogModel,
+    _fence: &JobFence,
+    _cancel: &CancellationToken,
+) -> Result<String, StoreError> {
+    Err(failure("engine_unavailable"))
+}
+
+#[cfg(unix)]
+fn configure_recognizer(
+    command: &mut tokio::process::Command,
+    decoded: &DecodedPcm,
+    model: &ManagedModel,
+    engine: &Engine,
+    vad: Option<&ManagedModel>,
+) -> Result<(), StoreError> {
+    let mut descriptors = vec![(&decoded.file, 3), (&model.handle, 5), (&engine.handle, 7)];
+    if let Some(vad) = vad {
+        rewind(&vad.handle)?;
+        command.args(["--vad", "--vad-model", "/dev/fd/9"]);
+        descriptors.push((&vad.handle, 9));
+    }
+    crate::ffmpeg::inherit_file_descriptors(command, &descriptors);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn vad_reports_no_speech(log: &[u8]) -> bool {
+    log.split(|byte| *byte == b'\n').any(|line| {
+        line == b"whisper_vad_segments_from_probs: Final speech segments after filtering: 0"
+    })
+}
+
+#[cfg(unix)]
+fn check_vad(vad: Option<&ManagedModel>) -> Result<(), StoreError> {
+    if vad.is_some_and(|vad| local_file_identity(&vad.handle).ok() != Some(vad.identity)) {
+        return Err(failure("artifact_changed"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn infer_window(
     decoded: &DecodedPcm,
@@ -1191,8 +1445,11 @@ async fn infer_window(
     core_index: i64,
     language: &str,
     task: SpeechTask,
+    threads: usize,
     engine: &Engine,
     model: &ManagedModel,
+    vad: Option<&ManagedModel>,
+    fast_decode: bool,
     scratch: &Path,
     fence: &JobFence,
     cancel: &CancellationToken,
@@ -1212,14 +1469,13 @@ async fn infer_window(
         whisper
             .args([
                 "--threads",
-                "2",
+                &threads.to_string(),
                 "--processors",
                 "1",
                 "--no-gpu",
                 "--language",
                 language,
                 "--output-vtt",
-                "--no-prints",
                 "--model",
                 "/dev/fd/5",
                 "--file",
@@ -1227,15 +1483,20 @@ async fn infer_window(
                 "--output-file",
             ])
             .arg(&output_base);
+        if vad.is_none() {
+            whisper.arg("--no-prints");
+        }
+        if fast_decode {
+            whisper.args(["--beam-size", "2", "--best-of", "2"]);
+        }
         if task.is_translation() {
             whisper.arg("--translate");
         }
         constrain_child_file(&mut whisper, 256 * 1024);
-        crate::ffmpeg::inherit_file_descriptors(
-            &mut whisper,
-            &[(&decoded.file, 3), (&model.handle, 5), (&engine.handle, 7)],
-        );
-        child_output(&mut whisper, inference_budget(window)?, 256 * 1024, true).await?;
+        configure_recognizer(&mut whisper, decoded, model, engine, vad)?;
+        let output =
+            child_output(&mut whisper, inference_budget(window)?, 256 * 1024, true).await?;
+        check_vad(vad)?;
         if !invocation.unchanged() {
             return Err(failure("packaged_engine_changed"));
         }
@@ -1243,15 +1504,18 @@ async fn infer_window(
         let vtt = std::str::from_utf8(&bytes)
             .map_err(|_| failure("output_invalid"))?
             .replace("\r\n", "\n");
-        cues = signal_core_cues(owned_cues(
-            &vtt,
-            asset_id,
-            core_index,
-            decoded.clock.anchor_sample,
-            decoded.clock.samples,
-            window.core_begin_ms,
-            window.core_end_ms,
-        )?)?;
+        cues = signal_core_cues(
+            owned_cues(
+                &vtt,
+                asset_id,
+                core_index,
+                decoded.clock.anchor_sample,
+                decoded.clock.samples,
+                window.core_begin_ms,
+                window.core_end_ms,
+            )?,
+            vad.is_some() && vad_reports_no_speech(&output.stderr),
+        )?;
     }
     crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
     if local_file_identity(&decoded.file).ok() != Some(decoded.identity) {
@@ -1345,6 +1609,19 @@ pub(crate) async fn translate_range(
         )
         .await?;
         source.recheck(state, file, &cancel).await?;
+        let vad = if super::profile::uses_vad(&recipe.profile) {
+            Some(
+                artifacts::open_model_cancellable(
+                    &state.subtitle_models.root,
+                    &super::profile::vad_spec(),
+                    &cancel,
+                )
+                .await
+                .map_err(StoreError::Task)?,
+            )
+        } else {
+            None
+        };
         let cues = infer_window(
             &decoded,
             window,
@@ -1352,8 +1629,11 @@ pub(crate) async fn translate_range(
             recipe.core_index,
             &recipe.spoken_language,
             recipe.profile.task,
+            admission.cpu_threads(),
             engine,
             model,
+            vad.as_ref(),
+            super::profile::fast_decode(&recipe.profile),
             scratch.path(),
             fence,
             &cancel,
@@ -1431,11 +1711,16 @@ pub(crate) async fn translate_range(
 /// This returns no readiness receipt and makes no source/coverage publication.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
+/// The multilingual model self-test: the compiled German clip through the
+/// production decode and inference path for `task`, checked against the
+/// publisher's words. Its success is the one model receipt that both speech
+/// tasks and whole-file transcription accept.
 pub(crate) async fn self_test_translation(
     state: &AppState,
     engine: &Engine,
     model: &ManagedModel,
-    profile: &plurx_core::store::subtitle_translation::TranslationProfile,
+    spec: &crate::subtitle_models::artifacts::CatalogModel,
+    task: SpeechTask,
     fence: &JobFence,
     admission: &FragmentAdmission,
     manager_cancel: &CancellationToken,
@@ -1444,13 +1729,10 @@ pub(crate) async fn self_test_translation(
     let operation = plurx_core::process::bounded::cancellable(cancel.clone(), async {
         use super::profile as selected;
         use plurx_core::store::background_jobs_transcription::SubtitlePhase;
-        if !selected::registered(profile) {
-            return Err(failure("translation_unverified"));
-        }
-        if model.sha256 != profile.model_sha256 {
+        if model.sha256 != spec.sha256 {
             return Err(failure("artifact_digest_mismatch"));
         }
-        if engine.adapter_contract != profile.adapter_contract {
+        if engine.adapter_contract != crate::subtitle_models::catalog().adapter_contract {
             return Err(failure("packaged_engine_unqualified"));
         }
         crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
@@ -1523,15 +1805,34 @@ pub(crate) async fn self_test_translation(
             &cancel,
         )
         .await?;
+        let vad = if selected::model_specs()
+            .iter()
+            .any(|model| model.id == spec.id)
+        {
+            Some(
+                artifacts::open_model_cancellable(
+                    &state.subtitle_models.root,
+                    &selected::vad_spec(),
+                    &cancel,
+                )
+                .await
+                .map_err(StoreError::Task)?,
+            )
+        } else {
+            None
+        };
         let cues = infer_window(
             &decoded,
             window,
             selected::SELF_TEST_SHA256,
             0,
             selected::SELF_TEST_LANGUAGE,
-            profile.task,
+            task,
+            admission.cpu_threads(),
             engine,
             model,
+            vad.as_ref(),
+            false,
             scratch.path(),
             fence,
             &cancel,
@@ -1543,7 +1844,7 @@ pub(crate) async fn self_test_translation(
         }
         crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
         interrupted(&cancel)?;
-        if !(match profile.task {
+        if !(match task {
             SpeechTask::TranslateToEnglish => selected::english_self_test(&cues),
             SpeechTask::Transcribe => selected::transcription_self_test(&cues),
         }) {
@@ -1567,7 +1868,8 @@ pub(crate) async fn self_test_translation(
     state: &AppState,
     engine: &Engine,
     model: &ManagedModel,
-    profile: &plurx_core::store::subtitle_translation::TranslationProfile,
+    spec: &crate::subtitle_models::artifacts::CatalogModel,
+    task: SpeechTask,
     fence: &JobFence,
     admission: &FragmentAdmission,
     manager_cancel: &CancellationToken,
@@ -1579,6 +1881,27 @@ pub(crate) async fn self_test_translation(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(unix)]
+    #[test]
+    fn language_probe_prioritizes_the_playhead_and_keeps_bounded_fallbacks() {
+        assert_eq!(
+            language_probe_windows(0, 600_000, Some(240_000)),
+            [(240_000, 270_000), (0, 30_000), (285_000, 315_000)]
+        );
+        assert_eq!(
+            language_probe_windows(0, 600_000, Some(1)),
+            [(1, 30_001), (285_000, 315_000), (570_000, 600_000)]
+        );
+        assert_eq!(
+            language_probe_windows(10_000, 35_000, Some(34_999)),
+            [(10_000, 35_000)]
+        );
+        assert_eq!(
+            language_probe_windows(0, 600_000, Some(599_999))[0],
+            (570_000, 600_000)
+        );
+    }
 
     #[test]
     fn inference_budget_counts_pinned_acoustic_blocks_within_registered_window_bounds() {
@@ -1767,19 +2090,31 @@ mod tests {
         let owned = owned_cues(tail, &asset, 2, 55 * RATE, 98_240, 60_000, 61_140)
             .expect("valid recognizer output");
         assert_eq!((owned.cues.len(), owned.recognized), (0, 1));
-        assert!(signal_core_cues(owned)
+        assert!(signal_core_cues(owned, false)
             .expect("context-owned speech")
             .is_empty());
         let silent = owned_cues("WEBVTT\n\n", &asset, 2, 55 * RATE, 98_240, 60_000, 61_140)
             .expect("well-formed empty output");
         assert_eq!(silent.recognized, 0);
-        assert!(signal_core_cues(silent).is_err());
+        assert!(signal_core_cues(silent, false).is_err());
+        let log = b"whisper_vad_segments_from_probs: Final speech segments after filtering: 0\n";
+        assert!(vad_reports_no_speech(log));
+        assert!(!vad_reports_no_speech(
+            b"Final speech segments after filtering: 0\n"
+        ));
+        let silent = OwnedCues {
+            recognized: 0,
+            cues: Vec::new(),
+        };
+        assert!(signal_core_cues(silent, vad_reports_no_speech(log))
+            .expect("verified no-speech coverage")
+            .is_empty());
         // A cue dated past the decoded audio is no neighbour's speech either.
         let past = "WEBVTT\n\n00:00:07.000 --> 00:00:08.000\n invented\n\n";
         let owned = owned_cues(past, &asset, 2, 55 * RATE, 98_240, 60_000, 61_140)
             .expect("valid recognizer output");
         assert_eq!(owned.recognized, 0);
-        assert!(signal_core_cues(owned).is_err());
+        assert!(signal_core_cues(owned, false).is_err());
     }
 
     fn wav(samples: &[i16]) -> std::fs::File {

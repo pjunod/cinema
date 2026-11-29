@@ -22,7 +22,8 @@ WORKDIR /src
 # It comes before every ARG and ENV below: those carry the commit (its SHA,
 # ref and time), and an instruction after a changed one misses the cache.
 COPY rust-toolchain.toml ./
-RUN rustup toolchain install --profile minimal \
+# Keep the manager provided by the pinned image while installing the toolchain.
+RUN rustup toolchain install --profile minimal --no-self-update \
     && rustc --version | grep -F "rustc $(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) "
 # From here a missing toolchain or component is a build error, not a silent
 # download (rustup 1.28+). `COPY . .` re-copies the identical file, so the

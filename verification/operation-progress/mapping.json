@@ -371,7 +371,7 @@
         "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
         "scope": "item",
         "item": "#![cfg_attr(plurx_dv_segment_probe, allow(dead_code))] #![cfg_attr(test, allow(clippy::disallowed_methods))] file > fn spawn_background_loops",
-        "item_sha256": "13ea10a9a9bc90332aaf72e7402d6a0a0294e129e1b636ce1fe02efcdeb173e1"
+        "item_sha256": "2bb41892e5d7075d828babe6680bce9de494de80514210bb2d232bd7603f1a8e"
       },
       {
         "table": "45 completion trigger updates waiter and parent job",
@@ -400,10 +400,10 @@
       {
         "table": "caption migration exact-shape recognizer outside selected library model",
         "source": "crates/plurx-core/src/store/subtitle_translation_schema.rs",
-        "anchor": "/// Exact shapes: original=0, producer-retarget=1, claim-continuity=2.",
+        "anchor": "/// Exact shapes: original=0, producer-retarget=1, claim-continuity=2,",
         "scope": "item",
         "item": "fn version",
-        "item_sha256": "6a33ab08d23923e43af7cae6c9bca9f8b1d9e23c46180ea692cbc8b70f49be08"
+        "item_sha256": "162b79d16b1b4b77e5f44b3d8e6bffffa1fc3f2ea89903d8825bbf8954bcbf98"
       },
       {
         "table": "caption retarget queue effects remain kind-scoped outside selected library model",
@@ -414,12 +414,28 @@
         "item_sha256": "524a9e9a41bc7a7e916fd31c5397bae3795f0732ee442326fe1e08ddde42a549"
       },
       {
+        "table": "caption finish demand and viewer release effects remain kind-scoped outside selected library model",
+        "source": "crates/plurx-core/src/store/subtitle_translation_finish.sql",
+        "anchor": "last_error_code='producer_retargeted'",
+        "scope": "item",
+        "item": "trigger subtitle_translation_mutate",
+        "item_sha256": "59ce7e092c7d09346195993d7cab0f262f3a2c2b8566d3c55bb5ca89d12d3195"
+      },
+      {
         "table": "caption claim-continuity effects remain kind-scoped outside selected library model",
         "source": "crates/plurx-core/src/store/subtitle_translation_continuity.sql",
         "anchor": "WHEN NEW.kind='subtitle_translation_range' AND NEW.state='running' AND NEW.fence>OLD.fence",
         "scope": "item",
         "item": "trigger subtitle_translation_capture_continuity",
         "item_sha256": "8feb9d732dd136b65e3e28efd2597e393f1a9877714a3e38614f213a09ab29ae"
+      },
+      {
+        "table": "caption settings-authorized continuity effects remain kind-scoped outside selected library model",
+        "source": "crates/plurx-core/src/store/subtitle_translation_authority.sql",
+        "anchor": "WHEN NEW.kind='subtitle_translation_range' AND NEW.state='running' AND NEW.fence>OLD.fence",
+        "scope": "item",
+        "item": "trigger subtitle_translation_capture_continuity",
+        "item_sha256": "ee0e0f5f60f800c5fbd670fadbb8f4d08f374bc43bdc5a082bd68365f8de3b39"
       },
       {
         "table": "caption demand revocation affects only captured caption grants outside selected library model",

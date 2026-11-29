@@ -557,6 +557,8 @@ pub struct SubTrackDto {
     pub source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub downloaded_subtitle_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ai: bool,
     /// Position among subtitle streams (`s:{index}`).
     pub index: i64,
     pub codec: String,
@@ -1321,6 +1323,9 @@ fn sub_tracks(file: &MediaFile, overlay_enabled: bool) -> Vec<SubTrackDto> {
         .enumerate()
         .filter(|(_, s)| subtitle_kind(&s.codec) != SubtitleKind::Undeliverable)
         .map(|(i, s)| SubTrackDto {
+            ai: file
+                .downloaded_subtitle(i as i64)
+                .is_some_and(|caption| caption.is_ai()),
             source: if file.downloaded_subtitle(i as i64).is_some() {
                 "downloaded"
             } else {
@@ -1332,7 +1337,7 @@ fn sub_tracks(file: &MediaFile, overlay_enabled: bool) -> Vec<SubTrackDto> {
             index: i as i64,
             codec: s.codec.clone(),
             language: s.language.clone(),
-            title: s.title.clone(),
+            title: super::hls::subtitle_names::playback_subtitle_title(file, i).map(str::to_owned),
             default: s.default,
             forced: s.forced,
             text: is_text_subtitle(&s.codec),
@@ -2673,7 +2678,7 @@ pub(super) async fn decision_for_source_file(
     // Source Start prepares a missing non-Dolby HEVC index under its owned
     // admission. Keep the common capability plan: an absent index does not
     // require video encoding or an HDR10 encoder for HDR10 copy delivery.
-    decision_for_file(
+    let mut result = decision_for_file(
         state,
         file,
         q,
@@ -2682,7 +2687,12 @@ pub(super) async fn decision_for_source_file(
         (None, None),
         PlanningReadPolicy::StoredSourceEvidence,
     )
-    .await
+    .await?;
+    // The Source export envelope is a closed protocol on older peers.
+    for track in &mut result.subtitles {
+        track.ai = false;
+    }
+    Ok(result)
 }
 
 async fn decision_for_file(
@@ -2716,7 +2726,7 @@ async fn decision_for_file(
     // Select tracks before evaluating compatibility. The container's default
     // audio is only a fallback; the execution plan must describe the codec
     // selected by the same language policy exposed to the clients below.
-    let prefs = state.transcode.lang_prefs().await;
+    let prefs = crate::ai_subtitles::preferences::playback(state, user).await;
     let prefer_original = prefers_original_audio(&file.audio_streams);
     let policy_audio = policy_audio_index(&file, &prefs);
     let selected_audio = effective_audio_selection(&file, q.audio, policy_audio)?;
@@ -3270,6 +3280,22 @@ pub async fn subtitles_vtt(
     AxPath((id, subtitle)): AxPath<(i64, String)>,
     Query(query): Query<SubtitleVttQuery>,
 ) -> Result<Response, ApiError> {
+    if subtitle == "stored.vtt" {
+        if query.revision.is_some() {
+            return Err(ApiError::BadRequest(
+                "a stored subtitle ID cannot be combined with a readiness revision".into(),
+            ));
+        }
+        // Select and read from one source-revision snapshot. A publication or
+        // deletion may have moved this track since the viewer chose it.
+        let file = load_file(&state, id).await?;
+        let index = query
+            .track_id
+            .as_deref()
+            .and_then(|id| crate::ai_subtitles::routes::stored_track(&file, id))
+            .ok_or(ApiError::NotFound("subtitle track"))?;
+        return subtitle_vtt_for_file_revision(&state, &file, index, None).await;
+    }
     let index = subtitle
         .strip_suffix(".vtt")
         .unwrap_or(&subtitle)
@@ -3283,6 +3309,7 @@ pub async fn subtitles_vtt(
 #[derive(Default, Deserialize)]
 pub struct SubtitleVttQuery {
     pub revision: Option<String>,
+    pub track_id: Option<String>,
 }
 
 /// One text track of an already-resolved file as WebVTT. Local callers resolve
@@ -3320,12 +3347,20 @@ pub(crate) async fn subtitle_vtt_for_file_revision(
         if revision.len() > 192 {
             return Err(ApiError::BadRequest("invalid subtitle revision".into()));
         }
-        let cached = crate::subtitles::read_cached_revision(&state.subs_dir, file, index, revision)
-            .await
-            .map_err(|_| ApiError::Internal("subtitle cache read failed".into()))?;
+        let cached = crate::subtitles::read_cached_revision(
+            &state.subs_dir,
+            file,
+            index,
+            revision,
+            Some(&state.subtitle_source_access()),
+        )
+        .await
+        .map_err(|_| ApiError::Internal("subtitle cache read failed".into()))?;
         return Ok(match cached {
             Some((bytes, complete)) => {
-                let mut response = vtt_response(bytes);
+                let mut response = vtt_response(
+                    crate::ai_subtitles::timing::shifted(state, file, index, bytes).await?,
+                );
                 response.headers_mut().insert(
                     HeaderName::from_static("x-plurx-subtitle-complete"),
                     HeaderValue::from_static(if complete { "true" } else { "false" }),
@@ -3354,7 +3389,9 @@ pub(crate) async fn subtitle_vtt_for_file_revision(
         tracing::warn!(file_id = id, index, "subtitle extraction failed: {why}");
         ApiError::Internal("subtitle extraction failed".into())
     })?;
-    Ok(vtt_response(bytes))
+    Ok(vtt_response(
+        crate::ai_subtitles::timing::shifted(state, file, index, bytes).await?,
+    ))
 }
 
 fn vtt_response(bytes: Vec<u8>) -> Response {

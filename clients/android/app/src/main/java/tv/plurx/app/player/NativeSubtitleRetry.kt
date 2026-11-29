@@ -4,10 +4,21 @@ package tv.plurx.app.player
 
 import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
 import androidx.media3.common.Tracks
+import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
+
+internal fun HlsMultivariantPlaylist.storedSubtitleFormatId(trackId: String): String? =
+    subtitles.singleOrNull { it.url?.getQueryParameter("track_id") == trackId }?.format?.id
+
+internal fun Tracks.exactTextTrack(formatId: String): Pair<TrackGroup, Int>? =
+    groups.asSequence().filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
+        (0 until group.length).asSequence().filter { group.getTrackFormat(it).id == formatId }
+            .map { group.mediaTrackGroup to it }
+    }.singleOrNull()
 
 /**
  * Wait for the playback thread to actually deselect text before reselecting.

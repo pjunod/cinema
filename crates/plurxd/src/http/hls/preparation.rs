@@ -2554,6 +2554,65 @@ pub(super) const PREPARATION_PRIME_BUDGET: Duration = Duration::from_secs(45);
 
 pub(super) const PREPARED_PLAYLIST_SHAPE_FIELD: &str = "prepared_playlist_shape";
 pub(super) const PREPARED_SINGLE_VARIANT_SHAPE: &str = "single_variant_v1";
+pub(super) const PREPARED_SUBTITLE_SHAPE: &str = "native_subtitles_v1";
+pub(super) const PREPARED_SUBTITLE_CATALOG_FIELD: &str = "prepared_subtitle_catalog";
+
+/// A processed upgrade has no control-platform hint. Its exact predecessor's
+/// advertised native master is the delivery contract to carry forward.
+pub(super) async fn predecessor_subtitle_catalog(
+    state: &AppState,
+    route: &MediaSessionRoute,
+    source: &MediaFile,
+) -> Result<Option<PreparedSubtitleCatalog>, ()> {
+    let response: serde_json::Value = serde_json::from_str(&route.response_json).map_err(|_| ())?;
+    if response
+        .get(PREPARED_PLAYLIST_SHAPE_FIELD)
+        .and_then(|value| value.as_str())
+        == Some(PREPARED_SUBTITLE_SHAPE)
+    {
+        let catalog: PreparedSubtitleCatalog = serde_json::from_value(
+            response
+                .get(PREPARED_SUBTITLE_CATALOG_FIELD)
+                .ok_or(())?
+                .clone(),
+        )
+        .map_err(|_| ())?;
+        return Ok(Some(catalog));
+    }
+    if !response
+        .get("playlist_url")
+        .and_then(|value| value.as_str())
+        .is_some_and(|url| predecessor_has_native_master(url, &route.session_id))
+    {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + PREPARATION_STORE_BUDGET;
+    // Reopening a recipe can reorder identically named saved tracks. Only
+    // the original live attachment can attest an ordinary master's names.
+    let crate::transcode::HlsPresentationResolution::Ready(_, file, owner) = state
+        .transcode
+        .hls_presentation_before(&route.session_id, deadline)
+        .await
+    else {
+        return Err(());
+    };
+    if (file.id, file.size, file.mtime) != (source.id, source.size, source.mtime)
+        || (!owner.has_original_subtitle_catalog() && !file.downloaded_subtitles.is_empty())
+    {
+        return Err(());
+    }
+    // For the same source revision, an embedded-only catalog cannot select a
+    // different downloaded track under an old ordinal.
+    Ok(PreparedSubtitleCatalog::capture(&file))
+}
+
+pub(super) fn predecessor_has_native_master(url: &str, session: &str) -> bool {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    path == format!("/api/v1/hls/{session}/master.m3u8")
+        || (path == format!("/api/v1/hls/{session}/index.m3u8")
+            && serde_urlencoded::from_str::<PlaylistQuery>(query)
+                .is_ok_and(|query| query.native == Some(1)))
+}
 
 /// M6 §3.4 — stage the successor the decision just admitted.
 ///
@@ -3178,8 +3237,36 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
     let single_variant = platform == Some(crate::playback_control::ClientPlatform::Android)
         && staged_request.presentation == crate::transcode::Presentation::Vod
         && candidate.continuous_media.is_none();
+    let subtitle_catalog = if single_variant {
+        None
+    } else {
+        match predecessor_subtitle_catalog(state, route, source).await {
+            Ok(catalog) => catalog,
+            Err(()) => {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::SourceUnavailable,
+                )
+            }
+        }
+    };
+    if subtitle_catalog
+        .as_ref()
+        .is_some_and(|catalog| catalog.media(source).is_none())
+    {
+        return PreparationStageOutcome::refused(
+            session_id,
+            PreparationStageRefusal::SourceUnavailable,
+        );
+    }
     let playlist_url = format!("/api/v1/hls/{staged_session_id}/index.m3u8");
-    let playlist_url = if single_variant {
+    let playlist_url = if subtitle_catalog.is_some() {
+        let mode = crate::media_sessions::PREPARED_VOD_NATIVE_MODE;
+        format!(
+            "{playlist_url}?native={mode}&acquisition_start_ms={}",
+            resume_ms.max(0)
+        )
+    } else if single_variant {
         let mode = crate::media_sessions::PREPARED_VOD_NATIVE_MODE;
         format!("{playlist_url}?native={mode}")
     } else {
@@ -3286,6 +3373,19 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 PREPARED_PLAYLIST_SHAPE_FIELD.to_owned(),
                 serde_json::Value::String(PREPARED_SINGLE_VARIANT_SHAPE.to_owned()),
             );
+    }
+    if let Some(catalog) = subtitle_catalog {
+        let object = response_value
+            .as_object_mut()
+            .expect("StartResponse object");
+        object.insert(
+            PREPARED_PLAYLIST_SHAPE_FIELD.to_owned(),
+            PREPARED_SUBTITLE_SHAPE.into(),
+        );
+        object.insert(
+            PREPARED_SUBTITLE_CATALOG_FIELD.to_owned(),
+            serde_json::json!(catalog),
+        );
     }
     if captures_output {
         response_value

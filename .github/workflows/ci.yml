@@ -113,6 +113,7 @@ jobs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
       qualification: ${{ steps.scope.outputs.qualification }}
       execution_mode: ${{ steps.execution_mode.outputs.mode }}
+      store_shard_timeout: ${{ steps.execution_mode.outputs.store_shard_timeout }}
       rust_matrix: ${{ steps.execution_mode.outputs.rust_matrix }}
       promotion_binding: ${{ steps.promotion.outputs.promotion_binding }}
       promotion_pr: ${{ steps.promotion.outputs.promotion_pr }}
@@ -196,17 +197,31 @@ jobs:
         env:
           REQUESTED_MODE: ${{ vars.CI_EXECUTION_MODE || 'legacy' }}
           RETAIN_STORE_UNITS: ${{ steps.retention.outputs.retain_store_contract_units }}
+          PROMOTION_BINDING: ${{ steps.promotion.outputs.promotion_binding }}
+          PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
           OFFICIAL_IMAGE: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.promotion_pr == '' && inputs.promotion_head_sha == '' && inputs.promotion_base_sha == '' && steps.scope.outputs.qualification != 'true' }}
         run: |
           set -euo pipefail
           mode="$(scripts/ci-execution-mode resolve "$REQUESTED_MODE")"
           if [ "$OFFICIAL_IMAGE" = true ]; then
             mode=official-image
+          elif [ "$RETAIN_STORE_UNITS" != true ] && [ -z "$PREDECESSOR_RUN" ] &&
+               [ -n "$PROMOTION_BINDING" ]; then
+            binding_schema="$(python3 -c 'import json, os; print(json.loads(os.environ["PROMOTION_BINDING"])["schema"])')"
+            if [ "$binding_schema" = 1 ]; then
+              mode=promotion
+            fi
           fi
           if [ "$RETAIN_STORE_UNITS" = true ] && [ "$mode" != legacy ]; then
             echo "Retained Store units require legacy mode; shards would replay them" >&2
             exit 1
           fi
+          # Export the deadline explicitly. Forgejo coerces &&/|| fallbacks
+          # to booleans instead of preserving their numeric values.
+          case "$mode" in
+            official-image|promotion) echo "store_shard_timeout=175" >> "$GITHUB_OUTPUT" ;;
+            *) echo "store_shard_timeout=40" >> "$GITHUB_OUTPUT" ;;
+          esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           if [ "$mode" = official-image ]; then
             echo 'rust_matrix={"partition":["core","store","daemon"]}' >> "$GITHUB_OUTPUT"
@@ -440,11 +455,15 @@ jobs:
     # The full unit and SQLite suite continues below; contributors may merge
     # after this compile gate and policy pass, then watch that suite on main.
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true')
-    # Use the same compiler pool and cold-build budget as main-fast-lane.
+    # Use the approved fleet image and nonvoter pool from the main fast
+    # lane. Fresh Firecracker workers pull this pinned image from the fleet registry.
     runs-on: [ci-nonvoter-compile-amd64]
     container:
-      image: ubuntu:24.04
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:9bb5c1d51f8b0269a1b58c7d8d2bfa8cab9610707453ff21cd6a2d54324ecac3
       options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: "1"
@@ -476,40 +495,22 @@ jobs:
               exit 1
             fi
           done
-      - name: Install Rust gate prerequisites
-        run: |
-          set -euo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get -o Acquire::Retries=3 update
-          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            build-essential ca-certificates clang cmake curl git libssl-dev lld llvm \
-            libgtk-4-dev libdbus-1-dev make nasm ninja-build xz-utils pkg-config python3
-          # Forgejo needs Node before checkout; use the patched upstream build.
-          case "$(dpkg --print-architecture)" in
-            amd64)
-              node_arch=x64
-              node_sha=1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce
-              ;;
-            arm64)
-              node_arch=arm64
-              node_sha=6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b
-              ;;
-            *) echo "Unsupported Node architecture" >&2; exit 1 ;;
-          esac
-          node_tmp="$(mktemp -d)"
-          trap 'rm -rf "$node_tmp"' EXIT
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-${node_arch}.tar.xz" \
-            -o "$node_tmp/node.tar.xz"
-          echo "$node_sha  $node_tmp/node.tar.xz" | sha256sum --check --strict
-          tar -xJf "$node_tmp/node.tar.xz" -C /usr/local --strip-components=1 --no-same-owner
-          node --version | grep -Fx 'v22.23.4'
-      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check out the candidate
+        uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-        with:
-          components: rustfmt, clippy
+      - name: Require the gate image built from this tree
+        run: |
+          set -eu
+          want="$(sha256sum Dockerfile.rust-gate | cut -d' ' -f1)"
+          have="$(cat /etc/plurx/rust-gate-input 2>/dev/null || echo none)"
+          if [ "$have" != "$want" ]; then
+            echo "::error::The pinned rust-gate image was built from Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
+            exit 1
+          fi
+          rustc --version | grep -F 'rustc 1.97.1 '
+          cargo clippy --version
+          node --version | grep -Fx 'v22.23.4'
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
@@ -731,11 +732,9 @@ jobs:
       needs.scope.outputs.cluster_auth == 'true' &&
       needs.scope.outputs.execution_mode != 'accelerated' &&
       needs.scope.outputs.execution_mode != 'official-image' &&
+      needs.scope.outputs.execution_mode != 'promotion' &&
       needs.preflight.outputs.store_retained != 'true' )
     runs-on: [ci-nonvoter-store]
-    # Run 9756 passed 470 of 509 serial cases at the 120-minute cutoff.
-    # That pace puts the original first binary near 130 minutes. Leave
-    # room for additional cases, the lineage bridge and receipts.
     timeout-minutes: 150
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -796,6 +795,8 @@ jobs:
         if: always() && steps.store_contracts.outcome != 'success'
         run: exit 1
 
+  # Run 9461 hit this Store carrier's three-hour outer deadline. A native
+  # promotion requires the full Store inventory and the separate lineage test.
   cluster_store_shards:
     name: required replicated Store shard graph
     needs: [scope, preflight]
@@ -803,10 +804,12 @@ jobs:
       github.server_url != 'https://github.com' && (
       needs.scope.outputs.cluster_auth == 'true' &&
       (needs.scope.outputs.execution_mode == 'accelerated' ||
-      needs.scope.outputs.execution_mode == 'official-image') )
+       needs.scope.outputs.execution_mode == 'official-image' ||
+       needs.scope.outputs.execution_mode == 'promotion') )
     uses: ./.github/workflows/store-shards.yml
     with:
       execution-mode: ${{ needs.scope.outputs.execution_mode }}
+      shard-timeout-minutes: ${{ fromJSON(needs.scope.outputs.store_shard_timeout) }}
     secrets:
       CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
 
@@ -823,6 +826,8 @@ jobs:
     uses: ./.github/workflows/store-shards.yml
     with:
       execution-mode: shadow
+    secrets:
+      CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
 
   cluster_store:
     name: replicated Store contracts
@@ -850,6 +855,7 @@ jobs:
           LEGACY_RESULT: ${{ needs.cluster_store_legacy.result }}
           SHARD_RESULT: ${{ needs.cluster_store_shards.result }}
           OFFICIAL_VERIFIED: ${{ needs.cluster_store_shards.outputs.official_verified }}
+          TESTED_SHA: ${{ needs.cluster_store_shards.outputs.tested_sha }}
         run: |
           set -e
           printf 'Store verdict: mode=%s legacy=%s shards=%s\n' "$EXECUTION_MODE" "$LEGACY_RESULT" "$SHARD_RESULT"
@@ -867,11 +873,12 @@ jobs:
                 echo "Store shadow evidence is intentionally outside this gate"
               fi
               ;;
-            accelerated|official-image)
+            accelerated|official-image|promotion)
               test "$LEGACY_RESULT" = skipped
               test "$SHARD_RESULT" = success
-              if [ "$EXECUTION_MODE" = official-image ]; then
+              if [ "$EXECUTION_MODE" != accelerated ]; then
                 test "$OFFICIAL_VERIFIED" = true
+                test "$TESTED_SHA" = "$GITHUB_SHA"
               fi
               ;;
             *)
@@ -1401,7 +1408,8 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    timeout-minutes: 30
+    # Allow activation and all serial activity cases to finish on a cold runner.
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
@@ -2223,7 +2231,9 @@ jobs:
     name: package and smoke (${{ matrix.arch }})
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     concurrency:
-      group: ${{ matrix.arch == 'arm64' && 'plurx-apple-silicon-heavy' || format('plurx-package-{0}-{1}', github.run_id, matrix.arch) }}
+      # Forgejo coerces logical operators to booleans. Format the selected
+      # template directly so ARM64 shares the full Apple and device group.
+      group: ${{ format(matrix.concurrency_group, github.run_id) }}
       cancel-in-progress: false
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.release_build == 'true' || needs.scope.outputs.container == 'true')
@@ -2233,17 +2243,21 @@ jobs:
       matrix:
         include:
           - arch: amd64
+            concurrency_group: plurx-package-{0}-amd64
+            timeout_minutes: 90
+            ready_timeout_seconds: 60
             target: x86_64-unknown-linux-gnu
             kernel_machine: x86_64
             docker_machine: x86_64
-            timeout_minutes: 90
             runs_on: '["ci-nonvoter-heavy-amd64"]'
           - arch: arm64
+            concurrency_group: plurx-apple-silicon-heavy
+            timeout_minutes: 150
+            # ARM64 can take over a minute to qualify the packaged FFmpeg probes.
+            ready_timeout_seconds: 120
             target: aarch64-unknown-linux-gnu
             kernel_machine: aarch64
             docker_machine: aarch64
-            # Cold native builds have hit the old deadline during the daemon compile.
-            timeout_minutes: 150
             runs_on: '["self-hosted","Linux","ARM64","lab","ci-arm64"]'
     steps:
       - name: Verify effective nonvoter resource bounds
@@ -2420,6 +2434,7 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           IMAGE: plurx/plurxd:ci-${{ matrix.arch }}
+          PLURX_CONTAINER_READY_TIMEOUT_SECONDS: ${{ matrix.ready_timeout_seconds }}
         run: |
           set -euo pipefail
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$ARCH"

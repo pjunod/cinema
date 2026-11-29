@@ -868,6 +868,53 @@ fn relay_resource_deadlines_are_bounded_by_the_public_request_class() {
         playlist.owner_budget_at(now),
         Some(RELAY_PLAYLIST_MAX_LIFETIME)
     );
+    for (name, budget) in [
+        ("prepared.m3u8", RELAY_PLAYLIST_MAX_LIFETIME),
+        ("prepared-seg00000.vtt", RELAY_SHORT_MAX_LIFETIME),
+    ] {
+        let request = relay_request(
+            RelayResource::SubtitleSegment {
+                index: 0,
+                segment: name.into(),
+            },
+            now + 60_000,
+        );
+        assert_eq!(request.transport_budget_at(now), Some(budget));
+    }
+    for ms in [0, 1125, i64::MAX] {
+        let name = format!("prepared-video-{ms}.m3u8");
+        assert_eq!(prepared_video_relay_anchor(&name), Some(ms));
+        let request = relay_request(RelayResource::Segment { segment: name }, now + 60_000);
+        assert!(request.deadline_is_plausible_at(now));
+        assert_eq!(
+            request.transport_budget_at(now),
+            Some(RELAY_PLAYLIST_MAX_LIFETIME)
+        );
+    }
+    for name in [
+        "prepared-video.m3u8",
+        "prepared-video-.m3u8",
+        "prepared-video-01.m3u8",
+        "prepared-video-+1.m3u8",
+        "prepared-video--1.m3u8",
+        "prepared-video-１.m3u8",
+        "prepared-video-9223372036854775808.m3u8",
+        "prepared-video-1.m3u8?x=2",
+        "seg00001.ts",
+    ] {
+        assert_eq!(prepared_video_relay_anchor(name), None);
+        let request = relay_request(
+            RelayResource::Segment {
+                segment: name.into(),
+            },
+            now + 60_000,
+        );
+        assert!(!request.deadline_is_plausible_at(now));
+        assert_eq!(
+            request.transport_budget_at(now),
+            Some(RELAY_SEGMENT_MAX_LIFETIME)
+        );
+    }
     let segment = relay_request(
         RelayResource::Segment {
             segment: "segment-1.m4s".to_owned(),

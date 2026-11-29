@@ -110,6 +110,28 @@ pub(super) async fn relay_if_remote(
         } else {
             false
         };
+        if !acquisition_supported
+            && matches!(
+                &resource,
+                RelayResource::Playlist {
+                    native: Some(crate::media_sessions::PREPARED_VOD_NATIVE_MODE),
+                    acquisition_start_ms: Some(_),
+                    ..
+                }
+            )
+            && serde_json::from_str::<serde_json::Value>(&route.response_json).is_ok_and(
+                |response| {
+                    response
+                        .get(PREPARED_PLAYLIST_SHAPE_FIELD)
+                        .and_then(serde_json::Value::as_str)
+                        == Some(PREPARED_SUBTITLE_SHAPE)
+                },
+            )
+        {
+            return Err(ApiError::ServiceUnavailable(
+                "prepared acquisition relay unavailable".into(),
+            ));
+        }
         let response = state
             .media_sessions
             .relay(
@@ -353,14 +375,25 @@ pub(crate) async fn relay_local(state: &AppState, request: RelayRequest) -> Resp
             .await
         }
         RelayResource::Segment { segment } => {
-            Box::pin(segment_local_before(
-                state,
-                &request.session_id,
-                &segment,
-                &request.headers,
-                request_deadline,
-            ))
-            .await
+            if let Some(ms) = crate::media_sessions::prepared_video_relay_anchor(&segment) {
+                Box::pin(prepared_video_playlist_local_before(
+                    state,
+                    &request.session_id,
+                    ms,
+                    playlist_deadline,
+                    request_deadline,
+                ))
+                .await
+            } else {
+                Box::pin(segment_local_before(
+                    state,
+                    &request.session_id,
+                    &segment,
+                    &request.headers,
+                    request_deadline,
+                ))
+                .await
+            }
         }
         RelayResource::ContinuousFamily => {
             Box::pin(continuous_family_local_before(

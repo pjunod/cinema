@@ -1182,7 +1182,7 @@ pattern = "vod_resurrected_before"
 # ours 8 + main's J0 test-only post-expiry resurrection refusal through the
 # existing HTTP owner (main 6, base 5).
 [module_symbols.occurrences]
-"crates/plurxd/src/http/hls/playlist.rs" = 1
+"crates/plurxd/src/http/hls/playlist.rs" = 2
 "crates/plurxd/src/http/hls/response.rs" = 1
 "crates/plurxd/src/http/hls/segment.rs" = 5
 "crates/plurxd/src/http/hls/subtitle_playlist.rs" = 1
@@ -1235,7 +1235,7 @@ pattern = "response_publication_deadline_before"
 # The split child playlist uses the existing response admission subdeadline of
 # its original request.
 [module_symbols.occurrences]
-"crates/plurxd/src/http/hls/playlist.rs" = 9
+"crates/plurxd/src/http/hls/playlist.rs" = 11
 "crates/plurxd/src/http/hls/response.rs" = 1
 "crates/plurxd/src/http/hls/segment.rs" = 14
 "crates/plurxd/src/http/hls/subtitle_playlist.rs" = 4
@@ -1245,11 +1245,12 @@ pattern = "response_publication_deadline_before"
 id = "m4-playlist-request-deadline-chain"
 pattern = "playlist_request_deadlines"
 [module_symbols.occurrences]
-"crates/plurxd/src/http/hls/playlist.rs" = 3
+"crates/plurxd/src/http/hls/playlist.rs" = 4
 "crates/plurxd/src/http/hls/relay.rs" = 1
 "crates/plurxd/src/http/hls/response.rs" = 2
 "crates/plurxd/src/http/hls/segment.rs" = 4
-"crates/plurxd/src/http/hls/subtitle_playlist.rs" = 2
+"crates/plurxd/src/http/hls/subtitle_playlist.rs" = 4
+"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 2
 
 [[module_symbols]]
 id = "m4-segment-request-deadline"
@@ -1257,6 +1258,7 @@ pattern = "segment_request_deadline"
 [module_symbols.occurrences]
 "crates/plurxd/src/http/hls/response.rs" = 1
 "crates/plurxd/src/http/hls/segment.rs" = 3
+"crates/plurxd/src/http/hls/tests/chunk_03.rs" = 1
 
 [[module_symbols]]
 id = "m4-bounded-vod-lookup"
@@ -1265,10 +1267,9 @@ pattern = "vod_(?:playlist|segment)_before"
 # object; neither call creates a worker or extends the response deadline.
 [module_symbols.occurrences]
 "crates/plurxd/src/http/hls/context.rs" = 1
-"crates/plurxd/src/http/hls/playlist.rs" = 2
+"crates/plurxd/src/http/hls/playlist.rs" = 4
 "crates/plurxd/src/http/hls/response.rs" = 4
 "crates/plurxd/src/http/hls/segment.rs" = 2
-"crates/plurxd/src/http/hls/subtitle_playlist.rs" = 1
 "crates/plurxd/src/transcode/manager/create.rs" = 1
 
 [[module_symbols]]
@@ -1316,6 +1317,7 @@ pattern = "HlsPresentationResolution"
 # It reads the admitted successor's frozen HLS context before/after replay;
 # the existing VOD response owner remains authoritative. No worker is added.
 [module_symbols.occurrences]
+"crates/plurxd/src/http/hls/preparation.rs" = 1
 "crates/plurxd/src/http/hls/response.rs" = 5
 "crates/plurxd/src/http/tests/public_copy_wire.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 2
@@ -1586,7 +1588,7 @@ pattern = "VodResponsePublication"
 "crates/plurxd/src/http/hls/response.rs" = 5
 "crates/plurxd/src/http/hls/segment.rs" = 2
 "crates/plurxd/src/transcode/manager/control.rs" = 3
-"crates/plurxd/src/transcode/manager/create.rs" = 15
+"crates/plurxd/src/transcode/manager/create.rs" = 17
 "crates/plurxd/src/transcode/response.rs" = 1
 
 [[module_symbols]]
@@ -1670,7 +1672,7 @@ id = "m4-relay-origin-deadline-budget"
 pattern = "transport_budget_at"
 [module_symbols.occurrences]
 "crates/plurxd/src/media_sessions.rs" = 2
-"crates/plurxd/src/media_sessions/tests.rs" = 2
+"crates/plurxd/src/media_sessions/tests.rs" = 5
 
 [[module_symbols]]
 id = "m4-http-weak-validator"
@@ -1848,7 +1850,7 @@ pattern = "media_session_route_for_playback"
 [module_symbols.occurrences]
 "crates/plurxd/src/http/hls/candidate_recovery.rs" = 2
 "crates/plurxd/src/http/hls/create.rs" = 1
-"crates/plurxd/src/http/hls/tests/chunk_03.rs" = 13
+"crates/plurxd/src/http/hls/tests/chunk_03.rs" = 14
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 2
 "crates/plurxd/src/http/hls/tests/chunk_06.rs" = 3
 "crates/plurxd/src/http/hls/tests/processed_upgrade_runs.rs" = 2
@@ -3275,7 +3277,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/live_tv/tests.rs" = 31
 "crates/plurxd/src/macos_video.rs" = 4
 # Startup owns the superseded direct-source reconciliation loop.
-"crates/plurxd/src/main.rs" = 68
+"crates/plurxd/src/main.rs" = 69
 "crates/plurxd/src/media_pool.rs" = 6
 "crates/plurxd/src/media_sessions.rs" = 10
 "crates/plurxd/src/media_sessions/route_view_tests.rs" = 4
@@ -3337,7 +3339,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/subtitle_source.rs" = 5
 "crates/plurxd/src/subtitle_text_translation/engine.rs" = 1
 "crates/plurxd/src/subtitle_text_translation/mod.rs" = 2
-"crates/plurxd/src/subtitle_transcription.rs" = 5
+"crates/plurxd/src/subtitle_transcription.rs" = 4
 "crates/plurxd/src/subtitle_translation/read_attestation.rs" = 3
 "crates/plurxd/src/subtitle_translation/runtime.rs" = 3
 "crates/plurxd/src/subtitle_work.rs" = 4
@@ -5110,7 +5112,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/hls/segment.rs" = 8
 "crates/plurxd/src/http/hls/session_guard.rs" = 2
 "crates/plurxd/src/http/hls/status.rs" = 1
-"crates/plurxd/src/http/hls/subtitle_playlist.rs" = 12
+"crates/plurxd/src/http/hls/subtitle_playlist.rs" = 14
 "crates/plurxd/src/http/hls/tests/authority_recovery.rs" = 5
 "crates/plurxd/src/http/hls/tests/cached_owner_delivery.rs" = 3
 "crates/plurxd/src/http/hls/tests/chunk_01.rs" = 8
@@ -5175,7 +5177,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd/src/http/stream.rs" = 4
 "crates/plurxd/src/http/stream/tests.rs" = 17
-"crates/plurxd/src/http/subtitle_downloads.rs" = 4
+"crates/plurxd/src/http/subtitle_downloads.rs" = 5
 "crates/plurxd/src/http/system.rs" = 1
 "crates/plurxd/src/http/system/tests.rs" = 2
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
@@ -5256,15 +5258,15 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/subtitle_source.rs" = 2
 "crates/plurxd/src/subtitle_text_translation/manager.rs" = 1
 "crates/plurxd/src/subtitle_text_translation/mod.rs" = 2
-"crates/plurxd/src/subtitle_transcription.rs" = 15
-"crates/plurxd/src/subtitle_translation/api.rs" = 1
+"crates/plurxd/src/subtitle_transcription.rs" = 13
 "crates/plurxd/src/subtitle_translation/api_http_tests.rs" = 1
-"crates/plurxd/src/subtitle_translation/installer.rs" = 7
-"crates/plurxd/src/subtitle_translation/manager.rs" = 5
+"crates/plurxd/src/subtitle_translation/installer.rs" = 6
+"crates/plurxd/src/subtitle_translation/manager.rs" = 7
 "crates/plurxd/src/subtitle_translation/mod.rs" = 3
 "crates/plurxd/src/subtitle_translation/read_attestation.rs" = 6
 "crates/plurxd/src/subtitle_translation/runtime.rs" = 12
 "crates/plurxd/src/subtitle_translation/runtime_tests.rs" = 3
+"crates/plurxd/src/subtitle_translation/schedule.rs" = 1
 "crates/plurxd/src/subtitle_work.rs" = 7
 "crates/plurxd/src/subtitles.rs" = 8
 "crates/plurxd/src/subtitles/cluster_consumer_tests.rs" = 10
@@ -7642,7 +7644,9 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/ffmpeg.rs" = 22
 "crates/plurxd/src/ffmpeg/linux_dolby.rs" = 3
 "crates/plurxd/src/ffmpeg/output_pipe.rs" = 1
-"crates/plurxd/src/ffmpeg/tests.rs" = 12
+# The brokered packet probe test constructs an isolated test-process command
+# and the FFprobe command that the existing bounded runner owns.
+"crates/plurxd/src/ffmpeg/tests.rs" = 14
 "crates/plurxd/src/ffmpeg_support.rs" = 3
 "crates/plurxd/src/fontenv.rs" = 1
 "crates/plurxd/src/fontenv_tests.rs" = 2
@@ -7695,7 +7699,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/subtitle_ride_along/tests.rs" = 6
 "crates/plurxd/src/subtitle_transcription.rs" = 5
 "crates/plurxd/src/subtitle_translation/installer.rs" = 1
-"crates/plurxd/src/subtitle_translation/runtime.rs" = 7
+"crates/plurxd/src/subtitle_translation/runtime.rs" = 8
 "crates/plurxd/src/subtitle_translation/runtime_tests.rs" = 2
 "crates/plurxd/src/subtitles.rs" = 6
 "crates/plurxd/src/subtitles/stored_source_tests.rs" = 7
@@ -7796,7 +7800,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/dv_tools.rs" = 2
 "crates/plurxd/src/ffmpeg.rs" = 3
 "crates/plurxd/src/ffmpeg/output_pipe.rs" = 1
-"crates/plurxd/src/ffmpeg/tests.rs" = 2
+# The brokered packet probe test joins its isolated test process with output().
+"crates/plurxd/src/ffmpeg/tests.rs" = 3
 "crates/plurxd/src/fontenv_tests.rs" = 2
 "crates/plurxd/src/fragindex.rs" = 1
 "crates/plurxd/src/fragindex/refit_acceptance_tests.rs" = 1
@@ -7827,9 +7832,9 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/hls/tests/authority_recovery.rs" = 2
 "crates/plurxd/src/http/hls/tests/cached_owner_delivery.rs" = 5
 # The writer-attested FEL master regression reads the Axum response status.
-"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 14
+"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 16
 "crates/plurxd/src/http/hls/tests/chunk_02.rs" = 18
-"crates/plurxd/src/http/hls/tests/chunk_03.rs" = 3
+"crates/plurxd/src/http/hls/tests/chunk_03.rs" = 17
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 1
 "crates/plurxd/src/http/hls/tests/chunk_05.rs" = 21
 "crates/plurxd/src/http/hls/tests/chunk_06.rs" = 14
