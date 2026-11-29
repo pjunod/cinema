@@ -1660,6 +1660,7 @@ pattern = "supersede_before"
 id = "m4-relay-owner-deadline-budget"
 pattern = "owner_budget_at"
 [module_symbols.occurrences]
+"crates/plurxd/src/http/hls/relay.rs" = 1
 "crates/plurxd/src/http/hls/tests/chunk_03.rs" = 1
 "crates/plurxd/src/http/hls/tests/chunk_05.rs" = 1
 "crates/plurxd/src/http/internal_media_sessions.rs" = 1

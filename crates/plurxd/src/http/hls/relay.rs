@@ -253,6 +253,10 @@ pub(crate) async fn relay_local(
     request: RelayRequest,
     request_deadline: Instant,
 ) -> Response {
+    // Route resolution may use the rest of the authenticated request budget.
+    if tokio::time::Instant::now().into_std() >= request_deadline {
+        return response_publication_timeout().into_response();
+    }
     #[cfg(target_os = "linux")]
     let protection = match protect_relay(state, &request.resource, request_deadline).await {
         Ok(protection) => protection,
@@ -430,6 +434,33 @@ pub(crate) async fn relay_local(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_dispatch_rejects_passive_presence_after_the_owner_deadline() {
+        let (_app, state) = crate::http::tests::test_app_with_state();
+        let now_unix_ms = unix_ms();
+        let request = RelayRequest {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resource: RelayResource::PassivePresence {
+                user: "[\"user_id\",1]".into(),
+                player: "jellyfin:player".into(),
+                request: uuid::Uuid::new_v4().to_string(),
+            },
+            deadline_unix_ms: now_unix_ms.saturating_add(4_000),
+            headers: RelayHeaders::default(),
+        };
+        assert!(request.is_valid());
+        assert!(request.owner_budget_at(now_unix_ms).is_some());
+
+        // The wire deadline has time left, but the derived deadline has elapsed.
+        let deadline = tokio::time::Instant::now().into_std();
+        let response = relay_local(&state, request, deadline).await;
+        let body = axum::body::to_bytes(response.into_body(), 4_096)
+            .await
+            .expect("read relay error");
+        let error: serde_json::Value = serde_json::from_slice(&body).expect("relay error JSON");
+        assert_eq!(error["code"], "response_publication_timeout");
+    }
 
     #[test]
     fn relayed_media_dispatch_futures_fit_a_normal_worker_stack() {
