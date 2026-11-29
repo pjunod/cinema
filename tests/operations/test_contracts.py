@@ -5180,33 +5180,15 @@ assert.equal(context.ACT_TIMER, null);
                 f"rust-audit:{name} does not provision the pinned Cargo toolchain",
             )
 
-    def test_linux_rust_compilers_use_native_bootstrap_on_the_shared_pool(self):
-        checksums = {
-            "amd64": ("x64", "1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce"),
-            "arm64": ("arm64", "6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b"),
-        }
-        for workflow in ("effort-ci", "main-fast-lane"):
-            job = workflow_job_blocks(f".github/workflows/{workflow}.yml")["rust_compile"]
-            self.assertEqual(self_hosted_label_sets(job), [("ci-nonvoter-compile-amd64",)])
-            self.assertNotIn("Install Rust gate prerequisites", workflow_step_blocks(job))
+    def test_linux_rust_compilers_use_the_pinned_image_on_the_shared_pool(self):
+        for workflow in ("ci", "effort-ci", "main-fast-lane"):
+            with self.subTest(workflow=workflow):
+                job = workflow_job_blocks(f".github/workflows/{workflow}.yml")["rust_compile"]
+                self.assertEqual(self_hosted_label_sets(job), [("ci-nonvoter-compile-amd64",)])
+                self.assertNotIn("Install Rust gate prerequisites", workflow_step_blocks(job))
         image = read("Dockerfile.rust-gate")
-        self.assertIn(f"node-v22.23.4-linux-x64.tar.xz", image)
-        self.assertIn(checksums["amd64"][1], image)
-        for workflow in ("ci",):
-            job = workflow_job_blocks(f".github/workflows/{workflow}.yml")["rust_compile"]
-            self.assertEqual(self_hosted_label_sets(job), [("ci-nonvoter-compile-amd64",)])
-            bootstrap = workflow_step_blocks(job)["Install Rust gate prerequisites"]
-            selector = re.search(r'(?ms)^          case "\$\(dpkg --print-architecture\)" in.*?^          esac$', bootstrap)
-            self.assertIsNotNone(selector)
-            for arch, (node_arch, digest) in checksums.items():
-                with self.subTest(workflow=workflow, architecture=arch):
-                    command = ('dpkg() { echo "$DEB_ARCH"; }\n' + selector.group(0)
-                               + '\nprintf "%s %s" "$node_arch" "$node_sha"')
-                    selected = subprocess.check_output(["bash", "-ec", command], text=True,
-                                                       env={**os.environ, "DEB_ARCH": arch})
-                    self.assertEqual(selected, f"{node_arch} {digest}")
-            self.assertIn('node-v22.23.4-linux-${node_arch}.tar.xz', bootstrap)
-            self.assertIn('echo "$node_sha  $node_tmp/node.tar.xz" | sha256sum --check --strict', bootstrap)
+        self.assertIn("node-v22.23.4-linux-x64.tar.xz", image)
+        self.assertIn("1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce", image)
 
     def test_native_arm_release_and_ci_have_separate_rostered_eligibility(self):
         # Recovering the release VM must not silently admit it to CI packaging.
@@ -5968,14 +5950,8 @@ assert.equal(context.ACT_TIMER, null);
             with self.subTest(workflow=path):
                 job = workflow_job_blocks(path)["rust_compile"]
                 steps = workflow_step_blocks(job)
-                if path == ".github/workflows/ci.yml":
-                    self.assertIn("      image: ubuntu:24.04", job)
-                    setup = steps["Install Rust gate prerequisites"]
-                    self.assertIn("libgtk-4-dev libdbus-1-dev", setup)
-                    self.assertLess(job.index(setup), job.index("make effort-rust-check"))
-                else:
-                    self.assertIn("/noirr/plurx-rust-gate@sha256:", job)
-                    self.assertIn("Require the gate image built from this tree", steps)
+                self.assertIn("/noirr/plurx-rust-gate@sha256:", job)
+                self.assertIn("Require the gate image built from this tree", steps)
                 restore = steps["Restore persistent runner workspace ownership"]
                 self.assertIn("if: always()", restore)
                 self.assertIn('chown -R "$owner" "$GITHUB_WORKSPACE"', restore)
