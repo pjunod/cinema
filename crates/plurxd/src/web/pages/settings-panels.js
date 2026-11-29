@@ -739,9 +739,9 @@ function apiTokenCard(){
         <label for="cinema-token-name">Token name</label>
         <input id="cinema-token-name" name="tokenName" placeholder="e.g. Curator" required autocomplete="off">
         <fieldset><legend>Permissions</legend>
-          <label><input type="checkbox" name="scope" value="scan:trigger"> Trigger library scans</label>
-          <label><input type="checkbox" name="scope" value="status:read"> Read status of scans requested by this token</label>
-          <label><input type="checkbox" name="scope" value="playback:read"> Read playback device capabilities</label>
+          <div><label class="chk"><input type="checkbox" name="scope" value="scan:trigger"> Trigger library scans</label></div>
+          <div><label class="chk"><input type="checkbox" name="scope" value="status:read"> Read status of scans requested by this token</label></div>
+          <div><label class="chk"><input type="checkbox" name="scope" value="playback:read"> Read playback device capabilities</label></div>
         </fieldset>
         <button type="submit" class="sm">Generate token</button>
         <p role="status"></p>
