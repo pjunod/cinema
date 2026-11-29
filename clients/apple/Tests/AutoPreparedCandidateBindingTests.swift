@@ -19,6 +19,7 @@ final class AutoPreparedCandidateBindingTests: XCTestCase {
             processedHdr10: processed ? true : nil)
     }
 
+    // client-fix: apple.processed-sdr-candidate-identity source=clients/apple/Sources/Models.swift anchor="processedHdr10 != true || (route == \"encode\" && plannedCodec == \"hevc\")" supplements=android.processed-sdr-candidate-identity
     func testProcessedSdrIdentityResolvesAutoWhileInvalidRouteCodecAndGradeDoNot() {
         let processedSdr = candidate(720, recipe: 40, grade: "sdr", processed: true, codec: "hevc")
         XCTAssertTrue(processedSdr.hasValidIdentity)

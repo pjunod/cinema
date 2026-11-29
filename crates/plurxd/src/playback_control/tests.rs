@@ -17605,6 +17605,7 @@ fn accept_step_retires_outstanding_fences_only_on_adoption() {
 /// launcher once sent no capabilities: the server answered its first exchange
 /// 400 and every later one 409, so the control plane never saw it play.
 #[test]
+// client-fix: claude.playback-control-linux-platform source=crates/plurxd/src/playback_control.rs anchor="pub(crate) const CLIENT_PLATFORMS: usize = 4;" supplements=claude.linux-player-control-capabilities
 fn the_linux_player_first_exchange_is_a_valid_v1_request() {
     let request: ControlRequestV1 = serde_json::from_str(include_str!(
         "../../../../clients/linux-player/tests/fixtures/control-request-v1.json"

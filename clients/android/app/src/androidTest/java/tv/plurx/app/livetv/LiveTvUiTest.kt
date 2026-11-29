@@ -215,6 +215,7 @@ class LiveTvUiTest {
             else compose.onNodeWithContentDescription("Search channels").performClick()
         }
         openSearch()
+        // client-fix: android.live-tv-protected-row-viewport-independent source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt anchor="testTag(\"live-tv-channel-search\")"
         val search = compose.onNodeWithTag("live-tv-channel-search")
         search.performTextInput("Protected")
         compose.onNodeWithText("Done").performClick()

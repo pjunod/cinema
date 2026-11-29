@@ -4,6 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ContinuousPlaybackClockTest {
+    // client-fix: android.continuous-budgets-charge-active-time-only source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousPlaybackClock.kt anchor="internal class ContinuousPlaybackClock {"
     @Test fun coalescedPauseResumeSamplesCannotChargeBackgroundTime() {
         val clock = ContinuousPlaybackClock()
         fun sample(now: Long, film: Long, active: Boolean, rate: Double = 1.0) =

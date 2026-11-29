@@ -64,6 +64,7 @@ class LiveTvGuideTest {
      * native guides shipped without logos and no suite noticed.
      */
     @Test
+    // client-fix: android.live-tv-guide-station-logos source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuide.kt anchor="fun stationLogoUrl(guide: LiveTvGuide?, channelId: String): String?"
     fun stationLogoAnswersEverySharedCase() {
         val logos = cases.getValue("station_logo").jsonObject
         val match = logos.getValue("match").jsonArray
@@ -136,6 +137,7 @@ class LiveTvGuideTest {
      * asked again on every recomposition of a 50-row guide.
      */
     @Test
+    // client-fix: android.live-tv-station-logo-backoff source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvStationLogo.kt anchor="fun shouldLoad(address: String, nowMs: Long = System.currentTimeMillis()): Boolean"
     fun aFailedStationLogoBacksOffAndASuccessClearsIt() {
         val address = "https://example.invalid/backoff-${System.nanoTime()}.png"
         assertTrue("an address never tried is loaded", LiveTvStationLogos.shouldLoad(address, 1_000))

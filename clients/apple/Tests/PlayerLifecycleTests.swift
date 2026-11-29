@@ -11,6 +11,7 @@ private final class SuspendedPlaybackPlayer: AVPlayer {
 
 @MainActor
 final class PlayerLifecycleTests: XCTestCase {
+    // client-fix: apple.tv-sleep-title-return source=clients/apple/Sources/PlayerView.swift anchor="func sceneChanged("
     func testBackgroundRetiresTVPlayerBeforeReturningToTitle() async {
         let player = SuspendedPlaybackPlayer()
         let item = AVPlayerItem(url: URL(fileURLWithPath: "/sleeping-film"))
@@ -60,6 +61,7 @@ final class PlayerLifecycleTests: XCTestCase {
     }
 
     #if os(tvOS)
+    // client-fix: apple.tv-background-pending-autoplay source=clients/apple/Sources/PlayerView.swift anchor="if self.isBackgrounded, let backgroundCompletion" supplements=apple.tv-sleep-title-return
     func testBackgroundReplacesPendingAutoplayWithDismissal() async {
         let lifecycle = PlayerLifecycleCoordinator()
         let dismissed = expectation(description: "dismiss instead of opening next episode")

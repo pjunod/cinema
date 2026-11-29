@@ -641,6 +641,7 @@ class CreateRefusalCodeCase(unittest.TestCase):
         cls.rows = {row["id"]: row for row in cls.contract["sources"]}
         cls.emitted = emitted_create_codes(cls.create, cls.errors)
 
+    # client-fix: playback.create-codes-in-surface-contract source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackSurface.kt anchor="const val CREATE_CAPACITY_TERMINAL = \"create_capacity_terminal\""
     def test_every_code_a_create_answers_with_is_in_the_contract(self) -> None:
         self.assertIn("startup_timeout", self.emitted, "the code scan found nothing")
         named = set(self.contract["create_codes_outside_the_table"]["codes"])

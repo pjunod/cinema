@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class LibraryPrefetchTest {
+    // client-fix: android.library-two-measured-rows source=clients/android/app/src/main/java/tv/plurx/app/ui/LibraryPrefetch.kt anchor="internal fun libraryPrefetchExclusive" supplements=clients.library-two-measured-rows
     @Test fun lastVisibleCardAndTwoCompleteRowsUseAnExclusiveBoundary() {
         assertEquals(7, libraryPrefetchExclusive(0, 3))
         assertEquals(208, libraryPrefetchExclusive(199, 4))

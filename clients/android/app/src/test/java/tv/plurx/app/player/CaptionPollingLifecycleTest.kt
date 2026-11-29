@@ -31,6 +31,7 @@ class CaptionPollingLifecycleTest {
             assertTrue(cadence.all { it in 2_000..8_000 })
         }
     }
+    // client-fix: android.subtitle-caption-owned-demand-polling source=clients/android/app/src/main/java/tv/plurx/app/player/ProgressiveCaptions.kt anchor="internal class CaptionDemandAttempt {"
     @Test fun demandRenewalContinuesWhileOneWindowReadIsHeldBeyondItsTtl() = runBlocking {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()

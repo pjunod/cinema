@@ -17,6 +17,7 @@ class PlaybackEnhancementTest {
     )
 
     @Test
+    // client-fix: android.dv-enhancement-skip-reason source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="data class ProcessingSkip(val generation: String, val reason: String) {" supplements=apple.dv-enhancement-skip-reason
     fun aSkippedUpgradeExplainsOnlyCurrentInactiveEnhancements() {
         val generation = "current-generation"
         val ordinary = PlaybackEnhancement(listOf(EnhancementBadge.DYN), listOf(
@@ -79,6 +80,7 @@ class PlaybackEnhancementTest {
     }
 
     @Test
+    // client-fix: android.direct-dolby-vision-decision-report source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="data class Decision(" supplements=android.direct-dolby-vision-enhancement
     fun directDecisionCarriesEnhancementWithoutAnHlsSession() {
         val decision = json.decodeFromString(
             Decision.serializer(),
@@ -98,6 +100,7 @@ class PlaybackEnhancementTest {
     }
 
     @Test
+    // client-fix: android.direct-dolby-vision-configured-codec-proof source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="val nativeCodec = selectedCodecMime?.lowercase()" supplements=android.direct-dolby-vision-enhancement
     fun nativeDynamicMetadataWaitsForTheAcceptedFormatAndRetractsOnFallback() {
         val enhancement = PlaybackEnhancement(
             listOf(EnhancementBadge.DYN),
@@ -171,6 +174,7 @@ class PlaybackEnhancementTest {
     }
 
     @Test
+    // client-fix: direct-gpt.dv-typed-display-target-android source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="\"DisplayTargetMapping:$nits\""
     fun displayTargetOperationObjectRetainsTheCurrentReport() {
         val generation = "11111111-1111-4111-8111-111111111111"
         val wire = """{"generation":"$generation","hdr10_enhanced":true,"fel_contributed":false,"applied_operations":["RpuColorConversion","TargetMapping",{"DisplayTargetMapping":{"nits":1600}}]}"""
@@ -180,6 +184,8 @@ class PlaybackEnhancementTest {
     }
 
     @Test
+    // client-fix: android.dv-creative-trims-partial-label source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="else if (creativeTrimsPartial) \"creative trims on some shots\""
+    // client-fix: direct-gpt.dv-sdr-client-receipt source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="!hdr10Enhanced && sdrProcessed && delivered == \"sdr\""
     fun sdrReceiptRequiresItsGradeAndExportOperations() {
         val generation = "11111111-1111-4111-8111-111111111111"
         val wire = """{"generation":"$generation","hdr10_enhanced":false,"sdr_processed":true,"fel_contributed":false,"applied_operations":["RpuColorConversion","TargetMapping","Bt709Gamma24Conversion",{"DisplayTargetMapping":{"nits":100}}]}"""
@@ -225,6 +231,7 @@ class PlaybackEnhancementTest {
     )
 
     @Test
+    // client-fix: android.enhancement-row-summary-and-successor source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(action.enhancement)"
     fun aPreparedSuccessorCarriesItsOwnEnhancementParsedLikeTheCreateResponse() {
         val action = prepare(
             ""","enhancement":{"active":["FEL","RPU"],"requires_effective_processing":true,"details":[

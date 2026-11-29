@@ -52,6 +52,8 @@ final class SharedPlaybackModelsTests: XCTestCase {
         change(&object)
         return try SharedDecision.decode(JSONSerialization.data(withJSONObject: object))
     }
+    // client-fix: sharing.preserve-complete-playback-envelopes-across-receiver-project source=clients/android/app/src/main/java/tv/plurx/app/data/PlaybackFileContext.kt anchor="internal fun validateSharedReference(item: SharedPlaybackReference, file: String, revision: String) {"
+    // client-fix: sharing.validate-distinct-native-shared-playback-wire-subjects source=clients/android/app/src/main/java/tv/plurx/app/data/PlaybackFileContext.kt anchor="internal fun validateSharedReference(item: SharedPlaybackReference, file: String, revision: String) {"
     func testDistinctDecisionPreservesWireAndCannotAcquireMediaAuthority() async throws {
         Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
         let context = try await fetch(base)
@@ -134,6 +136,7 @@ final class SharedPlaybackModelsTests: XCTestCase {
         wrong.control?.url = "/api/v1/hls/55555555-5555-4555-8555-555555555555/control"
         XCTAssertThrowsError(try SharedStartValidation.validated(wrong, context: bound))
     }
+    // client-fix: sharing.retain-ordered-native-progress-beats source=clients/android/app/src/main/java/tv/plurx/app/data/SharedDecisionClient.kt anchor="import kotlinx.serialization.json.*"
     func testProgressOrderRetainsUncertainBeatAndRequiresFreshResync() throws {
         let session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         var order = try SharedProgressOrder(sequence: 10)

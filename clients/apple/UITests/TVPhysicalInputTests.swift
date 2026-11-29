@@ -14,6 +14,8 @@ final class TVPhysicalInputTests: XCTestCase {
         continueAfterFailure = false
     }
 
+    // client-fix: apple.tvos-settings-picker-menu source=clients/apple/Sources/SettingsView.swift anchor=".pickerStyle(.menu)"
+    // client-fix: apple.physical-picker-observed-focus-owner source=clients/apple/UITests/TVPhysicalInputTests.swift anchor="if current.elementType == .other && !target.identifier.isEmpty"
     func testSettingsChoicesOpenAsMenusOnAppleTV() throws {
         let app = XCUIApplication()
         wakeDevice()
@@ -48,6 +50,7 @@ final class TVPhysicalInputTests: XCTestCase {
         attachScreen(app, name: "settings-quality-menu-open")
     }
 
+    // client-fix: apple.physical-tvos-wake-before-launch source=clients/apple/UITests/TVPhysicalInputTests.swift anchor="private func wakeDevice()"
     func testPlaybackRemoteControls() throws {
         let app = try playbackApp()
         let playPause = app.buttons["player-play-pause"]
@@ -155,6 +158,7 @@ final class TVPhysicalInputTests: XCTestCase {
         attachScreen(app, name: "caption-selection")
     }
 
+    // client-fix: apple.physical-paging-restores-grouping source=clients/apple/UITests/TVPhysicalInputTests.swift anchor="private func setLibraryGrouping(_ label: String, in app: XCUIApplication) -> Bool {"
     func testLibraryPagingWithRemote() throws {
         let collectionID = try requiredEnvironment("PLURX_TVOS_LIBRARY_ID")
         let app = XCUIApplication()

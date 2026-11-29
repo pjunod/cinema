@@ -1507,6 +1507,7 @@ fn a_declined_dolby_vision_plan_declines_the_converted_kind_too() {
 /// its plan hands a dual-layer source over as copied, and says so: a copy
 /// narrows every dual-layer source it is not told about to the base layer.
 #[test]
+// client-fix: claude.plurxd-dual-layer-review source=crates/plurxd/src/http/hls/create.rs anchor="review.dual_layer_as_copied = review.preserve_dolby_vision" supplements=claude.plurxd-dual-layer-as-copied
 fn a_client_that_names_profile_7_is_handed_the_dual_layer_as_copied() {
     let mut file = dolby_vision_p8_file();
     file.hdr_format = Some("Dolby Vision · Profile 7 (HDR10-compatible)".into());

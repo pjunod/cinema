@@ -28,6 +28,7 @@ import org.junit.Test
 class PreparedVideoSurfaceRenderingTest {
     @get:Rule val compose = createComposeRule()
 
+    // client-fix: android.prepared-video-surface-coordinate-space source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedVideoSurfaces.kt anchor="host.width, host.height, output.surfaceWidth, output.surfaceHeight,"
     @Test fun decoderFrameFillsThePreparedSurfaceWidth() {
         assumeTrue(Build.VERSION.SDK_INT >= 35)
         val instrumentation = InstrumentationRegistry.getInstrumentation()

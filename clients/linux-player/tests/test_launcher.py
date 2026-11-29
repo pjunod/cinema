@@ -25,6 +25,7 @@ def bearer(request):
 
 
 class RuntimeSocket(LauncherCase):
+    # client-fix: linux-player.runtime-socket-fits source=clients/linux-player/plurx_player/launcher.py anchor="def socket_fits(base):"
     def test_a_runtime_dir_too_deep_for_the_socket_is_passed_over(self):
         deep = os.path.join(self.tmp, *(["d" * 40] * 3))
         os.makedirs(deep, mode=0o700)
@@ -160,6 +161,7 @@ class Position(LauncherCase):
 
 
 class ControlContract(LauncherCase):
+    # client-fix: claude.linux-player-control-capabilities source=clients/linux-player/plurx_player/caps.py anchor="def control_capabilities(native_dovi=False):"
     def test_the_first_control_exchange_is_the_one_the_server_validates(self):
         # tests/fixtures/control-request-v1.json is also parsed and validated by
         # the server's own ControlRequestV1 (crates/plurxd/src/playback_control/
@@ -182,6 +184,7 @@ class ControlContract(LauncherCase):
 
 
 class Seeking(LauncherCase):
+    # client-fix: linux-player.session-control-sequence-ownership source=clients/linux-player/plurx_player/playback.py anchor="if binding != self.control_binding:"
     def test_seek_outside_the_range_recreates_the_session(self):
         self.server.origins = [60_000, 559_000]
         self.clock.at(6, lambda: self.mpv.seek(500.0))
@@ -211,6 +214,7 @@ class Seeking(LauncherCase):
                             for r in later))
         self.assertEqual(s.index("DELETE", rf"/hls/{second}$") > release_first, True)
 
+    # client-fix: linux-player.seek-inside-session-event-path source=clients/linux-player/plurx_player/playback.py anchor="def on_seek(self):"
     def test_seek_inside_the_range_stays_in_the_session(self):
         real_loop = playback_module.Playback.loop
 
@@ -425,6 +429,7 @@ class PolicyDefaults(LauncherCase):
         self.server.decision = transcode_decision(method="direct_play", delivery={
             "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"}, **extra)
 
+    # client-fix: claude.linux-player-default-picker-policy-tracks source=clients/linux-player/plurx_player/playback.py anchor="def apply_policy_defaults(self):"
     def test_default_audio_is_selected_for_direct_play(self):
         self.server.redeem_body.update(audio=None, subtitle=None)
         self.direct(audio=[{"index": 0, "default": False}, {"index": 1, "default": True}])
@@ -473,6 +478,7 @@ class PolicyDefaults(LauncherCase):
 
 
 class SignalDuringRedeem(LauncherCase):
+    # client-fix: claude.linux-player-signal-during-redeem-revokes source=clients/linux-player/plurx_player/launcher.py anchor="class SignalGate:"
     def test_sigterm_while_redeeming_still_revokes_the_issued_token(self):
         # The server issues the token and the signal lands before the answer
         # is read: without the gate, Terminated would be raised inside the
@@ -548,6 +554,7 @@ class SharedNativeMapper(unittest.TestCase):
         return {"event": "log-message", "prefix": prefix, "level": level,
                 "text": self.message() if text is None else text}
 
+    # client-fix: linux-player.shared-native-physical-target source=clients/linux-player/plurx_player/playback.py anchor="self.mapper, self.physical_target_nits = NATIVE_MAPPER, peak"
     def test_authoritative_success_reports_physical_peak_in_existing_fact_fields(self):
         player = self.player()
         player.on_log(self.event())
@@ -576,6 +583,7 @@ class SharedNativeMapper(unittest.TestCase):
                 self.assertEqual(player.facts["mapper"], "unknown")
                 self.assertEqual(player.facts["target_nits"], 10000)
 
+    # client-fix: linux-player.shared-native-authoritative-state source=clients/linux-player/plurx_player/playback.py anchor="def read_native_target_state(self):"
     def test_success_requires_current_active_matching_backend_generation(self):
         for state in (None, {}, {"active": False, "generation": 3},
                       {"active": True, "generation": 4}, {"active": True, "generation": True},
@@ -587,6 +595,7 @@ class SharedNativeMapper(unittest.TestCase):
                 player.capture_facts()
                 self.assertEqual((player.facts["mapper"], player.facts["target_nits"]), ("unknown", 10000))
 
+    # client-fix: linux-player.shared-native-state-lifecycle source=clients/linux-player/plurx_player/playback.py anchor="def invalidate_native_target(self, state):" supplements=linux-player.shared-native-authoritative-state
     def test_load_source_and_changed_target_policy_require_a_fresh_success(self):
         player = self.player()
         player.on_log(self.event())
@@ -617,6 +626,7 @@ class SharedNativeMapper(unittest.TestCase):
 
 
 class NoTokenOnDisk(LauncherCase):
+    # client-fix: claude.linux-player-mpv-without-loader-overrides source=clients/linux-player/plurx_player/mpv.py anchor="LOADER_OVERRIDES = (\"LD_LIBRARY_PATH\", \"LD_PRELOAD\", \"LD_AUDIT\")"
     def test_mpv_gets_no_dynamic_loader_overrides(self):
         # LD_LIBRARY_PATH would beat the private mpv's rpath and pick up the
         # system libplacebo; LD_PRELOAD and LD_AUDIT inject code.
@@ -658,6 +668,7 @@ class SessionDisplay(LauncherCase):
             code = self.run_launcher(session_environment=session)
         return code
 
+    # client-fix: claude.linux-player-session-display source=clients/linux-player/plurx_player/launcher.py anchor="def adopt_session_display(environ, read_session_environment):"
     def test_a_portal_started_launcher_gives_mpv_the_sessions_display(self):
         self.assertEqual(self.run_without_display(SESSION), 0)
         self.assertEqual(self.mpv.display(), {
@@ -692,6 +703,7 @@ class SessionDisplay(LauncherCase):
 
 
 class VideoWindow(LauncherCase):
+    # client-fix: claude.linux-player-no-video-window source=clients/linux-player/plurx_player/playback.py anchor="def require_video_output(self):" supplements=claude.linux-player-session-display
     def test_a_title_with_video_but_no_window_fails_instead_of_playing_audio_only(self):
         # What mpv really does without a display: it deselects the video
         # track and goes on with the audio.
@@ -706,6 +718,7 @@ class VideoWindow(LauncherCase):
         self.assertEqual(len(failures), 1)
         self.assertTrue(self.server.revoked)
 
+    # client-fix: claude.linux-player-no-window-review source=clients/linux-player/plurx_player/playback.py anchor="and not t.get(\"albumart\")"
     def test_mpvs_vo_error_line_is_a_failure_too(self):
         self.mpv.props(track_list=[{"type": "video", "selected": False}])
         self.mpv.emit({"event": "log-message", "prefix": "cplayer", "level": "fatal",
@@ -749,6 +762,8 @@ class FilmTimeline(LauncherCase):
         self.assertEqual(self.run_launcher(), 0)
         self.assertEqual(self.film_settings(), [["del", "user-data/osc/film"]])
 
+    # client-fix: claude.linux-player-film-timeline source=clients/linux-player/plurx_player/playback.py anchor="def show_film_timeline(self):"
+    # client-fix: linux-player.mpv-transport-on-create-and-seek source=clients/linux-player/plurx_player/playback.py anchor="\"transport\": \"mpv\""
     def test_a_film_seek_outside_the_stream_recreates_the_session_there(self):
         self.server.origins = [60_000, 3_000_000]
         self.clock.at(6, lambda: self.mpv.emit({"event": "client-message", "args": ["osc-film-seek", "3000.5"]}))

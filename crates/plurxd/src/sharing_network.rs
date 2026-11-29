@@ -1041,6 +1041,7 @@ mod abandonment_test {
     }
 
     #[test]
+    // client-fix: sharing.abandoned-network-invitation-cleanup source=crates/plurxd/src/sharing_network.rs anchor="fn abandon_file(path: &Path) -> Result<()>"
     fn abandoned_completed_network_job_keeps_durable_cleanup_intent() {
         let root = tempfile::tempdir().expect("network journal directory");
         let id = Uuid::new_v4();

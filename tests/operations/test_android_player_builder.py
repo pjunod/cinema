@@ -57,6 +57,7 @@ class AndroidPlayerBuilderContract(unittest.TestCase):
                 for required in contract:
                     self.assertIn(required, source)
 
+    # client-fix: android.screen-on-owned-callback-wiring source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="controller.addPlayerListener(screenOn)"
     def test_screen_on_binder_follows_the_owned_player_and_view_lifecycle(self):
         source = (JAVA / "player/PlayerScreen.kt").read_text()
         self.assertIn("PlayerScreenOn(view = { playerView }, player = { controller.player }, isVideo = !plan.isAudioOnly)", source)

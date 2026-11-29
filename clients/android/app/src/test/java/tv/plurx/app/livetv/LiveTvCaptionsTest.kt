@@ -23,6 +23,7 @@ class LiveTvCaptionsTest {
         selected: Boolean = false,
     ) = Tracks.Group(TrackGroup(format), false, intArrayOf(support), booleanArrayOf(selected))
 
+    // client-fix: android.live-caption-host-text-operations source=clients/android/app/src/test/java/android/text/TextUtils.java anchor="public static boolean isEmpty(CharSequence value)"
     @Test fun captionOptionsNameOnlyActualTextTracksAndServices() {
         val tracks = Tracks(listOf(
             group(Format.Builder().setSampleMimeType(MimeTypes.AUDIO_AAC).build()),
@@ -34,6 +35,7 @@ class LiveTvCaptionsTest {
         assertTrue(liveTvCaptionChoices(Tracks.EMPTY).isEmpty())
     }
 
+    // client-fix: android.live-tv-caption-selection source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvCaptions.kt anchor="internal fun liveTvCaptionSelection("
     @Test fun selectionDisablesOnlyTextAndPinsTheObservedService() {
         val text = group(caption(MimeTypes.APPLICATION_CEA708, 3))
         val tracks = Tracks(listOf(text))
@@ -67,6 +69,7 @@ class LiveTvCaptionsTest {
         assertNull(liveTvCaptionSelection(Tracks.EMPTY, parameters, choice))
     }
 
+    // client-fix: android.live-tv-caption-cue-observation source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvCaptions.kt anchor="internal fun liveTvCaptionSummary(tracks: Tracks, cuesPresent: Boolean): String {" supplements=android.live-tv-caption-selection
     @Test fun captionSummarySeparatesSelectionFromCueDelivery() {
         val tracks = Tracks(listOf(group(caption(MimeTypes.APPLICATION_CEA608, 1), selected = true)))
         assertEquals("English · CC1 · no current text cues", liveTvCaptionSummary(tracks, false))

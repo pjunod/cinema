@@ -89,6 +89,7 @@ class LiveTvStartCasesTest {
     }
 
     @Test
+    // client-fix: android.live-tv-capacity-offer-payload source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvLease.kt anchor="watchable = if (decision.render == \"tuner_capacity\") typed?.watchable.orEmpty() else emptyList()"
     fun capacityOffersSurviveTheActualLeaseWithoutStartingUntilChosen() = runTest {
         val row = cases.getValue("answers").jsonArray.map { it.jsonObject }
             .single { it["offer_watchable"] != null }
@@ -124,6 +125,7 @@ class LiveTvStartCasesTest {
     }
 
     @Test
+    // client-fix: clients.live-tv-encoder-capacity-copy source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvApi.kt anchor="\"encoder_capacity\" -> \"The tuner owner's video encoder is busy, so this channel cannot be converted right now. Try again in a moment.\""
     fun everyRenderKeyTheFixtureNamesHasCopyOfItsOwn() {
         // A render key with no string is a viewer looking at the generic "the
         // live stream could not continue", which is exactly the sentence this
@@ -227,6 +229,7 @@ class LiveTvStartCasesTest {
      * hint is the only handle for retiring it, so it survives.
      */
     @Test
+    // client-fix: android.live-tv-ingress-refusal-needs-a-4xx source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvLease.kt anchor="fun isIngressDecidedRefusal"
     fun anIngressCodeAtFiveHundredIsNotAnIngressDecision() {
         INGRESS_DECIDED_START_REFUSALS.forEach { code ->
             val fourxx = LiveTvStartReducer.decide(
@@ -405,6 +408,7 @@ class LiveTvStartCasesTest {
     }
 
     @Test
+    // client-fix: android.unclassified-start-fails-closed source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvLease.kt anchor="keepHint = !(answer.ownerDecided == true || ingressDecided)"
     fun anOwnerDecidedRefusalForgetsItsHintAndAnUndecidedOneKeepsIt() = runTest {
         suspend fun press(error: LiveTvFailure): Hints {
             val store = Hints(null)

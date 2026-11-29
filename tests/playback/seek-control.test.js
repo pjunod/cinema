@@ -724,6 +724,8 @@ test("the last two seconds of a title still deduplicate", () => {
 });
 
 
+// client-fix: player.ten-and-thirty-second-controls source=crates/plurxd/src/web/index.html anchor="id=\"pbforward30\""
+// client-fix: player.directional-seek-arrow-controls source=crates/plurxd/src/web/index.html anchor="class=\"pseek-arrows\""
 test("10 and 30 second buttons accumulate mixed taps and clamp at title bounds", () => {
   const player = {pendingMediaChange: {reason: "seek"},
     controlSeek: {targetMs: 100_000, executed: false}};

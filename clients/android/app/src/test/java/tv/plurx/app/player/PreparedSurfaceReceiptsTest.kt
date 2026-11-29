@@ -4,6 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PreparedSurfaceReceiptsTest {
+    // client-fix: android.warm-decoder-surfaces-through-exposure source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedVideoSurfaces.kt anchor="internal class PreparedVideoSurfaces private constructor() {"
     @Test fun hiddenRenderingDoesNotProveExposureAndRollbackFencesLatePresentation() {
         val owner = PreparedSurfaceReceipts<Any>()
         val previous = Any(); val next = Any()
@@ -19,6 +20,7 @@ class PreparedSurfaceReceiptsTest {
         assertTrue(owner.presented(rollback))
     }
 
+    // client-fix: android.prepared-present-fence-observation-bounded source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedVideoSurfaces.kt anchor="val deadline = android.os.SystemClock.elapsedRealtime() + PREPARED_OVERLAP_BOUND_MS"
     @Test fun seekAndSurfaceRecreationRejectOldFramesAndCompositorCallbacks() {
         val owner = PreparedSurfaceReceipts<Any>()
         val old = Any(); owner.attach(old)
@@ -36,6 +38,7 @@ class PreparedSurfaceReceiptsTest {
         assertTrue(owner.presented(owner.expose(new)!!))
     }
 
+    // client-fix: android.prepared-alignment-decoded-frame-cadence source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedSurfaceReceipts.kt anchor="data class Frame(val positionUs: Long, val width: Int, val height: Int, val frameDurationUs: Double? = null)"
     @Test fun alignmentRequiresOneDecodedFrameRatherThanQuarterSecondSlack() {
         val owner = PreparedSurfaceReceipts<Any>(); val output = Any(); owner.attach(output)
         owner.rendered(output, PreparedSurfaceReceipts.Frame(10_000_000, 1920, 1080, 1_000_000.0 / 24))
@@ -46,6 +49,7 @@ class PreparedSurfaceReceiptsTest {
         assertTrue(owner.ready(output)) // Raster readiness is separate from alignment proof.
     }
 
+    // client-fix: android.first-render-metadata-not-replaced-by-queued-frames source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedSurfaceReceipts.kt anchor="internal class PreparedFirstFrameSlot {"
     @Test fun queuedMetadataCannotReplaceTheFrameNamedByFirstRender() {
         val slot = PreparedFirstFrameSlot()
         val first = PreparedSurfaceReceipts.Frame(10_000_000, 1920, 1080, 1_000_000.0 / 24)
@@ -63,6 +67,7 @@ class PreparedSurfaceReceiptsTest {
         slot.offer(afterSeek); assertSame(afterSeek, slot.snapshot())
     }
 
+    // client-fix: android.tunneled-rendering-item-local-frames source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedFrameRenderersFactory.kt anchor="internal fun preparedItemFramePositionUs(codecPositionUs: Long, streamOffsetUs: Long): Long? {"
     @Test fun tunneledCodecClockMapsToTheSameItemFrameBoundary() {
         val offset = 1_000_000_000_000L
         val position = requireNotNull(preparedItemFramePositionUs(offset + 10_000_000, offset))

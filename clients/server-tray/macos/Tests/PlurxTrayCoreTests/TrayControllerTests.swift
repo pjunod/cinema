@@ -109,6 +109,7 @@ final class MenuModelTests: XCTestCase {
         }
     }
 
+    // client-fix: desktop.native-tray-observed-state source=clients/server-tray/macos/Sources/PlurxTrayCore/MenuModel.swift anchor="guard statusFailure == nil, let status else { return .unknown }"
     func testFailedStatusIsUnknownNeverStopped() {
         var s = snapshot(.stopped)
         s.statusFailure = .timedOut(seconds: 15)
@@ -198,6 +199,7 @@ final class TrayControllerTests: XCTestCase {
         controller = TrayController(control: control, environment: environment, appVersion: "0.7.0", appBuild: "b")
     }
 
+    // client-fix: desktop.macos-error-details-and-menu-completion source=clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift anchor="case .showErrorDetails:"
     func testErrorDetailsShowFullFailureWithoutControllerCalls() async {
         let failure = ControlFailure.launch(String(repeating: "signing configuration detail ", count: 20))
         for fromStatus in [false, true] {
@@ -244,6 +246,7 @@ final class TrayControllerTests: XCTestCase {
         }
     }
 
+    // client-fix: desktop.macos-quiet-upgrade-results source=clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift anchor="if update.state == .failed || update.state == .recoveryRequired { environment?.showUpgrade(update) }" supplements=desktop.macos-error-details-and-menu-completion
     func testUpgradeResultsOnlyRequestAttentionForFailures() async {
         for result in [UpdateState.complete, .cancelled, .failed, .recoveryRequired] {
             let control = FakeControl()
@@ -388,6 +391,7 @@ final class TrayControllerTests: XCTestCase {
         XCTAssertEqual(environment.logs, [["one", "two"]])
     }
 
+    // client-fix: desktop.native-upgrade-recovery-clarity source=clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift anchor="If installation or readiness checks fail, plurx reports Recovery required"
     func testUpgradePreparesConfirmsNamedVersionThenApplies() async {
         control.on(.status, .success(status(.running)))
         control.on(.updatesPrepare(version: "0.7.1"), .success(.update(UpdateResult(state: .prepared, version: "0.7.1", transactionId: txn, detail: nil))))

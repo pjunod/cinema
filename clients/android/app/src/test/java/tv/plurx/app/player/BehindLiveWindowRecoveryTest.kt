@@ -51,6 +51,7 @@ class BehindLiveWindowRecoveryTest {
     }
 
     @Test
+    // client-fix: android.live-tv-live-edge-recovery source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvPlayer.kt anchor="internal class LiveEdgeRecovery"
     fun theSecondOneOnTheSameAttachDoesNothingAtAll() {
         val recovery = BehindLiveWindowRecovery()
         val player = FakePlayer()
@@ -64,6 +65,7 @@ class BehindLiveWindowRecoveryTest {
     }
 
     @Test
+    // client-fix: android.behind-live-window-budget-is-per-attach source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="seekTargetMs = { playerTimelinePositionMs(filmPositionMs) },"
     fun aNewItemOnTheScreenGetsItsOwnSingleRecovery() {
         val recovery = BehindLiveWindowRecovery()
         val player = FakePlayer()

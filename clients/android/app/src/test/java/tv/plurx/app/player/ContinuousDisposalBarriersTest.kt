@@ -5,6 +5,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ContinuousDisposalBarriersTest {
+    // client-fix: android.artifact-disposal-serialized-against-reads source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousDisposalBarriers.kt anchor="internal class ContinuousDisposalBarriers {"
     @Test fun reentryWaitsForActualRetirementAndCancellationDoesNotRemoveTheBarrier() = runBlocking {
         val barriers = ContinuousDisposalBarriers()
         assertTrue(barriers.begin("video:a:0"))

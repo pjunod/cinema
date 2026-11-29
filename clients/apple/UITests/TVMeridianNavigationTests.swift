@@ -3,6 +3,9 @@ import XCTest
 
 @MainActor
 final class TVMeridianNavigationTests: TVNavigationTestCase {
+    // client-fix: apple.meridian-tv-rail-setup-steering source=clients/apple/UITests/TVNavigationTestCase.swift anchor="let targetIsRail = target.identifier.hasPrefix(\"viewer-tab-\")" supplements=apple.tv-navigation-success-capture-idle-budget
+    // client-fix: apple.meridian-tv-native-panel-labels source=clients/apple/Sources/ViewerDestinationHost.swift anchor=".font(.system(size: 22, weight: .semibold))"
+    // client-fix: apple.navigation-destination-route-identity source=clients/apple/Sources/HomeView.swift anchor=".id(RemoteNavigationCoordinator.routeScope(route))"
     func testPanelOwnsNativeFocusAndBackPreservesLibraryRoute() throws {
         let server = try TVNavigationServer(homeTitles: true)
         let origin = try server.start()

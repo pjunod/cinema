@@ -23,6 +23,7 @@ class ServerLabelTest {
     }
 
     @Test
+    // client-fix: android.settings-server-label-names-the-node source=clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt anchor="serverName = node?.display_name ?: info.name"
     fun aChosenNameKeepsTheAnsweringNodeVisible() {
         assertEquals("Living Room · lab6", serverSettingsLabel("Living Room", "lab6"))
         assertEquals("lab6", serverSettingsLabel(null, "lab6"))

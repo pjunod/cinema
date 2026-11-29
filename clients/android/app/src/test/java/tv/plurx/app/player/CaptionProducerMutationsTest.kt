@@ -29,6 +29,7 @@ class CaptionProducerMutationsTest {
         return retry.range?.let { Net.json.encodeToString(it) } ?: Net.json.encodeToString(requireNotNull(retry.operation))
     }
 
+    // client-fix: android.subtitle-pending-producer-handoff source=clients/android/app/src/main/java/tv/plurx/app/player/CaptionProducerMutations.kt anchor="internal class CaptionProducerMutations<T>(private val ownership: CaptionProducerOwnership) {"
     @Test fun heldCreateReplacementSettlesExactBodyBeforeSuccessorMutationAndCannotReleaseSuccessor() = runBlocking {
         val intent = ProgressiveCaptionIntent()
         val oldOwner = intent.producer.claim()

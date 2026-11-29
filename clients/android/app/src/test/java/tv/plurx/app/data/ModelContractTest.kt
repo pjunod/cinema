@@ -206,6 +206,7 @@ class ModelContractTest {
      * device; a file without Dolby Vision omits all of them.
      */
     @Test
+    // client-fix: android.dv-version-picker-rows source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="val dv_facts: String? = null"
     fun itemDetailCarriesEachVersionsDolbyVisionAndHowItPlays() {
         val detail = json.decodeFromString<ItemDetail>(
             """{

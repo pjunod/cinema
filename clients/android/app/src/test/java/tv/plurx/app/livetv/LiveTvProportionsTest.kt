@@ -40,6 +40,7 @@ class LiveTvProportionsTest {
      * rewrite.
      */
     @Test
+    // client-fix: android.live-tv-picture-focus-rect-stops-at-the-panel source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt anchor="focusModifier: Modifier? = null,"
     fun theTelevisionScreenIsWiredToTheDerivedGeometryAndOneToolbar() {
         fun source(name: String): String = listOf(
             File("app/src/main/java/tv/plurx/app/livetv/$name"),

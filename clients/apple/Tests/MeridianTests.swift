@@ -32,6 +32,7 @@ final class MeridianTests: XCTestCase {
         XCTAssertEqual(store.tvHomeLayout, .theater)
     }
 
+    // client-fix: apple.meridian-retain-native-destination-hosts source=clients/apple/Sources/ViewerDestinationHost.swift anchor="private(set) var hosts: [HomeTab: UIHostingController<AnyView>] = [:]"
     func testPersistentHostRetainsImplicitStackAndStateAcrossGeometryAndLayout() throws {
         let hostDisappearances = try checkPersistentHost(nativeBaseline: false)
         if #available(iOS 18.0, tvOS 18.0, *) {
@@ -143,6 +144,7 @@ final class MeridianTests: XCTestCase {
     }
 
     #if os(tvOS)
+    // client-fix: apple.meridian-native-opener-host-preference source=clients/apple/Sources/ViewerDestinationHost.swift anchor="if expanded || (layout == .meridian && chromeFocusRequested), let chrome"
     func testMeridianOpenerFocusPrefersChromeUntilContentIsRequested() {
         let controller = ViewerDestinationController()
         controller.loadViewIfNeeded()
@@ -162,6 +164,7 @@ final class MeridianTests: XCTestCase {
     }
     #endif
 
+    // client-fix: apple.meridian-opener-capability-survives-account-reset source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="func resetIdentity() {"
     func testIdentityResetKeepsCurrentMeridianOpenerAndClearsAccountActions() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -218,6 +221,7 @@ final class MeridianTests: XCTestCase {
     }
 
     #if os(iOS)
+    // client-fix: apple.meridian-compact-recording-attention source=clients/apple/Sources/ViewerDestinationHost.swift anchor="RecordingAttentionBadge(count: attention).frame(width: 24, height: 20)"
     func testCompactMoreRendersNativeRecordingAttentionBadge() throws {
         let model = AppModel(startServices: false)
         model.layout = .meridian
@@ -246,6 +250,9 @@ final class MeridianTests: XCTestCase {
         XCTAssertNil(findAttentionBadge(hosting.view), "A hidden destination cannot leave a stale More badge")
     }
 
+    // client-fix: https.apple-native-adaptive-sidebar-fixture source=clients/apple/Tests/MeridianTests.swift anchor="let nativeSidebarHidden = nativeTabs.sidebar.isHidden" supplements=https.apple-unit-current-contracts
+    // client-fix: apple.standard-native-adaptive-ipad-restoration source=clients/apple/Sources/ViewerDestinationHost.swift anchor="tabs.tabViewStyle(.sidebarAdaptable)"
+    // client-fix: apple.native-tab-chrome-review-fixes source=clients/apple/Sources/ViewerDestinationHost.swift anchor="if appliedLayout == .standard || !capturedSidebar {"
     func testStandardRestoresAdaptiveNativeTabsAndRetainsSettingsAcrossLayouts() throws {
         guard #available(iOS 18.0, *) else { throw XCTSkip("Adaptive iPad tabs require iOS 18") }
         let model = AppModel(startServices: false)
@@ -349,6 +356,7 @@ final class MeridianTests: XCTestCase {
     func testStandardTVClassicRendersWithOriginalTheme() throws { try renderFixture(layout: .standard) }
     func testStandardTVTheaterRendersWithOriginalTheme() throws { try renderFixture(layout: .standard, tvHomeLayout: .theater) }
 
+    // client-fix: apple.standard-meridian-framework-owned-tabview source=clients/apple/Sources/ViewerDestinationHost.swift anchor="TabView(selection: Binding(get: { selection }, set: selectionChanged)) {"
     func testStandardNativeTabFullscreenRetainsContentAfterAnotherTabsPushedChoice() throws {
         guard #available(tvOS 18.0, *) else { throw XCTSkip("Native retained tabs require tvOS 18") }
         let navigation = RemoteNavigationCoordinator()
@@ -399,6 +407,7 @@ final class MeridianTests: XCTestCase {
         XCTAssertEqual(live.disappearances, 1)
     }
 
+    // client-fix: apple.standard-native-tv-push-back-restoration source=clients/apple/Sources/ViewerDestinationHost.swift anchor="hideBar: layout == .meridian || hidesStandardBar"
     func testStandardTVNativeTabsDisappearForPushedRoutes() throws {
         guard #available(tvOS 18.0, *) else { throw XCTSkip("Native retained tabs require tvOS 18") }
         let model = AppModel(startServices: false)

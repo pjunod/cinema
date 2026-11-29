@@ -20,6 +20,7 @@ class LibraryPagerWatchFilterTest {
             watch = Watch(watched = id <= 200))
     }
 
+    // client-fix: android.library-filter-and-focus-wiring source=clients/android/app/src/main/java/tv/plurx/app/ui/LibraryPager.kt anchor="fun setWatchFilter(filter: WatchFilter)"
     @Test fun watchFilterLoadsTheUnfetchedTailAndPublishesActualLoadedTotals() = runTest {
         val all = items()
         val secondStarted = CompletableDeferred<Unit>()
@@ -62,6 +63,7 @@ class LibraryPagerWatchFilterTest {
         assertEquals(listOf(0, 200, 400), requests)
     }
 
+    // client-fix: android.library-filter-drive-cancellation source=clients/android/app/src/main/java/tv/plurx/app/ui/LibraryPager.kt anchor="fun setWatchFilter(filter: WatchFilter)" supplements=android.library-filter-and-focus-wiring
     @Test fun clearingTheWatchFilterCancelsTheDriveWithoutDiscardingLoadedTitles() = runTest {
         val all = items()
         val started = CompletableDeferred<Unit>()

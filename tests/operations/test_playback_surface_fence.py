@@ -301,6 +301,8 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.fence.region_allowed_lines(path, ["nothing();"])
 
+    # client-fix: apple.interruption-flag-is-not-a-second-published-surface source=clients/apple/Sources/PlayerController.swift anchor="/// Interruption state, deliberately NOT `@Published`."
+    # client-fix: apple.one-published-enhancement-surface source=clients/apple/Sources/PlayerController.swift anchor="@Published private(set) var playbackEnhancement: PlaybackEnhancement?"
     def test_the_player_controllers_published_surface_inventory_is_pinned(self):
         # The one bypass no name-based pattern can catch is a BRAND-NEW
         # published field used as a second surface. It cannot be caught by a
@@ -364,6 +366,7 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
             "waitDetail",
         ])
 
+    # client-fix: android.cinema-remote-typed-track-menu source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="mutableStateOf<RemoteTrackMenuKind?>(null)" supplements=android.cinema-remote-physical-observer-adapter
     def test_the_android_player_carries_no_pre_contract_surface_write(self):
         # M3's own ratchet: the two Android files the contract migrated have no
         # budget left to spend, and the owner's surface arm is scanned too, so

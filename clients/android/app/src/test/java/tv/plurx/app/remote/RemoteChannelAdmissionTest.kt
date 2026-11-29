@@ -8,6 +8,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteChannelAdmissionTest {
+    // client-fix: android.couch-channel-admission source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteChannelAdmission.kt anchor="if (serial != token || !permitted())" supplements=android.couch-expanded-library
     @Test fun expiredOrReplacedChannelNeverInvokesIncumbentAndPhysicalJobIsUntouched(): Unit = runBlocking {
         val admission = RemoteChannelAdmission()
         var current = true
@@ -23,6 +24,7 @@ class RemoteChannelAdmissionTest {
         assertEquals(1, invoked)
         physical.complete(Unit)
     }
+    // client-fix: android.couch-channel-owner source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvPlayer.kt anchor="remoteChannels.run(LiveTvInputPolicy.CHANNEL_COALESCE_MS, permitted)" supplements=android.couch-expanded-library
     @Test fun networkRetirementCancelsOnlyItsOwnUninvokedCoalescingSlot(): Unit = runBlocking {
         val admission = RemoteChannelAdmission()
         var invoked = 0

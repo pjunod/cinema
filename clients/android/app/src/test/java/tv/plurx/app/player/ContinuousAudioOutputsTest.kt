@@ -37,6 +37,7 @@ class ContinuousAudioOutputsTest {
         assertTrue(outputs.isReleased(owner))
         assertTrue(outputs.collectReleased().isEmpty())
     }
+    // client-fix: android.continuous-audio-outputs-retire-every-released-output source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousAudioOutputs.kt anchor=".map { it.key to it.value.owner }"
     @Test fun releasingManyOutputsRetiresEveryOneOfThem() {
         val outputs = ContinuousAudioOutputs()
         val owners = List(4) { Any() }

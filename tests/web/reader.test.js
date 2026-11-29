@@ -128,6 +128,7 @@ test("reader open, save, keepalive, and close retain opaque 64-bit route identif
   assert.doesNotMatch(flow, /(?:READER|r)\.(?:item|file)\.id/);
 });
 
+// client-fix: web.artwork-refresh-exact-item-id source=crates/plurxd/src/web/detail/preplay-selection.js anchor="onclick=\"refreshArtwork('${exactWireId(it)}',this)\""
 test("artwork refresh retains opaque 64-bit item identifiers in every detail layout", () => {
   const exactId = "6886412050810749299";
   assert.notEqual(String(Number(exactId)), exactId, "fixture exceeds JavaScript's safe integer range");

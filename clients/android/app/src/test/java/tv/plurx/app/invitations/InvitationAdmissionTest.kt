@@ -13,6 +13,7 @@ class InvitationAdmissionTest {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(ByteBuffer.allocate(32)
             .putLong(uuid.mostSignificantBits).putLong(uuid.leastSignificantBits).putLong(0).putLong(number).array())
     }
+    // client-fix: android.invitation-offline-visibility source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationAdmission.kt anchor="if (!state.loginCurrent || !state.permission || !state.channelEnabled" supplements=android.invitation-wire
     @Test fun offlineOffLogoutPermissionAndInstallationGateBeforeSharedDedupe() {
         var now = 100L
         val gate = InvitationAdmission { now }
@@ -31,6 +32,7 @@ class InvitationAdmissionTest {
         assertFalse(restored.admit(state, id(2), "fcm"))
         now = 201; assertTrue(restored.admit(state, id(2), "fcm"))
     }
+    // client-fix: android.invitation-clock-retirement source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationAdmission.kt anchor="if (time < lastClock" supplements=android.invitation-wire
     @Test fun invalidClockAndRollbackCannotReleaseDedupeOrAdmitFreshWork() {
         var now = 100L
         val gate = InvitationAdmission { now }
@@ -41,6 +43,7 @@ class InvitationAdmissionTest {
         now = Long.MAX_VALUE; assertFalse(gate.admit(state, id(2), "fcm"))
         now = 100; assertTrue(gate.validClock()); assertFalse(gate.admit(state, id(1), "fcm")); assertTrue(gate.admit(state, id(2), "fcm"))
     }
+    // client-fix: android.invitation-dedupe-retention source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationAdmission.kt anchor="if (seen.size >= 256) return false" supplements=android.invitation-wire
     @Test fun saturationNeverEvictsAnUnexpiredNotificationIdentity() {
         val gate = InvitationAdmission { 100L }
         val state = InvitationAdmission.State(installation, true, true, true, true, false)

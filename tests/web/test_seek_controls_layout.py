@@ -9,6 +9,7 @@ WEB = ROOT / "crates/plurxd/src/web"
 
 
 class SeekControlsLayoutTests(unittest.TestCase):
+    # client-fix: player.seek-controls-fit-player-width source=crates/plurxd/src/web/app.css anchor="@container (max-width:780px){"
     def test_seek_controls_fit_landscape_and_embedded_players(self):
         markup = next(line for line in (WEB / "index.html").read_text().splitlines()
                       if 'id="modal"' in line)

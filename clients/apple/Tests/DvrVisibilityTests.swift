@@ -15,6 +15,7 @@ final class DvrVisibilityTests: XCTestCase {
         let indicator: String?
     }
 
+    // client-fix: apple.dvr-recordings-use-paged-envelope source=clients/apple/Sources/DvrClient.swift anchor="func recordingsPage(states: [DvrState], after: String? = nil) async throws -> DvrRecordingsPage"
     func testRecordingsUseThePagedServerEnvelope() throws {
         let data = Data(#"{"rows":[],"next":"older-page"}"#.utf8)
         let decoder = JSONDecoder()

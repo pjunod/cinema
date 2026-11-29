@@ -1801,6 +1801,7 @@ fn effective_target_report_rejects_ambiguous_or_unsupported_buckets() {
 }
 
 #[test]
+// client-fix: direct-gpt.dv-sdr-creative-trim-report source=crates/plurx-core/src/transcode/dv_processing.rs anchor="|| wire.creative_trims_applied"
 fn sdr_owner_report_requires_its_grade_target_and_conversion_receipt() {
     let generation = "00000000-0000-4000-8000-000000000001";
     let mut value = serde_json::json!({"generation":generation,"hdr10_enhanced":false,"sdr_processed":true,"fel_contributed":false,"applied_operations":["RpuColorConversion","TargetMapping","Bt709Gamma24Conversion",{"DisplayTargetMapping":{"nits":100}}]});

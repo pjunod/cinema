@@ -1019,6 +1019,7 @@ test('native observation deadline leaves advancing transport running with a nonb
  h.stop();
 });
 
+// client-fix: web.native-hls-observation-deadline-ownership source=crates/plurxd/src/web/player/player.js anchor="function concludeNativeHlsObservation(player,episode){"
 test('native observer conclusion preserves later physical-freeze recovery and real element rejection',async()=>{
  const h=await readyNativeHarness(),o=nativeObservationSurface(h);
  while(h.ctx.performance.now()<h.player.hlsStartup.deadlineMs)o.progress();

@@ -117,6 +117,7 @@ test("sharing node card reports orphaned playback recovery without inventing sta
  assert.doesNotMatch(m.recovery({receiver_recovery:{last_scan_at_ms:5,in_flight:[],retired_total:0,stranded:[]}}),/<ul>/);
 });
 
+// client-fix: web.sharing-invitation-address-setup source=crates/plurxd/src/web/pages/sharing-management.js anchor="async function sharingConfigureAddresses()"
 test("invitation address setup preserves selected libraries and never posts until configured",async()=>{
  let manifest=null;const h=harness(async(path,options)=>{
   if(path==="/api/v1/libraries")return reply([{id:large,name:"Movies",kind:"movies"}]);
@@ -346,6 +347,7 @@ test("invitation copy confirms the exact secret or offers manual selection witho
  const pending=h.m.copyInvitation();h.m.retire();release();await pending;assert.equal(h.element.innerHTML,"");assert.equal(h.m.state(),null);
 });
 
+// client-fix: sharing.invitation-qr-exchange source=crates/plurxd/src/web/pages/sharing-qr.js anchor="function sharingQRMatrix(text){"
 test("sharing QR codes round trip the exact invitation including maximum capacity and retain a quiet zone",()=>{
  const h=harness();
  for(const prefix of ["cinema-share-v1:","cinema-connect-v1:"]){
@@ -455,6 +457,7 @@ test("leaving the page closes a pending rename and a late write cannot publish i
  ui.nodes.input.value="Family films";const writing=ui.submit();h.c.location.hash="#/";h.m.route();assert.equal(await pending,null);release();await writing;assert.equal(ui.dialog.removed,true);
 });
 
+// client-fix: sharing.external-recipient-consent source=crates/plurxd/src/web/pages/sharing-management.js anchor="if(e.text.startsWith(\"cinema-connect-v1:\")&&!e.connectionVerified)"
 test("combined invitation waits for private consent then imports once automatically",async()=>{
  const timers=[];let probes=0;
  const {c,m,requests}=harness(async(path)=>path.endsWith("/sharing/connection")?reply({network:[{ts_fqdn:"source.tail123.ts.net",invite_url:"https://login.tailscale.com/admin/invite/consent_123"}],connected:++probes>1}):reply(imported()));

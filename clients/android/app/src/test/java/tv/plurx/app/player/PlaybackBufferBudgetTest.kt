@@ -6,6 +6,7 @@ import org.junit.Test
 
 class PlaybackBufferBudgetTest {
     @Test
+    // client-fix: android.actual-granted-heap-budget source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackBufferBudget.kt anchor="minOf(existingCeiling.toLong(), (grantedHeapBytes / 8).coerceAtLeast(1)).toInt()"
     fun actualGrantedHeapClampsEveryRoleWithoutRaisingTheExistingCeiling() {
         for (memoryClass in listOf(16, 128, 256, 512, Int.MAX_VALUE)) {
             for (grantMb in listOf(16, 64, 128, 256, 512, 1024)) {

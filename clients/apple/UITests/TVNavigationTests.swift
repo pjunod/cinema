@@ -5,6 +5,7 @@ import XCTest
 /// Setup may enter text; the measured navigation uses only the native remote.
 @MainActor
 final class TVNavigationTests: TVNavigationTestCase {
+    // client-fix: apple.tv-choice-row-ios-touch-style source=clients/apple/Sources/RemoteNavigationViews.swift anchor="// iPhone/iPad keep a plain touch row; the TV house style is tvOS-only."
     func testViewModalOwnsFocusAndBackRestoresOpener416() throws {
         try viewModalJourney(itemCount: 416)
     }
@@ -53,6 +54,8 @@ final class TVNavigationTests: TVNavigationTestCase {
 
     func testGridToolsAndJump416() throws { try toolsJourney(itemCount: 416, presentation: "grid") }
     func testGridToolsAndJump5000() throws { try toolsJourney(itemCount: 5000, presentation: "grid") }
+    // client-fix: apple.tv-row-header-native-focus-and-clearance source=clients/apple/Sources/LibraryView.swift anchor=".tvNavigationFocusSection()"
+    // client-fix: apple.tvos-library-view-all-focus-clearance source=clients/apple/Sources/LibraryView.swift anchor=".padding(.trailing, 36)"
     func testRowsViewAllOpensGroupAndBackRestoresHeader() throws {
         // 600 titles: about 23 per letter, more than the 20 a row shows.
         let server = try TVNavigationServer(itemCount: 600)
@@ -92,9 +95,12 @@ final class TVNavigationTests: TVNavigationTestCase {
     func testRowsToolsAndJump416() throws { try toolsJourney(itemCount: 416, presentation: "rows") }
     func testRowsToolsAndJump5000() throws { try toolsJourney(itemCount: 5000, presentation: "rows") }
 
+    // client-fix: apple.tvos-library-row-clipping-medium-movie source=clients/apple/Sources/LibraryView.swift anchor="Keep the preamble in the results scroll."
     func testRowsKeepWholeCardsVisibleAtMediumSize() throws { try wholeRowJourney(posterSize: "m") }
+    // client-fix: apple.tvos-library-row-clipping-xl-movie source=clients/apple/Sources/LibraryView.swift anchor="Keep the preamble in the results scroll." supplements=apple.tvos-library-row-clipping-medium-movie
     func testRowsKeepWholeCardsVisibleAtExtraLargeSize() throws { try wholeRowJourney(posterSize: "xl") }
 
+    // client-fix: apple.tvos-library-row-clipping-xl-show source=clients/apple/Sources/LibraryView.swift anchor="Keep the preamble in the results scroll." supplements=apple.tvos-library-row-clipping-medium-movie
     func testShowRowsKeepWholeCardsVisibleAtExtraLargeSize() throws {
         let server = try TVNavigationServer(includeShows: true)
         let origin = try server.start()
@@ -198,6 +204,7 @@ final class TVNavigationTests: TVNavigationTestCase {
             XCTAssertTrue(focusedItem.waitForExistence(timeout: 5), app.debugDescription)
             let bookmarkID = focusedItem.identifier
             remote.press(.menu)
+            // client-fix: apple.tv-library-toolbar-back-and-down-return source=clients/apple/Sources/PlayerRemoteAdapter.swift anchor="func remoteContentReturn(to target: String?, consumed: @escaping () -> Void = {}) -> some View"
             assertFocus(tools[0], in: app, context: "One Back from deep content reaches the toolbar")
             for tool in tools.dropFirst() {
                 remote.press(.right)

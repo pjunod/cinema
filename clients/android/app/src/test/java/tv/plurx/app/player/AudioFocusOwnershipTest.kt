@@ -19,6 +19,7 @@ class AudioFocusOwnershipTest {
     }
 
     @Test
+    // client-fix: android.successor-untunneled source=clients/android/app/src/main/java/tv/plurx/app/player/PlurxPlayerBuilder.kt anchor="role == PlayerRole.Finite && television"
     fun onlyTheFinitePlayerTunnelsSoASuccessorNeverTakesTheIncumbentsAvSync() {
         // Measured on the Google TV Streamer (2026-11-12): a parked tunneled
         // successor's audio output made the MS12 HAL invalidate the
@@ -60,6 +61,7 @@ class AudioFocusOwnershipTest {
      * before it plays, the commit taking it, and the rollback giving it back.
      */
     @Test
+    // client-fix: android.successor-audio-focus-owner source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="handOverAudioFocus(previous.asAudioFocusOwner(), successor.asAudioFocusOwner())"
     fun everySwapSiteMovesFocusToTheAudiblePlayer() {
         val builder = source("PlurxPlayerBuilder.kt")
         assertTrue(builder.contains(".setAudioAttributes(PLURX_MEDIA_AUDIO_ATTRIBUTES, handlesAudioFocus(role))"))

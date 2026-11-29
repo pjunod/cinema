@@ -4174,6 +4174,7 @@ function attachedOutputTelemetry(player){
   `)(player,policy);
 }
 
+// client-fix: web.vod-attached-output-facts source=crates/plurxd/src/web/player/stats.js anchor="const stream=statsStreamFormat(p);"
 test("attached cached output reports its frozen frame and Metal renderer", () => {
   const player={fileId:15,sessionId:"attached-a",vod:true,method:"transcode",autoHeight:1080,
     source:{width:3840,height:2160,video_codec:"hevc",hdr:"hdr10"},
@@ -4249,6 +4250,7 @@ test("range badges use the attached frozen output without asserting display outp
   assert.equal(badge(p).arrow,null,"stale status cannot relabel a different attachment");
 });
 
+// client-fix: dv-refit.web-generation-report source=crates/plurxd/src/web/player/stats.js anchor="function statsRefitCurves(player)"
 test("F+ playback info follows the attached generation and preserves identity reasons", () => {
   const summarize=new PlaybackContextFunction(`${shippedSource("statsRefitCurves")}\nreturn statsRefitCurves;`)();
   const p={sessionId:"active",health:{id:"active",dolby_vision_refit:{state:"fitted",gain:0.542}}};
@@ -6784,6 +6786,7 @@ const ANDROID_CONTROLLER = fs.readFileSync(
   "utf8",
 );
 
+// client-fix: android.node-failover-is-gated-on-the-response-code source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackPolicy.kt anchor="internal fun nodeFailoverEligible(errorCode: Int, responseCode: Int?): Boolean = when {"
 test("the Android failover predicate reads the status and defaults to refusing", () => {
   const body = ANDROID_POLICY.match(
     /internal fun nodeFailoverEligible\(\s*errorCode: Int,\s*responseCode: Int\?,?\s*\): Boolean = when \{([\s\S]*?)\n\}/,

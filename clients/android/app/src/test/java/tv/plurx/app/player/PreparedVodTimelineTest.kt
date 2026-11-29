@@ -15,6 +15,7 @@ class PreparedVodTimelineTest {
         preparedFilmLocalVod(origin, vod, end, sequence, durationUs, sourceMs, startUs,
             positiveHint, precise, noParts, entries)
 
+    // client-fix: android.prepared-vod-film-timeline source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="internal fun preparedFilmLocalVod("
     @Test fun serverDirectedFullVodUsesFilmTimeWithoutAnAutoCandidateRequest() {
         // No Auto policy state participates: these are the received full-film
         // manifest facts of the server-directed processed successor.

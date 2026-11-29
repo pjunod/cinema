@@ -4,6 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ContinuousExposureTest {
+    // client-fix: android.cold-target-failure-retained-before-exposure source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousExposure.kt anchor="internal class ContinuousExposure {"
     @Test fun publicationAndPhysicalAliasingPreventFalseRetention() {
         val exposure = ContinuousExposure()
         exposure.publish(setOf("visible"))

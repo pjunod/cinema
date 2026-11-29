@@ -47,6 +47,7 @@ function editor() {
   return {context, storage, nodes, calls};
 }
 
+// client-fix: web.library-channel-create-draft-and-preview-fences source=crates/plurxd/src/web/pages/library-channels-page.js anchor="function libraryChannelDraftKey("
 test("Create never resumes an old edit ID, including legacy stored drafts", async () => {
   const {context: c, storage} = editor();
   const stale = {...c.LIBRARY_CHANNELS.draft, id: "deleted", name: "old", expected_revision: 3};
@@ -202,6 +203,7 @@ test("lost save response retries the same request ID", async () => {
 });
 
 
+// client-fix: clients.subject-save-attempt-survives-late-preview source=crates/plurxd/src/web/pages/library-channels-page.js anchor="const body=draft.saveBody||"
 test("a preview seed arriving after a lost save cannot change the retry body", async () => {
   const {context:c} = editor();
   c.LIBRARY_CHANNELS.draft.name = "Retry";
@@ -215,6 +217,7 @@ test("a preview seed arriving after a lost save cannot change the retry body", a
 });
 
 // Review regression: each keystroke is read by the live preview handler.
+// client-fix: web.usability-review-complete-channel-name source=crates/plurxd/src/web/pages/library-channels-page.js anchor="function lcStep(step){"
 test("channel naming waits for the complete subject and preserves a chosen name", () => {
   const {context: c, nodes} = editor();
   const draft = c.LIBRARY_CHANNELS.draft;

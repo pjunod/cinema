@@ -73,6 +73,7 @@ final class AttemptScopesTests: XCTestCase {
     /// Each migrated fence's scope set, copied from the conjunction it
     /// replaced (the removed lines are in PR #464's diff). This table is the
     /// pin: swapping, widening or narrowing any fence's set in `AttemptFence`
+    // client-fix: apple.missing-cost-refresh-independent-fence source=clients/apple/Sources/PlayerAttempt.swift anchor="case autoMissingCostCatalogRefresh"
     /// fails `testEachMigratedFenceComparesExactlyTheFieldsItsConjunctionDid`,
     /// and a fence migrated without a row here fails it too.
     private static let migratedFences: [AttemptFence: Set<Attempt.Scope>] = [
@@ -137,6 +138,8 @@ final class AttemptScopesTests: XCTestCase {
         .translatedCaptionFailure: [.viewerAction],
     ]
 
+    // client-fix: apple.seek-telemetry-cleanup-follows-destination source=clients/apple/Sources/PlayerController.swift anchor="!self.attemptStillCurrent(telemetryOwner, fence: .seekTelemetrySupersession)"
+    // client-fix: apple.prepared-commit-fences-through-attempt-fence source=clients/apple/Sources/PlayerController.swift anchor="private func preparedCommitStillOwned(_ commit: Attempt) -> Bool {"
     func testEachMigratedFenceComparesExactlyTheFieldsItsConjunctionDid() {
         XCTAssertEqual(Set(AttemptFence.allCases), Set(Self.migratedFences.keys))
         for fence in AttemptFence.allCases {
@@ -167,6 +170,7 @@ final class AttemptScopesTests: XCTestCase {
     /// recovery evidence through Pause and a prepared-pipeline rollback keeps
     /// the viewer's newer transport intent.
     @MainActor
+    // client-fix: apple.missing-cost-refresh-refuses-viewer-pause source=clients/apple/Sources/PlayerAttempt.swift anchor="case autoMissingCostCatalogRefresh" supplements=apple.missing-cost-refresh-independent-fence
     func testEveryMigratedFenceRefusesAContinuationAcrossAViewerPause() {
         for fence in AttemptFence.allCases {
             let controller = PlayerController()
@@ -208,6 +212,8 @@ final class AttemptScopesTests: XCTestCase {
     /// the attachment-scoped fences to the open attempt, so each must refuse, and each
     /// must name the scope it refused on.
     @MainActor
+    // client-fix: apple.staged-poll-continuation-fence source=clients/apple/Sources/PlayerAttempt.swift anchor="case recoveryEvidenceAfterStagedPoll ="
+    // client-fix: apple.missing-cost-refresh-refuses-previous-title source=clients/apple/Sources/PlayerAttempt.swift anchor="case autoMissingCostCatalogRefresh" supplements=apple.missing-cost-refresh-independent-fence
     func testEveryMigratedFenceRefusesAContinuationFromThePreviousTitle() {
         let attachScope: [AttemptFence: Attempt.Scope] = [
             .seekPresentationDeadline: .open,

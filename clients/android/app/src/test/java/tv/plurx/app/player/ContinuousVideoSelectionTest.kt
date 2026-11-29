@@ -24,6 +24,7 @@ class ContinuousVideoSelectionTest {
     private fun choice(rendition: String, revision: Long, automatic: Boolean = false) =
         ReservedVideoChoice(rendition, revision, "00000000-0000-4000-8000-${revision.toString().padStart(12, '0')}", automatic)
 
+    // client-fix: android.processed-sdr-candidate-identity source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="grade !in listOf(\"sdr\", \"hdr10\") || processed_hdr10 &&"
     @Test fun processedSdrIdentityIsAdmittedOnlyForEncodedHevcCandidates() {
         fun candidate(recipeSeed: Int, height: Int = 720, route: String = "encode", grade: String = "sdr", codec: String = "hevc"):
             tv.plurx.app.data.QualityCandidate {
@@ -51,6 +52,7 @@ class ContinuousVideoSelectionTest {
         }
     }
 
+    // client-fix: android.reservation-owned-rendition-selection source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousVideoSelection.kt anchor="internal data class ReservedVideoChoice(val renditionId: String, val intentRevision: Long, val transactionId: String, val automatic: Boolean)"
     @Test fun reservedFutureChoiceUsesTheSameSelectionAfterMedia3ReordersFormats() {
         val group = TrackGroup(format(720, 1_000_000), format(1080, 2_000_000))
         val current = AtomicReference<ReservedVideoChoice?>(choice("720", 1))
@@ -85,6 +87,7 @@ class ContinuousVideoSelectionTest {
         assertEquals(720, selection.selectedFormat.height)
         assertEquals(C.SELECTION_REASON_MANUAL, selection.selectionReason)
     }
+    // client-fix: android.reserved-loads-survive-cancellation-and-retirement source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousLoadErrorPolicy.kt anchor="internal class ContinuousLoadErrorPolicy : DefaultLoadErrorHandlingPolicy() {"
     @Test fun staleColdLoadsYieldOnlyToTheBoundReservedChoiceWithoutBlacklisting() {
         val group = TrackGroup(format(720, 1_000_000), format(1080, 2_000_000))
         val current = AtomicReference<ReservedVideoChoice?>(choice("720", 1))
@@ -108,6 +111,7 @@ class ContinuousVideoSelectionTest {
         assertFalse(selection.isTrackExcluded(selection.selectedIndex, Long.MAX_VALUE))
     }
 
+    // client-fix: android.reserved-loading-bound-to-accepted-samples source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousHlsExtractorFactory.kt anchor="data class AcceptedSample("
     @Test fun aReadyTargetCannotChangeFutureLoadsUntilItsIntervalIsReserved() = runBlocking {
         fun row(height: Int, id: String, candidate: String) = buildJsonObject {
             put("candidate_id", candidate.repeat(32)); put("rendition_id", id.repeat(64)); put("init_id", "d".repeat(64))
@@ -148,6 +152,7 @@ class ContinuousVideoSelectionTest {
         assertSame(selected, binding.selection(definition))
     }
 
+    // client-fix: android.continuous-auto-costs-include-audio source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousEnrollment.kt anchor="internal fun continuousQualityBoundCatalog(candidates: List<QualityCandidate>, family: JsonObject?): List<QualityCandidate> {"
     @Test fun continuousAutoCostsIncludeSharedAudioWithoutChangingCandidateIdentity() {
         fun candidate(height: Int, raw: Long): tv.plurx.app.data.QualityCandidate {
             val recipe = List(32) { height % 256 }
@@ -182,6 +187,7 @@ class ContinuousVideoSelectionTest {
         assertSame(unrelated, continuousQualityBoundCatalog(listOf(unrelated), family).single())
     }
 
+    // client-fix: android.continuous-cost-declared-link-rate source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousEnrollment.kt anchor="internal fun continuousLinkRate(row: JsonObject): Long? = row.number(\"sustained_bps\") ?: row.number(\"peak_bps\")"
     @Test fun continuousAutoCostsAreTheDeclaredLinkRateNotThePublicationCeiling() {
         fun candidate(height: Int): tv.plurx.app.data.QualityCandidate {
             val recipe = List(32) { height % 256 }

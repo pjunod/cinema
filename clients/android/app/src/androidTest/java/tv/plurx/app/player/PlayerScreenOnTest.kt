@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit
  * Synthetic silent PCM is generated in memory; no server, account or asset is
  * read. The video-plan flag is supplied explicitly, as in PlayerScreen. */
 class PlayerScreenOnTest {
+    // client-fix: android.screen-on-real-player-callbacks source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreenOn.kt anchor="internal class PlayerScreenOn" supplements=android.screen-on-owned-callback-wiring
     @Test fun actualPlayerCallbacksHoldVideoScreenDuringBufferingAndPlayButNotPause() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val releaseLoad = CountDownLatch(1)

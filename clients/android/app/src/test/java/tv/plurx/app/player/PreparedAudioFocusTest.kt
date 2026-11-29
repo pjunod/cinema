@@ -7,6 +7,7 @@ class PreparedAudioFocusTest {
     private val events = mutableListOf<String>()
     private fun player(name: String) = AudioFocusHandling { events += "$name:${if (it) "request" else "release"}" }
 
+    // client-fix: android.audio-focus-stays-with-audible-player source=clients/android/app/src/main/java/tv/plurx/app/player/PlurxPlayerBuilder.kt anchor="internal object PreparedAudioFocus {"
     @Test fun aStagedSuccessorNeverRequestsFocusAndCommitReleasesBeforeRequesting() {
         // The successor used to request focus while muted; the incumbent got a
         // focus loss and paused while it was still the visible picture.

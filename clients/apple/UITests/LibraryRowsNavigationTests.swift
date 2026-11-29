@@ -6,6 +6,7 @@ import XCTest
 /// fixture owns a loopback-only API; no server credentials or app test mode.
 @MainActor
 final class LibraryRowsNavigationTests: XCTestCase {
+    // client-fix: apple.iphone-live-guide-grid source=clients/apple/Sources/LiveTvView.swift anchor=".frame(width: geometry.size.width, height: headerHeight, alignment: .topLeading)"
     func testPortraitLiveGuideShowsMultipleChannelsDespiteLegacySchedulePreference() throws {
         let server = try LibraryRowsServer()
         let origin = try server.start()
@@ -68,6 +69,7 @@ final class LibraryRowsNavigationTests: XCTestCase {
         add(attachment)
     }
 
+    // client-fix: apple.library-index-scroll-target source=clients/apple/Sources/LibraryView.swift anchor="proxy.scrollTo(LibraryScrollTarget.row(group.id), anchor: .top)"
     func testLetterIndexScrollsToOffscreenRowAndRepeatsAfterManualScroll() throws {
         let server = try LibraryRowsServer()
         let origin = try server.start()

@@ -7,6 +7,7 @@ import org.junit.Test
 import tv.plurx.app.player.ContinuousQualityFixtures.identity
 
 class ContinuousReservationsTest {
+    // client-fix: android.canceled-control-restored-without-reopen source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousReservations.kt anchor="suspend fun recoverFailedChange(): Retained? = lock.withLock {"
     @Test fun unsupportedTargetsDoNotPrepareAndColdVideoSchedulesBeforeSelection() = runBlocking {
         fun row(height: Int, id: String, candidate: String) = buildJsonObject {
             put("candidate_id", candidate.repeat(32)); put("rendition_id", id.repeat(64)); put("init_id", "d".repeat(64))
@@ -139,6 +140,7 @@ class ContinuousReservationsTest {
 
     }
 
+    // client-fix: android.continuous-change-cancelled-before-owner-settles source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousReservations.kt anchor="unreached.keys.firstNotNullOfOrNull { unreached.remove(it) }?.let { return@withLock it }"
     @Test fun aChangeCancelledWhileWaitingForTheOwnerIsReportedRetained() = runBlocking {
         fun row(height: Int, id: String, candidate: String) = buildJsonObject {
             put("candidate_id", candidate.repeat(32)); put("rendition_id", id.repeat(64)); put("init_id", "d".repeat(64))

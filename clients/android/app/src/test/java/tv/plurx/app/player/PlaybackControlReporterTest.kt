@@ -522,6 +522,7 @@ class PlaybackControlRefusalTest {
 
 class PlaybackControlFailureTest {
     @Test
+    // client-fix: android.temporary-serving-fence-control-retry source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackControlReporter.kt anchor="code in setOf(\"control_unavailable\", \"serving_fenced\")" supplements=android.hls-copy-target-arrival
     fun temporaryServingFenceReplaysThenResumesFreshControl() = runTest {
         val harness = Harness(this)
         harness.enqueue(Result.failure(ControlTransportException(
@@ -881,6 +882,7 @@ class PlaybackControlWireTest {
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
     @Test
+    // client-fix: android.control-action-vocabulary-encoding source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackControlReporter.kt anchor="@SerialName(\"supported_actions\") val supportedActions: List<String>,"
     fun `the request encodes the server's field names`() {
         val encoded = json.encodeToString(
             ControlRequest.serializer(),
@@ -1152,6 +1154,7 @@ class PlaybackControlUrgentNotifyTest {
     }
 
     @Test
+    // client-fix: clients.atomic-control-capture-envelope source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackControlReporter.kt anchor="private fun newestCapture(value: PlaybackControlCapture?): PlaybackControlCapture?"
     fun `reversed enqueue keeps newest source for changed and unchanged intent`() = runTest {
         for (sameIntent in listOf(false, true)) {
             val owner = PlaybackControlCaptureOwner("ordered-source", 1)
@@ -1670,6 +1673,7 @@ class PlaybackControlSettleTest {
     )
 
     @Test
+    // client-fix: android.cancelled-exchange-unwinds source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackControlReporter.kt anchor="catch (cancelled: CancellationException) {"
     fun `a teardown across an in-flight exchange sends the snapshot it was handed`() = runTest {
         val harness = Harness(this)
         // The first exchange never comes back — the only case in which the
@@ -1701,6 +1705,7 @@ class PlaybackControlSettleTest {
     }
 
     @Test
+    // client-fix: android.settled-reporter-keeps-its-last-word source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackControlReporter.kt anchor="val newest = if (settled) pending else newestCapture(pending)"
     fun `a teardown outlives the source that handed it over`() = runTest {
         // The third way this acknowledgement has been lost, and the one the
         // port onto main introduced: the session empties its capture slot in
@@ -1827,6 +1832,7 @@ class DisplayAwareAutoEvidenceTest {
         assertFalse(autoNegativeLinkAcknowledgement(event, emptyList(), 204, true, 250))
         assertFalse(autoNegativeLinkAcknowledgement(event, listOf(event, event), 204, true, 250))
     }
+    // client-fix: android.auto-exact-negative-recovery-ack source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="fun receiptForRequest(previous: String?, candidate: String?, cause:" supplements=apple.auto-typed-candidate-recovery-pressure
     @Test fun a05NegativeAcknowledgementKeepsExactNonceAttachmentAndOriginalDeadline() {
         val nonce = "12345678-1234-1234-1234-123456789abc"
         assertTrue(autoNegativeLinkAcknowledgement(nonce, listOf(nonce), 204, true, 1))
@@ -1847,6 +1853,7 @@ class DisplayAwareAutoEvidenceTest {
         assertFalse(ticket.isCurrent("incumbent", item, "a", "b", 15_101))
         assertFalse(ticket.isCurrent("incumbent", item, "a", "b", 99))
     }
+    // client-fix: android.auto-typed-candidate-recovery-pressure source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="internal class AutoDecodePressureWindow" supplements=apple.auto-typed-candidate-recovery-pressure
     @Test fun a05TypedRecoveryKeepsCandidateAttachmentAndSuppliedDecodeIntervals() {
         val player = Any()
         val replacement = Any()
@@ -1875,6 +1882,7 @@ class DisplayAwareAutoEvidenceTest {
         }
         assertEquals(listOf("\"stall\"", "\"link\"", "\"encode\"", "\"decode\"", "\"hold\"", "\"authority\""), causes)
     }
+    // client-fix: android.auto-prepared-viewer-boundary-owner-and-budget source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="internal fun autoViewerTransport(delegate: Player"
     @Test fun a05ViewerTransportRefusesStaleWrappers() {
         val forwarded = mutableListOf<String>()
         val delegate = java.lang.reflect.Proxy.newProxyInstance(
@@ -1926,6 +1934,7 @@ class DisplayAwareAutoEvidenceTest {
         assertFalse(autoImmutableVodPlaylist(manifest.replace("#EXT-X-ENDLIST", "#EXT-X-DISCONTINUITY").toByteArray()))
     }
 
+    // client-fix: android.play-and-seek-never-wait-on-original-stage source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="internal class AutoBoundaryReplan {"
     @Test fun playAfterALongPauseReachesThePlayerImmediately() {
         // The delegate write is decided on the press. A long pause only arms
         // the original-first re-plan; it never defers or withholds the Play.
@@ -2004,6 +2013,7 @@ class DisplayAwareAutoEvidenceTest {
         assertNull(replan.take(lifetime, 60_000L) { "original" })
     }
 
+    // client-fix: android.boundary-replan-that-builds-nothing-is-withdrawn source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="internal fun autoBoundaryOfferBuiltNothing(boundaryStillOwns: Boolean, built: Boolean, switched: Boolean): Boolean ="
     @Test fun boundaryOfferThatBuildsNothingIsWithdrawn() {
         // Refuse, Same for a settled staging, a closed controller and an
         // action without a playlist all leave the boundary owning Auto with
@@ -2082,6 +2092,7 @@ class DisplayAwareAutoEvidenceTest {
         assertFalse(source.contains("seekIssued"))
     }
 
+    // client-fix: android.auto-staged-completed-load-interval-proof source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="internal fun autoStagedEmpiricalMargin(samples: List<AutoCompletedTransfer>" supplements=apple.auto-staged-advertised-interval-proof
     @Test fun a05StagedMediaIntervalsRequireCapturedPipelineAndOriginalDeadline() {
         val pipeline = Any()
         fun sample(index: Int) = AutoCompletedTransfer(100_000, 100, 1_000,
@@ -2112,6 +2123,7 @@ class DisplayAwareAutoEvidenceTest {
             route, height * 16 / 9, height, height, average_bps = 8_000_000L, peak_bps = peak,
             grade = "sdr", decoder_compatible = true, complete_cache = false, sustainable = false)
 
+    // client-fix: android.processed-hdr10-qualified-auto source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="val processed = candidates.filter { it.processed_hdr10 && it.hasValidIdentity &&"
     @Test fun processedDvPreferenceRequiresQualifiedProductionAndCodecForBothGrades() {
         val original = candidate(2160, route = "remux")
         val processed = candidate(720).copy(grade = "hdr10", sustainable = true,
@@ -2156,6 +2168,7 @@ class DisplayAwareAutoEvidenceTest {
         assertFalse(autoDisplayFits(1_800, 1_080, 2_000.0, 1_125.0))
     }
 
+    // client-fix: android.display-upgrade-largest-affordable-rung source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="}.minByOrNull { it.width.toLong() * it.height } ?: preferred.maxByOrNull { it.width.toLong() * it.height }"
     @Test fun aLadderBelowTheDisplayClimbsToItsLargestAffordableRung() {
         // The hardware case: a 480p/720p family on a 1080p display, back at 480p.
         val r480 = candidate(480); val r720 = candidate(720)
@@ -2164,6 +2177,7 @@ class DisplayAwareAutoEvidenceTest {
         assertNull(autoPreferredDisplayCandidate(emptyList(), 1_920.0, 1_080.0))
     }
 
+    // client-fix: android.link-recovery-cheapest-costed-rung source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="?: costed.minByOrNull { it.peak_bps!! }?.takeIf { cheapest -> currentCost == null || cheapest.peak_bps!! < currentCost }"
     @Test fun linkPressureTakesTheCheapestCostedRungWhenNoLowerRungFits() {
         val current = candidate(1_080, peak = 12_000_000L)
         val r720 = candidate(720, peak = 6_000_000L)
@@ -2225,6 +2239,8 @@ class DisplayAwareAutoEvidenceTest {
         assertFalse(autoOriginalTransferMarginProven(listOf(sample("a"), sample("b")), "another", 2_000L))
     }
 
+    // client-fix: android.auto-paced-production-upgrade-windows source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="internal fun autoActiveProductionPressure(" supplements=apple.auto-paced-production-upgrade-windows
+    // client-fix: android.receipt-callback-test-transport-binding source=clients/android/app/src/test/java/tv/plurx/app/player/PlaybackControlAskTest.kt anchor="transport = transport(\"hold\", reason = \"no_room\", sequence = sequence)"
     @Test fun a05PacingAndAttachmentUpgradeWindowsUseActualEvidence() {
         val status = tv.plurx.app.data.PlaybackSessionStatus(id = "incumbent", producer_state = "held",
             active_encode_candidate_id = "candidate", active_encode_milli_realtime = 2_000,
@@ -2260,6 +2276,7 @@ class DisplayAwareAutoEvidenceTest {
         assertFalse(window.allowsUpgrade(200_000L))
     }
 
+    // client-fix: android.auto-observed-attachment-quiet-window source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="val quietStart = maxOf(start, lastStallMs ?: start)" supplements=apple.auto-observed-attachment-quiet-window
     @Test fun a05FreshAttachmentRequiresObservedQuietIntervalBeforeHeadroomUpgrade() {
         val item = Any(); val replacement = Any()
         val window = AutoUpgradeEvidenceWindow()
@@ -2361,6 +2378,7 @@ class DisplayAwareAutoIntentTest {
  * refactor would quietly drop.
  */
 class SeekDeferredBehindSwitchTest {
+    // client-fix: android.seek-during-a-prepared-switch-is-held-not-dropped source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="internal class SeekDeferredBehindSwitch {"
     @Test fun seekDeferredBehindASwitchRunsExactlyOnceAndOnlyWhileCurrent() {
         val deferred = SeekDeferredBehindSwitch()
         var current = 5L

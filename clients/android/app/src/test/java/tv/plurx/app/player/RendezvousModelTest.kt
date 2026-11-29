@@ -175,6 +175,7 @@ class RendezvousModelTest {
      * seek budget in half at double speed.
      */
     @Test
+    // client-fix: android.rendezvous-lead-at-playback-rate source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt anchor="val filmLead = kotlin.math.ceil(wallLead.toDouble() * rate).toLong().coerceAtLeast(1)"
     fun wallLeadIsConvertedToFilmDistanceAtThePlaybackRate() {
         for (rate in listOf(0.5, 1.0, 2.0)) {
             val sim = Sim(seekMs = 200, speedAt = { rate })
@@ -247,6 +248,7 @@ class RendezvousModelTest {
      * ordinary lead applies again.
      */
     @Test
+    // client-fix: android.rendezvous-floor-at-successor-origin source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt anchor="val target = maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)"
     fun aSuccessorStagedAheadIsMetAtItsOwnStart() {
         val hold = RendezvousHold(floorFilmMs = 18_000)
         assertEquals(18_000L, hold.park(nowMs = 0, incumbentFilmMs = 10_000).rendezvousFilmMs)
@@ -287,6 +289,7 @@ class RendezvousModelTest {
         assertEquals(RENDEZVOUS_PAUSED_POLL_MS, hold.delayMs(0, Double.NaN))
     }
     @Test
+    // client-fix: android.rendezvous-waits-for-decoded-readiness source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedVideoSurfaces.kt anchor="fun alignmentWindowMs(player: ExoPlayer): Double? ="
     fun decodedFrameWindowReparksInsteadOfAcceptingQuarterSecondLateArrival() {
         val frameMs = 1000.0 / 24
         val hold = RendezvousHold()
@@ -329,6 +332,7 @@ class RendezvousModelTest {
     }
 
     @Test
+    // client-fix: android.prepared-native-seek-runway-settlement source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt anchor="fun seekReady(nowMs: Long)"
     fun bufferSupplyWaitDoesNotBecomeSeekLatencyOrAFiveSecondLead() {
         val hold = RendezvousHold()
         val parked = hold.park(0, 1_417_121)

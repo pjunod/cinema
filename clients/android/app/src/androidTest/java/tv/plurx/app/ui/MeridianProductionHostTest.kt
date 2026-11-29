@@ -123,6 +123,7 @@ class MeridianProductionHostTest {
         compose.waitForIdle()
     }
 
+    // client-fix: android.meridian-retained-primary-graph source=clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt anchor="navigation(startDestination = \"home\", route = \"viewer\") {" supplements=android.meridian-retain-query-and-menu-owners
     @Test fun actualHostRestoresSearchBranchReplacesSourceAndRetiresProfile() {
         start()
         primary("Search")
@@ -176,6 +177,7 @@ class MeridianProductionHostTest {
         assertEquals("home", nav.currentDestination!!.route)
     }
 
+    // client-fix: android.meridian-retain-query-and-menu-owners source=clients/android/app/src/main/java/tv/plurx/app/ui/SharedLibrariesScreen.kt anchor="if (generation == expected && q == requestedQuery)"
     @Test fun populatedSharedQueriesAndNestedCompanionMenuKeepTheirActualOwners() {
         val previous = Session.playbackAuthorization()
         MeridianLoopbackFixture().use { fixture ->
@@ -290,6 +292,7 @@ class MeridianProductionHostTest {
         }
     }
 
+    // client-fix: android.meridian-retain-native-navigation-controller source=clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt anchor="val nav = controller ?: rememberNavController()"
     @Test fun actualHostCapturesHomeAndPreservesNestedSettingsEntryAcrossLayoutAndPalette() {
         start()
         screenshot("home")

@@ -5,6 +5,7 @@ import XCTest
 /// No fixture server, launch overrides, preference changes or playback starts.
 @MainActor
 final class TVPhysicalNavigationAcceptanceTests: TVNavigationTestCase {
+    // client-fix: apple.tv-guide-readable-station-column source=clients/apple/Sources/LiveTvView.swift anchor="#if !os(tvOS)\n                                    LiveTvFormatBadges(channel: row.channel).fixedSize()"
     func testPhysicalFullGuideRemainsVisibleAndResponsive() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

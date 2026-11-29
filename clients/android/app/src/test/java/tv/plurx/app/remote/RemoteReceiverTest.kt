@@ -10,6 +10,8 @@ class RemoteReceiverTest {
         RemoteWire.json.parseToJsonElement(it.readBytes().toString(Charsets.UTF_8)).jsonObject
     }
     private fun command(row: JsonObject) = RemoteWire.command(row.getValue("command").toString().toByteArray())
+    // client-fix: android.couch-challenge-deadline source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteChallengeExpiry.kt anchor="fun remaining(now: Long)" supplements=android.couch-expanded-library
+    // client-fix: android.couch-challenge-retry source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteCompanionViews.kt anchor="This TV code expired. Get a new code to try again." supplements=android.couch-expanded-library
     @Test fun tvChallengeUsesOriginalMonotonicDeadlineAndRejectsInvalidDuration() {
         val expiry = RemoteChallengeExpiry(1000, 120000)
         assertEquals(119000L, expiry.remaining(2000))
@@ -18,6 +20,7 @@ class RemoteReceiverTest {
         assertTrue(runCatching { RemoteChallengeExpiry(1000, 120001) }.isFailure)
         assertTrue(runCatching { RemoteChallengeExpiry(Long.MAX_VALUE, 1) }.isFailure)
     }
+    // client-fix: android.couch-attempt-cleanup source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteOwnedAttempt.kt anchor="if (busyTicket == ticket) busyTicket = null" supplements=android.couch-expanded-library
     @Test fun retiredSharedPreparationClearsOnlyItsBusyMarkerAndAutoplayCannotRestartClosedPlayer() {
         val preparation = RemoteOwnedAttempt()
         val old = preparation.begin()
@@ -38,6 +41,7 @@ class RemoteReceiverTest {
         assertFalse(autoplay.accepts(endedPlayer))
         assertTrue(autoplay.accepts(replacement))
     }
+    // client-fix: android.couch-retained-ack source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteClientModel.kt anchor="receiverGuard.retainedResult(command," supplements=android.couch-expanded-library
     @Test fun retainedDeferredAckSurvivesOwnedTransitionButRejectsOtherGrantAndOriginalDeadline() {
         val original = command(fixture().getValue("valid").jsonArray[1].jsonObject)
         val guard = RemoteReceiverGuard()
@@ -93,6 +97,7 @@ class RemoteReceiverTest {
             assertEquals(row.string("name"), row.string("expected"), guard.apply(command, row.number("now_ms")) { RemoteOutcome.Applied }.wire)
         }
     }
+    // client-fix: android.cinema-remote-foreground-guard source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteReceiverGuard.kt anchor="highWater = command.sequence"
     @Test fun consumesSequenceBeforeEffectAndRetainsRejectedOutcome() {
         val command = command(fixture().getValue("valid").jsonArray[1].jsonObject)
         val guard = RemoteReceiverGuard()
@@ -208,6 +213,8 @@ class RemoteReceiverTest {
         assertFalse(RemotePairingAdmission.accepts("first", "first", "tv1", "tv1", target.copy(receiver_epoch = UUID.randomUUID().toString()), target))
     }
 
+    // client-fix: android.cinema-remote-physical-observer-adapter source=clients/android/app/src/main/java/tv/plurx/app/remote/RemotePhysicalInputAdapter.kt anchor="fun retiresCredits(action: Int, keyCode: Int)"
+    // client-fix: android.physical-key-public-window-callback source=clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt anchor="return nativeWindowCallback.dispatchKeyEvent(event)"
     @Test fun dedicatedPhysicalPlayPauseStopRetireCreditsAndPreservePhysicalScrub() {
         listOf(android.view.KeyEvent.KEYCODE_MEDIA_PLAY, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE, android.view.KeyEvent.KEYCODE_MEDIA_STOP).forEach { key ->
             assertTrue(RemotePhysicalInput.retiresCredits(android.view.KeyEvent.ACTION_DOWN, key))
@@ -218,6 +225,7 @@ class RemoteReceiverTest {
         }
     }
 
+    // client-fix: android.cinema-remote-owned-overlay source=clients/android/app/src/main/java/tv/plurx/app/remote/RemotePlaybackAdapter.kt anchor="if (!current.effectsEligible()) return RemoteOutcome.Restricted" supplements=android.cinema-remote-foreground-guard
     @Test fun playbackOwnerModalFenceAndOptionChangesInvalidateExactContext() {
         val adapter = RemotePlaybackAdapter()
         var allowed = true; var option = "first"; var position = 0; var applied = 0
@@ -248,6 +256,7 @@ class RemoteReceiverTest {
         assertTrue(restrictions.transition(false))
     }
 
+    // client-fix: android.cinema-remote-pairing-monotonic-deadline source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteClientModel.kt anchor="withTimeout(remaining)"
     @Test fun monotonicPairingDeadlineRejectsSlowClaimAndLateApprovedResult() {
         val deadline = RemotePairingDeadline(1000)
         assertTrue(deadline.admits(1000)); assertTrue(deadline.admits(120999))
@@ -260,6 +269,7 @@ class RemoteReceiverTest {
         if (deadline.admits(121000)) saved = true
         assertFalse(saved)
     }
+    // client-fix: android.cinema-remote-ack-before-queued source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteClientModel.kt anchor="commandStatus = commandResult.known(control.epoch, sequence)?.viewerMessage()" supplements=android.cinema-remote-pairing-monotonic-deadline
     @Test fun exactAckBefore202CannotBecomePendingOrAffectAnotherCommand() {
         val results = RemoteCommandResult()
         results.begin("epoch1", 1)
@@ -274,6 +284,7 @@ class RemoteReceiverTest {
         results.reset(); assertNull(results.known("epoch1", 2))
     }
 
+    // client-fix: android.couch-deferred-guard source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteReceiverGuard.kt anchor="now < permit.resultDeadline" supplements=android.couch-expanded-library
     @Test fun deferredPermitRetainsOriginalDeadlineConsumesSequenceAndBoundsCleanup() {
         val original = command(fixture().getValue("valid").jsonArray[1].jsonObject)
         val guard = RemoteReceiverGuard()
@@ -295,6 +306,7 @@ class RemoteReceiverTest {
         assertEquals(RemoteOutcome.Applied.wire, guard.complete(next, binding, next.deadline, RemoteOutcome.Applied)?.outcome)
         assertNull(guard.result(command.controlEpoch, next.command.sequence, next.resultDeadline))
     }
+    // client-fix: android.couch-deferred-adapter source=clients/android/app/src/main/java/tv/plurx/app/remote/RemotePlaybackAdapter.kt anchor="val deferred: ((RemoteAction) -> RemoteDeferredEffect?)?" supplements=android.couch-expanded-library
     @Test fun deferredAckCompletesBeforeOwnerTransitionAndStaleCompletionCannotAffectReplacement() {
         val original = command(fixture().getValue("valid").jsonArray[1].jsonObject)
         val guard = RemoteReceiverGuard()
@@ -313,6 +325,7 @@ class RemoteReceiverTest {
         guard.invalidate(); assertFalse(guard.permits(newer, binding, 103))
     }
 
+    // client-fix: android.couch-deferred-binding source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteDeferredEffect.kt anchor="val resultDeadline: Long" supplements=android.couch-expanded-library
     @Test fun deferredTerminalDeadlineDoesNotExtendAndGrantRetirementFencesOldWork() {
         val original = command(fixture().getValue("valid").jsonArray[1].jsonObject)
         val guard = RemoteReceiverGuard()

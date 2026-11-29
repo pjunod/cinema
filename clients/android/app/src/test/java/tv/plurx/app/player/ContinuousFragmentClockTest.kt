@@ -15,6 +15,7 @@ class ContinuousFragmentClockTest {
     }
     private fun fragment(clock: ByteArray): ByteArray = box("moof", box("traf", clock)) + box("mdat", byteArrayOf(1))
 
+    // client-fix: android.aac-reserved-on-actual-fragment-clock source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousFragmentClock.kt anchor="fun firstDecodeTick(bytes: ByteArray): Long {"
     @Test fun actualAacDecodeClockChoosesItsContainingVideoEntry() {
         for (version in listOf(0, 1)) {
             assertEquals(192_512L, ContinuousFragmentClock.firstDecodeTick(fragment(clock(192_512, version))))

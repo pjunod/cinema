@@ -126,6 +126,7 @@ class ProgressiveCaptionsTest {
         audio_index = 1, task = "transcribe", spoken_language = "ja", output_language = "ja", profile_id = hash,
         source_check = CaptionSourceCheck("verified", "9007199254740993", "9007199254740993"), server_now_ms = 1_000,
         failed_ranges = listOf(CaptionFailedRange(2, "9007199254740993", "worker_lost", true, 1)))
+    // client-fix: subtitles.android-stopped-operation-recovery source=clients/android/app/src/main/java/tv/plurx/app/player/ProgressiveCaptions.kt anchor="internal fun captionValidateRecovery(" supplements=subtitles.apple-stopped-operation-recovery
     @Test fun stoppedCreateRecoveryRequiresItsExactSourceProfileAndLanguage() {
         val id = "11111111-1111-4111-8111-111111111111"
         val chosen = binding().let { it.copy(profile = it.profile.copy(model_sha256 = hash, timeline_contract = "source-clock-v1")) }
@@ -141,6 +142,7 @@ class ProgressiveCaptionsTest {
         assertNull(parseRefusal(409, """{"code":"epoch_conflict","message":"Changed","operation_id":"$id"}""")!!.operationId)
     }
 
+    // client-fix: subtitles.android-current-core-failure source=clients/android/app/src/main/java/tv/plurx/app/player/ProgressiveCaptions.kt anchor="internal fun captionCurrentFailure(" supplements=subtitles.apple-stopped-operation-recovery
     @Test fun currentNonretryableFailureDoesNotHideCoverageOrRelevantActiveProgress() {
         val value = partialOperation().copy(failed_ranges = listOf(CaptionFailedRange(2, "1", "source_clock_unsupported", false, 1)))
         assertEquals("source_clock_unsupported", captionCurrentFailure(value, 30_000, 65_000, false)?.reason)

@@ -677,6 +677,7 @@ final class PlaybackControlReporterTests: XCTestCase {
     /// it and would be acted on, so a half-parsed payload would build a second
     /// decode pipeline against an address nothing validated. Each of these is
     /// one field the server's own `prepared_payload_is_valid` requires.
+    // client-fix: apple.malformed-prepare-outside-signed-origin-range source=clients/apple/Sources/PlaybackControlReporter.swift anchor="(-PlaybackControl.maximumMediaMs...PlaybackControl.maximumMediaMs).contains(mediaOriginMs),"
     func testAMalformedPrepareStopsTheReporterRatherThanBeingActedOn() async throws {
         let sessionId = "0a9b8c7d-6e5f-4a3b-8c2d-1e0f9a8b7c6d"
         func prepare(_ mutate: (inout ControlAction) -> Void) -> ControlResponse {
@@ -827,6 +828,8 @@ final class PlaybackControlReporterTests: XCTestCase {
     }
 
     /// A commit which collides with end is sent first, then end follows.
+    // client-fix: apple.ending-commit-precedes-terminal-exchange source=clients/apple/Sources/PlaybackControlReporter.swift anchor="func finish(_ final: PlaybackControlCapture?)"
+    // client-fix: apple.final-settlement-retries-inside-deadline source=clients/apple/Sources/PlaybackControlReporter.swift anchor="finishing ? PlaybackControl.minimumExchangeMs : bootstrap.nextExchangeMs"
     func testAnEndingCommitIsSettledBeforeTheEndExchange() async throws {
         let harness = Harness()
         var ending = snapshot(demand: .end)
@@ -882,6 +885,7 @@ final class PlaybackControlReporterTests: XCTestCase {
         await reporter2.stop()
     }
 
+    // client-fix: apple.final-settlement-has-a-hard-deadline source=clients/apple/Sources/PlaybackControlReporter.swift anchor="static let finalizationDeadlineMs = 3_000"
     func testFinalizationStopsAtItsDeadlineDuringPersistentOutage() async throws {
         let harness = Harness()
         var ending = snapshot(demand: .end)
@@ -1108,6 +1112,7 @@ final class PlaybackControlReporterTests: XCTestCase {
         XCTAssertEqual(harness.requests.count, 1)
     }
 
+    // client-fix: clients.pause-grace-expiry-is-terminal source=clients/apple/Sources/PlaybackControlReporter.swift anchor="let retryableTransport = status == 408 || status == nil"
     func testPauseGraceExpiryStopsWithoutReopeningOrRetrying() async throws {
         let harness = Harness()
         harness.enqueue([.failure(ControlTransportError(
@@ -1122,6 +1127,7 @@ final class PlaybackControlReporterTests: XCTestCase {
         XCTAssertEqual(harness.requests.count, 1)
     }
 
+    // client-fix: apple.temporary-serving-fence-control-retry source=clients/apple/Sources/PlaybackControlReporter.swift anchor="code == \"control_unavailable\" || code == \"serving_fenced\""
     func testARetryHonoursTheServersRetryAfter() async throws {
         for code in ["control_unavailable", "serving_fenced"] {
             let harness = Harness()
@@ -1490,6 +1496,7 @@ final class PlaybackControlReporterTests: XCTestCase {
         XCTAssertEqual(decoded.effectiveSelection?.qualityAuto, true)
     }
 
+    // client-fix: subtitles.unavailable-notice-preserves-video source=clients/apple/Sources/PlaybackControlReporter.swift anchor="guard value == \"unavailable\", toldIntent != intent else { return false }"
     func testUnavailableSubtitleNotifiesOncePerIntentWithoutConsumingReadyRetry() {
         let notice = SubtitleUnavailableNoticeState()
         let readiness = SubtitleReadinessRetryState()
@@ -1504,6 +1511,7 @@ final class PlaybackControlReporterTests: XCTestCase {
         XCTAssertTrue(notice.record("unavailable", intent: 2))
     }
 
+    // client-fix: apple.subtitle-readiness-directed-retry source=clients/apple/Sources/PlaybackControlReporter.swift anchor="final class SubtitleReadinessRetryState: @unchecked Sendable"
     func testSubtitleReadinessDecisionAndTransitionAreClosedAndSingleShot() {
         for (value, expected) in [
             ("ready", true),
@@ -1542,6 +1550,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertFalse(autoNegativeLinkAcknowledgement(receipt: event, values: [], status: 204, sameEndpoint: true, remainingMs: 250))
         XCTAssertFalse(autoNegativeLinkAcknowledgement(receipt: event, values: [event, event], status: 204, sameEndpoint: true, remainingMs: 250))
     }
+    // client-fix: apple.auto-decoder-accepted-event-original-budget source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func rejectFailedDecoderCandidate(_ rejected: inout Set<String>" supplements=apple.auto-typed-candidate-recovery-pressure
     func testDecoderFailureRejectsTheCandidateLocallyOnceWithoutServerAcknowledgement() {
         var rejected: Set<String> = []
         XCTAssertTrue(rejectFailedDecoderCandidate(&rejected, candidateId: "candidate-a"))
@@ -1549,6 +1558,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertFalse(rejectFailedDecoderCandidate(&rejected, candidateId: "candidate-a"))
         XCTAssertTrue(rejectFailedDecoderCandidate(&rejected, candidateId: "candidate-b"))
     }
+    // client-fix: apple.auto-exact-negative-recovery-ack source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func receiptForRequest(previous: String?, candidate: String?, cause: String?)" supplements=apple.auto-typed-candidate-recovery-pressure
     func testA05NegativeAcknowledgementKeepsExactNonceAttachmentAndOriginalDeadline() {
         let nonce = "12345678-1234-1234-1234-123456789abc"
         XCTAssertTrue(autoNegativeLinkAcknowledgement(receipt: nonce, values: [nonce], status: 204, sameEndpoint: true, remainingMs: 1))
@@ -1569,6 +1579,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertFalse(ticket.isCurrent(session: "incumbent", attachment: ObjectIdentifier(item), candidate: "a", proposed: "b", nowMs: 15_101))
         XCTAssertFalse(ticket.isCurrent(session: "incumbent", attachment: ObjectIdentifier(item), candidate: "a", proposed: "b", nowMs: 99))
     }
+    // client-fix: apple.auto-typed-candidate-recovery-pressure source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct AutoDecodePressureWindow"
     func testA05TypedRecoveryKeepsCandidateAttachmentAndSuppliedDecodeIntervals() {
         let item = NSObject(), replacement = NSObject()
         var window = AutoDecodePressureWindow()
@@ -1598,6 +1609,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertFalse(ticket.isCurrent(session: "incumbent", attachment: ObjectIdentifier(item), candidate: "full-recipe-a", proposed: "full-recipe-b", nowMs: 99))
         XCTAssertEqual([AutoRecoveryCause.link, .encode, .decode, .hold, .authority].map(\.rawValue), ["link", "encode", "decode", "hold", "authority"])
     }
+    // client-fix: apple.auto-boundary-captured-typed-epoch-ownership source=clients/apple/Sources/PlayerController.swift anchor="AutoBoundaryAttempt(attempt: snapshotAttempt(), item:"
     func testA05BoundaryEpochFencesKeepCapturedOwnershipAndIndependentScopes() throws {
         func attempt(lifecycle: Int = 1, open: Int = 2, viewer: Int = 3,
                      seek: Int = 7, decision: Int = 4) -> Attempt {
@@ -1633,6 +1645,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertFalse(source.contains("AutoBoundaryResumeOwner"))
     }
 
+    // client-fix: apple.auto-viewer-relative-and-internal-marker-provenance source=clients/apple/Sources/PlayerController.swift anchor="issueSeek(to: request.target, generation: request.generation, viewerBoundary: true)"
     func testA05SeekCallsitesPreserveViewerAndAutomaticMarkerProvenance() throws {
         // Check the actual controller callers, not just the budget helper:
         // buttons and relative remote commands share skip(seconds:), whereas
@@ -1659,6 +1672,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertTrue(forwarding.contains("viewerBoundary: viewerOrigin"))
     }
 
+    // client-fix: apple.play-and-seek-never-wait-on-original-stage source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct AutoBoundaryReplan {"
     func testPlayAfterALongPauseIsAppliedAtOnceAndOnlyArmsTheReplan() throws {
         // The decision whether Play is applied is not a decision at all: the
         // long pause only arms the original-first re-plan.
@@ -1702,6 +1716,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertFalse(seek.contains("await attemptAutoOriginalBoundary"))
     }
 
+    // client-fix: apple.auto-prepared-viewer-boundary-original-budget source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct AutoBoundaryReplan" supplements=android.auto-prepared-viewer-boundary-owner-and-budget
     func testOptionalOriginalReplanNeverBlocksAndIsServedOnceBesideThePlayingIncumbent() {
         func attempt(viewer: Int) -> Attempt {
             Attempt(lifecycle: 1, open: 2, viewerAction: viewer, initialDecision: 4, createRetry: 5,
@@ -1738,6 +1753,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertNil(replan.take(runwaySeconds: 60, isCurrent: isCurrent, produce: produce))
     }
 
+    // client-fix: apple.boundary-replan-spent-only-on-a-candidate source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct AutoBoundaryReplan {"
     func testBoundaryReplanIsSpentOnlyOnACandidate() {
         // Runway alone does not consume the boundary: with no fresh transfer
         // sample (or every original blocked) there is no candidate, and the
@@ -1762,6 +1778,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertNil(replan.take(runwaySeconds: 60, isCurrent: isCurrent, produce: { "original" }))
     }
 
+    // client-fix: https.apple-auto-tick-source-contract-retains-parameterized-function source=clients/apple/Sources/PlayerController.swift anchor="private func tickDisplayAwareAuto(pressureOnly: Bool = false)" supplements=https.qualification-client-corrections
     func testArmedBoundaryReplanEndsWithStallRecoveryAndSkipsBlockedCandidates() throws {
         let sourceURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/PlayerController.swift")
@@ -1825,6 +1842,8 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
             completeCache: false, sustainable: false)
     }
 
+    // client-fix: https.apple-unit-current-contracts source=clients/apple/Tests/PlaybackControlReporterTests.swift anchor="XCTAssertEqual(pick(processed(grade: \"sdr\")), 720)"
+    // client-fix: apple.processed-hdr10-qualified-auto source=clients/apple/Sources/PlayerControllerSupport.swift anchor="let processed = candidates.filter { $0.processedHdr10 == true && $0.hasValidIdentity &&" supplements=android.processed-hdr10-qualified-auto
     func testProcessedHdr10PreferenceRequiresQualifiedProductionAndCodec() {
         let original = candidate(2160, route: "remux")
         func processed(sustainable: Bool = true, compatible: Bool = true, codec: String = "hevc", grade: String = "hdr10") -> QualityCandidate {
@@ -1892,6 +1911,8 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
                                            linkCeiling: 2_000_000, currentCost: 6_000_000))
     }
 
+    // client-fix: apple.pressure-rescue-acquisition-budget source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoPressureNeedsMinimumAcquisitionCost("
+    // client-fix: apple.severe-rescue-original-overlap-rate-boundaries source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoPressureNeedsMinimumAcquisitionCost(" supplements=apple.severe-rescue-full-failed-preparation-budget
     func testSeverePressureAcquisitionBudgetUsesOriginalBoundsAndActualRate() {
         XCTAssertTrue(autoPressureNeedsMinimumAcquisitionCost(severe: true,
             runwaySeconds: 16.8696, playbackRate: 1))
@@ -1909,6 +1930,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
             runwaySeconds: 0, playbackRate: 1))
     }
 
+    // client-fix: apple.severe-rescue-full-failed-preparation-budget source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoPressureNeedsMinimumAcquisitionCost("
     func testSeverePressureRescueBudgetPreservesActualTVLowLinkOpportunity() {
         let current = candidate(1_080, peak: 8_814_676)
         let ladder = [candidate(720, peak: 4_566_988), candidate(480, peak: 2_423_504),
@@ -1934,6 +1956,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.pressure-rescue-unknown-facts source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoPressureNeedsMinimumAcquisitionCost(" supplements=apple.pressure-rescue-acquisition-budget
     func testPressureAcquisitionBudgetPreservesUnknownAndInvalidFacts() {
         XCTAssertFalse(autoPressureNeedsMinimumAcquisitionCost(severe: true,
             runwaySeconds: nil, playbackRate: 1))
@@ -1947,6 +1970,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.pressure-rescue-measured-cost source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoRecoveryCandidate(" supplements=apple.pressure-rescue-acquisition-budget
     func testLimitedSeverePressureRanksMeasuredCostRatherThanHeight() {
         let current = candidate(1_080, peak: 8_812_956)
         let ladder = [candidate(720, peak: 1_100_000), candidate(480, peak: 2_415_736),
@@ -1974,6 +1998,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
             "equal measured cost preserves the larger compatible geometry")
     }
 
+    // client-fix: apple.pressure-rescue-candidate-fences source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoRecoveryCandidate(" supplements=apple.pressure-rescue-acquisition-budget
     func testSeverePressureCostRankingRetainsCandidateFencesAndImprovement() {
         let current = candidate(1_080, peak: 8_812_956)
         let unknown = candidate(360, peak: nil)
@@ -2006,6 +2031,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
             "unknown incumbent cost retains the existing selection")
     }
 
+    // client-fix: apple.pressure-rescue-purpose-fences source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoRecoveryCandidate(" supplements=apple.pressure-rescue-acquisition-budget
     func testPressureRescueDoesNotOverrideDecoderOrUnmeasuredProducerRecovery() {
         let current = candidate(1_080, peak: 8_812_956)
         let ladder = [candidate(720, peak: 2_000_000), candidate(360, peak: 1_000_000)]
@@ -2028,6 +2054,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertEqual(autoRecoveryCandidate([lower], current: hdrOriginal, rejected: [], decoderRecovery: true)?.height, 1_080)
     }
 
+    // client-fix: apple.auto-original-downside-only-evidence source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoDownsideCostBps("
     func testOriginalDeclaredRateIsItsDownsideCostWhateverTheBodyEvidence() {
         // The declared source rate is the title's sustained cost; a body of
         // another session, a paced body or a stale one changes nothing, and
@@ -2050,6 +2077,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
             segmentId: "/api/v1/hls/staged/seg\(segment).m4s", mediaDurationSeconds: mediaSeconds)
     }
 
+    // client-fix: apple.auto-completed-transfer-provenance source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoCompletedTransferBps("
     func testFreshLinkRejectsStaleCachedPacedAndUnknownProvenance() {
         XCTAssertNotNil(autoCompletedTransferBps(sample(), nowMs: 2_000))
         XCTAssertNil(autoCompletedTransferBps(sample(completedAt: 0), nowMs: 10_001))
@@ -2066,6 +2094,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertFalse(autoOriginalTransferMarginProven([sample("a"), sample("b")], sessionId: "another", nowMs: 2_000))
     }
 
+    // client-fix: apple.auto-paced-production-upgrade-windows source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoActiveProductionPressure("
     func testA05PacingAndAttachmentUpgradeWindowsUseActualEvidence() {
         var status = PlaybackSessionStatus(id: "incumbent")
         status.producerState = "held"
@@ -2109,6 +2138,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertFalse(window.allowsUpgrade(nowMs: 200_000))
     }
 
+    // client-fix: apple.auto-observed-attachment-quiet-window source=clients/apple/Sources/PlayerControllerSupport.swift anchor="let quietStart = max(observationStartMs, lastStallMs ?? observationStartMs)"
     func testA05FreshAttachmentRequiresObservedQuietIntervalBeforeHeadroomUpgrade() {
         let item = NSObject(), replacement = NSObject()
         var window = AutoUpgradeEvidenceWindow()
@@ -2142,6 +2172,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertFalse(window.allowsUpgrade(nowMs: 500_000))
     }
 
+    // client-fix: apple.auto-staged-advertised-interval-proof source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoVODAdvertisedIntervals(_ data: Data)"
     func testA05StagedAdvertisedIntervalsRequireCapturedScopeAndOriginalDeadline() {
         let manifest = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1.000000,\nseg00000.m4s\n#EXTINF:1.000000,\nseg00001.m4s\n#EXT-X-ENDLIST\n"
         let intervals = autoVODAdvertisedIntervals(Data(manifest.utf8))!
@@ -2197,6 +2228,7 @@ final class DisplayAwareAutoEvidenceTests: XCTestCase {
         XCTAssertFalse(autoStagedEncodeProof(status, observedAtMs: 1_000, nowMs: 2_000, sessionId: "staged", candidateId: "candidate"))
     }
 
+    // client-fix: apple.auto-candidate-generation-fences source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoTrialMayCommit("
     func testSupersededAutoTrialCannotReplaceIncumbent() {
         XCTAssertTrue(autoTrialMayCommit(requestedId: "a", offeredId: "a", requestedTargetRevision: 2,
             targetRevision: 2, requestedViewerEpoch: 4, viewerEpoch: 4, automatic: true, presenting: true, seeking: false))
@@ -2261,6 +2293,7 @@ final class AutoTransferPressureEvidenceTests: XCTestCase {
                          downsideCost: cost, knownPeak: known, nowMs: now)
     }
 
+    // client-fix: apple.transfer-pressure-distinct-receipts source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct AutoTransferPressureEvidence"
     func testDistinctMildReceiptsAtSameClockBecomeUrgentBeforePeriodicTick() {
         var evidence = AutoTransferPressureEvidence(); evidence.bind(owner)
         XCTAssertFalse(observe(sample(1), evidence: &evidence)!.urgent)
@@ -2269,6 +2302,7 @@ final class AutoTransferPressureEvidenceTests: XCTestCase {
         XCTAssertTrue(observe(sample(3, bytes: 50_000), evidence: &evidence)!.severe)
     }
 
+    // client-fix: apple.transfer-pressure-replay-order source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct AutoTransferPressureEvidence" supplements=apple.transfer-pressure-distinct-receipts
     func testDuplicateAndOlderReceiptsCannotResetOrRenewPressure() {
         var evidence = AutoTransferPressureEvidence(); evidence.bind(owner)
         _ = observe(sample(1), evidence: &evidence)
@@ -2280,6 +2314,7 @@ final class AutoTransferPressureEvidenceTests: XCTestCase {
         XCTAssertNil(observe(sample(2, completed: 1_001), evidence: &evidence, now: 11_002))
     }
 
+    // client-fix: apple.transfer-pressure-unknown-body source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct AutoTransferPressureEvidence" supplements=apple.transfer-pressure-distinct-receipts
     func testInvalidForeignAndUnmeasuredBodiesNeverSupplyPressureAuthority() {
         var evidence = AutoTransferPressureEvidence(); evidence.bind(owner)
         for bad in [sample(1, duration: .nan), sample(2, duration: 121), sample(3, bytes: 0),
@@ -2295,6 +2330,7 @@ final class AutoTransferPressureEvidenceTests: XCTestCase {
         XCTAssertEqual(evidence.mildSamples(nowMs: 1_000), 0)
     }
 
+    // client-fix: apple.transfer-pressure-viewer-floor source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct AutoTransferPressureEvidence" supplements=apple.transfer-pressure-distinct-receipts
     func testPressureEvidenceOwnerAndViewerResetRetireAllReceiptCredit() {
         var evidence = AutoTransferPressureEvidence(); evidence.bind(owner)
         _ = observe(sample(1), evidence: &evidence)
@@ -2310,6 +2346,7 @@ final class AutoTransferPressureEvidenceTests: XCTestCase {
         XCTAssertFalse(observe(sample(4, completed: 1_002), evidence: &evidence, now: 1_002)!.urgent)
     }
 
+    // client-fix: apple.transfer-pressure-bounded-window source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct AutoTransferPressureEvidence" supplements=apple.transfer-pressure-distinct-receipts
     func testReceiptWindowIsBoundedAndExpiredMildCreditDoesNotRenew() {
         var evidence = AutoTransferPressureEvidence(); evidence.bind(owner)
         for receipt in 1...32 { XCTAssertNotNil(observe(sample(receipt), evidence: &evidence)) }
@@ -2319,6 +2356,7 @@ final class AutoTransferPressureEvidenceTests: XCTestCase {
         XCTAssertTrue(observe(sample(35, completed: 11_001), evidence: &evidence, now: 11_001)!.urgent)
     }
 
+    // client-fix: apple.transfer-pressure-unchanged-thresholds source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct AutoTransferPressureEvidence" supplements=apple.transfer-pressure-distinct-receipts
     func testPressureThresholdsKeepSevereAndTwoMildAuthority() {
         var evidence = AutoTransferPressureEvidence(); evidence.bind(owner)
         // Equality at the severe boundary is mild, not severe.

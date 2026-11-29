@@ -10,6 +10,7 @@ final class AppleFrameEvidenceTests: XCTestCase {
         .observed(hasVideoSource: video, localTargetExpected: local, evidence: evidence)
     }
 
+    // client-fix: apple.current-visible-frame-evidence source=clients/apple/Sources/PlayerControllerSupport.swift anchor="enum PlaybackFirstOutputEvidence"
     func testVideoTTFFRejectsClockAndDimensionsWithoutLayerReadiness() {
         var measurement = ApplePlaybackTTFFState()
         measurement.opened(at: 0, observedAt: 10)
@@ -197,6 +198,7 @@ final class AppleFrameEvidenceTests: XCTestCase {
 
     #if DEBUG
     @MainActor
+    // client-fix: apple.cancelled-black-frame-recovery-rearms-owner source=clients/apple/Sources/PlayerController.swift anchor="private func queueBlackFrameRecovery"
     func testQueuedBlackFrameRecoveryRearmsAfterViewerActionSupersedesTrigger() async {
         let controller = PlayerController()
         let item = AVPlayerItem(url: URL(fileURLWithPath: "/unused.mp4"))

@@ -50,6 +50,7 @@ final class DisplayWakeTests: XCTestCase {
                        "every change is written through, so a flag UIKit reset is put back")
     }
 
+    // client-fix: apple.display-wake-owned-by-the-app source=clients/apple/Sources/PlaybackPlatformIntegration.swift anchor="static let shared = DisplayWakeOwner { UIApplication.shared.isIdleTimerDisabled = $0 }"
     func testTheClaimFollowsItsPlayersTransportState() async {
         let (owner, recorder) = owner()
         let player = AVPlayer()

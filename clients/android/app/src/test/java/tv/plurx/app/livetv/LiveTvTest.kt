@@ -24,6 +24,7 @@ import tv.plurx.app.player.DisplayModeMatchResult
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LiveTvTest {
+    // client-fix: android.live-tv-eligible-video-sample source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt anchor="internal fun eligibleLiveTvVideoSample("
     @Test fun playbackPictureSeparatesPlanSampleAndPlayerDisplay() {
         val plan = LiveTvDelivery(
             output = LiveTvDeliveryOutput("mpegts", "h264", "ac3", 704, 480, audio_channels = 2),
@@ -74,6 +75,7 @@ class LiveTvTest {
         assertTrue(disagreement.planConflict!!.contains("planned 1280×720"))
     }
 
+    // client-fix: android.live-tv-playlist-hold-back source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvPlayer.kt anchor=".setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setMaxOffsetMs(8_000).build())"
     @Test fun liveConfigurationLeavesTheTargetOffsetToThePlaylist() {
         val item = MediaItem.Builder()
             .setLiveConfiguration(
@@ -95,6 +97,7 @@ class LiveTvTest {
         assertFalse(mediaItem.contains("setTargetOffsetMs"))
     }
 
+    // client-fix: android.live-tv-required-protocol-version source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvApi.kt anchor="v = 1,"
     @Test fun liveStartWireIncludesRequiredProtocolVersions() {
         val caps = Net.json.decodeFromString<tv.plurx.app.data.DeviceCaps>("""{
             "v":2,"client":{"kind":"android","build":"test","ua":"fixture"},
@@ -109,6 +112,7 @@ class LiveTvTest {
         assertFalse(wire.containsKey("compatibility"))
     }
 
+    // client-fix: android.live-tv-envelope-claims-the-sink source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvApi.kt anchor="LiveTvRational(60, 1), sink.deinterlaces)"
     @Test fun liveEnvelopeCarriesTheSinkFactsAndBothHevcContainers() {
         val caps = Net.json.decodeFromString<tv.plurx.app.data.DeviceCaps>("""{
             "v":2,"client":{"kind":"android","build":"test","ua":"fixture"},
@@ -309,6 +313,7 @@ class LiveTvTest {
         assertNotNull("an unknown failure must leave the handle", store.value)
     }
 
+    // client-fix: android.unconfirmed-release-recovers source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvLease.kt anchor="private fun scheduleRecovery(target: LiveTvStarted)"
     @Test fun anUnconfirmedReleaseRecoversWithoutAUserGesture() = runTest {
         // The heartbeat is cancelled and, on sign-out, the screen offering
         // "Stop / retry cleanup" no longer exists. The lease must come back
@@ -411,6 +416,7 @@ class LiveTvTest {
         assertEquals("true", tuple.getValue("stopped_and_restart_prevented").jsonPrimitive.content)
     }
 
+    // client-fix: android.live-tv-delayed-display-match-ownership source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvPlayer.kt anchor="if (mine == currentSerial() && ownerIsCurrent()) {"
     @Test fun delayedDisplayMatchCannotOutliveChannelOrWindowOwnership() = runTest {
         suspend fun overtake(reason: String) {
             val entered = CompletableDeferred<Unit>()
@@ -478,6 +484,7 @@ class LiveTvTest {
         assertTrue(settings.playback_display_mode_match)
     }
 
+    // client-fix: android.live-tv-caption-master-playback source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvApi.kt anchor="internal fun playbackUrl(started: LiveTvStarted): String"
     @Test fun playbackUsesReturnedMasterPlaylistAndRejectsOtherOrigins() {
         val api = LiveTvApi("http://10.42.4.10:32400", "fixture-account-secret")
         val channel = LiveTvChannel("one", "7.1", "Fixture News")

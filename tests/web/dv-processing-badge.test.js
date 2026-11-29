@@ -52,6 +52,7 @@ test('the actual seek boundary clears processing before optional seek machinery'
   assert.equal(badge(context).arrow,'HDR10');
 });
 
+// client-fix: web.accepted-control-processing-report source=crates/plurxd/src/web/player/directed-change.js anchor="p.effectiveProcessing=processing;"
 test('accepted current controls adopt late processing and omission clears the same generation',()=>{
   const context=setup();
   Object.assign(context,{window:{},CONTROL_CLIENT_ID:'client',
@@ -331,6 +332,7 @@ test('a deferred upgrade refusal explains only current inactive rows and clears 
   assert.equal(active.details[0].text,processedEnhancement.details[0].text);
 });
 
+// client-fix: web.tone-mapping-pill-current-processing-evidence source=crates/plurxd/src/web/detail/dynamic-range.js anchor="function playerToneMapping(p){"
 test('Tone mapping pill follows current server telemetry and confirmed display mapping',()=>{
   const context=enhancementSetup(undefined),p=context.PLAYER;
   assert.match(context.playerFactBadges(),/>Tone mapping<\/span>/,'current HDR-to-HDR target mapping');

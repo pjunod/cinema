@@ -5,6 +5,7 @@ import SwiftUI
 final class TvHomeLayoutTests: XCTestCase {
     #if os(tvOS)
     @MainActor
+    // client-fix: apple.standard-tv-theater-geometry-restoration source=clients/apple/Sources/TvHomeLayout.swift anchor="minHeight: standardTheater ? 540 : 360" supplements=apple.standard-native-tv-push-back-restoration
     func testTheaterHeroKeepsLongCopyWithinTelevisionViewport() throws {
         let item = Item(
             id: 7, kind: "episode", title: "The last train through the city",
@@ -33,6 +34,7 @@ final class TvHomeLayoutTests: XCTestCase {
     }
     #endif
 
+    // client-fix: apple.tv-theater-preserves-classic-preference source=clients/apple/Sources/SettingsStore.swift anchor="get { TvHomeLayout(rawValue: defaults.string(forKey: Key.tvHomeLayout) ?? \"\") ?? .classic }"
     func testClassicRemainsDefaultAndTheaterPersistsIndependently() throws {
         let suite = "TvHomeLayoutTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -51,6 +53,7 @@ final class TvHomeLayoutTests: XCTestCase {
         XCTAssertEqual(SettingsStore(defaults: defaults).tvHomeLayout, .classic)
     }
 
+    // client-fix: apple.tv-theater-video-feature-and-shelf-preservation source=clients/apple/Sources/TvHomeLayout.swift anchor="if let item = continueWatching.first(where: video) {" supplements=apple.tv-theater-preserves-classic-preference
     func testTheaterFeaturesVideoWithoutDroppingOtherContinueWatchingItems() throws {
         let book = Item(id: 1, kind: "audiobook", title: "Book")
         let episode = Item(id: 2, kind: "episode", title: "Episode")
@@ -90,6 +93,7 @@ final class TvHomeLayoutTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.tv-theater-skips-unavailable-files source=clients/apple/Sources/TvHomeLayout.swift anchor="guard let file = detail.files?.first(where: { $0.available != false }) else { return nil }"
     func testTheaterPlaybackSkipsUnavailableFilesAndRejectsUnavailableTitles() throws {
         let item = Item(id: 7, kind: "movie", title: "Movie")
         let unavailable = MediaFile(id: 41, available: false)
@@ -110,6 +114,7 @@ final class TvHomeLayoutTests: XCTestCase {
     /// same startup preparation title detail does, for exactly the window and
     /// file its Resume will play, and nothing while signed out or not ready.
     @MainActor
+    // client-fix: apple.tvos-home-feature-startup-preparation source=clients/apple/Sources/HomeView.swift anchor="private func prepareFeature(_ feature: TvTheaterFeature) async"
     func testTheaterContinueWatchingOffersPreparationForItsResumeWindow() throws {
         var item = Item(id: 7, kind: "movie", title: "Movie")
         item.watch = Watch(positionMs: 1_424_363, watched: false)
@@ -138,6 +143,7 @@ final class TvHomeLayoutTests: XCTestCase {
     #endif
 
     @MainActor
+    // client-fix: apple.tvos-home-feature-preparation-cancelled-on-play source=clients/apple/Sources/TvHomeLayout.swift anchor="var startsPlayback: Bool"
     func testTheaterPlayStartCancelsTheFeaturePreparation() throws {
         var item = Item(id: 7, kind: "movie", title: "Movie")
         item.watch = Watch(positionMs: 1_424_363, watched: false)

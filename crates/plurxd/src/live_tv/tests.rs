@@ -4438,6 +4438,7 @@ fn live_tv_source_format_rejects_bad_optional_fields_independently() {
 }
 
 #[test]
+// client-fix: live-tv.expired-session-source-observation source=crates/plurxd/src/live_tv.rs anchor="channel.source_format = None;"
 fn live_tv_session_never_revives_an_expired_lineup_observation() {
     let format = LiveTvSourceFormat {
         video_width: Some(1920),

@@ -99,6 +99,7 @@ final class SharedPlaybackControlTests: XCTestCase {
         XCTAssertThrowsError(try start.bindInitial(context, request: request))
     }
 
+    // client-fix: apple.cinema-couch-shared-start-retry source=clients/apple/Sources/SharedPlayerController.swift anchor="remoteRetryRequiresPreparation = true" supplements=apple.cinema-owned-couch-navigation
     func testRejectedInitialRemoteStartAllowsFreshRequestAndExpiredRetryNeverDispatches() async throws {
         let (_, original, _) = try await started()
         let controller = SharedPlayerController(testConfiguration: configuration)
@@ -130,6 +131,7 @@ final class SharedPlaybackControlTests: XCTestCase {
         await controller.beginStop().value
     }
 
+    // client-fix: apple.cinema-couch-shared-stop-cleanup source=clients/apple/Sources/SharedPlayerController.swift anchor="func beginStop(watched: Bool = false) -> Task<Void, Never>" supplements=apple.cinema-owned-couch-navigation
     func testLocalStopExitRemainsUsableWhileOwnedCleanupOutlivesCommandDeadline() async {
         var release: CheckedContinuation<Void, Never>?
         var cleanupFinished = false
@@ -198,6 +200,7 @@ final class SharedPlaybackControlTests: XCTestCase {
         XCTAssertEqual(try auto.1.frozenControlSelection().object?["quality"], .object(["mode": .string("auto"), "height": .integer(720)]))
     }
 
+    // client-fix: sharing.native-shared-controls-reopen-and-direct-play source=clients/apple/Sources/SharedPlaybackControl.swift anchor="response.acceptedSequence == request.sequence"
     func testAnswersBindOnlyToTheSentSequenceOnBsTuple() async throws {
         let (playback, plan, _) = try await started()
         var lane = try channel(playback)
@@ -294,6 +297,7 @@ final class SharedPlaybackControlTests: XCTestCase {
         XCTAssertThrowsError(try plan.directedSelection(SharedDirectedChange(audioIndex: .some(2_000))))
     }
 
+    // client-fix: sharing.native-burn-hdr-and-closed-direct-request source=clients/apple/Sources/SharedPlaybackModels.swift anchor="let burn = subtitleIndex.flatMap"
     func testSharedBurnAndHDRPlanUseSourceOwnedStartFields() async throws {
         let context = try await context(), caps = Caps.snapshot().document
         let subject = SharedPlaybackSubject(context: context, title: "Shared", resumeMs: 0, watchSequence: 1)
@@ -430,6 +434,7 @@ final class SharedPlaybackControlTests: XCTestCase {
         XCTAssertEqual(context.sessionId, session)
     }
 
+    // client-fix: sharing.native-shared-status-safe-tokens source=clients/apple/Sources/SharedPlaybackModels.swift anchor="static func isToken(_ text: String) -> Bool {"
     func testStatusRendersOnlyValidatedTokensBoundToTheRetainedPlayback() async throws {
         let (playback, _, client) = try await started()
         var metrics: [String: Any] = Dictionary(uniqueKeysWithValues: SharedPlaybackStatus.requiredCounters.map { ($0, 0) })
@@ -515,6 +520,7 @@ final class SharedBoundedRangeTimelineTests: XCTestCase {
         XCTAssertTrue(completedRange.reachedTitleEnd(filmPositionMs: 7_200_000, durationMs: 7_200_000))
         let whole = SharedPlaybackTimeline(vod: true, mediaOriginMs: 0, startSeconds: 0, requestedStartMs: 5_400_000)
         XCTAssertTrue(whole.wholeTitle)
+        // client-fix: apple.shared-whole-title-end source=clients/apple/Sources/SharedPlaybackModels.swift anchor="if wholeTitle { return true }" supplements=android.shared-whole-title-end
         XCTAssertTrue(whole.reachedTitleEnd(filmPositionMs: 7_197_000, durationMs: 7_200_000))
         XCTAssertFalse(completedRange.reachedTitleEnd(filmPositionMs: 7_197_000, durationMs: nil))
         XCTAssertEqual(whole.itemPositionMs(filmPositionMs: 5_400_000), 5_400_000)

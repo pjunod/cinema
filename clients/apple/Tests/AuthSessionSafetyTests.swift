@@ -112,6 +112,7 @@ final class AuthSessionSafetyTests: XCTestCase {
         try await body(model, settings, vault, defaults, name)
     }
 
+    // client-fix: apple.self-signed-http-upgrade-before-credentials source=clients/apple/Sources/PlurxAPI.swift anchor="func connectionOrigin() async throws -> String" supplements=apple.self-signed-server-identity
     func testConnectPromotesHTTPBeforeLoginAndNoRedirectAPIReads() async throws {
         let promoted = "https://saved.invalid:32443"
         AuthSessionHTTP.configure([

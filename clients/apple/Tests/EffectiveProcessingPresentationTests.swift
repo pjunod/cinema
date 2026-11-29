@@ -8,6 +8,7 @@ final class EffectiveProcessingPresentationTests: XCTestCase {
         EffectiveProcessingReport(generation: generation, hdr10Enhanced: true,
             felContributed: true, appliedOperations: ["PolynomialReshape", "RpuColorConversion"])
     }
+    // client-fix: direct-gpt.dv-typed-display-target-apple source=clients/apple/Sources/Models.swift anchor="if appliedOperations.contains(where: { $0.hasPrefix(\"DisplayTargetMapping:\")"
     func testDisplayTargetOperationObjectRetainsCurrentReport() throws {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         let wire = """
@@ -18,6 +19,7 @@ final class EffectiveProcessingPresentationTests: XCTestCase {
         XCTAssertTrue(report.matches(generation: generation, delivered: "hdr10"))
         XCTAssertTrue(report.appliedOperations.contains("DisplayTargetMapping:1600"))
     }
+    // client-fix: apple.dv-creative-trims-partial-label source=clients/apple/Sources/Models.swift anchor="creativeTrimsPartial ? \"creative trims on some shots\"" supplements=android.dv-creative-trims-partial-label
     func testSdrReceiptRequiresItsGradeAndProducesSdrMark() throws {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         let wire = """
@@ -139,6 +141,7 @@ final class EffectiveProcessingPresentationTests: XCTestCase {
         XCTAssertFalse(skip.matches(generation: generation))
     }
 
+    // client-fix: apple.dv-enhancement-skip-reason source=clients/apple/Sources/Models.swift anchor="struct ProcessingSkip: Codable, Equatable {"
     func testSkippedUpgradeExplainsOnlyCurrentInactiveEnhancements() {
         let ordinary = PlaybackEnhancement(active: [.dyn], details: [
             .init(badge: "FEL", active: false, text: "FEL: not used for this play"),
@@ -186,6 +189,7 @@ final class EffectiveProcessingPresentationTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.dv-enhancement-pills source=clients/apple/Sources/PlayerView.swift anchor="case .enhancement, .toneMapping: return \"plus.circle\""
     func testEnhancementPillsFollowTheRangeBadgeOnlyForActiveEnhancements() {
         let badges = PlayerView.playbackBadges(source: dvSource, audio: nil, delivered: "dolby_vision",
             displayHDR: true, enhancement: enhancement([.dyn]))
@@ -446,6 +450,7 @@ final class EffectiveProcessingPresentationTests: XCTestCase {
             effectiveProcessing: nil, activeGeneration: nil, delivered: "hdr10"))
     }
 
+    // client-fix: apple.prepared-successor-keeps-enhancement source=clients/apple/Sources/PlayerController.swift anchor="adoptPlaybackEnhancement(action.enhancement)"
     func testCommitAdoptsTheSuccessorsEnhancementInsteadOfClearingIt() throws {
         let source = try String(contentsOf: URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().appendingPathComponent("../Sources/PlayerController.swift")

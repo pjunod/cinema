@@ -3,6 +3,9 @@ import XCTest
 
 @MainActor
 final class TVLiveNavigationTests: TVNavigationTestCase {
+    // client-fix: https.apple-guide-native-snapshot-poll source=clients/apple/UITests/TVLiveNavigationTests.swift anchor="guard let snapshot = try? target.snapshot() else { return false }"
+    // client-fix: apple.tv-full-guide-lazy-viewport source=clients/apple/Sources/LiveTvView.swift anchor="LazyVStack(alignment: .leading, spacing: 0) {"
+    // client-fix: apple.tv-guide-lazy-row-focus-destination source=clients/apple/Sources/LiveTvView.swift anchor="private func realizeFocusDestination(in channelId: String)"
     func testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive() throws {
         let server = try TVNavigationServer(guideChannelCount: 77)
         let origin = try server.start()
@@ -60,6 +63,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
 
     }
 
+    // client-fix: apple.tv-guide-explicit-toolbar-origin source=clients/apple/Sources/LiveTvView.swift anchor="if input == .down { lastToolbarFocus = source }"
     func testGuideToolsAndTimeReturnKeepNativeFocus() throws {
         let server = try TVNavigationServer(guideChannelCount: 77)
         let origin = try server.start()
@@ -106,6 +110,10 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
 
     }
 
+    // client-fix: apple.tv-navigation-success-capture-idle-budget source=clients/apple/UITests/TVNavigationTestCase.swift anchor="if result != .completed || captureOnSuccess {"
+    // client-fix: apple.tv-guide-mounted-player-focus source=clients/apple/Sources/LiveTvView.swift anchor="private func coverControlInput(from source: FocusTarget,"
+    // client-fix: apple.tv-recording-activity-restores-player-opener source=clients/apple/Sources/LiveTvView.swift anchor="&& !showingLayout && !showingDvrActivity && detail == nil" supplements=apple.tv-autohide-rechecks-current-ownership
+    // client-fix: apple.tv-live-focus-stress-capture-budget source=clients/apple/UITests/TVNavigationTestCase.swift anchor="if result != .completed || captureOnSuccess {"
     func testLiveFullscreenRevealMoreReportAndBackRetainSession() throws {
         let server = try TVNavigationServer(activeDvrRecording: true)
         let origin = try server.start()
@@ -151,6 +159,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let leftEdgeDeadline = Date().addingTimeInterval(5)
         repeat {
             remote.press(.left)
+            // client-fix: apple.tv-live-transport-single-direction-owner source=clients/apple/Sources/LiveTvView.swift anchor="LiveTvRemoteAdapter(scope: .controls, state: { liveInputState })"
             assertFocus(pause, in: app, context: "Left edge retains Pause during active input", captureOnSuccess: false)
         } while Date() < leftEdgeDeadline
         // Exercise the actual four-step transport row. Generic geometric
@@ -178,6 +187,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
                 for pass in 1...20 {
                     remote.press(.right)
                     assertFocus(app.buttons["live-player-channels"], in: app,
+                                // client-fix: apple.tv-playback-releases-directional-focus source=clients/apple/Sources/PlayerRemoteAdapter.swift anchor="if focused != value { focused = value }"
                                 context: "Guide return Right reaches Channels pass \(pass)",
                                 captureOnSuccess: false)
                     remote.press(.left)

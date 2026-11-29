@@ -7,6 +7,7 @@ import XCTest
 
 final class RemoteNavigationTests: XCTestCase {
     @MainActor
+    // client-fix: apple.tv-focus-observation-isolation source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="activity.focusRevision += 1"
     func testPhysicalFocusKeepsShellQuietAndRetiresStaleSelect() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -34,6 +35,7 @@ final class RemoteNavigationTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.tv-focus-observer-boundary source=clients/apple/Sources/RemoteNavigationViews.swift anchor="content.onChange(of: activity.focusRevision) { _, _ in changed() }" supplements=apple.tv-focus-observation-isolation
     func testPhysicalFocusObserversSeeSettledStateWithoutRebuildingParent() async {
         let navigation = RemoteNavigationCoordinator()
         let updates = RemoteFocusUpdates()
@@ -99,6 +101,7 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertNotEqual(navigation.requestedFocus, "item:1")
     }
     @MainActor
+    // client-fix: apple.tv-actual-style-focus-entry-admission source=clients/apple/Sources/RemoteNavigationViews.swift anchor="func remoteNativeFocus(_ actuallyFocused: Bool)" supplements=apple.tv-selected-native-focus-and-activation-order
     func testActualStyleFocusKeepsPendingEntryInertUntilNativeAcknowledgment() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -120,6 +123,7 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertGreaterThan(retired, 0)
     }
     @MainActor
+    // client-fix: apple.tv-selected-native-focus-and-activation-order source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="func physicalControlActivation(scope: String)"
     func testLateControlTapRetiresAuthorityWithoutCancelingNewPresentationIntent() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -143,6 +147,7 @@ final class RemoteNavigationTests: XCTestCase {
     }
     #if os(tvOS)
     @MainActor
+    // client-fix: apple.tv-tab-change-defers-content-entry source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="requestFocus(changedTab ? nil : restoredFocus[scope], force: changedTab)" supplements=apple.tv-selected-native-focus-and-activation-order
     func testTabMovementDefersContentFocusWhileSameTabBackRestoresBookmark() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -161,6 +166,7 @@ final class RemoteNavigationTests: XCTestCase {
     }
     #endif
     @MainActor
+    // client-fix: apple.tv-dismiss-return-survives-native-settlement source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="restoration.intent == physicalIntent" supplements=apple.tv-selected-native-focus-and-activation-order
     func testEarlyNativeTargetAcknowledgmentCannotRetirePostDismissalReturn() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -210,6 +216,7 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertEqual(navigation.focusedKey, "grid")
     }
     @MainActor
+    // client-fix: apple.tv-native-choice-modal-owner source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="func enterChoicePanel(scope: String, keys: [String], selected: String?)"
     func testChoiceEntrySelectsCurrentValueAndNativeDismissalRestoresOpener() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -257,6 +264,7 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertEqual(dismissed, 1)
     }
     @MainActor
+    // client-fix: apple.tv-choice-return-target-and-host-back source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="func closeModal(returnFocus override: String? = nil)"
     func testChoiceReturnOverrideRequiresParentOrderAndNativeAcknowledgment() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -290,6 +298,7 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertEqual(navigation.dispatch(.select, context: navigation.context), .unsupported)
     }
     @MainActor
+    // client-fix: apple.cinema-remote-restricted-navigation source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="guard !blocked else { return .restrictedSurface }"
     func testRestrictedModalFencesAllActionsAndSensitiveState() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -420,6 +429,7 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertEqual(activated, 0)
     }
     @MainActor
+    // client-fix: apple.cinema-owned-couch-navigation source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="destinations.count < 8"
     func testOwnedDestinationBackRouteReplacementAndLateDisposalStayScoped() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -443,6 +453,7 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertEqual(dismissed, 1)
     }
     @MainActor
+    // client-fix: apple.cinema-couch-shared-owned-exit source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="guard modal == nil, presentations.isEmpty else { return .unsupported }" supplements=apple.cinema-owned-couch-navigation
     func testOwnedSharedPresentationExitProtectsUnderlyingDetailAndReplacement() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -461,6 +472,7 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertEqual(navigation.activeScope, "home")
     }
 
+    // client-fix: apple.cinema-couch-episode-retry source=clients/apple/Sources/DetailView.swift anchor="defer { episodePlayAttempt.finish(attempt) }" supplements=apple.cinema-owned-couch-navigation
     func testEpisodeContextChangeRetiresLoadingAndAllowsFreshRetryWithoutClearingReplacement() throws {
         var attempt = EpisodePlayAttempt()
         let old = try XCTUnwrap(attempt.begin(itemID: 1))
@@ -477,6 +489,7 @@ final class RemoteNavigationTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.cinema-couch-stationary-physical-action source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="func performPhysicalAction(_ action: () -> Void)" supplements=apple.cinema-owned-couch-navigation
     func testStationarySharedPhysicalActionRetiresNetworkAuthorityBeforeTransportEffect() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -495,6 +508,7 @@ final class RemoteNavigationTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.cinema-couch-native-realization source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="func attachDestination(" supplements=apple.cinema-owned-couch-navigation
     func testOwnedDestinationBoundsAndRealizationRequireCurrentNativeFocus() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -517,6 +531,7 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertEqual(activated, 1)
     }
 
+    // client-fix: apple.cinema-couch-choice-source source=clients/apple/Sources/DetailView.swift anchor="let source = RemoteOwnedChoiceSource(token: UUID(), epoch: remoteNavigation.epoch, signature: remoteDetailSourceSignature)" supplements=apple.cinema-owned-couch-navigation
     func testRefreshedPreplaySourceAndReplacedPanelRejectCapturedChoice() {
         let token = UUID(), epoch = UUID()
         let source = RemoteOwnedChoiceSource(token: token, epoch: epoch, signature: Data("file1:audio0".utf8))
@@ -527,6 +542,7 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertFalse(source.accepts(token: token, epoch: UUID(), signature: source.signature))
     }
     @MainActor
+    // client-fix: apple.cinema-couch-dismiss-fallback source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="requestFocus(old.opener.flatMap" supplements=apple.cinema-owned-couch-navigation
     func testPhysicalDestinationDismissRestoresAvailableFallbackWhenOpenerRemoved() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -539,6 +555,7 @@ final class RemoteNavigationTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.cinema-couch-choice-admission source=clients/apple/Sources/RemoteNavigationCoordinator.swift anchor="if let refused = entry.admission() { return refused }" supplements=apple.cinema-owned-couch-navigation
     func testStaleCapturedPreplaySelectRejectsBeforeActionAndCannotCloseReplacementModal() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -561,6 +578,7 @@ final class RemoteNavigationTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.cinema-couch-registration-refresh source=clients/apple/Sources/RemoteNavigationViews.swift anchor="func updateUIView(_ uiView: UIView, context: Context) { update() }" supplements=apple.cinema-owned-couch-navigation
     func testRealRegistrationRefreshesVersionClosureAtUnchangedButtonGeometry() async {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }

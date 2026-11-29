@@ -5,6 +5,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReleaseProfileStatusTest {
+    // client-fix: android.release-profile-advisory-scope source=clients/android/app/src/main/java/tv/plurx/app/diagnostics/ReleaseProfileStatus.kt anchor="internal fun releaseProfileSummary(facts: ReleaseProfileFacts): String" supplements=android.release-profile-capture-signing
     @Test fun compiledDifferentProfileNeverClaimsMeasuredAppJourney() {
         val label = releaseProfileSummary(ReleaseProfileFacts(
             ProfileVerifier.CompilationStatus.RESULT_CODE_COMPILED_WITH_PROFILE_NON_MATCHING,

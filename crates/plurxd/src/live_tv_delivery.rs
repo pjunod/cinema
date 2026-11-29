@@ -1314,6 +1314,7 @@ mod tests {
     }
 
     #[test]
+    // client-fix: clients.live-tv-source-change-replan source=clients/apple/Sources/LiveTvView.swift anchor="if failureCode == \"codec_unsupported\" {"
     fn encoded_video_never_invents_an_unclaimed_audio_tuple() {
         let mut playback = request("ac3");
         playback.caps = serde_json::json!({

@@ -19302,6 +19302,7 @@ async fn serving_refuses_a_file_whose_length_left_its_recorded_size_behind() {
 }
 
 #[tokio::test]
+// client-fix: clients.calm-library-download-check source=crates/plurxd/src/http/stream.rs anchor="pub async fn download("
 async fn original_download_supports_ranges_without_registering_playback() {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;

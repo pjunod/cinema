@@ -52,6 +52,7 @@ class LibraryRowsNavigationTest {
             capture("library-rows-movies")
             compose.onNodeWithText("Z").performClick()
             compose.onNodeWithText("Zulu 401").assertIsDisplayed()
+            // client-fix: android.native-library-group-action-identity source=clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt anchor=".semantics { contentDescription = \"View all $title\" }"
             compose.onNodeWithContentDescription("View all Z · 21").performClick()
             compose.onNode(hasText("Zulu 401") and hasAnyAncestor(isDialog())).performClick()
             compose.runOnIdle { assertEquals(401L, opened) }

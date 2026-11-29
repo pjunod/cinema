@@ -62,6 +62,7 @@ async fn cached_wait_preserves_registered_reader_and_its_pending_token_without_r
 }
 
 #[tokio::test]
+// client-fix: server.cached-wait-watcher-current-accepted-authority source=crates/plurxd/src/http/hls/preparation.rs anchor="fn cached_accepted_wait_is_current(active: &ActivePreparedSuccessor) -> Option<bool>" supplements=apple.hidden-clock-startup-strict-contiguous-runway
 async fn cached_accepted_wait_survives_actual_foreground_watcher_capacity_pressure() {
     for revocation in [
         "deadline",
@@ -83,21 +84,25 @@ async fn cached_accepted_wait_survives_actual_foreground_watcher_capacity_pressu
 }
 
 #[tokio::test]
+// client-fix: server.cached-wait-contended-session-retains-witness source=crates/plurxd/src/http/hls/preparation.rs anchor="fn cached_accepted_wait_is_current("
 async fn cached_accepted_wait_survives_contended_session_lock_during_foreground_pressure() {
     cached_wait_watcher_fixture(Some("contended_sessions")).await;
 }
 
 #[tokio::test]
+// client-fix: server.cached-wait-contended-reader-retains-witness source=crates/plurxd/src/http/hls/preparation.rs anchor="fn cached_accepted_wait_is_current(" supplements=server.cached-wait-contended-session-retains-witness
 async fn cached_accepted_wait_survives_contended_reader_lock_during_foreground_pressure() {
     cached_wait_watcher_fixture(Some("contended_readers")).await;
 }
 
 #[tokio::test]
+// client-fix: server.cached-wait-contention-does-not-renew source=crates/plurxd/src/http/hls/preparation.rs anchor="pub(super) fn cancel_preparations_for_incumbent_wait(" supplements=server.cached-wait-contended-session-retains-witness
 async fn cached_accepted_wait_contention_keeps_control_witness_without_renewal() {
     cached_wait_watcher_fixture(Some("contended_control_witness")).await;
 }
 
 #[tokio::test]
+// client-fix: server.cached-wait-playing-hidden-by-sessions-contention source=crates/plurxd/src/http/hls/preparation.rs anchor="fn arm_preparation_foreground_watch(" supplements=apple.incumbent-lease-membership-rounding-strict-gap
 async fn cached_accepted_wait_defers_playing_revocation_until_session_lock_releases() {
     cached_wait_watcher_fixture(Some("contended_sessions_playing")).await;
 }

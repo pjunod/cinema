@@ -81,6 +81,8 @@ test("a05 empirical stage authority keeps the captured item and full recipe immu
   assert.equal(context.preparedTransferOwned(player,stage,candidate,sample,200),false,"later catalog collision cannot restamp captured full digest");
 });
 
+// client-fix: apple.prepared-explicit-observation-header source=clients/apple/Sources/PlaybackControlSession.swift anchor="urlRequest.setValue(linkReceipt, forHTTPHeaderField: \"X-Plurx-Link-Receipt\")"
+// client-fix: android.prepared-explicit-observation-header source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackControlSession.kt anchor="builder.header(\"X-Plurx-Link-Receipt\", linkReceipt)" supplements=apple.prepared-explicit-observation-header
 test("a05 prepared control sends only its explicit per-call nonce", async () => {
   const source=fs.readFileSync("crates/plurxd/src/web/player/prepared-switch-measurement.js","utf8");
   const begin=source.indexOf("async function sendPlaybackControl(");
@@ -100,6 +102,8 @@ test("a05 prepared control sends only its explicit per-call nonce", async () => 
   assert.deepEqual(JSON.parse(calls[0].body),{sequence:1},"observation does not enter control JSON");
 });
 
+// client-fix: apple.prepared-own-completed-body-observation source=clients/apple/Sources/PlayerController.swift anchor="private func reportStagedLinkSample(" supplements=apple.prepared-explicit-observation-header
+// client-fix: android.prepared-own-completed-body-observation source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="message = \"Completed staged candidate body\"" supplements=apple.prepared-explicit-observation-header
 test("a05 staged completed body reports only its own attachment nonce", () => {
   const source=fs.readFileSync("crates/plurxd/src/web/player/prepared-replacement.js","utf8");
   const begin=source.indexOf("function notePreparedHlsFragmentLoaded(");
@@ -222,6 +226,7 @@ test("a05 Link stall echoes only immutable server body duration", () => {
   assert.equal(sent.length,1,"missing server duration remains Unknown for negatives");
 });
 
+// client-fix: apple.a05-per-call-incumbent-receipt source=clients/apple/Sources/PlayerController.swift anchor="PlaybackLinkRequestContext.$receipt.withValue(receipt)"
 test("a05 request header uses only this installed incumbent nonce", async () => {
   const source=fs.readFileSync("crates/plurxd/src/web/player/stall-diagnosis.js","utf8");
   const begin=source.indexOf("function candidateTransferEvidence(");
@@ -256,6 +261,7 @@ test("a05 request header uses only this installed incumbent nonce", async () => 
   assert.equal(requests.at(-1).headers["x-plurx-link-receipt"],undefined);
 });
 
+// client-fix: apple.a05-retired-attachment-evidence-refusal source=clients/apple/Sources/PlayerController.swift anchor="private func currentLinkReceipt() -> String?"
 test("a05 positive margin refuses bare metrics and retired candidate attachment", () => {
   const source=fs.readFileSync("crates/plurxd/src/web/player/stall-diagnosis.js","utf8");
   const begin=source.indexOf("function candidateTransferOriginCurrent(");
@@ -277,6 +283,7 @@ test("a05 positive margin refuses bare metrics and retired candidate attachment"
   assert.equal(context.candidatePositiveMargin(player,candidate,transfer),false);
 });
 
+// client-fix: web.continuous-auto-family-budget-margin source=crates/plurxd/src/web/player/stall-diagnosis.js anchor="if(family!=null&&continuousFamilyPeak(p,p.qualityCandidateId)!=null) return own&&link>=family*1.8;"
 test("continuous family upgrades use the enforced family budget and the family's own objects", () => {
   const source=fs.readFileSync("crates/plurxd/src/web/player/stall-diagnosis.js","utf8");
   const begin=source.indexOf("function candidateTransferOriginCurrent(");
@@ -305,6 +312,7 @@ test("continuous family upgrades use the enforced family budget and the family's
   assert.equal(context.candidatePositiveMargin(player,high,transfer),false,"a closed family proves nothing");
 });
 
+// client-fix: apple.a05-qualified-full-output-margin source=clients/apple/Sources/Models.swift anchor="&& qualification == \"complete_full_mux_rfc8216_v1\""
 test("a05 qualified full-output sidecar is required for positive candidate margin", () => {
   const source=fs.readFileSync("crates/plurxd/src/web/player/stall-diagnosis.js","utf8");
   const begin=source.indexOf("function candidateTransferOriginCurrent(");
@@ -334,6 +342,7 @@ test("a05 qualified full-output sidecar is required for positive candidate margi
   assert.equal(context.candidatePositiveMargin(player,candidate,transfer),false,"ambiguous duplicate descriptor");
 });
 
+// client-fix: apple.a05-exact-completed-body-receipt source=clients/apple/Sources/PlayerController.swift anchor="receipt: response?.value(forHTTPHeaderField: \"X-Plurx-Link-Receipt\")"
 test("a05 genuine completed body carries the response receipt without cache promotion", () => {
   const source=fs.readFileSync("crates/plurxd/src/web/player/player.js","utf8");
   const begin=source.indexOf("function completedQualityTransfer(");

@@ -14,6 +14,7 @@ import XCTest
 /// `AppleClientTests`); a mutation that exposes before aligning fails it.
 @MainActor
 final class PreparedCommitRendezvousTests: XCTestCase {
+    // client-fix: apple.first-frame-budget-survives-explicit-pause source=clients/apple/Sources/PreparedReplacement.swift anchor="struct PreparedActiveWallBudget: Equatable {"
     func testFirstFrameBudgetSuspendsExplicitPauseAndResumesRemainingTime() {
         var budget = PreparedActiveWallBudget(boundMs: 6_000, nowMs: 100, playbackRequested: true)
         XCTAssertFalse(budget.update(nowMs: 2_100, playbackRequested: false))
@@ -25,6 +26,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
         XCTAssertEqual(budget.remainingMs, 0)
     }
 
+    // client-fix: apple.layer-readiness-clamped-to-remaining-overlap source=clients/apple/Sources/PlayerController.swift anchor="boundMs: max(0, min(PreparedReplacementBounds.alignmentMs, preparedOverlapRemainingMs,\n                readinessDeadlineMs - PlaybackControlSession.monotonicMs())),"
     func testPreparationAndAlignmentConsumeTheSamePhysicalOverlapDeadline() {
         var budget = PreparedActiveWallBudget(boundMs: 6_000, nowMs: 11_100,
             playbackRequested: false, overlapBoundMs: 12_000, overlapStartedAtMs: 100)
@@ -73,6 +75,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
     /// aligned item must show a decoded frame before `replaceCurrentItem`, and
     /// a frame that does not come inside the bound is the `.refused` that keeps
     /// the incumbent.
+    // client-fix: apple.shared-alignment-one-budget source=clients/apple/Sources/SharedPlayerController.swift anchor="let alignmentDeadlineMs = Int(ProcessInfo.processInfo.systemUptime * 1_000)"
     func testSharedCommitShowsADecodedFrameBeforeExposingTheSuccessor() throws {
         let sources = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -108,6 +111,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
         XCTAssertEqual(PreparedCommitRendezvous.outcomeWhenAlignmentCannotLand, .refused)
     }
 
+    // client-fix: apple.decoded-alignment-before-warm-promotion source=clients/apple/Sources/PlayerController.swift anchor="private func awaitPreparedDecodedAlignment("
     func testDecodedAlignmentRejectsStaleInvalidAndEmptySamples() {
         let rendezvous = PreparedCommitRendezvous.plan(
             stagedFilmPositionMs: 1_000, incumbentFilmPositionMs: 10_000, mediaOriginMs: 2_000
@@ -151,6 +155,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
             rate: 1, frameDurationSeconds: 1 / 24, overlapRemainingMs: 10_000))
     }
 
+    // client-fix: apple.hidden-clock-startup-strict-contiguous-runway source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func preparedClockStartupHasRunway("
     func testClockStartupRunwayRejectsPositiveGaps() {
         func permits(_ earliestMs: Double, _ ranges: [ClosedRange<Double>]) -> Bool {
             preparedClockStartupHasRunway(earliestItemMs: earliestMs,
@@ -172,6 +177,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
         XCTAssertFalse(permits(24_000, [24...Double.infinity]))
     }
 
+    // client-fix: apple.loaded-future-readiness-before-handoff source=clients/apple/Sources/PlayerController.swift anchor="private func preparedLoadedRendezvous(_ item: AVPlayerItem,"
     func testStaticOriginalRunwayWaitsForMovingIncumbentFutureCoverage() throws {
         let original = 5_416
         let initiallyLoaded = [4.0...7.989333333333334]
@@ -222,6 +228,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
             "cadence preparation never invents the physical reserve lost in the measured failure")
     }
 
+    // client-fix: apple.cadence-preparation-before-future-freeze source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func preparedCadenceProbeItemMs("
     func testCadenceProbeStaysInsideActualReachableFutureEnvelope() throws {
         let probe = try XCTUnwrap(preparedCadenceProbeItemMs(
             stagedFilmPositionMs: 308_088, incumbentFilmPositionMs: 315_776,
@@ -261,6 +268,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
             loadedItemRanges: [10...20], cadence: cadence))
     }
 
+    // client-fix: apple.pressure-acquisition-final-clock source=clients/apple/Sources/PlayerController.swift anchor="private func preparedAcquisitionTargetHasRunway" supplements=apple.pressure-acquisition-observed-intent
     func testFutureAcquisitionKeepsObservedClockAndRequiresItsOwnContiguousInterval() throws {
         let anchors = PreparedAcquisitionAnchors(observedIntentFilmMs: 618_000, allowsAdvance: true,
             actualRunwaySeconds: 16, playbackRate: 1, overlapRemainingMs: 12_000, durationMs: 900_000)
@@ -287,6 +295,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
             loadedItemRanges: [24...27]))
     }
 
+    // client-fix: apple.incumbent-fetch-preference-protects-overlap source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct PreparedIncumbentBufferPreference"
     func testIncumbentFetchPreferenceLeaseProtectsPhysicalOverlapAndReserve() throws {
         let policy = try XCTUnwrap(PreparedIncumbentBufferPreference(
             original: 60, actualRunwaySeconds: 54, playbackRate: 1))
@@ -310,6 +319,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
             "an explicit smaller preference must not be increased")
     }
 
+    // client-fix: apple.incumbent-fetch-preference-fast-playback source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func restorationPreference(currentHint: Double)" supplements=apple.incumbent-fetch-preference-protects-overlap
     func testIncumbentFetchPreferenceLeaseScalesFastPlaybackAndRejectsUnknownFacts() throws {
         let fast = try XCTUnwrap(PreparedIncumbentBufferPreference(
             original: 60, actualRunwaySeconds: 32, playbackRate: 2))
@@ -357,6 +367,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
             loadedItemRanges: [10...30]), "original staging is above the existing maximum lead")
     }
 
+    // client-fix: apple.loaded-rendezvous-original-target source=clients/apple/Sources/PreparedReplacement.swift anchor="static func planLoaded("
     func testLoadedRendezvousRejectsDisconnectedFutureIsland() {
         XCTAssertNil(PreparedCommitRendezvous.planLoaded(
             stagedFilmPositionMs: 10_000, incumbentFilmPositionMs: 10_000,
@@ -408,6 +419,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
             loadedItemRanges: [0...Double.infinity, -1...20]))
     }
 
+    // client-fix: apple.prepared-rendezvous-ahead-of-seek-latency source=clients/apple/Sources/PlayerController.swift anchor="private func awaitPreparedRendezvous("
     func testFutureRendezvousParksAheadWithoutChangingTheSuccessorOrigin() {
         let plan = PreparedCommitRendezvous.plan(stagedFilmPositionMs: 30_000,
             incumbentFilmPositionMs: 42_000, mediaOriginMs: 30_000, leadMs: 2_000)
@@ -451,6 +463,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
                        PreparedReplacementBounds.alignmentMs * 2)
     }
 
+    // client-fix: apple.rendezvous-preserves-sampling-slack source=clients/apple/Sources/PreparedReplacement.swift anchor="overlapRemainingMs - postSwapReserveMs - PreparedReplacementBounds.pollMs"
     func testPlannedAnchorToleratesSmallMediaLagWithoutSpendingItsPostSwapReserve() throws {
         let remainingMs = 9_000
         let lead = try XCTUnwrap(PreparedCommitRendezvous.commitLeadWallMs(overlapRemainingMs: remainingMs))
@@ -483,6 +496,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.hidden-successor-clock-ownership source=clients/apple/Sources/PreparedReplacement.swift anchor="func clockAnchor("
     func testClockAnchorRefusesConsumedLeadAndPreservesPostSwapDeadline() {
         let plan = PreparedCommitRendezvous(filmPositionMs: 44_000, itemPositionMs: 14_000)
         XCTAssertNil(plan.clockAnchor(incumbentFilmMs: 44_000, hostSeconds: 100,
@@ -559,6 +573,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.handoff-switch-point-before-inspection source=clients/apple/Sources/PreparedReplacement.swift anchor="static func commitLeadWallMs(overlapRemainingMs: Int) -> Int? {"
     func testTheSharedCommitPlansItsSwitchPointBeforeInspectingIt() throws {
         let source = try playerControllerSource()
         let shared = try XCTUnwrap(source.range(of: "final class SharedPlayerController"))
@@ -579,6 +594,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
 
     // MARK: The order, which is the defect
 
+    // client-fix: apple.prepared-metrics-successor-identity source=clients/apple/Sources/PlayerController.swift anchor="let incumbentState = (sessionId: sessionId, candidateId: autoActiveCandidateId,"
     func testPreparedMetricsBindSuccessorBeforeObservationAndRestoreIncumbentOnRollback() throws {
         let body = try commitBody()
         let install = try XCTUnwrap(body.range(of: "installItemObserver(for: item)"))
@@ -598,6 +614,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
             "failed first-frame proof restores both incumbent identities before its observation resumes")
     }
 
+    // client-fix: apple.cadence-disposal-before-monitor-and-preroll source=clients/apple/Sources/PlayerController.swift anchor="func discardPreparedSuccessor() {" supplements=apple.hidden-clock-startup-strict-contiguous-runway
     func testCadencePreparationFinishesBeforeOneTargetIsFrozenAndDisposalCancelsIt() throws {
         let source = try playerControllerSource()
         let body = try commitBody()
@@ -719,6 +736,7 @@ final class PreparedCommitRendezvousTests: XCTestCase {
             "a seek that comes back in the last poll answered; it did not time out"
         )
     }
+    // client-fix: apple.shared-initial-parking-production-generation source=clients/apple/Sources/SharedPlayerController.swift anchor="private func prime(_ offer: SharedPreparedOffer" supplements=apple.shared-initial-parking-readiness-budget
     func testSharedInitialParkingUsesBoundedGenerationAndAbortOrFailureSettlement() throws {
         let source = try playerControllerSource()
         let start = try XCTUnwrap(source.range(of: "private func prime(_ offer: SharedPreparedOffer"))

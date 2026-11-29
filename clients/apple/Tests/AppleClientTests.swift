@@ -17,6 +17,7 @@ extension AppleClientTests {
         XCTAssertEqual(LibraryGridPrefetch.columns(width: .nan, minimumWidth: 100, spacing: 18), 1)
     }
 
+    // client-fix: clients.library-two-measured-rows source=clients/apple/Sources/LibraryGridPrefetch.swift anchor="enum LibraryGridPrefetch"
     func testLibraryPrefetchIncludesVisibleCardAndTwoRowsAtExclusiveBoundary() {
         XCTAssertEqual(LibraryGridPrefetch.exclusiveCount(lastVisibleIndex: 0, columns: 3), 7)
         XCTAssertEqual(LibraryGridPrefetch.exclusiveCount(lastVisibleIndex: 199, columns: 4), 208)
@@ -521,6 +522,7 @@ final class AppleClientTests: XCTestCase {
     /// direct-play failover carries the account token in its query string.
     /// These rules must match the Android client's `Session.canonicalOrigin`
     /// case for case; there is no shared implementation to lean on.
+    // client-fix: clients.media-failover-origin-validation source=clients/apple/Sources/Session.swift anchor="static func canonicalOrigin("
     func testOnlyAPlainHTTPOriginIsAcceptedAsAFailoverCandidate() {
         XCTAssertEqual(Session.canonicalOrigin("HTTP://H.Local:32400"), "http://h.local:32400")
         XCTAssertEqual(Session.canonicalOrigin("http://h.local:80"), "http://h.local")
@@ -606,6 +608,7 @@ final class AppleClientTests: XCTestCase {
     /// answer — an ended session's 404, a refused credential — is the same on
     /// every ingress.
     @MainActor
+    // client-fix: apple.media-failover-transport-only source=clients/apple/Sources/PlayerController.swift anchor="static func isTransportPlaybackFailure("
     func testOnlyATransportFailureMovesToAnotherNode() {
         XCTAssertTrue(PlayerController.isTransportPlaybackFailure(
             error: NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost),
@@ -673,6 +676,7 @@ final class AppleClientTests: XCTestCase {
     /// nothing but this fixture keeps them apart — and both have been widened
     /// since they were written.
     @MainActor
+    // client-fix: apple.media-failover-recovery-disjoint source=clients/apple/Sources/PlayerController.swift anchor="static func isCompatibilityPlaybackFailure("
     func testNoFailureIsBothAMediaVerdictAndANodeFault() {
         let probes: [(String, NSError?, String?, Int?, String?)] = [
             (
@@ -803,6 +807,7 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    // client-fix: apple.offline-catalog-ordering source=clients/apple/Sources/OfflineCatalog.swift anchor="func update("
     func testLateOfflineProgressCannotRegressACompletedCatalogItem() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("offline-catalog-\(UUID().uuidString)", isDirectory: true)
@@ -870,6 +875,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(stored?.bytesDownloaded, 10)
     }
 
+    // client-fix: apple.offline-download-location source=clients/apple/Sources/OfflineCatalog.swift anchor="static func relativeLocalPath(for url: URL, homeDirectory: URL) -> String?"
     func testCompletedOfflineDownloadAcceptsPrivateVarLocationAlias() async throws {
         let containerId = "01234567-89AB-CDEF-0123-456789ABCDEF"
         let home = URL(
@@ -950,6 +956,7 @@ final class AppleClientTests: XCTestCase {
         super.tearDown()
     }
 
+    // client-fix: apple.dv-version-picker-rows source=clients/apple/Sources/Models.swift anchor="var dvFacts: String? = nil"
     func testSharedNativeAPIFixtureDecodesWithoutConsumerDrift() throws {
         let fixtureURL = try XCTUnwrap(
             Bundle(for: AppleClientTests.self).url(
@@ -993,6 +1000,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertNil(DetailView.episodeMediaInfoRows(MediaFile(id: 1)).first { $0.label == "Dolby Vision" })
     }
 
+    // client-fix: apple.ios-version-rows source=clients/apple/Sources/DetailView.swift anchor="struct VersionChoiceList: View {"
     func testIOSVersionRowsShowEachVersionsDolbyVisionLine() {
         // An iOS menu shows only a row's first line, so the versions are rows
         // on the page and each carries the server's Dolby Vision line.
@@ -1184,6 +1192,7 @@ final class AppleClientTests: XCTestCase {
         }
     }
 
+    // client-fix: clients.native-reader-lossless-route-ids source=clients/apple/Sources/ReaderView.swift anchor="IDs are quoted deliberately"
     func testNativeReaderHandoffKeepsTheBearerOutOfTheURLAndEscapesTheScript() throws {
         let shell = try XCTUnwrap(NativeReaderHandoff.shellURL(origin: "https://cinema.example:9443"))
         XCTAssertEqual(shell.absoluteString, "https://cinema.example:9443/?native-reader=1")
@@ -1612,6 +1621,7 @@ final class AppleClientTests: XCTestCase {
     /// reach the ladder — so the client stopped dead instead of asking the
     /// server for a picture it could actually decode.
     @MainActor
+    // client-fix: apple.dolby-vision-profile5-compatibility-errors source=clients/apple/Sources/PlayerController.swift anchor="static func isCompatibilityPlaybackFailure("
     func testApplePlayerTreatsDolbyVisionRejectionsAsCompatibilityFailures() {
         for status in [-12927, -15517] {
             XCTAssertTrue(
@@ -1739,6 +1749,7 @@ final class AppleClientTests: XCTestCase {
     /// sample and AVPlayer never reports a stall. Current-layer readiness
     /// distinguishes a ready frame from metadata describing its dimensions.
     @MainActor
+    // client-fix: apple.dolby-vision-profile5-black-frame-watchdog source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct BlackFrameWatchdog"
     func testBlackFrameWatchdogFiresOnlyWhenNothingIsEverDecoded() {
         XCTAssertEqual(PlayerController.blackFrameDecodeFailureMs, 6_000)
 
@@ -2342,6 +2353,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(PlayerController.holdNotice(nil), "Waiting for the server.")
     }
 
+    // client-fix: apple.playback-buffer-limit-hold-wording source=clients/apple/Sources/PlayerController.swift anchor="The server’s playback buffer limit has been reached."
     func testPlaybackBufferHoldsNameTheBufferLimit() {
         for reason in ["working_set", "no_room"] {
             XCTAssertEqual(PlayerController.holdNotice(reason),
@@ -2424,6 +2436,7 @@ final class AppleClientTests: XCTestCase {
     /// `intent: .sameDeliveryRepair`, which keeps the recovery budgets and
     /// carries no server ticket, so nothing this arm produces is
     /// `.stallReopen`. The wire it used to mint onto is untouched.
+    // client-fix: apple.stall-ticket-minter-deleted-wire-retained source=clients/apple/Sources/PlayerControllerSupport.swift anchor="`.stallReopen` is the bound half of the wire and **nothing in this target"
     func testTheDeliveryWatchdogIsBoundedByItsFloorAndStopsWithItsOwnMessage() {
         var storm = RecoveryReopenBudget()
 
@@ -2537,6 +2550,8 @@ final class AppleClientTests: XCTestCase {
     /// The monitor normally samples every two seconds, but the control plane
     /// gets exactly the remainder of the twenty-second stall budget — not the
     /// remainder plus one scheduler tick.
+    // client-fix: apple.control-ask-event-wakeup source=clients/apple/Sources/PlaybackControlSession.swift anchor="private static func waitForAnswerChange("
+    // client-fix: apple.item-readiness-and-recovery-cadence source=clients/apple/Sources/PlayerController.swift anchor="private func startRecoveryEvidencePoll()"
     func testRecoveryMonitorWakesAtTheAbsoluteControlDeadline() {
         XCTAssertEqual(
             PlayerController.recoveryPollDelayMs(now: 100, deferredDeadline: nil),
@@ -2666,6 +2681,7 @@ final class AppleClientTests: XCTestCase {
     /// Every timer-only presentation stall uses the same unticketed repair.
     /// The body retains Auto and the selected recipe while omitting the only
     /// field pair that authorizes the server to step quality down.
+    // client-fix: apple.unknown-stall-preserves-delivery source=clients/apple/Sources/PlayerControllerSupport.swift anchor="case sameDeliveryRepair"
     func testPresentationStallRepairPreservesTheRecipeWithoutAQualityTicket() {
         let unbound = PlayerController.applyOpenIntent(
             to: createBody(height: 2_160),
@@ -2842,6 +2858,7 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.tvos-progress-engagement-seeks source=clients/apple/Sources/PlayerInputRouting.swift anchor="enum PlayerInputRouting"
     func testPlayerInputRoutingMatchesTheSharedContract() throws {
         let fixture = try playerInputContractFixture()
         let inputNames = Set(
@@ -2908,6 +2925,7 @@ final class AppleClientTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.close-control-exits source=clients/apple/Sources/PlayerInputRouting.swift anchor="static func closeSteps(state: PlayerInputState) -> [PlayerInputOutcome]"
     func testTheCloseButtonsRunTheCloseControlAndNeverTheBackKey() throws {
         // The call site, not just the table: the iOS ✕ and the failure
         // view's Close both go through `closePlayer()`, which walks
@@ -3046,6 +3064,7 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.catalog-discovery-existing-retry-owner source=clients/apple/Sources/PlayerControllerSupport.swift anchor="\"quality_catalog_unavailable\","
     func testOnlyTheContractsNotYetCodesAreRetried() throws {
         let fixture = try playbackSurfaceContractFixture()
         let row = try XCTUnwrap(fixture.sources.first { $0.id == "create_503_not_yet" })
@@ -3261,6 +3280,7 @@ final class AppleClientTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.media-wait-intent-retirement-parity source=clients/apple/Sources/PlaybackSurfaceModel.swift anchor="SourceRow(\"media_waiting\", .attached, .buffering, retiredBy:"
     func testTheSwiftSurfaceTablesAreTheFixtureVerbatim() throws {
         let fixture = try playbackSurfaceContractFixture()
         XCTAssertEqual(
@@ -3374,6 +3394,7 @@ final class AppleClientTests: XCTestCase {
     /// `AVPlayer` over a playlist URL nothing serves never reaches that
     /// status, and the last round's lesson is that a detector pinned by
     /// spelling is proved by nothing.
+    // client-fix: apple.one-owner-for-the-progress-pixel source=clients/apple/Sources/PlayerController.swift anchor="private func raiseStreamChangePreparing() {"
     func testAWaitBecomesTheRowItsContextDeclares() {
         func source(
             _ status: AVPlayer.TimeControlStatus,
@@ -3518,6 +3539,7 @@ final class AppleClientTests: XCTestCase {
     /// rather than borrowing the ladder's, and it is `recovering` — never a
     /// prompt — because the guard above it has already returned if no rung is
     /// left.
+    // client-fix: apple.readiness-deadline-raises-row-fourteen source=clients/apple/Sources/PlayerController.swift anchor="source: \"readiness_deadline_rungs_left\""
     func testTheReadinessDeadlineRaisesRowFourteenWhileARungRemains() throws {
         guard case .success(let row) = PlaybackSurfaceContract.row(
             source: "readiness_deadline_rungs_left", context: .start
@@ -3596,6 +3618,7 @@ final class AppleClientTests: XCTestCase {
     /// presenter, they draw nothing, and one fact is one row rather than one
     /// per cadence tick.
     @MainActor
+    // client-fix: sharing.isolate-presenter-fixtures-from-account-bootstrap source=clients/apple/Sources/AppModel.swift anchor="init(startServices: Bool = true, settings: SettingsStore = SettingsStore(),"
     func testTheRowEighteenSitesLogOnceAndDrawNothing() {
         let controller = PlayerController()
         let model = AppModel(startServices: false)
@@ -3624,6 +3647,7 @@ final class AppleClientTests: XCTestCase {
     /// Apple has no separate Keep waiting, and the branch that drew one was
     /// unreachable: `failureActions` strips `keep_waiting` whenever `retry` is
     /// present, and every blocking class's defaults include `retry`.
+    // client-fix: apple.no-keep-waiting-beside-try-again source=clients/apple/Sources/PlayerView.swift anchor="Button(\"Try Again\") {"
     func testAppleNeverDrawsKeepWaitingBesideTryAgain() throws {
         func surface(_ actions: [PlaybackFault.Action]) -> PlaybackSurface {
             PlaybackSurface(
@@ -3664,6 +3688,7 @@ final class AppleClientTests: XCTestCase {
     /// half is the point: a pause is a transport change, and a prompt is
     /// answered by the viewer. A reason that started spreading would take the
     /// only way out of a stalled playback away with it.
+    // client-fix: apple.pause-ruling-and-segment-503-codes source=clients/apple/Sources/PlaybackSurfaceModel.swift anchor="case playbackNotRequested = \"playback_not_requested\""
     func testOnlyBufferingIsRetiredByTheViewerNoLongerWantingPlayback() throws {
         let fixture = try playbackSurfaceContractFixture()
         let naming = fixture.classes
@@ -3820,6 +3845,7 @@ final class AppleClientTests: XCTestCase {
     /// `wantsPlayback` out by hand immediately before raising, so the claim
     /// that an owner stop could never retire a fault was simply false. It is
     /// true of the helper, and the helper is now the only one.
+    // client-fix: apple.one-progress-decision-and-one-stop-site source=clients/apple/Sources/PlayerController.swift anchor="nonisolated static func progressRender(for surface: PlaybackSurface) -> ProgressRender? {"
     func testTheOwnerStopsThePlayerInExactlyOnePlace() throws {
         let source = try playerControllerSource()
         XCTAssertFalse(
@@ -3994,6 +4020,7 @@ final class AppleClientTests: XCTestCase {
     /// `refused` is the class whose entire point is that the predecessor keeps
     /// playing while the change the viewer asked for did not. A sentence with
     /// no Try again is the outcome physical recipe (b) forbids.
+    // client-fix: apple.the-notice-strip-draws-the-faults-actions source=clients/apple/Sources/PlayerView.swift anchor="static func bannerMessage(for surface: PlaybackSurface) -> String? {"
     func testARefusedBannerOffersTheActionThatReIssuesTheChange() throws {
         let origin = ContinuousClock.now
         var model = PlaybackSurfaceModel()
@@ -4151,6 +4178,8 @@ final class AppleClientTests: XCTestCase {
     /// status in as evidence. That is a property of the ADAPTER, and the only
     /// way to hold it here is to pin the one call site, the way the
     /// black-frame stop is pinned.
+    // client-fix: apple.the-owners-stop-records-its-own-evidence source=clients/apple/Sources/PlayerController.swift anchor="present(.presenting(false, attached: attached))"
+    // client-fix: apple.player-targeted-concurrency source=clients/apple/Sources/PlayerController.swift anchor="func makePeriodicPlaybackObservation() -> @MainActor @Sendable () -> Void"
     func testOnlyTheEvidenceSamplerEverFeedsAPresentingEvent() throws {
         let source = try playerControllerSource()
         // Two sites, and the second is not an exception to the rule but the
@@ -4419,6 +4448,7 @@ final class AppleClientTests: XCTestCase {
     /// blocking class, raising it without a stop draws NOTHING: the reducer
     /// answers `blocking_without_stop` and the viewer gets a frozen picture
     /// with no banner and no prompt. Both halves are asserted.
+    // client-fix: apple.auth-refusal-beats-context-and-takes-the-stop source=clients/apple/Sources/PlayerController.swift anchor="raiseOwnerFault(source: \"auth_401_403\", error: error, title: title, detail: detail)"
     func testACredentialRefusalDuringAPendingChangeIsATerminalWithSignIn() throws {
         for status in [401, 403] {
             let outcome = try XCTUnwrap(PlayerController.refusalSurfaceOutcome(for: APIError.http(status)))
@@ -4556,6 +4586,8 @@ final class AppleClientTests: XCTestCase {
         XCTAssertFalse(banner.entersFailedRouting)
     }
 
+    // client-fix: apple.black-frame-ladder-stops-then-raises source=clients/apple/Sources/PlayerController.swift anchor="source: \"black_frame_ladder_spent\","
+    // client-fix: apple.m2-tests-name-the-stop-the-ladder-makes source=clients/apple/Sources/PlayerController.swift anchor="guard fallback != .none else {\n            stopForBlockingSurface()"
     func testTheBlackFrameLadderStopsThePlayerBeforeItRaises() throws {
         // The ladder needs a device that cannot decode the picture, so the call
         // site is pinned in the source: the pause and the raise are one site,
@@ -4737,6 +4769,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertNil(PlurxAPI.sessionExpiryMessage(status: 401, data: nil))
     }
 
+    // client-fix: apple.refusal-bodies-survive-the-throw source=clients/apple/Sources/PlurxAPI.swift anchor="static func check(_ resp: URLResponse, data: Data? = nil) throws"
     func testRefusalBodiesAreKeptWithoutDisturbingTheMatchersThatPredateThem() throws {
         let url = try XCTUnwrap(URL(string: "http://server.local/api/v1/files/1/hls"))
 
@@ -4828,6 +4861,7 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    // client-fix: apple.playback-info-compact-field-parity source=clients/apple/Sources/PlaybackInfoPanel.swift anchor="static let compactFields:"
     func testPlaybackInfoRowsMatchTheSharedFieldList() throws {
         let fixtureURL = try XCTUnwrap(
             Bundle(for: AppleClientTests.self).url(
@@ -4904,6 +4938,7 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.player-input-surrounds source=clients/apple/Sources/PlayerView.swift anchor="static func revealFocusTarget("
     func testRevealDoesNotRestoreFocusToAMarkerThatIsNoLongerOffered() {
         XCTAssertEqual(
             PlayerView.revealFocusTarget(remembered: .marker, markerOffered: true),
@@ -5049,6 +5084,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: clients.production-intent-generation-review-fixes source=clients/apple/Sources/PlayerController.swift anchor="func selectQuality(_ height: Int?)"
     func testQualityAudioAndSubtitleCommandsCreateANewPresentationDestinationSynchronously() {
         let controller = PlayerController()
 
@@ -5075,6 +5111,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.requested-and-attached-recipe source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct PlayerRecipeRevision"
     func testNewerSeekAndPauseRetainTheRequestedRecipeUntilItActuallyAttaches() throws {
         var recipe = PlayerRecipeRevision()
         recipe.didAttach(recipe.desired)
@@ -5106,6 +5143,7 @@ final class AppleClientTests: XCTestCase {
                        "transport restoration after an await must read the live desired state")
     }
 
+    // client-fix: apple.readiness-retry-fires-for-an-in-place-selection source=clients/apple/Sources/PlayerController.swift anchor="private func retryNativeSubtitleAfterReadiness() {"
     func testPresentationRecoveryAndSubtitleReadinessKeepTheirExactOwners() throws {
         let source = try playerControllerSource()
         let monitor = try XCTUnwrap(source.range(of: "private func beginSeekPresentationMonitor"))
@@ -5266,6 +5304,7 @@ final class AppleClientTests: XCTestCase {
                       "resumed 1 Hz samples still settle after a long paused interval")
     }
 
+    // client-fix: apple.composed-presentation-demand source=clients/apple/Sources/PlayerControllerSupport.swift anchor="mutating func observePresentationDemand("
     func testPresentationDeadlineCountsOnlyActiveDemandAndRejectsStaleGenerations() {
         var state = PlayerSeekState()
         let request = state.absolute(90_000, durationMs: 600_000)
@@ -5336,6 +5375,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(credits.isAutoSkipEligible)
     }
 
+    // client-fix: apple.seek-window-routing source=clients/apple/Sources/PlayerController.swift anchor="nonisolated static func seekRoute("
     func testSeekRoutePrefersTheNativeClockInsideTheAdvertisedWindow() {
         // Growing HLS session that began at film-time 60 s; the served
         // window currently spans item-local 0 s .. 90 s (film 60 s .. 150 s).
@@ -5452,6 +5492,7 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.seek-window-review-fixes source=clients/apple/Sources/PlayerController.swift anchor="Snapping applies only at the live edge"
     func testSeekRouteSeeksInsideALaterRangeInsteadOfSnappingToAnEarlierEdge() {
         // Discontiguous windows: the target sits squarely inside the second
         // range and must seek there natively — not snap to the first range's
@@ -5639,6 +5680,7 @@ final class AppleClientTests: XCTestCase {
     /// `.ended`; Play resumed the picture and "Paused — audio interrupted" stayed
     /// up for an hour. The viewer's press must end a hold iOS never ends.
     @MainActor
+    // client-fix: apple.system-hold-ends-without-ended source=clients/apple/Sources/PlayerController.swift anchor="if systemPaused, viewerOrigin { endSystemHoldForViewer(play: requested) }"
     func testViewerPlayEndsASystemHoldThatIOSNeverEnded() {
         let controller = PlayerController()
         controller.handleAudioSessionEvent(.interruption(.suspend))
@@ -5662,6 +5704,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.finite-interruption-without-resume-needs-one-play source=clients/apple/Sources/PlayerController.swift anchor="guard wasSystemPaused, wantsPlayback else { return }"
     func testFiniteInterruptionWithoutResumeNeedsExactlyOnePlay() {
         let controller = PlayerController()
         XCTAssertTrue(controller.wantsPlayback)
@@ -5714,6 +5757,7 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    // client-fix: clients.final-playback-regression-fixtures source=clients/apple/Sources/PlayerControllerSupport.swift anchor="private(set) var lastAdvanceAt: TimeInterval?"
     func testPresentationProgressAgeKeepsUnavailableDistinctFromZero() {
         var detector = PlaybackStallDetector()
         XCTAssertNil(detector.progressAgeMs(at: 100))
@@ -5874,6 +5918,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.playback-recovery-observation source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct PlaybackStallObservationState: Equatable"
     func testSubthresholdStallIsHeldForTheNextProgressReport() {
         var monitor = PlaybackRecoveryMonitor()
         let beganAt: TimeInterval = 4_000
@@ -5909,6 +5954,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.stall-clock-regime-flap source=clients/apple/Sources/PlayerControllerSupport.swift anchor="static func waitingMajority(waitingSamples: Int, stagnantChecks: Int)"
     func testRegimeFlappingCannotResetTheStallClock() {
         // The exact field failure this pins: AVPlayer alternates between
         // `.playing` and `.waitingToPlayAtSpecifiedRate` faster than a
@@ -5954,6 +6000,7 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    // client-fix: apple.delivery-watchdog-unstructured-recovery source=clients/apple/Sources/PlayerController.swift anchor="Task { await self.retrySameDeliveryAfterStall(event) }"
     func testDeliveryStarvationRequiresServerTruthAndConfirmation() {
         var detector = DeliveryStarvationDetector()
         // Wedge shape: film clock frozen at 40_000, nothing buffered.
@@ -6001,6 +6048,7 @@ final class AppleClientTests: XCTestCase {
     /// stops fetching for a long stretch while the producer parks at the
     /// 180 s ahead-window cap. Build 63 fired on that and killed a healthy
     /// 2160p session every ~2.4 minutes. The film clock is the discriminator.
+    // client-fix: apple.delivery-watchdog-healthy-buffer source=clients/apple/Sources/PlayerControllerSupport.swift anchor="static let runwayCeilingSeconds = 10.0"
     func testDeliveryStarvationNeverFiresOnAHealthyBufferedPlayer() {
         var detector = DeliveryStarvationDetector()
 
@@ -6229,6 +6277,7 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    // client-fix: apple.ttff-position-rebase source=clients/apple/Sources/PlayerControllerSupport.swift anchor="mutating func rebasePosition(at positionMs: Int)"
     func testAppleTTFFRebasesGrowingCopyOriginWithoutRestartingClock() {
         var measurement = ApplePlaybackTTFFState()
         measurement.opened(at: 90_000, observedAt: 10)
@@ -6291,6 +6340,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     #if DEBUG
+    // client-fix: apple.physical-launch-large-explicit-ids source=clients/apple/Sources/PlurxApp.swift anchor="return Int(arguments[index + 1]) ?? 0"
     func testPhysicalAcceptanceLaunchPreservesLargeExplicitIDs() throws {
         let suite = "tv.plurx.acceptance-tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -6332,6 +6382,7 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    // client-fix: apple.physical-acceptance-proxy-origin source=clients/apple/Sources/AppModel.swift anchor="let acceptance = testAcceptanceLaunch ?? PlaybackAcceptanceLaunch.current()"
     func testPhysicalDeviceAcceptanceLaunchReadsOnlyExplicitDebugDefaults() throws {
         let suite = "tv.plurx.acceptance-tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -6593,6 +6644,9 @@ final class AppleClientTests: XCTestCase {
 
     #if os(tvOS)
     @MainActor
+    // client-fix: apple.tvos-unnamed-auto-copy-preparation source=clients/apple/Sources/PlayerController.swift anchor="intentQuality = autoControlQualitySelection(desired: candidate,"
+    // client-fix: apple.tvos-shared-native-startup-selection source=clients/apple/Sources/PlayerController.swift anchor="private static func nativeSessionRequest("
+    // client-fix: apple.tvos-selected-detail-startup-preparation source=clients/apple/Sources/DetailView.swift anchor="private func tvStartupPreparation("
     func testUnnamedNativeAutoCanPrepareTheAuthoritativeCopyRecipe() throws {
         var negotiation = Decision(fileId: 42, method: "remux", playUrl: "/files/42/hls/sessions")
         negotiation.displayAwareAutoProtocol = "route-v1"
@@ -6610,6 +6664,8 @@ final class AppleClientTests: XCTestCase {
     }
     #endif
 
+    // client-fix: apple.tvos-startup-decision-file-route source=clients/apple/Sources/PlaybackFileContext.swift anchor="resource == \"hls/startup-decision\""
+    // client-fix: apple.tvos-local-startup-preparation-file-route source=clients/apple/Sources/PlaybackFileContext.swift anchor="resource == \"hls/prepare-startup\" && query.isEmpty"
     func testStartupPreparationIsAClosedLocalFileResource() throws {
         let local = try PlaybackFileContext.local(42)
         XCTAssertEqual(try local.apiPath("hls/prepare-startup"), "files/42/hls/prepare-startup")
@@ -6622,6 +6678,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertThrowsError(try session.path("hls/startup-decision"))
     }
 
+    // client-fix: apple.tvos-initial-vod-position source=clients/apple/Sources/PlayerController.swift anchor="nonisolated static func initialItemSeekLanded("
     func testNativeStartupSeekRequiresTheRequestedItemClock() {
         XCTAssertTrue(PlayerController.initialItemSeekLanded(.finished(true), positionMs: 6_174, targetMs: 6_200))
         XCTAssertFalse(PlayerController.initialItemSeekLanded(.finished(true), positionMs: 5_172, targetMs: 6_200))
@@ -6630,6 +6687,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertFalse(PlayerController.initialItemSeekLanded(.cancelled, positionMs: 6_200, targetMs: 6_200))
     }
 
+    // client-fix: apple.copy-hls-resume-position source=clients/apple/Sources/PlayerController.swift anchor="nonisolated static func sessionAttachSeekMs("
     func testLiveCopyRecoverySeeksPastThePrecedingKeyframe() {
         XCTAssertEqual(
             PlayerController.sessionAttachSeekMs(
@@ -8263,6 +8321,7 @@ final class AppleClientTests: XCTestCase {
     /// at 1e13 and `PlaybackControlSnapshot.isValid` rejects the *whole
     /// snapshot*, so an over-cap rate stops the reporter sending anything and
     /// the session's control plane goes quiet until its lease expires.
+    // client-fix: apple.observed-download-clamp source=clients/apple/Sources/PlayerController.swift anchor="nonisolated static func observedDownloadBps(fromObservedBitrate observed: Double) -> Int64?"
     func testObservedDownloadBpsIsClampedRatherThanTrapping() {
         let ceiling: Int64 = 10_000_000_000_000
         XCTAssertEqual(
@@ -8326,6 +8385,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(SettingsStore(defaults: defaults).preparedHandoffEnabled)
     }
 
+    // client-fix: apple.hevc-sample-entry-capability source=clients/apple/Sources/Caps.swift anchor="progressiveHevcSampleEntries: hevc ? [\"hvc1\"] : nil"
     func testAppleCapsDocumentCoversTheProbeMatrixWithoutInventingAHeight() throws {
         for hevc in [false, true] {
             for displayHDR in [false, true] {
@@ -8388,6 +8448,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertNil(noHEVCJSON["progressive_hevc_sample_entries"])
     }
 
+    // client-fix: apple.audio-route-sink-claim source=clients/apple/Sources/Caps.swift anchor="static func audioSinks(route: AudioRouteFacts) -> [AudioSinkClaim]"
     func testAudioSinkClaimFollowsTheRouteAndPassesThroughOnlyToAMultichannelReceiver() throws {
         let receiver = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, hdmi: true))
         let byCodec = Dictionary(uniqueKeysWithValues: receiver.map { ($0.codec, $0) })
@@ -8555,6 +8616,7 @@ final class AppleClientTests: XCTestCase {
         }
     }
 
+    // client-fix: native.apple-session-recipe-hdr10 source=clients/apple/Sources/PlayerController.swift anchor="nonisolated static func sessionHDR10Request("
     func testManualQualityTranscodePreservesDirectOrRemuxHDR10Decision() {
         // A selected height makes either original decision a non-copy create;
         // `/decision` is not repeated before this session request.
@@ -8582,6 +8644,7 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.pip-unavailable-paths-reachable source=clients/apple/Sources/PlayerView.swift anchor=".disabled(!controlState.isButtonEnabled)"
     func testPictureInPictureUnavailablePathsStayReachable() {
         let waiting = PictureInPictureController.controlState(
             isSupported: true,
@@ -8613,6 +8676,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.pip-unavailable-notice-lifetime source=clients/apple/Sources/PlayerSurface.swift anchor="showUnavailableMessage(state.messageOnTap)"
     func testPictureInPictureUnavailableMessageExpiresWithoutClearingARealFailure() async {
         let pictureInPicture = PictureInPictureController()
 
@@ -8638,6 +8702,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(pictureInPicture.errorMessage, "AVKit failed to start PiP")
     }
 
+    // client-fix: apple.pgs-overlay-requires-concrete-track source=clients/apple/Sources/PlayerController.swift anchor="nonisolated static func isPGSOverlayActive("
     func testPGSOverlayRequiresConcreteMatchingTrack() {
         XCTAssertFalse(PlayerController.isPGSOverlayActive(
             overlayTrackIndex: nil,
@@ -8657,6 +8722,7 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    // client-fix: apple.pgs-overlay-pip-gating source=clients/apple/Sources/PlayerSurface.swift anchor="shouldAllowPictureInPicture"
     func testPGSOverlayDisablesManualAndAutomaticPictureInPicture() {
         XCTAssertTrue(PlayerSurface.shouldAllowPictureInPicture(
             isTearingDown: false,
@@ -8672,6 +8738,7 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    // client-fix: apple.pgs-overlay-menu-diagnostic source=clients/apple/Sources/PlayerView.swift anchor="static func subtitleLabel(_ track: SubtitleTrack) -> String"
     func testPGSOverlayMenuDistinguishesOverlayFromBurnIn() {
         let overlay = SubtitleTrack(
             index: 0,
@@ -8738,6 +8805,8 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(context.overview, "A precise description.")
     }
 
+    // client-fix: apple.active-tone-mapping-pill source=clients/apple/Sources/PlayerView.swift anchor="static func toneMappingActive(" supplements=web.tone-mapping-pill-current-processing-evidence
+    // client-fix: apple.tone-mapping-pill-active-processing-evidence source=clients/apple/Sources/PlayerView.swift anchor="static func toneMappingActive(" supplements=web.tone-mapping-pill-current-processing-evidence
     func testToneMappingPillRequiresActiveProcessingEvidence() {
         let generation = "11111111-1111-4111-8111-111111111111"
         let report = EffectiveProcessingReport(generation: generation, hdr10Enhanced: true,
@@ -9022,6 +9091,8 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    // client-fix: dv-refit.apple-error-metric-explanation source=clients/apple/Sources/PlaybackInfoPanel.swift anchor="case \"dv_refit\": return \"Held-out squared code error removed"
+    // client-fix: dv-refit.apple-generation-report source=clients/apple/Sources/Models.swift anchor="struct DolbyVisionRefitPlaybackReport: Codable" supplements=dv-refit.web-generation-report
     func testRefitPlaybackReportKeepsFittedGainAndIdentityReasonDistinct() throws {
         XCTAssertEqual(playbackInfoExplanation("dv_refit"),
             "Held-out squared code error removed by the served mapping, relative to identity curves. A display may ignore this mapping.")
@@ -9036,6 +9107,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(DolbyVisionRefitPlaybackReport(state: "fitted", gain: .infinity, reason: nil).label, "fitted")
     }
 
+    // client-fix: clients.tone-map-peak-provenance-label source=clients/apple/Sources/PlayerView.swift anchor="static func toneMapPeakSummary(_ status: PlaybackSessionStatus?) -> String? {"
     func testToneMapPeakSummaryKeepsPolicyDistinctFromSourceTruth() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -9270,6 +9342,7 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.live-recovery-session-presentation source=clients/apple/Sources/PlurxAPI.swift anchor="static func acceptHlsSessionPresentation(_ started: HlsStart) -> HlsStart"
     func testLiveRecoveryPresentationIsAPlayableHlsSession() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -9361,6 +9434,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(sdrBadges.last?.mark, "MP4")
     }
 
+    // client-fix: apple.episode-media-season-card-review-fix source=clients/apple/Sources/Components.swift anchor="func posterCardEpisodeSummaryBadges("
     func testSeasonEpisodeSummaryKeepsResolutionAndRichHDRCompact() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -9609,6 +9683,7 @@ final class AppleClientTests: XCTestCase {
         ), .findNext)
     }
 
+    // client-fix: apple.early-end-playback-loop source=clients/apple/Sources/PlayerController.swift anchor="nonisolated static func endAction("
     func testEarlyEndGetsOneReopenButCannotLoopAtTheSamePosition() {
         XCTAssertEqual(PlayerController.endAction(
             knownDurationMs: 0,
@@ -10134,6 +10209,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.marker-button-label source=clients/apple/Sources/PlayerView.swift anchor="struct PlayerMarkerButtonLabel: View"
     func testSkipMarkerRowUsesProductionContentAtEveryTouchWidthAndTextSize() {
         let horizontalPadding: CGFloat = 20
         let sizeCategories: [ContentSizeCategory] = [
@@ -10326,6 +10402,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     #if os(iOS)
+    // client-fix: apple.offline-launch-navigation source=clients/apple/Sources/HomeView.swift anchor="static let offlineLaunchTab: HomeTab = .downloads"
     func testIOSExposesDownloadsAndUsesConservativeDefaults() {
         XCTAssertEqual(
             HomeLayoutPolicy.topLevelTabs,
@@ -10506,6 +10583,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(DetailView.resumeFraction(positionMs: 200, durationMs: 100), 1)
     }
 
+    // client-fix: clients.original-native-home source=clients/apple/Sources/HomeView.swift anchor="usesFeaturedHero ? Array(items.dropFirst()) : items"
     func testPhoneHomeUsesOneCompactContinueFeature() {
         let first = Item(id: 1, kind: "movie", title: "First")
         let second = Item(id: 2, kind: "movie", title: "Second")
@@ -10520,6 +10598,8 @@ final class AppleClientTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.home-hero-foreground-clipping source=clients/apple/Sources/HomeView.swift anchor="struct IOSHomeHeroArtworkLayout: ViewModifier"
+    // client-fix: apple.home-hero-edge-clipping source=clients/apple/Sources/HomeView.swift anchor="struct IOSHomeHeroCardLayout: ViewModifier"
     func testPhoneHomeHeroKeepsEqualInsetsOnBothEdges() {
         let backdrop = UIGraphicsImageRenderer(
             size: CGSize(width: 160, height: 90)
@@ -10635,6 +10715,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertLessThanOrEqual(DetailBreadcrumbMetrics.focusStrokeWidth, 1)
     }
 
+    // client-fix: apple.episode-card-region-actions source=clients/apple/Sources/Components.swift anchor="func episodeCardAction("
     func testEpisodeCardRegionsKeepPlayAndDetailActionsSeparate() {
         XCTAssertEqual(DetailView.seriesChildStyle(for: "show"), .poster)
         XCTAssertEqual(DetailView.seriesChildStyle(for: "season"), .episode)
@@ -10715,6 +10796,7 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.tv-series-child-shelf-focus source=clients/apple/Sources/Components.swift anchor="struct TVNavigationFocusSection<Content: View>: View"
     func testTVSeriesAndSeasonShelvesAcceptDirectionalFocusFromTheirHeaders() {
         let systemSectionType = String(
             reflecting: type(of: TVNavigationFocusSection(content: EmptyView()).body)
@@ -10749,6 +10831,7 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.cinematic-tvos-item-detail source=clients/apple/Sources/DetailView.swift anchor="static func presentation(kind: String, compact: Bool) -> Presentation"
     func testTVPlayableDetailUsesOneCinematicViewportAndUsefulMetadata() throws {
         XCTAssertEqual(DetailView.presentation(kind: "movie", compact: false), .tvPlayable)
         XCTAssertEqual(DetailView.presentation(kind: "episode", compact: false), .tvPlayable)
@@ -10908,6 +10991,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(PlayerView.tvShortValue("A very long commentary track title").count, 12)
     }
 
+    // client-fix: apple.tv-playback-info-presentation source=clients/apple/Sources/PlayerView.swift anchor="enum TVPlaybackInfoPresentation"
     func testTVPlaybackInfoFitsTheSafeCanvasAtCompactTenFootScale() {
         XCTAssertLessThanOrEqual(
             TVPlaybackInfoPresentation.panelMaxWidth,
@@ -11269,6 +11353,7 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.artwork-cache-generation source=clients/apple/Sources/AuthImage.swift anchor="func currentGeneration() -> UInt64"
     func testArtworkDiskCacheRejectsAnInflightStoreAfterClear() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("plurx-artwork-generation-tests-\(UUID().uuidString)", isDirectory: true)
@@ -11397,6 +11482,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(DetailView.playbackFile(in: detail, positionMs: 120_000)?.id, 441)
     }
 
+    // client-fix: clients.audiobook-timeline-review-fixes source=clients/apple/Sources/DetailView.swift anchor="enum AudiobookTimeline"
     func testAudiobookTimelineRoundTripsProgressAndAdvancesPastMissingParts() throws {
         let fixtureURL = try XCTUnwrap(
             Bundle(for: AppleClientTests.self).url(
@@ -11678,6 +11764,7 @@ final class AppleClientTests: XCTestCase {
     /// loading. Before B3 the tick saw a position outside the *published*
     /// window and cancelled and restarted that load every second.
     @MainActor
+    // client-fix: apple.pgs-overlay-tick-keeps-a-covering-load source=clients/apple/Sources/PlayerController.swift anchor="loadingRange: pgsOverlayLoadingRange,"
     func testPGSOverlayTickDoesNotCancelCoveringLoad() async {
         let fake = PGSOverlayFakeFetch(manifest: pgsOverlayControllerManifest())
         let controller = pgsOverlayController(fake)
@@ -11712,6 +11799,7 @@ final class AppleClientTests: XCTestCase {
     /// the first track was a refresh the stale range said was covered, and
     /// nothing loaded.
     @MainActor
+    // client-fix: apple.pgs-overlay-load-range-is-given-back source=clients/apple/Sources/PlayerController.swift anchor="defer { self?.finishPGSOverlayLoad(loadGeneration) }"
     func testPGSOverlayReselectionAfterAnAbandonedLoadLoadsAgain() async {
         let fake = PGSOverlayFakeFetch(manifest: pgsOverlayControllerManifest())
         let controller = pgsOverlayController(fake)
@@ -12855,6 +12943,7 @@ final class ServerLabelTests: XCTestCase {
         XCTAssertEqual(serverSettingsLabel(name: node.displayName, hostname: node.hostname), "plurx")
     }
 
+    // client-fix: apple.settings-server-label-names-the-node source=clients/apple/Sources/AppModel.swift anchor="serverName = node.displayName ?? info.name" supplements=android.settings-server-label-names-the-node
     func testAChosenNameKeepsTheAnsweringNodeVisible() {
         XCTAssertEqual(serverSettingsLabel(name: "Living Room", hostname: "lab6"), "Living Room · lab6")
         XCTAssertEqual(serverSettingsLabel(name: nil, hostname: "lab6"), "lab6")

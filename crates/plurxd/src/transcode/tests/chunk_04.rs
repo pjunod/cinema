@@ -583,6 +583,7 @@
     /// its own capabilities), and only then does a copy hand a dual-layer
     /// source over intact instead of narrowing it to the HDR10 base.
     #[test]
+    // client-fix: claude.plurxd-dual-layer-as-copied source=crates/plurxd/src/transcode/hls_codecs.rs anchor="|| options.dual_layer_as_copied);"
     fn a_copy_hands_dual_layer_over_intact_only_when_the_plan_says_the_client_named_it() {
         let asked = CopySessionOptions {
             transcode_audio: false,

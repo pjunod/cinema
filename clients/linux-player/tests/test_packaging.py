@@ -50,6 +50,7 @@ class Packaging(unittest.TestCase):
             control = handle.read()
         self.assertIn("zenity", control)
 
+    # client-fix: claude.linux-player-package-removes-launcher-bytecode source=clients/linux-player/debian/rules anchor="override_dh_python3:"
     def test_private_launcher_bytecode_is_owned_by_dh_python3(self):
         # A root run of the launcher writes __pycache__ under the private
         # directory (the -I shebang ignores PYTHONDONTWRITEBYTECODE); only
@@ -70,6 +71,7 @@ class Packaging(unittest.TestCase):
 
 class BinarySelection(unittest.TestCase):
     @mock.patch.dict(os.environ, {}, clear=True)
+    # client-fix: linux-player.system-mpv-default source=clients/linux-player/plurx_player/mpv.py anchor="DEFAULT_BINARY = \"/usr/bin/mpv\""
     def test_system_mpv_wins_even_when_legacy_bundle_is_executable(self):
         with mock.patch.object(mpv.os, "access", return_value=True) as access, \
                 mock.patch.object(mpv.shutil, "which") as which:
@@ -107,6 +109,7 @@ class RendererCapability(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], ["/chosen/mpv", "--no-config", "--version"])
         self.assertEqual(run.call_args.kwargs["timeout"], 3)
 
+    # client-fix: linux-player.system-mpv-native-capability source=clients/linux-player/plurx_player/mpv.py anchor="def native_dovi_capable(binary):" supplements=linux-player.system-mpv-default
     def test_version_names_partial_markers_and_failed_probes_are_not_capabilities(self):
         for output in ("mpv 0.42+rogdv5.1\nList of enabled features: lua vulkan\n",
                        "mpv native-dovi-api-1\nList of enabled features: lua\n",
@@ -163,6 +166,8 @@ class PrivateBuild(unittest.TestCase):
         self.assertEqual(len(rows), 1, rows)
         self.assertRegex(rows[0][1], r"^[0-9]{8}T[0-9]{6}Z$")
 
+    # client-fix: claude.linux-player-snapshot-apt-cache source=clients/linux-player/packaging/apt-snapshot.sh anchor="marker=/apt-cache/lists/.plurx-snapshot-$ts"
+    # client-fix: claude.linux-player-apt-cache-review source=clients/linux-player/packaging/apt-snapshot.sh anchor="apt-get -q -o APT::Update::Error-Mode=any update"
     def test_every_container_shares_the_snapshot_apt_cache(self):
         # A 503 from snapshot.ubuntu.com used to fail every build: each of
         # the three containers fetched the same immutable indexes and
@@ -182,6 +187,7 @@ class PrivateBuild(unittest.TestCase):
         self.assertLess(snapshot.index('if [ -f "$marker" ]'), snapshot.index("apt-get -q -o APT::Update::Error-Mode=any"))
         self.assertIn('flock -n 9', build)
 
+    # client-fix: linux-player.changelog-mail-host-lintian source=clients/linux-player/debian/changelog anchor="<codex-agent@plurx.invalid>"
     def test_every_changelog_trailer_names_a_mail_host_lintian_accepts(self):
         # lintian's bogus-mail-host-in-debian-changelog is an error, and the
         # package verification runs lintian before its install checks: a
@@ -192,6 +198,7 @@ class PrivateBuild(unittest.TestCase):
             host = address.rpartition("@")[2]
             self.assertIn(".", host, f"{name} <{address}>")
 
+    # client-fix: linux-player.changelog-date-reproducible-build source=clients/linux-player/debian/changelog anchor="Sat, 21 Nov 2026 22:41:14 -0500"
     def test_no_changelog_entry_is_dated_in_the_future(self):
         # dpkg-buildpackage takes SOURCE_DATE_EPOCH from the newest entry and
         # only clamps file times later than it: a future date leaves every
@@ -225,6 +232,7 @@ class PrivateBuild(unittest.TestCase):
             listed = [entry for entry in listed if entry]
             self.assertEqual(sorted(listed), sorted(e for e in entries if e.endswith(".patch")), name)
 
+    # client-fix: claude.linux-player-packaging-review source=clients/linux-player/packaging/apply-series.sh anchor="echo \"apply-series: $dir/series and the directory disagree\" >&2"
     def test_verification_never_lets_a_failed_check_fall_through_to_pass(self):
         # Under set -e, `cmd && pass` lets a failing cmd fall through; every
         # check is `cmd || fail ...` then `pass ...`.
@@ -234,6 +242,7 @@ class PrivateBuild(unittest.TestCase):
             self.assertNotRegex(line, r"&&\s*pass\b", f"verify-in-container.sh:{number}")
             self.assertNotRegex(line, r"\|\|\s*true\b", f"verify-in-container.sh:{number}")
 
+    # client-fix: linux-player.system-mpv-frontend-package source=clients/linux-player/debian/control anchor="Depends: ${misc:Depends}, ${python3:Depends}, mpv, python3 (>= 3.10), zenity" supplements=linux-player.system-mpv-default
     def test_package_ships_only_the_frontend_and_depends_on_system_mpv(self):
         control = read("debian/control")
         depends = re.search(r"^Depends: (.*)$", control, re.M).group(1).split(", ")
@@ -263,6 +272,7 @@ class PrivateBuild(unittest.TestCase):
         self.assertIn("require the native-dovi-api-1 compiled capability", control)
         self.assertIn("Recommends: desktop-file-utils, mesa-vulkan-drivers | vulkan-icd", control)
 
+    # client-fix: claude.linux-player-libplacebo-renamed-and-hidden source=clients/linux-player/packaging/build-private.sh anchor="objcopy --redefine-syms=\"$out/libplacebo.rename\" \"$archive\""
     def test_libplacebo_is_linked_in_renamed_and_hidden(self):
         # The system FFmpeg's libavfilter loads the system libplacebo into
         # mpv's process; libplacebo's symbols are unversioned, so the private
@@ -335,6 +345,7 @@ class ClosedFormMapping(unittest.TestCase):
                 self.assertIn(LIBDOVI_HEADER_SHA256, handle.read())
         self.assertNotIn("libdovi", read("debian/control"))
 
+    # client-fix: claude.dv-dm-cm29-lattice-once-per-frame source=tools/dv_processing/dv_dm.h anchor="static const char dv_dm_body_lattice[]" supplements=claude.linux-player-libplacebo-renamed-and-hidden
     def test_cm29_evaluates_its_lattice_once_per_frame(self):
         # One 4K CM v2.9 frame cost 34 ms on an Intel Arc iGPU when the final
         # pass evaluated eight lattice vertices per pixel inside a shader that
@@ -371,6 +382,7 @@ def diff(old, new):
 class WaylandColourSurface(unittest.TestCase):
     """mpv, not the Vulkan driver, owns the window's colour description."""
 
+    # client-fix: claude.linux-player-wayland-swapchain-pass-through source=clients/linux-player/packaging/patches/mpv/series anchor="0004-vulkan-context-start-Wayland-swapchains-pass-through.patch"
     def test_the_first_wayland_swapchain_is_pass_through(self):
         # NVIDIA's WSI keeps the colour surface it made for an sRGB swapchain
         # after that swapchain is gone, and mpv's own request then ends the
@@ -389,6 +401,7 @@ class WaylandColourSurface(unittest.TestCase):
 class EnhancementLayerOverHls(unittest.TestCase):
     """Profile 7's enhancement layer is split from streams demux_lavf reads."""
 
+    # client-fix: claude.linux-player-fel-over-hls source=clients/linux-player/packaging/patches/mpv/0002-demux-dovi_split-split-the-enhancement-layer-without.patch anchor="+    if ((!x || size <= 0) && c->lav_codecpar) {"
     def test_the_split_reads_the_hvcc_that_demux_lavf_keeps(self):
         # Every plurx stream comes through demux_lavf (HLS), which leaves the
         # hvcC in lav_codecpar. Read from extradata alone, the length-prefixed
@@ -404,6 +417,7 @@ class EnhancementLayerOverHls(unittest.TestCase):
 class WaylandDisplayErrorSpin(unittest.TestCase):
     """A dead Wayland display ends the VO thread's loop instead of spinning it (patch 0009)."""
 
+    # client-fix: claude.linux-player-wayland-display-error-spin source=clients/linux-player/packaging/patches/mpv/0009-wayland-stop-dispatching-after-a-fatal-display-error.patch anchor="+static bool wayland_display_failed(struct vo_wayland_state *wl, int ret)"
     def test_a_fatal_display_error_closes_the_window_instead_of_spinning(self):
         series = read("packaging/patches/mpv/series")
         patch = "0009-wayland-stop-dispatching-after-a-fatal-display-error.patch"
@@ -428,6 +442,7 @@ class WaylandDisplayErrorSpin(unittest.TestCase):
 class FilmTimelineOsc(unittest.TestCase):
     """mpv's OSC draws the whole film for a live session (patch 0005)."""
 
+    # client-fix: claude.mpv-osc-film-timeline source=clients/linux-player/packaging/patches/mpv/0005-osc-draw-a-film-timeline-the-application-provides.patch anchor="+-- A film timeline the embedding application sets in user-data/osc/film as" supplements=claude.linux-player-film-timeline
     def test_the_osc_reads_the_film_timeline_and_hands_back_outside_seeks(self):
         series = read("packaging/patches/mpv/series")
         patch = "0005-osc-draw-a-film-timeline-the-application-provides.patch"

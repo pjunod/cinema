@@ -130,6 +130,7 @@ class PlaybackSurfaceOwnerTest {
     }
 
     @Test
+    // client-fix: android.terminal-verdict-stops-and-says-so source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="surfaceOwner.stoppedAfterControlVerdict("
     fun theControlPlaneTerminalVerdictStopsBeforeItRaises() {
         // R2: D1 keeps the verdict from tearing down — the caller still returns
         // true, so no reopen starts and no budget is spent — but the owner has
@@ -242,6 +243,7 @@ class PlaybackSurfaceOwnerTest {
     }
 
     @Test
+    // client-fix: android.a-state-flag-is-not-presentation-evidence source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="surfaceOwner.inert(\"isPlayingChanged\")"
     fun anIsPlayingChangedAloneIsNotADisagreement() {
         attached()
         owner.stoppedAfterPlaybackError(
@@ -472,6 +474,7 @@ class PlaybackSurfaceOwnerTest {
     }
 
     @Test
+    // client-fix: android.a-seek-and-a-failover-draw-something source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackSurfaceOwner.kt anchor="internal fun mediaWaitSource(waiting: Boolean, establishedPlayback: Boolean): String? = when {"
     fun aSeekWindowIsTheClientPreparingRow() {
         // `executeSeek` bypasses `restartAt` on purpose, and all four of its
         // transports — direct, remux, cached-VOD and the reopen — call

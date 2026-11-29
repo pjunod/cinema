@@ -8,6 +8,7 @@ import java.nio.file.Files
 import java.util.zip.CRC32
 
 class DiagnosticCaptureTest {
+    // client-fix: diagnostics.android-capture source=clients/android/app/src/main/java/tv/plurx/app/diagnostics/DiagnosticRecorder.kt anchor="internal class DiagnosticRecorder"
     @Test fun boundedRecorderRetainsTerminalAndExactCountersWithoutSecrets() {
         val recorder=DiagnosticRecorder(monotonic={ 0 })
         recorder.record("playback","terminal",mapOf("state" to JsonPrimitive("failed"),"failure" to JsonPrimitive("decode"),"url" to JsonPrimitive("CANARY_TOKEN")))

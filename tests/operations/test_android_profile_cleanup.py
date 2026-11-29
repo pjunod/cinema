@@ -7,6 +7,7 @@ SOURCE = ROOT / "clients/android/baselineprofile/src/main/java/tv/plurx/profile/
 
 
 class AndroidReleaseProfileCleanupCase(unittest.TestCase):
+    # client-fix: android.profile-owned-playback-cleanup source=clients/android/baselineprofile/src/main/java/tv/plurx/profile/ReleaseJourney.kt anchor="fun closeOwnedPlayback() {"
     def test_cleanup_confirms_owned_player_exit_and_exact_detail_before_home(self):
         source = SOURCE.read_text()
         cleanup = source.split("fun closeOwnedPlayback() {", 1)[1].split("private fun isOwnedDetail", 1)[0]
@@ -25,6 +26,7 @@ class AndroidReleaseProfileCleanupCase(unittest.TestCase):
         self.assertNotIn("killProcess", cleanup)
         self.assertNotIn("executeShellCommand", cleanup)
 
+    # client-fix: android.profile-owned-detail-boundary source=clients/android/baselineprofile/src/main/java/tv/plurx/profile/ReleaseJourney.kt anchor="private fun isOwnedDetail(): Boolean =" supplements=android.profile-owned-playback-cleanup
     def test_owned_fixture_and_pending_player_markers_fence_navigation(self):
         source = SOURCE.read_text()
         self.assertIn('By.pkg(PACKAGE).res(java.util.regex.Pattern.compile("plurx-first-frame-(pending|[0-9]+)"))', source)

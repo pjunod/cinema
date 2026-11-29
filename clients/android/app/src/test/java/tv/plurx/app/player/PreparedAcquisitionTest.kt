@@ -4,6 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PreparedAcquisitionTest {
+    // client-fix: android.prepared-verified-acquisition-entry source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="private fun resolvePreparedAcquisition(successor: ExoPlayer, action: ControlAction)"
     @Test fun zeroOriginUsesNativeVerifiedEntryRatherThanExplicitUncachedPredecessor() {
         // Reproduced resume: explicit 1410.332s requested segment704, while
         // the verified server START/default entry was705 at1411.410s.

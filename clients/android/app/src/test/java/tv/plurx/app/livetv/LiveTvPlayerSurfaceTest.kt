@@ -20,6 +20,7 @@ class LiveTvPlayerSurfaceTest {
     ).firstOrNull(File::isFile)?.readText() ?: error("LiveTvScreen.kt source not found")
 
     @Test
+    // client-fix: android.live-tv-surface-relayout-on-host-resize source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt anchor="onRelease = { view -> view.player = null }"
     fun everyHostBoxBuildsItsOwnPlayerView() {
         val screen = screenSource()
         assertFalse(

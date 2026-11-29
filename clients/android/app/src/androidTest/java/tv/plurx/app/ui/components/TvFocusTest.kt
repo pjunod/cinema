@@ -47,6 +47,7 @@ class TvFocusTest {
     }
 
     @Test
+    // client-fix: android.home-focus-after-acquisition source=clients/android/app/src/main/java/tv/plurx/app/ui/components/TvFocus.kt anchor="if (acquired) notifyFocused?.invoke()"
     fun initialFocusCanDisableItselfOnlyAfterTheTargetAcceptsFocus() {
         val claimed = mutableStateOf(false)
         compose.setContent {

@@ -18,6 +18,7 @@ import tv.plurx.app.data.SettingsStore
 @RunWith(AndroidJUnit4::class)
 class SavedSessionResumeTest {
     @Test
+    // client-fix: android.saved-session-unreachable-resume source=clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt anchor="A persisted bearer is enough to restore the app shell."
     fun savedSessionPaintsHomeBeforeAnUnreachableServerFinishesValidation() = runBlocking {
         val application = ApplicationProvider.getApplicationContext<Application>()
         val settings = SettingsStore(application)

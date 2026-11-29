@@ -13,6 +13,7 @@ import tv.plurx.app.data.PlaybackQuality
 
 class PlaybackTargetDeadlineTest {
     @Test
+    // client-fix: android.composed-destination-and-playback-demand source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="private fun sampleTargetPresentationDeadline()"
     fun advancingWrongTimelineCannotHideADestinationTimeoutAndOnlyOneRecoveryIsAllowed() {
         val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
         val pending = intent.beginSeek(90_000, 10_000)

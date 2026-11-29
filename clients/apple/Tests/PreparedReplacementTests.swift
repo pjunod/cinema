@@ -3,6 +3,7 @@ import XCTest
 @testable import plurx
 
 final class PreparedAcquisitionURLTests: XCTestCase {
+    // client-fix: apple.prepared-acquisition-query-preservation source=clients/apple/Sources/PreparedReplacement.swift anchor="func preparedAcquisitionURL("
     func testPreparedAcquisitionPinsCapturedPositionAndPreservesMediaQueries() throws {
         let original = try XCTUnwrap(URL(string:
             "https://example.invalid/media/master.m3u8?native=1&subtitle=en%2Fforced&token=a%2Bb%3D&empty=#track"))
@@ -12,6 +13,7 @@ final class PreparedAcquisitionURLTests: XCTestCase {
         XCTAssertEqual(original.query, "native=1&subtitle=en%2Fforced&token=a%2Bb%3D&empty=")
     }
 
+    // client-fix: apple.prepared-acquisition-fixed-target source=clients/apple/Sources/PreparedReplacement.swift anchor="fields.append(" supplements=apple.prepared-acquisition-query-preservation
     func testPreparedAcquisitionReplacesStaleHintsAndClampsOnlyNegativePosition() throws {
         let original = try XCTUnwrap(URL(string:
             "https://example.invalid/master.m3u8?acquisition_start_ms=12&native=1&%61cquisition_start_ms=99"))
@@ -35,6 +37,7 @@ final class PreparedAcquisitionAnchorTests: XCTestCase {
             overlapRemainingMs: overlap, durationMs: duration)
     }
 
+    // client-fix: apple.pressure-acquisition-observed-intent source=clients/apple/Sources/PreparedReplacement.swift anchor="struct PreparedAcquisitionAnchors: Equatable"
     func testAcquisitionPreservesObservedIntentAndBoundsRateScaledLead() {
         let normal = anchors()
         XCTAssertEqual(normal.observedIntentFilmMs, 618_000)
@@ -47,6 +50,7 @@ final class PreparedAcquisitionAnchorTests: XCTestCase {
         XCTAssertEqual(anchors(runway: 31.999, rate: 2).acquisitionFilmMs, 618_000)
     }
 
+    // client-fix: apple.pressure-acquisition-fact-refusal source=clients/apple/Sources/PreparedReplacement.swift anchor="struct PreparedAcquisitionAnchors: Equatable" supplements=apple.pressure-acquisition-observed-intent
     func testAcquisitionPreservesIdentityForUnprotectedIntentAndInvalidFacts() {
         XCTAssertEqual(anchors(advance: false).acquisitionFilmMs, 618_000,
             "manual, paused, seeking and voluntary requests retain their observed anchor")
@@ -61,6 +65,7 @@ final class PreparedAcquisitionAnchorTests: XCTestCase {
         XCTAssertEqual(anchors(Int.max, duration: Int.max).acquisitionFilmMs, Int.max)
     }
 
+    // client-fix: apple.pressure-acquisition-tail-bounds source=clients/apple/Sources/PreparedReplacement.swift anchor="struct PreparedAcquisitionAnchors: Equatable" supplements=apple.pressure-acquisition-observed-intent
     func testAcquisitionCapsBeforeEOFWithRunwayAndMinimumWallLead() {
         XCTAssertEqual(anchors(895_000).acquisitionFilmMs, 898_000)
         XCTAssertEqual(anchors(897_500).acquisitionFilmMs, 897_500)
@@ -70,6 +75,9 @@ final class PreparedAcquisitionAnchorTests: XCTestCase {
 }
 
 final class PreparedFailureDiagnosticTests: XCTestCase {
+    // client-fix: apple.prepared-commit-checkpoints source=clients/apple/Sources/PlayerController.swift anchor="return preparedCommitFailure(at: \"frame-duration\")"
+    // client-fix: apple.prepared-failure-context-until-settlement source=clients/apple/Sources/PlayerController.swift anchor="// staging. Early disposal here erases the item's typed error and"
+    // client-fix: apple.typed-retained-preparation-failure source=clients/apple/Sources/PreparedReplacement.swift anchor="func preparedSuccessorErrorDetail(_ error: NSError?) -> String {"
     func testPreparedFailureDiagnosticExcludesResourceCredentials() {
         let secretURL = "https://example.invalid/media?token=private-playback-credential"
         let context = [NSLocalizedDescriptionKey: secretURL, NSURLErrorFailingURLStringErrorKey: secretURL]
@@ -484,6 +492,7 @@ final class PreparedReplacementLedgerTests: XCTestCase {
     }
 
     /// The commit echoes the offer's own origin, whatever the player thinks.
+    // client-fix: apple.commit-carries-the-compared-origin source=clients/apple/Sources/PlaybackControlReporter.swift anchor="var committedMediaOriginMs: Int? = nil"
     func testACommitEchoesTheOffersOriginRatherThanRecomputingIt() {
         var ledger = PreparedReplacementLedger()
         let action = preparedAction(mediaOriginMs: 600_000)
@@ -495,6 +504,7 @@ final class PreparedReplacementLedgerTests: XCTestCase {
 
     /// The same value rides every snapshot until the exchange that carried it
     /// comes back. Coalescing cannot drop a settlement.
+    // client-fix: apple.prepared-switch-lifecycle-hardening source=clients/apple/Sources/PreparedReplacement.swift anchor="var pendingAcknowledgement: ActionAcknowledgement?"
     func testASettlementStaysPendingUntilItsExchangeReturns() {
         var ledger = PreparedReplacementLedger()
         let action = preparedAction()
@@ -771,6 +781,7 @@ final class PreparedReplacementCoordinatorTests: XCTestCase {
     /// it stamps the one it was given. A commit carrying another staging's
     /// identity would pass the server's `bound_preparation_acknowledgement`
     /// and move the playback pointer to a session nothing ever displayed.
+    // client-fix: apple.prepared-switch-is-a-critical-section source=clients/apple/Sources/PreparedReplacement.swift anchor="mutating func noteSwitching(_ action: PreparedReplacementAction) -> Bool"
     func testACommitSettlesTheStagingItWasCalledForRatherThanWhateverIsCurrent() {
         var ledger = PreparedReplacementLedger()
         let first = preparedAction(mediaOriginMs: 600_000)
@@ -809,6 +820,7 @@ final class PreparedReplacementCoordinatorTests: XCTestCase {
 
     /// A failed attempt settles that action, but a later explicit change may
     /// try again. Runtime failure is not a session-wide feature gate.
+    // client-fix: apple.prepared-successor-failure-is-retryable source=clients/apple/Sources/PreparedReplacement.swift anchor="var shouldAskForPreparation: Bool"
     func testAFailedStagingDoesNotSuppressTheNextExplicitChange() {
         let host = RecordingHost()
         host.startSucceeds = false
@@ -909,6 +921,7 @@ final class PreparedReplacementCoordinatorTests: XCTestCase {
             filmPositionMs: 10_000, mediaOriginMs: 0, ranges: [-1...20]))
     }
 
+    // client-fix: apple.shared-initial-parking-readiness-budget source=clients/apple/Sources/SharedPlayerController.swift anchor="guard await alignPrepared(item, to: preparedTimeline.itemPositionMs(filmPositionMs: preparedFilmPositionMs), boundMs: remaining)"
     func testStalledInitialSeekConsumesRemainingReadinessAndSettlesFailed() async {
         var nowMs = 0
         let host = RecordingHost()
@@ -934,6 +947,7 @@ final class PreparedReplacementCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.pendingAcknowledgement, "settlement leaves no exchange blocking the authorized reopen")
     }
 
+    // client-fix: apple.shared-initial-parking-preemption source=clients/apple/Sources/SharedPlayerController.swift anchor="coordinator.abandonWithoutFallback(.aborted)" supplements=apple.shared-initial-parking-readiness-budget
     func testPreemptedInitialSeekSettlesAbortedWithoutWaitingForCompletion() async {
         var nowMs = 0
         var preempted = false
@@ -958,6 +972,7 @@ final class PreparedReplacementCoordinatorTests: XCTestCase {
         XCTAssertEqual(terminal?.state, .aborted)
     }
 
+    // client-fix: apple.shared-initial-parking-cancellation source=clients/apple/Sources/SharedPlayerController.swift anchor="preparedAlignment.generation &+= 1" supplements=apple.shared-initial-parking-readiness-budget
     func testCancelledInitialSeekReturnsWithoutAVFoundationCompletion() async {
         let waiter = Task { @MainActor in
             var nowMs = 0
@@ -1283,6 +1298,7 @@ final class PreparedFallbackOwnershipTests: XCTestCase {
         Caps.PreparedHandoffTelemetry.shared.reset()
     }
 
+    // client-fix: apple.prepared-fallback-epoch-ownership source=clients/apple/Sources/PlayerController.swift anchor="func fallBackToInPlaceReplacement(_ action: PreparedReplacementAction)"
     func testAnInPlaceFallbackStandsDownWhenANewerViewerActionOwnsThePlayer() async {
         Caps.PreparedHandoffTelemetry.shared.reset()
         let controller = PlayerController()
@@ -1353,6 +1369,7 @@ final class PreparedRefusedCommitTests: XCTestCase {
 }
 
 final class ManualQualityRetentionTests: XCTestCase {
+    // client-fix: apple.failed-manual-quality-retains-playback source=clients/apple/Sources/PlayerController.swift anchor="private func retainManualQualityFailure() -> Bool {"
     func testRetainsExactStandingRecipeOnceAndRejectsStaleFailure() {
         var state = ManualQualityRetention()
         let wire = QualitySelection.autoCandidate(height: 720, candidateId: String(repeating: "a", count: 32))
@@ -1378,6 +1395,7 @@ final class ManualQualityRetentionTests: XCTestCase {
         XCTAssertNil(state.retained)
     }
 
+    // client-fix: apple.inline-promotion-keeps-prepared-player-and-layer source=clients/apple/Sources/PlayerSurface.swift anchor="func promote(_ player: AVPlayer) -> Bool {"
     func testTransportAdvanceKeepsRetentionButCannotReviveAnOlderChoice() {
         var retention = ManualQualityRetention()
         retention.begin(.init(viewerEpoch: 4, incumbent: .manual(height: 720),
@@ -1404,6 +1422,7 @@ final class ManualQualityRetentionTests: XCTestCase {
 }
 
 final class ManualQualityCommitPinTests: XCTestCase {
+    // client-fix: apple.committed-successor-control source=clients/apple/Sources/PreparedReplacement.swift anchor="mutating func finishCommitted(viewerEpoch: Int, firstFrameUnixMs: Int) -> Attempt? {"
     func testFrameProvedQualityCommitSettlesOnlyItsOwnedProgressPin() throws {
         var state = ManualQualityRetention()
         let attempt = ManualQualityRetention.Attempt(viewerEpoch: 7, incumbent: .manual(height: 720),

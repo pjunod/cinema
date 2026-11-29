@@ -39,6 +39,7 @@ class ContinuousQualityMediaTest {
             "ledger" to JsonObject(requireNotNull(response.obj("ledger")) + ("transactions" to JsonArray(listOf(target))))))
     })
 
+    // client-fix: android.continuous-reservation-bytes-verified source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousQualityMedia.kt anchor="fun authorize(resource: Resource, bytes: ByteArray): Authorized? {"
     @Test fun immutableInitializationAndExactReservedBytesAreRequiredBeforeExtraction() = runBlocking<Unit> {
         val protocol = protocol()
         val media = ContinuousQualityMedia("https://owned.invalid", parent + "quality-schedule", family, protocol)
@@ -78,6 +79,7 @@ class ContinuousQualityMediaTest {
         assertThrows(IOException::class.java) { media.authorize(fragment, ByteArray(ContinuousQualityMedia.MAX_MEDIA_BYTES + 1)) }
     }
 
+    // client-fix: android.shared-audio-eof-without-video-transaction source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousOutputEvidence.kt anchor="(resource.role == \"video\" && authorized.transactionIds.isEmpty()) ||"
     @Test fun authorizedSharedAudioEofDoesNotRequireAVideoTransaction() = runBlocking<Unit> {
         val audioRendition = "d".repeat(64)
         val audio = buildJsonObject {

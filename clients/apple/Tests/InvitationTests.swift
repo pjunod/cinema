@@ -65,6 +65,7 @@ final class InvitationTests: XCTestCase {
         var value = HomeInvitationAPI(origin: "https://home.test", token: "synthetic-home-token", authorizationGeneration: Session.shared.playbackAuthorization.generation)
         value.transport = session; return value
     }
+    // client-fix: apple.invitation-strict-wire source=clients/apple/Sources/InvitationWire.swift anchor="try RemoteStrictJSON.check(data)" supplements=apple.invitation-off-first
     func testStrictInvitationEnvelopesRejectUnknownFieldsAndNoncanonicalNumbersProofs() throws {
         let valid: [String: Any] = ["version": InvitationWire.version, "phone": phoneWire(), "phone_secret": secret]
         XCTAssertEqual(try InvitationWire.registration(bytes(valid)).0.id, phoneID)
@@ -86,6 +87,7 @@ final class InvitationTests: XCTestCase {
         extra = valid; extra["phone_secret"] = NSNull()
         XCTAssertNil(try InvitationWire.registration(bytes(extra)).1)
     }
+    // client-fix: apple.invitation-trusted-origin source=clients/apple/Sources/InvitationWire.swift anchor="url.scheme == \"https\"" supplements=apple.invitation-off-first
     func testTicketRejectsUntrustedOriginOuterDialectAndGeneration() throws {
         var ticket: [String: Any] = ["ticket_id": ticketID.uuidString.lowercased(), "ticket_secret": secret, "expires_at": 120,
                                     "broker_origin": "https://broker.test", "broker_generation": brokerGeneration.uuidString.lowercased()]
@@ -102,6 +104,7 @@ final class InvitationTests: XCTestCase {
         value["broker_origin"] = "https://broker.test"
         XCTAssertThrowsError(try InvitationWire.transportStart(bytes(value)))
     }
+    // client-fix: apple.invitation-consent-pages source=clients/apple/Sources/InvitationAPI.swift anchor="rows.count + page.count <= InvitationWire.maximumConsents" supplements=apple.invitation-off-first
     func testConsentPaginationKeepsMoreThanOnePageAndBoundsRepeatedCursor() async throws {
         var requestCount = 0
         let receivers = (1...21).map { UUID(uuidString: String(format: "%08x-0000-4000-8000-000000000000", $0))! }
@@ -126,6 +129,7 @@ final class InvitationTests: XCTestCase {
         do { _ = try await api().consents(phone: phone(), secret: secret); XCTFail("Repeated cursor accepted") } catch {}
         XCTAssertEqual(requestCount, 2)
     }
+    // client-fix: apple.invitation-off-proof source=clients/apple/Sources/InvitationAPI.swift anchor="grantSecret: enabled ? grant?.secret : nil" supplements=apple.invitation-off-first
     func testInvitationOffDoesNotRequireGrantOrForegroundRemoteMaster() async throws {
         InvitationTestHTTP.answer = { request in
             let sent = try self.body(request)
@@ -137,6 +141,7 @@ final class InvitationTests: XCTestCase {
         let result = try await api().consent(phone: phone(), secret: secret, receiver: receiverID, generation: 0, enabled: false, grant: nil)
         XCTAssertFalse(result.enabled)
     }
+    // client-fix: apple.invitation-broker-proof source=clients/apple/Sources/InvitationAPI.swift anchor="request.setValue(\"Bearer \" + (try InvitationWire.secret(ticket.secret))" supplements=apple.invitation-off-first
     func testBrokerClaimOnlySendsTicketProofAndRejectsInvalidAppleToken() async throws {
         let ticket = InvitationTicket(id: ticketID, secret: secret, expiresAt: 120, brokerOrigin: "https://broker.test", brokerGeneration: brokerGeneration)
         var called = 0
@@ -167,6 +172,7 @@ final class InvitationTests: XCTestCase {
             XCTAssertThrowsError(try InvitationBrokerClaim.generation(response, expected: brokerGeneration))
         }
     }
+    // client-fix: apple.invitation-confirm-binding source=clients/apple/Sources/InvitationAPI.swift anchor="value.generation == consent.generation" supplements=apple.invitation-off-first
     func testConfirmRefusesReplacementConsentGenerationTransportAndMismatchedGrant() async throws {
         let consent = try InvitationWire.consent(consentWire())
         let ticket = InvitationTicket(id: ticketID, secret: secret, expiresAt: 120, brokerOrigin: "https://broker.test", brokerGeneration: brokerGeneration)
@@ -181,6 +187,7 @@ final class InvitationTests: XCTestCase {
         do { _ = try await api().confirm(phone: phone(), secret: secret, consent: consent, ticket: ticket, grant: wrong); XCTFail("Wrong grant sent") } catch {}
         XCTAssertFalse(called)
     }
+    // client-fix: apple.invitation-once-proof source=clients/apple/Sources/InvitationAPI.swift anchor="secret == nil ? value.1 != nil : value.1 == nil" supplements=apple.invitation-off-first
     func testProvedRegistrationCannotSilentlyRotateMissingInstallationProof() async throws {
         var calls = 0
         InvitationTestHTTP.answer = { request in
@@ -191,6 +198,7 @@ final class InvitationTests: XCTestCase {
         do { _ = try await api().register(id: phoneID, name: "Phone", secret: secret); XCTFail("Fresh one-time proof silently accepted") } catch {}
         XCTAssertEqual(calls, 1)
     }
+    // client-fix: apple.invitation-apns-binding source=clients/apple/Sources/InvitationAPI.swift anchor="value.0.transport == \"apns\"" supplements=apple.invitation-off-first
     func testStartRejectsReplacementTransportBeforeClaimingProvider() async throws {
         let consent = try InvitationWire.consent(consentWire())
         let grant = RemoteSecretStorage.Grant(receiverID: receiverID, id: grantID, secret: secret)
@@ -201,6 +209,7 @@ final class InvitationTests: XCTestCase {
         do { _ = try await api().start(phone: phone(), secret: secret, consent: consent, grant: grant); XCTFail("Replacement transport accepted") } catch {}
     }
 
+    // client-fix: apple.invitation-broker-generation source=clients/apple/Sources/InvitationAPI.swift anchor="fields.count == 1" supplements=apple.invitation-off-first
     func testActualURLSessionRejectsSameAndDifferentlyCasedDuplicateGenerationHeaders() async throws {
         let server = try InvitationHeaderServer()
         defer { server.stop() }
@@ -217,6 +226,7 @@ final class InvitationTests: XCTestCase {
             }
         }
     }
+    // client-fix: apple.invitation-readiness source=clients/apple/Sources/InvitationWire.swift anchor="eligible == (enabled && state == .ready)" supplements=apple.invitation-off-first
     func testContradictoryEligibleAndZeroEnabledConsentCannotEnterCache() throws {
         var value = consentWire(enabled: false)
         value["readiness"] = ["eligible": true, "status": "disabled", "provider_delivery_verified": false]
@@ -291,6 +301,8 @@ private final class InvitationMemoryVault: TokenStoring {
 }
 
 extension InvitationTests {
+    // client-fix: apple.invitation-dedupe source=clients/apple/Sources/InvitationNotificationBridge.swift anchor="now < $0.receivedAt || now - $0.receivedAt < 180" supplements=apple.invitation-off-first
+    // client-fix: apple.invitation-sole-delegate source=clients/apple/Sources/LocalReminders.swift anchor="InvitationNotificationBridge.shared.shouldPresent" supplements=apple.invitation-off-first
     func testNotificationRollbackOffAndRetiredInstallationCannotRedisplayOrEnroll() async throws {
         let suite = "invitation-tests-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -340,6 +352,7 @@ extension InvitationTests {
         profile = try store.disableAll(profile, removal: true)
         XCTAssertFalse(bridge.acceptDefaultTap(category: InvitationNotificationBridge.category, invitationID: id, defaultAction: true))
     }
+    // client-fix: apple.invitation-offline-intent source=clients/apple/Sources/InvitationSecureState.swift anchor="current.choices[key]?.intent == intent" supplements=apple.invitation-off-first
     func testConsentRefreshCannotOverrideNewerOfflineOffOrRetainMissingServerAuthority() throws {
         let suite = "invitation-tests-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
@@ -361,6 +374,7 @@ extension InvitationTests {
 }
 
 extension InvitationTests {
+    // client-fix: apple.invitation-scope source=clients/apple/Sources/RemoteSecretStorage.swift anchor="return \"origin-v1:\"" supplements=apple.invitation-off-first
     func testRemoteGrantProofRequiresExactCanonicalOriginInstanceAndAccount() throws {
         let first = try XCTUnwrap(RemoteSecretStorage.scopedIdentity(origin: "https://first.test", instance: "copied-instance", userID: 1))
         let other = try XCTUnwrap(RemoteSecretStorage.scopedIdentity(origin: "https://other.test", instance: "copied-instance", userID: 1))
@@ -386,6 +400,7 @@ extension InvitationTests {
         while model.busy && ProcessInfo.processInfo.systemUptime < deadline { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(model.busy)
     }
+    // client-fix: apple.invitation-off-first source=clients/apple/Sources/InvitationClientModel.swift anchor="proof = try await reconcileOff(proof, profile: profile, owner: owner, ticket: ticket, api: api)"
     func testProductionModelDrainsOfflineOffBeforeLoginRebindAndRevokedOn() async throws {
         let suite = "invitation-model-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
@@ -426,6 +441,7 @@ extension InvitationTests {
         XCTAssertEqual(try store.profile(identity)?.choices[receiverID.uuidString.lowercased()]?.enabled, true)
         XCTAssertTrue(model.requiresRebind)
     }
+    // client-fix: apple.invitation-rebind source=clients/apple/Sources/InvitationClientModel.swift anchor="if proof.metadataNeedsRefresh {" supplements=apple.invitation-off-first
     func testProductionRebindRecoversUnknownPhoneGenerationBeforeCas() async throws {
         let suite = "invitation-model-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
@@ -480,6 +496,9 @@ private final class InvitationRequestLatch: @unchecked Sendable {
     func release() { let value = lock.withLock { let value = held; held = nil; return value }; value?.resumeResponse() }
 }
 extension InvitationTests {
+    // client-fix: apple.invitation-task-drain source=clients/apple/Sources/InvitationClientModel.swift anchor="if pendingTokenRefresh { pendingTokenRefresh = false; refresh() }" supplements=apple.invitation-off-first
+    // client-fix: apple.invitation-tap-intent source=clients/apple/Sources/InvitationClientModel.swift anchor="choice.intent == handoff.choiceIntent" supplements=apple.invitation-off-first
+    // client-fix: apple.invitation-root-handoff source=clients/apple/Sources/PlurxApp.swift anchor="invitations.validateTapHandoff(handoff)" supplements=apple.invitation-off-first
     func testProductionModelCoalescesTokenRotationAndDrainsTapAfterAwaitedReconcile() async throws {
         let suite = "invitation-model-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
@@ -548,6 +567,7 @@ private final class InvitationTestClock: @unchecked Sendable {
     func set(_ value: TimeInterval) { lock.withLock { self.value = value } }
 }
 extension InvitationTests {
+    // client-fix: apple.invitation-deadline source=clients/apple/Sources/InvitationClientModel.swift anchor="let started = monotonic(), deadline = started + 120" supplements=apple.invitation-off-first
     func testProductionEnrollmentExpiredStartCannotClaimAndRequiresFreshExplicitRetry() async throws {
         let suite = "invitation-model-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
@@ -609,6 +629,7 @@ extension InvitationTests {
 }
 
 extension InvitationTests {
+    // client-fix: apple.invitation-registration source=clients/apple/Sources/InvitationNotificationBridge.swift anchor="if !force, registrationOwner == owner { return }" supplements=apple.invitation-off-first
     func testApnsFailureIsAdvisoryUntilExplicitRetryAndTokenNeverEnablesChoice() throws {
         let suite = "invitation-registration-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
@@ -645,6 +666,8 @@ extension InvitationTests {
 }
 
 extension InvitationTests {
+    // client-fix: apple.invitation-recovery source=clients/apple/Sources/InvitationClientModel.swift anchor="homePhonesOwner == owner" supplements=apple.invitation-off-first
+    // client-fix: apple.invitation-selected-delete source=clients/apple/Sources/InvitationSettingsView.swift anchor="invitations.removeHomeInstallation(deleteHome)" supplements=apple.invitation-off-first
     func testProductionLostLocalProofListsAndDeletesSelectedHomeInstallationWithoutOtherProofs() async throws {
         let suite = "invitation-recovery-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
@@ -676,6 +699,7 @@ extension InvitationTests {
         XCTAssertTrue(model.homePhones.isEmpty)
         XCTAssertEqual(paths, ["/api/remote/v1/phones/list", "/api/remote/v1/phones/" + phoneID.uuidString.lowercased()])
     }
+    // client-fix: apple.invitation-stale-recovery source=clients/apple/Sources/InvitationClientModel.swift anchor="self.homePhones = phones; self.homePhonesOwner = owner" supplements=apple.invitation-off-first
     func testProductionStaleAccountInstallReplyAndCorruptProfileCannotRestoreOldAuthority() async throws {
         let suite = "invitation-recovery-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
@@ -718,6 +742,7 @@ extension InvitationTests {
 }
 
 extension InvitationTests {
+    // client-fix: apple.invitation-credential-observer source=clients/apple/Sources/InvitationClientModel.swift anchor="Session.shared.observeAuthorizationChanges" supplements=apple.invitation-off-first
     func testProductionSessionObserverRetiresOldLoginWhileRootStaysActive() async throws {
         let suite = "invitation-auth-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }

@@ -32,6 +32,7 @@ class ContinuousOutputEvidenceTest {
         assertNull(frames.rendered(0, frames.epoch))
         assertNotNull(frames.rendered(512, frames.epoch))
     }
+    // client-fix: android.continuous-output-evidence-owner-bound source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousCodecAdapterFactory.kt anchor="override fun flush() { adapter.flush(); freed() }"
     @Test fun aFailedCodecFlushCannotCreditDecoderRelease() {
         val evidence = ContinuousOutputEvidence()
         val owner = Any()
@@ -125,6 +126,7 @@ class ContinuousOutputEvidenceTest {
         assertEquals(before, accepted.toString())
     }
 
+    // client-fix: android.accepted-auto-presentation-journal source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousAttachment.kt anchor="private val presented: (JsonObject, Long, ContinuousAcceptedPresentation?) -> Unit,"
     @Test fun automaticJournalKeepsOnlyExactAcceptedBindingAndDecoderGeometry() {
         val (row, family, tx) = acceptedJournalFixture()
         val ledger = buildJsonObject {
@@ -148,6 +150,7 @@ class ContinuousOutputEvidenceTest {
             tx, frame, "d".repeat(64), 96, 1))
     }
 
+    // client-fix: android.owned-continuous-eof-journal source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousAttachment.kt anchor="private val readOnlyProbe = ContinuousReadOnlyProbe()"
     @Test fun networkEofProbeRejectsMissingEofFailedAuthorizationAndForeignOwner() {
         val (row, _, _) = acceptedJournalFixture()
         val resource = ContinuousQualityMedia.Resource("video", row, false, 2)

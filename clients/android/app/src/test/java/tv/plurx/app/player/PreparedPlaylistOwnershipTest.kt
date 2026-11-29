@@ -21,6 +21,7 @@ class PreparedPlaylistOwnershipTest {
             preparedPlaylistOwnership("$origin/api/v1/hls/$session/audio/index.m3u8", origin, session))
     }
 
+    // client-fix: android.prepared-playlist-origin-ownership source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="internal fun preparedPlaylistOwnership(url: String, credentialOrigin: String, sessionId: String)"
     @Test fun foreignOriginOrSessionCannotOwnTheManifest() {
         assertEquals(PreparedPlaylistOwnership.OriginMismatch,
             preparedPlaylistOwnership("https://foreign.example$path", origin, session))

@@ -71,6 +71,7 @@ test("captured Local context retains exact file identity across same-file sessio
   await h.ctx.textTranslationRefreshChoices();
   assert.equal(h.calls.length,2);assert.ok(h.calls.every(call=>call.url===`/api/v1/files/${FILE}/subtitle-text-translation/options`));
 });
+// client-fix: subtitles.translation-bound-to-captured-context source=crates/plurxd/src/web/player/subtitle-text-translation.js anchor="function textTranslationSourceCurrent(state){"
 test("replacing a captured Local context refuses new work and fences a held create response",async()=>{
   const h=harness();let finish;h.ctx.respond=()=>new Promise(resolve=>finish=resolve);
   const create=h.ctx.textTranslationStart();assert.equal(h.calls[0].url,`/api/v1/files/${FILE}/subtitles/0/translation`);

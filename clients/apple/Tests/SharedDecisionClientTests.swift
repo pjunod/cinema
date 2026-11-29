@@ -18,6 +18,7 @@ private final class DecisionHTTP: URLProtocol {
     override func stopLoading() { if blocked { Self.stopped?() } }
 }
 final class SharedDecisionClientTests: XCTestCase {
+    // client-fix: apple.hls-hevc-independent-transport-claim source=clients/apple/Sources/Caps.swift anchor="return supported ? [\"hvc1\"] : []"
     func testHlsHevcPackagingClaimIsIndependentAndPreservesExplicitEmpty() throws {
         let unknown = Caps.capsDocument(hevc: true, av1: false, displayHDR: false, dolbyVision: false)
         XCTAssertNil(unknown.hlsHevcSampleEntries)
@@ -58,6 +59,7 @@ final class SharedDecisionClientTests: XCTestCase {
         while true { let count = stream.read(&buffer, maxLength: buffer.count); if count == 0 { break }; guard count > 0 else { throw APIError.badURL }; result.append(contentsOf: buffer.prefix(count)) }
         return result
     }
+    // client-fix: sharing.add-authenticated-native-shared-decision-adapters source=clients/android/app/src/main/java/tv/plurx/app/data/PlaybackFileContext.kt anchor="require(listOf(import_id, server_id, catalogue_epoch).all { PlaybackFileContext.canonicalUuid(it) && it != \"00000000-0000-0000-0000-000000000000\" })"
     func testActualV2BuilderExactSourceStringsAndTypedNegotiation() async throws {
         for file in ["0", "9007199254740993", "9223372036854775807"] {
             let context = try await context(file), response = try wire(file); var sent: Data?
@@ -130,6 +132,7 @@ final class SharedDecisionClientTests: XCTestCase {
 
     // Synthetic ordinary B reply through actual authenticated URLProtocol I/O;
     // this is client protocol evidence, not physical Source playback.
+    // client-fix: sharing.prepare-authenticated-native-initial-start-adapters source=clients/android/app/src/main/java/tv/plurx/app/data/PlaybackFileContext.kt anchor="\"subtitle\" -> text.toLongOrNull()?.let { it.toString() == text && it in -1..4095 } == true"
     func testAuthenticatedInitialStartRetainsWholeRequestAndBContext() async throws {
         let context = try await context("9223372036854775807"), session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         var receiptWrite = URLRequest(url: URL(string: "https://b.test/api/v1/items/7/progress")!)
@@ -313,6 +316,7 @@ final class SharedDecisionClientTests: XCTestCase {
     }
     /// A Dolby Vision capable player asks to preserve exactly as Local does;
     /// the Source's planner clamps the plan to that ask.
+    // client-fix: sharing.apple-dolby-vision-ask-start-responds-immediately source=clients/apple/Tests/SharedDecisionClientTests.swift anchor="return (request.url!, 500, [:], Data())"
     func testInitialStartSendsTheDolbyVisionPreservationAsk() async throws {
         let context = try await context(), client = try SharedDecisionClient(testConfiguration: configuration)
         var sent: [String: Any]?

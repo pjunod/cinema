@@ -6,6 +6,7 @@ import tv.plurx.app.data.Item
 
 class PlaybackInfoTest {
     @Test
+    // client-fix: android.measured-quality-after-switch source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="val method = playbackDeliverySummary("
     fun switchedFrameOverridesTheInitialSessionTarget() {
         assertEquals("Transcode · x264 · 480p", playbackDeliverySummary("transcode", "x264", 480, 720L))
         assertEquals("Transcode · x264 · Planned 720p", playbackDeliverySummary("transcode", "x264", null, 720L))

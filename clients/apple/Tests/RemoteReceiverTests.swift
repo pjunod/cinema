@@ -10,6 +10,7 @@ final class RemoteReceiverTests: XCTestCase {
     private func decode(_ value: Any) throws -> CinemaRemoteCommand {
         try CinemaRemoteCommand.decode(JSONSerialization.data(withJSONObject: value))
     }
+    // client-fix: apple.cinema-strict-nested-command source=clients/apple/Sources/RemoteAPI.swift anchor="for command in commands { _ = try CinemaRemoteCommand.decode" supplements=apple.cinema-receiver-sequence-before-effect
     func testCanonicalWireFixturesAndStrictNestedPollDecode() throws {
         let cases = try fixture()
         for row in try XCTUnwrap(cases["valid"] as? [[String: Any]]) {
@@ -70,6 +71,7 @@ final class RemoteReceiverTests: XCTestCase {
         }
     }
     @MainActor
+    // client-fix: apple.cinema-receiver-sequence-before-effect source=clients/apple/Sources/RemoteReceiverGuard.swift anchor="lastSequence = command.sequence"
     func testSequenceConsumedBeforeSynchronousEffectAndRejectedEffectIsNotReplayed() throws {
         let cases = try fixture()
         let rows = try XCTUnwrap(cases["valid"] as? [[String: Any]])
@@ -107,6 +109,7 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertThrowsError(try receiver.mint(.interaction, now: 99))
         XCTAssertTrue(receiver.currentCredits.isEmpty)
     }
+    // client-fix: apple.cinema-physical-preview-owner source=clients/apple/Sources/RemotePreviewOwnership.swift anchor="return owns(current) ? nil : current" supplements=apple.cinema-receiver-sequence-before-effect
     func testPhysicalScrubSurvivesUnrelatedInputAndOnlyNetworkPreviewIsCancelled() {
         var owner = RemotePreviewOwnership()
         XCTAssertEqual(owner.cancel(current: 30_000), 30_000)
@@ -117,6 +120,7 @@ final class RemoteReceiverTests: XCTestCase {
         owner.claim(before: nil, after: 40_000)
         XCTAssertEqual(owner.cancel(current: 50_000), 50_000)
     }
+    // client-fix: apple.cinema-pairing-lifetime-retirement source=clients/apple/Sources/RemotePairingLifetime.swift anchor="ticket.generation == generation && ticket.receiverID == receiverID && ticket.target == target"
     func testPairingCloseAndTargetSwitchRetireLateApprovedReply() {
         let target = CinemaRemoteTarget(ownerNodeID: "node", sessionID: UUID(), receiverEpoch: UUID())
         let receiver = UUID(), other = UUID()
@@ -132,6 +136,7 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertTrue(lifetime.accepts(newer, receiverID: other, target: target))
     }
     @MainActor
+    // client-fix: apple.cinema-null-state-means-unchanged source=clients/apple/Sources/RemoteClientModel.swift anchor="guard let state else { return }" supplements=apple.cinema-pairing-lifetime-retirement
     func testNullStateTimeoutPreservesStateUntilControllerRetirement() {
         let model = RemoteClientModel()
         let nonce = UUID()
@@ -149,6 +154,7 @@ final class RemoteReceiverTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.cinema-live-guide-window-focus-order source=clients/apple/Sources/LiveTvView.swift anchor=".onChange(of: remoteGuideKeys)"
     func testGuideOrderRefreshesWhenSameChannelsHaveNewProgrammeTimes() {
         let original = RemoteGuideOrder.keys([(channelID: "news", programmeStarts: [100, 200])])
         let later = RemoteGuideOrder.keys([(channelID: "news", programmeStarts: [300, 400])])
@@ -167,6 +173,7 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertEqual(navigation.dispatch(.select, context: navigation.context), .unsupported)
     }
 
+    // client-fix: apple.cinema-explicit-control-reacquisition source=clients/apple/Sources/RemoteControlSequence.swift anchor="func permits(_ generation: UUID) -> Bool { acquiredGeneration == generation }"
     func testReopenAndConnectionRecoveryRequireExplicitControlAcquisition() {
         var eligibility = RemoteControlEligibility()
         let original = UUID(), reopened = UUID()
@@ -182,6 +189,7 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertFalse(eligibility.permits(reopened)) // a recovered state reply cannot reacquire
     }
 
+    // client-fix: apple.cinema-conditional-own-epoch-recovery source=clients/apple/Sources/RemoteControlSequence.swift anchor="return control.controlEpoch" supplements=apple.cinema-control-sequence-lifetime
     func testUnknownOwnEpochRecoveryCarriesObservedEpochAndCannotTargetOtherGrant() {
         let target = CinemaRemoteTarget(ownerNodeID: "node", sessionID: UUID(), receiverEpoch: UUID())
         let grant = UUID(), oldEpoch = UUID(), newerEpoch = UUID()
@@ -195,6 +203,7 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertNil(allocator.recoveryEpoch(target: target, grant: grant, control: own))
     }
 
+    // client-fix: apple.cinema-active-scene-effect-fence source=clients/apple/Sources/RemoteSceneEligibility.swift anchor="eligible = active" supplements=apple.cinema-control-sequence-lifetime
     func testInactiveSceneSuspendsEffectsWithoutRotatingForegroundIdentity() {
         var scene = RemoteSceneEligibility()
         scene.transition(active: true, background: false)
@@ -211,6 +220,7 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertNotEqual(scene.foregroundID, initial)
     }
 
+    // client-fix: apple.cinema-control-sequence-lifetime source=clients/apple/Sources/RemoteControlSequence.swift anchor="guard let previous = values[key], previous < CinemaRemoteCommand.maximumInteger"
     func testControlSequenceSurvivesCloseAndUnknownEpochRequiresAcquisition() {
         let target = CinemaRemoteTarget(ownerNodeID: "node", sessionID: UUID(), receiverEpoch: UUID())
         let grant = UUID(), epoch = UUID()
@@ -238,6 +248,7 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertNil(RemotePairingQR.parse(payload, instance: "server-a", target: .init(ownerNodeID: "other", sessionID: target.sessionID, receiverEpoch: target.receiverEpoch)))
         XCTAssertTrue(payload.contains("#code="))
     }
+    // client-fix: apple.cinema-couch-wire-negative-zero source=clients/apple/Sources/RemoteWire.swift anchor="guard Array(token) != [45, 48]" supplements=apple.cinema-owned-couch-navigation
     func testNegativeZeroRejectedByCommandAndProductionNestedPollDecoder() throws {
         let values = try XCTUnwrap(try fixture()["valid"] as? [[String: Any]])
         var command = try XCTUnwrap(values.first?["command"] as? [String: Any])
@@ -249,6 +260,7 @@ final class RemoteReceiverTests: XCTestCase {
         let poll = "{\"version\":\"cinema.remote.v1\",\"target\":" + String(decoding: target, as: UTF8.self) + ",\"response_revision\":1,\"delivery_id\":1,\"control\":null,\"commands\":[" + raw + "],\"pairings\":[]}"
         XCTAssertThrowsError(try CinemaRemoteAPI.decodeResponse(Data(poll.utf8)) as CinemaRemotePollResponse)
     }
+    // client-fix: apple.cinema-couch-pairing-surface source=clients/apple/Sources/RemoteClientModel.swift anchor="challenge = nil; pairingExpired = true; guardState.invalidate()" supplements=apple.cinema-owned-couch-navigation
     func testTVPairSurfaceCloseReplacementAndExpiredCodeRetireOldReplies() {
         let receiver = UUID()
         let target = CinemaRemoteTarget(ownerNodeID: "node", sessionID: UUID(), receiverEpoch: UUID())
@@ -261,12 +273,14 @@ final class RemoteReceiverTests: XCTestCase {
         let advertised = RemotePairingDeadline(start: 1_000, budget: 120_000)
         XCTAssertTrue(advertised.admits(120_999)); XCTAssertFalse(advertised.admits(121_000)); XCTAssertEqual(advertised.remaining(121_000), 0)
     }
+    // client-fix: apple.cinema-couch-pairing-deadline source=clients/apple/Sources/RemotePairingLifetime.swift anchor="return now >= start && now < deadline" supplements=apple.cinema-owned-couch-navigation
     func testPhonePairingMonotonicDeadlineRejectsLateApprovalBeforeSave() {
         let deadline = RemotePairingDeadline(start: 1_000)
         XCTAssertTrue(deadline.admits(120_999)); XCTAssertFalse(deadline.admits(121_000))
         XCTAssertFalse(deadline.admits(999)); XCTAssertEqual(deadline.remaining(120_999), 1)
         XCTAssertFalse(RemotePairingDeadline(start: .max).admits(.max))
     }
+    // client-fix: apple.cinema-couch-command-ack-order source=clients/apple/Sources/RemotePairingLifetime.swift anchor="func known(epoch: UUID, sequence: UInt64)" supplements=apple.cinema-owned-couch-navigation
     func testExactAckBefore202CannotReturnToPendingOrCrossCommandOwner() {
         var result = RemoteCommandResult(); let epoch = UUID()
         result.begin(epoch: epoch, sequence: 1)
@@ -276,6 +290,7 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertTrue(result.observe(epoch: epoch, sequence: 2, outcome: .unsupported)); XCTAssertEqual(result.known(epoch: epoch, sequence: 2), .unsupported)
         result.retire(); XCTAssertNil(result.known(epoch: epoch, sequence: 2))
     }
+    // client-fix: apple.cinema-couch-state-budget source=clients/apple/Sources/RemoteAPI.swift anchor="static let maximumBytes = 48 * 1_024" supplements=apple.cinema-owned-couch-navigation
     func testNormalizedPresenceBudgetPreservesExactIDsAndTransport() throws {
         let summary = CinemaRemotePlaybackSummary(media: .item(1), title: "Playing", playing: true, positionMs: 0, durationMs: 1_000,
             tracks: (0..<64).map { index in CinemaRemoteTrackOption(kind: .audio, optionID: "id:\(index):" + String(repeating: "\u{1}", count: 120), label: String(repeating: "\u{2}", count: 256)) })
@@ -286,6 +301,7 @@ final class RemoteReceiverTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.cinema-couch-publisher-revision source=clients/apple/Sources/RemoteClientModel.swift anchor="func makeState(pairingRestricted: Bool)" supplements=apple.cinema-owned-couch-navigation
     func testProductionPresenceRevisionAdvancesAcrossPairingOpenPendingExpiredAndClose() {
         let navigation = RemoteNavigationCoordinator()
         navigation.presentationBlocked = { false }
@@ -304,6 +320,7 @@ final class RemoteReceiverTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.cinema-couch-deferred-permit source=clients/apple/Sources/RemoteReceiverGuard.swift anchor="now < value.creditDeadline" supplements=apple.cinema-owned-couch-navigation
     func testDeferredReservationOriginalDeadlinePhysicalRetirementAndNoReplay() throws {
         let rows = try XCTUnwrap(try fixture()["valid"] as? [[String: Any]])
         let base = try decode(try XCTUnwrap(rows[1]["command"]))
@@ -333,6 +350,7 @@ final class RemoteReceiverTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.cinema-couch-late-resource-cleanup source=clients/apple/Sources/RemotePlaybackAdapter.swift anchor="let task = Task { await cleanup() }" supplements=apple.cinema-owned-couch-navigation
     func testLateSharedOfferCleanupRunsAfterPermitExpiryWithoutRendererMutation() async {
         var cleanup = 0, renderer = 0
         let result = await SharedRemoteControlCompletion.finish(cleanup: { cleanup += 1 }, permit: { false }) {
@@ -382,6 +400,7 @@ final class RemoteReceiverTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.cinema-couch-pending-owned-exit source=clients/apple/Sources/RemoteClientModel.swift anchor="replacingPending: [.stop, .back, .home].contains(command.action.type)" supplements=apple.cinema-owned-couch-navigation
     func testOwnedBackHomeCanReplacePendingNetworkPermitWithoutReplayingIt() throws {
         let rows = try XCTUnwrap(try fixture()["valid"] as? [[String: Any]])
         let base = try decode(try XCTUnwrap(rows[1]["command"]))

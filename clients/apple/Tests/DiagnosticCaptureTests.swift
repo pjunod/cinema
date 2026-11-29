@@ -2,6 +2,7 @@ import XCTest
 @testable import plurx
 
 final class DiagnosticCaptureTests: XCTestCase {
+    // client-fix: diagnostics.apple-capture source=clients/apple/Sources/DiagnosticRecorder.swift anchor="final class DiagnosticRecorder"
     func testBoundedRecorderRetainsTerminalAndExactCountersWithoutSecrets() throws {
         let recorder = DiagnosticRecorder(persistenceEnabled: false)
         recorder.record("playback", "terminal", ["state": .text("failed"), "failure": .text("decode"), "url": .text("CANARY_TOKEN")])
@@ -50,6 +51,7 @@ final class DiagnosticCaptureTests: XCTestCase {
         XCTAssertTrue(titled.binding.privacy.titles_included); XCTAssertNotEqual(report.binding.sha256, titled.binding.sha256)
         XCTAssertThrowsError(try DiagnosticReport.zip([("../outside", Data())]))
     }
+    // client-fix: diagnostics.native-history-frozen-consent-and-deletion source=clients/apple/Sources/DiagnosticReportView.swift anchor="func resume(_ row: DiagnosticStore.Draft)"
     @MainActor func testStaleHistoryCannotReplaceFrozenConsentOrResurrectDeletedReport() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

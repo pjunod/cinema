@@ -42,6 +42,7 @@ class PreparedControlHandoffTest {
     // Review M1/M2/m2: ownership of the acknowledgement is the action id; the
     // committed candidate is adopted even without a valid bootstrap, and only
     // while the intent's candidate revision is still the handoff's.
+    // client-fix: android.prepared-handoff-owns-its-acknowledgement source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt anchor="fun owns(acknowledgement: ActionAcknowledgement): Boolean" supplements=android.optional-auto-withdraw-to-standing
     @Test fun handoffOwnsOnlyItsActionAndAdoptsOnlyUnderItsOwnRevision() {
         val handoff = handoff()
         assertTrue(handoff.owns(committed()))
@@ -120,6 +121,7 @@ class PreparedControlHandoffTest {
         assertEquals(originalCandidate, (pending.standingSelection.quality as QualitySelection.AutoCandidate).candidateId)
     }
 
+    // client-fix: android.prepared-control-after-accepted-commit source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="private fun acknowledgementDelivered(value: ActionAcknowledgement, response: ControlResponse)"
     @Test fun acceptedWireCommitTransfersTheRealSessionCallbackAfterItsResponse() = runBlocking {
         wireHandoff("none", true)
     }

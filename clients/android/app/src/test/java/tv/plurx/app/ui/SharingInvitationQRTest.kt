@@ -12,6 +12,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SharingInvitationQRTest {
+    // client-fix: sharing.android-invitation-qr-roundtrip source=clients/android/app/src/main/java/tv/plurx/app/ui/SharedSharingInvitationQR.kt anchor="internal fun sharingInvitationQR(text: String)" supplements=sharing.invitation-qr-exchange
     @Test fun invitationPngRoundTripPreservesTheExactSecretAtTypicalAndMaximumSizes() {
         for (size in listOf(800, SHARING_QR_MAX_BYTES)) {
             val prefix = "cinema-share-v1:"

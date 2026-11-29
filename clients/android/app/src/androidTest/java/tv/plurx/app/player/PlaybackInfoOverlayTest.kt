@@ -27,6 +27,7 @@ class PlaybackInfoOverlayTest {
     val compose = createComposeRule()
 
     @Test
+    // client-fix: android.playback-ledger-note-placement source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="private fun splitLedgerValue(value: String, facts: Int = 3)"
     fun lightThemeStillShowsStructuredPlaybackDetails() {
         compose.setContent {
             PlurxTheme(ThemeId.Classic, Appearance.Light) {

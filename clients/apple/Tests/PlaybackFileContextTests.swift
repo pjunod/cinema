@@ -38,6 +38,7 @@ final class PlaybackFileContextTests: XCTestCase {
         return try await PlaybackFileContext.authenticatedDetail(reference: ref, fileId: file,
                                                                  testTransport: URLSession(configuration: config))
     }
+    // client-fix: sharing.bind-native-file-contexts-to-authenticated-b-details source=clients/android/app/src/main/java/tv/plurx/app/data/PlaybackFileContext.kt anchor="import kotlinx.serialization.Serializable"
     func testAuthenticatedBContextPreservesExactReferenceAndSessionAuthority() async throws {
         Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
         let context = try await fetch(base)
@@ -77,6 +78,8 @@ final class PlaybackFileContextTests: XCTestCase {
             do { _ = try await fetch(base, mutate: change); XCTFail("accepted mismatched file reference") } catch {}
         }
     }
+    // client-fix: sharing.integrate-source-reservations-and-receiver-body-authority source=clients/android/app/src/main/java/tv/plurx/app/data/PlaybackFileContext.kt anchor="import java.nio.charset.StandardCharsets"
+    // client-fix: sharing.retain-native-context-through-playback-file-calls source=clients/android/app/src/main/java/tv/plurx/app/data/PlaybackFileContext.kt anchor="import java.nio.charset.StandardCharsets"
     func testSharedFullQueryVocabularyAndTranslatedMediaCannotAcquireAuthority() async throws {
         Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
         let context = try await fetch(base)
@@ -110,6 +113,8 @@ final class PlaybackFileContextTests: XCTestCase {
         do { _ = try await api.pgsOverlayManifest(fileId: id, trackIndex: 2, fileContext: shared); XCTFail("Shared became Local") } catch {}
         XCTAssertNil(FileContextHTTP.lastRequest)
     }
+    // client-fix: sharing.integrate-source-renewal-and-shared-browsing source=clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt anchor="import tv.plurx.app.ui.SharedLibrariesScreen"
+    // client-fix: sharing.align-native-authenticated-detail-with-the-b-response-bound source=clients/apple/Sources/PlaybackFileContext.swift anchor="current.token == auth.token, data.count <= 4_194_304,"
     func testAuthenticatedDetailHonorsFourMiBBoundWithoutGrantingMissingLocator() async throws {
         Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
         // Three valid file inventories with the Source's bounded chapter vocabulary exceed 1 MiB.

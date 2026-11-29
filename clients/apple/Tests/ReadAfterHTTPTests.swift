@@ -156,6 +156,7 @@ final class ReadAfterHTTPTests: XCTestCase {
         XCTAssertEqual(fixture.captured.last?.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-new")
     }
 
+    // client-fix: apple.read-after-authorization-time-generation source=clients/apple/Sources/ReadAfterHTTP.swift anchor="URLProtocol.setProperty(authorization, forKey: authorizationKey, in: mutable)"
     func testAuthorizationTimeGenerationFencesReusedBearerAndOpaqueLogout() async throws {
         let saved = Session.shared.credentials
         defer { Session.shared.setCredentials(origin: saved.origin, token: saved.token) }

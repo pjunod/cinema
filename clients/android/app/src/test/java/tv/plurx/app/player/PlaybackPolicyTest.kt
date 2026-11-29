@@ -18,6 +18,7 @@ import tv.plurx.app.data.Rung
 class PlaybackPolicyTest {
 
     @Test
+    // client-fix: android.direct-dolby-vision-enhancement source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackPolicy.kt anchor="internal fun directPlaybackEnhancement("
     fun onlyOriginalDirectDolbyVisionBytesUseTheDecisionEnhancement() {
         val enhancement = tv.plurx.app.data.PlaybackEnhancement(
             listOf(tv.plurx.app.data.EnhancementBadge.DYN), emptyList(),
@@ -371,6 +372,7 @@ class LadderVerdictTest {
      * with why this socket died.
      */
     @Test
+    // client-fix: android.bound-ladder-verdict-transport source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="internal fun ladderVerdict(errorCode: Int, verdict: ControlAction?)"
     fun aTransportFailureNeverBorrowsTheServersWords() {
         for (code in listOf(2000, 2001, 2002, 2003, 2004, 2007, 2008)) {
             assertNull(
@@ -537,6 +539,7 @@ class LadderVerdictTest {
  */
 class PausedRetirementPolicyTest {
     @Test
+    // client-fix: android.paused-retirement-reopen source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="if (retiredSession != null && parksPausedPlaybackError("
     fun onlyAPausedRollingNonCompatibilityErrorParks() {
         assertTrue(parksPausedPlaybackError(false, rollingSession = true, compatibilityFailure = false))
         assertFalse(
@@ -562,6 +565,7 @@ class PausedRetirementPolicyTest {
     }
 
     @Test
+    // client-fix: android.paused-retirement-mediasession-play source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="currentPausedRetirement()?.let(::reopenAfterPausedRetirement)"
     fun theReplacementOpensWhereTheViewerLeftIt() {
         val retired = PausedRetirement(sessionId = "s1", positionMs = 40_000)
         val clock = { 41_500L }

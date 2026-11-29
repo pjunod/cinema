@@ -82,6 +82,7 @@ test("synthetic complete B Start retains original caps resume and explicit null 
  assert.equal(r._sharedContext.session_id,sid);assert.equal(r._sharedContext.source_file_id,'9007199254740993');assert.equal(r._sharedContext.source_ref.item_id,ref.item_id);assert.ok(!Object.keys(r).includes('_sharedContext'));
  for(const field of ['previous_session_id','control_sequence','reopen_reason','intent']){const before=h.requests.length;await assert.rejects(h.start(c,{...b,[field]:field==='control_sequence'?0:'unsupported'}),e=>e.code==='sharing_start_unsupported');assert.equal(h.requests.length,before);}
 });
+// client-fix: sharing.web-source-owned-burn-and-hdr-request source=crates/plurxd/src/web/core/shared-decision.js anchor="if(body.subtitle_burn!=null&&(!Number.isSafeInteger(body.subtitle_burn)||body.subtitle_burn<0||body.subtitle_burn>4095||body.native_subtitles===true))unsupported();"
 test("synthetic B Start carries a burn, an HDR10 ask and a Dolby Vision ask unchanged",async()=>{
  const h=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify(startReply()),u)),c=(await h.details(ref)).files[0].context;
  for(const extra of [{subtitle_burn:0},{hdr10:true},{subtitle_burn:3,hdr10:false},{copy:true,preserve_dolby_vision:true}]){

@@ -56,6 +56,7 @@ class SubtitlePolicyTest {
     // ---- routing -----------------------------------------------------------
 
     @Test
+    // client-fix: android.dv-required-hls-transport-policy source=clients/android/app/src/main/java/tv/plurx/app/player/SubtitlePolicy.kt anchor="internal fun desiredPlaybackTransport("
     fun androidDvDeliveryChoosesOneTransportForEveryPlanAndSubtitleRoute() {
         data class Case(
             val mode: String,
@@ -92,6 +93,7 @@ class SubtitlePolicyTest {
     }
 
     @Test
+    // client-fix: android.dv-required-hls-lifecycle-body source=clients/android/app/src/main/java/tv/plurx/app/player/SubtitlePolicy.kt anchor="internal fun playbackSessionBody("
     fun androidDvDeliveryRequiredHlsSurvivesStartSeekTracksAndRecoveryBodies() {
         val base = PlaybackMediaRecipe(
             quality = PlaybackQuality.Auto,
@@ -531,6 +533,7 @@ class SubtitlePolicyTest {
     }
 
     @Test
+    // client-fix: android.transcode-output-remains-server-owned source=clients/android/app/src/main/java/tv/plurx/app/player/SubtitlePolicy.kt anchor="internal fun subtitleSessionBody("
     fun aPlanSessionCarriesNoSubtitleFieldsAtAll() {
         val body = subtitleSessionBody(
             playbackId = "pb", requestId = "rq", startSeconds = 4.0,
@@ -605,6 +608,7 @@ class SubtitlePolicyTest {
     // ---- stall reopen fields and quality_auto -----------------------------------
 
     @Test
+    // client-fix: android.bound-stall-predecessor-alive source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="// Keep the predecessor alive through the create request"
     fun stallReopenCarriesPreviousSessionIdAndReopenReason() {
         val body = subtitleSessionBody(
             playbackId = "pb", requestId = "rq", startSeconds = 4.0,
@@ -620,6 +624,7 @@ class SubtitlePolicyTest {
     }
 
     @Test
+    // client-fix: native.caps-decision-session-binding source=clients/android/app/src/main/java/tv/plurx/app/player/SubtitlePolicy.kt anchor="internal fun bindDecisionPlan("
     fun decisionPlanBindingRepeatsCapsAndRequestsOnlyAnHdr10Transcode() {
         val transcode = bindDecisionPlan(
             body = subtitleSessionBody(
@@ -647,6 +652,8 @@ class SubtitlePolicyTest {
     }
 
     @Test
+    // client-fix: native.compatibility-rescue-sdr source=clients/android/app/src/main/java/tv/plurx/app/player/SubtitlePolicy.kt anchor="internal fun sessionHDR10Request("
+    // client-fix: android.watch-baseline-hdr10-fixture source=clients/android/app/src/main/java/tv/plurx/app/player/SubtitlePolicy.kt anchor="deliveredDynamicRange: String?"
     fun compatibilityRescueAndBurnNeverRepeatTheReplacedHdr10Plan() {
         for (mode in listOf("direct", "remux")) {
             val requestHDR10 = sessionHDR10Request(
@@ -692,6 +699,7 @@ class SubtitlePolicyTest {
     }
 
     @Test
+    // client-fix: android.sdr-subtitle-burn-acknowledgement source=clients/android/app/src/main/java/tv/plurx/app/player/SubtitlePolicy.kt anchor="internal fun subtitleSessionBody("
     fun autoBurnSendsQualityAutoTrue() {
         val body = subtitleSessionBody(
             playbackId = "pb", requestId = "rq", startSeconds = 4.0,

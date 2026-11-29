@@ -68,6 +68,7 @@ class SharedSharingManagementTest {
     @Test fun adminSourceLibraryReadBindsFullImportAndAcceptsOnlyExplicitEmptyScope(): Unit = runBlocking {
         val client = client()
         val row = SharedSharingImportSummary(uuid, server, epoch, "A", uuid, uuid, "active", precise, 3, 1, null, emptyList())
+        // client-fix: sharing.preserve-complete-native-viewer-assignment-matrices source=clients/android/app/src/main/java/tv/plurx/app/data/SharedSharingManagementClient.kt anchor="suspend fun sourceLibraries(row: SharedSharingImportSummary): SharedSharingSourceLibrariesSnapshot {"
         fun wire(libraries: String, generation: Long = precise) = """{"state":"active","import_id":"$uuid","server_id":"$server","catalogue_epoch":"$epoch","lifecycle_generation":3,"expected_assignment_generation":$generation,"libraries":$libraries}"""
         val libraries = """[{"library_id":"$precise","name":"Source library","kind":"movies","anime":false}]"""
         body = wire(libraries)

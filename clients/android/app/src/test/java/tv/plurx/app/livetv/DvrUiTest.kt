@@ -158,6 +158,7 @@ class DvrUiTest {
     }
 
     @Test
+    // client-fix: android.dvr-reorder-body-carries-json-strings source=clients/android/app/src/main/java/tv/plurx/app/livetv/DvrApi.kt anchor="internal fun dvrReorderBody(ids: List<String>): JsonObject ="
     fun theReorderBodyCarriesTheIdsAsJsonStringsInOrder() {
         val body = dvrReorderBody(listOf("r-2", "r-1", "r-3"))
         assertEquals(setOf("ids"), body.keys)

@@ -26,6 +26,7 @@ final class ReadAfterReceiptTests: XCTestCase {
         XCTAssertNil(state.request(generation: 1, currentGeneration: current)?.index)
     }
 
+    // client-fix: apple.read-after-unknown-write-retires-inflight-floor source=clients/apple/Sources/ReadAfterReceipt.swift anchor="func observe(_ value: String?, mutating: Bool, request: Request,"
     func testUnknownWriteRetiresInFlightKnownReplies() throws {
         let state = ReadAfterReceipt(), current = { UInt64(1) }
         let old = try XCTUnwrap(state.request(generation: 1, currentGeneration: current))

@@ -14,6 +14,7 @@ class ContinuousUnexposedPinsTest {
         put("reserved", JsonArray(reserved)); put("disposed", JsonArray(disposed.map { JsonPrimitive(it.toString(16).padStart(64, '0')) }))
     }
 
+    // client-fix: android.superseded-owners-dispose-unexposed-pins source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousUnexposedPins.kt anchor="internal object ContinuousUnexposedPins {"
     @Test fun supersededOwnersDisposeOnlyPinsThatNeverReachedTheQueue() {
         // A switch leaves the old owner one pin scheduled ahead of the boundary
         // that no loader ever opened; it previously stayed reserved until End.

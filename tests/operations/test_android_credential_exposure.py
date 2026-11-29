@@ -74,6 +74,7 @@ TRANSFER_SECTIONS = ("cloud-backup", "device-transfer")
 class AndroidDispatcherDiagnosticWiringCase(unittest.TestCase):
     """The behavioral listener is installed on the shared debug network path."""
 
+    # client-fix: android.debug-dispatcher-observation-wiring source=clients/android/app/src/main/java/tv/plurx/app/data/Net.kt anchor="if (BuildConfig.DEBUG) eventListenerFactory(NetCallDiagnostics.factory())"
     def test_debug_timing_is_installed_without_a_dispatcher_split(self) -> None:
         net = (ANDROID / "app/src/main/java/tv/plurx/app/data/Net.kt").read_text(encoding="utf-8")
         app = (ANDROID / "app/src/main/java/tv/plurx/app/PlurxApp.kt").read_text(encoding="utf-8")
@@ -93,6 +94,7 @@ class AndroidDispatcherDiagnosticWiringCase(unittest.TestCase):
 class BookReaderCredentialBoundaryCase(unittest.TestCase):
     """A future book button must not reinstate the account-URL export."""
 
+    # client-fix: clients.book-actions-stay-inside-plurx source=clients/android/app/src/main/java/tv/plurx/app/ui/DetailScreen.kt anchor="onReadPdf(playable.id, playable.size)"
     def test_mobile_book_actions_keep_account_urls_inside_plurx(self) -> None:
         android = ANDROID_DETAIL.read_text(encoding="utf-8")
         apple = APPLE_DETAIL.read_text(encoding="utf-8")
@@ -102,6 +104,7 @@ class BookReaderCredentialBoundaryCase(unittest.TestCase):
         self.assertNotIn("Session.shared.mediaURL(", apple)
         self.assertNotIn("openBookExternally", apple)
 
+    # client-fix: android.pdf-selected-size-and-profile source=clients/android/app/src/main/java/tv/plurx/app/ui/PdfReaderScreen.kt anchor="if (temporary.length() != expectedSize)"
     def test_pdf_download_checks_selected_size_and_profile(self) -> None:
         """The selected edition and signed-in profile survive the download."""
         detail = ANDROID_DETAIL.read_text(encoding="utf-8")
@@ -111,6 +114,7 @@ class BookReaderCredentialBoundaryCase(unittest.TestCase):
         self.assertIn("if (temporary.length() != expectedSize)", reader)
         self.assertIn("Session.canonicalPrimaryOrigin() != origin || Session.token != token", reader)
 
+    # client-fix: android.pdf-page-failure-and-scroll-reset source=clients/android/app/src/main/java/tv/plurx/app/ui/PdfReaderScreen.kt anchor="bitmap?.recycle()"
     def test_pdf_page_error_is_local_and_scroll_resets_per_page(self) -> None:
         """A bad page stays in the reader and navigation begins at its top."""
         reader = ANDROID_PDF_READER.read_text(encoding="utf-8")
@@ -158,6 +162,7 @@ class AndroidBackupExclusionCase(unittest.TestCase):
             "to Google on every API <= 30 device",
         )
 
+    # client-fix: android.credential-datastore-excluded-from-backup-and-transfer source=clients/android/app/src/main/res/xml/data_extraction_rules.xml anchor="<exclude domain=\"file\" path=\"datastore/\" />"
     def test_extraction_rules_exclude_the_store_from_every_transfer(self) -> None:
         root = ET.parse(RES_XML / "data_extraction_rules.xml").getroot()
         self.assertEqual(root.tag, "data-extraction-rules")
@@ -834,6 +839,7 @@ class AndroidEffectiveSignerCase(unittest.TestCase):
 class AndroidLineageCapabilityCase(unittest.TestCase):
     """A rotated APK must keep the installed app's data capability."""
 
+    # client-fix: android.release-lineage-installed-data-capability source=scripts/sign-android-release anchor="def validate_lineage(apksigner: str, lineage: Path, expected_new: str) -> None:"
     def test_old_signer_without_installed_data_is_rejected(self) -> None:
         helper = runpy.run_path(str(ROOT / "scripts/sign-android-release"))
         validate = helper["validate_lineage"]

@@ -23,6 +23,7 @@ class PlaybackTransportReserveTest {
     ) = playbackTransportOnScreen(isInPip, controlsVisible, panel, mode, faulted)
 
     @Test
+    // client-fix: android.playback-info-reserves-only-a-composed-transport source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="playbackTransportOnScreen(isInPip, controlsVisible, panel, statsMode, blockingFault != null),"
     fun infoPanelInAnyModeButMiniHidesTheTransport() {
         for (mode in listOf(PlaybackStatsMode.Standard, PlaybackStatsMode.Details, PlaybackStatsMode.Debug)) {
             assertFalse("$mode must not reserve transport height", onScreen(panel = PlayerPanel.Info, mode = mode))

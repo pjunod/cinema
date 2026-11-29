@@ -439,6 +439,7 @@ test('continuous Auto selection uses bound video and shared audio delivery budge
  assert.throws(()=>context.continuousQualityBoundCatalog(raw,{...family,audio:{peak_bps:Number.MAX_SAFE_INTEGER}}),/budget shape/);
 });
 
+// client-fix: web.processed-hdr10-qualified-auto source=crates/plurxd/src/web/playback-policy.js anchor="const processed = eligible.filter(candidate => candidate.processed_hdr10 === true" supplements=android.processed-hdr10-qualified-auto
 test('processed HDR10 Auto preference requires production proof, decoder and link admission',()=>{
  const policy=require('../../crates/plurxd/src/web/playback-policy.js');
  const original={id:'1'.repeat(32),recipe_digest:Array(32).fill(1),route:'remux',

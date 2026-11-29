@@ -24,6 +24,7 @@ class InvitationRouterSamplesTest {
             value.getValue("operation").jsonPrimitive.content to value.getValue("response").toString().toByteArray(Charsets.UTF_8)
         }
     }
+    // client-fix: android.invitation-router-envelope source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationWire.kt anchor="fun start(bytes: ByteArray)" supplements=android.invitation-wire
     @Test fun productionParserAcceptsActualHomeRouterRepliesAndEnrollmentRelations() {
         val rows = samples(exactReadOnly = true)
         val registration = InvitationWire.phoneReply(rows.getValue("phones"))
@@ -43,6 +44,7 @@ class InvitationRouterSamplesTest {
         val lookup = InvitationWire.lookup(rows.getValue("lookup"))
         assertEquals(confirm.consent.receiver_id, lookup.receiver_id)
     }
+    // client-fix: android.invitation-loopback-transport source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationApi.kt anchor="builder.post(bytes.toRequestBody(\"application/json\".toMediaType()))" supplements=android.invitation-wire
     @Test fun realLoopbackHomeTransportDecodesRedactedRouterSchemaAndUsesOnlySelectedHomeAuthority() = runBlocking {
         val body = samples().getValue("phones")
         val expected = InvitationWire.phoneReply(body)

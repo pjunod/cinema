@@ -15,9 +15,21 @@ VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["work
 
 
 class MobileBuildClaimCase(unittest.TestCase):
+    # client-fix: apple.build-49-documentation-alignment source=docs/apple-builds/history-through-build-78.md anchor="build `49`"
+    # client-fix: apple.build-64-release-claims source=clients/apple/project.yml anchor="Set :CFBundleVersion ${number}"
+    # client-fix: apple.build-65-release-claims source=docs/clients/APPLE-CLIENT-PARITY.md anchor="the Apple build number is derived at"
+    # client-fix: apple.build-67-release-claims source=clients/apple/project.yml anchor="Set :CFBundleVersion ${number}"
+    # client-fix: apple.build-98-m5b-release-claim source=clients/apple/project.yml anchor="Set :CFBundleVersion ${number}"
+    # client-fix: apple.build-102-m5b-release-claim source=clients/apple/project.yml anchor="Set :CFBundleVersion ${number}"
+    # client-fix: apple.build-103-m5b-release-claim source=clients/apple/project.yml anchor="Set :CFBundleVersion ${number}"
+    # client-fix: clients.playback-info-release-documentation source=clients/android/README.md anchor="> Status: **v"
+    # client-fix: clients.calm-library-release-claims source=clients/android/README.md anchor="> Status: **v"
+    # client-fix: android.watch-preflight-build-claim source=clients/android/README.md anchor="Status: **v"
+    # client-fix: android.build-152-baseline-claim source=clients/android/README.md anchor="> Status: **v"
     def test_repository_build_claims_match_release_inputs(self) -> None:
         self.assertEqual(check_repository(ROOT), ())
 
+    # client-fix: clients.build-counters-claimed-by-their-generators source=clients/apple/project.yml anchor="Set :CFBundleVersion ${number}"
     def test_a_status_line_that_quotes_a_build_number_is_rejected(self) -> None:
         """Build numbers are derived by scripts/build-number, never mirrored."""
         for path, before, after in (

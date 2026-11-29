@@ -102,6 +102,7 @@ class PGSOverlayControllerTest {
     )
 
     @Test
+    // client-fix: android.pgs-overlay-seek-clears-a-stale-frame source=clients/android/app/src/main/java/tv/plurx/app/player/AndroidPGSOverlay.kt anchor="loadWindow(ready, index, position, checkNotNull(plan.window), clearFrame = plan.clearNow)"
     fun aSeekIntoTheRefreshMarginDropsTheStaleFrameAtOnce() = runTest {
         val source = FakeSource(manifest)
         // c5's image is still on its way when the viewer seeks onto it.
@@ -125,6 +126,7 @@ class PGSOverlayControllerTest {
     }
 
     @Test
+    // client-fix: android.pgs-overlay-keeps-a-covering-load-and-backs-off source=clients/android/app/src/main/java/tv/plurx/app/player/AndroidPGSOverlay.kt anchor="PGSOverlaySeekAction.Await -> if (plan.clearNow) show(null)"
     fun aPlayerEventDoesNotCancelTheLoadThatCoversItsPosition() = runTest {
         val source = FakeSource(manifest)
         source.gated[hash('e')] = CompletableDeferred()

@@ -42,6 +42,7 @@ final class OffloadTests: XCTestCase {
         XCTAssertEqual(OffloadStatusModel.statusLine(answer), "Offloaded · Curator is downloading it.")
     }
 
+    // client-fix: apple.offload-status-loop-ends-when-the-title-is-back source=clients/apple/Sources/Offload.swift anchor="static func isGone(_ answer: OffloadAnswer) -> Bool { answer.state == \"on_disk\" }"
     func testATitleThatCameBackOrIsNoLongerOffloadedEndsTheStatusLoop() {
         XCTAssertTrue(OffloadStatusModel.isGone(OffloadAnswer(matched: true, state: "on_disk", message: "")))
         XCTAssertFalse(OffloadStatusModel.isGone(OffloadAnswer(matched: true, state: "downloading", message: "")))

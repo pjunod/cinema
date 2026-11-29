@@ -42,6 +42,7 @@ final class AppKitTests: XCTestCase {
         XCTAssertEqual(menu.items.last?.keyEquivalent, "q")
     }
 
+    // client-fix: desktop.macos-compact-menu-rows source=clients/server-tray/macos/Sources/PlurxTrayUI/MenuRenderer.swift anchor="public static let maximumTitleWidth: CGFloat = 320" supplements=desktop.macos-error-details-and-menu-completion
     func testLongMenuRowsStayCompactAndKeepFullDetails() throws {
         var state = snapshot(.running)
         let full = String(repeating: "W", count: 200)

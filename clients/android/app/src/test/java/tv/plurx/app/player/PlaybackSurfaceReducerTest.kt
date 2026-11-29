@@ -40,6 +40,7 @@ class PlaybackSurfaceReducerTest {
     // ------------------------------------------------------ the table itself
 
     @Test
+    // client-fix: android.fixture-elvis-arms-carry-an-element-type source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackSurface.kt anchor="val defaultActions: List<SurfaceAction> = emptyList(),"
     fun classesAreTheFixtureVerbatim() {
         val classes = contract.getValue("classes").jsonObject
         assertEquals(
@@ -118,6 +119,8 @@ class PlaybackSurfaceReducerTest {
     }
 
     @Test
+    // client-fix: android.media-wait-intent-retirement-parity source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackSurface.kt anchor="SurfaceSources.MEDIA_WAITING," supplements=apple.media-wait-intent-retirement-parity
+    // client-fix: android.shared-playback-failure-sources source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackSurface.kt anchor="SurfaceSources.STARTUP_EXHAUSTED,"
     fun sourcesAreTheFixtureVerbatimAndInOrder() {
         val rows = contract.getValue("sources").jsonArray.map { it.jsonObject }
         assertEquals(
@@ -193,6 +196,7 @@ class PlaybackSurfaceReducerTest {
     // ------------------------------------------------------------- the cases
 
     @Test
+    // client-fix: android.plan-load-failure-is-the-contracts-terminal source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="fault = preplayerStoppedFault(\"Couldn't start playback.\"),"
     fun everyFixtureCaseRuns() {
         val cases = contract.getValue("cases").jsonArray.map { it.jsonObject }
         assertTrue("the fixture has no cases", cases.isNotEmpty())
@@ -417,6 +421,7 @@ class PlaybackSurfaceReducerTest {
     }
 
     @Test
+    // client-fix: android.surface-system-interruption-source source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackSurface.kt anchor="retiredBy = setOf(SurfaceRetirement.SystemResumed),"
     fun aSystemResumeRetiresOnlyTheSystemHold() {
         // `system_resumed` is a SOURCE override, not a class rule: the server's
         // own `control_hold` is a `hold` too and must outlive the system's

@@ -113,6 +113,7 @@ const infoEnd = source.indexOf("function patchPlaybackInfoRows(", infoStart);
 const info = new Function("esc", source.slice(infoStart, infoEnd) + "\nreturn {playbackInfoOverview, playbackInfoMarkup};")(
   value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
 );
+// client-fix: clients.playback-info-picture-provenance source=crates/plurxd/src/web/player/stats.js anchor="function playbackInfoOverview("
 const missingPicture = info.playbackInfoOverview({
   method: "Transcode · cached", player_state: "Playing", decode_resolution: "Unavailable",
   source_resolution: "3840×2160", stream_frame: "Unavailable", client_loaded: "12.0 s", stalls: "0",

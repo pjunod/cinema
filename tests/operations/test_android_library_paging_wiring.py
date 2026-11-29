@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class AndroidLibraryPagingWiringCase(unittest.TestCase):
+    # client-fix: android.library-local-loader-production-bridge source=clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt anchor="pager.setDriveToCompletion(rows || filter != WatchFilter.Everything || query.isNotBlank())" supplements=android.library-filter-and-focus-wiring
     def test_view_model_route_uses_the_same_grid_and_watch_filter_policy(self):
         screen = (ROOT / "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt").read_text()
         public = screen.split("fun LibraryScreen(", 1)[1].split("internal fun LibraryScreen(", 1)[0]

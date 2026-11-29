@@ -7,6 +7,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ContinuousPeriodBindingsTest {
+    // client-fix: android.controlled-callbacks-bound-to-timeline-source source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousSourceRegistry.kt anchor="internal class ContinuousPeriodBindings<T : Any> {"
     @Test fun maskedPlaylistPeriodsRequireTheirSourceSequenceAndLiveOwner() {
         val bindings = ContinuousPeriodBindings<Any>()
         val owner = Any()

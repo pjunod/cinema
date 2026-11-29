@@ -24,6 +24,7 @@ class CapsPolicyTest {
     }
 
     @Test
+    // client-fix: direct-gpt.android-display-peak-provenance source=clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt anchor="peak_source = peak?.source,"
     fun peakWireIsExplicitAndSnapshotDoesNotFollowLaterPreferences() {
         fun document(peak: DisplayPeak?) = capsDocument(
             videoCodecCaps(listOf(VideoDecoderLimit("hevc", 2160))), listOf("aac"),
@@ -79,6 +80,7 @@ class CapsPolicyTest {
     }
 
     @Test
+    // client-fix: android.decoder-envelope-media3-admits source=clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt anchor="selector.isVideoSizeAndRateSupportedV21(width, height, rate)"
     fun decoderEnvelopeAsksMedia3AtEveryRectangleAndRate() {
         val source = java.io.File("src/main/java/tv/plurx/app/data/Caps.kt").readText()
         val limits = source.substringAfter("private fun videoDecoderLimits(").substringBefore("    /**")
@@ -91,6 +93,7 @@ class CapsPolicyTest {
     }
 
     @Test
+    // client-fix: android.hls-hevc-retains-measured-envelope source=clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt anchor="if (displayAwareAuto || (entry.codec == \"hevc\" && !hlsHevcSampleEntries.isNullOrEmpty())) {"
     fun hlsHevcKeepsMeasuredEnvelopeWhenDisplayAwareAutoIsOff() {
         fun document(entries: List<VideoDecoderLimit>, claim: List<String>) = capsDocument(
             videoCodecCaps(entries), listOf("aac"), emptySet(), emptyList(),
@@ -126,6 +129,7 @@ class CapsPolicyTest {
     }
 
     @Test
+    // client-fix: android.tcl-decoder-envelope-compaction source=clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt anchor="internal fun compactVideoEntries(rows: List<VideoEntry>): List<VideoEntry>"
     fun mediatekRegistryCompactsThroughActualWirePolicyWithoutDroppingProfiles() {
         // Review registry: six AVC, four HEVC, four AV1, five VP9 and one MPEG2
         // mapped profiles, each exposed by regular, low-latency and software components.
@@ -161,6 +165,7 @@ class CapsPolicyTest {
     }
 
     @Test
+    // client-fix: android.per-codec-video-height-caps source=clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt anchor="internal data class VideoDecoderLimit("
     fun videoCapsKeepTheBestHeightForEachCodec() {
         val caps = videoCodecCaps(
             listOf(
@@ -185,6 +190,7 @@ class CapsPolicyTest {
     }
 
     @Test
+    // client-fix: android.software-video-decoder-ceiling source=clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt anchor="val hardwareAccelerated: Boolean = true"
     fun softwareDecoderClaimsStopAtHdUnlessHardwareProvesMore() {
         val softwareOnly = videoCodecCaps(
             listOf(
@@ -204,6 +210,7 @@ class CapsPolicyTest {
     }
 
     @Test
+    // client-fix: android.google-tv-dolby-vision-detection source=clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt anchor="private fun decoderDolbyVisionProbe()"
     fun capabilityDiagnosticsExplainWhyDolbyVisionWasNotClaimed() {
         assertEquals(
             "display-no-dv",
@@ -371,6 +378,7 @@ class CapsPolicyTest {
     }
 
     @Test
+    // client-fix: android.audio-route-sink-claim source=clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt anchor="internal fun audioSinkClaims("
     fun theAudioSinkClaimFollowsTheRouteAndPassesBitstreamsOnlyToTheSink() {
         // A handset: stereo PCM, software E-AC-3 decode, no receiver.
         val phone = audioSinkClaims(setOf("audio/eac3"), emptySet(), pcmChannels = 2)

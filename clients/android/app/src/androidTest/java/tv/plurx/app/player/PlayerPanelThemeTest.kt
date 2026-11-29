@@ -15,6 +15,7 @@ import tv.plurx.app.ui.theme.PlurxTheme
 class PlayerPanelThemeTest {
     @get:Rule val compose = createComposeRule()
 
+    // client-fix: android.playback-panel-light-theme-contrast source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="color = if (selected) Accent else OnBg" supplements=android.prepared-video-surface-coordinate-space
     @Test fun lightPlaybackPanelHasVisibleUnselectedRowsAndSwitchLabels() {
         compose.setContent {
             PlurxTheme(ThemeId.Classic, Appearance.Light) {

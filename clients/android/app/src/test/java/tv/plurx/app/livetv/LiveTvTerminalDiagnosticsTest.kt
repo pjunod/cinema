@@ -23,6 +23,7 @@ class LiveTvTerminalDiagnosticsTest {
             android.os.Bundle::class.java, java.lang.Long.TYPE,
         ).apply { isAccessible = true }.newInstance(message, cause, code, null, 0L)
 
+    // client-fix: android.live-terminal-observation-wire-boundary source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvTerminalDiagnostics.kt anchor="internal class LiveTvTerminalDiagnostics"
     @Test fun terminalWireKeepsActualMedia3CodeButNeverExceptionPayloadOrDynamicClassName() {
         val error = playbackError("private title/account/session", CapabilitySecretException(),
             PlaybackException.ERROR_CODE_IO_UNSPECIFIED)

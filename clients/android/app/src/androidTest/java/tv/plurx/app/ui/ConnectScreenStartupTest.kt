@@ -13,6 +13,7 @@ import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class ConnectScreenStartupTest {
+    // client-fix: android.qr-scanner-lazy-startup source=clients/android/app/src/main/java/tv/plurx/app/ui/AuthScreens.kt anchor="GmsBarcodeScanning.getClient(context, options).startScan()"
     @Test fun connectionScreenOpensWithoutStartingQrScanner() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val intent = Intent(instrumentation.targetContext, MainActivity::class.java)

@@ -17,6 +17,9 @@ import tv.plurx.app.data.ReopenReason
 /** Regression guards for the production stall-reopen transition. */
 class StallBudgetTest {
     @Test
+    // client-fix: android.bound-stall-downgrade source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="private suspend fun onStall(event: OpenPlaybackStallTracker.Event)"
+    // client-fix: android.bound-stall-budget-logic source=clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt anchor="internal class StallReopenBudget"
+    // client-fix: android.stall-budget-test-format source=clients/android/app/src/test/java/tv/plurx/app/player/StallBudgetTest.kt anchor="class StallBudgetTest"
     fun budgetStopsAfterThreeSameRungAnswers() {
         val budget = StallReopenBudget()
         budget.seed(240)
@@ -58,6 +61,8 @@ class StallBudgetTest {
     }
 
     @Test
+    // client-fix: android.stall-budget-seek-reset source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="fun seekTo(targetMs: Long)"
+    // client-fix: android.stall-budget-reset-count-and-coordinator-invalidation source=clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt anchor="fun resetForUserAction()"
     fun resetForUserActionResetsBudgetAndAdvancesSequence() {
         val budget = StallReopenBudget()
         budget.seed(240)
@@ -81,6 +86,7 @@ class StallBudgetTest {
     }
 
     @Test
+    // client-fix: android.stall-budget-subtitle-test-fix source=clients/android/app/src/test/java/tv/plurx/app/player/StallBudgetTest.kt anchor="class StallBudgetTest"
     fun consecutiveUserActionsAdvanceSequenceMonotonically() {
         val budget = StallReopenBudget()
 
@@ -93,6 +99,7 @@ class StallBudgetTest {
     }
 
     @Test
+    // client-fix: android.stall-controller-monotonic-invalidation source=clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt anchor="class ControllerStallGuard("
     fun viewerSeekResetsBudgetAndCannotReuseAStallRequestToken() {
         val budget = StallReopenBudget()
         val guard = ControllerStallGuard(budget)
@@ -110,6 +117,7 @@ class StallBudgetTest {
     }
 
     @Test
+    // client-fix: android.live-session-seek-stall-reset source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="stallGuard.viewerSeek {"
     fun viewerSeekResetsExhaustedBudgetBeforeReplacement() {
         val budget = StallReopenBudget()
         budget.seed(240)
@@ -169,10 +177,12 @@ class StallBudgetTest {
     }
 
     @Test
+    // client-fix: android.bound-stall-400-fallback source=clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt anchor="suspend fun reopenAfterStall("
     fun badRequestRetriesExactlyOnceUnboundWithFreshRequestId() = runBlocking {
         val calls = mutableListOf<CreateSessionReq>()
         val badRequest = TestBadRequest()
         val coordinator = SessionCreateCoordinator(
+            // client-fix: android.stall-coordinator-create-callback source=clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt anchor="private val createSession: suspend (CreateSessionReq) -> HlsStart"
             createSession = { body ->
                 calls += body
                 if (calls.size == 1) throw badRequest
@@ -306,6 +316,7 @@ class StallBudgetTest {
     }
 
     @Test
+    // client-fix: android.stall-response-invalidation-race source=clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt anchor="private fun retainIfCurrent(hls: HlsStart, isCurrent: () -> Boolean)"
     fun newerUserCreateIsTheFinalServerMutationAfterInFlightFallback() = runBlocking {
         val budget = StallReopenBudget()
         val calls = mutableListOf<CreateSessionReq>()

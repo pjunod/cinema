@@ -100,6 +100,7 @@ test("a paused rolling session's failure parks and Play reopens it", () => {
 // Play after a pause of a minute or more is a natural quality boundary. An
 // optional Auto upgrade delegates to the retained-incumbent owner; it must
 // leave attached playback alone and stand down when a newer intent wins.
+// client-fix: web.play-after-a-long-pause-never-seeks-on-a-retained-route source=crates/plurxd/src/web/player/transport.js anchor="async function resumeQualityBoundary(p){"
 test("Play after a long pause never seeks when Auto keeps the route", async () => {
   const toggle = declaration("togglePlay");
   assert.doesNotMatch(toggle, /if\(qualityBoundary\) seekTo\(/,

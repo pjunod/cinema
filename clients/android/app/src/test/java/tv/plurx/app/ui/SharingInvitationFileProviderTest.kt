@@ -36,6 +36,7 @@ class SharingInvitationFileProviderTest {
         }
     }
 
+    // client-fix: sharing.android-immutable-export-uri source=clients/android/app/src/main/java/tv/plurx/app/ui/SharedSharingInvitationTools.kt anchor="internal fun writeSharingInvitationImage(directory: File, bitmap: Bitmap)"
     @Test fun laterSharesCannotReplaceTheInvitationVisibleThroughAnEarlierGrantedUri() {
         val context = RuntimeEnvironment.getApplication()
         val authority = context.packageName + ".sharing-files"
@@ -66,6 +67,7 @@ class SharingInvitationFileProviderTest {
         } finally { directory.deleteRecursively() }
     }
 
+    // client-fix: sharing.android-independent-file-providers source=clients/android/app/src/main/java/tv/plurx/app/ui/SharedSharingInvitationTools.kt anchor="class SharingInvitationFileProvider : FileProvider()" supplements=sharing.invitation-qr-exchange
     @Test fun sharingPngAndDiagnosticsZipResolveThroughIndependentProvidersAndPaths() {
         val context = RuntimeEnvironment.getApplication()
         val sharingAuthority = context.packageName + ".sharing-files"

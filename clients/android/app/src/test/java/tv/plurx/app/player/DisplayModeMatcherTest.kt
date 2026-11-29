@@ -33,6 +33,7 @@ class DisplayModeMatcherTest {
         assertTrue(detail.endsWith(" withdrawn=true"))
     }
 
+    // client-fix: android.display-mode-timeout-withdraws-the-request source=clients/android/app/src/main/java/tv/plurx/app/player/DisplayModeMatcher.kt anchor="internal fun clearsDisplayModeRequestAfterWait(matched: Boolean, stillOwner: Boolean, late: Boolean): Boolean ="
     @Test fun timedOutPrepareWaitWithdrawsTheRequestOnlyWhileItStillOwnsTheWindow() {
         assertTrue(
             "a timeout under the current owner must clear preferredDisplayModeId",

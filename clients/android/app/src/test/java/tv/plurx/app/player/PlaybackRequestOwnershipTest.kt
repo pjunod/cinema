@@ -32,6 +32,7 @@ class PlaybackRequestOwnershipTest {
     }
 
     @Test
+    // client-fix: android.media-request-and-transport-ownership source=clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt anchor="fun setPlaybackRequested(intent: PlaybackIntent, requested: Boolean, apply: (Boolean) -> Unit)"
     fun delayedRecipeCreateSurvivesPauseAndAttachesPausedBeforeResume() = runBlocking {
         for (stall in listOf(false, true)) {
             val budget = StallReopenBudget()

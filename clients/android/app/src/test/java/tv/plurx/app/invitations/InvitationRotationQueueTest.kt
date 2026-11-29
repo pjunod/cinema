@@ -4,6 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class InvitationRotationQueueTest {
+    // client-fix: android.invitation-explicit-unknown source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationModel.kt anchor="if (current(generation)) rotation.unknown(receiver)" supplements=android.invitation-wire
     @Test fun explicitUnknownEnrollmentDoesNotDrainPendingTokenUntilFreshExplicitRetry() {
         val queue = InvitationRotationQueue(); queue.offer("callback-token")
         val bindings = mapOf("screen" to "same-ready-consent")
@@ -13,6 +14,7 @@ class InvitationRotationQueueTest {
         queue.explicitRetry("screen"); assertEquals(listOf("screen"), queue.remaining(bindings).map { it.first })
         assertTrue(queue.remaining(emptyMap()).isEmpty())
     }
+    // client-fix: android.invitation-rotation-per-screen source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationRotationQueue.kt anchor="confirmed[it.key] != (current to it.value)" supplements=android.invitation-wire
     @Test fun firstScreenSuccessDoesNotDropSecondUncertainRenewalOrEnableAnOffScreen() {
         val queue = InvitationRotationQueue(); queue.offer("sdk-token")
         var bindings = mapOf("one" to "one-start", "two" to "two-start")

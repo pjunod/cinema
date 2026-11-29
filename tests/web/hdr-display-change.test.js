@@ -35,6 +35,7 @@ function harness({hdr,withListener=true,pqProbed=true}){
     this.h={watch:watchDisplayDynamicRange,caps:()=>PLAY_CAPS,q:()=>CAPS_Q};`,ctx);
   return {...ctx.h,query,fire:()=>listeners.forEach(fn=>fn()),listeners};
 }
+// client-fix: claude.web-hdr-display-claim-follows-browser source=crates/plurxd/src/web/player/decode-tiers.js anchor="function watchDisplayDynamicRange(){"
 test("a display that turns HDR after boot is claimed for the next session",()=>{
   const h=harness({hdr:false});
   assert.equal(h.caps().hdr10t,0);assert.match(h.q(),/&hdr=0/);

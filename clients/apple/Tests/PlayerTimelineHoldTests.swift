@@ -16,6 +16,7 @@ private final class TimelineRepeatClock {
 final class PlayerTimelineHoldTests: XCTestCase {
     private func settle() async { for _ in 0..<20 { await Task.yield() } }
 
+    // client-fix: apple.tv-held-timeline-preview source=clients/apple/Sources/PlayerRemoteAdapter.swift anchor="func begin(_ input: PlayerContractInput, preview:"
     func testHoldKeepsPreviewingAndReleaseFencesLateTicks() async {
         let clock = TimelineRepeatClock()
         let hold = PlayerTimelineHoldRepeater(wait: clock.wait)

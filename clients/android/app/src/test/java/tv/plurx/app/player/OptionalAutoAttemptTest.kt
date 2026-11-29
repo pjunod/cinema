@@ -25,6 +25,7 @@ class OptionalAutoAttemptTest {
             SubtitleSelection(SubtitleMode.OFF), 0, CodecPolicy.AUTO, DynamicRangePolicy.AUTO)
     }
 
+    // client-fix: android.optional-auto-failure-retains-executing-choice source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt anchor="internal fun restoreOptionalAutomaticCandidate("
     @Test fun failedOptionalTargetRestoresExecutingFrozenRecipeOnTheNextControlEnvelope() {
         val f = Fixture()
         val standing = f.selection(f.executing)
@@ -77,6 +78,7 @@ class OptionalAutoAttemptTest {
     // Review M4: an in-player seek, reopen or player swap after the target was
     // published used to leave the abandoned target as the standing ask. While
     // the candidate revision is still the attempt's, it is withdrawn.
+    // client-fix: android.optional-auto-withdraw-to-standing source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt anchor="fun withdraw(intent: PlaybackIntent): Boolean ="
     @Test fun failedOptionalTargetIsWithdrawnEvenAfterTheExecutionMovedUnderIt() {
         val f = Fixture()
         f.intent.beginSeek(1_500_000L, 1_480_000L)

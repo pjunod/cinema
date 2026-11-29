@@ -380,6 +380,7 @@ final class PlaybackControlSessionTests: XCTestCase {
     /// final reporter has stopped. URLSession raises an Objective-C exception
     /// (rather than returning an Error) if one of those reporters creates its
     /// end request after invalidation.
+    // client-fix: apple.final-reporter-joins-before-transport-invalidation source=clients/apple/Sources/PlaybackControlSession.swift anchor="func endAndWait() async"
     private func tearDownTransport(
         _ session: PlaybackControlSession,
         _ urlSession: URLSession
@@ -403,6 +404,7 @@ final class PlaybackControlSessionTests: XCTestCase {
         throw ExchangeTimeout()
     }
 
+    // client-fix: apple.control-reporter-executor-assumption source=clients/apple/Sources/PlaybackControlSession.swift anchor="private let latest = PlaybackControlLatestCapture()"
     func testAStartedSessionExchangesWhatThePlayerReported() async throws {
         controlExchanges.reset()
         let player = PlayerStub()
@@ -487,6 +489,8 @@ final class PlaybackControlSessionTests: XCTestCase {
         XCTAssertEqual(reads, 2, "cadence reads the capture slot, never AVPlayer")
     }
 
+    // client-fix: https.apple-subtitle-callback-helper-defined-once source=clients/apple/Tests/PlaybackControlSessionTests.swift anchor="func takeAll() -> [@MainActor @Sendable () -> Void] {"
+    // client-fix: https.apple-subtitle-failure-fixture-holds-complete-readiness-batch source=clients/apple/Tests/PlaybackControlSessionTests.swift anchor="let queuedBatch = callbacks.takeAll()" supplements=https.qualification-client-corrections
     func testQueuedSubtitleFailureIsDeliveredOnlyToItsCurrentIntent() async throws {
         try await assertQueuedSubtitleReadinessIsFenced(replaceSession: nil, unavailable: true)
     }
@@ -511,6 +515,7 @@ final class PlaybackControlSessionTests: XCTestCase {
         try await assertQueuedSubtitleReadinessIsFenced(replaceSession: false)
     }
 
+    // client-fix: https.apple-subtitle-ready-fixture-holds-complete-readiness-batch source=clients/apple/Tests/PlaybackControlSessionTests.swift anchor="let queuedBatch = callbacks.takeAll()" supplements=https.qualification-client-corrections
     func testQueuedSubtitleReadinessIsDeliveredForItsCurrentSession() async throws {
         try await assertQueuedSubtitleReadinessIsFenced(replaceSession: nil)
     }
@@ -519,6 +524,7 @@ final class PlaybackControlSessionTests: XCTestCase {
         try await assertQueuedSubtitleReadinessIsFenced(replaceSession: nil, newIntent: true)
     }
 
+    // client-fix: https.apple-terminal-fixture-holds-actual-captured-response source=clients/apple/Tests/PlaybackControlSessionTests.swift anchor="XCTAssertEqual(controlExchanges.firstResponse(withReadiness: \"ready\"), 1)" supplements=https.qualification-client-corrections
     func testEndRevokesATerminalPublicationAlreadyPastTheCaptureGuard() async throws {
         controlExchanges.reset()
         // The first response is already terminal. Blocking every scheduled

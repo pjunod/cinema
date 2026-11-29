@@ -50,6 +50,7 @@ class MarkerLabelTest {
     }
 
     @Test
+    // client-fix: clients.marker-provenance-auto-skip source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="val isAutoSkipEligible: Boolean"
     fun provenanceControlsExactnessAndAutomaticEligibility() {
         val manual = Net.json.decodeFromString(
             Marker.serializer(),
@@ -78,6 +79,7 @@ class MarkerLabelTest {
      * still appears; what is withheld is the seek nobody asked for.
      */
     @Test
+    // client-fix: clients.preview-is-never-auto-skipped source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="kind == \"preview\" -> false"
     fun aPreviewIsNeverAutomaticWhateverItsProvenance() {
         val preview = Net.json.decodeFromString(
             Marker.serializer(),

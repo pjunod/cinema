@@ -46,6 +46,7 @@ class ServerEnhancement(unittest.TestCase):
     MEL_ROW = {"badge": "FEL", "active": False, "text":
                "MEL: minimal enhancement layer — it adds no picture detail; the Dolby grade is in the RPU"}
 
+    # client-fix: linux-player.mel-layer-row-from-el-kind source=clients/linux-player/plurx_player/badges.py anchor="mel = enhancement.get(\"el_kind\") == \"mel\""
     def test_mel_title_keeps_the_servers_mel_row_on_a_processed_route(self):
         # A Profile 7 MEL title: the server names the layer MEL and the
         # report proves no full layer, so the row must not read as missing FEL.
@@ -142,6 +143,7 @@ class Provenance(unittest.TestCase):
                 "effective_processing": dict(self.REPORT, **dict({"dv_metadata": self.META, "display_target": self.TARGET}, **report))}
 
     @unittest.skipUnless(CONTRACT.exists(), "needs the plurx source tree")
+    # client-fix: linux-player.deb-build-skips-playback-info-contract source=clients/linux-player/debian/rules anchor="--allow-skip test_badges.Provenance.test_labels_equal_the_contract"
     def test_labels_equal_the_contract(self):
         fields = json.loads(CONTRACT.read_text())
         fields = fields if isinstance(fields, list) else fields["fields"]
@@ -232,6 +234,7 @@ class PublishVideo(unittest.TestCase):
         self.assertEqual(self.published(mpv)[-1]["renderer"]["kind"], "closed_form")
         self.assertEqual(self.published(mpv)[-1]["renderer"]["target_nits"], 1000)
 
+    # client-fix: linux-player.quality-pills-claim-only-what-is-true source=clients/linux-player/plurx_player/badges.py anchor="def current_report(session):"
     def test_failed_control_exchange_keeps_the_current_report(self):
         player, mpv = self.player()
         report = {"generation": GENERATION, "hdr10_enhanced": True, "fel_contributed": True,

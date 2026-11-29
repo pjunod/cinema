@@ -56,6 +56,7 @@ class LibraryMergeFixtureTest {
     }
 
     @Test
+    // client-fix: android.library-filter-drive-exit source=clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt anchor="DisposableEffect(pager) { onDispose { pager.setDriveToCompletion(false) } }"
     fun firstPaintRequestsOnePagePerLibrary() {
         val items = (1L..600L).map { Item(id = it, kind = "movie", title = "Title $it", sort_title = "title %04d".format(it)) }
         val cursors = (0..2).map { cursor -> items.filter { (it.id - 1) % 3 == cursor.toLong() } }

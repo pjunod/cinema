@@ -54,6 +54,7 @@ class PlaybackControlTransportTest {
             }
 
     @Test
+    // client-fix: android.serving-fence-retry-after-header source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackControlSession.kt anchor="failure(response.code, response.body?.string().orEmpty(), json, response.header(\"Retry-After\"))"
     fun headerOnlyServingFenceCarriesTheServersDelay() {
         val value = headerFailure("1")
         assertEquals(503, value.status)

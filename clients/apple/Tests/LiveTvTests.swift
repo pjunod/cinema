@@ -5,6 +5,7 @@ import XCTest
 
 @MainActor
 final class LiveTvTests: XCTestCase {
+    // client-fix: apple.live-capacity-offer-known-identity source=clients/apple/Sources/LiveTvCapacityOffer.swift anchor="static func resolve(" supplements=apple.live-capacity-offer-actions
     func testCapacityOffersResolveOnlyKnownPlayableChannels() {
         let protected = LiveTvChannel(id: "protected", guideNumber: "10.1", guideName: "Protected",
                                       favorite: false, drm: true, support: "drm_unsupported",
@@ -24,6 +25,7 @@ final class LiveTvTests: XCTestCase {
         ).isEmpty, "only an explicit capacity offer can supply actions")
     }
 
+    // client-fix: apple.live-capacity-offer-envelope source=clients/apple/Sources/LiveTv.swift anchor="if verdict.render == \"tuner_capacity\", let capacityFailure" supplements=apple.live-capacity-offer-actions
     func testLeasePreservesStructuredCapacityOffers() async throws {
         let holder = LiveTvTunerHolder(channelId: channel.id, guideNumber: channel.guideNumber,
                                       channelName: channel.guideName, sinks: [])
@@ -45,6 +47,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertNil(lease.current)
     }
 
+    // client-fix: apple.live-capacity-offer-actions source=clients/apple/Sources/LiveTvView.swift anchor="func watchOffer(_ offer: LiveTvCapacityOffer)"
     func testWatchableCapacityOfferNeedsAnExplicitCurrentAction() async throws {
         let offered = LiveTvChannel(id: "offered-id", guideNumber: "6.1", guideName: "Shared",
                                     favorite: false, drm: false, support: "ready",
@@ -78,6 +81,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertTrue(controller.capacityOffers.isEmpty)
     }
 
+    // client-fix: apple.live-caption-advertised-options source=clients/apple/Sources/LiveTvCaptions.swift anchor="static func isSelectable(mediaType: AVMediaType, captionsAdvertised: Bool)" supplements=apple.live-caption-menu-attachment-ownership
     func testLiveCaptionsRejectSyntheticUnadvertisedCC() {
         XCTAssertFalse(LiveTvCaptions.isSelectable(mediaType: .closedCaption, captionsAdvertised: false))
         XCTAssertTrue(LiveTvCaptions.isSelectable(mediaType: .closedCaption, captionsAdvertised: true))
@@ -85,6 +89,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertFalse(LiveTvCaptions.isSelectable(mediaType: .audio, captionsAdvertised: true))
     }
 
+    // client-fix: apple.live-caption-menu-attachment-ownership source=clients/apple/Sources/LiveTvCaptions.swift anchor="func makeSelectionAction(_ choice: Selection)"
     func testLiveCaptionChoicesCannotChangeTheNextChannel() {
         let captions = LiveTvCaptions()
         let player = AVPlayer()
@@ -155,6 +160,8 @@ final class LiveTvTests: XCTestCase {
         XCTAssertEqual(captions.summary, "No live stream")
     }
 
+    // client-fix: apple.library-channel-progress-reporting source=clients/apple/Sources/LibraryChannels.swift anchor="progressObserver = player.addPeriodicTimeObserver("
+    // client-fix: apple.shared-live-item-observation source=clients/apple/Sources/LibraryChannels.swift anchor="private func observeItem(_ item: AVPlayerItem, channel: LibraryChannel, sequence: UInt64)"
     func testLibraryChannelProgressCallbacksFollowCurrentAttachment() async {
         let controller = LibraryChannelPlayerController()
         let item = AVPlayerItem(asset: AVMutableComposition())
@@ -173,6 +180,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertEqual(captures, 2, "stop revokes queued progress callbacks")
     }
 
+    // client-fix: apple.library-channel-buffering-demand source=clients/apple/Sources/LibraryChannels.swift anchor="isPaused: paused || systemPaused,"
     func testLibraryChannelBufferingKeepsProductionActive() async throws {
         let controller = LibraryChannelPlayerController()
         controller.player.replaceCurrentItem(with: AVPlayerItem(asset: AVMutableComposition()))
@@ -185,6 +193,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertNil(controller.controlObservation())
     }
 
+    // client-fix: apple.library-channel-notification-error source=clients/apple/Sources/PlayerItemObserver.swift anchor="notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey]"
     func testLibraryChannelCapturesFailureNotificationError() async {
         let controller = LibraryChannelPlayerController()
         let item = AVPlayerItem(asset: AVMutableComposition())
@@ -199,6 +208,7 @@ final class LiveTvTests: XCTestCase {
         await controller.stop()
     }
 
+    // client-fix: apple.library-channel-playback-decision source=clients/apple/Sources/LibraryChannels.swift anchor="let plan = try await model.playbackDecision(fileId: occurrence.fileId)"
     func testLibraryChannelExecutesPlaybackDecision() throws {
         let caps = Caps.snapshot().document
         func request(_ decision: Decision) -> CreateSessionRequest {
@@ -259,6 +269,7 @@ final class LiveTvTests: XCTestCase {
                        "Cannot Complete Action (AVFoundationErrorDomain -11800; NSOSStatusErrorDomain -12880)")
     }
 
+    // client-fix: apple.library-channel-visible-failure source=clients/apple/Sources/LibraryChannels.swift anchor="func handleItemFailure(_ item: AVPlayerItem, sequence: UInt64,"
     func testLibraryChannelFailureIsVisibleAndFenced() async {
         let controller = LibraryChannelPlayerController()
         let current = AVPlayerItem(asset: AVMutableComposition())
@@ -280,6 +291,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertNil(controller.playbackError, "a stopped tune cannot restore its failure")
     }
 
+    // client-fix: apple.tv-autohide-rechecks-current-ownership source=clients/apple/Sources/PlayerRemoteAdapter.swift anchor="return !Task.isCancelled && eligible()"
     func testAutoHideRechecksChannelFailureAfterCountdown() async {
         let controller = LibraryChannelPlayerController()
         let item = AVPlayerItem(asset: AVMutableComposition())
@@ -389,6 +401,7 @@ final class LiveTvTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.live-tv-delivery-and-probe-schema source=clients/apple/Sources/LiveTv.swift anchor="var playbackMethod: String"
     func testDeliveryLabelsDistinguishCopiedAndTranscodedTracks() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -436,6 +449,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertEqual(LiveTvPictureInfo(delivery: legacy, channel: nil).sourceFrame, "Unavailable")
     }
 
+    // client-fix: apple.live-tv-restart-marker-storage source=clients/apple/Sources/LiveTv.swift anchor="struct LiveTvStartHintStore"
     func testTheHintStoreRoundTripsAndTreatsAMissingFileAsNoHint() throws {
         let store = LiveTvStartHintStore()
         store.clear()
@@ -580,6 +594,7 @@ final class LiveTvTests: XCTestCase {
         return try decoder.decode(StartCases.self, from: Data(contentsOf: url))
     }
 
+    // client-fix: apple.live-tv-encoder-capacity-render source=clients/apple/Sources/LiveTv.swift anchor="\"encoder_capacity\", \"tuner_unavailable\","
     func testTheStartReducerAnswersEverySharedCase() throws {
         let cases = try startCases()
         XCTAssertFalse(cases.answers.isEmpty, "the fixture lost its answer cases")
@@ -819,6 +834,10 @@ final class LiveTvTests: XCTestCase {
     /// proper section with the same saved keys: Shared libraries in Sharing,
     /// the Cinema remote switch and Screen invitations in Remotes & devices,
     /// and the Dolby Vision F+ switches in Playback with their detail collapsed.
+    // client-fix: apple.settings-details-rows-support-tvos source=clients/apple/Sources/SettingsView.swift anchor="struct SettingsDisclosure<Content: View>: View {"
+    // client-fix: https.apple-developer-graduation-fixture source=clients/apple/Tests/LiveTvTests.swift anchor="XCTAssertFalse(settings.contains(\"Section(\\\"Developer\\\")\"))" supplements=https.apple-unit-current-contracts
+    // client-fix: apple.cinema-developer-card-inventory source=clients/apple/Sources/SettingsView.swift anchor="Toggle(\"Enable Cinema remotes on this installation\", isOn: $cinemaRemoteEnabled)"
+    // client-fix: https.apple-developer-registry-matches-shipped-diagnostics source=clients/apple/Sources/SettingsView.swift anchor="DiagnosticReportButton()" supplements=https.qualification-client-corrections
     func testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../Sources")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("LiveTvDeveloperView.swift").standardizedFileURL.path))
@@ -1153,6 +1172,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertEqual(hints.value?.requestId, id)
     }
 
+    // client-fix: apple.live-tv-refused-resume-keeps-an-undecided-hint source=clients/apple/Sources/LiveTv.swift anchor="func resumeIfRecent() async -> LiveTvStarted?"
     func testARefusedResumeForgetsTheHintOnlyWhenTheOwnerDecidedIt() async throws {
         let hints = LiveTvMemoryHintStore()
         let id = String(repeating: "f", count: 32)
@@ -1267,6 +1287,7 @@ final class LiveTvTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.live-tv-pill-renderer source=clients/apple/Sources/Theme.swift anchor="private struct Renderer: View"
     func testTheLiveSurfacePillRendererDoesNotShadowButtonStyleBody() throws {
         let source = try themeSource()
         let style = source
@@ -1481,6 +1502,7 @@ final class LiveTvTests: XCTestCase {
         await controller.stop()
     }
 
+    // client-fix: apple.live-tv-fullscreen-focus source=clients/apple/Sources/LiveTvView.swift anchor="if !overlayVisible && !temporaryGuide {"
     func testTheRevealLayerIsNotFocusableWhileTheOverlayOrTheGuideIsVisible() throws {
         let source = try liveTvViewSource()
         let fullscreen = source
@@ -1493,6 +1515,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertFalse(fullscreen.contains(".focusable(true)"))
     }
 
+    // client-fix: apple.live-tv-info-focus-review source=clients/apple/Sources/LiveTvView.swift anchor="let requestedOpener = coverSheetOpener ?? .pillPlay"
     func testFullscreenFocusDefaultsToPauseAndReturnsThereFromTheRevealLayer() throws {
         let source = try liveTvViewSource()
         let fullscreen = source
@@ -1538,6 +1561,8 @@ final class LiveTvTests: XCTestCase {
     /// are source assertions because the behaviour lives in `@FocusState`
     /// writes that no unit test can drive; the physical pass is in
     /// docs/features/LIVE-TV-APPLE-TV-NAVIGATION.md.
+    // client-fix: apple.live-tv-appletv-navigation source=clients/apple/Sources/LiveTvView.swift anchor="private func moveDetailFocus(_ input: LiveTvContractInput, from current: FocusTarget,"
+    // client-fix: apple.live-tv-sheet-focus-returns-ios source=clients/apple/Sources/LiveTvView.swift anchor="private func returnGuideFocusAfterProgrammeSheet() {"
     func testAppleTvLiveNavigationIsReversibleAndReachesEverything() throws {
         let source = try liveTvViewSource()
 
@@ -1871,6 +1896,7 @@ final class LiveTvTests: XCTestCase {
         #endif
     }
 
+    // client-fix: apple.live-tv-playback-audio-session source=clients/apple/Sources/LiveTvView.swift anchor="private func beginAudioSession()"
     func testLiveTvOwnsThePlaybackAudioSessionForItsSeparatePlayer() async {
         let requests = LiveTvMockRequests(result: started())
         var audioEvents: [String] = []
@@ -2005,6 +2031,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertEqual(proof["stopped_and_restart_prevented"] as? Bool, true)
     }
 
+    // client-fix: apple.library-channel-settings-rolling-upgrade source=clients/apple/Sources/LiveTv.swift anchor="libraryChannelsEnabled = try values.decodeIfPresent("
     func testServerSettingsSnakeCaseContractDecodesWithoutUnrelatedSecrets() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -2014,6 +2041,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertEqual(dto.liveTvTransitionFromOwnerNodeId, "old")
     }
 
+    // client-fix: apple.live-tv-validated-capability-playlist source=clients/apple/Sources/LiveTv.swift anchor="func playlistURL(_ playlistUrl: String, sessionId: String) throws -> URL"
     func testCapabilityPlaylistUsesOnlyTheServerIssuedPathForThisSession() throws {
         let api = LiveTvAPI(origin: "https://media.example", token: "account-secret")
         let capability = "cap/part?query"
@@ -2037,6 +2065,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertThrowsError(try api.playlistURL(prefix + "master.m3u8", sessionId: ""))
     }
 
+    // client-fix: apple.live-tv-server-capability-url source=clients/apple/Sources/LiveTv.swift anchor="return value.addingPercentEncoding(withAllowedCharacters: unreserved)"
     func testRealCapabilityMasterIsAcceptedAfterStartAndResume() throws {
         let capability = "ltv1.bm9kZS0x.12345678-1234-4234-9234-123456789abc"
         let path = "/api/v1/live-tv/sessions/\(capability)/master.m3u8"
@@ -2190,6 +2219,7 @@ final class LiveTvTests: XCTestCase {
     /// The station-logo rule is the web's, transcribed. Until 2026-10-04 it
     /// lived only in the web page, outside this fixture — which is how both
     /// native guides shipped without logos and no suite noticed.
+    // client-fix: apple.live-tv-guide-station-logos source=clients/apple/Sources/LiveTvGuide.swift anchor="static func stationLogoURL(_ guide: LiveTvGuide?, channelId: String) -> String?"
     func testStationLogoAnswersEverySharedCase() throws {
         let cases = try guideCases().stationLogo
         XCTAssertFalse(cases.match.isEmpty, "the fixture lost its station-logo cases")
@@ -2306,6 +2336,7 @@ final class LiveTvTests: XCTestCase {
             ["7.1"])
     }
 
+    // client-fix: apple.live-tv-guide-focus-navigation source=clients/apple/Sources/LiveTvGuide.swift anchor="enum LiveTvGuideFocusNavigator"
     func testGuideFocusMovesInOrderAndHandsTheTopBoundaryToTheToolbar() throws {
         func guideChannel(_ id: String) -> LiveTvChannel {
             LiveTvChannel(id: id, guideNumber: id, guideName: "Channel \(id)",
@@ -2450,6 +2481,8 @@ final class LiveTvTests: XCTestCase {
                      "a grid that never had focus cannot take it from a data refresh")
     }
 
+    // client-fix: apple.live-tv-focus-restore-ownership source=clients/apple/Sources/LiveTvGuide.swift anchor="struct LiveTvGuideFocusCoordinator"
+    // client-fix: apple.live-tv-guide-requested-target source=clients/apple/Sources/LiveTvView.swift anchor="@State private var requestedTarget: LiveTvGuideFocusPosition?"
     func testFocusCoordinatorRejectsStaleRestoresAndTransfersTheBoundaryAtomically() throws {
         func guideChannel(_ id: String) -> LiveTvChannel {
             LiveTvChannel(id: id, guideNumber: id, guideName: "Channel \(id)",
@@ -2569,6 +2602,7 @@ final class LiveTvTests: XCTestCase {
         let live: Live
     }
 
+    // client-fix: apple.live-remote-command-owner source=clients/apple/Sources/RemoteCommandOwner.swift anchor="func isCurrent(_ token: UUID) -> Bool"
     func testLiveInputRoutingMatchesTheSharedContract() throws {
         let url = try XCTUnwrap(
             Bundle(for: LiveTvTests.self).url(forResource: "player-input-contract", withExtension: "json")
@@ -2619,6 +2653,7 @@ final class LiveTvTests: XCTestCase {
 
     // ---- the two narrowings, pinned in the source they live in ----------
 
+    // client-fix: apple.live-tv-picture-in-picture-keeps-its-tuner source=clients/apple/Sources/LiveTvView.swift anchor="private var mayRelease: Bool { !pictureInPicture.isActive && !pictureInPicture.isStarting }"
     func testTheLiveSurfaceAllowsPictureInPictureAndReleasesOnlyWhenItIsNotActive() throws {
         let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let source = try String(
@@ -2665,6 +2700,7 @@ final class LiveTvTests: XCTestCase {
     /// Select is asserted too, because the layer dispatches it through
     /// `onTapGesture`; a directions-only test would miss a table that gave
     /// `fullscreenHidden × select` a real outcome.
+    // client-fix: apple.live-tv-reveal-layer-reports-its-real-state source=clients/apple/Sources/LiveTvView.swift anchor="LiveTvRevealSurface(state: { liveInputState }"
     func testTheRevealLayerReportsTheStateItIsInRatherThanTheOneItWants() throws {
         let presses: [LiveTvContractInput] = [.left, .right, .up, .down, .select]
         for state in LiveTvInputState.allCases {
@@ -2710,6 +2746,8 @@ final class LiveTvTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.live-tv-ten-foot-surface-keeps-something-focusable source=clients/apple/Sources/LiveTvView.swift anchor="LiveTvRevealSurface(state: { liveInputState }"
+    // client-fix: apple.live-tv-readable-ten-foot-controls source=clients/apple/Sources/LiveTvView.swift anchor="private struct LiveTvChannelButtonStyle: ButtonStyle"
     func testTheTenFootSurfaceKeepsSomethingFocusableWhileTheOverlayIsHidden() throws {
         // tvOS delivers move/exit/playPause only to the focused view and its
         // ancestors, and PlayerSurfaceView refuses focus — so once the overlay
@@ -2806,6 +2844,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertTrue(source.contains(".onChange(of: live.playing) { _, _ in closeSurfaceIfSessionFinished() }"),
                       "a stop ends on the playing edge")
         XCTAssertTrue(source.contains(".onChange(of: live.busy) { _, _ in closeSurfaceIfSessionFinished() }"),
+                      // client-fix: apple.live-tv-fullscreen-closes-on-either-finishing-edge source=clients/apple/Sources/LiveTvView.swift anchor=".onChange(of: live.busy) { _, _ in closeSurfaceIfSessionFinished() }"
                       "a failed tune ends on the busy edge")
     }
 
@@ -2928,6 +2967,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertNil(try guideCases().guide.nextRefreshAt)
     }
 
+    // client-fix: apple.held-channel-key-task-settlement source=clients/apple/Sources/LiveTvView.swift anchor="func requestChannel(_ channel: LiveTvChannel) -> Task<Void, Never>"
     func testAHeldChannelKeyIsOneTunerStart() async throws {
         // The coalescing window is the guardrail against a channel-surf storm.
         // Superseding requests must cancel, not queue. Asserting the constant
@@ -3067,6 +3107,7 @@ final class LiveTvTests: XCTestCase {
     /// The logo rule once existed on the web alone and both native guides
     /// shipped without it, so the wiring is pinned too: every surface that
     /// names a station draws `LiveTvStationChip` with the guide's logo.
+    // client-fix: apple.live-tv-station-tile-wiring source=clients/apple/Sources/LiveTvStationLogo.swift anchor="guard flights[address] == flight else { return }"
     func testEveryStationSurfaceDrawsTheGuideLogo() throws {
         let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let source = try String(
@@ -3084,6 +3125,7 @@ final class LiveTvTests: XCTestCase {
             "both channel lists, both detail surfaces and the fullscreen identity pass the logo")
     }
 
+    // client-fix: apple.live-tv-paging-chips-own-a-focus-key source=clients/apple/Sources/LiveTvView.swift anchor="private func movePagingFocus"
     func testTheLiveTvArrangementIsWiredToTheDerivedGeometry() throws {
         let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let source = try String(
@@ -3261,6 +3303,7 @@ final class LiveTvTests: XCTestCase {
                        "the one already scheduled at the right instant is left alone")
     }
     #endif
+    // client-fix: apple.live-tv-envelope-claims-the-route-channels source=clients/apple/Sources/LiveTv.swift anchor="maxChannels: $0 == \"aac\" ? aacChannels : 8"
     func testLiveEnvelopeClaimsTheRouteChannelsForAac() {
         XCTAssertEqual(LiveTvPlaybackEnvelope.aacChannelCeiling(routeChannels: 0), 2)
         XCTAssertEqual(LiveTvPlaybackEnvelope.aacChannelCeiling(routeChannels: 2), 2)

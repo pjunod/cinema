@@ -281,6 +281,7 @@ final class ProgressiveCaptionTests: XCTestCase {
     private func body(_ request: URLRequest) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
     }
+    // client-fix: apple.subtitle-continuous-traversal source=clients/apple/Sources/ProgressiveCaptionSession.swift anchor="func mediaChanged(seek: Bool = false, positionMs: Int? = nil) {" supplements=android.subtitle-pending-producer-handoff
     func testAdvancingPlaybackKeepsContinuityAcrossCoreBoundaryPauseRateAndAttachment() async throws {
         fixture.heartbeatIntervalMs = 1; fixture.pollMinMs = 250
         var position = 65000, base = 60000
@@ -349,6 +350,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertNotEqual(replacement["continuity_id"] as? String, retry["continuity_id"] as? String)
         XCTAssertNotEqual(replacement["playback_id"] as? String, create["playback_id"] as? String)
     }
+    // client-fix: subtitles.apple-stopped-operation-recovery source=clients/apple/Sources/ProgressiveCaptionSession.swift anchor="private func recoverStopped("
     func testStoppedCreateDiscoversUnpreparedOperationAndRequiresExplicitResume() async throws {
         await configure()
         fixture.stopped = true; fixture.stoppedCreateConflict = true; fixture.unprepared = true
@@ -366,6 +368,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertEqual(retry["expected_state"] as? String, "stopped")
     }
 
+    // client-fix: subtitles.apple-current-core-failure source=clients/apple/Sources/ProgressiveCaptionModels.swift anchor="func currentFailure(position:" supplements=subtitles.apple-stopped-operation-recovery
     func testRecoveredOperationIdentityAndNonretryableCoreStatusStayFenced() throws {
         fixture.stopped = true; fixture.unprepared = true
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -865,6 +868,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertEqual(demandRequests("DELETE").count, 1)
     }
 
+    // client-fix: apple.cinema-refused-subtitle-keeps-generated-captions source=clients/apple/Sources/PlayerController.swift anchor="func selectSubtitle(_ index: Int?)"
     func testRefusedHDRSubtitlePreservesGeneratedCaptionsUntilOff() async throws {
         try await switchFromGeneratedCaptions(to: 0, refusedWith: PlayerController.hdrSubtitleNotice)
     }

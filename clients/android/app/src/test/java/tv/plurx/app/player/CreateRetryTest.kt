@@ -77,9 +77,10 @@ class CreateRetryTest {
         val codes = row.getValue("codes").jsonArray.map { it.jsonPrimitive.content }
         assertTrue("the contract row names at least one code", codes.isNotEmpty())
         assertEquals(codes.toSet(), CreateRetry.codes)
-        // Pinned by name as well: `clients.transcode-capacity-pending-is-a-not-yet-answer`
-        // in tests/client-fixes.toml anchors on it, and a contract edit that
-        // dropped the code would otherwise pass this test silently.
+        // Pinned by name as well: the client-fix marker below anchors on it,
+        // and a contract edit that dropped the code would otherwise pass this
+        // test silently.
+        // client-fix: clients.transcode-capacity-pending-is-a-not-yet-answer source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackPolicy.kt anchor="\"transcode_capacity_pending\","
         assertTrue("transcode_capacity_pending" in CreateRetry.codes)
     }
 
@@ -127,6 +128,7 @@ class CreateRetryTest {
     }
 
     @Test
+    // client-fix: clients.a-settled-create-sequence-answers-no-watchdog source=clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt anchor="// Before the cancel, not after: cancellation is cooperative, and a"
     fun aSuccessAfterTheAbsoluteDeadlineIsReleasedAndNeverAttached() = runTest {
         val released = mutableListOf<String>()
         val exhausted = mutableListOf<String>()
@@ -204,6 +206,7 @@ class CreateRetryTest {
     // ---- the change context arms nothing at all ------------------------------
 
     @Test
+    // client-fix: android.create-watchdog-is-the-start-contexts source=clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt anchor="if (!startContext) return create(body, isCurrent)"
     fun aChangeContextCreateIsNotRetriedAndArmsNoWatchdogAtAll() = runTest {
         // The blocker this case exists for. `openSession` is also the create
         // path for seeks and quality changes, and arming a sixty-second

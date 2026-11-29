@@ -22,6 +22,7 @@ class HomeTopBarTest {
     val compose = createComposeRule()
 
     @Test
+    // client-fix: android.compact-header-actions-wrap source=clients/android/app/src/main/java/tv/plurx/app/ui/HomeScreen.kt anchor="FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { actions() }"
     fun liveTvAndSettingsFitNarrowPhonesAndLiveActionIsReachable() {
         var opened = false
         var settingsOpened = false

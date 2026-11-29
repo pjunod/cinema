@@ -38,6 +38,7 @@ class RepositoryNotesCase(unittest.TestCase):
     def test_the_repository_notes_are_well_formed(self) -> None:
         self.assertEqual(check_repository(ROOT), ())
 
+    # client-fix: apple.build-claim-narrative-relocation source=clients/apple/README.md anchor="Per-build release notes live in"
     def test_the_shared_status_blockquotes_carry_no_per_build_narrative(self) -> None:
         """Fails the moment the relocated ledger comes back.
 

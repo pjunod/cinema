@@ -103,6 +103,7 @@ class PlayerControlsFocusTest {
     }
 
     @Test
+    // client-fix: android.focus-request-is-an-event source=clients/android/app/src/main/java/tv/plurx/app/ui/components/TvFocus.kt anchor="token: Any? = null,"
     fun verticalDpadLeavesTheProgressSliderWithoutSeeking() {
         compose.setContent {
             PlurxTheme {
@@ -146,6 +147,7 @@ class PlayerControlsFocusTest {
     }
 
     @Test
+    // client-fix: android.player-input-state-and-focus source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="fun inputState(): PlayerInputState = when {"
     fun revealRestoresTheControlThatWasFocusedRatherThanPlayPause() {
         // `reveal` and `close_menu` re-enter Controls, which asks for its own
         // initial focus a frame later: a request made outside was overwritten
@@ -315,6 +317,9 @@ class PlayerControlsFocusTest {
     }
 
     @Test
+    // client-fix: android.transport-options-keep-shared-focus-order source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="fun TransportOptions()"
+    // client-fix: https.qualification-client-corrections source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="// Keep the shared transport options contiguous in their contract"
+    // client-fix: android.diagnostics-preserves-shared-transport-order source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="reporting follows them without intercepting D-pad steps."
     fun transportOptionsFollowTheSharedContractOrder() {
         compose.setContent {
             PlurxTheme {

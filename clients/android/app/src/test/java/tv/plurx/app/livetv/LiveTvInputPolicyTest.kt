@@ -204,6 +204,7 @@ class LiveTvScreenWiringTest {
     ).readText()
 
     @Test
+    // client-fix: android.live-tv-television-routes-every-press-through-the-table source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt anchor="applyOutcome(LiveTvInputPolicy.route(surface, inputState(), input))"
     fun `every press goes through the shared table`() {
         // Key spellings and the handler both live in LiveTvKeyAdapter, which is
         // the only file `scripts/player-input-fence` lets hold them.
@@ -228,6 +229,7 @@ class LiveTvScreenWiringTest {
     }
 
     @Test
+    // client-fix: native.live-tv-adaptive-layout-followup source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt anchor="WideLiveTvBrowser("
     fun `tuning and layout changes do not force television fullscreen`() {
         assertFalse(screen.contains("if (television) fullscreen = state.playing"))
         assertTrue(screen.contains("WideLiveTvBrowser("))
@@ -241,6 +243,7 @@ class LiveTvScreenWiringTest {
     }
 
     @Test
+    // client-fix: android.live-tv-refused-pip-must-not-latch-retention source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt anchor="controller.setRetained(entered)"
     fun `a refused picture-in-picture never latches the retention flag`() {
         // Setting `retain` before the call and discarding the Boolean disabled
         // every lifecycle release path for the life of the process whenever the

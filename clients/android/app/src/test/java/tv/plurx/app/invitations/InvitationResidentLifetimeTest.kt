@@ -5,6 +5,7 @@ import org.junit.Test
 
 class InvitationResidentLifetimeTest {
     private fun run(id: String = "one", profile: String = "profile", installation: String = "installation") = InvitationResidentLifetime.Run(profile, installation, id)
+    // client-fix: android.invitation-resident-teardown source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationServiceTeardown.kt anchor="if (owner != run || retiring) return false" supplements=android.invitation-wire
     @Test fun teardownWaitsForSocketsAndUsesLatestRejectedStartWithoutAdmittingReplacement() {
         val service = InvitationServiceTeardown()
         val old = run(); val fresh = run("two")
@@ -20,6 +21,7 @@ class InvitationResidentLifetimeTest {
         assertNull(replacementService.completed(old)); assertTrue(replacementService.retire(fresh))
         assertEquals(1, replacementService.completed(fresh))
     }
+    // client-fix: android.invitation-resident-permission source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationResidentService.kt anchor="if (!InvitationNotifications.permission(this)) { stopOwned(owner); return START_NOT_STICKY }" supplements=android.invitation-wire
     @Test fun permissionRejectedAfterAdmissionRetiresExactRunBeforeAndroidDestroy() {
         val teardown = InvitationServiceTeardown(); val owner = run()
         assertTrue(teardown.start(owner, 1))
@@ -27,6 +29,7 @@ class InvitationResidentLifetimeTest {
         assertTrue(teardown.retire(owner)); assertEquals(1, teardown.completed(owner))
         assertFalse(teardown.start(run("later"), 2)); assertEquals(2, teardown.rejectedStopId())
     }
+    // client-fix: android.invitation-resident-callback source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationResidentLifetime.kt anchor="if (active != run || network != null) return false" supplements=android.invitation-wire
     @Test fun callbackLossStopAndReplacementCannotRearmOrRetireAnotherRun() {
         val owner = InvitationResidentLifetime()
         val first = run(); val replacement = run("two")

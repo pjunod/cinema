@@ -13,6 +13,7 @@ import tv.plurx.app.data.LibraryPresentation
 class LibraryGroupsTest {
     private fun item(id: Long, title: String = "Title") = Item(id = id, kind = "movie", title = title)
 
+    // client-fix: android.native-library-group-membership source=clients/android/app/src/main/java/tv/plurx/app/ui/LibraryGroups.kt anchor="internal fun libraryGroups(items: List<Item>, sort: String" supplements=apple.native-library-group-membership
     @Test fun titleRowsUseServerKeysAndKeepEveryItemInPagerOrder() {
         val items = listOf(item(1, "The Apple"), item(2, "Zulu").copy(sort_title = "aardvark"),
             item(3, "Éclair"), item(4, "2001"), item(5, "Bee"))

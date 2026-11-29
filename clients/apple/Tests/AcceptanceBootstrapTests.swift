@@ -4,6 +4,7 @@ import XCTest
 
 #if DEBUG
 final class AcceptanceBootstrapTests: XCTestCase {
+    // client-fix: apple.acceptance-launch-bearer source=clients/apple/Sources/SettingsStore.swift anchor="func acceptanceBootstrapToken(active: Bool, argumentDomain: [String: Any]? = nil) -> String? {"
     func testAcceptanceBootstrapUsesArgumentBearerWithoutChangingVault() throws {
         final class Vault: TokenStoring {
             var value: String? = "saved-session"

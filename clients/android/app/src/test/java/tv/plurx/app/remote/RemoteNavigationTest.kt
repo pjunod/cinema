@@ -21,6 +21,7 @@ class RemoteNavigationTest {
         assertTrue(navigation.snapshot().blocked)
     }
 
+    // client-fix: android.cinema-remote-native-focus-realization source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteNavigation.kt anchor="if (requestedFocus != null || entry.identity != focusedIdentity" supplements=android.cinema-remote-foreground-guard
     @Test fun lazyFocusRequestCannotSelectUntilRealizedNativeAcknowledgement() {
         val navigation = RemoteNavigationCoordinator()
         navigation.enter("library", "library") { true }
@@ -78,6 +79,7 @@ class RemoteNavigationTest {
         assertEquals(0, oldApplied); assertEquals(1, newApplied)
     }
 
+    // client-fix: android.couch-shared-entry source=clients/android/app/src/main/java/tv/plurx/app/ui/HomeScreen.kt anchor="add(\"home:shared\")" supplements=android.couch-expanded-library
     @Test fun onlyExactOwnedRoutesCanAdvertiseSemanticControls() {
         assertEquals("playback", RemoteRoutes.category("live-tv?channel={channel}"))
         assertEquals("library", RemoteRoutes.category("library/{ids}/{name}"))
@@ -85,6 +87,12 @@ class RemoteNavigationTest {
         listOf("live-tv-settings", "live-tv-admin", "library/admin", "player/settings", "sharing-settings", "shared-libraries/admin", "remote-devices").forEach { route -> assertEquals("restricted", RemoteRoutes.category(route)) }
     }
 
+    // client-fix: android.couch-typed-owned-windows source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteNavigation.kt anchor="ProgrammeDetails(\"details\")" supplements=android.couch-expanded-library
+    // client-fix: android.couch-owned-window-view source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteNavigationViews.kt anchor="internal fun RemoteOwnedWindow" supplements=android.couch-expanded-library
+    // client-fix: android.couch-choice-close source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteChoiceDialog.kt anchor="val keys = choiceKeys + closeKey" supplements=android.couch-expanded-library
+    // client-fix: android.couch-guide-focus source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt anchor="lastWindow != slots" supplements=android.couch-expanded-library
+    // client-fix: android.couch-programme-watch source=clients/android/app/src/main/java/tv/plurx/app/livetv/DvrUi.kt anchor="watchModifier: Modifier = Modifier" supplements=android.couch-expanded-library
+    // client-fix: android.couch-live-programme-owner source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt anchor="RemotePresentationKind.ProgrammeDetails" supplements=android.couch-expanded-library
     @Test fun programmeDetailsOwnsOnlyWatchCloseAndRestoresExactGuideCell() {
         val navigation = RemoteNavigationCoordinator()
         navigation.enter("live", "playback") { true }
@@ -103,6 +111,7 @@ class RemoteNavigationTest {
         assertEquals(1, dismissed)
         assertEquals("guide:cell", navigation.requestedFocus)
     }
+    // client-fix: android.couch-shared-stack source=clients/android/app/src/main/java/tv/plurx/app/ui/SharedLibrariesScreen.kt anchor="stack.size >= 8" supplements=android.couch-expanded-library
     @Test fun sharedChildExitRestoresExactOpenerAndRetiredDisposalCannotResetParent() {
         val navigation = RemoteNavigationCoordinator()
         navigation.enter("shared-detail", "details") { true }
@@ -118,6 +127,7 @@ class RemoteNavigationTest {
         assertEquals("shared-detail", navigation.scope)
         assertEquals(RemoteOutcome.Unsupported, navigation.dispatch(action("select"), navigation.context))
     }
+    // client-fix: android.couch-expanded-library source=clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt anchor="RemotePresentationKind.LibraryGroup"
     @Test fun expandedLibraryOwnsRealizationAndBackRestoresExactOpener() {
         val navigation = RemoteNavigationCoordinator()
         navigation.enter("library", "library") { true }
@@ -142,6 +152,7 @@ class RemoteNavigationTest {
         assertEquals(1, closed)
         assertFalse(navigation.menuOwned("expanded"))
     }
+    // client-fix: android.couch-poster-outcome source=clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt anchor="remoteActivate?.invoke()" supplements=android.couch-expanded-library
     @Test fun retiredExpandedDialogCannotCloseReplacementPresentation() {
         val navigation = RemoteNavigationCoordinator()
         navigation.enter("library", "library") { true }

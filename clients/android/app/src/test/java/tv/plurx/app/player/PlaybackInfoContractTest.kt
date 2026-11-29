@@ -178,6 +178,7 @@ class PlaybackInfoContractTest {
     }
 
     @Test
+    // client-fix: android.presentation-wait-samples-attached-player source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="controller.player.bufferedPosition - controller.player.currentPosition"
     fun waitingCopyDoesNotCallServerWaitsClientBuffering() {
         assertEquals(
             PlaybackWaitPresentation(

@@ -94,6 +94,7 @@ def seed_repository(root: Path) -> None:
 
 
 class MobileVersionCase(unittest.TestCase):
+    # client-fix: live-tv.mobile-release-build-counters source=clients/android/app/build.gradle.kts anchor="versionCode = plurxVersionCode"
     def test_the_repository_derives_both_build_numbers(self):
         self.assertEqual(check_repository(ROOT), ())
         current = read_versions(lambda path: (ROOT / path).read_text(encoding="utf-8"))

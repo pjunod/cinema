@@ -13,6 +13,7 @@ import tv.plurx.app.data.Server
 import tv.plurx.app.data.Session
 
 class AppViewModelTest {
+    // client-fix: android.relogin-negotiated-capabilities source=clients/android/app/src/main/java/tv/plurx/app/data/SettingsStore.kt anchor="suspend fun saveServerIdentity(origin: String, instanceId: String?, expectedOrigin: String? = null) {"
     @Test fun loginRehydratesNegotiatedCapabilitiesWithAutoOff() = runBlocking {
         val owner = Session.PlaybackAuthorization("http://lab.invalid", "owned-lab", 1)
         var protocol: String? = null

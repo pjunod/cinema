@@ -44,6 +44,9 @@ class SharedLibraryTest {
             .apply { commitIndex?.let { header("X-Plurx-Commit-Index", it) } }.body(body.toString().toResponseBody()).build()
     }.build())
 
+    // client-fix: android.shared-library-fixture-platform-ownership source=clients/android/app/src/test/java/tv/plurx/app/data/SharedLibraryTest.kt anchor="Dispatchers.setMain(StandardTestDispatcher())"
+    // client-fix: android.read-after-captured-watched-writer source=clients/android/app/src/main/java/tv/plurx/app/data/Net.kt anchor="internal fun capturedReceiptClient(auth: Session.PlaybackAuthorization, transport: OkHttpClient): OkHttpClient =" supplements=apple.read-after-captured-watched-writer
+    // client-fix: dv.watched-receipt-jvm-platform-fixture source=clients/android/app/src/test/java/tv/plurx/app/data/SharedLibraryTest.kt anchor="Net.authenticatedClient { 0L }"
     @Test fun actualWatchedWritesAdvanceAndRetireTheCommonAccountReceipt(): Unit = runBlocking {
         handler = { request ->
             assertEquals("POST", request.method); assertTrue(request.url.encodedPath.endsWith("/watched"))
@@ -145,6 +148,7 @@ class SharedLibraryTest {
         handler = { Session.token = "other-account"; 200 to buildJsonObject { put("libraries", buildJsonArray { add(assignment(first)) }) } }
         assertNotNull(runCatching { api.assignments() }.exceptionOrNull())
     }
+    // client-fix: sharing.android-advisory-qualification-status source=clients/android/app/src/main/java/tv/plurx/app/ui/SharedSharingSettingsScreen.kt anchor="Readiness never changes your selection or prevents Save."
     @Test fun savedChoiceAndPendingEditSurviveUnknownReadiness(): Unit = runBlocking {
         handler = { request -> when {
             request.url.encodedPath == "/api/v1/sharing/status" -> 503 to buildJsonObject { put("code", "sharing_authority_unavailable"); put("message", "Unknown readiness") }
@@ -161,6 +165,7 @@ class SharedLibraryTest {
         assertFalse(api.save(draft.enabled)); draft = draft.choose(true).received(false, revision)
         assertTrue(draft.enabled)
     }
+    // client-fix: sharing.android-continue-watching-source-groups source=clients/android/app/src/main/java/tv/plurx/app/data/SharedLibraryClient.kt anchor="suspend fun continueGroups(): List<SharedContinueGroup> {" supplements=sharing.native-continue-watching-source-groups
     @Test fun sharedContinueWatchingKeepsFullSourceIdentityOrderAndRefusesOfflineMetadata(): Unit = runBlocking {
         fun group(source: SharedLibraryIdentity) = buildJsonObject {
             put("import_id", source.import_id); put("server_id", source.server_id); put("catalogue_epoch", source.catalogue_epoch)

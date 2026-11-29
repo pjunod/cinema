@@ -12,6 +12,7 @@ import tv.plurx.app.data.Page
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LibraryPagerProfileTest {
+    // client-fix: android.library-pager-profile-isolation source=clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt anchor="private data class LibraryPagerProfile("
     @Test fun anInvalidatedPagerCannotPublishAnOldProfilesLatePage() = runTest {
         val response = CompletableDeferred<Page>()
         val pager = LibraryPager(listOf(7), "title", backgroundScope) { _, _, _ -> response.await() }

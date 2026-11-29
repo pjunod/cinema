@@ -30,6 +30,7 @@ class PlaybackIntentTest {
         audioOffsetMs = 0, codec = CodecPolicy.AUTO, dynamicRange = DynamicRangePolicy.AUTO,
     )
 
+    // client-fix: android.processed-route-candidate-seeks source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt anchor="internal fun adoptCommittedAutomaticCandidate("
     @Test fun processedCommitCarriesItsCandidateIntoTheNextSeekRequest() {
         val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
         intent.requestAutomaticCandidate("copy-original", 2160)
@@ -119,6 +120,7 @@ class PlaybackIntentTest {
         assertTrue(largest.contains("t=${Long.MAX_VALUE} p=${Long.MAX_VALUE} b=${Long.MAX_VALUE}"))
     }
 
+    // client-fix: android.manual-intent-without-display-aware-auto source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="private fun applyQualityIntent(body: CreateSessionReq): CreateSessionReq ="
     @Test fun manualSessionCarriesIntentWithDisplayAwareAutoDisabled() {
         val intent = PlaybackIntent(initialQuality = PlaybackQuality.Q720)
         intent.setPlaybackRequested(false)
@@ -166,6 +168,7 @@ class PlaybackIntentTest {
         assertEquals((plain.intent?.recipe_revision ?: 0) + 1, automatic.intent?.recipe_revision)
     }
 
+    // client-fix: android.continuous-session-adopted-on-retained-attachment source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt anchor="fun presented(quality: PlaybackQuality) { activeQuality = quality }"
     @Test fun aPresentedContinuousQualityKeepsLaterSeeksOnTheRetainedPlan() {
         val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
         val replacement = PlaybackPlanReplacement(PlaybackQuality.Auto)
@@ -200,6 +203,8 @@ class PlaybackIntentTest {
     }
 
     @Test
+    // client-fix: android.failed-manual-quality-retains-playback source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt anchor="fun retainFailedQuality(pending: PendingQualityChange, incumbent: QualitySelection): Boolean {"
+    // client-fix: android.prepared-rollback-keeps-viewer-controls source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="predecessor.player.playWhenReady = effectivePlayWhenReady()"
     fun failedQualityRetainsWireAndMediaWithoutLosingSavedPreferenceOrPause() {
         val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
         val first = intent.beginQualityChange(PlaybackQuality.Q1080)
@@ -275,6 +280,7 @@ class PlaybackIntentTest {
     }
 
     @Test
+    // client-fix: clients.control-intent-presentation-review-fixes source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt anchor="fun presentedVideoFrame("
     fun departingAndPreExecutionFramesCannotSettleANewSeek() {
         val intent = PlaybackIntent("44444444-4444-4444-8444-444444444444", PlaybackQuality.Auto)
         val pending = intent.beginSeek(10_100, 10_000)
@@ -285,6 +291,7 @@ class PlaybackIntentTest {
     }
 
     @Test
+    // client-fix: android.remux-seek-settles-after-rendered-progress source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt anchor="fun presentedVideoProgress(positionMs: Long, sequence: Long): Boolean"
     fun remuxPrerollSettlesOnlyAfterRenderedVideoCrossesTheTarget() {
         val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
         val pending = intent.beginSeek(3_413_400, 1_000_000)
@@ -316,6 +323,7 @@ class PlaybackIntentTest {
     }
 
     @Test
+    // client-fix: android.hls-copy-target-arrival source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt anchor="internal fun copyPrerollHasRenderedProgress("
     fun hlsCopyPrerollSettlesBeforeTheDestinationDeadline() {
         val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
         val pending = intent.beginSeek(1_291_132, 1_200_000)

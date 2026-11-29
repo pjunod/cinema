@@ -11,6 +11,7 @@ function worker(){
   w.credits.set(credit,{issued:0,deadline:750,binding:w.binding});return {w,calls,now};
 }
 const message=()=>({type:"input",key:"select",epoch,credit,sequence:1});
+// client-fix: desktop.cec-native-frame-freshness source=clients/desktop-remote/extension/worker.js anchor="now>=credit.deadline" supplements=desktop.cec-bounded-local-receiver
 test("native inputs reject old credits even when disconnect status remains queued",()=>{
   const {w,calls,now}=worker();now[0]=750;w.receive(message());assert.equal(calls.length,0);
   now[0]=-1;w.receive(message());assert.equal(calls.length,0);
@@ -26,6 +27,7 @@ test("native duplicates arbitrary fields and unsupported keys cannot enter MAIN"
   assert.deepEqual(calls[0].target,{tabId:1,documentIds:["document-1"]});assert.equal(calls[0].world,"MAIN");
   assert.equal(nativeInputValid({...message(),sequence:0}),false);
 });
+// client-fix: desktop.cec-page-frame-freshness source=clients/desktop-remote/extension/bridge.js anchor="now>=offered.deadline" supplements=desktop.cec-bounded-local-receiver
 test("MAIN delivery checks its own credit after a page stall and invalidates before context capture",()=>{
   let now=0,wall=0;const calls=[];
   const c=vm.createContext({TOKEN:"bearer",ME:{id:1},API:"/api/v1",location:{origin:"https://cinema.invalid"},document:{visibilityState:"visible",hasFocus:()=>true},performance:{now:()=>now},Date:{now:()=>wall},
@@ -59,11 +61,13 @@ function bindFixture(){
 }
 const tab=id=>({id,windowId:id,url:"https://cinema.invalid/"});
 const settle=async()=>{for(let i=0;i<10;i++)await Promise.resolve();};
+// client-fix: desktop.cec-async-binding-fence source=clients/desktop-remote/extension/worker.js anchor="const generation=++this.generation,epoch=this.nonce();" supplements=desktop.cec-bounded-local-receiver
 test("overlapping bind operations fence delayed permissions and unbind during setup",async()=>{
   const f=bindFixture();const a=f.w.bind(tab(1)).catch(e=>e.message);await settle();const b=f.w.bind(tab(2));await settle();
   f.permissions[1].resolve(true);await b;f.permissions[0].resolve(true);assert.equal(await a,"binding_superseded");assert.equal(f.w.binding.tabId,2);assert.equal(f.ports.length,1);
   const g=bindFixture();const pending=g.w.bind(tab(1)).catch(e=>e.message);await settle();await g.w.unbind();g.permissions[0].resolve(true);assert.equal(await pending,"binding_superseded");assert.equal(g.w.binding,null);assert.equal(g.ports.length,0);
 });
+// client-fix: desktop.cec-focused-window source=clients/desktop-remote/extension/worker.js anchor="this.operationWindow?.windowId??this.binding?.windowId" supplements=desktop.cec-bounded-local-receiver
 test("window focus loss fences in-flight bind and content ticks cannot rearm background input",async()=>{
   const f=bindFixture();f.w.start();await settle();const pending=f.w.bind(tab(1)).catch(e=>e.message);await settle();f.listeners.focus(2);f.permissions[0].resolve(true);assert.equal(await pending,"binding_superseded");assert.equal(f.ports.length,0);
   const g=bindFixture();g.w.start();await settle();const bound=g.w.bind(tab(1));await settle();g.permissions[0].resolve(true);await bound;g.listeners.focus(-1);await settle();assert.equal(g.w.binding,null);assert.equal(g.ports[0].disconnected,true);const count=g.calls.length;await g.w.probe();assert.equal(g.calls.length,count);
@@ -76,6 +80,7 @@ test("late MAIN install or disable cannot replace a newer epoch in the same docu
   vm.runInContext("("+disableBridge.toString()+")('old')",c);c.CinemaDesktopBridge.probe(credit);assert.equal(c.CinemaDesktopBridge.input("select",credit,"new"),"applied");
 });
 
+// client-fix: desktop.cec-effect-document-focus source=clients/desktop-remote/extension/bridge.js anchor="!document.hasFocus()"
 test("visible background document rejects queued MAIN input at the effect boundary",()=>{
   let focused=true;const calls=[];
   const c=vm.createContext({TOKEN:"bearer",ME:{id:1},location:{origin:"https://cinema.invalid"},document:{visibilityState:"visible",hasFocus:()=>focused},performance:{now:()=>0},Date:{now:()=>0},CinemaRemote:{physicalInput:()=>calls.push("invalidate"),snapshot:()=>({}),dispatch:()=>calls.push("dispatch")}});
@@ -95,6 +100,7 @@ test("explicit popup setup waits for focus and remains cancellable without openi
   await f.w.unbind();assert.equal(await pending,"binding_superseded");assert.equal(f.ports.length,0);assert.equal(f.w.binding,null);
 });
 
+// client-fix: desktop.cec-setup-initial-document source=clients/desktop-remote/extension/worker.js anchor="pinnedDocument=result.documentId;"
 test("focus setup pins its first document and pending navigation invalidates the operation",async()=>{
   const f=bindFixture();let attempts=0;const targets=[];
   f.w.browser.scripting.executeScript=async value=>{
@@ -107,18 +113,23 @@ test("focus setup pins its first document and pending navigation invalidates the
   const g=bindFixture();g.w.start();await settle();const navigation=g.w.bind(tab(1)).catch(e=>e.message);await settle();g.listeners.committed({frameId:0,tabId:1,documentId:"replacement"});g.permissions[0].resolve(true);assert.equal(await navigation,"binding_superseded");assert.equal(g.ports.length,0);
 });
 
+// client-fix: desktop.cec-cinema-device-local-choice source=clients/desktop-remote/extension/bridge.js anchor="typeof cinemaRemoteLocalEnabled===\"function\"&&!cinemaRemoteLocalEnabled(\"cec\")"
+// client-fix: desktop.cec-cinema-server-instance source=clients/desktop-remote/extension/bridge.js anchor="SERVER?.instance_id!==instance" supplements=desktop.cec-cinema-device-local-choice
 test("saved Cinema local CEC choice fences install and queued delivery independently of server",()=>{
   const c=vm.createContext({TOKEN:"bearer",ME:{id:1},SERVER:{instance_id:"one"},enabled:false,cinemaRemoteLocalEnabled:()=>c.enabled,location:{origin:"https://cinema.invalid"},document:{visibilityState:"visible",hasFocus:()=>true},performance:{now:()=>0},Date:{now:()=>0},CinemaRemote:{physicalInput:()=>{},snapshot:()=>({}),dispatch:()=>"applied"}});
   const install=()=>vm.runInContext("("+installBridge.toString()+")('"+epoch+"')",c);
   assert.equal(install().ready,false);c.enabled=true;assert.equal(install().ready,true);c.CinemaDesktopBridge.probe(credit);c.enabled=false;assert.equal(c.CinemaDesktopBridge.input("select",credit,epoch),"unavailable");
   c.enabled=true;install();c.CinemaDesktopBridge.probe(credit);c.SERVER.instance_id="replacement";assert.equal(c.CinemaDesktopBridge.input("select",credit,epoch),"unavailable");
 });
+// client-fix: desktop.cec-cinema-disable-document source=clients/desktop-remote/extension/content.js anchor="cinema-cec-disabled" supplements=desktop.cec-cinema-device-local-choice
+// client-fix: desktop.cec-cinema-disable-worker source=clients/desktop-remote/extension/worker.js anchor="message.type===\"disabled\"" supplements=desktop.cec-cinema-device-local-choice
 test("fixed local disable notification unbinds the document port without accepting page actions",async()=>{
   const {w}=worker();let receive;w.host={disconnect:()=>{},postMessage:()=>{}};
   const port={name:"cinema-cec-document",sender:{frameId:0,tab:{id:1},documentId:"document-1",origin:"https://cinema.invalid"},disconnect:()=>{},onMessage:{addListener:fn=>{receive=fn;}},onDisconnect:{addListener:()=>{}}};
   w.documentConnection(port);receive({type:"disabled",action:"select"});assert.notEqual(w.binding,null);receive({type:"disabled"});await Promise.resolve();assert.equal(w.binding,null);
 });
 
+// client-fix: desktop.cinema-cec-pairing-credit-identity source=clients/desktop-remote/extension/bridge.js anchor="if(JSON.stringify(current)!==JSON.stringify(offered.context))return \"stale_focus\";"
 test("MAIN Select requires a fresh physical focus and pending identity credit",()=>{
   let generation=1,focus="close",pending=null;const effects=[];
   const c=vm.createContext({TOKEN:"bearer",ME:{id:1},location:{origin:"https://cinema.invalid"},document:{visibilityState:"visible",hasFocus:()=>true},performance:{now:()=>0},Date:{now:()=>0},

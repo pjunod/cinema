@@ -156,6 +156,7 @@ final class SharedCatalogueActionsTests: XCTestCase {
         do { _ = try await client().nextEpisode(after: library.reference("302")); XCTFail("followed a repeated cursor") } catch {}
         XCTAssertEqual(calls, 2)
     }
+    // client-fix: sharing.native-next-episode-current-membership source=clients/apple/Sources/SharedLibraryClient.swift anchor="guard let at = episodes.firstIndex(of: reference) else { return nil }"
     func testMissingCurrentEpisodeNeverSkipsToTheNextSeason() async throws {
         CatalogueHTTP.respond = { request, _ in
             if request.url!.path.hasSuffix("/301") {

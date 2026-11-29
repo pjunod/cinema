@@ -36,6 +36,7 @@ class MediaFactsTest {
     }
 
     @Test
+    // client-fix: android.tone-mapping-pill-active-processing-evidence source=clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt anchor="val cpuMapping = (toneMapPeakNits ?: 0) > 0 &&" supplements=web.tone-mapping-pill-current-processing-evidence
     fun toneMappingPillRequiresActiveProcessingEvidence() {
         val generation = "11111111-1111-4111-8111-111111111111"
         val report = tv.plurx.app.data.EffectiveProcessingReport(generation, true, false,
@@ -84,6 +85,7 @@ class MediaFactsTest {
     }
 
     @Test
+    // client-fix: android.generation-bound-hdr10-enhancement source=clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt anchor="effectiveProcessing?.matches(activeGeneration, delivered) == true"
     fun hdr10EnhancedRequiresCurrentReportAndKeepsFelDetailSeparate() {
         val generation = "11111111-1111-4111-8111-111111111111"
         val report = tv.plurx.app.data.EffectiveProcessingReport(generation, true, true,
@@ -300,6 +302,7 @@ class MediaFactsTest {
 
     /** The converted state: same grade, different profile, neither half dim. */
     @Test
+    // client-fix: android.dolby-vision-profile-badge-parity source=clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt anchor="get() = if (state != FactState.Source && activeLabel != null)"
     fun aConvertedProfileSevenTitleShowsBothHalvesLit() {
         val fact = playerMediaFacts(
             dolbyVision("Dolby Vision · Profile 7 (HDR10-compatible)", profile = 7),

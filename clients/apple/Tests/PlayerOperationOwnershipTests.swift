@@ -33,6 +33,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         XCTAssertTrue(captured.owns(captured, sameItem: true))
     }
 
+    // client-fix: apple.auto-cost-refresh-complete-output source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoNeedsEncodedCostRefresh(_ candidates: [QualityCandidate], outputs: [MeasuredCandidateOutput]?, current: String) -> Bool"
     func testAutoCostRefreshRequiresUniqueCompleteOutputRatherThanAdvertisedPeak() throws {
         let candidate = QualityCandidate(id: "0a7ba9bab6fbdd31bab5e5e362a3fac7", recipeDigest: Array(repeating: 0, count: 32),
             route: "encode", width: 1_920, height: 1_080, targetHeight: 1_080,
@@ -51,6 +52,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         XCTAssertNil(validatedAutoCostCatalog([candidate, candidate], outputs: [complete], current: candidate.id))
     }
 
+    // client-fix: apple.access-log-sampling-owned-single-flight source=clients/apple/Sources/PlayerControllerSupport.swift anchor="final class PlayerAccessLogSampler"
     func testAccessLogSamplingRemainsSingleFlightAndRejectsReplacedOwners() async throws {
         let clock = AccessLogTestClock()
         let sampler = PlayerAccessLogSampler(now: { clock.read() })
@@ -136,6 +138,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                          durationMs: 600_000, title: "Title \(file)")
     }
 
+    // client-fix: apple.staged-selection-before-exposure source=clients/apple/Sources/PlayerController.swift anchor="func prepareStagedMediaSelections(to item: AVPlayerItem,"
     func testStagedSelectionsResolveBeforeTheIncumbentIsReplaced() async throws {
         let suspended = expectation(description: "staged audio resolution")
         var release: CheckedContinuation<Void, Never>?
@@ -194,6 +197,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.prepared-preroll-owned-cancellation source=clients/apple/Sources/PlayerSeekCompletion.swift anchor="static func runOwned("
     func testPreparedPrerollTimeoutCancelsNativeRequestAndIgnoresLateSuccess() async throws {
         try await checkPreparedPrerollInterruption(cancelTask: false, loseOwner: false)
     }
@@ -321,6 +325,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         XCTAssertFalse(controller.isPlaying)
     }
 
+    // client-fix: apple.resume-preserves-native-seek-completion source=clients/apple/Sources/PlayerController.swift anchor="if await prepare(player, ms) { return true }"
     func testPreparedResumeRetriesAnInterruptedNativeSeekAtTheSavedPosition() async throws {
         let decisions = Decisions()
         var seeks: [Int] = []
@@ -367,6 +372,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         XCTAssertEqual(controller.positionForPlaybackStop(), 30_000)
     }
 
+    // client-fix: apple.resume-failure-retains-saved-position source=clients/apple/Sources/PlayerController.swift anchor="func positionForPlaybackStop() -> Int" supplements=apple.resume-preserves-native-seek-completion
     func testFailedVODResumeStopsAndRetainsTheSavedPosition() async throws {
         // A refused connection fails the real item at an uncontrolled moment,
         // and an already failed item takes the compatibility ladder instead of
@@ -466,6 +472,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         await load.value
     }
 
+    // client-fix: apple.title-and-native-selection-continuations source=clients/apple/Sources/PlayerController.swift anchor="func seekWhenReady(_ item: AVPlayerItem, ms: Int, owner: SeekPreparationOwner)"
     func testPreparedSeekRejectsANewerDestinationBeforeMutatingThePlayer() async throws {
         try await checkPreparedSeek(change: "seek")
     }
@@ -648,6 +655,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         await load.value
     }
 
+    // client-fix: apple.prepared-track-reconciliation-bounded-by-overlap source=clients/apple/Sources/PlayerController.swift anchor="private func reconcilePreparedMediaSelections(to item: AVPlayerItem, successor: AVPlayer,"
     func testCancelledMediaSelectionPreparationCannotApplyLateTracks() async throws {
         let decisionEntered = expectation(description: "decision suspended")
         var decision: CheckedContinuation<(decision: Decision, caps: DeviceCaps), Error>?
@@ -764,6 +772,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
     /// The property with a leaked transcode on the other side of it: a session
     /// the server produces AFTER the absolute deadline belongs to nobody, and
     /// an encoder nobody is watching is a hardware slot held for nobody.
+    // client-fix: apple.create-sequence-identity-and-release source=clients/apple/Sources/PlayerController.swift anchor="await release(session: opened.sessionId)"
     func testACreateThatLandsAfterTheDeadlineIsReleasedAndNeverAttached() async throws {
         let decisions = Decisions()
         let creates = Creates()
@@ -810,6 +819,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.stop-captured-hls-session-owner source=clients/apple/Sources/PlayerController.swift anchor="Task { if let model { await releaseHlsSession(model, sessionId) } }"
     func testStopReleasesTheAttachedSessionThroughItsConfiguredOwnerExactlyOnce() async throws {
         let model = AppModel()
         let decisions = Decisions()
@@ -1047,6 +1057,8 @@ final class PlayerOperationOwnershipTests: XCTestCase {
     /// is watching is a refused CHANGE, and the sequence must not run there at
     /// all — no ladder, and no sixty-second watchdog stopping that player.
     #if DEBUG
+    // client-fix: apple.create-sequence-stops-shadowing-started source=clients/apple/Sources/PlayerController.swift anchor="let opened = try await requestHlsSession(model, try contextForFile(file), request)"
+    // client-fix: apple.a-change-context-create-needs-a-presented-frame source=clients/apple/Sources/PlayerController.swift anchor="func noteFramePresentedForTesting() { surfaceHasPresented = true }"
     func testAChangeContextCreateIsNotRetriedAndArmsNoDeadline() async throws {
         let decisions = Decisions()
         let creates = Creates()
@@ -1146,6 +1158,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         throw APIError.transport(message)
     }
 
+    // client-fix: apple.growing-playlist-before-native-attachment source=clients/apple/Sources/PlayerController.swift anchor="try await prepareGrowingPlaylist(url)"
     func testGrowingPlaylistMustBePublishedBeforeNativeAttachment() async throws {
         let prior = Session.shared.credentials
         Session.shared.setCredentials(origin: "http://127.0.0.1:8769", token: nil)
@@ -1183,6 +1196,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.growing-preparation-retains-ingress-recovery source=clients/apple/Sources/PlayerController.swift anchor="let successor = Session.shared.nextMediaFailoverURL(path," supplements=apple.growing-master-waits-for-media-child
     func testGrowingPreparationRecoversIngressAndCannotAttachAfterStop() async throws {
         let prior = Session.shared.credentials
         Session.shared.setCredentials(origin: "http://127.0.0.1:8769", token: nil)
@@ -1282,6 +1296,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         XCTAssertEqual(seeks, [743])
     }
 
+    // client-fix: apple.failover-retires-predecessor-preparation-error source=clients/apple/Sources/PlayerController.swift anchor="func retryMediaOnNextNode(_ failedItem: AVPlayerItem)" supplements=apple.growing-playlist-before-native-attachment
     func testFailoverAttachmentRetiresThePredecessorsPreparationError() async throws {
         let prior = Session.shared.credentials
         Session.shared.setCredentials(origin: "http://127.0.0.1:8769", token: nil)
@@ -1391,6 +1406,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         """.utf8))
     }
 
+    // client-fix: apple.cold-decision-recipe-and-lifecycle source=clients/apple/Sources/PlayerController.swift anchor="private func restartInitialDecision(lifecycle: Int)"
     func testColdCommandsComposeIntoTheActualSessionRequestAndRejectStaleDefaults() async throws {
         let decisions = Decisions()
         var creates: [(Int, CreateSessionRequest)] = []
@@ -1733,6 +1749,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         controller.stop()
     }
 
+    // client-fix: apple.native-seek-completion-deadline source=clients/apple/Sources/PlayerController.swift anchor="case .finished(false), .timedOut:"
     func testNativeSeekDeadlineRecoversASeekThatNeverCompletes() async throws {
         let (path, url) = try makeOfflineAudio()
         defer { try? FileManager.default.removeItem(at: url) }

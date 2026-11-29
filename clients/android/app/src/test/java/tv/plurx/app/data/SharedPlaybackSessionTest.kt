@@ -128,6 +128,7 @@ class SharedPlaybackSessionTest {
         assertEquals(starts, f.starts)
     }
 
+    // client-fix: sharing.android-source-owned-burn-and-hdr-request source=clients/android/app/src/main/java/tv/plurx/app/data/SharedPlaybackSession.kt anchor="val burn = selection.burn || track?.isNativeHls == false" supplements=sharing.native-burn-hdr-and-closed-direct-request
     @Test fun sharedBurnAndHdrPlanUseSourceOwnedStartFields(): Unit = runBlocking {
         val f = SharedFixture("105"); f.login(); val context = f.context()
         val original = Json.parseToJsonElement(f.decision("transcode")).jsonObject

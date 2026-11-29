@@ -44,6 +44,7 @@ class ReaderPolicyTest {
     }
 
     @Test
+    // client-fix: android.reader-canonical-server-origin source=clients/android/app/src/main/java/tv/plurx/app/ui/ReaderScreen.kt anchor="val canonical = readerOrigin(origin) ?: return null"
     fun shellUsesTheSameCanonicalServerIdentityAsTheSession() {
         val origins = mapOf(
             "http://plurx_b:32400" to "http://plurx_b:32400",

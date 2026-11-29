@@ -43,6 +43,7 @@ class NativeSubtitleRetryTest {
         }
     }
 
+    // client-fix: subtitles.acknowledged-native-reselection source=clients/android/app/src/main/java/tv/plurx/app/player/NativeSubtitleRetry.kt anchor="suspendCancellableCoroutine<Unit>"
     @Test fun reselectWaitsForPlaybackThreadAcknowledgement() = runTest {
         val engine = Engine()
         var restored = 0

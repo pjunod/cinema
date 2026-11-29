@@ -37,6 +37,7 @@ class ContinuousLoadControlTest {
         assertFalse(control.shouldContinueLoading(request(ordinary, 0)))
         assertSame(allocator, control.getAllocator(PlayerId.UNSET))
     }
+    // client-fix: android.load-control-forwards-media3-defaults source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousLoadControl.kt anchor="override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean = delegate.shouldStartPlayback(parameters)"
     @Test fun modernPlayerLifecycleAndStartupKeepTheDelegatePolicy() {
         val playerId = PlayerId.UNSET
         val period = MediaSource.MediaPeriodId(Any())

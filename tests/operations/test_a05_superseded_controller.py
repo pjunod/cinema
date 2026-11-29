@@ -12,6 +12,7 @@ PLAYER = Path(__file__).resolve().parents[2] / "clients/android/app/src/main/jav
 
 
 class SupersededA05ControllerTests(unittest.TestCase):
+    # client-fix: android.a05-height-controller-superseded source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="class Controller internal constructor("
     def test_removed_height_controller_does_not_reappear(self):
         self.assertFalse((PLAYER / "AutoQualityAdapter.kt").exists())
         self.assertFalse((PLAYER / "AutoBandwidth.kt").exists())

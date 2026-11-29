@@ -4,6 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ContinuousObservationDeadlineTest {
+    // client-fix: android.target-presentation-delay-from-film-clock source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousObservationDeadline.kt anchor="fun expectedDelayMs(boundaryUs: Long, clock: Clock): Long? {"
     @Test fun expectedPresentationUsesActualRateWithoutPromisingThroughPauseOrOverflow() {
         fun clock(rate: Double = 1.0, active: Boolean = true, position: Long = 0) =
             ContinuousObservationDeadline.Clock(0, position, rate, active)
@@ -16,6 +17,7 @@ class ContinuousObservationDeadlineTest {
         assertNull(ContinuousObservationDeadline.expectedDelayMs(Long.MAX_VALUE, clock(position = -1)))
     }
 
+    // client-fix: android.committed-quality-observation-deadline source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousObservationDeadline.kt anchor="internal class ContinuousObservationDeadline(private val graceMs: Long = 2000) {"
     @Test fun aFarFutureAppendAndPauseDoNotBecomeAFalsePresentationTimeout() {
         val deadline = ContinuousObservationDeadline()
         fun sample(at: Long, position: Long, active: Boolean = true, rate: Double = 1.0) =

@@ -18,6 +18,7 @@ class InvitationApiTest {
         .request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
         .body(body.toResponseBody("application/json".toMediaType())).also { if (generation != null) it.header("X-Cinema-Broker-Generation", generation) }.build()
     private fun phone(generation: Long = 2, installation: String = id) = """{"version":"cinema.invitation.v1","phone":{"installation_id":"$installation","name":"Phone","platform":"android","phone_generation":$generation,"created_at":0,"permission_granted":false,"resident_active":false}}"""
+    // client-fix: android.invitation-home-cas source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationApi.kt anchor="it.phone.phone_generation > generation" supplements=android.invitation-wire
     @Test fun homePhoneCasReplyAndLateAuthorizationAreFenced() = runBlocking {
         var body = phone()
         val seen = mutableListOf<Request>()
@@ -38,6 +39,7 @@ class InvitationApiTest {
         assertTrue(entered.await(2, TimeUnit.SECONDS)); current = false; release.countDown()
         assertTrue(pending.await().isFailure)
     }
+    // client-fix: android.invitation-broker-header source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationApi.kt anchor="values.size == 1 && RemoteWire.uuid(values.single()) == brokerGeneration" supplements=android.invitation-wire
     @Test fun brokerClaimContainsOnlyTicketAuthorityAndRequiresExactGeneration() = runBlocking {
         var generation: String? = broker
         var seen: Request? = null

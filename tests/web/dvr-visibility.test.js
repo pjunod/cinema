@@ -76,6 +76,7 @@ function libraryHarness(api) {
   return {state, load, paints: () => paints};
 }
 
+// client-fix: web.dvr-review-keeps-recording-page-state source=crates/plurxd/src/web/pages/recordings.js anchor="function paintRecordingsPage(){"
 test("a failed Saved refresh keeps the last successful page and marks it stale", async () => {
   const answers = [
     () => Promise.resolve({rows: [{id: "rec-1"}], next: "page-2"}),

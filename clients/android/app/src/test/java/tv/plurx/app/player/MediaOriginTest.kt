@@ -12,6 +12,7 @@ class MediaOriginTest {
     // origin 137_125 ms. Media3's duration was its ~2 min window, the control
     // snapshot clamped the 4:16 film playhead to it, and the processed upgrade
     // staged its successor at 2:06, failing the 12 s seam overlap.
+    // client-fix: android.control-playhead-title-duration source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="titleDurationMs = plan.durationMs,"
     @Test fun controlDurationIsTitleTimeSoAnOriginSessionPlayheadIsNotClamped() {
         val film = realMediaPositionMs(playerPositionMs = 119_000, directTransport = false,
             sessionIsVod = false, progressiveTransport = false, progressiveOriginMs = 0,
@@ -49,6 +50,7 @@ class MediaOriginTest {
         assertTrue(sharedTitleEnded(false, 7_200_000, range.duration_ms))
         // A whole-title attachment that ends short of the header duration is
         // still the title's end, never a range to reopen.
+        // client-fix: android.shared-whole-title-end source=clients/android/app/src/main/java/tv/plurx/app/player/MediaOrigin.kt anchor="isVod || titleDurationMs?.takeIf { it > 0 }?.let { filmPositionMs >= it - 1_000L } == true"
         assertTrue(sharedTitleEnded(true, 7_198_000, range.duration_ms))
         assertFalse(sharedTitleEnded(false, 7_198_000, null))
         assertTrue(sharedFilmLocalVod(range.copy(vod = true, media_origin_ms = 0)))
@@ -76,6 +78,7 @@ class MediaOriginTest {
     }
 
     @Test
+    // client-fix: clients.media-origin-and-seek-routing source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="val timeline = sessionPlaybackTimeline"
     fun hlsSessionOriginDrivesTheControllerTimeline() {
         val copied = HlsStart(
             session_id = "copy",
@@ -302,6 +305,7 @@ class ThroughputWindowTest {
         (bitsPerSecond / 8.0 * (nanos / 1e9)).toInt()
 
     @Test
+    // client-fix: android.observed-throughput-is-headroom source=clients/android/app/src/main/java/tv/plurx/app/player/MediaOrigin.kt anchor="internal class ThroughputWindow"
     fun idleTimeBetweenSegmentsIsNotInTheDenominator() {
         // A 100 Mbit/s link carrying a stream that keeps it busy for 0.95 s per
         // segment and idle for six. The sample that discriminates is the first

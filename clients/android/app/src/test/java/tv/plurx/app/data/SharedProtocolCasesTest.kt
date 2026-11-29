@@ -157,6 +157,7 @@ class SharedProtocolCasesTest {
         }
     }
 
+    // client-fix: sharing.android-shared-file-suffix-index-bound source=clients/android/app/src/main/java/tv/plurx/app/data/PlaybackFileContext.kt anchor="if (reference != null) require(sharedFileSuffix(resource))"
     @Test fun sharedFileSuffixesFollowTheClosedSharedGrammar(): Unit = runBlocking {
         val rows = fixture.getValue("file_suffixes").jsonArray
         assertTrue(rows.size >= 20)

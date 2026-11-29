@@ -48,6 +48,7 @@ class PlaybackLoadControlTest {
     }
 
     @Test
+    // client-fix: android.playback-heap-budget source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackLoadControl.kt anchor=".setTargetBufferBytes(target)"
     fun byteBudgetStopsLoadingBeforeTimeTargetForNetworkAndLocalMedia() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val heapMb = (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).memoryClass

@@ -22,6 +22,7 @@ private final class PreparationHTTP: URLProtocol {
 }
 
 final class GrowingPlaylistPreparationTests: XCTestCase {
+    // client-fix: apple.growing-master-waits-for-media-child source=clients/apple/Sources/GrowingPlaylistPreparation.swift anchor="while !pending.isEmpty"
     func testImmediateMasterWaitsForPublishedChildAndCancelsItsRequest() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PreparationHTTP.self]

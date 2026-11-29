@@ -161,6 +161,7 @@ test("the boot sentinel distinguishes slow, crashed and timed-out bootstrap", as
   assert.equal(crashed.document.getElementById("boot-sentinel"), null);
 });
 
+// client-fix: web.early-error-report-delivery-order source=crates/plurxd/src/web/core/errors.js anchor="function drainReports()"
 test("report delivery waits for completion so an early error precedes its boot sentinel", async () => {
   const pending = [];
   const f = fixture({fetchImpl: () => new Promise((resolve, reject) => pending.push({resolve, reject}))});

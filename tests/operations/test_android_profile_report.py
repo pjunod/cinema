@@ -69,6 +69,7 @@ class AndroidReleaseProfileReportCase(unittest.TestCase):
         args = list(self.fixture()); args[2]["benchmarks"].pop()
         with self.assertRaises(ValueError): reporter.build_report(*args)
 
+    # client-fix: android.release-profile-capture-signing source=clients/android/app/build.gradle.kts anchor="create(\"profileCapture\") {"
     def test_capture_tasks_require_release_signing_and_non_debuggable_target(self):
         gradle = (ROOT / "clients/android/app/build.gradle.kts").read_text()
         # Task options are not task names: the real debug JVM invocation uses
@@ -106,6 +107,7 @@ class AndroidReleaseProfileReportCase(unittest.TestCase):
         self.assertIn('targetProjectPath = ":app"', module)
         self.assertEqual(module.count('signingConfig = signingConfigs.getByName("debug")'), 2)
 
+    # client-fix: android.release-profile-paired-evidence source=scripts/android-profile-report anchor="def build_report(without, required, macrobenchmark, signed, macrobenchmark_sha256):" supplements=android.release-profile-capture-signing
     def test_missing_or_malformed_device_identity_and_boundary_is_rejected(self):
         for field in ("device_alias", "device_model", "sdk", "version_code", "first_frame_boundary"):
             with self.subTest(missing=field):
@@ -125,6 +127,7 @@ class AndroidReleaseProfileReportCase(unittest.TestCase):
         args = list(self.fixture()); args[1]["first_frame_boundary"] = "different-boundary"
         with self.assertRaises(ValueError): reporter.build_report(*args)
 
+    # client-fix: android.profile-benchmark-run-binding source=scripts/android-profile-report anchor="Invocation binding does not match full source/APK/device identity"
     def test_stale_or_mixed_startup_run_and_apk_are_rejected(self):
         args = list(self.fixture()); args[4] = "c" * 64
         with self.assertRaisesRegex(ValueError, "original Macrobenchmark bytes"): reporter.build_report(*args)
@@ -143,6 +146,7 @@ class AndroidReleaseProfileReportCase(unittest.TestCase):
                 for ttff in args[:2]: del ttff[key]
                 with self.assertRaises(ValueError): reporter.build_report(*args)
 
+    # client-fix: android.profile-benchmark-harness-binding source=clients/android/baselineprofile/src/main/java/tv/plurx/profile/ReleaseProfileMeasurement.kt anchor="@JvmStatic @AfterClass fun sealCompletedInvocation()" supplements=android.profile-benchmark-run-binding
     def test_real_macrobenchmark_device_context_and_binding_are_required(self):
         for field, value in (("model", "other-model"), ("fingerprint", "other-fingerprint"),
                              ("device", "other-hardware"), ("version", {"sdk": 35})):

@@ -2086,6 +2086,7 @@ test("transcription readiness never overrides enable or disables Save", async ()
   assert.match(nodes["st-status"].textContent,/Saved/);
 });
 
+// client-fix: subtitles.explicit-offline-generation-refusal source=crates/plurxd/src/web/detail/preplay-selection.js anchor="async function generateSubtitles(fileId,button)"
 test("transcription queue refusal is not displayed as successful work", async () => {
   const status={isConnected:true,textContent:"",innerHTML:""},button={isConnected:true,disabled:false};
   const state={capture:{},options:{file_id:"42",source_size:"100",source_mtime:"10",model_id:"base",audio_tracks:[{index:0,language:"en",normalized_language:"en"}]},models:[{id:"base",languages:["en"]}]};
@@ -2169,6 +2170,7 @@ main().then(() => {
   process.exit(failures ? 1 : 0);
 });
 
+// client-fix: web.sharing-current-source-activation source=crates/plurxd/src/web/pages/sharing-management.js anchor="Current Source activation"
 test("Cinema sharing reports current activation during rolling upgrade without a restart gate", () => {
   const requirements=[];
   const card=new Function("setCard","cardHead","togRow","devReq","setCardFoot",
@@ -2237,6 +2239,7 @@ test("DV preferences stay independent and editable with unmet or unavailable rea
     assert.doesNotMatch(shippedSource(name),/disabled|HDR10-E/);
 });
 
+// client-fix: dv-refit.web-advisory-platform-choices source=crates/plurxd/src/web/pages/settings-playback.js anchor="function dolbyVisionRefitCard(settings,readiness)"
 test("F+ curve switches are four independent, advisory, default-off choices", async () => {
   const panels=developerPanels();
   for(const readiness of [{items:[]},{unavailable:"Reading failed"},{items:[

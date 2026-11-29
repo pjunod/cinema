@@ -4,6 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ContinuousAllocationOwnershipTest {
+    // client-fix: android.compressed-allocation-retirement-proved source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousAllocationOwnership.kt anchor="internal class ContinuousAllocationOwnership {"
     @Test fun sharedAllocationsRemainOwnedUntilActualReleaseAndOwnersStaySeparate() {
         val ownership = ContinuousAllocationOwnership()
         val owner = Any(); val other = Any(); val first = Any(); val second = Any(); val foreign = Any()

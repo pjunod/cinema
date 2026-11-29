@@ -69,6 +69,7 @@ final class LibraryGridCoordinatorTests: XCTestCase {
         observer.cancel()
         await observer.value
     }
+    // client-fix: apple.library-query-task-ownership source=clients/apple/Sources/LibraryGridCoordinator.swift anchor="final class LibraryGridCoordinator: ObservableObject"
     func testQueryDrivesActualPagerToCompletionAndSummaryReportsProgress() async throws {
         let rows = try items(600)
         let secondPage = LibraryWorkerGate()
@@ -96,6 +97,7 @@ final class LibraryGridCoordinatorTests: XCTestCase {
         XCTAssertEqual(state.summary, "600 items")
         XCTAssertEqual(offsets, [0, 200, 400], "Clearing keeps loaded rows without another fetch")
     }
+    // client-fix: apple.library-stale-filter-result source=clients/apple/Sources/LibraryGridCoordinator.swift anchor="private func filterNow()" supplements=apple.library-query-task-ownership
     func testLateFilterResultCannotReplaceNewerQuerySnapshot() async throws {
         let rows = try items(2)
         let gate = LibraryWorkerGate()
@@ -113,6 +115,7 @@ final class LibraryGridCoordinatorTests: XCTestCase {
         await waitUntil { state.pendingFilterCount == 0 }
         XCTAssertEqual(state.visibleItems.map(\.id), [2])
     }
+    // client-fix: apple.library-query-cancellation source=clients/apple/Sources/LibraryGridCoordinator.swift anchor="func queryChanged(_ text: String) async" supplements=apple.library-query-task-ownership
     func testFiveQueryEditsCoalesceIntoOneActualFilterPassAfter150msWait() async throws {
         let rows = try items(2)
         let delay = LibraryDelayGate()
@@ -165,6 +168,7 @@ final class LibraryGridCoordinatorTests: XCTestCase {
         XCTAssertEqual(Set(state.groups.flatMap(\.items).map(\.id)).count, 421)
     }
 
+    // client-fix: apple.native-library-refresh-retains-rows source=clients/apple/Sources/LibraryGridCoordinator.swift anchor="if !preservingItemsDuringRefresh || current.complete || (!rowsEnabled && current.decided.count >= preservedItemCount) {"
     func testReturningRefreshesWatchStateWithoutDroppingLateRows() async throws {
         let original = try items(421)
         var refreshed = original

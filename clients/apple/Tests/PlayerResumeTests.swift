@@ -128,6 +128,8 @@ final class PlayerResumeTests: XCTestCase {
         )
     }
 
+    // client-fix: apple.incumbent-lease-rejects-positive-buffer-gap source=clients/apple/Sources/PlayerController.swift anchor="private func acquirePreparedIncumbentBufferPreference(" supplements=server.cached-wait-contended-session-retains-witness
+    // client-fix: apple.incumbent-lease-membership-rounding-strict-gap source=clients/apple/Sources/PlayerController.swift anchor="guard let runway = bufferedRunwaySeconds(gapTolerance: 0)"
     func testIncumbentFetchPreferenceLeaseRejectsPositiveGapInsideProtectedWindow() throws {
         let player = ResumePlayer()
         player.item.positionSeconds = 0
@@ -217,6 +219,7 @@ final class PlayerResumeTests: XCTestCase {
         XCTAssertEqual(player.item.preferredForwardBufferDuration, 60)
     }
 
+    // client-fix: apple.automatic-incumbent-buffer-lease-restoration source=clients/apple/Sources/PlayerControllerSupport.swift anchor="struct PreparedIncumbentBufferPreference" supplements=apple.incumbent-lease-membership-rounding-strict-gap
     func testAutomaticIncumbentFetchPreferenceLeaseRestoresAutomaticAndPreservesLaterOwner() throws {
         let player = ResumePlayer()
         player.item.positionSeconds = 0
@@ -263,6 +266,7 @@ final class PlayerResumeTests: XCTestCase {
         controller.discardPreparedSuccessor()
     }
 
+    // client-fix: apple.bounded-buffered-resume-admission source=clients/apple/Sources/PlaybackResume.swift anchor="nonisolated static func bufferedFastPathQualifies("
     func testHeartstopperRunwayQualifiesAndBoundaryCasesDoNot() {
         XCTAssertTrue(PlaybackResumeAttempt.bufferedFastPathQualifies(
             ready: true,
@@ -416,6 +420,7 @@ final class PlayerResumeTests: XCTestCase {
         controller.stop()
     }
 
+    // client-fix: apple.resume-repair-final-pause-fence source=clients/apple/Sources/PlayerController.swift anchor="private func invalidateResumeAttempt(outcome: String)"
     func testOneSecondAdmissionIsOneShotAndFinalPauseFencesTheRepair() async throws {
         var now: TimeInterval = 10
         let admission = now + PlaybackResumeAttempt.fastPathSeconds
@@ -514,6 +519,7 @@ final class PlayerResumeTests: XCTestCase {
         XCTAssertEqual(player.commands, ["pause", "play"])
     }
 
+    // client-fix: apple.pause-publication-retains-pending-destination source=clients/apple/Sources/PlayerController.swift anchor="private func setPlaybackRequested(_ requested: Bool, viewerOrigin: Bool) {"
     func testPausePublicationRetainsPendingSeekUntilPlayDispatchesOnce() async throws {
         let gate = ResumeIntentGate()
         let player = ResumePlayer()
@@ -703,6 +709,7 @@ final class PausedRetirementTests: XCTestCase {
         ), 40_000)
     }
 
+    // client-fix: apple.paused-retirement-reopen source=clients/apple/Sources/PlayerController.swift anchor="if let retiredSession = sessionId, Self.parksPausedItemFailure("
     func testAPausedItemFailureParksBeforeFailoverOrAnySurface() throws {
         let source = try playerSource()
         let failure = try body(of: "private func handleItemFailure(", in: source)

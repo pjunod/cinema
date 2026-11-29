@@ -227,6 +227,7 @@ class PreparedSwitchMeasurementTest {
     }
 
     @Test
+    // client-fix: android.prepared-seam-reopen-on-every-refusal source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="private fun reportPreparedSeam("
     fun theSeamReportNamesEachOutcomeAndOnlyACommitCanCount() {
         val clean = PreparedSeamEvidence(framesComplete = true, droppedFrames = 0, audioObserved = true)
         val committed = preparedSeamReport("committed", clean, reopened = false)!!
@@ -251,6 +252,7 @@ class PreparedSwitchMeasurementTest {
      * settle, and a rollback rebinds the predecessor.
      */
     @Test
+    // client-fix: clients.prepared-successor-decoded-frame-first source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="private var mediaSessionRebindAwaitsFrame = false"
     fun mediaSessionMovesToTheSuccessorOnlyAfterItsFrame() {
         val module = generateSequence(java.io.File("").absoluteFile) { it.parentFile }
             .first { java.io.File(it, "src/main/java/tv/plurx/app/player/Controller.kt").isFile }
@@ -267,6 +269,7 @@ class PreparedSwitchMeasurementTest {
     }
 
     @Test
+    // client-fix: android.prepared-seek-presented-quality source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="planReplacement.presented(change.quality)"
     fun preparedQualityOwnsSeeksOnlyAfterTheSuccessorsProvenFrame() {
         val module = generateSequence(java.io.File("").absoluteFile) { it.parentFile }
             .first { java.io.File(it, "src/main/java/tv/plurx/app/player/Controller.kt").isFile }

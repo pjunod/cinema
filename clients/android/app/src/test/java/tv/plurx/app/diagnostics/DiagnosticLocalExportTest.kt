@@ -16,6 +16,7 @@ class DiagnosticLocalExportTest {
         try { val status=connection.responseCode; return status to (if (status < 400) connection.inputStream.readBytes() else ByteArray(0)) }
         finally { connection.disconnect() }
     }
+    // client-fix: diagnostics.cancelled-tv-export-creation source=clients/android/app/src/main/java/tv/plurx/app/diagnostics/DiagnosticLocalExport.kt anchor="suspend fun createOwned"
     @Test fun cancellationDuringCreationClosesTheUnadoptedListener() = kotlinx.coroutines.runBlocking {
         val created=java.util.concurrent.CountDownLatch(1); val release=java.util.concurrent.CountDownLatch(1)
         val url=java.util.concurrent.atomic.AtomicReference<String>()

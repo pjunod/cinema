@@ -136,6 +136,7 @@ async function main() {
     ]);
     assert.match(shell.html(), /Username/);
     assert.match(shell.html(), /Password/);
+    // client-fix: web.sign-in-report-action-removed source=crates/plurxd/src/web/core/auth.js anchor="function authShell(title, sub, fields, btn, onsubmit, showReport=true)" supplements=apple.sign-in-report-action-removed
     assert.doesNotMatch(shell.html(), /showDiagnostics|Report a problem/, "credential sign-in omits the reporting action");
     await submit();
     assert.equal(shell.notice(), "", "a successful sign-in clears the reason");

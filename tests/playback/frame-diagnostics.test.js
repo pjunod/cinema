@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {diagnosticSwitchCommit} = require("../../scripts/playback-lab");
 
+// client-fix: lab.handoff-frame-timestamp-ownership source=scripts/playback-lab anchor="function diagnosticSwitchCommit(commit, stageAtMs)"
 test("frame diagnostics never attribute a previous switch to the next preparation", () => {
   const first = {at: 22_427, firstFrameAt: 22_428};
   const second = {at: 96_500, firstFrameAt: 96_540};

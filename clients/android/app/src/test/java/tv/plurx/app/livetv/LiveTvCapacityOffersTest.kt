@@ -29,6 +29,7 @@ class LiveTvCapacityOffersTest {
         assertTrue(liveTvWatchableChoices(offer, emptyList()).isEmpty())
     }
 
+    // client-fix: android.live-tv-capacity-offer-explicit-choice source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvPlayer.kt anchor="internal fun liveTvCapacityChoice(" supplements=android.live-tv-capacity-offer-payload
     @Test fun capacityChoiceRequiresSameRefusalGenerationAndIdleState() {
         fun resolve(current: LiveTvCapacityOffer? = offer, generation: Long = 7,
                     busy: Boolean = false, playing: Boolean = false,

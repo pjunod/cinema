@@ -21,6 +21,7 @@ class LibraryChannelStartFailureTest {
         assertFalse(shouldRetryLibraryChannelStart(failure, retryOccurrenceChange = true))
     }
 
+    // client-fix: android.library-channel-start-failure source=clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelStartFailure.kt anchor="internal fun shouldRetryLibraryChannelStart("
     @Test fun occurrenceChangeRetriesOnlyOnce() {
         val failure = libraryChannelStartFailure(
             409,

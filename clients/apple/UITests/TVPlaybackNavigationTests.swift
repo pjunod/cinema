@@ -5,6 +5,7 @@ import XCTest
 /// All media and JSON come from the loopback fixture; no product entry hooks.
 @MainActor
 final class TVPlaybackNavigationTests: TVNavigationTestCase {
+    // client-fix: apple.tv-hidden-playback-does-not-paint-native-bezel source=clients/apple/Sources/PlayerRemoteAdapter.swift anchor=".buttonStyle(PlaybackRevealButtonStyle())"
     func testLocalMovieHiddenRevealReportAndBackRetainPlayback() throws {
         let server = try TVNavigationServer(playableTitles: true)
         let origin = try server.start()
@@ -50,6 +51,7 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         XCTAssertTrue(app.buttons["detail:more"].waitForExistence(timeout: 10), app.debugDescription)
     }
 
+    // client-fix: apple.tv-timeline-native-select source=clients/apple/Sources/PlayerRemoteAdapter.swift anchor="Button { timelineHold?.cancel(); dispatch(.select) } label: { content }"
     func testLocalMovieTimelineSelectCommitsForwardAndBackwardPreview() throws {
         let server = try TVNavigationServer(playableTitles: true)
         let origin = try server.start()
@@ -129,6 +131,7 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         add(capture)
     }
 
+    // client-fix: apple.tv-native-held-timeline-preview source=clients/apple/Sources/PlayerRemoteAdapter.swift anchor="recognizer.minimumPressDuration = 0.35" supplements=apple.tv-held-timeline-preview
     func testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease() throws {
         let server = try TVNavigationServer(playableTitles: true)
         let origin = try server.start()
@@ -347,6 +350,7 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         remote.press(.down)
         assertFocus(favourite, in: app, context: "Channel Favorite entry")
         remote.press(.down)
+        // client-fix: apple.tv-channel-watch-spans-favorite-column source=clients/apple/Sources/LibraryChannels.swift anchor="Text(channel.enabled ? \"Watch live\" : \"Disabled\")"
         assertFocus(watch, in: app, context: "Down from Favorite reaches Watch across a short programme row")
         remote.press(.select)
         let fullscreen = app.buttons["Fullscreen"]

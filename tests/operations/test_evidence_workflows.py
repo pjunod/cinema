@@ -628,6 +628,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("subject.settle(outerScope, settling, ending)", finish)
         self.assertLess(finish.index("subject.stop()"), finish.rindex("afterFinalExchange()"))
 
+    # client-fix: android.logout-cancellation-safe-local-clear source=clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt anchor="withContext(NonCancellable)"
     def test_native_sign_out_is_bounded_to_the_captured_session(self) -> None:
         apple_model = self.read("clients/apple/Sources/AppModel.swift")
         apple_api = self.read("clients/apple/Sources/PlurxAPI.swift")
@@ -656,6 +657,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("OfflineDownloads.removeProfile(instance, user)", logout)
         self.assertNotIn("error.code() == 401 || error.code() == 403", logout)
 
+    # client-fix: clients.library-channel-canonical-collection-route source=clients/android/app/src/main/java/tv/plurx/app/data/PlurxApi.kt anchor="@GET(\"library-channels\")"
     def test_library_channel_collection_urls_match_router_and_fail_truthfully(self) -> None:
         # The router's tests moved into http/tests.rs on 2026-10-17.
         http = self.read("crates/plurxd/src/http/mod.rs") + self.read(
@@ -721,6 +723,8 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("successorIsBuffered(bufferedThrough, commitFilmMs)", commit)
         self.assertNotIn("successor.seekTo", commit)
 
+    # client-fix: apple.library-channel-enablement-remains-advisory source=clients/apple/Sources/LiveTvSettingsView.swift anchor="Toggle(\"Enable Library channels\""
+    # client-fix: apple.prepared-handoff-readiness-truth-is-advisory source=clients/apple/Sources/SettingsView.swift anchor="Fleet and link evidence: Not met · Checked during playback"
     def test_apple_prepared_enablement_is_visible_and_advisory(self) -> None:
         # Graduated to Settings → Playback on 2026-10-10; the switch and its
         # advisory rows moved together into the handoff details screen.

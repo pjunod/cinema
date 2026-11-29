@@ -190,6 +190,7 @@ test('watch browser folds episodes without disrupting playback',async()=>{
   assert.ok(menu.rect.top<menu.player.top,`the menu reaches above the picture (${JSON.stringify(menu)})`);
   assert.ok(menu.rect.top>=menu.header.bottom+11,`and stops under the header (${JSON.stringify(menu)})`);
   assert.ok(menu.scrolls,'more entries than room: the menu scrolls');
+  // client-fix: web.watch-popovers-escape-the-picture source=crates/plurxd/src/web/player/watch-presentation.js anchor="function watchPopoverBounds(){"
   assert.equal(await hit(menu.rect.left+10,menu.rect.top+6,'#pmenu'),true,'the top of the menu, outside the picture, is reachable');
   assert.equal(await hit(menu.rect.left+10,menu.player.top+24,'#pmenu'),true,'the menu paints over the player bar it reaches into');
   if(output)await page.screenshot({path:path.join(output,'movie-1440-menu.png')});
@@ -230,6 +231,7 @@ test('watch browser folds episodes without disrupting playback',async()=>{
   await page.locator('#other-fullscreen').click();
   await page.waitForFunction(()=>document.fullscreenElement===document.getElementById('app'));
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  // client-fix: web.watch-fullscreen-cleanup-ownership source=crates/plurxd/src/web/player/watch-presentation.js anchor="if(element&&!ownFullscreen)return;"
   assert.equal(await page.evaluate(()=>document.fullscreenElement===document.getElementById('app')),true);
   await page.evaluate(()=>document.exitFullscreen());
   assert.deepEqual(errors,[]);

@@ -122,6 +122,7 @@ class SharedCatalogueActionsTest {
         childLibrary = foreign
         assertTrue(runCatching { client().nextEpisode(library.reference("12")) }.isFailure)
     }
+    // client-fix: sharing.android-next-episode-current-membership source=clients/android/app/src/main/java/tv/plurx/app/data/SharedLibraryClient.kt anchor="if (at < 0) return null" supplements=sharing.native-next-episode-current-membership
     @Test fun missingCurrentEpisodeNeverSkipsToTheNextSeason(): Unit = runBlocking {
         handler = { request, body ->
             val (status, reply) = route(request, body)

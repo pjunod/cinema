@@ -3,6 +3,8 @@ import XCTest
 
 @MainActor
 final class TVDvrNavigationTests: TVNavigationTestCase {
+    // client-fix: apple.tvos-dvr-scheduled-detail-initial-focus source=clients/apple/Sources/DvrRecordings.swift anchor="if row.state == .scheduled && focusedControl == nil {"
+    // client-fix: apple.tvos-dvr-rule-options-native-focus source=clients/apple/Sources/DvrRecordings.swift anchor=".focusScope(ruleOptionsFocus)"
     func testRecordingDetailsRuleConfirmationAndManualChannelReturn() throws {
         let server = try TVNavigationServer()
         let origin = try server.start()

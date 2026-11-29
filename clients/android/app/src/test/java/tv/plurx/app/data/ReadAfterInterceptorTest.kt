@@ -167,6 +167,7 @@ class ReadAfterInterceptorTest {
         }
     }
 
+    // client-fix: android.read-after-authorization-time-generation source=clients/android/app/src/main/java/tv/plurx/app/data/ReadAfterInterceptor.kt anchor="val captured = original.tag(ReadAfterAuthorization::class.java)" supplements=apple.read-after-authorization-time-generation
     @Test fun authorizationTimeGenerationFencesReusedBearerAndUnboundRequests() {
         val guarded = ReadAfterInterceptor({ ReadAfterAuthorization(primary.origin, token, generation) })
         val owned = OkHttpClient.Builder().connectTimeout(2, TimeUnit.SECONDS).readTimeout(2, TimeUnit.SECONDS)

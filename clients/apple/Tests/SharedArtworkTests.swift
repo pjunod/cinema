@@ -25,6 +25,7 @@ final class SharedArtworkTests: XCTestCase {
     private var url: String { "/api/v1/shared/imports/\(source.importId)/art/" + String(repeating: "A", count: 272) }
     override func setUp() { Session.shared.setCredentials(origin: "https://b.test", token: "art-bearer") }
     override func tearDown() { ArtworkHTTP.respond = nil; ArtworkHTTP.stopped = nil; Session.shared.setCredentials(origin: "", token: nil) }
+    // client-fix: sharing.render-bounded-authenticated-shared-artwork-in-native-client source=clients/android/app/src/main/java/tv/plurx/app/data/SharedArtwork.kt anchor="import android.graphics.BitmapFactory"
     func testClosedArtworkGrammarAliasesAndSourceContainment() throws {
         let row = SharedArtworkDescriptor(kind: "poster", variant: "w300", url: url)
         try SharedArtworkDescriptor.validate([row], poster: url, backdrop: nil, reference: reference)

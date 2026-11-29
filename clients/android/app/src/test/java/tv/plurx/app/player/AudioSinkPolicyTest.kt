@@ -23,6 +23,7 @@ class AudioSinkPolicyTest {
     }
 
     @Test
+    // client-fix: android.audio-sink-route-recovery source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackPolicy.kt anchor="internal fun audioSinkAction("
     fun changedRouteGetsOneNewDecisionBeforeAnyTranscodeRescue() {
         assertEquals(
             AudioSinkRecovery.ReSnapshotAndRetry,

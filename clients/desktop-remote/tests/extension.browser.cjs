@@ -3,6 +3,9 @@
 const {test}=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),os=require("node:os"),path=require("node:path");
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||"playwright");
 const root=path.resolve(__dirname,"../../.."),web=path.join(root,"crates/plurxd/src/web");
+// client-fix: desktop.cec-real-main-lifecycle source=clients/desktop-remote/extension/worker.js anchor="documentIds:[binding.documentId]" supplements=desktop.cec-bounded-local-receiver
+// client-fix: desktop.cec-popup-focus-handoff source=clients/desktop-remote/extension/popup.js anchor="window.close();"
+// client-fix: desktop.cinema-cec-pairing-physical-owner source=clients/desktop-remote/extension/bridge.js anchor="if(typeof CinemaRemoteLocalPhysical!==\"undefined\")return CinemaRemoteLocalPhysical.dispatch(action,offered.context);" supplements=desktop.cinema-cec-pairing-credit-identity
 test("real Chromium extension targets MAIN document and invalidates local context without native hardware",async()=>{
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),"cinema-cec-browser-")),extension=path.join(temp,"extension");
   fs.cpSync(path.join(__dirname,"../extension"),extension,{recursive:true});

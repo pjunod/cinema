@@ -523,6 +523,7 @@ async function main() {
   assert.equal(subtitleReadinessRetryTransition(firstReady,{subtitle_readiness:"ready",subtitle_revision:"whole"}),true,
     "whole-track publication repairs gaps even while the current window was already ready");
   const readySidecarReads=[];
+  // client-fix: web.readiness-edge-reads-the-sidecar-hls-js-will-not-refetch source=crates/plurxd/src/web/player/directed-change.js anchor="async function applyReadySubtitleSidecar(player,index){"
   const retryReadyNativeSubtitle=new PlaybackContextFunction("applyReadySubtitleSidecar",[
     shippedSource("nativeHlsSubtitleOrdinal"),
     shippedSource("retryReadyNativeSubtitle"),
@@ -1156,6 +1157,7 @@ async function main() {
     queue(v,p,(_now,meta,epoch)=>delivered.push({time:meta.mediaTime,epoch}));
     assert.equal(registered.length,0,"initial frame registration waits for current media data");
     v.readyState=3;v.seeking=true;emit("loadeddata");
+    // client-fix: web.frame-callback-registration-lifecycle source=crates/plurxd/src/web/player/video-frames.js anchor="function requestPlaybackVideoFrame(video,callback){"
     assert.equal(registered.length,0,"loadeddata during the initial seek must not strand a frame request");
     p.controlPresentationEpoch=1;v.seeking=false;emit("seeked");
     assert.equal(registered.length,1,"seek completion registers exactly one frame request");
@@ -1523,6 +1525,7 @@ async function main() {
       assert.equal(h.video.currentTime,90,'late native metadata retains the newest seek, not its original start');
     }else{
       h.instances[0].events.manifest();
+      // client-fix: web.composed-playback-and-attachment-intent source=crates/plurxd/src/web/player/decode-margin.js anchor="function beginPlaybackMediaAttachment(p,"
       assert.equal(h.video.paused,false,'a seek during manifest loading cannot suppress playback startup');
       h.p.wantsPlayback=false;
       h.instances[0].events.manifest();
@@ -1561,6 +1564,7 @@ async function main() {
     assert.equal(h.sessions.length,1);
     assert.equal(p._hlsEvt,undefined);assert.equal(p.segBytes,undefined);assert.equal(p._levelAt,undefined);
     h.advance(20_000);await opening;
+    // client-fix: web.bounded-preparation-and-retained-observers source=crates/plurxd/src/web/player/stall-diagnosis.js anchor="function playbackOwnsAttachedMedia(p,sourceAuthority=false){"
     assert.equal(h.sessions[0].signal.aborted,true,'HLS callbacks cannot replace the original preparation deadline');
   }
   {
@@ -4153,6 +4157,7 @@ async function main() {
       assert.equal(
         refusals,
         0,
+        // client-fix: web.control-reporter-timer-receiver source=crates/plurxd/src/web/playback-control.js anchor="const scheduleDefault = (run, ms) => globalThis.setTimeout(run, ms);"
         "the reporter must not invoke setTimeout or clearTimeout as its own " +
           "method — a browser refuses that receiver and the exchange never runs",
       );
@@ -4551,6 +4556,7 @@ async function main() {
     controlAcknowledgement: null, pendingMediaChange: null, wantsPlayback: true,
   }, overrides);
 
+  // client-fix: web.prepared-readiness-follows-incumbent-clock source=crates/plurxd/src/web/player/prepared-replacement.js anchor="if(state.overlapListeners!==readinessListeners) return;"
   await test("prepared HLS buffer readiness follows incumbent clock and releases listener ownership",
     ()=>preparedBufferObservationTests(preparedHarness,preparedPlayer,prepareAction));
 
@@ -7817,6 +7823,7 @@ test("late control terminal and typed 410 preserve authority retirement before n
 });
 
 
+// client-fix: sharing.web-refused-handoff-original-account-cleanup source=crates/plurxd/src/web/player/prepared-replacement.js anchor="releaseSession(predecessor,accountToken);"
 test("Shared visible commit refusal reopens once and ends both old sessions even when Start fails", async()=>{
   const pending={sessionId:"successor",sharedContext:{}},released=[];
   const p={preparedControlPending:pending,fileContext:{session_id:"predecessor"},fileId:7,title:"Shared",meta:{},knownDur:60,preplay:{audio:2,subtitle:4},qualityOverride:720,curSub:4};
@@ -8347,6 +8354,7 @@ test("cached caption windows bound accumulated cue storage before mutating valid
   await f.apply(f.player,0,"new-intent-window");
   assert.deepEqual(f.track.items.map(c=>c.text),["new intent"],"new intent retires retained storage");
 });
+// client-fix: web.playback-buffer-limit-hold-wording source=crates/plurxd/src/web/player/prepared-switch-measurement.js anchor="The server’s playback buffer limit has been reached." supplements=apple.playback-buffer-limit-hold-wording
 test("buffer capacity hold wording identifies the playback buffer for both scheduler codes", () => {
   const wording = new Function(`${shippedSource("holdReasonText")}\nreturn holdReasonText;`)();
   for (const reason of ["working_set", "no_room"]) {
@@ -8438,6 +8446,7 @@ test("processed Auto catalog refresh still permits pressure downshift and preser
   assert.deepEqual(ordinary.selection().quality,{mode:"auto"},"ordinary Auto keeps its existing refresh behavior");
 });
 
+// client-fix: subtitles.paused-selection-projects-immediately source=crates/plurxd/src/web/player/menus.js anchor="if(typeof watchRenderLedger===\"function\") watchRenderLedger();"
 test("paused subtitle selection projects ordinal zero and Off immediately", async () => {
   const policy=require("../../crates/plurxd/src/web/playback-policy.js");
   const h=new Function("PlaybackPolicy",[

@@ -1747,6 +1747,7 @@ assert.equal(context.ACT_TIMER, null);
         deploy_readme = read("deploy/README.md")
         self.assertIn("There is no direct-install step for the fleet", deploy_readme)
 
+    # client-fix: apple.physical-exact-archive-reinstall source=scripts/ship-physical anchor="# the just-built exact-main archive on every reachable paired device."
     def test_ship_physical_is_a_self_contained_device_path(self):
         script = read("scripts/ship-physical")
         subprocess.run(
@@ -1868,6 +1869,7 @@ assert.equal(context.ACT_TIMER, null);
             "Fixture_Device [plain-device] → fixture (2)",
         ])
 
+    # client-fix: apple.injected-signing-team source=scripts/ship-physical anchor="[[ \"$DEVELOPMENT_TEAM\" =~ ^[A-Z0-9]{10}$ ]]"
     def test_apple_developer_team_is_injected_instead_of_tracked(self):
         script = read("scripts/ship-physical")
         project = read("clients/apple/project.yml")
@@ -2740,6 +2742,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("desktop-macos-test", effort)
         self.assertNotIn("swift test", effort)
 
+    # client-fix: macos.tray-build-arm64-only source=clients/server-tray/macos/build anchor="[[ \"$arch\" == arm64 ]] || die \"--arch must be arm64 (Intel Macs are not supported)\""
     def test_native_macos_tray_checks_build_arm64_only_and_run_swift_tests(self):
         makefile = read("Makefile")
         build = makefile.split("\ndesktop-macos-build:", 1)[1].split("\ndesktop-macos-test:", 1)[0]
@@ -4112,6 +4115,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("queue:", package)
         self.assertNotIn("queue:", apple)
 
+    # client-fix: android.ci-tv-focus-profile source=.github/workflows/ci.yml anchor="target: android-tv"
     def test_ci_caches_are_keyed_to_what_they_cache(self):
         workflow = read(".github/workflows/ci.yml")
         action = read(".github/actions/playwright/action.yml")

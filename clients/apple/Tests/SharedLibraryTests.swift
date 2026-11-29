@@ -24,6 +24,7 @@ private final class SharedBrowseHTTP: URLProtocol {
 }
 
 final class SharedLibraryTests: XCTestCase {
+    // client-fix: apple.read-after-captured-watched-writer source=clients/apple/Sources/SharedLibraryClient.swift anchor="ReadAfterHTTP.bindCaptured(origin: origin, token: token, generation: generation, to: &request)"
     func testActualWatchedWritesAdvanceAndRetireTheCommonAccountReceipt() async throws {
         SharedBrowseHTTP.commitIndex = "41"
         defer { SharedBrowseHTTP.commitIndex = nil; SharedBrowseHTTP.transportFailure = nil }
@@ -82,6 +83,7 @@ final class SharedLibraryTests: XCTestCase {
             "reference": ["item": try object(source.reference(item)), "file_id": "9007199254740993", "revision": revision], "container": "mkv", "video_codec": "hevc"]],
          "watch": ["position_ms": 12000, "watched": false, "sequence": 1, "updated_at_ms": 1], "delivery_status": "unavailable"]
     }
+    // client-fix: sharing.add-source-labelled-native-browsing-and-advisory-settings source=clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt anchor="import tv.plurx.app.ui.SharedLibrariesScreen"
     func testActualBOnlyBrowsePreservesPreciseIdsAndPerSourceFailure() async throws {
         SharedBrowseHTTP.respond = { request in
             XCTAssertEqual(request.url?.host, "b.test")
@@ -168,6 +170,7 @@ final class SharedLibraryTests: XCTestCase {
         draft.choose(true); draft.received(false, requestedAt: requestRevision)
         XCTAssertTrue(draft.enabled, "in-flight acknowledgement overwrote user's newer choice")
     }
+    // client-fix: sharing.native-continue-watching-source-groups source=clients/apple/Sources/SharedLibraryClient.swift anchor="func continueGroups() async throws -> [SharedContinueGroup] {"
     func testSharedContinueWatchingKeepsFullSourceIdentityOrderAndRefusesOfflineMetadata() async throws {
         func group(_ source: SharedLibraryIdentity) -> [String: Any] {
             ["import_id": source.importId, "server_id": source.serverId, "catalogue_epoch": source.catalogueEpoch, "source_name": "Configured Source", "count": 2]

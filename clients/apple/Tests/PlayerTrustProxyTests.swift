@@ -221,6 +221,7 @@ final class PlayerTrustProxyTests: XCTestCase {
         XCTAssertEqual(try fetch(URLRequest(url: try XCTUnwrap(components.url))).1.statusCode, 404)
     }
 
+    // client-fix: apple.self-signed-native-media-bridge source=clients/apple/Sources/PlayerTrustProxy.swift anchor="func originalURL(for local: URL) -> URL?" supplements=apple.self-signed-server-identity
     func testCiphertextTamperingCannotRecoverOrFetchTheUpstream() throws {
         let upstream = URL(string: "https://upstream.invalid/movie.m3u8?token=private-fixture")!
         let local = try XCTUnwrap(PlayerTrustProxy.shared.url(for: upstream))

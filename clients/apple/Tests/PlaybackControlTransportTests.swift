@@ -40,6 +40,7 @@ final class PlaybackControlTransportTests: XCTestCase {
         return PlaybackControlTransport.failure(response: response, body: Data(body.utf8))
     }
 
+    // client-fix: apple.serving-fence-retry-after-header source=clients/apple/Sources/PlaybackControlSession.swift anchor="retryAfterHeader: response.value(forHTTPHeaderField: \"Retry-After\")" supplements=android.serving-fence-retry-after-header
     func testHeaderOnlyServingFenceCarriesTheServersDelay() {
         let value = headerFailure("1")
         XCTAssertEqual(value.status, 503)

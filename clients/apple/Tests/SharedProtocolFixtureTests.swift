@@ -157,6 +157,7 @@ final class SharedProtocolFixtureTests: XCTestCase {
         }
     }
 
+    // client-fix: sharing.native-shared-start-safe-duration source=clients/apple/Sources/SharedPlaybackModels.swift anchor="response.durationMs.map({ (0...9_007_199_254_740_991).contains($0) }) ?? true," supplements=sharing.native-shared-asset-index-grammar
     func testHlsStartPublicProjectionAndClientMutations() async throws {
         let context = try await context()
         let start = try object("hls_start")
@@ -226,6 +227,7 @@ final class SharedProtocolFixtureTests: XCTestCase {
         }
     }
 
+    // client-fix: sharing.native-shared-asset-index-grammar source=clients/apple/Sources/PlaybackFileContext.swift anchor="if reference != nil, !Self.sharedAssetIndexIsCanonical(resource) { throw APIError.badURL }"
     func testFileSuffixGrammarAndPresessionAssetPaths() async throws {
         let unbound = try await context()
         let bound = try unbound.withSession(bSession)

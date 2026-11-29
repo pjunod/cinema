@@ -25,6 +25,7 @@ class SharedProgressiveCaptionsTest {
     }
     private fun refuses(block: () -> Unit) { try { block(); fail("Expected protocol refusal") } catch (_: IllegalArgumentException) { } }
 
+    // client-fix: android.subtitle-shared-caption-read-owner source=clients/android/app/src/main/java/tv/plurx/app/player/SharedProgressiveCaptions.kt anchor="internal class SharedProgressiveCaptions("
     @Test fun sharedReadsUseOnlyClosedOpaqueGetResourcesAndNeverEnqueue(): Unit = runBlocking {
         val binding = binding(); val calls = mutableListOf<Pair<String, Map<String, String>>>()
         val source = SharedCaptionReadTransport { actual, resource, query, maximum ->

@@ -5,6 +5,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ContinuousQueueEpochsTest {
+    // client-fix: android.quality-authority-survives-independent-seeks source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousQueueEpochs.kt anchor="internal class ContinuousQueueEpochs {"
     @Test fun queueResetNeedsActualZeroIndicesAndNewSamplesCannotBorrowTheEarlierEpoch() {
         val epochs = ContinuousQueueEpochs()
         val queue = Any()

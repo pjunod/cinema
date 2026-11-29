@@ -10,6 +10,7 @@ final class LibraryGroupsTests: XCTestCase {
             ["id": id, "kind": "movie", "title": "Title"].merging(fields) { _, new in new }))
     }
 
+    // client-fix: apple.native-library-group-membership source=clients/apple/Sources/LibraryGroups.swift anchor="static func make(_ items: [Item], sort: LibrarySort"
     func testTitleRowsUseServerKeysAndKeepEveryItemInPagerOrder() throws {
         let items = try [item(1, ["title": "The Apple"]), item(2, ["title": "Zulu", "sort_title": "aardvark"]),
                          item(3, ["title": "Éclair"]), item(4, ["title": "2001"]), item(5, ["title": "Bee"])]

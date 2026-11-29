@@ -15,6 +15,7 @@ class ContinuousQualityOwnershipTest {
         assertFalse(ContinuousQualityOwnership.owns(true, false, true, PlaybackQuality.Original) { it in ladder })
     }
 
+    // client-fix: android.continuous-ownership-retired-with-transport source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="private fun retireContinuousForTransportChange(): ContinuousAttachment? {"
     @Test fun aClosedAttachmentOwnsNoQualityChange() {
         // After a fallback to Direct play or the progressive remux the
         // attachment was ended but stayed attached to the same player; it kept

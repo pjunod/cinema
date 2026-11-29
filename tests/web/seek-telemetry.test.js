@@ -235,6 +235,7 @@ test('an internal restart without a viewer seek does not add a seek beacon',asyn
   h.c.finishPlaybackSeekTelemetry(h.p,h.p.controlSeek,'seek_abandoned');
   assert.deepEqual(h.posts,[]);
 });
+// client-fix: web.seek-picture-does-not-inflate-ttff source=crates/plurxd/src/web/player/measurements.js anchor="if(p.attemptReason===\"seek\"||p.controlSeek?.seekTelemetry){"
 test('seek attachment startup cannot inflate TTFF before or after its target frame',async()=>{
   const h=harness();vm.runInContext(source('reportTtff'),h.c);
   h.p.playStartedAt=1;h.p.ttffMs=123;h.p.attemptReason='seek';h.clock.ms=100;
@@ -255,6 +256,7 @@ test('ordinary cold starts and saved-position resumes retain one TTFF beacon',()
   }
 });
 
+// client-fix: web.title-replacement-abandons-outgoing-seek source=crates/plurxd/src/web/player/decode-tiers.js anchor="if(outgoing.controlSeek?.seekTelemetry!==incoming?.controlSeek?.seekTelemetry)"
 test('another title abandons the outgoing dispatched seek when its decoder retires',async()=>{
   const h=harness();await h.dispatch(30);let stopped=0;
   Object.assign(h.c,{stopPlayerTimers:()=>{stopped++;},teardownHls:()=>{},releaseSession:()=>{},

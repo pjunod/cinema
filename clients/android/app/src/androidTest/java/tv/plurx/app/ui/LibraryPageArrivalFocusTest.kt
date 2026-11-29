@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class LibraryPageArrivalFocusTest {
     @get:Rule val compose = createComposeRule()
 
+    // client-fix: android.library-page-arrival-dpad-focus source=clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt anchor="internal fun LibraryScreen(" supplements=android.library-filter-and-focus-wiring
     @Test fun arrivingPagePreservesTheDpadSelectedCardAndItsOpenAction() {
         val configuration = InstrumentationRegistry.getInstrumentation().targetContext.resources.configuration
         check(configuration.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION) {

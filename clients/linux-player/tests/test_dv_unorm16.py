@@ -15,6 +15,8 @@ SHADER_SHA256 = "ef44de1e8025934deaea30f4cf2fdee88765c0051eb177e5517617ddf7faecd
 
 
 class DvUnorm16(unittest.TestCase):
+    # client-fix: linux-player.dolby-final-unorm16-rounding source=clients/linux-player/packaging/patches/mpv/0008-vo_gpu_next-round-the-final-DV-UNORM16-cache-exactly.patch anchor="+static const char dv_unorm16_glsl[] ="
+    # client-fix: linux-player.frontend-verification-compiler source=clients/linux-player/packaging/verify-in-container.sh anchor="build-essential desktop-file-utils lintian binutils git lua5.2"
     def test_exact_terminal_shader_against_rational_reference(self):
         patch = PATCH.read_text()
         start = patch.index("+static const char dv_unorm16_glsl[] =")

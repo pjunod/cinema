@@ -27,6 +27,7 @@ class DiagnosticReportNavigationTest {
     val compose = createAndroidComposeRule<MainActivity>()
 
     @Test
+    // client-fix: diagnostics.android-tv-local-archive source=clients/android/app/src/main/java/tv/plurx/app/diagnostics/DiagnosticRuntime.kt anchor="fun shareOnLocalNetwork()"
     fun televisionExportsItsOwnArchiveAndClosingRevokesTheLink() {
         org.junit.Assume.assumeTrue(tv.plurx.app.player.isTelevision(compose.activity))
         compose.onNodeWithTag("diagnostics-open").performClick()
@@ -79,6 +80,7 @@ class DiagnosticReportNavigationTest {
     }
 
     @Test
+    // client-fix: diagnostics.android-report-clears-system-navigation source=clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt anchor=".navigationBarsPadding()"
     fun anonymousReportButtonClearsSystemNavigationAndOpensReport() {
         val report = compose.onNodeWithTag("diagnostics-open").assertIsDisplayed()
         val bounds = report.fetchSemanticsNode().boundsInWindow
@@ -165,6 +167,7 @@ class DiagnosticReportNavigationTest {
     }
 
     @Test
+    // client-fix: diagnostics.archive-attachment-flow source=clients/android/app/src/main/java/tv/plurx/app/diagnostics/DiagnosticRuntime.kt anchor="fun share() = perform"
     fun exportedZipCanBeAttachedWithoutSupportEnrollment() {
         org.junit.Assume.assumeFalse(tv.plurx.app.player.isTelevision(compose.activity))
         val instrumentation=androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
@@ -216,6 +219,7 @@ class DiagnosticReportNavigationTest {
     }
 
     @Test
+    // client-fix: diagnostics.tv-form-input-adapter source=clients/android/app/src/main/java/tv/plurx/app/ui/AuthScreens.kt anchor="downFocus: FocusRequester? = null"
     fun televisionDescriptionDpadReachesPrivacyWithoutStartingUpload() {
         org.junit.Assume.assumeTrue(tv.plurx.app.player.isTelevision(compose.activity))
         compose.runOnIdle { DiagnosticRuntime.open() }

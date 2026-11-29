@@ -183,6 +183,7 @@ async function main() {
     assert.equal(closes,3);
   });
 
+  // client-fix: web.live-tv-picture-evidence source=crates/plurxd/src/web/live-tv.js anchor="function normalizeLiveTvPictureFacts("
   await test("picture facts keep broadcast, planned frame and browser display distinct", () => {
     const delivery = {
       source: {width: 704, height: 480, sample_aspect_ratio: "40:33", video_codec: "mpeg2video"},
@@ -1374,6 +1375,7 @@ async function main() {
     );
     await attach(session, -1, 1, 1);
     assert.equal(state.selected, session.channel.id, "watching is the channel the owner named");
+    // client-fix: server.live-tv-caption-master-resume source=crates/plurxd/src/live_tv.rs anchor="\"/api/v1/live-tv/sessions/{}/master.m3u8\","
     assert.equal(video.src, `/api/live-tv/sessions/${session.session_id}/master.m3u8`,
       "the playlist is the capability's own same-origin route, not the wire URL");
     assert.ok(poll, "a resumed session is watched by the same tuner watchdog");
@@ -1872,6 +1874,7 @@ async function main() {
     }
   });
 
+  // client-fix: live-tv.station-logo-scheme-respelled source=clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuide.kt anchor="return \"https://$rest\""
   await test("stationLogoUrl answers every shared station_logo case", () => {
     // The rule the Apple and Android guides transcribe. It lived in the page
     // until 2026-10-04, outside this fixture, which is how both native guides
@@ -1962,6 +1965,7 @@ async function main() {
     assert.match(esc, /liveTvPopover\(null\)/);
   });
 
+  // client-fix: clients.every-guide-cell-opens-its-actions source=clients/apple/Sources/LiveTvView.swift anchor="// This was `#if os(iOS)` and tvOS took the"
   await test("no client's guide cell branches on airing — the defect was on all three", () => {
     // The web was not alone. Android branched the same way
     // (`if (cell.airing) onAiring(...) else onFuture(...)`), and Apple had

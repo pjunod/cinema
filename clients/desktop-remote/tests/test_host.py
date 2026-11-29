@@ -80,6 +80,7 @@ class HostTests(unittest.TestCase):
         now[0]=.75;engine.tick();self.assertIsNone(engine.held)
         self.assertEqual(len([m for m in out if m["type"]=="input"]),3)
 
+    # client-fix: desktop.cec-bounded-local-receiver source=clients/desktop-remote/native_host.py anchor="if not self.eligible(now):"
     def test_backend_open_stall_cannot_replay_old_press(self):
         now=[0.0];out=[];created=[]
         class Slow(FakeBackend):
@@ -124,6 +125,7 @@ class HostTests(unittest.TestCase):
             def PingAdapter(self):return True
         return types.SimpleNamespace(libcec_configuration=Config,CEC_DEVICE_TYPE_PLAYBACK_DEVICE=4,LIBCEC_VERSION_CURRENT=1,ICECAdapter=types.SimpleNamespace(Create=lambda config:Adapter())),calls
 
+    # client-fix: desktop.cec-structured-libcec source=clients/desktop-remote/libcec_backend.py anchor="config.SetKeyPressCallback(self.key_callback)" supplements=desktop.cec-bounded-local-receiver
     def test_structured_libcec_callback_and_selected_adapter_cleanup(self):
         binding,calls=self.fake_cec();events=[];backend=LibCecBackend("chosen",lambda kind,key:events.append((kind,key)),binding)
         backend.open();backend.config.key(4,0);backend.config.key(4,50);backend.config.key(True,0);backend.poll();backend.close()
@@ -159,6 +161,7 @@ class HostTests(unittest.TestCase):
             with self.assertRaises(ValueError):install.uninstall(prefix)
             host.write_bytes(original);install.uninstall(prefix);self.assertEqual(foreign.read_text(),"keep");self.assertFalse(manifest.exists())
 
+    # client-fix: desktop.cec-installation-ownership source=clients/desktop-remote/install.py anchor="registration target changed; uninstall first or use a separate prefix" supplements=desktop.cec-bounded-local-receiver
     def test_reinstall_target_change_preserves_previous_manifest_and_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             base=Path(directory);prefix=base/"cinema"
@@ -169,6 +172,7 @@ class HostTests(unittest.TestCase):
             self.assertEqual((prefix/"installation.json").read_bytes(),receipt);self.assertEqual(first[1].read_bytes(),manifest);self.assertFalse(second[1].exists())
             install.uninstall(prefix);self.assertFalse(first[1].exists())
 
+    # client-fix: desktop.cec-windows-registration source=clients/desktop-remote/install.py anchor="refusing to replace foreign native-host registration" supplements=desktop.cec-bounded-local-receiver
     def test_windows_foreign_registration_and_receipt_keys_are_refused(self):
         key=next(iter(install.WINDOWS_KEYS));manifest=Path("C:/Cinema/"+install.NAME+".json")
         with patch("install.read_windows_registration",return_value="C:/foreign/host.json"):

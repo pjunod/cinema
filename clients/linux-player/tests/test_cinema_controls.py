@@ -30,6 +30,7 @@ class CinemaModel(unittest.TestCase):
             context(value, FILE_ID + 1)
         self.assertEqual(display_title({'title': 'Arrival', 'series_title': 'Example', 'season_number': 2, 'episode_number': 3}), 'Example · S02E03 · Arrival')
 
+    # client-fix: linux-player.cinema-playback-info-presentation-boundary source=clients/linux-player/plurx_player/playback.py anchor="\"playback\": {\"mode\": self.mode if self.mode in (\"direct\", \"remux\", \"transcode\") else None," supplements=linux-player.cinema-playback-info
     def test_playback_info_publishes_only_whitelisted_delivery_facts(self):
         mpv = mock.Mock()
         player = Playback(mock.Mock(), mpv, {'file_id': FILE_ID}, {}, lambda: 0, lambda _: None)
@@ -50,6 +51,7 @@ class CinemaModel(unittest.TestCase):
         self.assertEqual(mpv.set.call_args.args[1]['playback'],
                          {'mode': None, 'transport': None, 'session': None})
 
+    # client-fix: linux-player.tone-mapping-pill-active-processing-evidence source=clients/linux-player/plurx_player/playback.py anchor="def effective_tone_mapping(self):" supplements=web.tone-mapping-pill-current-processing-evidence
     def test_tone_mapping_requires_current_server_processing_evidence(self):
         http, mpv = mock.Mock(), mock.Mock()
         player = Playback(http, mpv, {'file_id': FILE_ID}, {}, lambda: 0, lambda _: None)
@@ -100,6 +102,8 @@ class CinemaModel(unittest.TestCase):
         refresh()
         self.assertFalse(mpv.set.call_args.args[1]['tone_mapping'])
 
+    # client-fix: linux-player.tone-map-telemetry-input-loop source=clients/linux-player/plurx_player/playback.py anchor="Thread(target=self._probe_tone_mapping, args=(sid, result), daemon=True).start()" supplements=linux-player.tone-mapping-probe-off-input-loop
+    # client-fix: linux-player.tone-mapping-probe-off-input-loop source=clients/linux-player/plurx_player/playback.py anchor="def refresh_tone_mapping"
     def test_slow_tone_mapping_telemetry_keeps_input_loop_responsive(self):
         entered, release = Event(), Event()
         http, mpv = mock.Mock(), mock.Mock()
@@ -126,6 +130,7 @@ class CinemaModel(unittest.TestCase):
         player.refresh_tone_mapping(start_probe=False)
         self.assertIsNone(player.tone_mapping_session, 'retired response cannot light successor pill')
 
+    # client-fix: linux-player.hdr-tone-map-omitted-false-sdr source=clients/linux-player/plurx_player/playback.py anchor="def effective_tone_mapping(self):" supplements=linux-player.tone-mapping-probe-off-input-loop
     def test_hdr_tone_mapping_accepts_omitted_false_sdr_flag(self):
         player = Playback(mock.Mock(), mock.Mock(), {'file_id': FILE_ID}, {}, lambda: 0, lambda _: None)
         generation = '47b48458-a01e-4df2-9476-4d46892400b0'
@@ -198,6 +203,7 @@ class CinemaModel(unittest.TestCase):
                 self.assertEqual([call.args[1] for call in exchanges], ['/same/control'] * 4)
                 self.assertEqual({body['client_instance_id'] for body in controls}, {player.client_instance_id})
 
+    # client-fix: linux-player.quality-rollback-control-sequence source=clients/linux-player/plurx_player/playback.py anchor="\"origin_ms\", \"control_binding\", \"sequence\")}" supplements=linux-player.session-control-sequence-ownership
     def test_quality_rollback_resumes_incumbent_sequence_after_candidate_controls(self):
         mpv, http = mock.Mock(), mock.Mock()
         mpv.get.side_effect = lambda _name, default=None: default
@@ -285,6 +291,7 @@ class CinemaControls(LauncherCase):
         self.assertNotIn(TOKEN, json.dumps(self.chrome()))
         self.assertIn(['set_property', 'force-media-title', 'Fixture'], self.mpv.commands())
 
+    # client-fix: linux-player.cinema-quality-transition source=clients/linux-player/plurx_player/playback.py anchor="def change_quality(self, choice):"
     def test_quality_preserves_absolute_position_pause_and_heartbeat_selection(self):
         self.advertise_quality(); self.server.origins = [60_000, 62_000]
         self.clock.at(5, lambda: self.mpv.props(for_load=1, pause=True))
@@ -307,6 +314,7 @@ class CinemaControls(LauncherCase):
         self.assertEqual(decisions[-1]['query']['force'], ['transcode'])
         self.assertEqual(Preferences(self.config).quality, '1080')
 
+    # client-fix: linux-player.cinema-quality-commit-clock source=clients/linux-player/plurx_player/playback.py anchor="def change_quality(self, choice):"
     def test_quality_uses_clock_and_pause_at_commit_after_delayed_admission(self):
         self.advertise_quality(); self.server.origins = [60_000, 64_000]
         self.intent_at(6, 'cinema-quality', '1080'); self.close_at(17)
@@ -337,6 +345,7 @@ class CinemaControls(LauncherCase):
         self.assertEqual(Preferences(self.config).quality, 'auto')
         self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 62_000)
 
+    # client-fix: linux-player.cinema-quality-readmits-outrun-candidate source=clients/linux-player/plurx_player/playback.py anchor="replacement = self.create_session(position)"
     def test_quality_readmits_rolling_candidate_at_commit_position_beyond_its_end(self):
         self.advertise_quality(); self.server.origins = [60_000, 64_000, 70_000]
         self.server.published_end_ms = 5_000
@@ -385,6 +394,7 @@ class CinemaControls(LauncherCase):
         self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 3_000_500)
         self.assertEqual(Preferences(self.config).quality, '1080')
 
+    # client-fix: linux-player.cinema-queued-seek-preserves-pause source=clients/linux-player/plurx_player/playback.py anchor="self.seek_film(target, preserve_pause=True)"
     def test_quality_admission_preserves_paused_film_seek_on_rolling_success(self):
         self.advertise_quality(); self.server.origins = [60_000, 64_000, 3_000_000]
         self.mpv.props(skip_restart_on=2)
@@ -437,6 +447,7 @@ class CinemaControls(LauncherCase):
         self.assertEqual(self.chrome()[-1]['quality']['selected'], 'auto')
         self.assertTrue(self.chrome()[-1]['error'])
 
+    # client-fix: linux-player.cinema-next-transition source=clients/linux-player/plurx_player/playback.py anchor="def next_episode(self):" supplements=linux-player.cinema-quality-transition
     def test_explicit_next_finishes_predecessor_then_opens_resolved_successor(self):
         self.advertise_next(); self.intent_at(6, 'cinema-next'); self.close_at(12)
         self.assertEqual(self.run_launcher(), 0)

@@ -12,6 +12,7 @@
     /// an unconverted request fingerprints to exactly the string it always
     /// did — a replay in flight across a deploy still recovers its session.
     #[test]
+    // client-fix: claude.plurxd-dual-layer-fingerprint source=crates/plurxd/src/transcode/session_request.rs anchor="format!(\"{base}+dl\")" supplements=claude.plurxd-dual-layer-as-copied
     fn a_converting_copy_fingerprints_apart_from_the_copy_it_replaces() {
         let copy = |convert: bool| SessionRequest {
             split_audio: false,

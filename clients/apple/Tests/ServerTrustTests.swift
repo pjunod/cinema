@@ -73,6 +73,7 @@ final class ServerTrustTests: XCTestCase {
             previousFailureCount: 0, failureResponse: nil, error: nil, sender: TrustTestChallengeSender())
     }
 
+    // client-fix: apple.self-signed-server-identity source=clients/apple/Sources/ServerTrust.swift anchor="func disposition(for challenge: URLAuthenticationChallenge)"
     func testSelectedSelfSignedServerEnrollsWithoutMatchingDNSName() throws {
         let storage = TrustTestVault()
         var origins: [String] = []

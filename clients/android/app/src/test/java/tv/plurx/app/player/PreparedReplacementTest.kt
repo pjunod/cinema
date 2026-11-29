@@ -430,6 +430,7 @@ class PreparedReplacementRequirementsTest {
  */
 class PreparedCommitWindowTest {
     @Test
+    // client-fix: android.prepared-switch-settlement-fences source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt anchor="fun committed("
     fun `nothing may replace a preparation the viewer is already watching`() {
         // The switched window took the "supersedes" branch, where `terminal()`
         // refuses to abort a switched preparation and the branch reads that
@@ -475,6 +476,7 @@ class PreparedCommitWindowTest {
     }
 
     @Test
+    // client-fix: android.prepared-replacement-identity source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt anchor="if (inbound.actionId == actionId) return PreparationOffer.Same"
     fun `a replayed action id after the ladder settled is still the same preparation`() {
         // The regression this exists for: the ordinary commit produces it. The
         // exchange carrying `buffer_ready` is in flight when the client
@@ -810,6 +812,7 @@ class SettlingSnapshotTest {
  * session-wide suppression from the earlier failure. */
 class PreparedFailureRetryTest {
     @Test
+    // client-fix: android.prepared-successor-failure-is-retryable source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt anchor="fun offer(inbound: ControlAction): PreparationOffer {"
     fun `a successor that was never playable does not suppress a later explicit change`() {
         val ledger = PreparedReplacementLedger()
         assertTrue(ledger.offer(prepare()) is PreparationOffer.Start)
@@ -859,6 +862,7 @@ class PreparedFailureRetryTest {
  */
 class CommittedMediaOriginTest {
     @Test
+    // client-fix: android.commit-echoes-the-offers-origin source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt anchor="val origin = action?.mediaOriginMs ?: return null"
     fun `a commit echoes the offer's origin rather than recomputing one`() {
         val ledger = PreparedReplacementLedger()
         ledger.offer(prepare(mediaOriginMs = 1_800_000))
@@ -936,6 +940,7 @@ class CommittedMediaOriginTest {
 }
 
 class PreparedActiveWallBudgetTest {
+    // client-fix: android.first-frame-budget-survives-pause-and-background source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="private fun samplePreparedCommitFrameBudget(): Boolean? = preparedCommitFrameBudget?.update("
     @Test fun explicitPausePreservesRemainingFirstFrameBudget() {
         val budget = PreparedActiveWallBudget(5_000, 100, true)
         assertFalse(budget.update(2_100, false))
@@ -947,6 +952,7 @@ class PreparedActiveWallBudgetTest {
         assertEquals(0L, budget.remainingMs)
     }
 
+    // client-fix: android.prepared-readiness-and-alignment-share-overlap source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt anchor="var remainingOverlapMs = overlapBoundMs?.let { bound ->"
     @Test fun preparationAndAlignmentConsumeTheSamePhysicalOverlapDeadline() {
         val budget = PreparedActiveWallBudget(5_000, 11_100, false,
             overlapBoundMs = 12_000, overlapStartedAtMs = 100)
@@ -959,6 +965,7 @@ class PreparedActiveWallBudgetTest {
         assertEquals(0L, spent.remainingOverlapMs)
     }
 
+    // client-fix: android.prepared-overlap-bounded-through-pause source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt anchor="remainingOverlapMs = remainingOverlapMs?.let { it - minOf(it, elapsed) }"
     @Test fun pauseParksObservationButPhysicalOverlapStillExpires() {
         val budget = PreparedActiveWallBudget(5_000, 100, true, overlapBoundMs = 12_000)
         assertFalse(budget.update(2_100, false))
@@ -998,6 +1005,7 @@ class PreparedFailureDiagnosticTest {
         assertEquals("meeting_or_commit_pending", snapshot().observedWaitGate)
     }
 
+    // client-fix: android.prepared-failure-stage source=clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt anchor="internal enum class PreparedFailureReason {"
     @Test fun failure_report_keeps_exact_reason_phase_and_numeric_error_without_free_text() {
         val detail = snapshot(error = 4003).copy(reason = PreparedFailureReason.PLAYER_ERROR).detail()
         assertTrue(detail.contains("reason=PLAYER_ERROR phase=METADATA_READY"))

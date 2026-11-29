@@ -478,6 +478,7 @@ test("episode preparation ignores the unbound player after an early startup fail
   assert.doesNotThrow(()=>ctx.tick({fileId:null,started:false},{paused:true}));
 });
 
+// client-fix: subtitles.available-count-includes-selection source=crates/plurxd/src/web/detail/watch-browser.js anchor="<b>${tracks.length}</b> available"
 test("folded subtitle availability includes the selected generated track",()=>{
   const ctx=vm.createContext({
     watchFolds:()=>({subs:false}),esc:value=>String(value),langName:value=>value,

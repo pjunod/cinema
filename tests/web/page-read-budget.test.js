@@ -1975,6 +1975,7 @@ test("local sign-out clears every protected page cache before rendering auth", (
   assert.deepEqual(removed,["plurx_token"]);
 });
 
+// client-fix: web.logout-captured-session-generation source=crates/plurxd/src/web/core/auth.js anchor="async function logout({revoke=true,notice=\"\"}={})"
 test("logout revokes the captured bearer and cannot clear a newer login", async () => {
   const requests=[],revocations=[],requestSignals=[];
   const requested=()=>new Promise((resolve,reject)=>{

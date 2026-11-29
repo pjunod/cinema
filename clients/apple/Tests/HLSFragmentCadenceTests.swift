@@ -27,6 +27,7 @@ final class HLSFragmentCadenceTests: XCTestCase {
         let audio = box("traf", box("tfhd", words([0x20008, 3, 1])) + box("trun", words([0, 2])))
         return box("moof", audio + box("traf", header + box("tfdt", words([0, 0])) + run)) + box("mdat", Data(repeating: 1, count: 8))
     }
+    // client-fix: apple.hls-fragment-cadence source=clients/apple/Sources/HLSFragmentCadence.swift anchor="struct PreparedDecodedCadence {"
     func testFragmentCadenceResolvesRealVideoSampleDurationsAndDefaults() throws {
         let initData = initialization()
         XCTAssertEqual(try XCTUnwrap(HLSFragmentCadence.minimumDuration(initData: initData, fragment: fragment([1000, 500, 1500]))), 1 / 48.0, accuracy: 1e-12)
@@ -34,6 +35,7 @@ final class HLSFragmentCadenceTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(HLSFragmentCadence.minimumDuration(initData: initData, fragment: fragment(nil, override: 800))), 1 / 30.0, accuracy: 1e-12)
         XCTAssertEqual(try XCTUnwrap(HLSFragmentCadence.minimumDuration(initData: initData, fragment: fragment([600, 1200], override: 800))), 1 / 40.0, accuracy: 1e-12)
     }
+    // client-fix: apple.unavailable-cadence-diagnostic source=clients/apple/Sources/PlayerController.swift anchor="self?.noteSurfaceLogOnly(\"prepared_cadence:\\(detail)\")"
     func testMissingMalformedAndOutOfIntervalCadenceCannotAuthorizeHandoff() {
         let initData = initialization()
         XCTAssertNil(HLSFragmentCadence.minimumDuration(initData: initData, fragment: fragment([0, 1000])))
@@ -68,6 +70,7 @@ final class HLSFragmentCadenceTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.cadence-presentation-timestamps source=clients/apple/Sources/HLSFragmentCadence.swift anchor="var presentationTimes: [Int64] = []"
     func testCompositionOffsetsCannotWidenDecodedFrameTolerance() throws {
         let header = box("tfhd", words([0x20000, 7])) + box("tfdt", words([0, 0]))
         let run = box("trun", words([0x01000900, 3, 1000, 0,
@@ -227,6 +230,7 @@ final class HLSFragmentCadenceTests: XCTestCase {
         return host
     }
 
+    // client-fix: apple.cadence-refusals-remain-terminal source=clients/apple/Sources/HLSFragmentCadence.swift anchor="guard http.statusCode == 200 || (range != nil && http.statusCode == 206),"
     func testRefusedFragmentsAreTerminalAndCancelBodyTransfer() async throws {
         for status in [503, 401, 403, 410] {
             let host = refusedFragmentHost(status: status)
@@ -246,6 +250,7 @@ final class HLSFragmentCadenceTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.prepared-hls-cadence-index-and-ts source=clients/apple/Sources/HLSFragmentCadence.swift anchor="let index = try await fragmentIndex(fragmentURL, deadline: deadline, session: session, loads: loads)"
     func testLargeCopySegmentIsReadThroughItsIndexNotItsPayload() async throws {
         // A 21 Mb/s copy segment of six seconds is ~16 MB; this one is 40 MB.
         let inspected = try await inspectCopy(try largeCopySegment(payload: 40_000_000, ranges: true))
@@ -255,6 +260,7 @@ final class HLSFragmentCadenceTests: XCTestCase {
         XCTAssertLessThanOrEqual(CadenceStub.served(inspected.host, "/hls/s1/seg0.m4s"), HLSFragmentCadence.indexWindowBytes)
     }
 
+    // client-fix: apple.cadence-small-index-read-budget source=clients/apple/Sources/HLSFragmentCadence.swift anchor="static let initialIndexWindowBytes = 4_096"
     func testTinyRangedCadenceIndexDoesNotFetchAQuarterMegabyte() async throws {
         let inspected = try await inspectCopy(try largeCopySegment(payload: 40_000_000, ranges: true))
         XCTAssertEqual(try XCTUnwrap(inspected.cadence).frameDurationSeconds, 1 / 24.0, accuracy: 1e-9)
@@ -262,6 +268,7 @@ final class HLSFragmentCadenceTests: XCTestCase {
         XCTAssertLessThanOrEqual(CadenceStub.served(inspected.host, "/hls/s1/seg0.m4s"), 4_096)
     }
 
+    // client-fix: apple.cadence-large-index-adaptive-continuation source=clients/apple/Sources/HLSFragmentCadence.swift anchor="var nextReadBytes: Int" supplements=apple.cadence-small-index-read-budget
     func testLargeAndMultipleMoofsContinueAdaptivelyWithoutReadingMedia() async throws {
         func indexedMoof(padding: Int, decodeTime: UInt32) -> Data {
             let track = box("tfhd", words([0x20000, 7]))
@@ -305,6 +312,7 @@ final class HLSFragmentCadenceTests: XCTestCase {
         XCTAssertLessThanOrEqual(CadenceStub.served(host, "/hls/s1/seg0.m4s"), first.count + second.count + 8_192)
     }
 
+    // client-fix: apple.cadence-sixty-four-request-bound source=clients/apple/Sources/HLSFragmentCadence.swift anchor="enum HLSFragmentCadence" supplements=server.cached-wait-contended-session-retains-witness
     func testFragmentIndexWalkFailsClosedPastSixtyFourRequestsOnManyFragments() async throws {
         func media(fragmentCount: Int) -> Data {
             var result = Data()
@@ -347,6 +355,7 @@ final class HLSFragmentCadenceTests: XCTestCase {
     /// A server that ignores Range answers with the whole object. Its body is
     /// walked as it arrives, keeping only `moof` bytes, up to the byte cap
     /// the earlier whole-segment read allowed; past the cap it is refused.
+    // client-fix: apple.prepared-hls-cadence-unranged-walk source=clients/apple/Sources/HLSFragmentCadence.swift anchor="guard offset == 0, response.expectedContentLength >= 0 else { throw Invalid.media }"
     func testServerIgnoringRangeIsWalkedContiguouslyWithinTheCap() async throws {
         let walked = try await inspectCopy(try largeCopySegment(payload: 12_000_000, ranges: false))
         let cadence = try XCTUnwrap(walked.cadence)
@@ -372,6 +381,7 @@ final class HLSFragmentCadenceTests: XCTestCase {
 
     /// A TS read stops once a complete prefix proves the cadence just past
     /// the rendezvous, and the proof is scoped to that prefix.
+    // client-fix: apple.prepared-hls-cadence-ts-complete-prefix source=clients/apple/Sources/HLSFragmentCadence.swift anchor="let complete = times.filter { $0 < lastDTS }.sorted()"
     func testTransportStreamSuccessorStopsAtACompletePrefix() async throws {
         let host = CadenceStub.host()
         CadenceStub.install(host, [

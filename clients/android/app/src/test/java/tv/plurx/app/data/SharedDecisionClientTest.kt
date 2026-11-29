@@ -141,6 +141,12 @@ class SharedDecisionClientTest {
     }
     // Synthetic complete B response through the actual authenticated client;
     // this does not qualify a physical Source producer or device playback.
+    // client-fix: sharing.keep-synthetic-native-selection-fixtures-internally-consiste source=clients/android/app/src/test/java/tv/plurx/app/data/SharedDecisionClientTest.kt anchor="val encodedDecision = SharedDecision.decode(wire(\"9223372036854775807\") { JsonObject(it + mapOf(\"method\" to JsonPrimitive(\"transcode\"), \"delivered_dynamic_range\" to JsonPrimitive(\"sdr\"), \"height\" to JsonPrimitive(72), \"delivery\" to JsonObject(it.getValue(\"delivery\").jsonObject + (\"mode\" to JsonPrimitive(\"transcode\"))))) })"
+    // client-fix: sharing.retain-original-native-control-selection-projection source=clients/android/app/src/main/java/tv/plurx/app/data/SharedPlaybackModels.kt anchor="/** Exact original current-rendition selection, without Local candidate coercion. */"
+    // client-fix: sharing.dispatch-native-players-through-retained-shared-subjects source=clients/android/app/src/main/java/tv/plurx/app/data/SharedDecisionClient.kt anchor="fun playlistUrl(playback: SharedStartedPlayback): String {"
+    // client-fix: sharing.retain-tagged-native-hls-initial-plans source=clients/android/app/src/main/java/tv/plurx/app/data/SharedPlaybackModels.kt anchor="/** Initial Shared subject carries full strings/opaque B context, never a Local ID. */"
+    // client-fix: sharing.serialize-native-progress-across-imports source=clients/android/app/src/main/java/tv/plurx/app/data/SharedDecisionClient.kt anchor="import kotlinx.coroutines.NonCancellable"
+    // client-fix: sharing.pass-captured-auth-to-native-watch-resync source=clients/android/app/src/main/java/tv/plurx/app/data/SharedDecisionClient.kt anchor="val text = detail(reference, auth, transport); requireCurrent()"
     @Test fun initialStartRetainsWholeRequestAndBoundBContext(): Unit = runBlocking {
         login(); val context = context("9223372036854775807"); val session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         val reply = buildJsonObject {
@@ -198,6 +204,7 @@ class SharedDecisionClientTest {
             response(chain.request(), statusWire.toString())
         }.build())
         assertEquals("Shared HLS · 72p · libx264 · ready", statusClient.status(result).summary)
+        // client-fix: sharing.bind-native-telemetry-to-retained-shared-session-lineage source=clients/android/app/src/main/java/tv/plurx/app/data/SharedDecisionClient.kt anchor="suspend fun status(playback: SharedStartedPlayback): SharedPlaybackStatus {"
         fun refuses(value: JsonObject) = assertTrue(runCatching { SharedPlaybackStatus.decode(value.toString().toByteArray(), result) }.isFailure)
         listOf("file_id", "id", "producer_failed", "message").forEach { key -> refuses(JsonObject(statusWire + ("status" to JsonObject(metrics + (key to JsonPrimitive("/private/source/file")))))) }
         listOf(JsonPrimitive(-1), JsonPrimitive(1.5), JsonPrimitive("0"), JsonNull).forEach { value -> refuses(JsonObject(statusWire + ("status" to JsonObject(metrics + ("delivered_bytes" to value))))) }
@@ -288,6 +295,7 @@ class SharedDecisionClientTest {
         }
         assertEquals(0, calls)
     }
+    // client-fix: sharing.clients-request-dolby-vision-as-local source=clients/android/app/src/main/java/tv/plurx/app/data/SharedPlaybackSession.kt anchor="val preserveDolbyVision = presentation.delivery?.preserve_dolby_vision ?: presentation.preserve_dolby_vision"
     @Test fun dolbyVisionCapableSharedStartAsksToPreserveExactlyAsLocalDoes(): Unit = runBlocking {
         login(); val context = context()
         fun decide(change: (JsonObject) -> JsonObject = { it }) = SharedDecisionClient.forTest(OkHttpClient.Builder().addInterceptor {

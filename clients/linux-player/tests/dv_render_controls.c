@@ -168,6 +168,7 @@ static void test_color_eligibility(void)
     uint16_t codes[4]={0,1,511,1023};struct mp_image mpi={.w=2,.h=2};pl_tex tex[4]={0};
     for(int i=0;i<3;i++){mpi.planes[i]=(uint8_t*)codes;mpi.stride[i]=4;}
     expect_staged=false;mock_planes=2;mock_bits.bit_shift=6;
+    // client-fix: linux-player.dolby-hdr10-planar-10bit-upload source=clients/linux-player/packaging/patches/mpv/0007-vo_gpu_next-preserve-DV-software-sampling-precision.patch anchor="+static bool frame_needs_precise_sw10(const struct pl_frame *frame)" supplements=linux-player.dolby-final-unorm16-rounding
     assert(upload_planes_sw(&vo,&gpu,&mpi,&hdr10,tex,frame_needs_precise_sw10(&hdr10)));
     assert(hdr10.num_planes==2 && hdr10.repr.bits.bit_shift==6);
     mock_planes=3;mock_bits.bit_shift=0;format.caps=0;
@@ -284,6 +285,7 @@ static void test_explicit_el_suppression(void) {
 static void test_reconstruction_color(void) {
     struct pl_color_space expected=pl_color_space_hdr10;
     expected.hdr.min_luma=.005f;expected.hdr.max_luma=10000;
+    // client-fix: linux-player.dolby-reconstruction-color-metadata source=clients/linux-player/packaging/patches/mpv/0006-vo_gpu_next-normalize-DV-reconstruction-metadata.patch anchor="+    image.color = plurx_dv_reconstruction_color();" supplements=linux-player.dolby-final-unorm16-rounding
     struct pl_color_space got=plurx_dv_reconstruction_color();
     assert(!memcmp(&expected,&got,sizeof(got)));
     assert(!got.hdr.scene_avg && !got.hdr.max_pq_y && !got.hdr.prim[0]);

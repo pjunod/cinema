@@ -183,6 +183,7 @@ class PlayerInputFenceTest(unittest.TestCase):
         self.assertEqual(len(hits), 2)
         self.assertTrue(all(f":{end + 2}:" in hit for hit in hits))
 
+    # client-fix: android.cinema-remote-observer-fence-boundary source=clients/android/app/src/main/java/tv/plurx/app/remote/RemoteNavigationViews.kt anchor=".observeRemotePhysicalKeys" supplements=android.cinema-remote-physical-observer-adapter
     def test_companion_android_adapter_does_not_exempt_neighboring_raw_handlers(self):
         adapter = Path("clients/android/app/src/main/java/tv/plurx/app/remote/RemotePhysicalInputAdapter.kt")
         self.assertIn(adapter, self.fence.WHOLE_FILE_ALLOWLIST)
@@ -192,6 +193,7 @@ class PlayerInputFenceTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(len(self.fence.scan_lines(Path(path), raw, set())), 3)
 
+    # client-fix: diagnostics.bounded-consent-focus-input-fence source=clients/android/app/src/main/java/tv/plurx/app/diagnostics/DiagnosticReportScreen.kt anchor="// diagnostic-consent-navigation-adapter:begin"
     def test_diagnostic_consent_adapter_does_not_exempt_other_handlers(self):
         relative = Path("clients/android/app/src/main/java/tv/plurx/app/diagnostics/DiagnosticReportScreen.kt")
         self.assertNotIn(relative, self.fence.WHOLE_FILE_ALLOWLIST)
@@ -219,6 +221,7 @@ class PlayerInputFenceTest(unittest.TestCase):
                     self.assertEqual(len(failures), 2)
                     self.assertTrue(all(f":{at + 1}:" in failure for failure in failures))
 
+    # client-fix: apple.tv-settings-category-input-adapter source=clients/apple/Sources/PlayerRemoteAdapter.swift anchor="private struct TVSettingsCategoryEntryAdapter: ViewModifier"
     def test_the_fence_passes_the_repository_as_it_stands(self):
         self.assertEqual(self.fence.scan(), [])
 

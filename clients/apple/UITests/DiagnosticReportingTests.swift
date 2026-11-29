@@ -59,6 +59,7 @@ final class DiagnosticReportingTests: XCTestCase {
         #endif
     }
 
+    // client-fix: diagnostics.tv-preview-follows-report-actions source=clients/apple/Sources/DiagnosticReportView.swift anchor="Section(\"Recent safe events\")"
     func testTVZIPDownloadsSelectedIncidentAndCloseRevokesNewLink() async throws {
         #if os(iOS)
         throw XCTSkip("TV local transfer uses the TV report interface")

@@ -30,6 +30,7 @@ class ReadAfterReceiptTest {
         assertNull(state.request(1, current)?.index)
     }
 
+    // client-fix: android.read-after-unknown-write-retires-inflight-floor source=clients/android/app/src/main/java/tv/plurx/app/data/ReadAfterInterceptor.kt anchor="receipts.observe(value, mutating, ticket) { authorization().generation }" supplements=apple.read-after-unknown-write-retires-inflight-floor
     @Test fun unknownWriteRetiresInFlightKnownReplies() {
         val state = ReadAfterReceipt()
         val current = { 1L }

@@ -44,6 +44,7 @@ class OfflineDownloadsTest {
     }
 
     @Test
+    // client-fix: android.offline-network-policy-restore source=clients/android/app/src/main/java/tv/plurx/app/data/offline/OfflineDownloads.kt anchor="fun setNetworkPolicy(policy: OfflineNetwork)"
     fun restoredNetworkPolicyKeepsTheSavedTransportRequirement() {
         assertEquals(
             Requirements.NETWORK or Requirements.NETWORK_UNMETERED or
@@ -69,6 +70,7 @@ class OfflineDownloadsTest {
     }
 
     @Test
+    // client-fix: android.offline-recovery-latest-network-policy source=clients/android/app/src/main/java/tv/plurx/app/data/offline/OfflineDownloads.kt anchor="val current = recovery.networkPolicy()"
     fun uidtJobAndGrantedNetworkFollowBothPolicyTransitions() {
         assertEquals(JobInfo.NETWORK_TYPE_ANY, uidtNetworkType(OfflineNetwork.Any))
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED, uidtNetworkType(OfflineNetwork.WifiOnly))
@@ -100,6 +102,7 @@ class OfflineDownloadsTest {
     }
 
     @Test
+    // client-fix: android.uidt-ownership-boundaries source=clients/android/app/src/main/java/tv/plurx/app/data/offline/OfflineTransferJobService.kt anchor="private data class RunningTransfer"
     fun rebindingCancelsOldCallsAndStaleOwnerCannotClearReplacement() {
         var oldCancellations = 0
         var newCancellations = 0
@@ -148,6 +151,7 @@ class OfflineDownloadsTest {
     }
 
     @Test
+    // client-fix: android.unattended-offline-recovery source=clients/android/app/src/main/java/tv/plurx/app/data/offline/OfflineDownloads.kt anchor="internal fun coldStartStopReason("
     fun coldStartOnlyAddsUidtOwnershipToAnUnstoppedTransfer() {
         assertEquals(
             OfflineDownloads.UIDT_WAITING_REASON,

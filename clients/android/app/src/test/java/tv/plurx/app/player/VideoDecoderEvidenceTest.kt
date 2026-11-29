@@ -19,6 +19,7 @@ class VideoDecoderEvidenceTest {
     }
 
     @Test
+    // client-fix: android.direct-dolby-vision-codec-ownership source=clients/android/app/src/main/java/tv/plurx/app/player/VideoDecoderEvidence.kt anchor="if (current === claim) current = null" supplements=android.direct-dolby-vision-enhancement
     fun aLateReleaseCannotClearAReinitializedCodecWithTheSameName() {
         val evidence = VideoDecoderEvidence()
         val retired = evidence.initialized("dolby", "video/dolby-vision")

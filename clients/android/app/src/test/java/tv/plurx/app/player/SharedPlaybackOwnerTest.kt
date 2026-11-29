@@ -57,6 +57,8 @@ class SharedPlaybackOwnerTest {
         owner.stop()
     }
 
+    // client-fix: android.couch-shared-preplay source=clients/android/app/src/main/java/tv/plurx/app/ui/SharedRemotePreplay.kt anchor="if (action.type == \"select\") null else deferred(action)" supplements=android.couch-expanded-library
+    // client-fix: android.couch-shared-incumbent source=clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt anchor="incumbent ?: SharedPlayerController(context, vm)" supplements=android.couch-expanded-library
     @Test fun admittedSharedStartKeepsActualPlayFocusThroughOwnerBusyAndRecordsBeforeTransfer(): Unit = runBlocking {
         val f = SharedFixture("211"); f.login()
         val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, Renderer(f.log))
@@ -94,6 +96,8 @@ class SharedPlaybackOwnerTest {
         assertEquals("applied", guard.retainedResult(command, 500)?.outcome)
         owner.stop()
     }
+    // client-fix: android.couch-shared-prepare source=clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt anchor="prepareSharedPlayback(reference: SharedPlaybackReference, fileId: String?, permitted:" supplements=android.couch-expanded-library
+    // client-fix: android.couch-shared-owner source=clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt anchor="check(permitted())" supplements=android.couch-expanded-library
     @Test fun expiredRemoteStartCleansLateOfferWithoutRendererAndFreshRetryUsesNewRequest(): Unit = runBlocking {
         val f = SharedFixture("209"); f.login()
         val renderer = Renderer(f.log)
@@ -115,6 +119,7 @@ class SharedPlaybackOwnerTest {
         owner.stop()
     }
 
+    // client-fix: android.couch-shared-local-exit source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="fun beginStop(watched: Boolean = false): kotlinx.coroutines.Job" supplements=android.couch-expanded-library
     @Test fun remotePauseChecksAfterControlAndLocalStopPausesBeforeCleanupRuns(): Unit = runBlocking {
         val f = SharedFixture("210"); f.login()
         val renderer = Renderer(f.log)
@@ -132,6 +137,7 @@ class SharedPlaybackOwnerTest {
         assertTrue(f.log.contains("delete ${f.session(1)}"))
     }
 
+    // client-fix: sharing.android-failed-renderer-start-cleanup source=clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt anchor="kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { runCatching { client.end(direct) } }"
     @Test fun rendererSetupFailureEndsTheStartedSessionForHlsAndDirect(): Unit = runBlocking {
         for (direct in listOf(false, true)) {
             val f = SharedFixture(if (direct) "206" else "205"); f.login()
@@ -144,6 +150,7 @@ class SharedPlaybackOwnerTest {
         }
     }
 
+    // client-fix: sharing.native-history-requires-a-rendered-frame source=clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt anchor="val framePresented: Boolean = false,"
     @Test fun noRenderedFrameNeverWritesZeroHistoryOnTickOrClose(): Unit = runBlocking {
         val f = SharedFixture("207"); f.login()
         val renderer = Renderer(f.log).also { it.presented = false }
@@ -156,6 +163,7 @@ class SharedPlaybackOwnerTest {
         assertEquals("delete ${f.session(1)}", f.log.last())
     }
 
+    // client-fix: sharing.android-frame-proof-belongs-to-attachment source=clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt anchor="internal class SharedFrameEvidence {"
     @Test fun frameEvidenceCarriesPreparedProofAndRejectsOldAttachmentCallbacks() {
         val evidence = SharedFrameEvidence()
         val predecessor = evidence.attach()

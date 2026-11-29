@@ -11,6 +11,7 @@ import org.junit.Test
  */
 class RetainOutputWireTest {
     @Test
+    // client-fix: android.retain-output-mid-playback-explicit-false source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="data class RetainOutputReq(val retain_output: Boolean)"
     fun midPlaybackOffBodyNamesTheField() {
         assertEquals("""{"retain_output":false}""", Net.json.encodeToString(RetainOutputReq(retain_output = false)))
     }

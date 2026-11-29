@@ -61,6 +61,7 @@ final class AutoDeclaredCostTests: XCTestCase {
     }
     private var current: QualityCandidate { ladder[0] }
 
+    // client-fix: apple.auto-label-installed-rung source=clients/apple/Sources/PlayerController.swift anchor="nonisolated static func onlinePlaybackMethodLabel("
     func testAutoMethodLabelFollowsInstalledRemuxEncodeAndOriginalRoutes() {
         let encode = ladder[2]
         let direct = candidate(1_080, route: "original", recipe: 6)
@@ -128,6 +129,7 @@ final class AutoDeclaredCostTests: XCTestCase {
 
     // MARK: Fix 1 — declared catalog costs stand until a measured output replaces them
 
+    // client-fix: apple.auto-retain-declared-catalog-costs source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoCostedCatalog("
     func testDeclaredCatalogCostsStandUntilAMeasuredOutputReplacesThem() {
         let rung = candidate(720, peak: 7_500_000, average: 5_000_000)
         // No complete full-mux measurement: the declared VBV cap plus audio
@@ -212,6 +214,7 @@ final class AutoDeclaredCostTests: XCTestCase {
         XCTAssertNil(autoDownsideCostBps(candidate(720, peak: nil), sample: body(bodySeconds: 1), sessionId: "s", nowMs: 500))
     }
 
+    // client-fix: apple.auto-act-on-costed-original-pressure source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoLinkPressureVerdict("
     func testLinkPressureOnACostedOriginalDoesNotWaitForTheRunwayToDrain() throws {
         // The 10 Mb/s stage as the player saw it: a 40 MB body that took
         // 37 s (8.65 Mb/s) against a 28.8 Mb/s original, with a minute of
@@ -247,6 +250,7 @@ final class AutoDeclaredCostTests: XCTestCase {
 
     // MARK: Fix 3 — a completed body is evidence for as long as it took to arrive
 
+    // client-fix: apple.auto-completed-body-evidence-lifetime source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoCompletedTransferValidityMs("
     func testACompletedBodyStaysLinkEvidenceForAsLongAsItTookToArrive() {
         XCTAssertEqual(autoCompletedTransferValidityMs(body(bodySeconds: 37)), 37_000)
         XCTAssertEqual(autoCompletedTransferValidityMs(body(bodySeconds: 0.5)), 10_000)
@@ -318,6 +322,7 @@ final class AutoDeclaredCostTests: XCTestCase {
 
     // MARK: F1 — Auto cannot climb back into a declared original the link cannot carry
 
+    // client-fix: apple.auto-use-one-cost-for-voluntary-upgrades source=clients/apple/Sources/PlayerControllerSupport.swift anchor="func autoUpgradeCandidate("
     func testAutoDoesNotClimbBackIntoADeclaredOriginalWithoutHeadroom() {
         let encode720 = ladder[2]
         let others = ladder.filter { $0.id != encode720.id }
@@ -353,6 +358,7 @@ final class AutoDeclaredCostTests: XCTestCase {
 
     // MARK: F4 — the equal-area encode rung is a lower rung from an original
 
+    // client-fix: apple.auto-admit-cheaper-same-geometry-encode source=clients/apple/Sources/PlayerControllerSupport.swift anchor="let cheaperSameArea = candidates.filter"
     func testAnOriginalMayRecoverToTheCheaperEncodeOfItsOwnGeometry() {
         // At 25 Mb/s the 12 Mb/s 1080p encode fits and keeps the picture;
         // the old lower-rung filter only ever looked below 1080p.
@@ -386,6 +392,7 @@ final class AutoDeclaredCostTests: XCTestCase {
     }
 
     @MainActor
+    // client-fix: apple.auto-resample-stopped-surface-clock source=clients/apple/Sources/PlayerController.swift anchor="func surfaceClockTick(nowMs: Int)"
     func testThePresenterClockRecordsAStoppedFilmClockAsNotPresenting() {
         // The observer's last sample, over a clock that still moved: the
         // model says presenting. Then the clock stops and the observer goes

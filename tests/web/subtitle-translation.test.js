@@ -119,6 +119,7 @@ test('literal cue text survives verified raw bytes without WebVTT markup and dup
  const h=harness(),s=segment(h);h.ctx.respond=()=>response(s.bytes);await h.ctx.translationSegment(h.state,s.reference,h.state.lease,0);h.ctx.translationPrune(h.state);h.player.captionIntent={kind:'translation',asset_id:A};h.ctx.translationApplyCues(h.state);h.ctx.translationApplyCues(h.state);
  assert.equal(h.video._translationTrack.cues.length,1);assert.equal(h.video._translationTrack.cues[0].text,'A &amp; B &lt;b&gt;word&lt;/b&gt; &lt;00:01&gt;\nnext line');assert.equal(h.video._translationTrack.mode,'showing');
 });
+// client-fix: web.subtitle-caption-manifest-window-delta source=crates/plurxd/src/web/player/subtitle-translation.js anchor="const track=video._translationTrack,Cue=window.VTTCue||window.TextTrackCue,desired=new Map();"
 test('manifest refresh preserves unchanged cue objects and applies only the window delta',()=>{
  const h=harness();h.player.captionIntent={kind:'translation',asset_id:A};
  const first={cue_id:'1'.repeat(64),start_ms:3000,end_ms:7000,text:'first'},second={cue_id:'2'.repeat(64),start_ms:8000,end_ms:11000,text:'second'};
@@ -492,6 +493,7 @@ test('held old heartbeat acknowledges CAS before one current-continuity renewal 
  assert.equal(puts.length,2);assert.equal(puts[0].demand_generation,'2');assert.equal(puts[1].demand_generation,'3');assert.equal(puts[1].continuity_id,current);assert.notEqual(current,sent.continuity_id);assert.equal(puts[1].position_ms,85000);
  assert.equal(h.state.demand.generation,'3');assert.equal(h.state.operation.view_revision,'8');assert.equal(h.state.continuityId,current);
 });
+// client-fix: web.subtitle-seek-continuity-replay source=crates/plurxd/src/web/player/subtitle-translation.js anchor="function translationRotateContinuity(state){state.continuityId=translationUuid();return state.continuityId;}" supplements=android.subtitle-pending-producer-handoff
 test('uncertain old heartbeat replays exact bytes after seek, then renews once without a failure loop',async()=>{
  const h=harness();h.state.demand={id:DEMAND,generation:'1',epoch:'1'};h.ctx.translationPoll=async()=>{};
  h.ctx.respond=()=>response({code:'network_error',server_now_ms:100000},503);await h.ctx.translationHeartbeat(h.state);await settle();assert.equal(h.calls.length,1);
@@ -563,6 +565,7 @@ test('first unedited setup follows saved Small model or Base hint without changi
 });
 
 
+// client-fix: subtitles.web-stopped-operation-recovery source=crates/plurxd/src/web/player/subtitle-translation.js anchor="async function translationRecoverStopped(" supplements=subtitles.apple-stopped-operation-recovery
 test('stopped Create discovers its exact operation without demand until explicit Resume',async()=>{
  const h=harness();h.state.operation=null;h.state.assetId=null;
  h.ctx.respond=(url,init)=>init.method==='POST'?response({version:1,code:'operation_stopped',message:'Stopped',operation_id:OP,server_now_ms:100000},409):response(operation(h,{operation_id:OP,operation_epoch:'2',view_revision:'75',state:'stopped',asset_id:null,content_revision:null}));
@@ -573,6 +576,7 @@ test('stopped Create discovers its exact operation without demand until explicit
  await h.ctx.translationResume(h.state);assert.equal(h.calls.filter(call=>call.init.method==='POST').length,2);assert.match(h.calls.at(-1).url,/retry$/);
 });
 
+// client-fix: subtitles.web-stopped-operation-identity source=crates/plurxd/src/web/player/subtitle-translation.js anchor="function translationValidateOperation(" supplements=subtitles.apple-stopped-operation-recovery
 test('stopped Create discovery refuses mismatched observations and stale selection',async()=>{
  for(const fields of [{file_id:'42'},{source_size:'42'},{profile_id:A},{audio_index:9},{spoken_language:'ja'},{model_sha256:A},{timeline_contract:'other'}]){
   const h=harness();h.state.operation=null;h.state.assetId=null;
@@ -586,6 +590,7 @@ test('stopped Create discovery refuses mismatched observations and stale selecti
 });
 
 
+// client-fix: subtitles.web-current-core-failure source=crates/plurxd/src/web/player/subtitle-translation.js anchor="function translationCurrentFailure(" supplements=subtitles.apple-stopped-operation-recovery
 test('current nonretryable range failure preserves coverage and relevant active progress',()=>{
  const h=harness();h.state.profile.window={core_ms:30000};h.state.coverage=[];h.state.demand={id:DEMAND};h.video.currentTime=65;
  h.state.operation.failed_ranges=[{core_index:2,range_revision:'1',reason:'source_clock_unsupported',retryable:false,attempts:1}];

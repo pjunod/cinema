@@ -82,6 +82,7 @@ class PlaybackTelemetryTest {
     }
 
     @Test
+    // client-fix: android.perf2-n0-telemetry-wiring source=clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt anchor="playbackTelemetry.firstFrame(monotonicNowMs())"
     fun controllerWiringPostsResumeTtffFromStartThroughFirstFrame() {
         val player = StubTelemetryPlayer()
         val events = mutableListOf<PlaybackClientLog>()
@@ -122,6 +123,7 @@ class PlaybackTelemetryTest {
     )
 
     @Test
+    // client-fix: android.seek-picture-does-not-inflate-ttff source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackTelemetry.kt anchor="if (ttffTracker.currentAttempt()?.reason == \"seek\") return null"
     fun seekReportsPresentedPictureOnceWithoutInflatingTtff() {
         val events = mutableListOf<PlaybackClientLog>()
         val telemetry = telemetry(events)
@@ -193,6 +195,7 @@ class PlaybackTelemetryTest {
     }
 
     @Test
+    // client-fix: android.same-intent-recovery-retains-seek source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackTelemetry.kt anchor="if (pendingSeekSequence != null && pendingSeekSequence == intentSequence) {"
     fun sameIntentRecoveryKeepsTheOriginalSeekClockAndCannotBecomeStartupTtff() {
         val events = mutableListOf<PlaybackClientLog>()
         val telemetry = telemetry(events)
@@ -260,6 +263,7 @@ class PlaybackTelemetryTest {
     }
 
     @Test
+    // client-fix: android.live-progress-method-is-encoded source=clients/android/app/src/main/java/tv/plurx/app/data/Models.kt anchor="@kotlinx.serialization.EncodeDefault"
     fun liveProgressNamesNormalizedDeliveryWhileRecordedReplayAlwaysOmitsMethod() {
         for ((delivery, expected) in listOf("direct" to "direct_play", "direct_play" to "direct_play", "remux" to "remux", "transcode" to "transcode")) {
             val live = ProgressReq(2000, 9000, deliveryMethod = normalizedPlaybackMethod(delivery))
@@ -278,6 +282,7 @@ class PlaybackTelemetryTest {
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
+    // client-fix: android.seek-abandonment-survives-dismissal source=clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt anchor="postPlaybackClientLog(viewModelScope, event)"
     fun dismissalCannotCancelQueuedAbandonmentOrRebindItToTheNextProfile() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val appScope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -368,6 +373,7 @@ class PlaybackTelemetryTest {
     }
 
     @Test
+    // client-fix: android.open-buffering-recovery-deadline source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackTelemetry.kt anchor="internal class OpenPlaybackStallTracker("
     fun openBufferingFiresWhileStillFrozenAndControlGetsOnlyOneBoundedDeferral() {
         val tracker = OpenPlaybackStallTracker()
 
@@ -387,6 +393,7 @@ class PlaybackTelemetryTest {
     }
 
     @Test
+    // client-fix: android.loaded-wait-native-reevaluation-episode source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackTelemetry.kt anchor="nativeReevaluationSpent = false"
     fun lifecycleRefillLoadedWaitClaimsOneReevaluationWithoutCreatingAnotherDeadline() {
         val tracker = OpenPlaybackStallTracker()
 
@@ -429,6 +436,7 @@ class PlaybackTelemetryTest {
     }
 
     @Test
+    // client-fix: android.paused-buffering-is-not-an-active-wait source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackTelemetry.kt anchor="internal fun playbackIsWaiting"
     fun pausedBufferingIsNotPresentedAsAnActiveWait() {
         assertTrue(playbackIsWaiting(true, androidx.media3.common.Player.STATE_BUFFERING))
         assertFalse(playbackIsWaiting(false, androidx.media3.common.Player.STATE_BUFFERING))
@@ -512,6 +520,7 @@ class PlaybackTelemetryTest {
     }
 
     @Test
+    // client-fix: android.pre-media3-failure-telemetry source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackTelemetry.kt anchor="internal fun redactedFailureDetail("
     fun preMediaFailureNamesItsStageWithoutLeakingExceptionText() {
         val event = planLoadFailureEvent(
             fileId = 5209,
@@ -535,6 +544,7 @@ class PlaybackTelemetryTest {
      * still reach the wire, or every Android sample is refused with 422.
      */
     @Test
+    // client-fix: android.recovery-sample-encodes-cause-and-age source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackTelemetry.kt anchor="internal fun rejectFailedDecoderCandidate(rejected: MutableSet<String>, candidateId: String): Boolean ="
     fun candidateRecoverySampleAlwaysEncodesCauseAndAge() {
         val sample = CandidateRecoverySample(
             cause = "decode", event_id = "12345678-1234-1234-1234-123456789abc",
@@ -557,6 +567,7 @@ class PlaybackTelemetryTest {
     }
 
     @Test
+    // client-fix: android.auto-decoder-accepted-event-original-budget source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackTelemetry.kt anchor="internal fun rejectFailedDecoderCandidate(rejected: MutableSet<String>" supplements=apple.auto-typed-candidate-recovery-pressure
     fun decoderFailureRejectsTheCandidateLocallyOnceWithoutServerAcknowledgement() {
         val rejected = mutableSetOf<String>()
 

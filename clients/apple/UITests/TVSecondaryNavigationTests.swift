@@ -40,6 +40,7 @@ final class TVSecondaryNavigationTests: TVNavigationTestCase {
                 return fits
             }, object: nil)
             XCTAssertEqual(XCTWaiter.wait(for: [outlineFits], timeout: 2), .completed,
+                           // client-fix: apple.tv-synopsis-outline-viewport-clearance source=clients/apple/Sources/Components.swift anchor=".padding(8)"
                            "Synopsis focus outline fits inside the reading viewport; \(lastGeometrySample)")
             if index == 3 { XCTAssertTrue(paragraph.label.contains("FINAL SYNOPSIS LINE")) }
         }
@@ -87,6 +88,9 @@ final class TVSecondaryNavigationTests: TVNavigationTestCase {
         assertFocus(episode, in: app, context: "Episode Back restores the episode card")
     }
 
+    // client-fix: apple.tv-settings-category-entry source=clients/apple/Sources/SettingsView.swift anchor="focusedEntry = category"
+    // client-fix: apple.tv-settings-distinct-accessible-picker-controls source=clients/apple/Sources/SettingsView.swift anchor="self.controlIdentifier = identifier ?? \"settings-control-\" + title" supplements=apple.tv-settings-category-entry
+    // client-fix: apple.tv-settings-visible-picker-names source=clients/apple/Sources/SettingsView.swift anchor="struct SettingsPicker<Selection: Hashable, Content: View>: View"
     func testSettingsPickerHelpReportAndExactReturn() throws {
         let server = try TVNavigationServer()
         let origin = try server.start()

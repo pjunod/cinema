@@ -57,6 +57,7 @@ internal object ContinuousQualityFixtures {
 }
 
 class ContinuousQualityProtocolTest {
+    // client-fix: android.continuous-transaction-replays-uncertain-request source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousQualityProtocol.kt anchor="private suspend fun replayPending() { pending?.let { send(it) } }"
     @Test fun lostAcknowledgementReplaysTheSameRequestBeforeNewIntent() = runBlocking {
         val requests = mutableListOf<JsonObject>()
         val protocol = ContinuousQualityProtocol(identity, { request ->
@@ -91,6 +92,7 @@ class ContinuousQualityProtocolTest {
         assertEquals(requests[0], requests[2])
     }
 
+    // client-fix: android.refused-quality-command-settled-from-ledger source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousQualityProtocol.kt anchor="private suspend fun resolveRefusal(request: JsonObject, refusal: ContinuousQualityHttpFailure): JsonObject {"
     @Test fun refusalIsResolvedByOneLedgerReadAndNeverResent() = runBlocking {
         // Applied before the owner refused: the ledger read settles it as accepted.
         val requests = mutableListOf<JsonObject>()
@@ -230,6 +232,7 @@ class ContinuousQualityProtocolTest {
         assertFalse(ContinuousQualityWire.response(JsonObject(valid + ("ledger" to badLedger)), request))
     }
 
+    // client-fix: android.quality-receipt-operation-facts-validated source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousQualityProtocol.kt anchor="fun acceptedIntervals(field: String, destination: String): Boolean {"
     @Test fun receiptIdentityAloneCannotAcknowledgeUnperformedOperations() {
         val pin = buildJsonObject {
             put("artifact_id", "c".repeat(64)); put("rendition_id", "b".repeat(64)); put("timescale", 24)
@@ -273,6 +276,7 @@ class ContinuousQualityProtocolTest {
         assertTrue(ContinuousQualityWire.response(receipt(disposed, mapOf("disposed" to JsonArray(listOf(pin.getValue("artifact_id"))))), disposed))
     }
 
+    // client-fix: android.compact-acknowledgements-use-current-media-facts source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousQualityProtocol.kt anchor="settled[\"intent_revision\"] != acknowledged[\"intent_revision\"]) return false"
     @Test fun compactAcknowledgementsUseCurrentLedgerMediaFactsWithoutInventingPins() {
         val pin = buildJsonObject {
             put("artifact_id", "c".repeat(64)); put("rendition_id", "b".repeat(64))

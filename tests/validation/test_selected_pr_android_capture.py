@@ -218,6 +218,7 @@ class SelectedPrAndroidCaptureTests(unittest.TestCase):
              patch.object(selected,'BUILD_INPUTS',{build:selected.retention.digest(after[build])}):
             return selected.android_sources_compatible('a'*40,'b'*40)
 
+    # client-fix: android.prepared-seek-build-counter-applicability source=clients/android/app/build.gradle.kts anchor="versionCode ="
     def test_counter_projection_preserves_actual_209_provenance_only_for_the_two_210_literals(self):
         before,after=self.counter_sources()
         self.assertTrue(self.counter_compatible(before,after))

@@ -61,6 +61,7 @@ class BackNavigationTest {
     }
 
     @Test
+    // client-fix: android.double-back-entry-ownership source=clients/android/app/src/main/java/tv/plurx/app/BackNavigation.kt anchor="internal fun NavController.popBackStackFrom(entry: NavBackStackEntry): Boolean {"
     fun secondBackDuringExitAnimationKeepsHomeVisible() {
         showNavigation("detail/1")
         compose.mainClock.autoAdvance = false

@@ -14,6 +14,7 @@ final class AppleItemReadinessTests: XCTestCase {
         return .init(status: status, requestedAtMs: now, observedAtMs: now)
     }
 
+    // client-fix: apple.growing-resume-preparation-budget source=clients/apple/Sources/PlayerItemReadiness.swift anchor="enum PlayerItemReadiness"
     func testGrowingResumeWaitsForPublicationAtTwentyOneSeconds() async throws {
         var now = 0
         var native: AVPlayerItem.Status = .unknown
@@ -172,6 +173,7 @@ final class AppleItemReadinessTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.tvos-initial-seek-requires-preparation-receipt source=clients/apple/Sources/Models.swift anchor="func isStartupSeekReady(at positionMs: Int) -> Bool"
     func testStartupSeekRequiresExactPositivePreparationReceipt() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

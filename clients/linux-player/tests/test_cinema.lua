@@ -147,6 +147,7 @@ assert(overlay.data:find('Quality choices are unavailable',1,true));local count_
 press('enter');eq(#commands,count_before)
 -- Both Info entry points show playback observations, including changes without
 -- a property notification. This executes the shipped script, not a row replica.
+-- client-fix: linux-player.cinema-playback-info source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="local function playback_info()"
 local function test_info_buttons_report_live_observations()
     local function contents()
         local pieces={overlay.data}
@@ -219,6 +220,7 @@ end
 test_info_buttons_report_live_observations()
 -- The core can lose a property between separate Lua requests. Alternating
 -- getters prove each sample is checked and formatted from the same value.
+-- client-fix: linux-player.cinema-playback-info-sync-sample source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="local sync, delay=prop('avsync'),prop('audio-delay')" supplements=linux-player.cinema-playback-info
 local function test_info_reads_each_sync_sample_once()
     width=1280;reset();click(1125,681)
     for i=1,60 do
@@ -242,6 +244,7 @@ local function test_info_reads_each_sync_sample_once()
     read_overrides={};reset()
 end
 test_info_reads_each_sync_sample_once()
+-- client-fix: linux-player.cinema-playback-info-range-observation source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="elseif sdr[p.gamma] then range='SDR (mpv transfer)' end" supplements=linux-player.cinema-playback-info
 local function test_info_dynamic_range_requires_transfer()
     width=1280;reset();click(1125,681)
     for i=1,60 do
@@ -335,11 +338,13 @@ assert(not has(data,'RPU'));assert(not has(data,'EL'))
 data=pills_case(dv,nil);assert(has(data,'RPU'));assert(has(data,'DYN'));assert(not has(data,'EL'))
 -- A named case runs at once; the name is what a Regression-Test field cites.
 local function test(name,body) body() end
+-- client-fix: linux-player.cinema-el-composition-level source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="local composed=view.native['enhancement-layer-composed']"
 test('el_pill_follows_the_native_composition_level',function()
     -- An mpv that reports enhancement-layer composition decides EL for its native
     -- renderer as a level: the layer lost while mapping still succeeds clears it.
     -- Never read on a render: mpv answers it on the video-output thread, up to a
     -- frame later, and per-frame renders would then starve the hide timer.
+    -- client-fix: linux-player.cinema-el-level-without-blocking-read source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="mp.observe_property('native-dovi-target-state','native',function(_,value) S.native=table_of(value); invalidate() end)"
     read_overrides['native-dovi-target-state']=function() error('native-dovi-target-state read on render') end
     local function native_state(composed) return {active=true,generation=1,['enhancement-layer-composed']=composed} end
     update('native-dovi-target-state',native_state(false))
@@ -397,11 +402,13 @@ timers[1]()
 assert(overlay.data:find("● EL: plurx Player's Dolby renderer composed the enhancement layer",1,true))
 assert(overlay.data:find('(full or minimal is not reported)',1,true))
 update('native-dovi-target-state',nil)
+-- client-fix: linux-player.cinema-el-pill-names-mel source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="local EL_KIND = {fel="
 -- The server's complete-title scan names the layer: a MEL title's EL pill says
 -- the composed layer is minimal and adds no picture detail, never FEL.
 local mel_row='MEL: minimal enhancement layer delivered for the display — it adds no picture detail; the Dolby grade is in the RPU'
 test('el_pill_names_the_scanned_layer_kind',function()
     local data=pills_case(dv,native,nil,{active={'DYN'},el_kind='mel',details={{badge='FEL',active=false,text=mel_row}}})
+    -- client-fix: linux-player.cinema-el-pill-label-names-kind source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="local EL_LABEL = {fel='FEL', mel='MEL'}"
     assert(has(data,'MEL') and not has(data,'EL'),'a MEL title names its EL pill MEL')
     data=pills_case(dv,native,nil,{active={'DYN'},el_kind='fel'})
     assert(has(data,'FEL') and not has(data,'EL'),'a FEL title names its EL pill FEL')
@@ -416,6 +423,7 @@ test('el_pill_names_the_renderer_layer_kind',function()
     local function state(nlq) return {active=true,generation=1,['enhancement-layer-composed']=true,['enhancement-layer-nlq-active']=nlq} end
     update('native-dovi-target-state',state(true))
     local data=pills_case(dv,native,nil,{active={'DYN'}})
+    -- client-fix: linux-player.cinema-el-pill-renderer-kind source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="local function renderer_el_kind(view)"
     assert(has(data,'FEL') and not has(data,'EL'),'an unscanned title with an active NLQ says FEL')
     update('native-dovi-target-state',state(false))
     assert(has(overlay.data,'MEL') and not has(overlay.data,'FEL'),'the pill follows the level')
@@ -431,6 +439,7 @@ test('el_pill_names_the_renderer_layer_kind',function()
     -- second pill, and marked when the renderer disagrees.
     update('native-dovi-target-state',state(false))
     data=pills_case(dv,native,nil,{active={'FEL','DYN'}})
+    -- client-fix: linux-player.cinema-el-pill-server-fel-claim source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="local function server_el_kind(view)"
     assert(has(data,'MEL!') and not has(data,'FEL'),'a server FEL claim against a renderer MEL is marked')
     update('native-dovi-target-state',state(true))
     data=pills_case(dv,native,nil,{active={'FEL','DYN'},el_kind='fel'})
@@ -538,6 +547,7 @@ assert(at(text,'Source dynamic range:')>i and at(text,'Source dynamic range:')<p
 assert(at(text,'Dolby Vision metadata:')>pr and at(text,'Display target:')>pr and at(text,'Title peak:')<o)
 assert(at(text,'Renderer:')>pr and at(text,'Renderer:')<o and at(text,'Player window size:')>o)
 update('user-data/cinema-video',{});P['video-params']={};P['track-list']={};reset()
+-- client-fix: linux-player.cinema-coalesced-renders source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="    if dirty then dirty=false; render() end"
 test('renders_coalesce_so_a_slow_render_cannot_starve_the_hide_timer',function()
     width=1280;P.pause=false;update('user-data/cinema',{});reset()
     local function deliver(name) for _,callback in ipairs(watchers[name]) do callback(name,P[name]) end end

@@ -3,6 +3,9 @@ import XCTest
 
 @MainActor
 final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
+    // client-fix: apple.tv-shared-playback-and-readable-about source=clients/apple/Sources/SharedLibrariesView.swift anchor="TVReadableInformation(" supplements=apple.tv-recovery-visible-during-discovery
+    // client-fix: apple.tv-choice-cards-house-style source=clients/apple/Sources/RemoteNavigationViews.swift anchor="enum RemoteChoiceBackdrop { case page, video }"
+    // client-fix: apple.tvos-shared-playback-restores-file-focus source=clients/apple/Sources/SharedLibrariesView.swift anchor="private func restorePlaybackFocus()"
     func testSharedPlaybackRevealQualityReportAndBackRetainSession() throws {
         let server = try TVNavigationServer(playableShared: true)
         let origin = try server.start()

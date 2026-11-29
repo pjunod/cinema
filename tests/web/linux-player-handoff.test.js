@@ -207,6 +207,7 @@ test("only a cold start of a local title is handed off",()=>{
 });
 
 
+// client-fix: web.linux-dolby-vision-player-handoff source=crates/plurxd/src/web/detail/preplay-selection.js anchor="if(openInPreference()!==\"player\"||meta?.source_dynamic_range!==\"dolby_vision\") return false;"
 test("only Dolby Vision on Linux can mint a handoff despite a saved player preference",async()=>{
   const platforms=[
     {platform:"MacIntel",userAgent:"Mozilla/5.0 (Macintosh; Intel Mac OS X)"},
@@ -268,6 +269,7 @@ test("selected file metadata determines handoff and clears a different version's
 });
 
 
+// client-fix: web.linux-dolby-vision-selected-version source=crates/plurxd/src/web/detail/preplay-selection.js anchor="m.source_dynamic_range=file?sourceDynamicRange(file):null;" supplements=web.linux-dolby-vision-player-handoff
 test("every layout's Play and Start over buttons route the clicked version only",()=>{
   for(const [file,name] of [
     ["detail/preplay-selection.js","classicItemBody"],

@@ -20,6 +20,7 @@ class InvitationTapAdmissionTest {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(ByteBuffer.allocate(32)
             .putLong(uuid.mostSignificantBits).putLong(uuid.leastSignificantBits).putLong(0).putLong(1).array())
     }
+    // client-fix: android.invitation-tap-intent source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationTapAdmission.kt anchor="choice.enabled && !choice.pendingSync && intents[receiver] == choice.intentRevision" supplements=android.invitation-wire
     @Test fun lookupCompletionCannotSelectAfterOfflineOffOrIdentityPhoneIntentReplacement() {
         val state = state(); val permit = InvitationTapPermit.capture(state, invitation(), fingerprint, true, false)
         assertTrue(permit.permits(state, receiver, fingerprint, true, false))
@@ -34,6 +35,7 @@ class InvitationTapAdmissionTest {
         assertFalse(permit.permits(state, receiver, "b".repeat(64), true, false))
         assertTrue(runCatching { InvitationTapPermit.capture(state, invitation(), fingerprint, false, false) }.isFailure)
     }
+    // client-fix: android.invitation-missing-grant-off source=clients/android/app/src/main/java/tv/plurx/app/invitations/InvitationScreenInventory.kt anchor="choices.map { it.receiver } + consents.map { it.receiver_id }" supplements=android.invitation-wire
     @Test fun missingGrantAndUnavailableReadinessKeepSavedOffRowsInActualInventory() {
         val state = state()
         val other = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"

@@ -44,6 +44,7 @@ final class SharedSharingManagementTests: XCTestCase {
     private func exportWire() -> String { """
         {"exports":[{"grant":{"id":"\(uuid)","recipient_server_id":"\(server)","state":"pending","scope_generation":1,"credential_generation":1,"catalogue_generation":1,"mutation_generation":\(precise),"pending_expires_at_ms":1},"recipient_name":"Recipient B","invitation_id":"\(uuid)","claim_id":"\(epoch)","library_ids":["\(precise)"],"pairing_code":"1234567890abcdef"}],"next":null}
         """ }
+    // client-fix: sharing.apple-invitation-qr-roundtrip source=clients/apple/Sources/SharedSharingInvitationQR.swift anchor="static func image(for invitation: String)" supplements=sharing.invitation-qr-exchange
     func testSavedInvitationQRCodeRoundTripsExactPayload() throws {
         let invitation = "cinema-share-v1:" + String(repeating: "Ab09_-", count: 120)
         let image = try XCTUnwrap(SharedSharingInvitationQR.image(for: invitation))
@@ -89,6 +90,7 @@ final class SharedSharingManagementTests: XCTestCase {
     }
     #if os(iOS)
     @MainActor
+    // client-fix: sharing.apple-first-use-camera-permission source=clients/apple/Sources/SharedSharingInvitationQR.swift anchor="enum SharedSharingQRCameraPermission" supplements=sharing.invitation-qr-exchange
     func testInvitationQRScanRequestsFirstCameraPermissionBeforeAvailability() async {
         var events: [String] = []
         let firstUse = await SharedSharingQRCameraPermission.prepare(status: .notDetermined,
@@ -138,6 +140,7 @@ final class SharedSharingManagementTests: XCTestCase {
         }
     }
     #endif
+    // client-fix: sharing.manage-native-invitations-and-source-access source=clients/android/app/src/main/java/tv/plurx/app/data/Session.kt anchor="private var authorizationObserverId = 0L"
     func testActualApprovalAndScopeBodiesPreserveExactIdsAndRequireEnteredCode() async throws {
         let client = try client(); SharedManagementHTTP.body = Data(exportWire().utf8)
         let page = try await client.exports(); let row = page.rows[0]
@@ -227,6 +230,7 @@ final class SharedSharingManagementTests: XCTestCase {
         XCTAssertTrue(matrix.groups.contains { $0.libraryId == "7" && $0.userIds.isEmpty })
     }
 
+    // client-fix: sharing.edit-native-endpoints-with-exact-authority-and-retire-refuse source=clients/android/app/src/main/java/tv/plurx/app/data/SharedSharingManagementClient.kt anchor="if (response.code == 401 || response.code == 403) SharedSharingSecretDraft.retireAuthorization(auth.generation)"
     func testEndpointMutationsPreserveExactGenerationsAndRequireExplicitNewPins() async throws {
         let client = try client()
         let endpoint = SharedSharingEndpoint(ipv4: "100.64.1.2", ipv6: nil, tsFqdn: "cinema.example.ts.net", port: 8443, spkiSha256: String(repeating: "a", count: 64))

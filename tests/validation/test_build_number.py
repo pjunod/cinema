@@ -80,6 +80,13 @@ class BuildNumberCase(unittest.TestCase):
         self.git("merge", "-q", "--no-ff", "-m", "merge feature", "feature")
         self.assertEqual(self.number(), 3)
 
+    # client-fix: apple.a04-release-counter-after-proxy-fix source=clients/apple/project.yml anchor="Set :CFBundleVersion ${number}"
+    # client-fix: android.streaming-promotion-build-counter source=clients/android/app/build.gradle.kts anchor="versionCode = plurxVersionCode"
+    # client-fix: apple.live-tv-promotion-build-counter source=clients/apple/project.yml anchor="Set :CFBundleVersion ${number}"
+    # client-fix: clients.dvr-promotion-clears-current-mobile-builds source=clients/android/app/build.gradle.kts anchor="versionCode = plurxVersionCode"
+    # client-fix: clients.hdr-promotion-clears-current-mobile-builds source=clients/android/app/build.gradle.kts anchor="versionCode = plurxVersionCode"
+    # client-fix: mobile.hdr-qualification-release-counters source=clients/apple/project.yml anchor="Set :CFBundleVersion ${number}"
+    # client-fix: android.hdr-qualification-release-counter source=clients/android/app/build.gradle.kts anchor="versionCode = plurxVersionCode" supplements=mobile.hdr-qualification-release-counters
     def test_a_branch_build_takes_its_main_base_and_never_passes_later_main(self) -> None:
         self.commit(4)
         self.git("checkout", "-q", "-b", "feature")
@@ -175,6 +182,7 @@ class BuildNumberCase(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "c", cwd=other)
         self.assertEqual(self.number(GIT_DIR=str(other / ".git")), 3)
 
+    # client-fix: android.profile-capture-derives-strictly source=clients/android/app/build.gradle.kts anchor="val release = releaseTaskRequested ||"
     def test_every_release_signed_android_variant_derives_strictly(self) -> None:
         """ProfileCapture is release-signed, so it gets --release like assembleRelease."""
 

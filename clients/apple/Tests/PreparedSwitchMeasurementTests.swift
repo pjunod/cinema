@@ -204,6 +204,7 @@ final class PreparedSwitchMeasurementTests: XCTestCase {
         XCTAssertFalse(M.Recorder().seamEvidence().framesComplete)
     }
 
+    // client-fix: apple.prepared-seam-reopen-from-window source=clients/apple/Sources/PlayerController.swift anchor="let reopensAtOutcome = reopensStarted"
     func testSeamBeaconNamesEachOutcomeAndCountsOnlyACommit() throws {
         let clean = PreparedSeamEvidence(framesComplete: true, droppedFrames: 0, audioObserved: true)
         let committed = try XCTUnwrap(PreparedSeamBeacon.seam(.committed(firstFrameUnixMs: 1), evidence: clean,

@@ -40,6 +40,7 @@ final class LibraryMergeTests: XCTestCase {
         }
     }
 
+    // client-fix: apple.library-paging-target-merge source=clients/apple/Sources/LibraryGridCoordinator.swift anchor="requestedThrough = max(requestedThrough, through)"
     func testFirstPaintNeedsOnePagePerLibrary() throws {
         let items = try (1...600).map { index -> Item in
             let wire: [String: Any] = ["id": index, "kind": "movie", "title": "Title \(index)", "sort_title": String(format: "title %04d", index)]

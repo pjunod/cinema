@@ -66,6 +66,7 @@ class PlaybackRecipeOwnershipTest {
     }
 
     @Test
+    // client-fix: android.requested-and-attached-media-recipe source=clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt anchor="class PlaybackRecipeOwnership"
     fun seekAfterUnpublishedAudioOffsetOrBurnCarriesTheWholeMediaRecipe() = runBlocking {
         for (wanted in listOf(
             original.copy(audioIndex = 2),

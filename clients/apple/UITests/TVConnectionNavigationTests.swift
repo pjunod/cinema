@@ -3,6 +3,7 @@ import XCTest
 
 @MainActor
 final class TVConnectionNavigationTests: TVNavigationTestCase {
+    // client-fix: apple.sign-in-report-action-removed source=clients/apple/Sources/AuthViews.swift anchor="AuthScaffold(subtitle: model.serverName ?? model.origin, error: model.authError, showReport: false,"
     func testSignInCanChooseAnotherServerAndReconnectWithNativeRemote() throws {
         let server = try TVNavigationServer()
         let origin = try server.start()
@@ -22,6 +23,7 @@ final class TVConnectionNavigationTests: TVNavigationTestCase {
         XCTAssertEqual(server.requestCount("POST /api/v1/auth/login"), 1)
     }
 
+    // client-fix: apple.tv-recovery-visible-during-discovery source=clients/apple/Sources/AppModel.swift anchor="guard generation == authenticationGeneration, phase == .reconnectFailed else { return }"
     func testSavedConnectionRecoveryReportAndRetryKeepCredentials() throws {
         let server = try TVNavigationServer()
         let origin = try server.start()

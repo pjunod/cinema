@@ -16,6 +16,7 @@ test('typed recorder excludes raw canaries and preserves exact counters',()=>{
   recorder.record('playback','sample',{frame_count:'18446744073709551615',dropped_frames:'9007199254740993',title:'CANARY_TITLE'});
   const capture=recorder.freeze(),wire=JSON.stringify(capture.events);assert(!wire.includes('CANARY'));assert(wire.includes('18446744073709551615'));assert(wire.includes('9007199254740993'));
 });
+// client-fix: diagnostics.web-recorder source=crates/plurxd/src/web/core/diagnostics-recorder.js anchor="function createCinemaDiagnosticRecorder"
 test('sample floods retain terminal markers within count and byte limits',()=>{
   const {create}=environment();const recorder=create({now:()=>Date.parse('2026-10-12T16:00:00Z'),monotonic:()=>1});
   recorder.record('playback','terminal',{state:'failed',failure:'decode'});
@@ -52,6 +53,7 @@ function reportingFunction(name) {
   const index=declarations.findIndex(match=>match[1]===name);assert(index>=0&&index+1<declarations.length);
   return source.slice(declarations[index].index,declarations[index+1].index);
 }
+// client-fix: diagnostics.account-recovery-fence source=crates/plurxd/src/web/pages/diagnostics.js anchor="const authGeneration=AUTH_GENERATION,token=TOKEN"
 test('account replacement during IndexedDB report recovery cannot adopt old evidence',{timeout:1000},async()=>{
   let recover,entered,appended=0;let current={epoch:1,scope:'a'.repeat(64),completed:null,reproduction:null};
   const recovering=new Promise(resolve=>{entered=resolve});
@@ -75,6 +77,7 @@ test('archive account setup binds identity without support provisioning',async()
   assert.equal(bound,1);assert.equal(context.DIAGNOSTIC_VERIFIED_TOKEN,'fixture');
 });
 
+// client-fix: diagnostics.immutable-support-consent source=crates/plurxd/src/web/pages/diagnostics.js anchor="const destination=run.deliveryState?.origin||run.frozenOrigin"
 test('resumed delivery confirms and displays its immutable destination',async()=>{
   const fields={origin:{value:'https://changed.example',disabled:false},category:{},titles:{}};let confirmation='';
   const run={deliveryState:{origin:'https://approved.example',state:'staged'},controller:new AbortController()};
