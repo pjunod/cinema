@@ -167,7 +167,7 @@ impl TranscodeManager {
             kind: session.kind,
             encoder,
             grade: session.grade,
-            vod: session.cached,
+            vod: session.is_cached(),
             control_lease_timeout_ms: crate::playback_control::ROLLING_LEASE_TIMEOUT_MS,
         })
     }

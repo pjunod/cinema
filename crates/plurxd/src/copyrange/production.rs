@@ -307,13 +307,14 @@ impl CopyRangeProduction {
         &self,
         demand: crate::playback_control::PlaybackDemandSnapshot,
         startup_protected: bool,
+        observed_at: Instant,
     ) -> Result<(), String> {
         {
             let mut bank = self.bank.lock().await;
             self.stall.cancel_reanchor();
             bank.anchor_ms = demand.buffer_anchor_ms();
             bank.snapshot = Some(demand);
-            bank.observed_at = Instant::now();
+            bank.observed_at = observed_at;
             bank.startup_protected = startup_protected;
         }
         self.refresh_read_bank().await

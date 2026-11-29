@@ -48,6 +48,17 @@ impl TranscodeManager {
         if lease.retired {
             return;
         }
+        #[cfg(unix)]
+        if let Some(result) = session.backing.apply_local_range_flow(&lease).await {
+            if let Err(error) = result {
+                tracing::debug!(
+                    session = %session_log_id(session_id),
+                    %error,
+                    "local copy range flow did not settle"
+                );
+            }
+            return;
+        }
         let (ahead, produced_end_ms) = {
             let index = session.segments.lock().await;
             (
@@ -169,48 +180,23 @@ impl TranscodeManager {
             | crate::playback_control::ProducerFlowIntentionOutcome::Settled
             | crate::playback_control::ProducerFlowIntentionOutcome::Rejected => return,
         }
-        if !want_suspend {
-            if let Some(child) = session.child.lock().await.as_ref() {
-                if let Some(observer) = &child.source_observer {
-                    if lease.mode == crate::playback_control::RollingLeaseMode::Explicit
-                        && observer.declare_rolling_policy().await.is_err()
-                    {
-                        return;
-                    }
-                    if observer.refill().await.is_err() {
-                        return;
-                    }
-                }
+        match session.signal_backing_flow(want_suspend, lease.mode).await {
+            BackingFlow::Applied => {}
+            BackingFlow::RefillDeferred => return,
+            BackingFlow::NotSignalled => {
+                // A failed or refused syscall publishes no acknowledgement
+                // barrier, so the actor's outstanding claim has to be released
+                // here or every later desire coalesces behind a signal that no
+                // longer exists.
+                let _ = session
+                    .control
+                    .settle_producer_flow_signal_before(
+                        producer_attempt,
+                        Instant::now() + FLOW_INTENTION_BUDGET,
+                    )
+                    .await;
+                return;
             }
-        }
-        let signal = if want_suspend {
-            crate::process_control::ProcessSignal::Suspend
-        } else {
-            crate::process_control::ProcessSignal::Resume
-        };
-        let sent = {
-            let child = session.child.lock().await;
-            match child.as_ref() {
-                // The sole process owner rechecks the actor's exact attempt
-                // and deadline fence immediately before signaling. No caller
-                // can race its cached pid against reaping or reuse.
-                Some(child) => child.signal(signal).await.unwrap_or(false),
-                None => false,
-            }
-        };
-        if !sent {
-            // A failed or refused syscall publishes no acknowledgement
-            // barrier, so the actor's outstanding claim has to be released
-            // here or every later desire coalesces behind a signal that no
-            // longer exists.
-            let _ = session
-                .control
-                .settle_producer_flow_signal_before(
-                    producer_attempt,
-                    Instant::now() + FLOW_INTENTION_BUDGET,
-                )
-                .await;
-            return;
         }
         if let Some(child) = session.child.lock().await.as_ref() {
             if let Some(observer) = &child.source_observer {
@@ -462,7 +448,7 @@ impl TranscodeManager {
                 }
             }
         };
-        if session.cached {
+        if session.is_cached() {
             return None;
         }
         let shortened = session.accept_exact_release(Instant::now(), class);

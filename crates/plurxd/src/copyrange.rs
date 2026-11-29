@@ -35,7 +35,7 @@ pub(crate) use fill::{fill_copy_gap, CopyGapFill, CopyGapFillError};
 #[cfg(unix)]
 mod local;
 #[cfg(unix)]
-pub(crate) use local::reap_range_manifests;
+pub(crate) use local::{reap_range_manifests, LocalCopyRange};
 #[cfg(unix)]
 mod meter;
 #[cfg(unix)]

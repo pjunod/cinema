@@ -670,7 +670,7 @@ impl TranscodeManager {
                     return Ok(None);
                 }
                 let published = plurx_core::transcode::manifest::read_bounded_playlist(
-                    &session.dir,
+                    session.directory(),
                     "index.m3u8",
                 )
                 .await
@@ -1564,7 +1564,7 @@ impl TranscodeManager {
             );
 
         let session = Arc::new(Session {
-            dir: dir.clone(),
+            backing: RollingBacking::Writer { directory: dir.clone() },
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen_presentation),
             fallback_analysis_interest: std::sync::Mutex::new(None),
@@ -1597,15 +1597,11 @@ impl TranscodeManager {
             terminal_response_pending: Arc::new(AtomicBool::new(false)),
             terminal_control: std::sync::Mutex::new(None),
             hooks: crate::seam_hooks::HookSlot::new(&NoopSessionHooks),
-            cached: false,
-            _cache_reader: None,
             subtitle_handle,
             #[cfg(windows)]
             source_handle: Some(source_handle),
             #[cfg(windows)]
             output_handle: Some(output_handle),
-            cache_manifest: None,
-            cache_location: None,
             control,
             publication: Mutex::new(RollingPublicationClock::default()),
             native_split: rolling_split.then(|| Arc::new(
@@ -2570,7 +2566,7 @@ impl TranscodeManager {
             // A copy session encodes nothing; `session_delivered_dynamic_range`
             // reads its range off the source and `preserve_dolby_vision`.
             grade: OutputGrade::Sdr,
-            dir: dir.clone(),
+            backing: RollingBacking::Writer { directory: dir.clone() },
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen_presentation),
             fallback_analysis_interest: std::sync::Mutex::new(None),
@@ -2603,15 +2599,11 @@ impl TranscodeManager {
             terminal_response_pending: Arc::new(AtomicBool::new(false)),
             terminal_control: std::sync::Mutex::new(None),
             hooks: crate::seam_hooks::HookSlot::new(&NoopSessionHooks),
-            cached: false,
-            _cache_reader: None,
             subtitle_handle: None,
             #[cfg(windows)]
             source_handle: Some(source_handle),
             #[cfg(windows)]
             output_handle: Some(output_handle),
-            cache_manifest: None,
-            cache_location: None,
             control,
             publication: Mutex::new(RollingPublicationClock::default()),
             native_split: native_split.then(|| {

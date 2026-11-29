@@ -287,7 +287,7 @@ async fn read_bounded_copy_object(
     name: &str,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, CopyInitValidationError> {
-    let path = session.dir.join(name);
+    let path = session.directory().join(name);
     let metadata = loop {
         if !copy_init_attempt_is_current(session, producer_attempt) {
             return Err(CopyInitValidationError::StateChanged);

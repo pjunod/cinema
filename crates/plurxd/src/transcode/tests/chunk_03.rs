@@ -2790,7 +2790,7 @@
 
     async fn scratch_hold_write_playlist(session: &Session, durations: &[f64]) {
         tokio::fs::write(
-            session.dir.join("index.m3u8"),
+            session.directory().join("index.m3u8"),
             rolling_playlist(durations, false),
         )
         .await

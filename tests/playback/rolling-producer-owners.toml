@@ -315,9 +315,10 @@ replacement = "retained behind exact actor attempt/revision authorization and ac
 # unchanged. Both are test-only `ProcessSignal::Suspend` sends to a fixture
 # child in the deferred-flow-signal regressions, which exist to prove the send
 # reauthorizes the exact attempt before touching a pid. The one left in
-# `transcode.rs` is the production send.
+# `transcode.rs` was the production send; rolling backing now owns it
+# under the same actor grant and attempt fence.
 [symbols.occurrences]
-"crates/plurxd/src/transcode/manager/maintenance.rs" = 1
+"crates/plurxd/src/transcode/rolling/session.rs" = 1
 "crates/plurxd/src/transcode/tests/chunk_02.rs" = 2
 
 [[symbols]]

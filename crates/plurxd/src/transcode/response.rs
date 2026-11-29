@@ -481,6 +481,7 @@ pub(crate) struct SegmentDelivery {
     // Keeps the global authenticated-snapshot memory permit for exactly the
     // lifetime of the response or internal probe consuming that snapshot.
     _snapshot_lease: Option<plurx_core::transcode::manifest::VerifiedObjectLease>,
+    _cache_pin: Option<crate::playback_cache::CachePin>,
 }
 
 pub(super) struct SegmentDeliveryContext {
@@ -532,7 +533,16 @@ impl SegmentDelivery {
             slow_read_reported: false,
             terminal: false,
             _snapshot_lease: snapshot_lease,
+            _cache_pin: None,
         }
+    }
+
+    pub(super) fn with_cache_pin(
+        mut self,
+        cache_pin: Option<crate::playback_cache::CachePin>,
+    ) -> Self {
+        self._cache_pin = cache_pin;
+        self
     }
 
     /// Re-label this tracker as a server-internal read.
