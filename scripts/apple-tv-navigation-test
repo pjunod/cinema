@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from validation.apple_simulator_runtime import current_runtime
+from validation.native_tv_transcript import case_events, summary_matches_timeouts
 
 REQUIRED = [
     "TVNavigationTests/testViewModalOwnsFocusAndBackRestoresOpener416",
@@ -69,31 +70,6 @@ def verify_summary(summary, expected):
     if (summary.get("passedTests") != expected or summary.get("failedTests") != 0
             or summary.get("skippedTests") != 0):
         raise RuntimeError(f"Incomplete native journey execution: {summary}")
-
-
-def case_outcomes(log, selected):
-    """Reject duplicate, retried, unexpected or malformed XCTest case events."""
-    started, outcomes = set(), {}
-    pattern = re.compile(r"^Test Case '-\[plurx_tvOSUITests\.([A-Za-z0-9_]+) ([A-Za-z0-9_]+)\]' "
-                         r"(started\.|(passed|failed|skipped) \([0-9]+(?:\.[0-9]+)? seconds\)\.)$")
-    for line in log.splitlines():
-        if not line.startswith('Test Case '):
-            continue
-        event = pattern.fullmatch(line)
-        if event is None:
-            raise RuntimeError('Unrecognized native test event')
-        test = event[1] + '/' + event[2]
-        if test not in selected:
-            raise RuntimeError('Unexpected native test identity: ' + test)
-        if event[3] == 'started.':
-            if test in started:
-                raise RuntimeError('Repeated native test start: ' + test)
-            started.add(test)
-        else:
-            if test not in started or test in outcomes:
-                raise RuntimeError('Ambiguous native test outcome: ' + test)
-            outcomes[test] = event[4]
-    return outcomes
 
 
 def resume_selection(path, sha):
@@ -226,6 +202,7 @@ def main():
     except (subprocess.CalledProcessError, RuntimeError) as error:
         receipt["error"] = str(error)
     finally:
+        timeouts = {}
         try:
             end_sha, end_dirty, end_hash = source_snapshot()
             receipt["finished_source"] = {"sha": end_sha, "dirty": end_dirty, "tree_sha256": end_hash}
@@ -233,8 +210,9 @@ def main():
             if not receipt["source_unchanged"]:
                 raise RuntimeError('Source changed during native execution')
             log_path = output / 'xcodebuild.log'
-            receipt["case_results"] = case_outcomes(log_path.read_text(), selected) if log_path.exists() else {}
-        except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+            if log_path.exists():
+                receipt["case_results"], timeouts = case_events(log_path.read_text(), selected)
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
             receipt["status"] = "failed"
             receipt["error"] = str(error)
         bundle = Path(receipt["result_bundle"])
@@ -276,10 +254,12 @@ def main():
                     "bundle_sha256": bundle_hash.hexdigest(),
                 }
         summary = receipt.get('test_summary', {})
-        if summary and any(type(summary.get(field)) is not int or summary[field] !=
-                           list(receipt['case_results'].values()).count(outcome)
-                           for field, outcome in (('passedTests', 'passed'), ('failedTests', 'failed'),
-                                                  ('skippedTests', 'skipped'))):
+        if (summary and any(type(summary.get(field)) is not int or summary[field] !=
+                            list(receipt['case_results'].values()).count(outcome)
+                            for field, outcome in (('passedTests', 'passed'), ('failedTests', 'failed'),
+                                                   ('skippedTests', 'skipped')))
+                or not summary_matches_timeouts(summary, timeouts)):
+            receipt['case_results'] = {}
             receipt['status'] = 'failed'
             receipt['error'] = 'Native named outcomes and result summary disagree'
         if receipt['status'] == 'passed' and (set(receipt['case_results']) != set(selected)

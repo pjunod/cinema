@@ -337,6 +337,7 @@ impl TranscodeManager {
                 Arc::clone(&state.sharing.key),
                 registry_boot_id,
                 ingress,
+                activation.preparation_scope(),
             )),
             retirement_deadline: Default::default(),
             direct: Some(Arc::new(prepared.into_direct_file())),

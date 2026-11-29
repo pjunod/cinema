@@ -184,19 +184,26 @@ The stage is six jobs (names are part of receipt authentication):
    like every general job). Runs `cargo-nextest nextest run --archive-file …
    --partition hash:i/N --profile ci --test-threads 2` with the plan's
    filtersets. Shard 1 also runs `make vodencode-restart-check`'s two ignored
-   real-FFmpeg restart tests serially. A shard fails only when it could not
-   run; test failures go into its receipt.
+   real-FFmpeg restart tests serially. The shard reads a fresh nextest JUnit
+   report for each invocation and checks that its case outcomes, totals and
+   nextest exit agree. It prints the validated records separately from
+   escaped diagnostic output. A shard fails if it cannot establish these
+   results. Test failures go into its receipt.
 4. **`Rust units: verdict`** proves the shards ran every planned test exactly
-   once (a missing shard or test fails it; a test in two shards or one outside
-   the plan is an integrity failure), publishes one receipt per crate, and
-   lists failures.
+   once (a missing shard, missing test or skipped planned case fails it; a test
+   in two shards or one outside the plan is an integrity failure), publishes
+   one receipt per crate, and lists failures.
 5. **`Rust units: merge-base check of failures`** runs only when something
    failed. It checks the merge-base out in place (head's tools kept aside),
    runs exactly the failing tests there, and classifies each: **fails at the
-   merge-base too → pre-existing on main**, reported in the summary, not
-   blocking; passes there, is skipped there, or does not exist there →
-   **new**, blocking.
-6. **`Rust unit verdict`** is the stage's single result.
+   merge-base too → pre-existing on main**; passes there, is skipped there,
+   or does not exist there → **new**. This classification is diagnostic only.
+6. **`Rust unit verdict`** is the stage's single result. Every due case needs
+   an authenticated same-key historical PASS or a PASS from the current run.
+   A baseline failure cannot substitute for that positive evidence. Missing,
+   malformed or unknown required outputs fail closed. The main promotion
+   gate also requires success when Rust units were selected; a skipped
+   selected stage cannot bypass the verdict.
 
 What `make unit` runs and this stage does not: doctests (nextest cannot run
 them; `make unit` runs them through `cargo test`), and `spike-lock-check` /
@@ -299,10 +306,10 @@ publishing job is terminal and its own log shows that exact artifact being
 uploaded; **the key recomputed by the current code from the receipt's commit
 equals the key being looked up** — the key covers the harness, so a run with a
 different workflow, CI image or producer can never match; and each adopted
-pass appears as a nextest `PASS` line in a named shard job's log. A pass the
-logs do not show is dropped, a logged failure can never be adopted as a pass,
-and any lookup, download, fetch or parse problem means "not adopted; its tests
-run". History never fails the stage; only the current run's own integrity
+pass appears in a complete JUnit outcome frame in a named shard job's log.
+The frame's count and digest bind its case records to the invocation.
+A recorded failure or a case without positive evidence stays due. A lookup,
+download, fetch or parse failure leaves that evidence unavailable. History never fails the stage; only the current run's own integrity
 does.
 
 Passes union across runs: a crate whose union of passes covers its whole
@@ -315,19 +322,27 @@ change re-keys its dependents, an unrelated crate or a docs change does not,
 `Cargo.lock` and the harness re-key everything, an exempt fixture named by a
 literal re-keys only its reader.
 
-## 5. Re-running
+## 5. Continuing after a failure
 
-- **One shard, from the Forgejo UI:** "Re-run" on the `Rust units shard i`
-  job. Its receipt artifact is overwritten; re-run the verdict and the gate
-  after it if Forgejo does not do so itself.
-- **Agents (Forgejo 17):** retry only the failed workflow job with
-  `POST /api/v1/repos/<owner>/<repo>/actions/jobs/<job_id>/rerun`. Use the
-  workflow job ID, not the task ID. Forgejo also reruns its dependent gates;
-  unrelated successful jobs keep their results. If source inputs changed,
-  push the corrected source and let authenticated receipts preserve matching
-  passes. The old Forgejo 16 close/reopen workaround is no longer needed.
-- **Any branch, by hand:** `POST /actions/workflows/rust-units.yml/dispatches`
-  with `{"ref": "<branch>", "inputs": {"base": "<sha or origin/main>"}}`.
+Keep the completed run and its artifacts. Start a fresh run on the corrected
+source, with the same intended base, so selection can authenticate each
+existing pass and run only the failed or invalidated remainder. A shard is a
+partition of cases, not the unit of reuse: rerunning a whole failed shard
+would also repeat its successful cases. Overwriting an evidence-bearing run
+can also remove artifacts needed by later adoption.
+
+- **Same committed source:** dispatch `rust-units.yml` with
+  `{"ref": "<branch>", "inputs": {"base": "<sha or origin/main>"}}`.
+  The new run adopts authenticated same-key passes before planning work.
+- **Changed source:** commit the correction and use the normal PR/train lane.
+  Its selector reuses matching passes and leaves changed-input cases due.
+- **Required coverage:** compare the final plan with adopted and newly passed
+  IDs. A missing, skipped, absent, or failed required case remains due.
+  Baseline classification and historical merge errata do not clear it.
+
+Do not use the workflow-job rerun endpoint or close/reopen a proof-bearing PR
+as a substitute for case-level continuation. Keep the original failures and
+adoption provenance visible.
 
 ## 6. Known constraints carried over
 
@@ -339,9 +354,9 @@ literal re-keys only its reader.
   stay in their ci.yml lanes.
 - Memory: two test threads per shard inside the 7 GiB general cap; the
   `unit-memory-*` labels remain reserved for coverage.
-- Pre-existing failures: never a list — always the merge-base check, so a
-  failure is "pre-existing" only if it fails on main's code too. A flaky test
-  that passes at the merge-base blocks; re-run as in §5.
+- Pre-existing failures: the merge-base check diagnoses their origin; it never
+  authorizes promotion. Every failing case remains due until a valid positive
+  pass exists under its current key; re-run as in §5.
 - Archived binaries run from the extraction directory: a test that spawns a
   sibling binary must read `CARGO_BIN_EXE_<name>` at run time (nextest sets
   it) with the compile-time value as the fallback, as
