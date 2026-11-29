@@ -46,10 +46,17 @@ fn an_encoded_frame_maps_through_the_trim_and_the_fps_grid() {
     };
     assert_eq!(at(1, 0), Some(st2094_40(1)));
     assert_eq!(at(3, 0), Some(st2094_40(3)));
-    // A generation trimmed at frame 2 (83.4 ms) keeps 125 ms onward; 83 ms is
-    // before the trim, so frame 2 repeats the first kept picture.
-    assert_eq!(at(2, 2 * 1001), Some(st2094_40(3)));
+    // A generation trimmed at frame 2 (83.416667 ms): FFmpeg parses the start
+    // to 83416 us and rounds it to the 83 ms tick, so the 83 ms picture is
+    // kept and frame 2 shows it.
+    assert_eq!(at(2, 2 * 1001), Some(st2094_40(2)));
+    // Trimmed at frame 3 (125.125 ms -> 125 ms): 125 ms is kept.
+    assert_eq!(at(3, 3 * 1001), Some(st2094_40(3)));
     assert!(vod_hdr10plus_payload(&frames, grid, 1000, 0).is_err());
+    // A timeline that never received a span has no time base: refused, not
+    // divided by.
+    let empty = Hdr10PlusTimeline::default().freeze();
+    assert!(vod_hdr10plus_payload(&empty, grid, 1001, 0).is_err());
 }
 
 fn run(args: &[String]) -> Vec<u8> {

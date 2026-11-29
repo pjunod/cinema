@@ -254,8 +254,16 @@ impl Hdr10PlusTimeline {
     }
 
     /// Forget pictures presenting before `pts`.
+    /// Forget pictures that can no longer be shown from `pts` on: those
+    /// before it, except the latest one, which is still showing at `pts`
+    /// (a picture held longer than the lead, in variable-rate content).
     pub fn forget_before(&mut self, pts: i64) {
-        self.frames = self.frames.split_off(&pts);
+        let keep = self
+            .frames
+            .range(..=pts)
+            .next_back()
+            .map_or(pts, |(at, _)| *at);
+        self.frames = self.frames.split_off(&keep);
     }
 
     /// The latest picture recorded, if any.
@@ -303,6 +311,11 @@ impl Hdr10PlusFrames {
             .iter()
             .filter(|payload| payload.is_some())
             .count()
+    }
+
+    /// The latest recorded picture, if any.
+    pub fn last_pts(&self) -> Option<i64> {
+        self.pts.last().copied()
     }
 
     /// The first recorded picture at or after `pts`.

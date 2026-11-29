@@ -372,3 +372,21 @@ fn an_av1_metadata_obu_yields_its_payload_and_keeps_its_zero_bytes() {
     misaligned.push(0x40);
     assert!(av1_st2094_40(&obu(5, &misaligned)).is_err());
 }
+
+/// Forgetting keeps the picture still showing at the cutoff, however long
+/// it has been held.
+#[test]
+fn forgetting_keeps_the_picture_still_showing() {
+    let mut timeline = Hdr10PlusTimeline::new((1, 1000));
+    timeline
+        .insert(0, &testfixtures::st2094_40(1))
+        .expect("insert");
+    timeline
+        .insert(5_000, &testfixtures::st2094_40(2))
+        .expect("insert");
+    timeline.forget_before(3_000);
+    let frames = timeline.frozen();
+    assert_eq!(frames.pictures(), 2, "the 0 ms picture still shows at 3 s");
+    timeline.forget_before(5_000);
+    assert_eq!(timeline.frozen().pictures(), 1);
+}

@@ -135,6 +135,19 @@ impl RollingReencodeClock {
                     return Err("hdr10plus_rolling_off_grid");
                 }
                 let index = i64::try_from(index).map_err(|_| "hdr10plus_rolling_overflow")?;
+                // Past the last picture read by more than a second: the read
+                // did not cover it, and a neighbour's message would be wrong.
+                let at_source = div_round(
+                    at * i128::from(den),
+                    i128::from(num) * i128::from(self.track_timescale),
+                ) + i128::from(self.shift);
+                let second = i128::from(den) / i128::from(num).max(1);
+                if frames
+                    .last_pts()
+                    .is_none_or(|last| at_source > i128::from(last) + second)
+                {
+                    return Err("hdr10plus_rolling_uncovered");
+                }
                 Ok(frames.for_shifted_rate_grid(index, rate, self.shift, self.shift))
             }
         }
