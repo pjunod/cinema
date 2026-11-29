@@ -2944,6 +2944,11 @@ fn jellyfin_source_projection_keeps_global_zero_and_omits_relative_indices_and_n
 }
 
 fn subtitle_probe(container: &str) -> plurx_core::domain::ProbeResult {
+    subtitle_probe_with_image(container, "hdmv_pgs_subtitle")
+}
+
+/// [`subtitle_probe`] with its image track (stream 3) in another codec.
+fn subtitle_probe_with_image(container: &str, image: &str) -> plurx_core::domain::ProbeResult {
     use plurx_core::domain::{AudioStream, ProbeResult, SubtitleStream};
     let track = |index: i64, codec: &str| SubtitleStream {
         index,
@@ -2976,7 +2981,7 @@ fn subtitle_probe(container: &str) -> plurx_core::domain::ProbeResult {
             }],
             subtitle_streams: vec![
                 track(2, "subrip"),
-                track(3, "hdmv_pgs_subtitle"),
+                track(3, image),
                 track(4, "ass"),
             ],
             raw_json: Some(
@@ -2984,12 +2989,60 @@ fn subtitle_probe(container: &str) -> plurx_core::domain::ProbeResult {
                     {"index":0,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"},
                     {"index":1,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
                     {"index":2,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"}},
-                    {"index":3,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle","tags":{"language":"eng"}},
+                    {"index":3,"codec_type":"subtitle","codec_name":image,"tags":{"language":"eng"}},
                     {"index":4,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"eng"}}]})
                 .to_string(),
             ),
             ..Default::default()
         }
+}
+
+/// A DVB image subtitle is not text to a Jellyfin client either. Before the
+/// shared classification it was offered as an External VTT sidecar the
+/// extractor could never produce.
+#[tokio::test]
+async fn jellyfin_reports_a_dvb_subtitle_as_an_image_track_that_is_encoded() {
+    let f = playback_fixture().await;
+    let path = f
+        .root
+        .path()
+        .canonicalize()
+        .expect("root")
+        .join("movie.mp4");
+    f.state
+        .store
+        .upsert_file(
+            f.native_item,
+            path.to_str().expect("path"),
+            16,
+            1,
+            &subtitle_probe_with_image("mkv", "dvb_subtitle"),
+        )
+        .await
+        .expect("probe");
+    // Infuse 8.5.6: External VTT only, so any track called text becomes a
+    // sidecar URL.
+    let body = json!({"UserId":f.user,"MediaSourceId":f.source,"AudioStreamIndex":0,"SubtitleStreamIndex":-1,
+        "DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mkv","VideoCodec":"h264","AudioCodec":"aac"}],
+        "SubtitleProfiles":[{"Format":"vtt","Method":"External","AllowChunkedResponse":true}]}});
+    let request = request(
+        "POST",
+        &format!("/jellyfin/Items/{}/PlaybackInfo", f.item),
+        Some(&f.token),
+        body,
+    );
+    let (status, body) = json_call(&f.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let dvb = body["MediaSources"][0]["MediaStreams"]
+        .as_array()
+        .expect("streams")
+        .iter()
+        .find(|s| s["Type"] == "Subtitle" && s["Index"] == 3)
+        .cloned()
+        .expect("the DVB track");
+    assert_eq!(dvb["IsTextSubtitleStream"], false, "{dvb}");
+    assert_eq!(dvb["DeliveryMethod"], "Encode", "{dvb}");
+    assert!(dvb.get("DeliveryUrl").is_none(), "{dvb}");
 }
 
 #[tokio::test]

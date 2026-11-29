@@ -676,9 +676,21 @@ impl ResponseOwner {
             return None;
         }
         let rendition = self.rendition.as_ref()?;
-        // A nominal encode grid does not prove the shortest quantized MP4
-        // sample. Keep this unknown until that output has measured cadence.
         if rendition.recipe.encoding.is_some() {
+            // Processed output proves its grid on the actual encoded samples
+            // before admitting its first window. Other encoded output has
+            // no attachment-owned cadence proof here.
+            #[cfg(target_os = "linux")]
+            {
+                let encoding = rendition.recipe.encoding.as_ref()?;
+                let runtime = encoding.dv_runtime.as_ref()?;
+                return crate::transcode::prepared_encoded_frame_rate_bound(
+                    encoding.grid,
+                    runtime.verified_output_grid,
+                    rendition.plan.timescale,
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
             return None;
         }
         let index = rendition.index.as_ref()?;
@@ -2061,6 +2073,8 @@ use marker_dispatch::*;
 mod generation;
 #[cfg(test)]
 pub(crate) use generation::copy_video_pipeline;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use generation::m7_copy_landing_clock;
 use generation::*;
 #[path = "vod/stream_format.rs"]
 mod stream_format;
@@ -2091,6 +2105,19 @@ pub(crate) use background_artifact::{
 // split: begin vod-plan
 #[path = "vod/plan.rs"]
 mod plan;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn m7_copy_policy(timescale: u32) -> plurx_core::fmp4::CutPolicy {
+    plan::shipped_policy(timescale)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn m7_read_muxer_init<R: tokio::io::AsyncRead + Unpin>(
+    source: &mut R,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, plurx_core::fmp4::Init)> {
+    init::read_muxer_init_bounded(source, limit).await
+}
 use plan::*;
 // split: end vod-plan
 

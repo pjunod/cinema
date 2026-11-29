@@ -1122,9 +1122,40 @@ pub(crate) fn prepared_frame_rate_bound(timescale: u32, interval_ticks: u64) -> 
     (reparsed.is_finite() && f64::from(reparsed) >= required).then_some(rate)
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn prepared_encoded_frame_rate_bound(
+    encoding_grid: plurx_core::transcode::VodFrameGrid,
+    verified_grid: Option<plurx_core::transcode::VodFrameGrid>,
+    timescale: u32,
+) -> Option<f64> {
+    let grid =
+        verified_grid.filter(|grid| *grid == encoding_grid && grid.numerator == timescale)?;
+    prepared_frame_rate_bound(grid.numerator, u64::from(grid.denominator))
+}
+
 #[cfg(test)]
 mod prepared_timing_tests {
-    use super::prepared_frame_rate_bound;
+    use super::{prepared_encoded_frame_rate_bound, prepared_frame_rate_bound};
+    use plurx_core::transcode::VodFrameGrid;
+
+    #[test]
+    fn only_the_verified_encoded_grid_supplies_a_prepared_frame_rate() {
+        let grid = VodFrameGrid::new(24_000, 1_001).expect("valid output grid");
+        let other = VodFrameGrid::new(24, 1).expect("valid alternate grid");
+        assert_eq!(prepared_encoded_frame_rate_bound(grid, None, 24_000), None);
+        assert_eq!(
+            prepared_encoded_frame_rate_bound(grid, Some(other), 24_000),
+            None
+        );
+        assert_eq!(
+            prepared_encoded_frame_rate_bound(grid, Some(grid), 1_000),
+            None
+        );
+        assert_eq!(
+            prepared_encoded_frame_rate_bound(grid, Some(grid), 24_000),
+            prepared_frame_rate_bound(24_000, 1001)
+        );
+    }
 
     #[test]
     fn playlist_float_roundtrip_never_widens_the_verified_interval() {

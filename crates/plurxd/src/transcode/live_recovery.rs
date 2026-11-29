@@ -173,6 +173,8 @@ pub(crate) const VOD_REFUSAL_CODES: &[(&str, VodRefusalClass)] = {
         // The selected track does not exist in the source.
         ("vod_audio_track_missing", Refuse),
         ("vod_subtitle_track_missing", Refuse),
+        // The selected track exists but no decoder can read it.
+        ("vod_subtitle_undeliverable", Refuse),
         // The source no longer matches its scan; every engine plans from the
         // scan, so it must be rescanned first.
         ("vod_source_rescan_required", Refuse),

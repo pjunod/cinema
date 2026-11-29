@@ -12,6 +12,8 @@ pub use source_mastering::{
     source_mastering_from_frames, source_mastering_metadata, source_mastering_minimum,
     source_mastering_minimum_from_frames,
 };
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub use source_mastering::{source_st2086, source_st2086_from_frames};
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1646,10 +1646,10 @@ impl TranscodeManager {
                     .iter()
                     .find(|stream| stream.index == index)
                     .ok_or_else(|| "offline subtitle track disappeared".to_owned())?;
-                Some(plurx_core::transcode::SubtitleBurn {
-                    subtitle_index: index,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
-                })
+                Some(
+                    plurx_core::transcode::SubtitleBurn::for_codec(index, &stream.codec)
+                        .map_err(|refusal| refusal.to_string())?,
+                )
             }
             OfflineSubtitle::None | OfflineSubtitle::Native(_) => None,
         };

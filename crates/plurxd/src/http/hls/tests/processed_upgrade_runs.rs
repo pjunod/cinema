@@ -1331,6 +1331,36 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         .remember_processed_candidate(&processed);
     let decoder = crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 1)
         .expect("decoder snapshot");
+    let mut request = control_request(route.incarnation_id.clone());
+    request.supported_actions = Some(vec![
+        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned(),
+    ]);
+    let capabilities = request.capabilities.as_mut().expect("dynamic capabilities");
+    capabilities.decoder_caps = Some(decoder.clone());
+    capabilities.max_height = 2160;
+    capabilities.codecs = vec![crate::playback_control::CodecPolicy::Hevc];
+    capabilities.dynamic_ranges = vec![
+        crate::playback_control::DynamicRangePolicy::Hdr10,
+        crate::playback_control::DynamicRangePolicy::DolbyVision,
+    ];
+    capabilities.dual_player_preparation = true;
+    if profile81 && verified {
+        capabilities.platform = crate::playback_control::ClientPlatform::Android;
+        let mut first = request.clone();
+        first.supported_actions = None;
+        let (status, reply) = control_body(
+            control_local_inner(
+                &fixture.state,
+                &route,
+                first,
+                unix_ms().saturating_add(4_000),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        request.sequence += 1;
+    }
     let mut predecessor = staged_predecessor_recipe(&route);
     predecessor.decoder_caps = Some(decoder.clone());
     let ids = StagedSuccessorIds::mint();
@@ -1398,6 +1428,17 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
     );
     let stored: serde_json::Value =
         serde_json::from_str(&successor.response_json).expect("raw durable StartResponse");
+    if profile81 && verified {
+        assert_eq!(
+            stored[super::PREPARED_PLAYLIST_SHAPE_FIELD],
+            super::PREPARED_SINGLE_VARIANT_SHAPE,
+            "automatic processing stages the Android wrapper from the accepted predecessor platform"
+        );
+        assert!(start.playlist_url.ends_with(&format!(
+            "?native={}",
+            crate::media_sessions::PREPARED_VOD_NATIVE_MODE
+        )));
+    }
     let enhancement: plurx_core::playback::enhancement::PlaybackEnhancement =
         serde_json::from_value(stored["enhancement"].clone())
             .expect("persisted DV enhancement metadata");
@@ -1412,19 +1453,9 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         enhancement.requires_effective_processing,
         !verified || !profile81
     );
-    let mut request = control_request(route.incarnation_id.clone());
-    request.supported_actions = Some(vec![
-        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned(),
-    ]);
-    let capabilities = request.capabilities.as_mut().expect("dynamic capabilities");
-    capabilities.decoder_caps = Some(decoder);
-    capabilities.max_height = 2160;
-    capabilities.codecs = vec![crate::playback_control::CodecPolicy::Hevc];
-    capabilities.dynamic_ranges = vec![
-        crate::playback_control::DynamicRangePolicy::Hdr10,
-        crate::playback_control::DynamicRangePolicy::DolbyVision,
-    ];
-    capabilities.dual_player_preparation = true;
+    if profile81 && verified {
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    }
     let (status, offer) = control_body(
         control_local_inner(
             &fixture.state,

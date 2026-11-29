@@ -591,6 +591,9 @@ pub(crate) struct RuntimeRecipe {
     pub(crate) runtime_cache: PathBuf,
     pub(crate) shader_cache: Arc<tempfile::TempDir>,
     pub(crate) prepared: std::sync::Mutex<Option<(u32, VerifiedWindow)>>,
+    /// The exact output grid proved by the private encoded window. It
+    /// survives consumption of that one-shot window by the VOD producer.
+    pub(crate) verified_output_grid: Option<plurx_core::transcode::VodFrameGrid>,
     /// The live window run whose helper renders this session's next windows.
     pub(crate) window_run: crate::dv_segment::WindowRunSlot,
     pub(crate) failure_episode: DvDigest,

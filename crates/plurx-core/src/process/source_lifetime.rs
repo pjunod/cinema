@@ -216,6 +216,18 @@ pub fn prepare_stdio_std(
     Ok(manifest)
 }
 
+/// The empty, still unbound manifest for the bounded launcher's own captured
+/// stdio (null stdin, piped stdout and stderr). That launcher rewrites the
+/// environment before it spawns, so it binds this itself afterwards; a
+/// manifest bound earlier by `prepare_stdio` would no longer match.
+pub fn captured_stdio_manifest() -> io::Result<Arc<DescriptorManifest>> {
+    Ok(Arc::new(DescriptorManifest::new(
+        Vec::new(),
+        StdioFacts::CAPTURED,
+        None,
+    )?))
+}
+
 pub(super) fn before_spawn(command: &mut std::process::Command, purpose: &'static str) {
     let declaration = ACCESS
         .try_with(|value| *value)

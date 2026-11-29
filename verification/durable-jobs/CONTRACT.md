@@ -104,6 +104,26 @@ configurations, bounds, fairness premises, action/check/test inventories and
 validators do not change. This correspondence audit runs no model or
 behavioral tests and grants no native closure, progress or new qualification.
 
+## M7 title settlement and schema extensions — 2026-11-28
+
+The independent source review checked the M7 changes to the shared Store
+trait and adapter, which add eleven methods on the DV title path. A
+maintenance sweep admits only an eligible settled title
+without an active title job. Its own queued job authorizes reopening. The
+new enqueue predicate is scoped to `dv_title_scan`.
+
+`TITLE_JOB_OWNERSHIP` checks the DV title claim and generation. `publish`
+substitutes that guard in `PUBLISH_SQL`, which recognizes a replay before
+checking ownership and returns a conflict if the observed fit has changed.
+The outcome trigger accepts only a successful `publish_dv_title` command
+carrying M7 and writes the extension table. The Hiqlite installer adds the
+same extension tables that SQLite appends as v142–144 after source leases.
+The selected library bind, renewal, cancellation and `insert_item_fenced`
+authority transitions retain their existing correspondence. The model and
+configurations retain their prior identities. The requested lane records its
+own smoke results.
+
+
 ## Expired-lease sweep under source leases — port review on 2026-11-27
 
 PR #1728 replaces physical source custody with expiring source leases. The
@@ -1431,3 +1451,10 @@ It survives physical lease retirement for the rest of the receipt epoch, so a
 root edit cannot erase bytes already allocated before an owner finishes.
 Receipt deletion cascades this metadata; it owns no lease, file or library and
 adds no recovery wait, pin, timer or RPC. Import inventory is 109 tables.
+
+The SQLite migration list terminates the M7 attempt and supersession table
+statements so a batch can replay them inside a transaction. The replay uses
+the same table definitions as the replicated Store. The existing downgrade
+fixture removes the three M7 tables and their dependent triggers before
+restoring the earlier schema. These changes preserve the modeled job and
+publication transitions.

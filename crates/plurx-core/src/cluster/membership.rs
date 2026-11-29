@@ -12805,6 +12805,49 @@ impl MembershipManager {
         Ok(())
     }
 
+    /// Local advisory signal for Source recovery. A boot-set change only
+    /// schedules work; the existing quorum observations and exact Store
+    /// writes still prove the owner boot and every superseded ingress slot.
+    pub async fn observed_local_ingress_boots(
+        &self,
+    ) -> Result<Vec<(String, String)>, MembershipError> {
+        use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+        struct BootRow {
+            node_id: String,
+            capability: String,
+        }
+        impl From<&mut Row<'_>> for BootRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    node_id: row.get("node_id"),
+                    capability: row.get("capability"),
+                }
+            }
+        }
+
+        let inner = self.replicated_inner()?;
+        let now = unix_ms()?;
+        let cutoff = now.saturating_sub(NODE_REACHABLE_WINDOW_MS);
+        let rows: Vec<BootRow> = inner
+            .client
+            .query_map(
+                "observed_local_ingress_boots",
+                "SELECT n.node_id,c.capability
+             FROM cluster_nodes n JOIN cluster_node_capabilities c
+               ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at
+             WHERE n.removed_at IS NULL AND n.last_seen_at>0
+               AND n.last_seen_at BETWEEN $1 AND $2
+               AND c.capability GLOB 'sharing_ingress_boot_v1:*'
+             ORDER BY n.node_id,c.capability",
+                params!(cutoff, now),
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.node_id, row.capability))
+            .collect())
+    }
+
     pub async fn sharing_member_floor_ready(
         &self,
         required: SharingMemberFloor,

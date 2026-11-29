@@ -424,7 +424,7 @@ fn wire_track(stream: &wire::MediaStream) -> TrackFacts<'_> {
     TrackFacts {
         codec: &stream.codec,
         language: stream.language.as_deref(),
-        text: !plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
+        text: plurx_core::tracks::is_text_subtitle(&stream.codec),
     }
 }
 fn profiles(

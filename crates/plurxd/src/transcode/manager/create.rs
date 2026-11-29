@@ -3721,10 +3721,10 @@ impl TranscodeManager {
                             "the requested subtitle track no longer exists",
                         )
                     })?;
-                Ok::<_, String>(plurx_core::transcode::SubtitleBurn {
-                    subtitle_index: index,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
-                })
+                plurx_core::transcode::SubtitleBurn::for_codec(index, &stream.codec)
+                    .map_err(|refusal| {
+                        vod_refusal_error("vod_subtitle_undeliverable", refusal.to_string())
+                    })
             })
             .transpose()?;
         if let Some(burn) = &subtitle_burn {
@@ -4426,7 +4426,7 @@ impl TranscodeManager {
                             return Err("complete-title display-target scan changed during preparation".into());
                         }
                     }
-                    let runtime = RuntimeRecipe { adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
+                    let mut runtime = RuntimeRecipe { adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
                         source_tick, source_origin, native_bl, source_clock, preferences,
                         display_target,
                         display: processed_work.and_then(|work| work.ask.canonical_caps.as_ref()).or_else(|| request_ask.as_ref().and_then(|ask| ask.canonical_caps.as_ref())).and_then(|caps| caps.display.clone()),
@@ -4438,7 +4438,8 @@ impl TranscodeManager {
                         runtime_cache: self.runtime_cache.clone(),
                         shader_cache: Arc::new(tempfile::Builder::new().prefix("dv-shader-cache-")
                             .tempdir_in(&self.runtime_cache).map_err(|e| e.to_string())?),
-                        prepared: std::sync::Mutex::new(None), window_run: Default::default(), failure_episode, preparation_budget,
+                        prepared: std::sync::Mutex::new(None), verified_output_grid: None,
+                        window_run: Default::default(), failure_episode, preparation_budget,
                         report_revision: std::sync::atomic::AtomicU64::new(0),
                         published_receipt: std::sync::Mutex::new(None) };
                     let helper_threads = crate::dv_segment::streaming_helper_cpu_threads(mode, renderer_decode);
@@ -4516,6 +4517,9 @@ impl TranscodeManager {
                     if selected.destination() != destination {
                         return Err("completed processing plan destination changed".into());
                     }
+                    // The completed-window validator checked each encoded
+                    // sample duration and the exact presentation grid.
+                    runtime.verified_output_grid = Some(grid);
                     Ok::<_, String>(((processed_plan, processed_options, processed_resources,
                         DvSelection::Selected(Box::new(selected)), Some(Arc::new(runtime))), credit))
                 }.await;

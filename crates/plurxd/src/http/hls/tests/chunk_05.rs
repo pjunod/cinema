@@ -2380,6 +2380,10 @@ fn every_vod_ineligibility_reaches_the_wire_as_a_typed_refusal() {
             "vod_subtitle_track_missing",
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
+        (
+            "vod_subtitle_undeliverable",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
         ("vod_invalid_height", StatusCode::BAD_REQUEST),
         ("vod_recipe_unresolved", StatusCode::INTERNAL_SERVER_ERROR),
         ("vod_reopen_required", StatusCode::CONFLICT),

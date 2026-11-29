@@ -1345,6 +1345,32 @@ impl TranscodeManager {
             if hdr_requested && grade != OutputGrade::Hdr10 {
                 continue;
             }
+            // A selected subtitle no graph can draw has no candidate at all;
+            // looking one up without the burn would offer the picture without
+            // the subtitle the viewer chose, so the selection says why instead.
+            let subtitle_burn = match subtitle {
+                Some(subtitle_index) => match file
+                    .subtitle_streams
+                    .get(subtitle_index as usize)
+                    .map(|stream| transcode::SubtitleBurn::for_codec(subtitle_index, &stream.codec))
+                {
+                    Some(Ok(burn)) => Some(burn),
+                    Some(Err(refusal)) => {
+                        if selected.is_some() {
+                            selected_unavailable = Some(refusal.to_string());
+                        }
+                        continue;
+                    }
+                    None => {
+                        if selected.is_some() {
+                            selected_unavailable =
+                                Some(format!("subtitle stream {subtitle_index} is missing"));
+                        }
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let mut options = self.live_lookup_options(
                 rate_control,
                 encoder,
@@ -1352,15 +1378,7 @@ impl TranscodeManager {
                 height,
                 0.0,
                 audio,
-                subtitle.map(|subtitle_index| transcode::SubtitleBurn {
-                    subtitle_index,
-                    bitmap: file
-                        .subtitle_streams
-                        .get(subtitle_index as usize)
-                        .is_some_and(|stream| {
-                            plurx_core::tracks::is_bitmap_subtitle(&stream.codec)
-                        }),
-                }),
+                subtitle_burn,
                 None,
                 grade,
             );

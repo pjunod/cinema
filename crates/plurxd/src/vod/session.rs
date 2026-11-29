@@ -1450,6 +1450,26 @@ impl VodPreparationGate {
 }
 
 impl crate::playback_control::PreparationGate for VodPreparationGate {
+    fn accepted_client_platform<'a>(
+        &'a self,
+        generation: String,
+        owner_epoch: i64,
+    ) -> crate::playback_control::ClientPlatformAnswer<'a> {
+        Box::pin(async move {
+            let mut sessions = self.shared.sessions.lock().await;
+            let session = self.bound(&mut sessions)?;
+            if session.tombstone.is_some() {
+                return None;
+            }
+            let platform = session
+                .control
+                .lock()
+                .ok()?
+                .client_platform_for_owner(&generation, owner_epoch);
+            platform
+        })
+    }
+
     fn staged_observation_is_current<'a>(
         &'a self,
         fence: crate::playback_control::AcceptedControlFence,
