@@ -37,7 +37,7 @@ mod production;
 #[cfg(unix)]
 pub(crate) use observed::admission_charge;
 #[cfg(unix)]
-pub(crate) use production::{CommitWaiter, CopyRangeProduction, DeadlineEnd};
+pub(crate) use production::{CommitWaiter, CopyRangeProduction, DeadlineEnd, ProducedRange};
 
 /// The source read a sparse-cue title lands within before its landing is
 /// verified, unchanged from before copies were charged by what they hold.

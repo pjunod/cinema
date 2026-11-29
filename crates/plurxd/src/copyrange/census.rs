@@ -537,6 +537,26 @@ mod clock_projection_tests {
             -83
         );
     }
+    /// A container that starts above zero (an MPEG-TS remux whose first
+    /// packet is at 1.4 s, its format start 1.4 s): its head start's output
+    /// keeps that 1.4 s clock, nothing shifts it, and its first sample is the
+    /// film's zero. Decode time zero is 1.4 s before the film begins, so it
+    /// was never that head start's origin either.
+    #[test]
+    fn a_head_start_of_a_container_starting_above_zero_has_origin_zero() {
+        let source = stamp(126_000, 1, 90000);
+        let format = Some(stamp(1_400_000, 1, 1000000));
+        assert_eq!(
+            project_media_origin_ms(source, format, 0, 0, 126_000, 90000, ZERO)
+                .expect("decode time zero"),
+            -1400
+        );
+        assert_eq!(
+            project_media_origin_ms(source, format, 0, 0, 126_000, 90000, (126_000, 90000))
+                .expect("range origin"),
+            0
+        );
+    }
     #[test]
     fn seek_landing_is_bounded_in_format_film_pts_and_delayed_video_needs_exact_head() {
         let first = stamp(-80, 1, 1000);
