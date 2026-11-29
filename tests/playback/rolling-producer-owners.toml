@@ -3060,6 +3060,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/cachekeep.rs" = 4
 "crates/plurxd/src/cluster.rs" = 7
 "crates/plurxd/src/copy_analysis/work.rs" = 3
+# The panic fixture joins this task before checking range settlement.
+"crates/plurxd/src/copyrange/local_tests.rs" = 1
 "crates/plurxd/src/copyrange/observed.rs" = 2
 "crates/plurxd/src/copyrange/pipes.rs" = 2
 "crates/plurxd/src/copyrange/production.rs" = 3
@@ -4690,6 +4692,8 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 3
 "crates/plurx-core/src/process/priority.rs" = 1
+# A cancelled start removes its unstarted range files in a one-shot task.
+"crates/plurxd/src/copyrange/local.rs" = 1
 "crates/plurxd/src/copyseg.rs" = 1
 "crates/plurxd/src/decode_facts.rs" = 1
 "crates/plurxd/src/decode_facts/macos_wasm.rs" = 1
@@ -4879,6 +4883,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/copy_analysis/gap_fill_tests.rs" = 1
 "crates/plurxd/src/copy_analysis/physical.rs" = 3
 "crates/plurxd/src/copyrange/census.rs" = 1
+# The fixture timeout bounds a wait and supplies no settlement proof.
+"crates/plurxd/src/copyrange/local_tests.rs" = 1
 "crates/plurxd/src/copyrange/meter.rs" = 5
 "crates/plurxd/src/copyrange/observed.rs" = 5
 "crates/plurxd/src/copyrange/production.rs" = 4
@@ -7559,6 +7565,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/process/rlimit.rs" = 2
 "crates/plurxd/src/cluster.rs" = 8
+# The same one-shot cleanup task launches no subprocess.
+"crates/plurxd/src/copyrange/local.rs" = 1
 "crates/plurxd/src/copyrange/production.rs" = 2
 "crates/plurxd/src/copyseg.rs" = 2
 "crates/plurxd/src/decode_facts.rs" = 1

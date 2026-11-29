@@ -918,6 +918,7 @@ impl TranscodeManager {
             (prepared.request().start_seconds * 1000.0).round().max(0.0) as i64,
             rolling_source_watermarks(1.0),
             seek_bootstrap,
+            crate::copyrange::ReadBankRule::Source,
         );
         let backing = Arc::new(SourceGrowingBacking {
             session_id,
