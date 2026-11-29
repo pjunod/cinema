@@ -14267,6 +14267,69 @@ async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(feature = "hiqlite-contract-tests")]
+const M7_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'dv_m7_*' AND sql IS NOT NULL ORDER BY name";
+
+#[cfg(feature = "hiqlite-contract-tests")]
+static PUBLISHED_M7_FIXTURE_SHAPE: std::sync::LazyLock<Vec<(String, String)>> =
+    std::sync::LazyLock::new(|| {
+        let directory = tempfile::tempdir().expect("M7 schema witness directory");
+        let path = directory.path().join("m7-schema.sqlite");
+        let store = plurx_core::store::SqliteStore::open(&path).expect("published M7 schema");
+        drop(store);
+        let connection = rusqlite::Connection::open(path).expect("M7 schema witness database");
+        let mut query = connection
+            .prepare(M7_FIXTURE_SHAPE_SQL)
+            .expect("M7 schema witness query");
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("M7 schema witness rows")
+            .collect::<Result<_, _>>()
+            .expect("complete M7 schema witness")
+    });
+
+#[cfg(feature = "hiqlite-contract-tests")]
+fn validated_empty_m7_rewind(shape: &[(String, String)], retained: i64) -> [&'static str; 5] {
+    assert_eq!(PUBLISHED_M7_FIXTURE_SHAPE.len(), 5, "published M7 objects");
+    assert!(
+        shape.len() == PUBLISHED_M7_FIXTURE_SHAPE.len()
+            && shape.iter().zip(PUBLISHED_M7_FIXTURE_SHAPE.iter()).all(
+                |((name, sql), (expected_name, expected_sql))| {
+                    name == expected_name
+                        && sql.split_whitespace().eq(expected_sql.split_whitespace())
+                }
+            ),
+        "exact published M7 shape required before fixture rewind"
+    );
+    assert_eq!(retained, 0, "fixture rewind must preserve all M7 records");
+    // Both triggers depend on the title demand and queue tables that the
+    // historical rewind removes next.
+    [
+        "DROP TRIGGER dv_m7_title_outcomes_v1_publish",
+        "DROP TRIGGER dv_m7_title_outcomes_v1_retire",
+        "DROP TABLE dv_m7_rate_supersessions_v1",
+        "DROP TABLE dv_m7_title_outcomes_v1",
+        "DROP TABLE dv_m7_candidate_attempts_v1",
+    ]
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+#[test]
+fn m7_fixture_rewind_rejects_partial_changed_and_populated_schema() {
+    let complete = PUBLISHED_M7_FIXTURE_SHAPE.as_slice();
+    let partial = &complete[..complete.len() - 1];
+    assert!(std::panic::catch_unwind(|| validated_empty_m7_rewind(partial, 0)).is_err());
+
+    let mut changed = complete.to_vec();
+    let (_, trigger_sql) = changed
+        .iter_mut()
+        .find(|(name, _)| name == "dv_m7_title_outcomes_v1_publish")
+        .expect("published M7 trigger");
+    *trigger_sql = trigger_sql.replace("AFTER INSERT", "BEFORE INSERT");
+    assert!(std::panic::catch_unwind(|| validated_empty_m7_rewind(&changed, 0)).is_err());
+    assert!(std::panic::catch_unwind(|| validated_empty_m7_rewind(complete, 1)).is_err());
+}
+
 /// Plan removal of an exact, empty replicated fixture extension before an
 /// older migration reconstructs its dependencies.
 /// A historical queue fixture cannot retain half of the independent managed
@@ -14275,6 +14338,18 @@ async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_unactivated_contract_baseline(client).await;
+    let m7_shape = extension_shape(client, M7_FIXTURE_SHAPE_SQL).await;
+    let m7_counts: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT (SELECT count(*) FROM dv_m7_candidate_attempts_v1)
+                  + (SELECT count(*) FROM dv_m7_title_outcomes_v1)
+                  + (SELECT count(*) FROM dv_m7_rate_supersessions_v1) AS value",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("complete replicated M7 data inventory");
+    assert_eq!(m7_counts.len(), 1);
+    let m7_drops = validated_empty_m7_rewind(&m7_shape, m7_counts[0].value);
     // These independently recognized current extensions must be validated
     // before the queue teardown. Their drops join the one transaction below.
     let coordination_drops = replicated_coordination_drops(client).await;
@@ -14451,8 +14526,10 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_eq!(jobs.len(), 1);
     let translation_drops =
         queue_fixture::validated_empty_translation_rewind(&shape, &counts, jobs[0].value);
-    let mut statements: Vec<_> = scan_request_drops
+    let mut statements: Vec<_> = m7_drops
         .into_iter()
+        .map(str::to_owned)
+        .chain(scan_request_drops)
         .chain(coordination_drops)
         .chain(source_drops)
         .chain(tail_drops)
