@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   preflight:
-    if: github.server_url != 'https://github.com' && github.repository == 'noirr/plurx' && github.ref == 'refs/heads/codex/protected-hdr-python-proof-run' && !inputs.compile_only
+    if: github.server_url != 'https://github.com' && (github.repository == 'noirr/plurx' && github.ref == 'refs/heads/codex/protected-hdr-python-proof-run' && !inputs.compile_only)
     name: Python unit receipts
     concurrency:
       group: python-unit-${{ github.repository }}-${{ github.ref }}
