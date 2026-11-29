@@ -33,6 +33,7 @@ pub mod manifest;
 mod pipeline;
 pub mod progress;
 mod recipe;
+pub mod rolling_hdr10plus;
 pub mod split_master;
 mod vod;
 mod vod_copy_layout;
@@ -1729,6 +1730,28 @@ pub fn hls_args(plan: &ResolvedTranscode, execution: &TranscodeExecution) -> Vec
 /// while their baseline-only helper keeps freezing the pre-M2 token vectors.
 pub fn hls_args_for_plan(plan: &ResolvedTranscode, execution: &TranscodeExecution) -> Vec<String> {
     rolling_args_for_plan(plan, execution, RollingMuxer::Hls)
+}
+
+/// The rolling fMP4 re-encode recipe for a fixture title, without a resolved
+/// plan: the same builder, the same timestamps and muxer flags.
+#[cfg(any(test, feature = "fixtures"))]
+pub fn fixture_rolling_fmp4_args(
+    source: &MediaFile,
+    encoder: Encoder,
+    options: &TranscodeOptions,
+) -> Vec<String> {
+    hls_args_inner(
+        Some(source),
+        &source.path.to_string_lossy(),
+        encoder,
+        options,
+        Pacing::unpaced(),
+        "unused",
+        Some(false),
+        None,
+        DiagnosticLogging::Legacy,
+        RollingMuxer::FragmentedMp4,
+    )
 }
 
 /// Preserve the admitted movie graph and keyframe cadence while sending whole

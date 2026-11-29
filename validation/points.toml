@@ -1193,6 +1193,8 @@ paths = [
   "crates/plurx-core/src/fmp4/hdr10plus_tests.rs",
   "crates/plurx-core/src/hdr10plus_gen.rs",
   "crates/plurx-core/src/hdr10plus_gen_tests.rs",
+  "crates/plurx-core/src/transcode/rolling_hdr10plus.rs",
+  "crates/plurx-core/src/transcode/rolling_hdr10plus_tests.rs",
   "crates/plurxd/src/hdr10plus_generation.rs",
   "crates/plurxd/src/hdr10plus_copy_serving.rs",
   "crates/plurxd/src/hdr10plus_rolling.rs",

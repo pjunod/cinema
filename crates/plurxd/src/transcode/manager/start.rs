@@ -1773,6 +1773,32 @@ impl TranscodeManager {
                 session.control.clone(),
             )
         };
+        // An HDR10+ title's own messages, carried into each re-encoded
+        // picture before segmenting (E-3EDECE2CA6 AC-8).
+        let (hdr10plus_writer, hdr10plus_report) = match rolling_split
+            .then(|| {
+                crate::hdr10plus_rolling::rolling_carriage(
+                    &file,
+                    &plan,
+                    probe_json.as_deref(),
+                    start_seconds,
+                    program,
+                    &self.runtime_cache,
+                )
+            })
+            .flatten()
+        {
+            Some(carriage) => {
+                let (report, carried) = crate::hdr10plus_rolling::report();
+                (
+                    Some(crate::hdr10plus_rolling::RollingHdr10Plus::Carried(
+                        crate::hdr10plus_rolling::RollingCarriedHdr10Plus::new(carriage, report),
+                    )),
+                    Some(carried),
+                )
+            }
+            None => (None, None),
+        };
         let started = if rolling_split {
             session
                 .spawn_and_install_prepublication_pipe_child(generation, |source_input| {
@@ -1833,7 +1859,7 @@ impl TranscodeManager {
                     grants,
                     #[cfg(target_os = "linux")]
                     None,
-                    None,
+                    hdr10plus_writer,
                 );
             }
             Ok(None) => {}
@@ -1899,9 +1925,21 @@ impl TranscodeManager {
             opts.pipeline.output_grade(),
             Some(opts.pipeline),
         );
+        // Claimed only once a published segment carries it.
+        let hdr10plus_carried = match hdr10plus_report {
+            Some(report) => {
+                crate::hdr10plus_rolling::carried_by(
+                    report,
+                    replacement_deadline
+                        .unwrap_or_else(|| tokio::time::Instant::now() + ROLLING_PUBLICATION_HARD),
+                )
+                .await
+            }
+            None => false,
+        };
 
         Ok(StartInfo {
-            hdr10plus_carried: false,
+            hdr10plus_carried,
             hdr10plus_generated: false,
             vod_copy_layout: None,
             rolling_hls_layout: rolling_hls_layout.clone(),
@@ -2228,8 +2266,10 @@ impl TranscodeManager {
             Some(generation) => {
                 let (report, carried) = crate::hdr10plus_rolling::report();
                 (
-                    Some(crate::hdr10plus_rolling::RollingGeneratedHdr10Plus::new(
-                        generation, report,
+                    Some(crate::hdr10plus_rolling::RollingHdr10Plus::Generated(
+                        crate::hdr10plus_rolling::RollingGeneratedHdr10Plus::new(
+                            generation, report,
+                        ),
                     )),
                     Some(carried),
                 )

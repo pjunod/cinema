@@ -630,7 +630,7 @@ pub(super) fn spawn_copy_reader_owner(
     video: plurx_core::transcode::CopyVideoOptions,
     grants: Option<crate::copyseg::WriteGrants>,
     #[cfg(target_os = "linux")] picture_clock: Option<crate::copyseg::CopyPicturePipe>,
-    hdr10plus: Option<crate::hdr10plus_rolling::RollingGeneratedHdr10Plus>,
+    hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
 ) {
     let reader_registration = session
         .native_split
