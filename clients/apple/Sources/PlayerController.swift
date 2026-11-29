@@ -7364,42 +7364,71 @@ final class PlayerController: ObservableObject {
         return false
     }
 
-    private func switchingDisplay(for failure: NSError?) -> AVDisplayManager? {
-        guard Self.isExternalDisplayFailure(failure),
+    struct DisplaySwitchState {
+        let manager: AnyObject
+        let switching: Bool
+        let supportsDolbyVision: Bool
+    }
+
+    #if DEBUG
+    var displaySwitchStateForTesting: (() -> DisplaySwitchState?)?
+    #endif
+
+    private func localDisplaySwitchState() -> DisplaySwitchState? {
+        guard !player.isExternalPlaybackActive, !pictureInPictureIsActive,
+              currentLocalVideoEvidence().bindingMatches else { return nil }
+        #if DEBUG
+        if let displaySwitchStateForTesting { return displaySwitchStateForTesting() }
+        #endif
+        guard UIApplication.shared.applicationState == .active,
+              let manager = PlaybackDisplayCriteria.activeManager() else { return nil }
+        return DisplaySwitchState(
+            manager: manager, switching: manager.isDisplayModeSwitchInProgress,
+            supportsDolbyVision: Caps.displayIsHDR && AVPlayer.availableHDRModes.contains(.dolbyVision)
+        )
+    }
+
+    private func switchingDisplay(for failure: NSError?, isCompatibilityFailure: Bool) -> AnyObject? {
+        guard !isCompatibilityFailure, Self.isExternalDisplayFailure(failure),
               started, wantsPlayback, isVOD, sessionId != nil, resumeAttempt == nil,
               !establishedHDRRetryAttempted,
               deliveredRange?.lowercased() == "dolby_vision",
               decisionCaps?.display.dolbyVision == true,
               surface.attached == openGeneration,
-              !player.isExternalPlaybackActive, !pictureInPictureIsActive,
-              UIApplication.shared.applicationState == .active,
-              currentLocalVideoEvidence().bindingMatches,
-              let manager = PlaybackDisplayCriteria.activeManager(),
-              manager.isDisplayModeSwitchInProgress else { return nil }
-        return manager
+              let display = localDisplaySwitchState(), display.switching else { return nil }
+        return display.manager
     }
 
     /// An external display can temporarily lose its modes during Match Content.
     /// Use the existing unchanged HDR retry only after the same output is ready.
     private func recoverDolbyVisionAfterDisplaySwitch(
-        manager: AVDisplayManager, item: AVPlayerItem, attempt: Attempt, session: String,
+        manager: AnyObject, item: AVPlayerItem, attempt: Attempt, session: String,
         deadline: ContinuousClock.Instant, position: Int
     ) async -> Bool {
         noteSurfaceLogOnly("display_match_switch")
         while ContinuousClock.now < deadline {
             guard !Task.isCancelled, attemptStillCurrent(attempt, fence: .itemFailureLadder),
                   player.currentItem === item, sessionId == session, !isChangingStream else { return true }
-            guard UIApplication.shared.applicationState == .active,
-                  PlaybackDisplayCriteria.activeManager() === manager,
-                  wantsPlayback, resumeAttempt == nil,
+            guard wantsPlayback, resumeAttempt == nil,
                   !establishedHDRRetryAttempted,
+                  let display = localDisplaySwitchState(), display.manager === manager,
                   !unchangedRetryRuledOut(isTransportFailure: false) else { return false }
-            if !manager.isDisplayModeSwitchInProgress, Caps.displayIsHDR,
-               AVPlayer.availableHDRModes.contains(.dolbyVision) {
-                establishedHDRRetryAttempted = true
-                noteSurfaceLogOnly("display_match_retry")
-                await reopen(at: position, intent: .sameDeliveryRepair)
-                return true
+            if !display.switching, display.supportsDolbyVision {
+                // Attaching the replacement retires the failed item's observer
+                // and cancels its task. The replacement owns its own seek.
+                return await Task { @MainActor in
+                    guard !Task.isCancelled, attemptStillCurrent(attempt, fence: .itemFailureLadder),
+                          player.currentItem === item, sessionId == session, !isChangingStream else { return true }
+                    guard ContinuousClock.now < deadline, wantsPlayback, resumeAttempt == nil,
+                          !establishedHDRRetryAttempted,
+                          let current = localDisplaySwitchState(), current.manager === manager,
+                          !current.switching, current.supportsDolbyVision,
+                          !unchangedRetryRuledOut(isTransportFailure: false) else { return false }
+                    establishedHDRRetryAttempted = true
+                    noteSurfaceLogOnly("display_match_retry")
+                    await reopen(at: position, intent: .sameDeliveryRepair)
+                    return true
+                }.value
             }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return true }
         }
@@ -7428,10 +7457,16 @@ final class PlayerController: ObservableObject {
             } ?? [],
             failedURI: Self.failedResourceURI(item: item, error: fatalError ?? itemError)
         )
+        let isCompatibilityFailure = Self.isCompatibilityPlaybackFailure(
+            error: detail?.error,
+            eventDomain: detail?.eventDomain,
+            eventStatus: detail?.eventStatus,
+            eventComment: detail?.eventComment
+        )
         #if os(tvOS)
         let failureOwner = ObjectIdentifier(item)
         guard displaySwitchFailureOwner != failureOwner else { return }
-        let displayManager = switchingDisplay(for: detail?.error)
+        let displayManager = switchingDisplay(for: detail?.error, isCompatibilityFailure: isCompatibilityFailure)
         let displaySession = sessionId
         let displayDeadline = displayManager.map { _ in ContinuousClock.now + .seconds(3) }
         if displayManager != nil { displaySwitchFailureOwner = failureOwner }
@@ -7442,12 +7477,6 @@ final class PlayerController: ObservableObject {
         }
         #endif
         lastItemFailureDetail = detail.map { (item, $0) }
-        let isCompatibilityFailure = Self.isCompatibilityPlaybackFailure(
-            error: detail?.error,
-            eventDomain: detail?.eventDomain,
-            eventStatus: detail?.eventStatus,
-            eventComment: detail?.eventComment
-        )
         let decoderAttempt = snapshotAttempt()
         let autoDecodeRecovery = isCompatibilityFailure ? await noteAutoDecodeFailure() : false
         guard player.currentItem === item,
