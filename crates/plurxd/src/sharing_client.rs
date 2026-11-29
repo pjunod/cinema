@@ -131,6 +131,14 @@ pub(crate) const START_BUDGET_FEATURE: &str = "start_budget_v1";
 /// only to a Source that advertises it, and otherwise keeps the end pending
 /// until the Source upgrades, so no grant is silently left behind.
 pub(crate) const GRANT_END_FEATURE: &str = "grant_end_v1";
+/// One catalogue page read: search, position, size and, only for a Source
+/// that advertises [`CATALOGUE_BROWSE_FEATURE`], the browse v2 order.
+pub(crate) struct PageQuery<'a> {
+    pub q: &'a str,
+    pub cursor: Option<&'a str>,
+    pub limit: usize,
+    pub browse: Option<plurx_core::sharing_catalogue::CatalogueSort>,
+}
 /// Every additive capability this Cinema advertises as a Source.
 /// A Source that advertises this answers browse v2 page reads (`browse=2`,
 /// optional `sort`) with a `total` and per-item `resolution`. A receiver
@@ -910,11 +918,14 @@ impl PeerConnection {
         credential: &Secret,
         library: &SourceId,
         parent: Option<&SourceId>,
-        q: &str,
-        cursor: Option<&str>,
-        limit: usize,
-        browse: Option<plurx_core::sharing_catalogue::CatalogueSort>,
+        page: PageQuery<'_>,
     ) -> Result<CataloguePeerPage, PeerError> {
+        let PageQuery {
+            q,
+            cursor,
+            limit,
+            browse,
+        } = page;
         if q.len() > 512
             || q.chars().any(char::is_control)
             || cursor.is_some_and(|s| s.len() > MAX_CURSOR_BYTES)
@@ -1467,10 +1478,12 @@ mod tests {
                 &credential,
                 &SourceId::parse("12").expect("synthetic catalogue fixture"),
                 None,
-                "A &雪/?",
-                Some("x+=/"),
-                60,
-                None,
+                PageQuery {
+                    q: "A &雪/?",
+                    cursor: Some("x+=/"),
+                    limit: 60,
+                    browse: None,
+                },
             )
             .await
             .expect("synthetic catalogue fixture");
@@ -1499,10 +1512,12 @@ mod tests {
                         &credential,
                         &SourceId::parse("12").expect("ID"),
                         None,
-                        "",
-                        None,
-                        60,
-                        Some(sort),
+                        PageQuery {
+                            q: "",
+                            cursor: None,
+                            limit: 60,
+                            browse: Some(sort),
+                        },
                     )
                     .await
                     .expect("browse v2 page");

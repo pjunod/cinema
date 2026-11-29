@@ -2687,12 +2687,15 @@ impl SharingManager {
                         &credentials.credential,
                         &library,
                         parent.as_ref(),
-                        &q,
-                        cursor.as_deref(),
-                        limit,
-                        (parent.is_none()
-                            && identity.supports(crate::sharing_client::CATALOGUE_BROWSE_FEATURE))
-                        .then_some(sort),
+                        crate::sharing_client::PageQuery {
+                            q: &q,
+                            cursor: cursor.as_deref(),
+                            limit,
+                            browse: (parent.is_none()
+                                && identity
+                                    .supports(crate::sharing_client::CATALOGUE_BROWSE_FEATURE))
+                            .then_some(sort),
+                        },
                     )
                     .await?,
                 ),
