@@ -2767,7 +2767,7 @@ fn a_dvb_subtitle_burn_composites_its_bitmaps_on_an_sdr_delivery() {
     );
 
     let mut source = file(None);
-    source.path = fixture.to_string_lossy().into_owned();
+    source.path = fixture.clone();
     source.container = Some("mpegts".into());
     source.video_codec = Some("mpeg2video".into());
     source.video_profile = None;
