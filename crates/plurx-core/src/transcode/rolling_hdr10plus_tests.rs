@@ -43,61 +43,12 @@ fn source_frames() -> (Hdr10PlusFrames, Vec<(i64, Vec<u8>)>, u32) {
     (timeline.freeze(), pictures, timescale)
 }
 
-/// The production rolling re-encode recipe, re-encoding the fixture to HEVC
-/// from `start_seconds`, with an `fps` filter put in front when given.
 fn rolling_reencode(start_seconds: f64, fps: Option<(u32, u32)>) -> Vec<u8> {
-    let mut file = testfixtures::hevc_media_file(testfixtures::hdr10plus_source());
-    file.audio_streams.clear();
-    file.container = Some("mp4".into());
-    file.hdr = Some("hdr10".into());
-    file.hdr_format = Some("HDR10+".into());
-    let options = super::super::TranscodeOptions {
-        output_codec: Some(super::super::encoder::VideoCodec::Hevc),
-        target_height: 360,
-        start_seconds,
-        pipeline: super::super::Pipeline::Hdr10Passthrough,
-        ..Default::default()
-    };
-    let mut args = super::super::hls_args_inner(
-        Some(&file),
-        &file.path.to_string_lossy(),
-        super::super::Encoder::Software,
-        &options,
-        super::super::Pacing::unpaced(),
-        "unused",
-        Some(false),
-        None,
-        super::super::DiagnosticLogging::Legacy,
-        super::super::RollingMuxer::FragmentedMp4,
-    );
-    if let Some((num, den)) = fps {
-        let graph = args
-            .iter()
-            .position(|arg| arg == "-vf")
-            .map(|at| at + 1)
-            .expect("a video graph");
-        args[graph] = format!("fps={num}/{den},{}", args[graph]);
-    }
-    testfixtures::run(std::process::Command::new(testfixtures::ffmpeg()).args(&args))
+    testfixtures::rolling_hdr10plus_reencode(start_seconds, fps)
 }
 
 fn format_start_seconds() -> f64 {
-    let probe = testfixtures::run(
-        std::process::Command::new(testfixtures::ffprobe())
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=start_time",
-                "-of",
-                "csv=p=0",
-            ])
-            .arg(testfixtures::hdr10plus_source()),
-    );
-    String::from_utf8_lossy(&probe)
-        .trim()
-        .parse()
-        .unwrap_or(0.0)
+    testfixtures::format_start_seconds(&testfixtures::hdr10plus_source())
 }
 
 /// The output's pictures: their presentation times, in presentation order,

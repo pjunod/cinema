@@ -74,12 +74,29 @@ Design decision: plurx writes the metadata itself after the encoder (ask
   carries the payload of the picture FFmpeg's filter chose, as FFprobe
   decodes it.
 
-Not covered yet:
+**Rolling fMP4 re-encodes** (split and takeover sessions with a layout)
+carry it too (`hdr10plus_rolling::RollingCarriedHdr10Plus`):
+- The re-encode seeks with an input `-ss` and copies no timestamps, so
+  FFmpeg subtracts the file's start time and the seek from every timestamp,
+  and the MP4 muxer makes the output constant-rate on the stream's frame
+  rate (or the `fps` filter's).
+- `RollingReencodeClock` undoes that shift. It measures what the muxer adds
+  (the B-frame shift of an MP4 without an edit list) on the first fragment
+  rather than assuming it, and gives each output picture the message of the
+  source picture the rate grid shows there. A picture off the grid stops it
+  for good, and the stream goes on as plain HDR10.
+- The source is read ahead in 30 s spans on its raw timeline. The start
+  waits for the first published segment and claims carriage only then.
+- Evidence: real re-encodes of the tagged fixture, after a keyframe seek
+  and a mid-GOP seek, map every output picture to the source picture it
+  shows, through real source reads. A 29.97 fps re-encode stays on its grid.
+
+Not carried, and why:
 
 | Route | Today | Why |
 |---|---|---|
-| Rolling split (fMP4, takeover sessions) | Not carried | Its muxer rebases each generation to zero, so the source origin must be observed, not assumed. |
-| Rolling MPEG-TS lanes, retries, pre-transcode cache parts | Not carried | plurx never parses the TS it serves. |
+| Rolling MPEG-TS lanes, retries, pre-transcode cache parts; FFmpeg's own HLS muxer | Not carried, by owner decision (2026-11-29, ask A-876DA2BD) | plurx never parses the TS or the legacy muxer's output it serves. |
+| Live TV | Not carried, by owner decision | Broadcast transport streams, with no title scan. |
 | Tone-mapped, SDR or Dolby Vision processed output | Not carried, by design | The metadata describes the source picture, not the changed one. |
 
 ## Built: capability and Playback info (task 3)

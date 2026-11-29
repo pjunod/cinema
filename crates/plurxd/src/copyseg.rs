@@ -3038,7 +3038,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     retained: Option<std::sync::Arc<crate::vodserve::retained::RollingCollection>>,
     split_inventory: Option<std::sync::Arc<NativeSplitInventory>>,
     #[cfg(target_os = "linux")] mut picture_clock: Option<CopyPicturePipe>,
-    mut hdr10plus: Option<crate::hdr10plus_rolling::RollingGeneratedHdr10Plus>,
+    mut hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
     epoch: Option<&crate::transcode::SessionTakeoverStart>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
@@ -3389,7 +3389,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
                             hdr10plus_init = pending_init.as_ref().map(|(init, _)| init.clone());
                         }
                         match hdr10plus_init.as_ref() {
-                            Some(init) => writer.write(&mut fragment, init),
+                            Some(init) => writer.write(&mut fragment, init).await,
                             None => writer.stop("hdr10plus_no_init"),
                         }
                     }
@@ -3621,7 +3621,7 @@ async fn finish(
     out: &mut SessionDir,
     session_id: &str,
     complete: bool,
-    mut hdr10plus: Option<&mut crate::hdr10plus_rolling::RollingGeneratedHdr10Plus>,
+    mut hdr10plus: Option<&mut crate::hdr10plus_rolling::RollingHdr10Plus>,
 ) -> Outcome {
     let Some(mut seg) = segmenter else {
         return Outcome::ReaderFailed {

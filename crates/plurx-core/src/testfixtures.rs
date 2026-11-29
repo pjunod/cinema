@@ -909,3 +909,50 @@ pub fn hevc_media_file(path: PathBuf) -> crate::domain::MediaFile {
         dolby_vision: crate::domain::DolbyVisionFacts::default(),
     }
 }
+
+/// The HDR10+ fixture re-encoded to HEVC on the HDR10 passthrough grade by
+/// the production rolling fMP4 recipe from `start_seconds`, with an `fps`
+/// filter put in front of its video graph when `fps` is given.
+pub fn rolling_hdr10plus_reencode(start_seconds: f64, fps: Option<(u32, u32)>) -> Vec<u8> {
+    use crate::transcode::{Encoder, Pipeline, TranscodeOptions, VideoCodec};
+    let mut file = hevc_media_file(hdr10plus_source());
+    file.audio_streams.clear();
+    file.container = Some("mp4".into());
+    file.hdr = Some("hdr10".into());
+    file.hdr_format = Some("HDR10+".into());
+    let options = TranscodeOptions {
+        output_codec: Some(VideoCodec::Hevc),
+        target_height: 360,
+        start_seconds,
+        pipeline: Pipeline::Hdr10Passthrough,
+        ..Default::default()
+    };
+    let mut args = crate::transcode::fixture_rolling_fmp4_args(&file, Encoder::Software, &options);
+    if let Some((num, den)) = fps {
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-vf")
+            .map(|at| at + 1)
+            .expect("a video graph");
+        args[graph] = format!("fps={num}/{den},{}", args[graph]);
+    }
+    run(Command::new(ffmpeg()).args(&args))
+}
+
+/// The format start time FFprobe reports for `path`, in seconds.
+pub fn format_start_seconds(path: &Path) -> f64 {
+    let probe = run(Command::new(ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=start_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path));
+    String::from_utf8_lossy(&probe)
+        .trim()
+        .parse()
+        .unwrap_or(0.0)
+}
