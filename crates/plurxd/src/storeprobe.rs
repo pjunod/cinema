@@ -1087,7 +1087,7 @@ mod tests {
     fn a_root_that_cannot_take_a_temporary_file_says_why() {
         let dir = crate::test_tempdir().expect("tempdir");
         let missing = dir.path().join("gone");
-        let err = TempFixture::write(&[missing.clone()], SMALL_FIXTURE)
+        let err = TempFixture::write(std::slice::from_ref(&missing), SMALL_FIXTURE)
             .err()
             .expect("cannot write into a directory that does not exist");
         assert!(err.contains("could not be written"), "{err}");
