@@ -3001,8 +3001,12 @@ impl HiqliteAuthStore {
                     )
                     .await?;
             }
-            self.import_table(&source, schema_version, table.capacity_provenance(&metadata))
-                .await?;
+            self.import_table(
+                &source,
+                schema_version,
+                table.capacity_provenance(&metadata),
+            )
+            .await?;
             if table.name == "settings" {
                 self.client()
                     .execute(
