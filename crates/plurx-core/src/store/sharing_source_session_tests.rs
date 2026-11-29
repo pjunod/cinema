@@ -4196,3 +4196,55 @@ async fn sharing_source_claim_admits_a_heartbeat_committed_after_its_clock_sampl
         SourceClaimOutcome::Unavailable
     ));
 }
+
+/// An ingress names a refused Start's stage across the forward only to an
+/// owner whose *current* heartbeat advertises it: a row left by an earlier
+/// heartbeat (a node since rolled back to an older build, which refreshes its
+/// node row but not this capability) is not current, and no row is not capable.
+#[tokio::test]
+async fn the_start_refusal_stage_capability_is_current_only_at_the_nodes_last_heartbeat() {
+    use crate::store::sharing_source_sessions::SOURCE_START_REFUSAL_STAGE_CAPABILITY as STAGE;
+    let store = SqliteStore::open_in_memory().expect("actual Store");
+    setup(&store).await;
+    // `setup` registers the current member `voter` without this capability.
+    assert!(!store
+        .source_start_refusal_stage_capable("voter")
+        .await
+        .expect("read"));
+    assert!(!store
+        .source_start_refusal_stage_capable("absent")
+        .await
+        .expect("read"));
+    let seen = store
+        .sharing_read(
+            "SELECT json_quote(last_seen_at) AS payload FROM cluster_nodes WHERE node_id='voter'",
+            vec![],
+        )
+        .await
+        .expect("voter heartbeat")
+        .first()
+        .and_then(|value| value.parse::<i64>().ok())
+        .expect("voter last_seen_at");
+    store
+        .sharing_txn(vec![(
+            "INSERT INTO cluster_node_capabilities VALUES('voter',$1,$2)".into(),
+            vec![STAGE.to_owned().into(), (seen - 1).into()],
+        )])
+        .await
+        .expect("stale capability");
+    assert!(!store
+        .source_start_refusal_stage_capable("voter")
+        .await
+        .expect("read"));
+    store
+        .sharing_txn(vec![(
+            "UPDATE cluster_node_capabilities SET last_seen_at=$2 WHERE node_id='voter' AND capability=$1".into(),
+            vec![STAGE.to_owned().into(), seen.into()],
+        )])
+        .await
+        .expect("current capability");
+    assert!(store
+        .source_start_refusal_stage_capable("voter")
+        .await
+        .expect("read"));
+}
