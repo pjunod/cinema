@@ -2601,6 +2601,12 @@ struct LocationReply {
     available: bool,
     size: Option<i64>,
     mtime: Option<i64>,
+    /// Present exactly when `available`. Absent from an older peer, which is
+    /// then ranked as reading over the network; an older ingress refuses the
+    /// field and so asks this node nothing, the safe direction while a
+    /// cluster rolls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filesystem: Option<super::SourceFilesystem>,
 }
 impl LocationReply {
     fn exact(&self, node: &str, reference: &SourcePlaybackTarget) -> bool {
@@ -2608,9 +2614,9 @@ impl LocationReply {
             && &self.reference == reference
             && self.registry_boot_id.get_version_num() == 4
             && self.registry_boot_id.get_variant() == uuid::Variant::RFC4122
-            && match (self.available, self.size, self.mtime) {
-                (true, Some(size), Some(mtime)) => size >= 0 && mtime >= 0,
-                (false, None, None) => true,
+            && match (self.available, self.size, self.mtime, self.filesystem) {
+                (true, Some(size), Some(mtime), _) => size >= 0 && mtime >= 0,
+                (false, None, None, None) => true,
                 _ => false,
             }
     }
@@ -2635,7 +2641,7 @@ pub(super) async fn collect_fresh_location(
     reference: &SourcePlaybackTarget,
     request_id: Uuid,
     deadline: Instant,
-) -> Result<Option<(String, Uuid)>, ApiError> {
+) -> Result<Option<super::OwnerCandidate>, ApiError> {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(9));
     let peers = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
@@ -2702,8 +2708,13 @@ pub(super) async fn collect_fresh_location(
                 reply.exact(&peer.node_id, reference),
                 reply.available
             );
-            (reply.exact(&peer.node_id, reference) && reply.available)
-                .then_some((reply.node_id, reply.registry_boot_id))
+            (reply.exact(&peer.node_id, reference) && reply.available).then(|| {
+                super::OwnerCandidate {
+                    node_id: reply.node_id,
+                    registry_boot_id: reply.registry_boot_id,
+                    filesystem: reply.filesystem.unwrap_or(super::SourceFilesystem::Network),
+                }
+            })
         });
     }
     let mut available = Vec::new();
@@ -2712,8 +2723,8 @@ pub(super) async fn collect_fresh_location(
             available.push(location);
         }
     }
-    available.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(available.into_iter().next())
+    // The same ranking the ingress applies to this result and its own node.
+    Ok(super::preferred_owner(available))
 }
 
 pub(crate) async fn locate(
@@ -2769,10 +2780,14 @@ async fn locate_received(
     )
     .await
     .map_err(|_| unavailable())??;
-    let (available, size, mtime) = match observation {
-        Some((size, mtime)) if size >= 0 && mtime >= 0 => (true, Some(size), Some(mtime)),
+    let (available, size, mtime, filesystem) = match observation {
+        Some(super::LocatedSource {
+            size,
+            mtime,
+            filesystem,
+        }) if size >= 0 && mtime >= 0 => (true, Some(size), Some(mtime), Some(filesystem)),
         Some(_) => return Err(unavailable()),
-        None => (false, None, None),
+        None => (false, None, None, None),
     };
     let reply = LocationReply {
         node_id: state.node_id.clone(),
@@ -2781,6 +2796,7 @@ async fn locate_received(
         available,
         size,
         mtime,
+        filesystem,
     };
     let body = serde_json::to_vec(&reply).map_err(|_| unavailable())?;
     if body.len() > 8192 {
@@ -2804,8 +2820,23 @@ mod locality_tests {
             available: true,
             size: Some(100),
             mtime: Some(1000),
+            filesystem: Some(super::super::SourceFilesystem::Local),
         };
         assert!(reply.exact(&authority.candidate_node_id, &authority.reference));
+        // An older peer sends no class; the collector ranks it as network.
+        reply.filesystem = None;
+        assert!(reply.exact(&authority.candidate_node_id, &authority.reference));
+        // An absent file has no filesystem to report.
+        let absent = LocationReply {
+            available: false,
+            size: None,
+            mtime: None,
+            filesystem: Some(super::super::SourceFilesystem::Local),
+            node_id: reply.node_id.clone(),
+            registry_boot_id: reply.registry_boot_id,
+            reference: reply.reference.clone(),
+        };
+        assert!(!absent.exact(&authority.candidate_node_id, &authority.reference));
         reply.size = None;
         assert!(!reply.exact(&authority.candidate_node_id, &authority.reference));
         reply.size = Some(-1);
