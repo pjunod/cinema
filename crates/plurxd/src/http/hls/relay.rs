@@ -7,10 +7,7 @@ pub(super) async fn relay_if_remote(
     headers: RelayHeaders,
     request_deadline: Instant,
 ) -> Result<Option<Response>, ApiError> {
-    let media_resource = !matches!(
-        resource,
-        RelayResource::Delete | RelayResource::PassivePresence { .. }
-    );
+    let media_resource = resource.is_read();
     let resolution = if media_resource {
         state
             .media_sessions
@@ -226,10 +223,11 @@ pub(super) fn relay_status_requires_reclassification(status: StatusCode) -> bool
 
 /// Execute an authenticated relay on the owning worker without performing a
 /// second route lookup that could proxy back to the ingress node.
-pub(crate) async fn relay_local(state: &AppState, request: RelayRequest) -> Response {
-    let Some(request_deadline) = inherited_resource_deadline(&request) else {
-        return response_publication_timeout().into_response();
-    };
+pub(crate) async fn relay_local(
+    state: &AppState,
+    request: RelayRequest,
+    request_deadline: Instant,
+) -> Response {
     let (playlist_deadline, _) = playlist_request_deadlines_before(state, request_deadline);
     // Keep each resource future on the heap. Their combined dispatch frame
     // otherwise overflows a normal Tokio worker stack on a relayed request,
@@ -396,7 +394,7 @@ mod tests {
         // Infer the actual future types without constructing state or polling
         // the handlers; nested async additions still count in their footprint.
         fn dispatch_size<F: std::future::Future>(
-            _: impl FnOnce(&'static AppState, RelayRequest) -> F,
+            _: impl FnOnce(&'static AppState, RelayRequest, Instant) -> F,
         ) -> usize {
             std::mem::size_of::<F>()
         }

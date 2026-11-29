@@ -1,6 +1,6 @@
 //! Exact-auth worker endpoints for cluster-owned HLS sessions.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -910,37 +910,45 @@ pub(crate) async fn relay(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(mut request) = serde_json::from_slice::<RelayRequest>(&body)
+    let Some(request) = serde_json::from_slice::<RelayRequest>(&body)
         .ok()
         .filter(RelayRequest::is_valid)
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let authorization = if matches!(
-        &request.resource,
-        RelayResource::Delete | RelayResource::PassivePresence { .. }
-    ) {
-        authorize(&state, &headers, RELAY_PATH, &body).await
-    } else {
+    let authorization = if request.resource.is_read() {
         authorize_read(&state, &headers, RELAY_PATH, &body).await
+    } else {
+        authorize(&state, &headers, RELAY_PATH, &body).await
     };
     if let Err(status) = authorization {
         return status.into_response();
     }
+    relay_authorized(&state, request).await
+}
+
+async fn relay_authorized(state: &AppState, mut request: RelayRequest) -> Response {
     // There is no relay capability/version negotiation yet. A legacy sender
     // can supply Range without the newer If-Range proof, so the receiver must
     // independently downgrade every unversioned relay to a full response.
     // Exact authentication was checked against the original wire body above.
     request = sanitize_unversioned_relay(request);
-    let now = Instant::now();
+    let now = tokio::time::Instant::now().into_std();
     let Some(budget) = request.owner_budget_at(unix_ms()) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let request_deadline = now + budget;
-    let media_resource = !matches!(
-        &request.resource,
-        RelayResource::Status | RelayResource::Delete | RelayResource::PassivePresence { .. }
-    );
+    if request.resource.is_read() {
+        super::hls::fence::hold_for_outage_resolution(state, Some(request_deadline)).await;
+        if !state.cluster.authority().state().ready {
+            return super::hls::serving_fenced_error().into_response();
+        }
+        if tokio::time::Instant::now().into_std() >= request_deadline {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+    let media_resource =
+        request.resource.is_read() && !matches!(request.resource, RelayResource::Status);
     let resolution = if media_resource {
         state
             .media_sessions
@@ -986,7 +994,7 @@ pub(crate) async fn relay(
     {
         return status.into_response();
     }
-    super::hls::relay_local(&state, request).await
+    super::hls::relay_local(state, request, request_deadline).await
 }
 
 fn sanitize_unversioned_relay(mut request: RelayRequest) -> RelayRequest {
@@ -1771,6 +1779,51 @@ mod tests {
         assert_ne!(recovered_generation, first_generation);
         assert!(authority.is_current(recovered_generation));
         assert!(!authority.is_current(first_generation));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relayed_hls_read_waits_for_owner_recovery_before_resolving_the_route() {
+        let (_app, state) = super::super::tests::test_app_with_state();
+        let _owner = tokio::spawn(
+            std::sync::Arc::clone(&state.transcode)
+                .serving_fence_loop(state.cluster.test_fence().subscribe()),
+        );
+        state.transcode.outage_owner_started().await;
+        state.cluster.test_fence().validation_set_ready(false).await;
+
+        let request = || RelayRequest {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resource: RelayResource::Status,
+            deadline_unix_ms: unix_ms().saturating_add(4_000),
+            headers: Default::default(),
+        };
+        let recovery_delay = Duration::from_millis(200);
+        let started = tokio::time::Instant::now();
+        let recovery = tokio::spawn({
+            let state = state.clone();
+            async move {
+                tokio::time::sleep_until(started + recovery_delay).await;
+                state.cluster.test_fence().validation_set_ready(true).await;
+            }
+        });
+        // An absent session is decided after readiness returns. The exact
+        // owner gate must still run before any handler can publish content.
+        let response = relay_authorized(&state, request()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(started.elapsed(), recovery_delay);
+        recovery.await.expect("owner recovered");
+
+        state.cluster.test_fence().validation_set_ready(false).await;
+        let mut short_request = request();
+        let allowance = plurx_core::cluster::timing::media::RELAY_DEADLINE_CLOCK_SKEW_ALLOWANCE;
+        let wire_budget = allowance + Duration::from_millis(100);
+        short_request.deadline_unix_ms = unix_ms().saturating_add(wire_budget.as_millis() as i64);
+        let started = tokio::time::Instant::now();
+        let response = relay_authorized(&state, short_request).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let elapsed = started.elapsed();
+        assert!(!elapsed.is_zero() && elapsed <= Duration::from_millis(100));
+        assert_eq!(relay_error_body(response).await["code"], "serving_fenced");
     }
 
     #[tokio::test]

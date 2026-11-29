@@ -927,7 +927,8 @@
             headers: RelayHeaders::default(),
         };
         assert!(relay.is_valid());
-        let relayed = relay_local(&fixture.state, relay).await;
+        let deadline = Instant::now() + relay.owner_budget_at(unix_ms()).expect("relay budget");
+        let relayed = relay_local(&fixture.state, relay, deadline).await;
         assert_eq!(relayed.status(), StatusCode::OK);
         let relayed = axum::body::to_bytes(relayed.into_body(), 4_096)
             .await

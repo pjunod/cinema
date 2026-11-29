@@ -3839,10 +3839,12 @@ async fn negotiated_relay_uses_owner_local_acquisition_and_preserves_cached_mani
     let session="relay-acquisition-vod";
     install_vod_http_session(&fixture,dir.path(),session).await;
     let baseline=fixture.state.transcode.vod_playlist(session).await.expect("publication").result.expect("baseline");
-    let response=relay_local(&fixture.state,RelayRequest {
+    let request=RelayRequest {
         session_id:session.to_owned(),resource:RelayResource::Playlist { native:None,subtitle:None,acquisition_start_ms:Some(296_065) },
         deadline_unix_ms:resource_deadline_unix_ms(Instant::now()+Duration::from_secs(5)).expect("deadline"),headers:RelayHeaders::default(),
-    }).await;
+    };
+    let deadline=Instant::now()+request.owner_budget_at(unix_ms()).expect("relay budget");
+    let response=relay_local(&fixture.state,request,deadline).await;
     assert_eq!(response.status(),StatusCode::OK);
     let bytes=axum::body::to_bytes(response.into_body(),1_048_576).await.expect("body");
     let text=std::str::from_utf8(&bytes).expect("playlist");
