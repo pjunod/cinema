@@ -136,6 +136,10 @@ jobs:
               exit 1
             }
             commit=$(git rev-parse "refs/tags/$tag^{commit}")
+            if [ "$GITHUB_REF" = "refs/tags/$tag" ] && [ "$commit" != "$GITHUB_SHA" ]; then
+              echo "::error::release tag no longer resolves to the workflow commit"
+              exit 1
+            fi
             mode=release
             build_ref=$tag
           else
@@ -1062,8 +1066,16 @@ jobs:
           The optional \`plurx-desktop\` package adds the Linux tray/control window;
           install it beside the same version of \`plurxd\` on a local GUI host.
           \`plurx-update-v1.json\` and its raw Ed25519 \`.sig\` bind native update cohorts.
+          The macOS tar archive also supports in-app updates and command-line installation.
           \`SHA256SUMS\` lists the checksum of every file.
           NOTES
+          # Bind the published name to the same source authorized at resolution.
+          # The tag ruleset restricts changes to the owner and release mirror.
+          tagged_commit=$(git ls-remote "$REPO_URL" "refs/tags/$TAG^{}" | cut -f 1)
+          test "$tagged_commit" = "$COMMIT" || {
+            echo "::error::release tag no longer resolves to the signed source"
+            exit 1
+          }
           # Only the highest release tag is "latest", so back-filling an older
           # tag never displaces the current release.
           highest=$(git ls-remote --tags --refs "$REPO_URL" 'refs/tags/v*' \
