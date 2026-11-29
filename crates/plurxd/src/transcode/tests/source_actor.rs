@@ -1208,6 +1208,7 @@ async fn source_actual_copy_attachment(
         Arc::clone(master),
         state.sharing.accepted_drivers.boot_id(),
         ingress_fixture.permission().await,
+        authority.preparation_scope(),
     ));
     authority
         .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
@@ -1450,6 +1451,7 @@ async fn source_actual_actor(
             Arc::clone(&state.sharing.key),
             state.sharing.accepted_drivers.boot_id(),
             ingress_permission.clone(),
+            activation.preparation_scope(),
         );
         // Let the retained observation age out, as it does while a loaded
         // host probes and censuses the first range.
@@ -1494,6 +1496,7 @@ async fn source_actual_actor(
             Arc::clone(&state.sharing.key),
             state.sharing.accepted_drivers.boot_id(),
             ingress_permission.clone(),
+            activation.preparation_scope(),
         );
         assert!(gate.current_preparation(&assignment).await.is_ok());
         ingress_fixture.close().await;
