@@ -1,0 +1,66 @@
+name: Exact Linux NumPy control proof
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rgb16:
+    if: github.repository == 'noirr/plurx' && github.ref == 'refs/heads/codex/effort-python-pinned-numpy-proof'
+    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    timeout-minutes: 4
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: aa6b2e895e4e97ee7c0abb775b361552e175d2fe
+          persist-credentials: false
+      - name: Run the reviewed Linux RGB16 control
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = aa6b2e895e4e97ee7c0abb775b361552e175d2fe
+          test "$(git rev-parse 'HEAD^{tree}')" = 38d16288ff7ae0ae590467ff266c74689383cf6d
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_URL
+          timeout 150s python3 -B - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import unittest
+          from validation import python_unit_receipts as receipts
+          from validation import selected_python_dependencies as dependencies
+
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+          test_id = dependencies.CASE.split(":", 1)[1]
+          profile = dependencies.requirements_for_operations([test_id], commit)
+          runtime = dependencies.stage(profile, dependencies.offline_environment())
+          case = dependencies.IsolatedRgb16Case(runtime)
+          result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([case]))
+          receipts.require(result.testsRun == 1 and result.wasSuccessful() and not result.skipped
+                           and not result.expectedFailures, "Exact RGB16 proof failed")
+          dependencies.verify_staged(runtime)
+          receipts.atomic_json(Path("target/validation/rgb16-proof.json"), {
+              "commit": commit, "tree": tree, "test": dependencies.CASE, "outcome": "passed",
+              "profile": runtime["profile"], "python_sha256": runtime["python_sha256"],
+              "python_version": runtime["python_version"], "numpy_file": runtime["numpy_file"],
+          })
+          PY
+      - name: Keep the proof in this workflow run
+        if: success()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
+        with:
+          name: exact-rgb16-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/validation/python-dependency-profile.json
+            target/validation/rgb16-proof.json
+          if-no-files-found: ignore
+          retention-days: 7
