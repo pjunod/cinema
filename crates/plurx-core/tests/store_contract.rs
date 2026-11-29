@@ -597,6 +597,9 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_frame_dynamic_range",
     "files_with_plain_hdr10",
     "set_file_hdr10plus",
+    "hdr10plus_generation_candidates",
+    "put_hdr10plus_generation",
+    "hdr10plus_generation",
     "set_file_dolby_vision",
     "get_file_probe_json",
     "playback_planning_snapshot",
@@ -22821,7 +22824,14 @@ fn contract_inventory_matches_every_store_method() {
     // still being plain HDR10. Both are named in `MEDIA_METHODS` and covered on
     // both backends by `hdr10plus_candidates_and_writes_are_exactly_fenced`.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 639, "review the Store method count");
+    // 639 -> 642: generated HDR10+ for Dolby Vision titles (E-3EDECE2CA6
+    // AC-4): `hdr10plus_generation_candidates` pages DV titles with an HDR10
+    // base and no current scan, `put_hdr10plus_generation` records a scan
+    // fenced to the file identity, `hdr10plus_generation` reads the current
+    // one. Named in `MEDIA_METHODS`, covered on both backends by
+    // `generated_hdr10plus_rows_are_fenced_to_the_file_and_version`.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 642, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -46843,4 +46853,163 @@ pub(crate) fn current_managed_fixture_shape() -> Vec<(String, String)> {
     drop(plurx_core::store::SqliteStore::open(&path).expect("current managed fixture"));
     let connection = rusqlite::Connection::open(path).expect("current managed catalogue");
     queue_fixture::source_extensions_fixture::managed_fixture_rows(&connection)
+}
+
+#[tokio::test]
+async fn generated_hdr10plus_rows_are_fenced_to_the_file_and_version() {
+    use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+    use plurx_core::transcode::hdr10plus_scan::GeneratedShot;
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Generated HDR10+".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/generated".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "DV fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed =
+            |path: &'static str, profile: i64, compat: i64, format: &'static str, size: i64| {
+                let store = Arc::clone(&store);
+                async move {
+                    store
+                        .upsert_file(
+                            item,
+                            path,
+                            size,
+                            20,
+                            &ProbeResult {
+                                video_codec: Some("hevc".into()),
+                                hdr: Some("hdr10".into()),
+                                hdr_format: Some(format.into()),
+                                dolby_vision: plurx_core::domain::DolbyVisionFacts {
+                                    profile: Some(profile),
+                                    bl_compat_id: Some(compat),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+                }
+            };
+        let p81 = seed("/generated/p81.mkv", 8, 1, "Dolby Vision", 10).await;
+        seed("/generated/p5.mkv", 5, 0, "Dolby Vision", 10).await;
+        seed("/generated/plus.mkv", 8, 1, "HDR10+", 10).await;
+        let p7 = seed("/generated/p7.mkv", 7, 6, "Dolby Vision", 10).await;
+        const V: &str = "test-v1";
+        let ids = |rows: Vec<plurx_core::store::MissingVideoCodecTag>| {
+            rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
+        };
+        let candidates = store
+            .hdr10plus_generation_candidates(0, V, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: candidates: {error}"));
+        assert_eq!(
+            ids(candidates.clone()),
+            vec![p81, p7],
+            "{backend}: DV with an HDR10 base only"
+        );
+
+        let shots = vec![
+            GeneratedShot {
+                first_pts: 0,
+                end_pts: 1001,
+                payload: vec![0xB5, 1, 2],
+            },
+            GeneratedShot {
+                first_pts: 1001,
+                end_pts: 9009,
+                payload: vec![0xB5, 3],
+            },
+        ];
+        let first = &candidates[0];
+        let scan = Hdr10PlusGeneration::succeeded(
+            first.id,
+            first.size,
+            first.mtime,
+            V,
+            (1, 24_000),
+            shots,
+        );
+        let mut stale = scan.clone();
+        stale.mtime += 1;
+        assert!(
+            !store
+                .put_hdr10plus_generation(&stale, 5)
+                .await
+                .expect("stale put"),
+            "{backend}: fenced"
+        );
+        assert!(
+            store.put_hdr10plus_generation(&scan, 5).await.expect("put"),
+            "{backend}: written"
+        );
+        assert_eq!(
+            store.hdr10plus_generation(p81, V).await.expect("read"),
+            Some(scan.clone()),
+            "{backend}: round trip"
+        );
+        assert_eq!(
+            store
+                .hdr10plus_generation(p81, "other")
+                .await
+                .expect("read"),
+            None
+        );
+        assert_eq!(
+            ids(store
+                .hdr10plus_generation_candidates(0, V, 16)
+                .await
+                .expect("candidates")),
+            vec![p7],
+            "{backend}: a scanned title is not a candidate again"
+        );
+
+        let failed = Hdr10PlusGeneration::failed(p7, 10, 20, V, "decode failed");
+        assert!(store
+            .put_hdr10plus_generation(&failed, 6)
+            .await
+            .expect("put failure"));
+        assert_eq!(
+            store.hdr10plus_generation(p7, V).await.expect("read"),
+            None,
+            "{backend}: never served"
+        );
+        assert!(store
+            .hdr10plus_generation_candidates(0, V, 16)
+            .await
+            .expect("candidates")
+            .is_empty());
+
+        // A replaced file's scan is neither served nor counted as done.
+        seed("/generated/p81.mkv", 8, 1, "Dolby Vision", 11).await;
+        assert_eq!(
+            store.hdr10plus_generation(p81, V).await.expect("read"),
+            None,
+            "{backend}: stale file"
+        );
+        assert_eq!(
+            ids(store
+                .hdr10plus_generation_candidates(0, V, 16)
+                .await
+                .expect("candidates")),
+            vec![p81]
+        );
+    })
+    .await;
 }

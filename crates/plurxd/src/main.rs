@@ -48,6 +48,7 @@ mod dv_refit_serving;
 mod dv_segment;
 mod dv_tools;
 mod dvpipe;
+mod hdr10plus_generation;
 mod ffmpeg;
 mod ffmpeg_support;
 mod fontenv;

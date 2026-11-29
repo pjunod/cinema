@@ -18,6 +18,7 @@
 pub mod analysis_coordination;
 mod analysis_source_scope;
 mod copy_index_v3;
+pub mod hdr10plus_generated;
 pub mod playback_device_caps;
 pub use playback_device_caps::PlaybackDeviceCaps;
 pub mod playback_input_keys;
@@ -3930,6 +3931,29 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         candidate: &MissingVideoCodecTag,
     ) -> Result<bool, StoreError>;
+    /// Dolby Vision titles with an HDR10 base, not already HDR10+, that have
+    /// no generated-HDR10+ row for their current identity and `version`,
+    /// strictly after `after_id` in ascending id order. The identity
+    /// projection fences the write below.
+    async fn hdr10plus_generation_candidates(
+        &self,
+        after_id: i64,
+        version: &str,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError>;
+    /// Record a title scan, only while the file is still the identity it
+    /// scanned. Answers whether it was written.
+    async fn put_hdr10plus_generation(
+        &self,
+        generation: &hdr10plus_generated::Hdr10PlusGeneration,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// The file's current, successful scan at `version`.
+    async fn hdr10plus_generation(
+        &self,
+        file_id: i64,
+        version: &str,
+    ) -> Result<Option<hdr10plus_generated::Hdr10PlusGeneration>, StoreError>;
     /// Write one file's Dolby Vision columns, and the display label derived
     /// from them.
     ///

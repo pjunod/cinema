@@ -7596,6 +7596,10 @@ impl JobManager {
             let state = Arc::clone(self);
             tokio::spawn(async move { state.backfill_hdr10plus_frames().await });
         }
+        {
+            let state = Arc::clone(self);
+            tokio::spawn(async move { state.scan_hdr10plus_generation().await });
+        }
         Ok(())
     }
 
@@ -9013,6 +9017,115 @@ impl JobManager {
     /// first-frame read, once per leaf probe pipeline digest. The child
     /// appears on the Activity page as "catalogue HDR10+ re-probe of titles
     /// catalogued plain HDR10", with a stop beside it.
+    /// Scan one Dolby Vision title a tick into generated HDR10+ (E-3EDECE2CA6
+    /// AC-4): its RPUs cut the shots, its base-layer pictures give each
+    /// shot's ST 2094-40 statistics (`crate::hdr10plus_generation`). One
+    /// cluster lease (`catalogue:hdr10plus-generation`); the store's
+    /// candidate query skips every title already scanned for its current
+    /// identity and scan version, so no cursor or completion stamp is kept.
+    /// A failed scan is recorded with its reason and not retried until the
+    /// file or the scan version changes. The child appears on the Activity
+    /// page as an HDR10+ generation scan, at background priority.
+    async fn scan_hdr10plus_generation(self: Arc<Self>) {
+        use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+        use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION as VERSION;
+        let lease = match self
+            .acquire_job("catalogue:hdr10plus-generation".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "HDR10+ generation lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        let candidates = match self
+            .store
+            .hdr10plus_generation_candidates(0, VERSION, 16)
+            .await
+        {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                tracing::warn!(%error, "listing titles for HDR10+ generation");
+                let _ = lease.release().await;
+                return;
+            }
+        };
+        for candidate in candidates {
+            if lost.is_cancelled() {
+                break;
+            }
+            let path = PathBuf::from(&candidate.path);
+            match scan::file_stat(&path).await {
+                Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                // Changed or unreachable: the next library scan settles it.
+                _ => continue,
+            }
+            let Ok(Some(file)) = self.store.get_file(candidate.id).await else {
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let outcome = crate::hdr10plus_generation::scan_title(
+                std::path::Path::new(&crate::ffmpeg::ffmpeg_bin()),
+                &file,
+                &candidate.probe_json,
+                // The runtime cache only places GPU driver caches, which the
+                // scan's software decode never uses (and which are disabled).
+                &std::env::temp_dir(),
+                &lost,
+            )
+            .await;
+            if lost.is_cancelled() {
+                break;
+            }
+            let generation = match outcome {
+                Ok((time_base, shots)) => {
+                    tracing::info!(
+                        file_id = candidate.id,
+                        shots = shots.len(),
+                        seconds = started.elapsed().as_secs(),
+                        "HDR10+ generation: scanned"
+                    );
+                    Hdr10PlusGeneration::succeeded(
+                        candidate.id,
+                        candidate.size,
+                        candidate.mtime,
+                        VERSION,
+                        time_base,
+                        shots,
+                    )
+                }
+                Err(why) => {
+                    tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: scan failed");
+                    Hdr10PlusGeneration::failed(
+                        candidate.id,
+                        candidate.size,
+                        candidate.mtime,
+                        VERSION,
+                        &why,
+                    )
+                }
+            };
+            if let Err(error) = self
+                .store
+                .put_hdr10plus_generation(
+                    &generation,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |at| at.as_millis() as i64),
+                )
+                .await
+            {
+                tracing::warn!(%error, file_id = candidate.id, "recording an HDR10+ generation scan");
+            }
+            // One title a tick: a scan decodes the whole title.
+            break;
+        }
+        let _ = lease.release().await;
+    }
+
     async fn backfill_hdr10plus_frames(self: Arc<Self>) {
         let Some(digest) = plurx_core::scan::probe::pipeline_digest().await else {
             return;
