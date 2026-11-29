@@ -65,11 +65,66 @@ fn uri_after(playlist: &str, tag: &str) -> String {
     }
     playlist
         .lines()
-        .skip_while(|line| tag.is_empty() || !line.starts_with(tag))
+        .skip_while(|line| !tag.is_empty() && !line.starts_with(tag))
         .skip(usize::from(!tag.is_empty()))
         .find(|line| !line.starts_with('#') && !line.is_empty())
         .unwrap_or_else(|| panic!("a URI after {tag:?} in {playlist}"))
         .to_owned()
+}
+
+/// A caption segment fetched as a receiver relays it: a native caption the
+/// Source has not extracted yet is the typed 429 `sharing_resource_busy`, and
+/// a client asks again after its `Retry-After`, here at most ten times.
+async fn caption_segment(
+    address: std::net::SocketAddr,
+    operation: &str,
+    fixture: &RealSourceStartFixture,
+    base: &Value,
+    uri: &str,
+) -> String {
+    let mut request = base.clone();
+    request["resource"] = json!(base["resource"]
+        .as_str()
+        .expect("base resource")
+        .rsplit_once('/')
+        .map_or_else(|| uri.to_owned(), |(dir, _)| format!("{dir}/{uri}")));
+    let body = serde_json::to_vec(&request).expect("resource body");
+    let mut answers = Vec::new();
+    for _ in 0..10 {
+        let asked = std::time::Instant::now();
+        let response = actual_resource_request(
+            address,
+            true,
+            &format!("{operation}/resources"),
+            fixture.headers.clone(),
+            body.clone(),
+        )
+        .await;
+        let status = response.status();
+        let retry = response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("caption bytes");
+        answers.push(format!(
+            "{status} after {} ms: {}",
+            asked.elapsed().as_millis(),
+            String::from_utf8_lossy(&bytes)
+        ));
+        match (status, retry) {
+            (StatusCode::OK, _) => return String::from_utf8(bytes.to_vec()).expect("WebVTT"),
+            (StatusCode::TOO_MANY_REQUESTS, Some(seconds)) => {
+                tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+            }
+            _ => panic!("caption segment {}: {answers:#?}", request["resource"]),
+        }
+    }
+    panic!(
+        "caption segment {} still preparing: {answers:#?}",
+        request["resource"]
+    );
 }
 
 /// The fixture's caption runs 0.2 to 1.8 s of film. Resumed at 1.5 s the
@@ -85,6 +140,16 @@ async fn sharing_source_a_resumed_copys_captions_play_with_its_picture() {
     let mut fixture =
         real_source_start_fixture_with(SourceFixtureMode::RangeNativeCopy, None).await;
     fixture.keep_fixture_membership_stable().await;
+    // A caption window is extracted under a Source copy permit of its own,
+    // beside the one the running copy holds; the fixture's 4-thread pool fits
+    // one. This test is about where captions are shown, so its node has room
+    // for both.
+    fixture
+        .state
+        .store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "8")
+        .await
+        .expect("a pool with room for the copy and its caption window");
     let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
     recipe["session"]["start"] = json!(1.5);
     fixture.request = serde_json::to_vec(&recipe).expect("resumed recipe");
@@ -186,8 +251,14 @@ async fn sharing_source_a_resumed_copys_captions_play_with_its_picture() {
     )
     .await;
     let subtitles_text = text(subtitles_text);
-    let (_, vtt) = fetch(subtitles, uri_after(&subtitles_text, "")).await;
-    let vtt = text(vtt);
+    let vtt = caption_segment(
+        address,
+        &operation,
+        &fixture,
+        &subtitles,
+        &uri_after(&subtitles_text, ""),
+    )
+    .await;
     let shown = player_cues(&vtt, init_pts);
     let _ = stop.send(());
     let _ = server.await;
