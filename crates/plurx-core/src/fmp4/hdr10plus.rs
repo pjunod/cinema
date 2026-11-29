@@ -39,47 +39,84 @@ pub fn is_st2094_40(payload: &[u8]) -> bool {
 /// same bytes are one message.
 pub fn sample_st2094_40(sample: &[u8], length_size: u8) -> Result<Option<Vec<u8>>, Fmp4Error> {
     let width = usize::from(length_size);
-    let mut found: Option<Vec<u8>> = None;
-    let mut error = None;
+    let mut nals = Vec::new();
     visit_length_prefixed_hevc_nals(sample, length_size, |framed, kind| {
-        if error.is_some() || !matches!(kind, Some(PREFIX_SEI | SUFFIX_SEI)) {
-            return;
-        }
-        match sei_messages(&framed[width..]) {
-            Ok(messages) => {
-                for (kind, payload) in messages {
-                    if kind != T35_PAYLOAD_TYPE || !is_st2094_40(&payload) {
-                        continue;
-                    }
-                    match &found {
-                        Some(previous) if *previous != payload => {
-                            error = Some(Fmp4Error::Malformed(
-                                "one picture carries two different ST 2094-40 messages".into(),
-                            ));
-                        }
-                        Some(_) => {}
-                        None => found = Some(payload),
-                    }
-                }
-            }
-            Err(err) => error = Some(err),
+        if matches!(kind, Some(PREFIX_SEI | SUFFIX_SEI)) {
+            nals.push(framed[width..].to_vec());
         }
     })?;
-    match error {
-        Some(error) => Err(error),
-        None => Ok(found),
-    }
+    picture_st2094_40(nals.iter().map(Vec::as_slice))
 }
 
-/// Every source picture's ST 2094-40 payload, keyed by its presentation time
-/// in `time_base` (seconds per tick, as `num/den`).
+/// [`sample_st2094_40`] for one Annex B access unit (start-code framing, as
+/// an MPEG-TS packet or `hevc_mp4toannexb` output carries it).
+pub fn annexb_st2094_40(access_unit: &[u8]) -> Result<Option<Vec<u8>>, Fmp4Error> {
+    let nals = annexb_nals(access_unit);
+    if nals.iter().any(|nal| nal.len() < 2) {
+        return malformed("truncated Annex B HEVC NAL header");
+    }
+    picture_st2094_40(
+        nals.into_iter()
+            .filter(|nal| matches!((nal[0] >> 1) & 0x3F, PREFIX_SEI | SUFFIX_SEI)),
+    )
+}
+
+/// NAL units between `00 00 01` start codes, each with the trailing zero
+/// bytes of the next start code (`00 00 00 01`) removed.
+fn annexb_nals(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut nals = Vec::with_capacity(starts.len());
+    for (index, &start) in starts.iter().enumerate() {
+        let mut end = starts.get(index + 1).map_or(bytes.len(), |next| next - 3);
+        while end > start && bytes[end - 1] == 0 {
+            end -= 1;
+        }
+        nals.push(&bytes[start..end]);
+    }
+    nals
+}
+
+fn picture_st2094_40<'a>(
+    sei_nals: impl Iterator<Item = &'a [u8]>,
+) -> Result<Option<Vec<u8>>, Fmp4Error> {
+    let mut found: Option<Vec<u8>> = None;
+    for nal in sei_nals {
+        for (kind, payload) in sei_messages(nal)? {
+            if kind != T35_PAYLOAD_TYPE || !is_st2094_40(&payload) {
+                continue;
+            }
+            match &found {
+                Some(previous) if *previous != payload => {
+                    return malformed("one picture carries two different ST 2094-40 messages");
+                }
+                Some(_) => {}
+                None => found = Some(payload),
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Every source picture of a span, each with the ST 2094-40 payload it
+/// carries or none, keyed by presentation time in `time_base` (seconds per
+/// tick, as `num/den`).
 ///
-/// Only pictures that carry a payload are present. A picture with none
-/// between two that do is a real gap in the source, not a hole to fill.
+/// A picture without a payload is recorded as such. Between two pictures
+/// that carry one it is a real gap in the source; nothing fills it, and the
+/// re-encoded picture showing it carries none either.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hdr10PlusTimeline {
     time_base: (u32, u32),
-    frames: BTreeMap<i64, Arc<[u8]>>,
+    frames: BTreeMap<i64, Option<Arc<[u8]>>>,
 }
 
 impl Hdr10PlusTimeline {
@@ -94,76 +131,146 @@ impl Hdr10PlusTimeline {
         self.time_base
     }
 
-    pub fn len(&self) -> usize {
-        self.frames.len()
+    /// Record that a picture presents at `pts`, keeping any payload already
+    /// recorded for it.
+    pub fn picture(&mut self, pts: i64) {
+        self.frames.entry(pts).or_insert(None);
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
-    }
-
-    /// Record one picture. A second, different payload for the same instant
-    /// is refused for the reason [`sample_st2094_40`] refuses one per picture.
+    /// Record a picture's payload. A second, different payload for the same
+    /// instant is refused for the reason [`sample_st2094_40`] refuses two on
+    /// one picture.
     pub fn insert(&mut self, pts: i64, payload: &[u8]) -> Result<(), Fmp4Error> {
-        match self.frames.get(&pts) {
-            Some(previous) if **previous != *payload => {
+        match self.frames.get_mut(&pts) {
+            Some(Some(previous)) if **previous != *payload => {
                 malformed("two different ST 2094-40 messages present at one instant")
             }
-            Some(_) => Ok(()),
+            Some(Some(_)) => Ok(()),
+            Some(slot @ None) => {
+                *slot = Some(Arc::from(payload));
+                Ok(())
+            }
             None => {
-                self.frames.insert(pts, Arc::from(payload));
+                self.frames.insert(pts, Some(Arc::from(payload)));
                 Ok(())
             }
         }
     }
 
-    /// Record every payload in one source fragment, each at its sample's
-    /// presentation time mapped through `source_pts`.
-    pub fn observe_fragment<F>(
-        &mut self,
-        fragment: &Fragment,
-        init: &Init,
-        mut source_pts: F,
-    ) -> Result<usize, Fmp4Error>
-    where
-        F: FnMut(SampleTime) -> Result<i64, Fmp4Error>,
-    {
-        let video = hevc_track(init)?;
-        let Some(track) = fragment.track(video.id) else {
-            return Ok(0);
-        };
-        let mut decode = track.base_decode_time;
-        let mut seen = 0;
-        for (sample, bytes) in fragment.samples_with_bytes(video.id) {
-            let bytes = bytes.ok_or_else(|| {
-                Fmp4Error::Malformed("source sample lies outside its mdat".into())
-            })?;
-            let time = SampleTime {
-                decode,
-                cto: sample.cto,
-            };
-            decode = decode
-                .checked_add(u64::from(sample.duration))
-                .ok_or_else(|| Fmp4Error::Malformed("source decode time overflows".into()))?;
-            if let Some(payload) = sample_st2094_40(bytes, video.nal_length_size)? {
-                self.insert(source_pts(time)?, &payload)?;
-                seen += 1;
+    /// Add another span's pictures. Overlapping spans must agree on every
+    /// picture they share.
+    pub fn extend(&mut self, other: Hdr10PlusTimeline) -> Result<(), Fmp4Error> {
+        if other.time_base != self.time_base && !other.frames.is_empty() {
+            if self.frames.is_empty() {
+                self.time_base = other.time_base;
+            } else {
+                return malformed("HDR10+ spans disagree on their time base");
             }
         }
-        Ok(seen)
+        for (pts, payload) in other.frames {
+            match payload {
+                Some(payload) => self.insert(pts, &payload)?,
+                None => self.picture(pts),
+            }
+        }
+        Ok(())
     }
 
-    /// The payload of the source picture presenting at `pts`.
-    ///
-    /// A re-encode that keeps the source frame rate presents each picture at
-    /// its source instant, so an exact match is the normal case. Under a rate
-    /// change the output picture shows whichever source picture was on screen
-    /// at its instant: the latest one at or before it, provided that picture
-    /// is no more than `hold` ticks earlier. Past that the source had no
-    /// picture there, and nothing is invented.
+    /// Forget pictures presenting before `pts`.
+    pub fn forget_before(&mut self, pts: i64) {
+        self.frames = self.frames.split_off(&pts);
+    }
+
+    /// The latest picture recorded, if any.
+    pub fn last(&self) -> Option<i64> {
+        self.frames.keys().next_back().copied()
+    }
+
+    /// The searchable form of what has been recorded so far.
+    pub fn frozen(&self) -> Hdr10PlusFrames {
+        self.clone().freeze()
+    }
+
+    /// The finished, searchable form.
+    pub fn freeze(self) -> Hdr10PlusFrames {
+        let (pts, payloads) = self.frames.into_iter().unzip();
+        Hdr10PlusFrames {
+            time_base: self.time_base,
+            pts,
+            payloads,
+        }
+    }
+}
+
+/// A frozen [`Hdr10PlusTimeline`]: pictures in presentation order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hdr10PlusFrames {
+    time_base: (u32, u32),
+    pts: Vec<i64>,
+    payloads: Vec<Option<Arc<[u8]>>>,
+}
+
+impl Hdr10PlusFrames {
+    pub fn time_base(&self) -> (u32, u32) {
+        self.time_base
+    }
+
+    /// Pictures recorded, with or without a payload.
+    pub fn pictures(&self) -> usize {
+        self.pts.len()
+    }
+
+    /// Pictures that carry a payload.
+    pub fn carrying(&self) -> usize {
+        self.payloads
+            .iter()
+            .filter(|payload| payload.is_some())
+            .count()
+    }
+
+    /// The payload of the picture presenting exactly at `pts`, or of the
+    /// latest one before it no more than `hold` ticks earlier.
     pub fn presenting_at(&self, pts: i64, hold: i64) -> Option<&Arc<[u8]>> {
-        let (at, payload) = self.frames.range(..=pts).next_back()?;
-        (pts - at <= hold).then_some(payload)
+        let index = self.pts.partition_point(|at| *at <= pts).checked_sub(1)?;
+        (pts - self.pts[index] <= hold)
+            .then(|| self.payloads[index].as_ref())
+            .flatten()
+    }
+
+    /// The payload of the source picture FFmpeg's `fps` filter (default
+    /// `round=near`) emits as output frame `index` of a `rate` grid, after a
+    /// `trim` that kept only pictures at or after `first` (in this
+    /// timeline's ticks).
+    ///
+    /// The filter rounds each input picture's time to the nearest output
+    /// frame, half away from zero, and emits for each output frame the latest
+    /// input picture rounded at or before it. Output frames before the first
+    /// kept picture repeat that picture. `None` when the chosen picture
+    /// carries no payload, or when no picture at or after `first` was
+    /// recorded.
+    pub fn for_rate_grid(&self, index: i64, rate: (u32, u32), first: i64) -> Option<&Arc<[u8]>> {
+        let start = self.pts.partition_point(|at| *at < first);
+        let kept = &self.pts[start..];
+        if kept.is_empty() || rate.0 == 0 || rate.1 == 0 {
+            return None;
+        }
+        let (tb_num, tb_den) = (i128::from(self.time_base.0), i128::from(self.time_base.1));
+        let (rate_num, rate_den) = (i128::from(rate.0), i128::from(rate.1));
+        let rounded = |pts: i64| -> i128 {
+            // pts · tb · rate, rounded to nearest with halves away from zero.
+            let numerator = i128::from(pts) * tb_num * rate_num;
+            let denominator = tb_den * rate_den;
+            let doubled = 2 * numerator;
+            if doubled >= 0 {
+                (doubled + denominator) / (2 * denominator)
+            } else {
+                (doubled - denominator) / (2 * denominator)
+            }
+        };
+        let chosen = kept
+            .partition_point(|pts| rounded(*pts) <= i128::from(index))
+            .saturating_sub(1);
+        self.payloads[start + chosen].as_ref()
     }
 }
 

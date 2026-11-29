@@ -172,6 +172,10 @@ fn a_sample_with_no_source_payload_loses_the_encoders_message_and_gains_none() {
     assert_eq!(written, framed(&SLICE));
 }
 
+fn payload_of(found: Option<&Arc<[u8]>>) -> Option<Vec<u8>> {
+    found.map(|payload| payload.to_vec())
+}
+
 #[test]
 fn the_timeline_answers_exact_instants_and_holds_only_within_its_limit() {
     let mut timeline = Hdr10PlusTimeline::new((1, 24_000));
@@ -185,21 +189,101 @@ fn the_timeline_answers_exact_instants_and_holds_only_within_its_limit() {
     timeline
         .insert(2002, &st2094_40(2))
         .expect("a well-formed test value");
+    // A picture with no payload is a picture, and its own payload is none.
+    timeline.picture(3003);
+    timeline.picture(2002);
+    let frames = timeline.freeze();
+    assert_eq!((frames.pictures(), frames.carrying()), (3, 2));
 
     assert_eq!(
-        &**timeline
-            .presenting_at(2002, 0)
-            .expect("a well-formed test value"),
-        &st2094_40(2)[..]
+        payload_of(frames.presenting_at(2002, 0)),
+        Some(st2094_40(2))
     );
     assert_eq!(
-        &**timeline
-            .presenting_at(2500, 1001)
-            .expect("a well-formed test value"),
-        &st2094_40(2)[..]
+        payload_of(frames.presenting_at(2500, 1001)),
+        Some(st2094_40(2))
     );
-    assert!(timeline.presenting_at(3100, 1001).is_none());
-    assert!(timeline.presenting_at(1000, 1001).is_none());
+    assert_eq!(payload_of(frames.presenting_at(3100, 1001)), None);
+    assert_eq!(payload_of(frames.presenting_at(5000, 1001)), None);
+    assert_eq!(payload_of(frames.presenting_at(1000, 1001)), None);
+}
+
+/// The `fps` filter's choice, on the cases that differ from "the latest
+/// picture at or before": a picture just after a grid instant still rounds
+/// onto it, a halfway picture rounds up, a rate change repeats and drops
+/// pictures, and output before the first kept picture repeats it.
+#[test]
+fn a_rate_grid_frame_takes_the_picture_the_fps_filter_chose() {
+    // Millisecond source times of a 24000/1001 title, as Matroska stores them.
+    let mut timeline = Hdr10PlusTimeline::new((1, 1000));
+    for (tag, pts) in [0, 42, 83, 125, 167, 209].into_iter().enumerate() {
+        timeline
+            .insert(pts, &st2094_40(tag as u32))
+            .expect("a well-formed test value");
+    }
+    timeline.picture(250);
+    let frames = timeline.freeze();
+    let ntsc = (24_000, 1001);
+    // 42 ms is past output frame 1 (41.708 ms) and still rounds onto it.
+    let chosen: Vec<_> = (0..7)
+        .map(|n| payload_of(frames.for_rate_grid(n, ntsc, 0)))
+        .collect();
+    let expected: Vec<_> = (0..6)
+        .map(|tag| Some(st2094_40(tag)))
+        .chain([None])
+        .collect();
+    assert_eq!(chosen, expected);
+    // Past the last picture the filter keeps repeating it; it carries none.
+    assert_eq!(payload_of(frames.for_rate_grid(40, ntsc, 0)), None);
+
+    // Halving the rate (83.4 ms frames): 42, 83 and 125 ms all round onto
+    // frame 1, so it shows the latest of them; 167 ms is frame 2.
+    let half = (12_000, 1001);
+    assert_eq!(
+        payload_of(frames.for_rate_grid(1, half, 0)),
+        Some(st2094_40(3))
+    );
+    assert_eq!(
+        payload_of(frames.for_rate_grid(2, half, 0)),
+        Some(st2094_40(4))
+    );
+
+    // Trimmed at 100 ms: frames before the first kept picture repeat it.
+    assert_eq!(
+        payload_of(frames.for_rate_grid(0, ntsc, 100)),
+        Some(st2094_40(3))
+    );
+    assert_eq!(
+        payload_of(frames.for_rate_grid(3, ntsc, 100)),
+        Some(st2094_40(3))
+    );
+    assert_eq!(
+        payload_of(frames.for_rate_grid(4, ntsc, 100)),
+        Some(st2094_40(4))
+    );
+    assert_eq!(payload_of(frames.for_rate_grid(0, ntsc, 300)), None);
+}
+
+#[test]
+fn an_annex_b_access_unit_yields_its_payload() {
+    let payload = awkward_payload();
+    let mut unit = vec![0, 0, 0, 1];
+    unit.extend(sei(&[
+        (5, vec![9; 18]),
+        (T35_PAYLOAD_TYPE, payload.clone()),
+    ]));
+    unit.extend([0, 0, 1]);
+    unit.extend(SLICE);
+    assert_eq!(
+        annexb_st2094_40(&unit).expect("a well-formed test value"),
+        Some(payload)
+    );
+    let mut plain = vec![0, 0, 1];
+    plain.extend(SLICE);
+    assert_eq!(
+        annexb_st2094_40(&plain).expect("a well-formed test value"),
+        None
+    );
 }
 
 fn read(stream: &[u8]) -> (Init, Vec<Fragment>) {
@@ -244,18 +328,24 @@ fn a_real_b_frame_pipe_carries_each_pictures_own_payload() {
     assert_eq!(written.uncovered, 0);
 
     let mut timeline = Hdr10PlusTimeline::new((1, timescale));
-    let mut seen = 0;
     for fragment in &fragments {
-        seen += timeline
-            .observe_fragment(fragment, &init, |time| {
-                Ok(i64::try_from(time.presentation()).expect("a well-formed test value"))
-            })
-            .expect("a well-formed test value");
+        let video = init.video().expect("a well-formed test value");
+        let track = fragment.track(video.id).expect("a well-formed test value");
+        let mut decode = track.base_decode_time;
+        for (sample, bytes) in fragment.samples_with_bytes(video.id) {
+            let pts = i64::try_from(decode).expect("a well-formed test value") + sample.cto;
+            decode += u64::from(sample.duration);
+            let bytes = bytes.expect("a well-formed test value");
+            let payload = sample_st2094_40(bytes, video.nal_length_size)
+                .expect("a well-formed test value")
+                .expect("every picture was written a payload");
+            assert_eq!(payload, st2094_40(pts as u32 % 100_000));
+            timeline
+                .insert(pts, &payload)
+                .expect("a well-formed test value");
+        }
     }
-    assert_eq!(seen as u64, written.carried);
-    for (pts, payload) in &timeline.frames {
-        assert_eq!(&**payload, &st2094_40(*pts as u32 % 100_000)[..]);
-    }
+    assert_eq!(timeline.freeze().carrying() as u64, written.carried);
 
     // FFmpeg decodes the messages independently of this module.
     let mut rebuilt = init.bytes.clone();

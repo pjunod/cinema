@@ -35,6 +35,7 @@ mod recipe;
 pub mod split_master;
 mod vod;
 mod vod_copy_layout;
+pub mod vod_hdr10plus;
 
 pub use avc_qualification::QualifiedSdrAvc;
 pub use decode::{
