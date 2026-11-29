@@ -1609,6 +1609,28 @@ impl TimedClient {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn dvr_trial_watch(&self) -> Option<hiqlite::AppliedWatch> {
+        let applied = self.inner().local_db_applied_mark().ok()?;
+        let [recordings, rules] = super::applied_view::DVR_TRIAL_WATCH_TABLES;
+        let watch = applied.watch(&[applied.slot(recordings)?, applied.slot(rules)?]);
+        watch.trusted().then_some(watch)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn try_hold_local_singleton_write_authority(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<::hiqlite::LocalSingletonWriteAuthority>, StoreError> {
+        if !self.has_local_replica() {
+            return Ok(None);
+        }
+        self.inner()
+            .try_hold_local_singleton_write_authority(deadline)
+            .await
+            .map_err(database_error)
+    }
+
     fn token_image_source(&self) -> Option<crate::store::TokenProofSource> {
         match &self.inner {
             TimedClientInner::Connected(client) => {
@@ -1641,6 +1663,50 @@ impl TimedClient {
     {
         self.query_consistent_map_scoped(method, sql, params, AuthorityReadScope::Unattributed)
             .await
+    }
+
+    /// Preserve typed optional-schema failures before timeout_store erases the
+    /// vendor enum. None requests ONE baseline-only full planning read; every
+    /// unrelated failure keeps ordinary authority-read timeout/retry semantics.
+    pub(super) async fn query_planning_map<T>(
+        &self,
+        method: &'static str,
+        sql: String,
+        params: hiqlite::Params,
+    ) -> Result<Option<Vec<T>>, StoreError>
+    where
+        T: for<'a, 'r> From<&'a mut hiqlite::Row<'r>> + Send + 'static,
+    {
+        validate_sql(&sql)?;
+        time_scoped_authority_read_with_retry(
+            &STORE_OPERATION_METRICS,
+            method,
+            AuthorityReadScope::Unattributed.metrics(self.takeover_authority_read_metrics()),
+            || async {
+                #[cfg(feature = "cluster-read-cost-validation")]
+                self.operations
+                    .consistent_query_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                timeout_store(async {
+                    match self
+                        .inner()
+                        // authority: retain the typed optional-schema error for a whole-snapshot retry.
+                        .query_consistent_map(sql.clone(), params.clone())
+                        .await
+                    {
+                        Ok(rows) => Ok(Some(rows)),
+                        Err(error)
+                            if super::planning_capacity::hiqlite_missing_optional(&error, &sql) =>
+                        {
+                            Ok(None)
+                        }
+                        Err(error) => Err(error),
+                    }
+                })
+                .await
+            },
+        )
+        .await
     }
 
     async fn query_consistent_map_scoped<T, S>(
@@ -1711,6 +1777,45 @@ impl TimedClient {
     {
         let sql = sql.into();
         validate_sql(&sql)?;
+        self.time_local_query(method, self.inner().query_map(sql, params))
+            .await
+    }
+
+    pub(super) async fn query_local_planning_map<T>(
+        &self,
+        method: &'static str,
+        sql: String,
+        fallback: String,
+        params: hiqlite::Params,
+    ) -> Result<Vec<T>, StoreError>
+    where
+        T: for<'a, 'r> From<&'a mut hiqlite::Row<'r>> + Send + 'static,
+    {
+        validate_sql(&sql)?;
+        let result = self
+            .time_local_query(method, async {
+                match self.inner().query_map(sql.clone(), params.clone()).await {
+                    Ok(rows) => Ok(Some(rows)),
+                    Err(error)
+                        if super::planning_capacity::hiqlite_missing_optional(&error, &sql) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            })
+            .await?;
+        match result {
+            Some(rows) => Ok(rows),
+            None => self.query_map(method, fallback, params).await,
+        }
+    }
+
+    async fn time_local_query<T>(
+        &self,
+        method: &'static str,
+        operation: impl std::future::Future<Output = Result<T, hiqlite::Error>>,
+    ) -> Result<T, StoreError> {
         #[cfg(feature = "cluster-read-cost-validation")]
         self.operations
             .non_consistent_query_calls
@@ -1729,7 +1834,7 @@ impl TimedClient {
             &STORE_OPERATION_METRICS,
             StoreOperationClass::LocalRead,
             method,
-            timeout_store(self.inner().query_map(sql, params)),
+            timeout_store(operation),
             |_| true,
         )
         .await
@@ -2413,6 +2518,8 @@ impl HiqliteAuthStore {
         store.install_subtitle_text_translation_schema(None).await?;
         store.install_shared_caption_schema(None).await?;
         store.install_library_annotations_schema(None).await?;
+        store.install_resource_settings_schema(None).await?;
+        store.install_adaptive_attempt_schema(None).await?;
         store.install_library_curation_schema(None).await?;
         store.install_dv_title_jobs_schema(None).await?;
         store.install_playback_handoffs_schema(None).await?;
@@ -2423,6 +2530,8 @@ impl HiqliteAuthStore {
         store.install_fragment_publication_schema(None).await?;
         store.install_offloaded_schema(None).await?;
         store.install_storage_domain_pending_schema(None).await?;
+        store.install_adaptive_source_scope(None).await?;
+        store.install_encoded_output_publications(None).await?;
         store.install_dv_refit_schema(None).await?;
         store.install_analysis_source_scope_schema(None).await?;
         store.install_dv_m7_attempt_schema(None).await?;
@@ -2637,6 +2746,8 @@ impl HiqliteAuthStore {
                         .await?;
                     self.install_shared_caption_schema(admission).await?;
                     self.install_library_annotations_schema(admission).await?;
+                    self.install_resource_settings_schema(admission).await?;
+                    self.install_adaptive_attempt_schema(admission).await?;
                     self.install_library_curation_schema(admission).await?;
                     self.install_dv_title_jobs_schema(admission).await?;
                     self.install_playback_handoffs_schema(admission).await?;
@@ -2648,6 +2759,8 @@ impl HiqliteAuthStore {
                     self.install_offloaded_schema(admission).await?;
                     self.install_storage_domain_pending_schema(admission)
                         .await?;
+                    self.install_adaptive_source_scope(admission).await?;
+                    self.install_encoded_output_publications(admission).await?;
                     self.install_dv_refit_schema(admission).await?;
                     self.install_analysis_source_scope_schema(admission).await?;
                     self.install_dv_m7_attempt_schema(admission).await?;
@@ -5837,6 +5950,263 @@ impl HiqliteAuthStore {
         ))
     }
 
+    pub(crate) async fn install_adaptive_playback_authority(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        // The source catalogue depends on the attempt schema, which becomes
+        // installable only after the owning membership initializer.
+        self.install_adaptive_attempt_schema(admission).await?;
+        self.install_adaptive_source_scope(admission).await
+    }
+
+    pub(crate) async fn install_adaptive_attempt_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::adaptive_resource_attempts::{
+            schema, AdaptiveResourceAttemptStore, AttemptSchemaReadiness,
+        };
+        admit_schema_migration(admission)?;
+        // Bootstrap/import runs before the owning membership initializer.
+        // Leave this optional adjunct absent/unchanged until that owner has
+        // installed its exact outage protocol. Never transiently install the
+        // standalone shape into a replicated authority. Startup invokes this
+        // again under its original activation admission after membership.
+        let membership = self
+            .client()
+            // authority: require the current membership outage guard before installing the adjunct.
+            .query_consistent_map::<CountRow, _>(
+                "install_adaptive_attempt_schema",
+                format!(
+                    "SELECT CASE WHEN ({}) THEN 1 ELSE 0 END AS count",
+                    crate::cluster::membership::adaptive_outage_schema_guard()
+                ),
+                params!(),
+            )
+            .await?;
+        if !matches!(membership.as_slice(), [row] if row.count == 1) {
+            return Ok(());
+        }
+        let versions = self
+            .client()
+            // authority: choose the committed schema before reading optional attempt objects.
+            .query_consistent_map::<CountRow, _>(
+                "install_adaptive_attempt_schema",
+                "SELECT schema_version AS count FROM cluster_meta WHERE singleton=1",
+                params!(),
+            )
+            .await?;
+        let layout = match versions.as_slice() {
+            [row] if row.count == 81 => schema::Layout::Legacy,
+            [row] if row.count == 82 => schema::Layout::Principal,
+            _ => return Ok(()),
+        };
+        let rows = self
+            .client()
+            // authority: compare the complete committed attempt object shape.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "install_adaptive_attempt_schema",
+                schema::CATALOG_SQL,
+                params!(),
+            )
+            .await?;
+        if !rows.is_empty() {
+            let actual = rows
+                .into_iter()
+                .map(|row| (row.name, row.sql))
+                .collect::<Vec<_>>();
+            // Admit only the two exact known predecessors. Legacy-to-close
+            // and close-to-outage upgrades remain ONE serialized transaction.
+            let mut upgrade = if schema::verify_legacy_shape(&actual, layout) {
+                schema::close_upgrade_statements(layout)
+            } else if schema::verify_shape(&actual, layout) {
+                Vec::new()
+            } else {
+                return Ok(());
+            };
+            upgrade.extend(schema::outage_upgrade_statements(layout));
+            {
+                let statements = upgrade
+                    .into_iter()
+                    .map(|sql| (sql, params!()))
+                    .collect::<Vec<_>>();
+                admit_schema_migration(admission)?;
+                let attempted = self.schema_migration_transaction(statements).await;
+                if self.adaptive_attempt_schema().await? == AttemptSchemaReadiness::Ready {
+                    return Ok(());
+                }
+                attempted?;
+                return Err(StoreError::Migration(
+                    "adaptive outage upgrade did not settle".into(),
+                ));
+            }
+        }
+        let mut statements = vec![(
+            format!(
+                "INSERT INTO sharing_source_dispatch_guard SELECT 1,0 WHERE NOT(({}) AND ({}) AND ({}))",
+                schema::absent_guard(),
+                schema::session_shape_guard(layout),
+                crate::cluster::membership::adaptive_outage_schema_guard()
+            ),
+            params!(),
+        )];
+        statements.extend(
+            schema::objects_for(layout, schema::OutageFence::Replicated)
+                .into_iter()
+                .map(|(_, sql)| (sql, params!())),
+        );
+        statements.push((format!(
+            "INSERT INTO media_resource_schema(singleton,version,layout,revision) VALUES(1,1,'{}',1)",layout.tag()
+        ),params!()));
+        admit_schema_migration(admission)?;
+        let attempted = self.schema_migration_transaction(statements).await;
+        // Exact authoritative settlement, including uncertain/concurrent install.
+        if self.adaptive_attempt_schema().await? == AttemptSchemaReadiness::Ready {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "adaptive attempt installation did not settle".into(),
+        ))
+    }
+
+    async fn install_adaptive_source_scope(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::adaptive_resource_attempts::{
+            source_scope, AdaptiveResourceAttemptStore, AttemptSchemaReadiness,
+        };
+        if self.adaptive_attempt_schema().await? != AttemptSchemaReadiness::Ready {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let read = || async {
+            self.client()
+                // authority: settle source-scope installation against the committed catalogue.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "install_adaptive_source_scope",
+                    source_scope::CATALOG_SQL,
+                    params!(),
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| (row.name, row.sql))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let rows = read().await?;
+        if source_scope::catalog_is_exact(&rows) {
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            return Err(StoreError::Migration(
+                "adaptive source authority catalogue is partial or incompatible".into(),
+            ));
+        }
+        let statements = source_scope::objects()
+            .into_iter()
+            .map(|(_, sql)| (sql, params!()));
+        let attempted = self.schema_migration_transaction(statements).await;
+        if source_scope::catalog_is_exact(&read().await?) {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "adaptive source authority installation did not settle".into(),
+        ))
+    }
+
+    async fn install_encoded_output_publications(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::encoded_output_publications as publications;
+        admit_schema_migration(admission)?;
+        let read = || async {
+            self.client()
+                // authority: settle publication-record installation against the committed catalogue.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "install_encoded_output_publications",
+                    publications::CATALOG_SQL,
+                    params!(),
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| (row.name, row.sql))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let rows = read().await?;
+        if publications::catalog_is_exact(&rows) {
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            return Err(StoreError::Migration(
+                "encoded output publication catalogue is partial or incompatible".into(),
+            ));
+        }
+        let statements = publications::objects()
+            .into_iter()
+            .map(|(_, sql)| (sql, params!()));
+        let attempted = self.schema_migration_transaction(statements).await;
+        if publications::catalog_is_exact(&read().await?) {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "encoded output publication installation did not settle".into(),
+        ))
+    }
+
+    async fn install_resource_settings_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::resource_settings_schema as schema;
+        admit_schema_migration(admission)?;
+        let rows = self
+            .client()
+            // authority: read the committed settings object shape before replicated DDL.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "install_resource_settings_schema",
+                schema::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        match schema::verify_shape(&shape) {
+            Ok(true) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(%error,"preserving unknown resource settings installation; legacy playback remains available");
+                return Ok(());
+            }
+            Ok(false) => {}
+        }
+        let mut statements = schema::OBJECTS
+            .iter()
+            .map(|(_, sql)| (*sql, params!()))
+            .collect::<Vec<_>>();
+        statements.push((schema::CLEAR_UNVERSIONED, params!()));
+        statements.push((schema::INSERT_MARKER, params!()));
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        // Consistent settlement handles concurrent installers/unknown commit.
+        if self.resource_capacity_snapshot().await?.is_some() {
+            return Ok(());
+        }
+        attempt?;
+        Err(StoreError::Migration(
+            "resource settings installation did not settle".into(),
+        ))
+    }
+
     async fn library_curation_schema_version(&self) -> Result<Option<i64>, StoreError> {
         let rows = self
             .client()
@@ -6628,7 +6998,18 @@ impl HiqliteAuthStore {
     #[doc(hidden)]
     pub async fn validation_reset_contract_state(&self) -> Result<(), StoreError> {
         self.telemetry.clear().await?;
-        let statements = vec![
+        let mut statements = Vec::new();
+        #[cfg(feature = "hiqlite-contract-tests")]
+        {
+            use super::adaptive_resource_attempts::{transactions::Backend, validation};
+            let layout = self.attempt_layout().await?;
+            statements.extend(
+                validation::reset_statements_for(layout, self.attempt_outage_fence())
+                    .into_iter()
+                    .map(|sql| (sql, params!())),
+            );
+        }
+        statements.extend(vec![
             ("DELETE FROM delegation_grants".to_owned(), params!()),
             ("DELETE FROM delegation_codes".to_owned(), params!()),
             ("DELETE FROM delegation_clients".to_owned(), params!()),
@@ -6791,7 +7172,11 @@ impl HiqliteAuthStore {
             // `dvr_recordings` keeps its row when its requester is deleted
             // (ON DELETE SET NULL), so a users-delete does not reach it.
             ("DELETE FROM live_tv_resource_records".to_owned(), params!()),
-            ("DELETE FROM dvr_recordings".to_owned(), params!()),
+            // Keep recorder deletions visible to the applied census watch.
+            (
+                "DELETE FROM dvr_recordings WHERE true".to_owned(),
+                params!(),
+            ),
             ("DELETE FROM items".to_owned(), params!()),
             ("DELETE FROM sharing_delivery_grants".into(), params!()),
             ("DELETE FROM sharing_relay_upstream".into(), params!()),
@@ -6828,7 +7213,7 @@ impl HiqliteAuthStore {
                     .to_owned(),
                 params!(keys::INSTANCE_ID),
             ),
-        ];
+        ]);
         for (sql, _) in &statements {
             validate_sql(sql)?;
         }
@@ -7623,6 +8008,76 @@ const CANONICAL_SETTINGS_GENERATION_PREDICATE: &str = "(\
 
 #[async_trait]
 impl SettingsStore for HiqliteAuthStore {
+    async fn resource_capacity_snapshot(
+        &self,
+    ) -> Result<Option<crate::resource_settings::CapacitySnapshot>, StoreError> {
+        use super::planning_capacity as capacity;
+        // authority: exact catalog, marker and all four raw keys share ONE
+        // committed settings-only read. No prior shape check can race restore.
+        let Some(mut rows) = self
+            .client()
+            .query_planning_map::<ResourceCapacityRow>(
+                "resource_capacity_snapshot",
+                capacity::settings_statement(),
+                params!(),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if rows.len() != 1 {
+            return Err(StoreError::Database(
+                "capacity scalar snapshot returned an invalid row count".into(),
+            ));
+        }
+        let row = rows.pop().expect("one scalar row");
+        capacity::verified_snapshot(&row.values, &row.catalog, row.marker.as_deref())
+    }
+
+    async fn put_resource_capacity(
+        &self,
+        update: &crate::resource_settings::CapacityUpdate,
+    ) -> Result<bool, StoreError> {
+        use super::resource_settings_schema as schema;
+        let snapshot = self.resource_capacity_snapshot().await?.ok_or_else(|| {
+            StoreError::Migration("adaptive resource settings schema unavailable".into())
+        })?;
+        if snapshot.revision != update.expected_revision {
+            return Ok(false);
+        }
+        let writes = update.writes(&snapshot)?;
+        let now = self.now()?;
+        let claim = uuid::Uuid::new_v4().to_string();
+        let mut statements = vec![(
+            schema::CLAIM_SQL,
+            params!(claim.clone(), update.expected_revision),
+        )];
+        statements.extend(
+            writes
+                .into_iter()
+                .map(|(key, value)| (schema::WRITE_SQL, params!(key, value, now, claim.clone()))),
+        );
+        statements.push((schema::CLEAR_CLAIM_SQL, params!(claim)));
+        let results = self
+            .client()
+            .txn("put_resource_capacity", statements)
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        // Failed revision CAS leaves ALL conditional writes/clear at zero.
+        // Transport failure remains unknown, never a fresh overwrite retry.
+        if results.iter().all(|changed| *changed == 0) {
+            return Ok(false);
+        }
+        if !results.iter().all(|changed| *changed == 1) {
+            return Err(StoreError::Database(
+                "resource settings transaction postconditions disagree".into(),
+            ));
+        }
+        Ok(true)
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         self.client().is_healthy_db().await?;
         let sql = "SELECT 1 AS healthy";
@@ -7651,6 +8106,7 @@ impl SettingsStore for HiqliteAuthStore {
     }
 
     async fn get_or_init_setting(&self, key: &str, seed: &str) -> Result<String, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
         self.execute(
             "get_or_init_setting",
@@ -7730,6 +8186,7 @@ impl SettingsStore for HiqliteAuthStore {
     }
 
     async fn put_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
         self.execute_idempotent(
             "put_setting",
@@ -7743,6 +8200,7 @@ impl SettingsStore for HiqliteAuthStore {
     }
 
     async fn put_setting_if_absent(&self, key: &str, value: &str) -> Result<bool, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
         Ok(self
             .execute(
@@ -7762,6 +8220,7 @@ impl SettingsStore for HiqliteAuthStore {
         expected_item_id: i64,
         fence: &ArtworkRepairFence,
     ) -> Result<bool, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
         Ok(self
             .execute(
@@ -7805,6 +8264,7 @@ impl SettingsStore for HiqliteAuthStore {
     }
 
     async fn put_settings(&self, values: &[(&str, &str)]) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys(values.iter().map(|(key, _)| *key))?;
         let now = self.now()?;
         let sql = "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
                    ON CONFLICT(key) DO UPDATE SET \
@@ -9259,6 +9719,22 @@ impl From<&mut Row<'_>> for SettingValueRow {
     fn from(row: &mut Row<'_>) -> Self {
         Self {
             value: row.get("value"),
+        }
+    }
+}
+
+struct ResourceCapacityRow {
+    values: String,
+    catalog: String,
+    marker: Option<String>,
+}
+
+impl From<&mut Row<'_>> for ResourceCapacityRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            values: row.get("planning_settings"),
+            catalog: row.get("planning_capacity_catalog"),
+            marker: row.get("planning_capacity_marker"),
         }
     }
 }

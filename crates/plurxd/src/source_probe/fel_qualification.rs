@@ -2359,11 +2359,13 @@ mod tests {
             .put_setting(plurx_core::store::keys::DV_HDR_PROCESSING, "0")
             .await
             .expect("HDR10 processing disabled independently");
-        let admission = state
-            .transcode
-            .admit_dv_title(false)
-            .await
-            .expect("title admission");
+        let admission = std::sync::Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
         let renderer_path = dir.path().join("renderer");
         let renderer = Renderer {
             scanner: "a".repeat(64),

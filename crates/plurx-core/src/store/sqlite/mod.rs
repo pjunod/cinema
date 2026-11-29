@@ -510,10 +510,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // genres per title, 18 distinct, a third of the paged library matching):
     // with 6.7k items in the library the filtered first page costs 3.2 ms
     // unfiltered / 7.5 ms via `json_each` / 1.4 ms via an indexed join; at
-    // 67k it is 47 / 100 / 25 ms. The join wins because it narrows *before*
-    // the sort, where `json_each` roughly doubles a partition scan that was
-    // happening anyway. Three reasons that outlast those milliseconds say
-    // column regardless:
+    // 67k it is 47 / 100 / 25 ms. In those runs the join narrowed the
+    // partition before sorting. The v70 partial title index now gives both
+    // Title pages their order directly. The count still walks the partition,
+    // with `json_each` checking membership when a genre is requested.
+    // Three reasons to keep genres on the item:
     //
     //   1. The filter is not the dominant consumer — *displaying* genres is.
     //      Every card, detail page, hub row and search hit wants them, and a
@@ -533,11 +534,6 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     //   3. `tags` is already a JSON list of strings on this row, seeded from
     //      the same NFO element. Storing the neighbouring fact a second,
     //      different way is a tax every future reader pays.
-    //
-    // Revisit if a real library makes the filtered page slow. The number to
-    // beat is the *unfiltered* page on that same library, not zero: both scan
-    // the same partition and sort it in a temp B-tree, so the filter moves
-    // the constant, never the class.
     //
     // NOT NULL DEFAULT '[]', like `tags`: "the provider named no genres" and
     // "nobody has asked yet" are deliberately not distinguished here, because
@@ -2003,6 +1999,10 @@ impl SqliteStore {
         super::subtitle_managed_schema::verify_sqlite(conn)?;
         super::subtitle_translation_schema::verify_sqlite(conn)?;
         super::library_annotations_schema::verify_sqlite(conn)?;
+        super::resource_settings_schema::install_sqlite(conn)?;
+        super::adaptive_resource_attempts::schema::install_sqlite_checked(conn)?;
+        super::adaptive_resource_attempts::source_scope::install_sqlite(conn)?;
+        super::encoded_output_publications::install_sqlite(conn)?;
         super::library_curation_schema::verify_sqlite(conn)?;
         super::dv_title_jobs_schema::verify_sqlite(conn)?;
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
@@ -2452,6 +2452,51 @@ impl MetricsStore for SqliteStore {
 
 #[async_trait]
 impl SettingsStore for SqliteStore {
+    async fn resource_capacity_snapshot(
+        &self,
+    ) -> Result<Option<crate::resource_settings::CapacitySnapshot>, StoreError> {
+        self.with_read_txn(super::resource_settings_schema::sqlite_snapshot)
+            .await
+    }
+
+    async fn put_resource_capacity(
+        &self,
+        update: &crate::resource_settings::CapacityUpdate,
+    ) -> Result<bool, StoreError> {
+        let update = update.clone();
+        self.with_conn(move |conn| {
+            use super::resource_settings_schema as schema;
+            let tx = conn.unchecked_transaction()?;
+            let snapshot = schema::sqlite_snapshot(&tx)?.ok_or_else(|| {
+                StoreError::Migration("adaptive resource settings schema unavailable".into())
+            })?;
+            if snapshot.revision != update.expected_revision {
+                return Ok(false);
+            }
+            let writes = update.writes(&snapshot)?;
+            let claim = uuid::Uuid::new_v4().to_string();
+            let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+            if tx.execute(schema::CLAIM_SQL, params![claim, update.expected_revision])? != 1 {
+                return Ok(false);
+            }
+            for (key, value) in writes {
+                if tx.execute(schema::WRITE_SQL, params![key, value, now, claim])? != 1 {
+                    return Err(StoreError::Database(
+                        "resource settings guarded write did not apply".into(),
+                    ));
+                }
+            }
+            if tx.execute(schema::CLEAR_CLAIM_SQL, [claim])? != 1 {
+                return Err(StoreError::Database(
+                    "resource settings claim did not settle".into(),
+                ));
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         self.with_conn(|conn| {
             conn.query_row("SELECT 1", [], |_| Ok(()))?;
@@ -2476,6 +2521,7 @@ impl SettingsStore for SqliteStore {
     }
 
     async fn get_or_init_setting(&self, key: &str, seed: &str) -> Result<String, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let key = key.to_owned();
         let seed = seed.to_owned();
         self.with_conn(move |conn| {
@@ -2563,6 +2609,7 @@ impl SettingsStore for SqliteStore {
     }
 
     async fn put_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let key = key.to_owned();
         let value = value.to_owned();
         self.with_conn(move |conn| {
@@ -2579,6 +2626,7 @@ impl SettingsStore for SqliteStore {
     }
 
     async fn put_setting_if_absent(&self, key: &str, value: &str) -> Result<bool, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let key = key.to_owned();
         let value = value.to_owned();
         self.with_conn(move |conn| {
@@ -2600,6 +2648,7 @@ impl SettingsStore for SqliteStore {
         expected_item_id: i64,
         fence: &ArtworkRepairFence,
     ) -> Result<bool, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let key = key.to_owned();
         let value = value.to_owned();
         let fence = fence.clone();
@@ -2647,6 +2696,7 @@ impl SettingsStore for SqliteStore {
     }
 
     async fn put_settings(&self, values: &[(&str, &str)]) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys(values.iter().map(|(key, _)| *key))?;
         let values = values
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))

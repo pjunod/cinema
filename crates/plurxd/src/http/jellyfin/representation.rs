@@ -189,8 +189,10 @@ pub(super) async fn inline_native_fragment(
     for name in [header::RANGE, header::IF_RANGE, header::IF_NONE_MATCH] {
         native_headers.remove(name);
     }
-    let init = native_segment(state, session, "init.mp4", native_headers.clone()).await?;
+    // Media can start a finite successor. Acquire it before the init body,
+    // whose buffer would otherwise keep the predecessor's allocation alive.
     let fragment = native_segment(state, session, segment, native_headers.clone()).await?;
+    let init = native_segment(state, session, "init.mp4", native_headers.clone()).await?;
     let layout = match select(&init, &fragment, headers, session)? {
         Selection::Complete(response) => return Ok(response),
         Selection::Read(layout) => layout,
@@ -240,15 +242,6 @@ pub(super) async fn inline_native_fragment(
         }
         Ok(response.into_body())
     }
-    let init = Box::pin(part(
-        state,
-        session,
-        "init.mp4",
-        &native_headers,
-        init_range,
-        init_etag,
-    ))
-    .await?;
     let fragment = Box::pin(part(
         state,
         session,
@@ -256,6 +249,15 @@ pub(super) async fn inline_native_fragment(
         &native_headers,
         fragment_range,
         fragment_etag,
+    ))
+    .await?;
+    let init = Box::pin(part(
+        state,
+        session,
+        "init.mp4",
+        &native_headers,
+        init_range,
+        init_etag,
     ))
     .await?;
     layout.response(init, fragment)

@@ -2402,6 +2402,23 @@ async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_
     fixture.shutdown().await;
 }
 async fn actual_source_range_delivery(mode: SourceFixtureMode) {
+    Box::pin(actual_source_range_delivery_with(mode, false)).await;
+}
+/// A measurement the Source records while a shared copy plays (here the
+/// Dolby Vision levels backfill's graft, as a background pass writes it)
+/// leaves the receiver's session answering. Every Status and resource request
+/// re-checks the live file revision, and before the probe became an allowlist
+/// in that revision the graft re-keyed the file, so the receiver's next
+/// Status and every later playlist and segment were refused mid-playback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_a_measurement_recorded_mid_session_keeps_the_receivers_session() {
+    Box::pin(actual_source_range_delivery_with(
+        SourceFixtureMode::RangeCopy,
+        true,
+    ))
+    .await;
+}
+async fn actual_source_range_delivery_with(mode: SourceFixtureMode, graft_mid_session: bool) {
     let mut fixture = real_source_start_fixture_with(mode, None).await;
     fixture.keep_fixture_membership_stable().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2471,6 +2488,26 @@ async fn actual_source_range_delivery(mode: SourceFixtureMode) {
             .control_epoch
     );
     let operation = format!("{sessions}/{request}");
+    if graft_mid_session {
+        let file = fixture
+            .state
+            .store
+            .get_file(1)
+            .await
+            .expect("stored file")
+            .expect("the shared file");
+        assert!(fixture
+            .state
+            .store
+            .merge_file_probe_dv_levels(
+                file.id,
+                file.size,
+                file.mtime,
+                &plurx_core::scan::dv_levels::DvLevelsRecord::unreadable("mid-session"),
+            )
+            .await
+            .expect("DV levels graft"));
+    }
     let response = actual_resource_request(
         address,
         true,

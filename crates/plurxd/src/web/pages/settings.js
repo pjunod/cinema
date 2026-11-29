@@ -75,7 +75,7 @@ const SETTINGS_ENDPOINTS={
   libs:()=>api("/libraries"),settings:()=>api("/settings"),status:()=>api("/scan/status"),
   dvConversions:()=>api("/dv-conversions"),
   sys:()=>api("/system"),users:()=>api("/users"),trakt:()=>api("/trakt/status"),
-  sharingStatus:()=>sharingManagementRead("/sharing/status"),sharingImports:()=>sharingManagementRead("/sharing/imports"),sharingExports:()=>sharingManagementRead("/sharing/exports"),
+  sharingStatus:()=>sharingManagementRead("/sharing/status"),sharingImports:()=>sharingManagementRead("/sharing/imports"),sharingExports:()=>sharingManagementRead("/sharing/exports"),sharingInvitations:()=>sharingManagementRead("/sharing/invitations"),
   developerReadiness:()=>api("/developer/readiness"),
   https:()=>api("/system/https"),
   sourceLaunch:()=>api("/developer/source-launch"),
@@ -113,9 +113,9 @@ const SETTINGS_MANIFEST={
   analysis:{required:["settings","analysis"],secondary:["developerReadiness"]},
   maintenance:{required:["settings","dvConversions"],secondary:["developerReadiness"]},
   users:{required:["settings","users"],secondary:[]},
-  system:{required:["sys"],secondary:["https","sourceLaunch"]},
+  system:{required:["sys"],secondary:["https","sourceLaunch","settings"]},
   cluster:{required:["cluster"],secondary:["clusterOps","developerReadiness","settings"]},
-  sharing:{required:["settings","sharingStatus","sharingImports","sharingExports"],secondary:["developerReadiness"]},
+  sharing:{required:["settings","sharingStatus","sharingImports","sharingExports","sharingInvitations"],secondary:["developerReadiness"]},
   integrations:{required:["settings","trakt"],secondary:["developerReadiness"]},
   remotes:{required:["settings"],secondary:["developerReadiness"]},
   developer:{required:["settings"],secondary:["developerReadiness"]},
@@ -235,6 +235,10 @@ function settingsShell(tab){
   return `<div class="setlayout"><nav class="settabs" aria-label="Settings sections">${settingsTabsHtml(tab)}</nav><div class="adminwrap${tab==="cluster"?" clusterwrap":""}" id="setbody"><div class="empty">Loading ${esc(SET_TABS.find(row=>row[0]===tab)[1])}…</div></div></div>`;
 }
 function patchSettingsSecondary(tab,key,value){
+  if(tab==="system"&&key==="settings"){
+    const mount=document.getElementById("system-capacity-settings");
+    if(mount) mount.innerHTML=systemCapacityCard(value);
+  }
   if(tab==="system"&&key==="https") applyHttpsSettings(value);
   if(tab==="metadata"&&key==="libs"){
     const mount=document.getElementById("metadata-libraries");

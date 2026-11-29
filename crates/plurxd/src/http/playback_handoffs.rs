@@ -492,7 +492,7 @@ pub async fn scoped_hls_create(
     headers: HeaderMap,
     RemoteAddress(remote): RemoteAddress,
     Json(body): Json<super::hls::CreateSession>,
-) -> Result<Json<super::hls::StartResponse>, ApiError> {
+) -> Result<super::hls::FundedStartReply, ApiError> {
     principal.require_file(id)?;
     if principal.handoff.is_some() {
         super::hls::create_native(principal.user, state, id, headers, remote, body).await

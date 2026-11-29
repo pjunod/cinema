@@ -148,9 +148,9 @@ async fn split_copy_video_refuses_a_full_cache_without_residue_then_converges() 
     assert!(rendition.manifest.lock().await.state(0).is_some_and(|state| state.is_materialized()));
 }
 
-// P49 AC-5: crash-before-rename. A segment whose bytes reached its temporary
-// but were never renamed is not adopted at restart; the retry replaces it with
-// one committed object, and the segment a viewer is reading is untouched.
+// P49 AC-5: crash-before-rename. Recovery ignores the prior writer's
+// temporary. The retry publishes through its own temporary, leaving both the
+// abandoned file and the segment a viewer is reading untouched.
 #[tokio::test]
 async fn split_copy_video_converges_after_a_crash_before_rename_without_touching_a_reader() {
     use crate::vodgen::Sink;
@@ -166,8 +166,15 @@ async fn split_copy_video_converges_after_a_crash_before_rename_without_touching
     };
     sink.materialize(0, vec![1; 4096]).await.expect("committed segment");
     rendition.attach_reader("english", 0).await;
-    let crashed = rendition.dir.path().join(format!("{}.tmp", segment_name(1)));
-    std::fs::write(&crashed, vec![9; 100]).expect("bytes that never reached their name");
+    let segment = segment_name(1);
+    let crashed = rendition
+        .dir
+        .path()
+        .join(format!(".{segment}.{}.tmp", uuid::Uuid::new_v4()));
+    let crash_bytes = [9; 100];
+    std::fs::write(&crashed, crash_bytes).expect("bytes that never reached their name");
+    let legacy = rendition.dir.path().join(format!("{segment}.tmp"));
+    std::fs::write(&legacy, crash_bytes).expect("residue from the legacy writer");
 
     {
         let mut manifest = rendition.manifest.lock().await;
@@ -178,9 +185,17 @@ async fn split_copy_video_converges_after_a_crash_before_rename_without_touching
             "a temporary is never adopted"
         );
     }
-    assert!(!crashed.exists(), "recovery cleared the legacy crash residue");
+    assert!(!legacy.exists(), "adoption reclaims the fixed legacy temporary");
     sink.materialize(1, vec![2; 4096]).await.expect("retry after the crash");
-    assert_eq!(std::fs::read(rendition.dir.path().join(segment_name(1))).expect("seg 1"), vec![2; 4096]);
+    assert_eq!(
+        std::fs::read(&crashed).expect("prior writer's temporary"),
+        crash_bytes,
+        "a retry owns only its own temporary"
+    );
+    assert_eq!(
+        std::fs::read(rendition.dir.path().join(segment)).expect("seg 1"),
+        vec![2; 4096]
+    );
     assert_eq!(std::fs::read(rendition.dir.path().join(segment_name(0))).expect("seg 0"), vec![1; 4096]);
     rendition.detach_media_reader(&serve.shared.pool, "english").await;
 }

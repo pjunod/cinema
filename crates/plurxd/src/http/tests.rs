@@ -18,6 +18,7 @@ mod delegation;
 mod playback_devices;
 mod playback_handoffs;
 mod public_copy_wire;
+mod resource_capacity;
 mod storage_domains;
 mod subtitle_generation;
 
@@ -1330,8 +1331,10 @@ async fn production_logout_fence_outlives_the_short_deadline() {
     );
 }
 
-#[test]
-fn route_deadline_inventory_is_total() {
+// AppState owns the DVR capture driver it spawns, so it is built inside
+// a runtime, as the daemon builds it.
+#[tokio::test]
+async fn route_deadline_inventory_is_total() {
     // axum does not expose a stable route-list API. Keep registrations
     // total by construction instead: every `.route` and `.nest` in
     // `router()` must be inside exactly one named group. The two aggregate
@@ -2446,6 +2449,8 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
     );
     assert_exact_store_inventory(
         include_str!("dvr.rs"),
+        // 43f648b3d: rule and recording commits run under the capture-intent
+        // protection through `run_dvr_write`, on a moved Store handle.
         &[
             "collect_overview:store.settings_snapshot",
             "collect_overview:store.dvr_overview_rows",
@@ -2456,6 +2461,8 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "configs:store.settings_snapshot",
             "status:store.list_dvr_recordings_in",
             "list_recordings:store.list_dvr_recordings",
+            "capture_commit_protection:store.has_local_dvr_commit_authority",
+            "create_recording:store.clone",
             "create_recording:store.insert_dvr_airing_with_event",
             "create_recording:store.get_dvr_recording_for_airing",
             "get_recording:store.get_dvr_recording",
@@ -2473,14 +2480,16 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "delete_recording:store.transition_dvr_recording_with_event",
             "delete_recording:store.get_dvr_recording",
             "restore_recording:store.get_dvr_recording",
-            "restore_recording:store.transition_dvr_recording_with_event",
+            "restore_recording:store.clone",
+            "restore_recording:store.as_ref",
             "restore_recording:store.get_dvr_recording",
             "schedule:store.list_dvr_schedule_window",
             "list_rules:store.list_dvr_rules",
             "create_rule:store.list_dvr_rules",
-            "create_rule:store.put_dvr_rule",
             "update_rule:store.get_dvr_rule",
-            "update_rule:store.put_dvr_rule",
+            "save_rule:store.has_local_dvr_commit_authority",
+            "save_rule:store.clone",
+            "save_rule:store.put_dvr_rule",
             "delete_rule:store.get_dvr_rule",
             "delete_rule:store.delete_dvr_rule",
             "reorder_rules:store.reorder_dvr_rules",
@@ -7805,12 +7814,35 @@ async fn a_logout_that_waits_out_the_admission_window_is_refused_and_changes_not
 /// A file-backed app plus a second handle on the same database, for the
 /// one thing a request cannot do: make a token look 91 days idle.
 fn test_app_with_fixture_store() -> (Router, AppState, SqliteStore) {
+    let (app, state, fixture, _) = test_app_with_fixture_store_and_runtime(None);
+    (app, state, fixture)
+}
+
+/// [`test_app_with_fixture_store`] holding a real node resource runtime, for
+/// a test whose route serves a direct play; keep the fixture alive with it.
+async fn test_app_with_fixture_store_with_runtime() -> (
+    Router,
+    AppState,
+    SqliteStore,
+    Option<crate::test_runtime::RealRuntime>,
+) {
+    test_app_with_fixture_store_and_runtime(crate::test_runtime::for_finite_serving().await)
+}
+
+fn test_app_with_fixture_store_and_runtime(
+    runtime: Option<crate::test_runtime::RealRuntime>,
+) -> (
+    Router,
+    AppState,
+    SqliteStore,
+    Option<crate::test_runtime::RealRuntime>,
+) {
     let base = crate::test_temp_path(format!("plurx-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&base).expect("test directory");
     let db = base.join("plurx.db");
     let store = SqliteStore::open(&db).expect("store");
     let fixture = SqliteStore::open(&db).expect("fixture handle");
-    let state = AppState::new(
+    let state = AppState::new_with_runtime(
         "test".into(),
         Arc::new(store),
         test_dirs(&base),
@@ -7818,8 +7850,11 @@ fn test_app_with_fixture_store() -> (Router, AppState, SqliteStore) {
         Default::default(),
         Default::default(),
         Arc::new(crate::logbuf::LogBuffer::new(64)),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
     );
-    (router(state.clone()), state, fixture)
+    (router(state.clone()), state, fixture, runtime)
 }
 
 #[tokio::test]
@@ -8999,6 +9034,9 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             // member to observe, so coverage and the consequence row are
             // `met` and the offset and NTP rows `unobservable`.
             "cluster_clock",
+            // Facts only, no switch: whether a cross-node adaptive grant is
+            // currently provable, and where peer encode time went.
+            "adaptive_remote_placement",
             "durable_cluster_work",
             // C1: what this node's indexer may do while it serves. All four
             // rows describe an idle standalone node here.
@@ -9285,6 +9323,10 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             // Empty FEL catalogue and statistics spool, asserted above.
             "refit_coverage",
             "refit_spool",
+            // Cross-node adaptive placement: a standalone clock admits a
+            // grant, and the placement counts are read from this process.
+            "remote_grant_policy",
+            "remote_placements",
             "rolling_contract_built",
             "runtime",
             "server_preparation_is_real",
@@ -11153,7 +11195,7 @@ async fn a_ttff_beacon_is_labelled_by_the_requesters_client_class() {
 #[tokio::test]
 async fn a_first_frame_beacon_settles_the_start_its_direct_play_opened() {
     use crate::playstart::StartPhase;
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let user = state
         .store
@@ -11399,7 +11441,7 @@ async fn a_replayed_create_and_a_direct_start_are_settled_by_their_first_frame()
     use plurx_core::domain::PlaybackEventQuery;
 
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     prepare_vod_copy_fixture(&state, s.file, 16).await;
@@ -13151,6 +13193,97 @@ async fn sharing_http_claim_approval_rotation_and_pending_catalogue_denial() {
     assert_eq!(active.1["state"], "active");
     assert_eq!(active.1["credential_generation"], 2);
     assert_eq!(active.1["scope_generation"], 1);
+    // The identity advertises the end route a receiver may use.
+    let identity = call(&peer, get("/sharing/v1/identity", None)).await;
+    assert!(identity.1["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .any(|f| f == "grant_end_v1"));
+    // The used invitation is no longer pending.
+    let open = call(&app, get("/api/v1/sharing/invitations", Some(&admin))).await;
+    assert_eq!(open.0, StatusCode::OK);
+    assert_eq!(open.1["invitations"], json!([]));
+    // Rename the recipient's local label with the expected current name.
+    let name_path = format!("/api/v1/sharing/exports/{grant_id}/name");
+    let renamed = call(
+        &app,
+        put(
+            &name_path,
+            Some(&admin),
+            json!({"expected_name":"Unverified fixture","name":"  Riley  "}),
+        ),
+    )
+    .await;
+    assert_eq!(renamed.0, StatusCode::OK);
+    let stale = call(
+        &app,
+        put(
+            &name_path,
+            Some(&admin),
+            json!({"expected_name":"Unverified fixture","name":"Other"}),
+        ),
+    )
+    .await;
+    assert_eq!(stale.0, StatusCode::CONFLICT);
+    let listed = call(&app, get("/api/v1/sharing/exports", Some(&admin))).await;
+    assert_eq!(listed.1["exports"][0]["recipient_name"], "Riley");
+    assert_eq!(listed.1["ended"], json!([]));
+    // The recipient ends its own grant: no longer a row, shown once as a
+    // notice, and the credential stops authorizing anything.
+    let end = |credential: &Secret| {
+        Request::builder()
+            .method("POST")
+            .uri("/sharing/v1/grant/end")
+            .header(
+                "authorization",
+                format!("CinemaShare {}", credential.expose()),
+            )
+            .body(Body::empty())
+            .expect("end request")
+    };
+    assert_eq!(
+        call(&peer, end(&replacement)).await.1,
+        json!({"ended":true})
+    );
+    assert_eq!(
+        call(&peer, end(&replacement)).await.0,
+        StatusCode::OK,
+        "idempotent"
+    );
+    assert_eq!(
+        call(
+            &peer,
+            end(&plurx_core::sharing::new_secret().expect("stranger"))
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&peer, peer_get("/sharing/v1/endpoints", &replacement))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let listed = call(&app, get("/api/v1/sharing/exports", Some(&admin))).await;
+    assert_eq!(listed.1["exports"], json!([]));
+    assert_eq!(listed.1["ended"][0]["recipient_name"], "Riley");
+    // Dismissing the notice (DELETE) removes it from every list.
+    let path = format!("/api/v1/sharing/exports/{grant_id}");
+    assert_eq!(
+        call(&app, delete(&path, Some(&admin))).await.0,
+        StatusCode::OK
+    );
+    let listed = call(&app, get("/api/v1/sharing/exports", Some(&admin))).await;
+    assert_eq!(listed.1["exports"], json!([]));
+    assert_eq!(listed.1["ended"], json!([]));
+    assert_eq!(
+        call(&peer, peer_get("/sharing/v1/grant", &replacement))
+            .await
+            .1["state"],
+        "revoked"
+    );
 }
 
 // ---- seeded integration surface -----------------------------------------
@@ -13173,6 +13306,29 @@ fn test_state_with_system(system: crate::state::SystemInfo) -> (Router, AppState
 
 fn test_state() -> (Router, AppState) {
     test_state_with_system(Default::default())
+}
+
+/// [`test_state`] holding a real node resource runtime, for a test whose
+/// route serves finite VOD or a direct play (on Linux both open through the
+/// runtime, as the daemon's state always holds one); keep the returned
+/// fixture alive with the state.
+async fn test_state_with_runtime() -> (Router, AppState, Option<crate::test_runtime::RealRuntime>) {
+    let runtime = crate::test_runtime::for_finite_serving().await;
+    let store = SqliteStore::open_in_memory().expect("store");
+    let base = crate::test_temp_path(format!("plurx-it-{}", uuid::Uuid::new_v4()));
+    let state = AppState::new_with_runtime(
+        "test".into(),
+        Arc::new(store),
+        test_dirs(&base),
+        "test-node".into(),
+        Default::default(),
+        Default::default(),
+        Arc::new(crate::logbuf::LogBuffer::new(64)),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
+    );
+    (router(state.clone()), state, runtime)
 }
 
 fn test_state_with_dv_disk_tools() -> (Router, AppState) {
@@ -15173,7 +15329,7 @@ async fn seed_home(state: &AppState) -> HomeSeed {
 
 #[tokio::test]
 async fn photos_serve_as_bytes_with_ranges() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let token = setup_admin(&app).await;
     let h = seed_home(&state).await;
 
@@ -16592,7 +16748,7 @@ async fn android_dv_delivery_http_boundaries_bind_conversion_to_hls_and_narrow_p
 #[tokio::test]
 async fn the_ladder_is_advertised_and_stray_heights_snap() {
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     // Encoded VOD must satisfy both requests without the retained engine.
@@ -16675,6 +16831,18 @@ async fn the_ladder_is_advertised_and_stray_heights_snap() {
     assert_eq!(body["ladder"][0]["total_kbps"], 4_160, "{body}");
     assert_eq!(body["ladder"][0]["peak_kbps"], 6_160, "{body}");
 
+    let runtime = runtime
+        .as_ref()
+        .map(crate::test_runtime::RealRuntime::handle);
+    let cpu_in_use = || {
+        runtime.as_ref().map(|runtime| {
+            runtime
+                .accounting()
+                .map(|accounting| accounting.used.cpu_ns_per_second)
+                .ok()
+        })
+    };
+    let idle_cpu = cpu_in_use();
     for (playback_id, height, expected_height) in [("pb-snap", 850, 720), ("pb-promise", 900, 900)]
     {
         let (status, body) = call(
@@ -16689,10 +16857,26 @@ async fn the_ladder_is_advertised_and_stray_heights_snap() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["vod"], true, "{body}");
         assert_eq!(body["height"], expected_height, "{body}");
-        state
-            .transcode
-            .stop_session(body["session_id"].as_str().expect("session id"), "test")
-            .await;
+        // An encoded rendition outlives an ordinary session end as a dormant
+        // owner of its admitted work. The operator stop retires it, as the
+        // Activity page does, so the next start is not refused for it.
+        let session = body["session_id"].as_str().expect("session id");
+        let (status, body) = call(
+            &app,
+            delete(
+                &format!("/api/v1/activity/sessions/{session}"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while cpu_in_use() != idle_cpu {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the stopped encode returns its CPU claim");
     }
 }
 
@@ -17045,7 +17229,7 @@ async fn library_resolution_sort_is_ordered_by_the_resolution_each_row_carries()
 
 #[tokio::test]
 async fn seeded_read_surface() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
 
@@ -19278,7 +19462,7 @@ fn ranged(uri: &str, from: u64, to: u64) -> Request<Body> {
 /// guard" and no test would have objected.
 #[tokio::test]
 async fn serving_refuses_a_file_whose_length_left_its_recorded_size_behind() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
     let uri = format!("/api/v1/files/{}/direct?token={admin}", seeded.file);
@@ -19308,7 +19492,7 @@ async fn serving_refuses_a_file_whose_length_left_its_recorded_size_behind() {
 
 #[tokio::test]
 async fn original_download_supports_ranges_without_registering_playback() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
     let uri = format!("/api/v1/files/{}/download?token={admin}", seeded.file);
@@ -19345,7 +19529,7 @@ async fn original_download_supports_ranges_without_registering_playback() {
 #[tokio::test]
 async fn a_direct_play_get_credits_exactly_its_body_to_delivered_bytes() {
     use crate::telemetry::delivered_bytes_on_this_thread;
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     let uri = format!("/api/v1/files/{}/direct?token={admin}", s.file);
@@ -19431,7 +19615,7 @@ async fn a_direct_play_get_credits_exactly_its_body_to_delivered_bytes() {
 /// the player rather than the request.
 #[tokio::test]
 async fn a_direct_play_is_one_viewer_however_many_ranges_it_takes() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
 
@@ -19738,7 +19922,7 @@ async fn vod_switched_off_is_served_by_the_retained_engine_unless_recovery_is_of
 #[tokio::test]
 async fn every_delivery_method_is_listed_under_its_own_name() {
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     // Every HLS row must come from immutable VOD, never live recovery.
@@ -19789,6 +19973,45 @@ async fn every_delivery_method_is_listed_under_its_own_name() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{copy}");
+    // This fixture runtime has no delegated native root, so each finite
+    // producer's peak is unknown and producers run one at a time (the
+    // intended policy). Read the copy through to its end, as a player that
+    // buffered it would, so its producer completes before the encoded start;
+    // the copy session itself stays live.
+    let copy_session = copy["session_id"].as_str().expect("copy session");
+    let (status, playlist) = body_of(
+        &app,
+        get_q(&format!("/api/v1/hls/{copy_session}/index.m3u8")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let playlist = String::from_utf8(playlist).expect("copy playlist utf8");
+    for segment in playlist
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let (status, _) = body_of(
+            &app,
+            get_q(&format!("/api/v1/hls/{copy_session}/{segment}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{segment}");
+    }
+    if let Some(runtime) = runtime
+        .as_ref()
+        .map(crate::test_runtime::RealRuntime::handle)
+    {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while runtime
+                .accounting()
+                .is_ok_and(|accounting| accounting.unknown_peak_producers != 0)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the completed copy producer leaves the node");
+    }
 
     // 4. Immutable encoded VOD.
     let (st, tx) = call(
@@ -20390,7 +20613,7 @@ async fn stream_delivery_paths() {
 #[tokio::test]
 async fn hls_http_endpoints() {
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     // Every compatibility shape in this test must stay on immutable VOD.
@@ -21783,7 +22006,7 @@ async fn decision_marks_which_subtitles_can_be_native_hls_renditions() {
 
 #[tokio::test]
 async fn plex_write_image_and_part_paths() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
 

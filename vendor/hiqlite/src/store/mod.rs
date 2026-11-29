@@ -144,7 +144,7 @@ pub(crate) async fn start_raft_db(
             node_config,
         ),
         snapshot_transport: snapshot_transport.clone(),
-        idle_connections: Default::default(),
+        idle_connections: snapshot_transport.idle_raft_connections(),
     };
 
     let shutdown_handle = log_store.shutdown_handle();
@@ -260,7 +260,7 @@ where
             node_config,
         ),
         snapshot_transport: snapshot_transport.clone(),
-        idle_connections: Default::default(),
+        idle_connections: snapshot_transport.idle_raft_connections(),
     };
 
     let tx_caches = state_machine_store.tx_caches.clone();

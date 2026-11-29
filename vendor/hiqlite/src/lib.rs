@@ -56,7 +56,8 @@ pub const LEADER_RETRY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(14);
 #[cfg(feature = "sqlite")]
 pub use crate::client::{
     DB_LOCAL_READ_PROTOCOL_VERSION, DbQuorumWatermark, LocalDbCoreStop, LocalDbMembershipSnapshot,
-    LocalDbRaftMetrics, LocalDbRaftSnapshot, WriteAck,
+    LocalDbRaftMetrics, LocalDbRaftSnapshot, LocalSingletonAuthorityWatch,
+    LocalSingletonWriteAuthority, WriteAck,
 };
 /// The database Raft metrics [`Client::metrics_db`] returns (Raft ids are `u64`), named so a
 /// caller can forward them without depending on `openraft` itself (Plurx).
@@ -85,8 +86,9 @@ pub use crate::store::state_machine::sqlite::state_machine::{
 };
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub use crate::transport_status::{
-    LocalSnapshotTransportStatus, SnapshotTransportDirection, SnapshotTransportObservation,
-    SnapshotTransportPhase, SnapshotTransportStatus,
+    LocalSnapshotTransportStatus, RaftConnectionCount, RaftConnectionDirection,
+    SnapshotTransportDirection, SnapshotTransportObservation, SnapshotTransportPhase,
+    SnapshotTransportStatus,
 };
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub use crate::{client::Client, error::Error};

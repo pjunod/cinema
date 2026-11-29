@@ -927,13 +927,54 @@ class TestDiskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             plan = Path(directory) / "plan.json"
             plan.write_text(json.dumps({"shards": 1, "filters": ["all()"], "serial_filters": []}))
-            with mock.patch.object(ru, "require_test_disk",
-                                   side_effect=ru.UnitsError("full")) as check, \
+            state = Path(directory) / "checkout"
+            with mock.patch.object(ru, "STATE", state), \
+                    mock.patch.dict(os.environ), \
+                    mock.patch.object(ru, "require_test_disk",
+                                      side_effect=ru.UnitsError("full")) as check, \
                     mock.patch.object(ru, "run_nextest") as nextest:
                 with self.assertRaises(ru.UnitsError):
                     ru.run_shard(plan, "archive.tar.zst", 1, 2)
-            check.assert_called_once_with()
+            tempfile.tempdir = None
+            check.assert_called_once()
+            test_tmp = check.call_args.args[0]
+            self.assertEqual(test_tmp.parent, state.resolve())
             nextest.assert_not_called()
+            self.assertFalse(test_tmp.exists())
+
+    def test_the_shard_runs_its_tests_under_an_empty_checkout_temp_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "plan.json"
+            plan.write_text(json.dumps({"shards": 1, "filters": ["all()"], "serial_filters": []}))
+            state = Path(directory) / "checkout"
+            state.mkdir()
+            sibling = Path(directory) / "other-owner"
+            sibling.mkdir()
+            sentinel = sibling / "left-by-another-shard"
+            sentinel.write_text("retain")
+            stale_link = state / "tmp"
+            stale_link.symlink_to(sibling, target_is_directory=True)
+            seen = {}
+
+            def disk(path):
+                seen["tmpdir"] = os.environ["TMPDIR"]
+                seen["gettempdir"] = tempfile.gettempdir()
+                seen["entries"] = sorted(p.name for p in Path(path).iterdir())
+                raise ru.UnitsError("stop after the temp directory is chosen")
+
+            with mock.patch.object(ru, "STATE", state), \
+                    mock.patch.dict(os.environ), \
+                    mock.patch.object(ru, "require_test_disk", side_effect=disk):
+                with self.assertRaises(ru.UnitsError):
+                    ru.run_shard(plan, "archive.tar.zst", 1, 2)
+            tempfile.tempdir = None
+            test_tmp = Path(seen["tmpdir"])
+            self.assertEqual(test_tmp.parent, state.resolve())
+            self.assertEqual(seen["gettempdir"], str(test_tmp))
+            self.assertEqual(seen["entries"], [])
+            self.assertFalse(test_tmp.exists())
+            self.assertTrue(stale_link.is_symlink())
+            self.assertEqual(sentinel.read_text(), "retain")
 
 
 if __name__ == "__main__":

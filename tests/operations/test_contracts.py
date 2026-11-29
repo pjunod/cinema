@@ -2007,6 +2007,31 @@ assert.equal(context.ACT_TIMER, null);
                 for name, block in jobs.items():
                     self.assertTrue(set(workflow_job_needs(block)) <= jobs.keys(), name)
 
+    def test_effort_compile_pool_checks_real_bounds_before_compilation(self):
+        job = workflow_job_blocks(".github/workflows/effort-ci.yml")["rust_compile"]
+        header = job.split("    steps:", 1)[0]
+        self.assertEqual(self_hosted_label_sets(header), [("ci-nonvoter-compile-amd64",)])
+        self.assertIn("options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096", header)
+        steps = workflow_step_blocks(job)
+        bound_check = steps["Verify effective nonvoter resource bounds"]
+        for fact in (
+            "memory.max=21474836480",
+            "memory.swap.max=0",
+            "cpu.max=400000 100000",
+            "cpuset.cpus.effective=0-3",
+            "pids.max=4096",
+            'if [ "$actual" != "$expected" ]; then',
+        ):
+            self.assertIn(fact, bound_check)
+        names = list(steps)
+        self.assertLess(names.index("Verify effective nonvoter resource bounds"), names.index("Check out the candidate"))
+        self.assertLess(names.index("Require the gate image built from this tree"),
+                        names.index("Compile every Rust target without executing tests"))
+        compile_step = steps["Compile every Rust target without executing tests"]
+        self.assertIn("make effort-rust-check", compile_step)
+        self.assertIn("make hiqlite-vendor-clippy", compile_step)
+        self.assertNotIn("cargo test", job)
+
     def test_pr_ci_selects_expensive_surfaces_and_has_one_aggregate_gate(self):
         workflow = read(".github/workflows/ci.yml")
         fast_lane = read(".github/workflows/main-fast-lane.yml")
@@ -4371,7 +4396,7 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertEqual(len(contract_commands), 7)
         self.assertEqual(contract_commands[0], 'test "$(uname -s)" = Linux')
-        self.assertIn("PLURX_EXPECT_TEST_COUNT=79", contract_commands[1])
+        self.assertIn("PLURX_EXPECT_TEST_COUNT=85", contract_commands[1])
         self.assertIn("PLURX_EXPECT_TEST_NAMES=", contract_commands[1])
         self.assertIn("scripts/require-test-count", contract_commands[1])
         self.assertIn("transport_recovery --lib", contract_commands[1])
