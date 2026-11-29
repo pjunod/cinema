@@ -2416,8 +2416,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(set(jobs), {"coverage"})
         coverage = jobs["coverage"]
         self.assertEqual(workflow_job_needs(coverage), ())
-        self.assertIn("github.server_url != 'https://github.com'", coverage)
-        self.assertIn("github.ref == 'refs/heads/main'", coverage)
+        self.assertIn("github.server_url != 'https://github.com'", workflow)
+        self.assertIn("if: github.ref == 'refs/heads/main'", coverage)
         self.assertIn("ref: main", coverage)
         self.assertIn("persist-credentials: false", coverage)
         self.assertIn("components: llvm-tools-preview", coverage)
