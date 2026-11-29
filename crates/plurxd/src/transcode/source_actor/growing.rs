@@ -574,18 +574,6 @@ impl SourceViewerActor {
     }
 }
 
-/// Records why a start stage refused, for the one "Source producer startup
-/// failed" line, and answers with the refusal's class.
-fn refused_because<E: std::fmt::Display>(
-    reason: &mut Option<String>,
-    class: SourceWorkerError,
-) -> impl FnOnce(E) -> SourceWorkerError + '_ {
-    move |error| {
-        *reason = Some(error.to_string());
-        class
-    }
-}
-
 impl TranscodeManager {
     // `stage` and `reason` are the caller's one startup-failure record, kept
     // as two out-parameters so the owner's many stage assignments stay plain.
