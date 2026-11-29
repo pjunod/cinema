@@ -1984,7 +1984,9 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
             .transpose()
     }
     async fn source_start_refusal_stage_capable(&self, node_id: &str) -> Result<bool, StoreError> {
-        let rows = self.sharing_read("SELECT json_quote(EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND c.capability=$2)) AS payload", vec![node_id.to_owned().into(), SOURCE_START_REFUSAL_STAGE_CAPABILITY.to_owned().into()]).await?;
+        // Advisory: a lagging replica only withholds or names an optional
+        // stage, so this never costs the Start a leader round trip.
+        let rows = self.sharing_read_local("SELECT json_quote(EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND c.capability=$2)) AS payload", vec![node_id.to_owned().into(), SOURCE_START_REFUSAL_STAGE_CAPABILITY.to_owned().into()]).await?;
         Ok(rows.first().is_some_and(|row| row == "1"))
     }
     async fn source_copy_coordination_capable(&self, node_id: &str) -> Result<bool, StoreError> {

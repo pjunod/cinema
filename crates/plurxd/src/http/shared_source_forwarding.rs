@@ -476,6 +476,47 @@ fn forward_start_refusal(receiver_affirmed: bool, owner_capable: bool) -> Option
     (receiver_affirmed && owner_capable)
         .then(|| super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE.to_owned())
 }
+/// The field for a forwarded Start to `owner`, read at most once per Start
+/// (`known` keeps the answer for the next hop to the same owner). The owner's
+/// capability is an advisory read of the local replica, bounded by the
+/// Start's deadline; a slow or failed read sends no field, so this optional
+/// diagnostic can neither fail nor delay the Start beyond its own budget.
+async fn start_refusal_field(
+    state: &AppState,
+    headers: &HeaderMap,
+    op: Operation,
+    owner: &str,
+    deadline: Instant,
+    known: &mut Option<(String, Option<String>)>,
+) -> Option<String> {
+    if op != Operation::Start
+        || !super::receiver_presentation::authenticated_receiver_start_refusal_stage(headers)
+    {
+        return None;
+    }
+    if let Some((_, field)) = known.as_ref().filter(|(node, _)| node == owner) {
+        return field.clone();
+    }
+    let capable = match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        state.store.source_start_refusal_stage_capable(owner),
+    )
+    .await
+    {
+        Ok(Ok(capable)) => capable,
+        Ok(Err(error)) => {
+            tracing::debug!(target: "plurx::sharing", owner, error = %error, "Start refusal stage capability unread; forwarding without it");
+            false
+        }
+        Err(_) => {
+            tracing::debug!(target: "plurx::sharing", owner, "Start refusal stage capability read reached the Start deadline; forwarding without it");
+            false
+        }
+    };
+    let field = forward_start_refusal(true, capable);
+    *known = Some((owner.to_owned(), field.clone()));
+    field
+}
 /// What a forwarded owner takes from that field: only the exact affirmation.
 fn forwarded_start_refusal(field: Option<&str>) -> bool {
     field == Some(super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE)
@@ -1385,6 +1426,8 @@ async fn route(
     trace.at("ingress.credit");
     let permit = credit(op)?;
     let deadline = began + op.budget();
+    // One capability read per Start, reused by PREPARE and CONTROL.
+    let mut start_refusal_known: Option<(String, Option<String>)> = None;
     let headers = SourceHeaders::from(parts.headers.clone());
     trace.at("ingress.connection");
     let connection = parts
@@ -1507,21 +1550,15 @@ async fn route(
                 let driver =
                     capture_driver(&state, &connection, &fresh.candidate_node_id, deadline).await?;
                 trace.at("ingress.prepare");
-                let receiver_start_refusal = if op == Operation::Start
-                    && super::receiver_presentation::authenticated_receiver_start_refusal_stage(
-                        &parts.headers,
-                    ) {
-                    forward_start_refusal(
-                        true,
-                        state
-                            .store
-                            .source_start_refusal_stage_capable(&fresh.candidate_node_id)
-                            .await
-                            .unwrap_or(false),
-                    )
-                } else {
-                    None
-                };
+                let receiver_start_refusal = start_refusal_field(
+                    &state,
+                    &parts.headers,
+                    op,
+                    &fresh.candidate_node_id,
+                    deadline,
+                    &mut start_refusal_known,
+                )
+                .await;
                 let prepare = FreshRequest {
                     path: path.clone(),
                     canonical_body: canonical_body.clone(),
@@ -1644,21 +1681,15 @@ async fn route(
         trace.at("ingress.owner_dispatch");
         // A Start's refusal names its stage only for a receiver that asked,
         // and only through an owner that decodes the field.
-        let receiver_start_refusal = if op == Operation::Start
-            && super::receiver_presentation::authenticated_receiver_start_refusal_stage(
-                &parts.headers,
-            ) {
-            forward_start_refusal(
-                true,
-                state
-                    .store
-                    .source_start_refusal_stage_capable(&authority.owner_node_id)
-                    .await
-                    .unwrap_or(false),
-            )
-        } else {
-            None
-        };
+        let receiver_start_refusal = start_refusal_field(
+            &state,
+            &parts.headers,
+            op,
+            &authority.owner_node_id,
+            deadline,
+            &mut start_refusal_known,
+        )
+        .await;
         let wire = ForwardRequest {
             path: path.clone(),
             canonical_body,

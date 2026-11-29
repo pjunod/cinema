@@ -71,6 +71,9 @@ enum ForwardingScenario {
     OwnerRestart,
     OwnerRestartNaturalAck,
     OwnerRestartSameDriverEnd,
+    /// AC-7: an affirmed Start the owner refuses, with and without the
+    /// owner's refusal-stage capability.
+    RefusedStage,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -228,12 +231,93 @@ async fn sharing_source_nonowner_dolby_vision_start_is_preserved_and_not_marked_
     .await
     .expect("finite real-member Dolby Vision forwarding fixture");
 }
+/// AC-7 in the production shape: the ingress is not the owner. An affirmed
+/// Start that the owner refuses is answered with the owner's stage while the
+/// owner's current heartbeat advertises the capability; once that row is
+/// stale (an owner rolled back to an older build), the same Start is answered
+/// the same way with no stage, because the ingress sends no field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_refusal_names_its_stage_only_through_a_capable_owner() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::RefusedStage,
+            SourceFixtureMode::Copy,
+        ),
+    ))
+    .await
+    .expect("finite real-member forwarded refusal fixture");
+}
+/// `fresh`: a new Start (its own request id), rather than the fixture's.
+async fn affirmed_forwarded_start(
+    sender: &mut hyper::client::conn::http2::SendRequest<axum::body::Body>,
+    path: &str,
+    worker: &super::RealSourceStartFixture,
+    fresh: bool,
+) -> (StatusCode, Value) {
+    let body = if fresh {
+        let mut recipe: Value = serde_json::from_slice(&worker.request).expect("canonical recipe");
+        recipe["session"]["request_id"] = json!(uuid::Uuid::new_v4().to_string());
+        serde_json::to_vec(&recipe).expect("fresh Start body")
+    } else {
+        worker.request.clone()
+    };
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .body(axum::body::Body::from(body))
+        .expect("affirmed Start request");
+    *request.headers_mut() = worker.headers.clone();
+    request.headers_mut().insert(
+        super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER,
+        super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE
+            .parse()
+            .expect("affirmation header"),
+    );
+    let response = sender
+        .send_request(request)
+        .await
+        .expect("forwarded affirmed Start");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 128 * 1024)
+        .await
+        .expect("refusal body");
+    let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        panic!("typed refusal: {}", String::from_utf8_lossy(&bytes));
+    });
+    (status, body)
+}
+async fn ingress_sees_owner_capability(
+    ingress: &crate::state::AppState,
+    owner: &str,
+    expected: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if ingress
+                .store
+                .source_start_refusal_stage_capable(owner)
+                .await
+                .is_ok_and(|capable| capable == expected)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the ingress replica applied the owner's capability row");
+}
 async fn actual_nonowner_forwarding(
     fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
     scenario: ForwardingScenario,
     mode: SourceFixtureMode,
 ) {
     let clocked = scenario == ForwardingScenario::Clocked;
+    let refused_stage = scenario == ForwardingScenario::RefusedStage;
     let range = matches!(
         mode,
         SourceFixtureMode::RangeCopy | SourceFixtureMode::RangeNativeCopy
@@ -440,6 +524,55 @@ async fn actual_nonowner_forwarding(
     // Both real voters and the worker's placement are established above.
     // Keep the worker roster stable through the cold Start and rejoin.
     worker.keep_fixture_membership_stable().await;
+    if refused_stage {
+        // The owner's start is refused: VOD presentation is off.
+        worker
+            .state
+            .store
+            .put_setting(plurx_core::store::keys::VOD_PRESENTATION, " 0 ")
+            .await
+            .expect("VOD presentation off");
+        let owner = worker.state.node_id.clone();
+        // Its single stabilised heartbeat stamped the capability.
+        ingress_sees_owner_capability(&ingress, &owner, true).await;
+        let (status, named) = affirmed_forwarded_start(&mut sender, &path, &worker, false).await;
+        assert!(!status.is_success(), "{named}");
+        let stage = named["stage"].as_str().unwrap_or_else(|| {
+            panic!("a capable owner names the stage: {named}");
+        });
+        assert!(super::SOURCE_START_STAGES.contains(&stage), "{named}");
+        // The owner rolls back to an older build: its capability row no
+        // longer carries its current heartbeat.
+        selected
+            .local_client()
+            .expect("actual ingress local client")
+            .execute(
+                "UPDATE cluster_node_capabilities SET last_seen_at=last_seen_at-1 \
+                 WHERE node_id=$1 AND capability=$2",
+                hiqlite::params!(
+                    owner.as_str(),
+                    plurx_core::store::sharing_source_sessions::SOURCE_START_REFUSAL_STAGE_CAPABILITY
+                ),
+            )
+            .await
+            .expect("stale capability row");
+        ingress_sees_owner_capability(&ingress, &owner, false).await;
+        // A new Start, refused the same way, so only the capability differs.
+        let (again, unnamed) = affirmed_forwarded_start(&mut sender, &path, &worker, true).await;
+        assert_eq!(again, status, "{unnamed}");
+        assert_eq!(unnamed["code"], named["code"], "{unnamed}");
+        assert!(unnamed.get("stage").is_none(), "{unnamed}");
+        drop(sender);
+        drop(driver);
+        ingress_server.finish().await;
+        worker_server.finish().await;
+        selected
+            .shutdown()
+            .await
+            .expect("second actual voter shutdown");
+        worker.shutdown().await;
+        return;
+    }
     if clocked {
         // The owner cannot publish while its software capacity is held.
         let hold = worker
