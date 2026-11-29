@@ -437,7 +437,7 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
     for value in ('commit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452',
                   'host: x86_64-unknown-linux-gnu', 'release: 1.97.1'):
         receipts.require(value in lines, 'Historical Rust compiler identity is missing')
-    targets = native.workspace_targets(source)
+    targets = native.workspace_targets(source, allow_unfinished_final_target=jobs[0]['status'] == 'failure')
     invalidated = check_changes(record, candidate, targets)
     retained = {target: [name for name, status in row['outcomes'].items()
                          if status == 'pass' and target + '::' + name not in invalidated]
