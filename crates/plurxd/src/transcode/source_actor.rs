@@ -2260,9 +2260,11 @@ impl TranscodeManager {
                     .ok()
                     .and_then(|ordinal| prepared.file().subtitle_streams.get(ordinal))
                     .ok_or(SourceWorkerError::Unsupported)?;
+                let burn = plurx_core::transcode::SubtitleBurn::for_codec(index, &stream.codec)
+                    .map_err(|_| SourceWorkerError::Unsupported)?;
                 Some(super::source_preparation::SourceBurnAsk {
-                    subtitle_index: index,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
+                    subtitle_index: burn.subtitle_index,
+                    bitmap: burn.bitmap,
                     runtime_dir: self.runtime_cache.clone(),
                 })
             }
@@ -2435,6 +2437,7 @@ impl TranscodeManager {
                     Some("vod_invalid_height") => "invalid_height",
                     Some("vod_audio_track_missing") => "audio_track_missing",
                     Some("vod_subtitle_track_missing") => "subtitle_track_missing",
+                    Some("vod_subtitle_undeliverable") => "subtitle_undeliverable",
                     Some("vod_subtitle_burn_unavailable") => "subtitle_burn_unavailable",
                     Some("vod_frame_cadence_unknown") => "frame_cadence_unknown",
                     Some("vod_decoder_plan_refused") => "decoder_plan_refused",
