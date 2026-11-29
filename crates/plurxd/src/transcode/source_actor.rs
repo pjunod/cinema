@@ -1604,6 +1604,9 @@ impl SourceViewerActor {
                                     &video,
                                     sequence,
                                     context.media_origin_seconds,
+                                    // A full-film session's timeline begins at
+                                    // decode time zero.
+                                    0,
                                     &custody,
                                     deadline,
                                 )
