@@ -407,11 +407,16 @@ async fn probe_with_input(
     // than its display label. A Dolby Vision stream can still carry a PQ or
     // HLG base layer; `detect_hdr` intentionally labels that stream DOVI first,
     // but that label must not suppress the bounded frame observation.
-    if transfer_unsignalled || result.luminance_source.as_deref() == Some("none") {
+    // A plain-HDR10 HEVC or AV1 stream may be HDR10+, which only its frames
+    // show (`hdr10plus_left_to_frames`).
+    if transfer_unsignalled
+        || result.luminance_source.as_deref() == Some("none")
+        || hdr10plus_left_to_frames(&result)
+    {
         // A failed frame read leaves the stream observation in place (`none`,
-        // or SDR for an unsignalled transfer): the scan's job is the stream
-        // document, and a later probe document is what earns the file another
-        // look.
+        // or SDR for an unsignalled transfer, or HDR10): the scan's job is the
+        // stream document, and a later probe document is what earns the file
+        // another look.
         if let Ok(frame) =
             probe_first_frame(input_path, threads, "library scan first-frame probe").await
         {
@@ -421,6 +426,7 @@ async fn probe_with_input(
             if result.luminance_source.as_deref() == Some("none") {
                 apply_frame_luminance(&mut result, &frame);
             }
+            apply_frame_hdr10plus(&mut result, &frame);
         }
     }
     // Container comes from the extension — the decision engine keys on it
@@ -488,6 +494,7 @@ pub fn classify_frame_dynamic_range(probe_json: &str, frame: &Value) -> Option<F
         return None;
     }
     apply_frame_dynamic_range(&mut result, &document, frame);
+    apply_frame_hdr10plus(&mut result, frame);
     let hdr = result.hdr.take()?;
     if result.luminance_source.as_deref() == Some("none") {
         apply_frame_luminance(&mut result, frame);
@@ -500,6 +507,28 @@ pub fn classify_frame_dynamic_range(probe_json: &str, frame: &Value) -> Option<F
         mastering_max_luminance: result.mastering_max_luminance,
         luminance_source: result.luminance_source.unwrap_or_else(|| "none".to_owned()),
     })
+}
+
+/// Whether a retained stream document is one the scanner would now ask its
+/// first frame about HDR10+ (see `hdr10plus_left_to_frames`). The HDR10+
+/// backfill's eligibility, so it reads exactly the rows a fresh scan would.
+pub fn stored_document_may_carry_hdr10plus(probe_json: &str) -> bool {
+    serde_json::from_str::<Value>(probe_json)
+        .is_ok_and(|document| hdr10plus_left_to_frames(&parse_probe_json(&document)))
+}
+
+/// Whether a retained plain-HDR10 document's first frame shows HDR10+, by the
+/// scanner's own rule. False when the document is not eligible.
+pub fn frame_shows_hdr10plus(probe_json: &str, frame: &Value) -> bool {
+    let Ok(document) = serde_json::from_str::<Value>(probe_json) else {
+        return false;
+    };
+    let mut result = parse_probe_json(&document);
+    if !hdr10plus_left_to_frames(&result) {
+        return false;
+    }
+    apply_frame_hdr10plus(&mut result, frame);
+    result.hdr_format.as_deref() == Some("HDR10+")
 }
 
 /// The scanner's bounded first-frame read (one frame, one thread, 30 s /
@@ -798,6 +827,56 @@ fn apply_frame_dynamic_range(result: &mut ProbeResult, document: &Value, frame: 
     apply_stream_luminance(result, &observed);
 }
 
+/// Whether a side-data list holds an SMPTE ST 2094-40 (HDR10+) record.
+///
+/// FFmpeg names it "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)" on a frame
+/// and "HDR10+ Dynamic Metadata (SMPTE 2094-40)" on a packet or stream. Other
+/// dynamic-metadata systems (CUVA HDR Vivid, "HDR Dynamic Metadata CUVA …")
+/// share the "Dynamic Metadata" words and are not HDR10+.
+fn carries_hdr10plus(entries: &[Value]) -> bool {
+    entries.iter().any(|side_data| {
+        side_data
+            .get("side_data_type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| {
+                kind.contains("SMPTE2094-40")
+                    || kind.contains("SMPTE 2094-40")
+                    || kind.contains("HDR10+")
+            })
+    })
+}
+
+/// Whether a PQ stream's HDR10+ can only be seen in its frames: the stream
+/// read classified it plain HDR10 (not Dolby Vision, whose own record decides
+/// it) and it is HEVC or AV1, the codecs that carry ST 2094-40 per frame.
+///
+/// HDR10+ is per-frame SEI (HEVC) or metadata OBUs (AV1), so FFprobe's
+/// stream read lists no record for it. Without this the catalogue labels
+/// every HDR10+ title "HDR10" (E-3EDECE2CA6, AC-2).
+fn hdr10plus_left_to_frames(result: &ProbeResult) -> bool {
+    result.hdr.as_deref() == Some("hdr10")
+        && result.hdr_format.as_deref() == Some("HDR10")
+        && matches!(result.video_codec.as_deref(), Some("hevc" | "av1"))
+}
+
+/// Label the stream HDR10+ when its first frame carries an ST 2094-40
+/// record. Only ever refines a plain-HDR10 label; any other verdict stands.
+fn apply_frame_hdr10plus(result: &mut ProbeResult, document: &Value) {
+    if !hdr10plus_left_to_frames(result) {
+        return;
+    }
+    let carried = document
+        .get("frames")
+        .and_then(Value::as_array)
+        .and_then(|frames| frames.first())
+        .and_then(|frame| frame.get("side_data_list"))
+        .and_then(Value::as_array)
+        .is_some_and(|entries| carries_hdr10plus(entries));
+    if carried {
+        result.hdr_format = Some("HDR10+".to_owned());
+    }
+}
+
 fn apply_frame_luminance(result: &mut ProbeResult, document: &Value) {
     let found = document
         .get("frames")
@@ -1075,16 +1154,11 @@ fn detect_hdr_format(stream: &Value) -> Option<String> {
         return Some("Dolby Vision".to_owned());
     }
 
-    // HDR10+ carries dynamic metadata (SMPTE 2094-40) as side data.
-    if let Some(list) = side {
-        if list.iter().any(|sd| {
-            sd.get("side_data_type")
-                .and_then(|v| v.as_str())
-                .map(|t| t.contains("Dynamic Metadata") || t.contains("SMPTE2094"))
-                .unwrap_or(false)
-        }) {
-            return Some("HDR10+".to_owned());
-        }
+    // HDR10+ carries dynamic metadata (SMPTE 2094-40) as side data. A stream
+    // read rarely shows it (it is per-frame SEI); `apply_frame_hdr10plus` asks
+    // the first frame for the same record.
+    if side.is_some_and(|list| carries_hdr10plus(list)) {
+        return Some("HDR10+".to_owned());
     }
 
     match stream.get("color_transfer").and_then(|v| v.as_str()) {
@@ -1693,6 +1767,129 @@ pub(crate) mod tests {
             &with_cover,
             &parse_probe_json(&with_cover)
         ));
+    }
+
+    /// The first frame of an HDR10+ HEVC Main10 stream exactly as FFprobe 9.1
+    /// prints it under `probe_first_frame`'s arguments (x265 4.3 encode with
+    /// `--dhdr10-info`; E-3EDECE2CA6). The stream read of the same file lists
+    /// no side data at all.
+    fn hdr10plus_first_frame() -> Value {
+        json!({"frames": [{
+            "color_space": "bt2020nc", "color_primaries": "bt2020",
+            "color_transfer": "smpte2084",
+            "side_data_list": [
+                {"side_data_type": "Content light level metadata",
+                 "max_content": 0, "max_average": 0},
+                {"side_data_type": "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"}
+            ]
+        }]})
+    }
+
+    fn pq_stream(codec: &str) -> Value {
+        let mut document = vui_only_stream(Some("smpte2084"), Some("bt2020"));
+        document["streams"][0]["codec_name"] = json!(codec);
+        document
+    }
+
+    #[test]
+    fn an_hdr10plus_stream_is_labelled_from_its_first_frame() {
+        for codec in ["hevc", "av1"] {
+            let document = pq_stream(codec);
+            let mut result = parse_probe_json(&document);
+            assert_eq!(
+                result.hdr_format.as_deref(),
+                Some("HDR10"),
+                "{codec}: stream read"
+            );
+            assert!(hdr10plus_left_to_frames(&result), "{codec}");
+            apply_frame_hdr10plus(&mut result, &hdr10plus_first_frame());
+            assert_eq!(
+                result.hdr.as_deref(),
+                Some("hdr10"),
+                "{codec}: coarse type unchanged"
+            );
+            assert_eq!(result.hdr_format.as_deref(), Some("HDR10+"), "{codec}");
+        }
+    }
+
+    #[test]
+    fn only_st_2094_40_makes_a_stream_hdr10plus() {
+        // A frame without the record, and CUVA HDR Vivid (which shares the
+        // "Dynamic Metadata" words), leave plain HDR10.
+        for side_data in [
+            json!([{"side_data_type": "Mastering display metadata"}]),
+            json!([{"side_data_type": "HDR Dynamic Metadata CUVA 005.1 2021 (Vivid)"}]),
+            json!([]),
+        ] {
+            let mut result = parse_probe_json(&pq_stream("hevc"));
+            apply_frame_hdr10plus(&mut result, &first_frame("smpte2084", side_data.clone()));
+            assert_eq!(result.hdr_format.as_deref(), Some("HDR10"), "{side_data}");
+        }
+        // The same rule at stream level: FFmpeg's packet name is HDR10+, the
+        // Vivid one is not.
+        let mut stream = pq_stream("hevc");
+        stream["streams"][0]["side_data_list"] =
+            json!([{"side_data_type": "HDR10+ Dynamic Metadata (SMPTE 2094-40)"}]);
+        assert_eq!(
+            parse_probe_json(&stream).hdr_format.as_deref(),
+            Some("HDR10+")
+        );
+        stream["streams"][0]["side_data_list"] =
+            json!([{"side_data_type": "HDR Dynamic Metadata CUVA 005.1 2021 (Vivid)"}]);
+        assert_eq!(
+            parse_probe_json(&stream).hdr_format.as_deref(),
+            Some("HDR10")
+        );
+    }
+
+    #[test]
+    fn only_a_plain_hdr10_hevc_or_av1_stream_asks_its_frame_for_hdr10plus() {
+        // HLG, SDR and an H.264 PQ stream are not HDR10+ candidates.
+        let hlg = vui_only_stream(Some("arib-std-b67"), Some("bt2020"));
+        let sdr = vui_only_stream(Some("bt709"), None);
+        let mut h264 = pq_stream("hevc");
+        h264["streams"][0]["codec_name"] = json!("h264");
+        for document in [hlg, sdr, h264] {
+            let mut result = parse_probe_json(&document);
+            assert!(!hdr10plus_left_to_frames(&result), "{document}");
+            let before = result.hdr_format.clone();
+            apply_frame_hdr10plus(&mut result, &hdr10plus_first_frame());
+            assert_eq!(result.hdr_format, before, "{document}");
+        }
+        // Dolby Vision is named from its configuration record.
+        let mut dovi = pq_stream("hevc");
+        dovi["streams"][0]["side_data_list"] = json!([{"side_data_type": "DOVI configuration record", "dv_profile": 8,
+                    "dv_bl_signal_compatibility_id": 1}]);
+        let result = parse_probe_json(&dovi);
+        assert!(!hdr10plus_left_to_frames(&result));
+    }
+
+    #[test]
+    fn a_catalogued_plain_hdr10_document_is_asked_about_hdr10plus() {
+        let hevc = serde_json::to_string(&pq_stream("hevc")).expect("json");
+        assert!(stored_document_may_carry_hdr10plus(&hevc));
+        assert!(frame_shows_hdr10plus(&hevc, &hdr10plus_first_frame()));
+        assert!(!frame_shows_hdr10plus(
+            &hevc,
+            &first_frame(
+                "smpte2084",
+                json!([{"side_data_type": "Mastering display metadata"}])
+            )
+        ));
+        let hlg =
+            serde_json::to_string(&vui_only_stream(Some("arib-std-b67"), None)).expect("json");
+        assert!(!stored_document_may_carry_hdr10plus(&hlg));
+        assert!(!frame_shows_hdr10plus(&hlg, &hdr10plus_first_frame()));
+        assert!(!stored_document_may_carry_hdr10plus("not json"));
+    }
+
+    #[test]
+    fn a_catalogued_unsignalled_hdr10plus_document_is_reclassified_hdr10plus() {
+        let pq = serde_json::to_string(&vui_only_stream(Some("unknown"), None)).expect("json");
+        let observed = classify_frame_dynamic_range(&pq, &hdr10plus_first_frame())
+            .expect("the first frame is PQ");
+        assert_eq!(observed.hdr, "hdr10");
+        assert_eq!(observed.hdr_format.as_deref(), Some("HDR10+"));
     }
 
     #[test]

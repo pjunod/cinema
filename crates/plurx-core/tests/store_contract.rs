@@ -595,6 +595,8 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_frame_luminance",
     "files_with_unsignalled_transfer",
     "set_file_frame_dynamic_range",
+    "files_with_plain_hdr10",
+    "set_file_hdr10plus",
     "set_file_dolby_vision",
     "get_file_probe_json",
     "playback_planning_snapshot",
@@ -22813,7 +22815,13 @@ fn contract_inventory_matches_every_store_method() {
     // place. Named in BACKGROUND_JOB_METHODS and exercised on both backends by
     // dv_title_jobs::title_verdicts_carry_forward_only_where_the_successor_reproduces_them.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 637, "review the Store method count");
+    // 637 -> 639: the HDR10+ first-frame walk on `MediaStore` (E-3EDECE2CA6):
+    // `files_with_plain_hdr10` pages plain-HDR10 HEVC/AV1 rows and
+    // `set_file_hdr10plus` relabels one fenced to that snapshot and to the row
+    // still being plain HDR10. Both are named in `MEDIA_METHODS` and covered on
+    // both backends by `hdr10plus_candidates_and_writes_are_exactly_fenced`.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 639, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -24289,6 +24297,157 @@ async fn unsignalled_transfer_candidates_and_writes_are_exactly_fenced() {
                 .collect::<Vec<_>>(),
             vec![second],
             "{backend}: a reclassified row leaves the candidate set"
+        );
+    })
+    .await;
+}
+
+/// The HDR10+ first-frame walk (E-3EDECE2CA6) lists plain-HDR10 HEVC and AV1
+/// rows by id, and its relabel lands only on the exact snapshot it listed
+/// while that row is still plain HDR10.
+#[tokio::test]
+async fn hdr10plus_candidates_and_writes_are_exactly_fenced() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "HDR10+".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/hdr10plus".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "HDR10+ fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed = |path: &'static str,
+                    codec: &'static str,
+                    hdr: Option<&'static str>,
+                    hdr_format: Option<&'static str>| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .upsert_file(
+                        item,
+                        path,
+                        10,
+                        20,
+                        &ProbeResult {
+                            video_codec: Some(codec.to_owned()),
+                            hdr: hdr.map(str::to_owned),
+                            hdr_format: hdr_format.map(str::to_owned),
+                            raw_json: Some(format!(
+                                r#"{{"streams":[{{"codec_type":"video","codec_name":"{codec}"}}],"p":"{path}"}}"#
+                            )),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+            }
+        };
+        let first = seed("/hdr10plus/a.mkv", "hevc", Some("hdr10"), Some("HDR10")).await;
+        seed("/hdr10plus/b.mkv", "h264", Some("hdr10"), Some("HDR10")).await;
+        seed("/hdr10plus/c.mkv", "hevc", Some("hlg"), Some("HLG")).await;
+        seed("/hdr10plus/d.mkv", "hevc", Some("hdr10"), Some("HDR10+")).await;
+        seed("/hdr10plus/e.mkv", "hevc", None, None).await;
+        let second = seed("/hdr10plus/f.mp4", "av1", Some("hdr10"), Some("HDR10")).await;
+
+        let page = store
+            .files_with_plain_hdr10(0, 1)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: first page: {error}"));
+        assert_eq!(
+            page.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![first],
+            "{backend}: bounded, ascending"
+        );
+        let after = store
+            .files_with_plain_hdr10(first, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: next page: {error}"));
+        assert_eq!(
+            after.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![second],
+            "{backend}: only plain-HDR10 HEVC or AV1 rows, strictly after the cursor"
+        );
+
+        let candidate = page.into_iter().next().expect("candidate");
+        let mut stale_mtime = candidate.clone();
+        stale_mtime.mtime += 1;
+        let mut stale_size = candidate.clone();
+        stale_size.size += 1;
+        let mut stale_path = candidate.clone();
+        stale_path.path = "/hdr10plus/elsewhere.mkv".into();
+        let mut stale_probe = candidate.clone();
+        stale_probe.probe_json = r#"{"streams":[],"p":"rescanned"}"#.into();
+        let label = |store: Arc<dyn Store>| async move {
+            store
+                .get_file(first)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+                .expect("stored file")
+                .hdr_format
+        };
+        for (field, stale) in [
+            ("mtime", stale_mtime),
+            ("size", stale_size),
+            ("path", stale_path),
+            ("probe_json", stale_probe),
+        ] {
+            assert!(
+                !store
+                    .set_file_hdr10plus(&stale)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: stale {field}: {error}")),
+                "{backend}: a snapshot differing only in {field} is refused"
+            );
+            assert_eq!(
+                label(Arc::clone(&store)).await.as_deref(),
+                Some("HDR10"),
+                "{backend}: a refused {field} write left the row alone"
+            );
+        }
+        assert!(store
+            .set_file_hdr10plus(&candidate)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: write: {error}")));
+        let stored = store
+            .get_file(first)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+            .expect("stored file");
+        assert_eq!(
+            (stored.hdr.as_deref(), stored.hdr_format.as_deref()),
+            (Some("hdr10"), Some("HDR10+")),
+            "{backend}: the coarse type stays hdr10; only the label moves"
+        );
+        assert!(
+            !store
+                .set_file_hdr10plus(&candidate)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: repeated write: {error}")),
+            "{backend}: a row no longer plain HDR10 refuses a repeated write"
+        );
+        assert_eq!(
+            store
+                .files_with_plain_hdr10(0, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: final page: {error}"))
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec![second],
+            "{backend}: a relabelled row leaves the candidate set"
         );
     })
     .await;
