@@ -44,6 +44,8 @@ pub(crate) enum StartRehearsalVerdict {
     Refused,
     /// Playback wanted the node. Says nothing about the title.
     Yielded,
+    /// The rehearsal environment did not establish a title verdict.
+    RigLimited,
     /// The run was stopped. Says nothing about the title.
     Stopped,
 }
@@ -94,6 +96,8 @@ pub(crate) struct StartRehearsalReport {
     pub(crate) first_window_needed_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) first_window_wall_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) eligible_wall_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) first_window_media_ms: Option<u64>,
     /// Media produced per wall second while the window was made.
@@ -176,6 +180,8 @@ impl TranscodeManager {
         prepared: &crate::http::hls::PreparedSourcePlayback,
         admission: Arc<FragmentAdmission>,
         stop: &tokio_util::sync::CancellationToken,
+        case_started: Instant,
+        browser_clock: Option<(Instant, Instant)>,
     ) -> StartRehearsalReport {
         let yielded = Arc::new(AtomicBool::new(false));
         let mut report = StartRehearsalReport {
@@ -190,6 +196,7 @@ impl TranscodeManager {
             head: None,
             first_window_needed_ms: None,
             first_window_wall_ms: None,
+            eligible_wall_ms: None,
             first_window_media_ms: None,
             first_window_rate: None,
         };
@@ -200,25 +207,64 @@ impl TranscodeManager {
             yielded: Arc::clone(&yielded),
             cancel: cancel.clone(),
         });
-        let mut stage = report.stage;
+        let mut survey_stored = false;
         let outcome = self
-            .rehearse_stages(prepared, budget, &cancel, &mut stage, &mut report)
+            .rehearse_stages(
+                prepared,
+                Arc::clone(&budget),
+                &cancel,
+                browser_clock.map(|(_, owner_end)| owner_end),
+                &mut survey_stored,
+                &mut report,
+            )
             .await;
-        report.stage = stage;
         match outcome {
             _ if stop.is_cancelled() => report.verdict = StartRehearsalVerdict::Stopped,
             _ if yielded.load(SeqCst) => report.verdict = StartRehearsalVerdict::Yielded,
             Ok(window) => {
                 let wall_ms = window.wall.as_millis() as u64;
                 report.first_window_wall_ms = Some(wall_ms);
+                report.eligible_wall_ms =
+                    Some(window.eligible_at.duration_since(case_started).as_millis() as u64);
+                if browser_clock.is_some_and(|(viewer_end, _)| window.eligible_at > viewer_end) {
+                    report.verdict = StartRehearsalVerdict::RigLimited;
+                    report.reason = Some("browser_preparation_budget_exceeded".into());
+                }
                 report.first_window_media_ms = Some(window.produced_ms);
                 report.first_window_rate = (wall_ms != 0)
                     .then(|| (window.produced_ms as f64 / wall_ms as f64 * 100.0).round() / 100.0);
             }
             Err(refusal) => {
-                report.verdict = StartRehearsalVerdict::Refused;
+                report.verdict = if matches!(
+                    refusal.reason.as_str(),
+                    "copy_memory_unavailable"
+                        | "copy_range_start_deadline"
+                        | "source_census_busy"
+                        | "copy_head_deadline"
+                        | "startup_timeout"
+                ) {
+                    StartRehearsalVerdict::RigLimited
+                } else {
+                    StartRehearsalVerdict::Refused
+                };
                 report.class = Some(format!("{:?}", refusal.class));
                 report.reason = Some(refusal.reason);
+            }
+        }
+        // A stored census skips this work on the real start. Run the
+        // additional survey only after recording the timed verdict.
+        if survey_stored && !cancel.is_cancelled() && !yielded.load(SeqCst) {
+            let mut survey = crate::hevc_parameter_set_survey::ParameterSetSurvey::default();
+            let _ = crate::hevc_census::measure_for_rehearsal(
+                prepared.file(),
+                budget,
+                cancel,
+                &mut |at, sample| survey.observe(at, sample),
+                true,
+            )
+            .await;
+            if survey.varies() {
+                report.parameter_sets = Some(survey.report());
             }
         }
         report
@@ -229,26 +275,30 @@ impl TranscodeManager {
         prepared: &crate::http::hls::PreparedSourcePlayback,
         budget: Arc<TurnBudget>,
         stop: &tokio_util::sync::CancellationToken,
-        stage: &mut &'static str,
+        owner_end: Option<Instant>,
+        survey_stored: &mut bool,
         report: &mut StartRehearsalReport,
     ) -> Result<StartWindow, Refusal> {
         use SourceWorkerError as E;
         let request = prepared.request();
         let file = prepared.file();
-        *stage = "growing.delivery_refusal";
+        report.stage = "growing.delivery_refusal";
         if source_delivery_refusal(request, file, prepared.native_subtitles()).is_some() {
             return Err(refuse(E::Unsupported, "source_delivery_refused"));
         }
         if request.previous_session_id.is_some() || request.reopen_reason.is_some() {
             return Err(refuse(E::Unsupported, "restart_lineage_unsupported"));
         }
-        *stage = "growing.start_budget";
+        report.stage = "growing.start_budget";
         let startup_budget = self
             .source_start_budget_for_request(request)
             .await
             .map_err(|reason| refuse(E::Unavailable, reason))?;
         let mut deadline = Instant::now() + startup_budget;
-        *stage = "growing.copy_kind";
+        if let Some(owner_end) = owner_end {
+            deadline = deadline.min(owner_end);
+        }
+        report.stage = "growing.copy_kind";
         let SessionKind::Copy {
             aac,
             preserve_dolby_vision,
@@ -258,7 +308,7 @@ impl TranscodeManager {
         else {
             return Err(refuse(E::Unsupported, "not_a_copy"));
         };
-        *stage = "growing.census";
+        report.stage = "growing.census";
         let stored = self
             .store
             .get_file_probe_json(file.id)
@@ -266,40 +316,27 @@ impl TranscodeManager {
             .map_err(|error| refuse(E::Unresolved, error.to_string()))?;
         let recorded = plurx_core::transcode::hevc_census::stored(file, stored.as_deref());
         let needed = plurx_core::transcode::hevc_census::needs_census(file, stored.as_deref());
-        // A title already recorded as varying is sampled again, only to say
-        // which parameter sets it redefines; its recorded verdict stands.
-        let measured = if needed
-            || recorded.as_ref().is_some_and(|census| {
-                census.verdict == plurx_core::transcode::hevc_census::Verdict::Varying
-            }) {
+        *survey_stored = recorded.as_ref().is_some_and(|census| {
+            census.verdict == plurx_core::transcode::hevc_census::Verdict::Varying
+        });
+        let probe = if needed {
             let mut survey = crate::hevc_parameter_set_survey::ParameterSetSurvey::default();
             let measuring = Instant::now();
             let measured = crate::hevc_census::measure_for_rehearsal(
                 file,
                 Arc::clone(&budget),
                 stop.clone(),
-                &mut |at_seconds: f64, sample: &[u8]| survey.observe(at_seconds, sample),
-                !needed,
+                &mut |at, sample| survey.observe(at, sample),
+                false,
             )
             .await;
-            let elapsed = measuring.elapsed();
-            report.census_wall_ms = Some(elapsed.as_millis() as u64);
+            report.census_wall_ms = Some(measuring.elapsed().as_millis() as u64);
             if stop.is_cancelled() {
                 return Err(refuse(E::Unavailable, "copy_range_cancelled"));
-            }
-            // An already-recorded verdict bypasses measurement during playback.
-            // Time spent surveying its known disagreement is diagnostic only.
-            if !needed {
-                deadline += elapsed;
             }
             if survey.varies() {
                 report.parameter_sets = Some(survey.report());
             }
-            Some(measured)
-        } else {
-            None
-        };
-        let probe = if let Some(measured) = measured.filter(|_| needed) {
             match measured {
                 Ok(Some(census)) => {
                     report.census = RehearsalCensus::Measured;
@@ -311,6 +348,9 @@ impl TranscodeManager {
                 Ok(None) => {
                     report.census = RehearsalCensus::Inconclusive;
                     stored
+                }
+                Err(reason) if reason == "source_census_busy" => {
+                    return Err(refuse(E::Capacity, reason));
                 }
                 Err(_) => {
                     report.census = RehearsalCensus::Unavailable;
@@ -327,7 +367,7 @@ impl TranscodeManager {
             .as_ref()
             .is_some_and(|probe| probe.len() > 1024 * 1024)
         {
-            *stage = "growing.probe_bound";
+            report.stage = "growing.probe_bound";
             return Err(refuse(E::Unsupported, "probe_too_large"));
         }
         let video = self.source_copy_video_options(
@@ -342,7 +382,7 @@ impl TranscodeManager {
             transcode_audio: aac,
             audio_delivery: request.audio_delivery.clone(),
         };
-        *stage = "growing.copy_memory";
+        report.stage = "growing.copy_memory";
         let charge = crate::copyrange::admission_charge(
             file.size,
             file.duration_ms,
@@ -367,12 +407,12 @@ impl TranscodeManager {
             })?),
             () = stop.cancelled() => return Err(refuse(E::Unavailable, "copy_range_cancelled")),
         };
-        *stage = "growing.playback_fence";
+        report.stage = "growing.playback_fence";
         let source = crate::fragment_index_cluster::open_source_playback_fence(file, None)
             .await
             .map_err(|reason| refuse(E::Unavailable, reason))?;
         let mime = crate::http::stream::file_content_type(&file.path);
-        *stage = "growing.head_input";
+        report.stage = "growing.head_input";
         let reopened = source
             .reopen(file)
             .await
@@ -384,7 +424,7 @@ impl TranscodeManager {
         )
         .await
         .map_err(|reason| refuse(E::Unavailable, reason))?;
-        *stage = "growing.copy_head_census";
+        report.stage = "growing.copy_head_census";
         let head_started = Instant::now();
         let census = run_source_census(
             input,
@@ -400,15 +440,15 @@ impl TranscodeManager {
         .await;
         report.head_wall_ms = Some(head_started.elapsed().as_millis() as u64);
         let census = census.map_err(|error| refuse(E::copy_failure(&error), error))?;
-        *stage = "growing.copy_head_clock";
+        report.stage = "growing.copy_head_clock";
         if census.format_start.is_none() {
             return Err(refuse(E::CopyClockUnknown, "copy_clock_unknown"));
         }
         if census.source_object_version != source.object_version() {
-            *stage = "growing.object_version";
+            report.stage = "growing.object_version";
             return Err(refuse(E::RescanRequired, "source_object_changed"));
         }
-        *stage = "growing.normalization_contract";
+        report.stage = "growing.normalization_contract";
         let contract = Arc::new(
             crate::copy_normalization::CopyNormalizationContract::from_head(
                 file,
@@ -418,14 +458,14 @@ impl TranscodeManager {
             )
             .map_err(|error| refuse(E::Unsupported, error.to_string()))?,
         );
-        *stage = "growing.copy_head_begin";
+        report.stage = "growing.copy_head_begin";
         let head = contract
             .begin(
                 census.raw_canonical_init.clone(),
                 census.raw_av_init.clone(),
             )
             .map_err(|error| refuse(E::RescanRequired, error.to_string()))?;
-        *stage = "growing.copy_head_caps";
+        report.stage = "growing.copy_head_caps";
         if let Ok(facts) = plurx_core::fmp4::copy_video_sample_entry_facts(head.canonical_init()) {
             report.head = Some(head_facts(&facts));
         }
@@ -433,7 +473,7 @@ impl TranscodeManager {
             .validate_copy_head(head.canonical_init())
             .map_err(|error| refuse(E::RescanRequired, copy_head_refusal_reason(&error)))?;
         drop(head);
-        *stage = "growing.primary_input";
+        report.stage = "growing.primary_input";
         let reopened = source
             .reopen(file)
             .await
@@ -441,7 +481,7 @@ impl TranscodeManager {
         let input = crate::source_input::SourceInput::open_background_held(reopened, mime, budget)
             .await
             .map_err(|reason| refuse(E::Unavailable, reason))?;
-        *stage = "growing.eligible_window";
+        report.stage = "growing.eligible_window";
         // As `run_source_growing_owner`: a fresh shared start is at 1x.
         let policy = if request.transport.as_deref() == Some("hlsjs") {
             RollingStartupPolicy::FirstReloadWindow
@@ -467,7 +507,7 @@ impl TranscodeManager {
         )
         .await
         .map_err(|error| refuse(E::copy_failure(&error), error))?;
-        *stage = "growing.source_height";
+        report.stage = "growing.source_height";
         if file.height.is_none() {
             return Err(refuse(E::RescanRequired, "source_height_unknown"));
         }

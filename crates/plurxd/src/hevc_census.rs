@@ -330,7 +330,7 @@ pub(crate) async fn ensure_source_census(
 ///
 /// The shared-start qualifier measures through this too and records nothing:
 /// it grafts the answer onto its own copy of the probe.
-pub(crate) async fn measure_for_index(file: &MediaFile) -> Result<Option<Census>, String> {
+async fn measure_for_index(file: &MediaFile) -> Result<Option<Census>, String> {
     measure_held::<crate::background_jobs::SourceReadBudget>(
         file,
         plurx_core::process::ChildWork::background("HEVC index census"),
@@ -363,15 +363,29 @@ pub(crate) async fn measure_for_rehearsal<
     if !collect_diagnostics && recently_failed(file, CensusScope::Source) {
         return Ok(None);
     }
-    plurx_core::process::bounded::cancellable(
-        cancel,
-        measure_held(
-            file,
-            plurx_core::process::ChildWork::background("HEVC Source rehearsal census"),
-            Some(RehearsalRead { budget, observer }),
-        ),
-    )
-    .await
+    let lock = {
+        let mut in_flight = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Arc::clone(in_flight.entry(file.id).or_default())
+    };
+    // Never queue rehearsal work ahead of the viewer that owns this census.
+    let answer = match lock.try_lock() {
+        Ok(_measuring) => {
+            plurx_core::process::bounded::cancellable(
+                cancel,
+                measure_held(
+                    file,
+                    plurx_core::process::ChildWork::background("HEVC Source rehearsal census"),
+                    Some(RehearsalRead { budget, observer }),
+                ),
+            )
+            .await
+        }
+        Err(_) => Err("source_census_busy".into()),
+    };
+    forget_census_lock(file.id, &lock);
+    answer
 }
 
 /// Open a held source through either its usual input path or the
@@ -382,7 +396,9 @@ async fn measure_held<B: crate::source_input::SourceInputByteBudget + 'static>(
     mut rehearsal: Option<RehearsalRead<'_, B>>,
 ) -> Result<Option<Census>, String> {
     use plurx_core::process::bounded;
-    bounded::check_cancellation().map_err(|error| error.to_string())?;
+    if rehearsal.is_some() {
+        bounded::check_cancellation().map_err(|error| error.to_string())?;
+    }
     let object = crate::fragment_index_cluster::inspect_source(file).await?;
     let source = crate::fragment_index_cluster::open_source_fence(file, Some(&object)).await?;
     let mime = crate::http::stream::file_content_type(&file.path);

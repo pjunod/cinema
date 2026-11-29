@@ -589,6 +589,9 @@ enum SharingCommand {
         /// Skip files with a smaller id: where an unfinished run resumes.
         #[arg(long)]
         from_file: Option<i64>,
+        /// Playback position in seconds (default: zero). Repeatable.
+        #[arg(long = "position")]
+        positions: Vec<f64>,
     },
 }
 
@@ -807,6 +810,7 @@ async fn dispatch(
                     files,
                     clients,
                     from_file,
+                    positions,
                 },
         } => {
             shared_start_cli::qualify_start(shared_start_cli::QualifyStart {
@@ -817,6 +821,7 @@ async fn dispatch(
                 files,
                 clients,
                 from_file,
+                positions,
             })
             .await
         }

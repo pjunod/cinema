@@ -106,6 +106,9 @@ pub(crate) struct StartRun {
     pub(crate) clients: Vec<String>,
     /// Skip files with a smaller id: where a yielded or stopped run resumes.
     pub(crate) from_file_id: Option<i64>,
+    /// Playback positions in seconds. Empty keeps the start-at-zero default.
+    #[serde(default)]
+    pub(crate) positions: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -200,6 +203,7 @@ fn plan_refusal(error: &ApiError) -> String {
 fn create_body(
     client: &QualifierClient,
     asks: Option<&plurx_core::playback::Decision>,
+    position: f64,
 ) -> super::hls::CreateSession {
     super::hls::CreateSession {
         playback_id: uuid::Uuid::new_v4().to_string(),
@@ -207,6 +211,7 @@ fn create_body(
         presentation: Some("vod".into()),
         caps: Some(client.caps()),
         copy: Some(true),
+        start: Some(position),
         aac: asks.map(|decision| decision.transcode_audio),
         preserve_dolby_vision: asks.map(|decision| decision.preserve_dolby_vision),
         transport: client.transport.map(str::to_owned),
@@ -218,11 +223,14 @@ fn line(
     file: Option<&MediaFile>,
     file_id: i64,
     client: &QualifierClient,
+    position: f64,
     mut fields: serde_json::Value,
 ) -> serde_json::Value {
     let object = fields.as_object_mut().expect("a line object");
     object.insert("file_id".into(), file_id.into());
     object.insert("client".into(), client.name.into());
+    object.insert("position_seconds".into(), position.into());
+    object.insert("arbitration".into(), "node_local".into());
     if let Some(file) = file {
         object.insert("video_codec".into(), file.video_codec.clone().into());
         object.insert("hdr_format".into(), file.hdr_format.clone().into());
@@ -237,14 +245,17 @@ async fn qualify(
     file_id: i64,
     client: &QualifierClient,
     admission: &Arc<crate::transcode::FragmentAdmission>,
+    position: f64,
     stop: &CancellationToken,
 ) -> Result<serde_json::Value, serde_json::Value> {
+    let client_started = std::time::Instant::now();
     let refused_plan = |reason: String| {
         line(
             None,
             file_id,
             client,
-            serde_json::json!({"verdict": "refused", "stage": "qualifier.plan", "reason": reason}),
+            position,
+            serde_json::json!({"verdict": "refused", "stage": "qualifier.plan", "reason": reason, "case_wall_ms": client_started.elapsed().as_millis() as u64}),
         )
     };
     // The player's two steps: a decision from its capabilities, then a
@@ -253,7 +264,7 @@ async fn qualify(
         state,
         file_id,
         client.caps(),
-        create_body(client, None),
+        create_body(client, None, position),
     )
     .await
     {
@@ -266,6 +277,7 @@ async fn qualify(
             Some(first.file()),
             file_id,
             client,
+            position,
             serde_json::json!({
                 "verdict": "not_applicable",
                 "stage": "qualifier.plan",
@@ -279,7 +291,7 @@ async fn qualify(
             state,
             file_id,
             client.caps(),
-            create_body(client, Some(&decision)),
+            create_body(client, Some(&decision), position),
         )
         .await
         {
@@ -297,6 +309,7 @@ async fn qualify(
             Some(prepared.file()),
             file_id,
             client,
+            position,
             serde_json::json!({
                 "verdict": "not_applicable",
                 "stage": "qualifier.plan",
@@ -307,17 +320,41 @@ async fn qualify(
     #[cfg(unix)]
     {
         use crate::transcode::source_actor::StartRehearsalVerdict;
+        // The web prepare owner has 20 seconds (web/player/measurements.js). The Receiver preserves already-owned
+        // work through the normal re-post grace.
+        let viewer_budget = client.transport.map(|_| std::time::Duration::from_secs(20));
+        let window = viewer_budget.map(|budget| {
+            let clock = crate::media_pool::CreateStartupBudget::new(
+                budget.saturating_sub(client_started.elapsed()).as_millis() as u64,
+            );
+            let owner_end = clock.owner_window(
+                tokio::time::Instant::from_std(
+                    client_started + budget + super::hls::OWNED_CREATE_REPOST_GRACE,
+                ),
+                super::hls::OWNED_CREATE_REPOST_GRACE,
+            );
+            (client_started + budget, owner_end.into_std())
+        });
         let report = state
             .transcode
-            .rehearse_source_growing_start(&prepared, Arc::clone(admission), stop)
+            .rehearse_source_growing_start(
+                &prepared,
+                Arc::clone(admission),
+                stop,
+                client_started,
+                window,
+            )
             .await;
         let ended = matches!(
             report.verdict,
-            StartRehearsalVerdict::Yielded | StartRehearsalVerdict::Stopped
+            StartRehearsalVerdict::Yielded
+                | StartRehearsalVerdict::Stopped
+                | StartRehearsalVerdict::RigLimited
         );
         let mut fields = serde_json::to_value(&report).expect("a rehearsal report serializes");
         fields["delivered_dynamic_range"] = decision.delivered_dynamic_range.into();
-        let line = line(Some(prepared.file()), file_id, client, fields);
+        fields["case_wall_ms"] = (client_started.elapsed().as_millis() as u64).into();
+        let line = line(Some(prepared.file()), file_id, client, position, fields);
         if ended {
             Err(line)
         } else {
@@ -349,7 +386,7 @@ async fn files_of(state: &AppState, start: &StartRun) -> Result<Vec<i64>, ApiErr
 async fn execute(
     state: AppState,
     files: Vec<i64>,
-    clients: Vec<&'static QualifierClient>,
+    cases: Vec<(&'static QualifierClient, f64)>,
     stop: CancellationToken,
 ) {
     let mut end = "finished";
@@ -370,14 +407,14 @@ async fn execute(
             run().next_file_id = Some(file_id);
             break;
         };
-        for client in &clients {
-            match qualify(&state, file_id, client, &admission, &stop).await {
+        for &(client, position) in &cases {
+            match qualify(&state, file_id, client, &admission, position, &stop).await {
                 Ok(line) => run().lines.push(line),
                 Err(line) => {
-                    end = if stop.is_cancelled() {
-                        "stopped"
-                    } else {
-                        "yielded"
+                    end = match line["verdict"].as_str() {
+                        Some("rig_limited") => "rig_limited",
+                        Some("stopped") => "stopped",
+                        _ => "yielded",
                     };
                     let mut run = run();
                     run.lines.push(line);
@@ -421,7 +458,7 @@ pub async fn start(
     State(state): State<AppState>,
     Json(body): Json<StartRun>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let clients = if body.clients.is_empty() {
+    let clients: Vec<&'static QualifierClient> = if body.clients.is_empty() {
         CLIENTS.iter().collect::<Vec<_>>()
     } else {
         body.clients
@@ -450,6 +487,29 @@ pub async fn start(
             "the qualification selects no files".into(),
         ));
     }
+    let mut positions = body.positions;
+    if positions
+        .iter()
+        .any(|position| !position.is_finite() || *position < 0.0)
+    {
+        return Err(ApiError::BadRequest(
+            "positions must be finite and nonnegative".into(),
+        ));
+    }
+    if positions.is_empty() {
+        positions.push(0.0);
+    }
+    positions.sort_by(f64::total_cmp);
+    positions.dedup();
+    let cases = clients
+        .into_iter()
+        .flat_map(|client| {
+            positions
+                .iter()
+                .copied()
+                .map(move |position| (client, position))
+        })
+        .collect();
     let stop = CancellationToken::new();
     let id = uuid::Uuid::new_v4();
     let accepted = {
@@ -480,7 +540,7 @@ pub async fn start(
             }
         }
         let _release = Release(id);
-        execute(task_state, files, clients, stop).await;
+        execute(task_state, files, cases, stop).await;
     });
     Ok((StatusCode::ACCEPTED, Json(accepted)))
 }

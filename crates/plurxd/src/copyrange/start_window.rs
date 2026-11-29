@@ -92,6 +92,7 @@ pub(crate) struct StartWindow {
     pub(crate) complete: bool,
     /// From the primary child's spawn to the window.
     pub(crate) wall: std::time::Duration,
+    pub(crate) eligible_at: Instant,
 }
 
 /// Runs one primary generation of `rehearsal.recipe` over `input` until its
@@ -189,7 +190,7 @@ pub(crate) async fn rehearse_start_window(
                     && start_window_state(origin, seconds, segments, false, requested_ms, forward_ms)
                         == StartWindowState::Eligible
                 {
-                    reached = Some(started.elapsed());
+                    reached = Some(Instant::now());
                 }
             }
             Ok(reached.is_some())
@@ -207,7 +208,20 @@ pub(crate) async fn rehearse_start_window(
             let eof = pipes.all_eof();
             // No stall rule judges a rehearsal, so its memory wait is not
             // mirrored; its stop token ends that wait.
-            let (events, _) = mux.step(event, stop, &HoldMirror::default()).await?;
+            let pause = HoldMirror::default();
+            let step_stop = stop.child_token();
+            let (events, _) = {
+                let step = mux.step(event, &step_stop, &pause);
+                tokio::pin!(step);
+                tokio::select! { biased;
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                        step_stop.cancel();
+                        let _ = step.await;
+                        return Err("copy_range_start_deadline".to_owned());
+                    }
+                    result = &mut step => result?,
+                }
+            };
             let cut = super::observed::cuts(&events);
             let at_window = apply(events)?;
             mux.after_apply(cut).await;
@@ -262,7 +276,8 @@ pub(crate) async fn rehearse_start_window(
             produced_ms: (seconds * 1000.0).round().max(0.0) as u64,
             segments,
             complete,
-            wall: reached.unwrap_or_else(|| started.elapsed()),
+            wall: reached.unwrap_or_else(Instant::now).duration_since(started),
+            eligible_at: reached.unwrap_or_else(Instant::now),
         }),
         // A complete copy that never passed the request, as the production
         // owner answers it.

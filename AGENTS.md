@@ -117,6 +117,11 @@ A start-path change — anything under `crates/plurxd/src/http/hls/`,
 pull request a before reading from `/metrics` and names the after reading it
 expects, so the next reader can compare the fleet against the claim.
 
+For a shared-start path change, include the base and candidate real-title
+qualifier receipts in the pull request, including every affected playback
+position. The [qualifier guide](docs/playback-control/SHARED-START-QUALIFICATION.md)
+names the paths, coverage and outcomes that block a landing.
+
 ## Where the documents are
 
 [docs/README.md](docs/README.md) is a short router: the reference documents

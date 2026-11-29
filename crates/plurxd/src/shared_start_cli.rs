@@ -2,11 +2,11 @@
 //! running Source node through its admin API and print its lines.
 //!
 //! The node does the work (`http/shared_start_qualifier.rs`); this starts a
-//! run, follows it, and prints one JSON line per title and client on
+//! run, follows it, and prints one JSON line per title, client and position on
 //! standard output as each is recorded, so the output is the gate's record.
 //! Exit status: 0 when the run finished with no refusal, 1 when it finished
 //! with at least one, 3 when it did not finish (yielded to playback, stopped
-//! or failed), 2 for a request the node refused.
+//! or failed), 2 for a request the node refused, and 4 for a rig-limited run.
 use super::{bounded_cli_response, cli_exit, read_owner_only_token};
 
 const PATH: &str = "/api/v1/analysis/shared-start";
@@ -19,6 +19,7 @@ pub(crate) struct QualifyStart {
     pub(crate) files: Vec<i64>,
     pub(crate) clients: Vec<String>,
     pub(crate) from_file: Option<i64>,
+    pub(crate) positions: Vec<f64>,
 }
 
 async fn request(
@@ -26,12 +27,17 @@ async fn request(
     token: &str,
     query: Option<&str>,
     body: Option<Vec<u8>>,
+    stop: bool,
 ) -> anyhow::Result<serde_json::Value> {
     let mut url = reqwest::Url::parse(&command.server)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
         .ok_or_else(|| cli_exit(2, "--server must be an absolute http(s) origin"))?;
-    url.set_path(PATH);
+    url.set_path(if stop {
+        "/api/v1/analysis/shared-start/stop"
+    } else {
+        PATH
+    });
     url.set_query(query);
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -43,6 +49,7 @@ async fn request(
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body),
+        None if stop => client.post(url),
         None => client.get(url),
     };
     request = request.bearer_auth(token);
@@ -83,9 +90,16 @@ pub(crate) async fn qualify_start(command: QualifyStart) -> anyhow::Result<()> {
         "file_ids": command.files,
         "clients": command.clients,
         "from_file_id": command.from_file,
+        "positions": command.positions,
     });
-    let mut snapshot =
-        request(&command, &token, None, Some(start.to_string().into_bytes())).await?;
+    let mut snapshot = request(
+        &command,
+        &token,
+        None,
+        Some(start.to_string().into_bytes()),
+        false,
+    )
+    .await?;
     let run_id = snapshot["run_id"]
         .as_str()
         .and_then(|value| uuid::Uuid::parse_str(value).ok())
@@ -93,6 +107,9 @@ pub(crate) async fn qualify_start(command: QualifyStart) -> anyhow::Result<()> {
     let run_id = run_id.to_string();
     let mut cursor = 0_u64;
     let mut refused = 0_u64;
+    let mut stop_sent = false;
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
     loop {
         if snapshot["run_id"].as_str() != Some(run_id.as_str()) {
             return Err(cli_exit(
@@ -112,12 +129,20 @@ pub(crate) async fn qualify_start(command: QualifyStart) -> anyhow::Result<()> {
         }
         // The operator's own follow of a run on the node; nothing in
         // playback waits on it.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::select! {
+            signal = &mut interrupt, if !stop_sent => {
+                signal.map_err(|_| cli_exit(3, "could not listen for Ctrl-C"))?;
+                request(&command, &token, Some(&format!("run_id={run_id}")), None, true).await?;
+                stop_sent = true;
+            }
+            () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+        }
         snapshot = request(
             &command,
             &token,
             Some(&format!("run_id={run_id}&after={cursor}")),
             None,
+            false,
         )
         .await?;
     }
@@ -136,7 +161,7 @@ pub(crate) async fn qualify_start(command: QualifyStart) -> anyhow::Result<()> {
             format!("{refused} shared starts would be refused"),
         )),
         _ => Err(cli_exit(
-            3,
+            if state == "rig_limited" { 4 } else { 3 },
             match snapshot["next_file_id"].as_i64() {
                 Some(next) => format!(
                     "the run did not finish ({state}); start it again with --from-file {next}"

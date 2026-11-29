@@ -55,13 +55,14 @@ fn the_clients_differ_as_their_players_do() {
 /// A create body carries the asks the decision named, as a player's does.
 #[test]
 fn the_create_body_is_a_copy_start_for_that_client() {
-    let body = create_body(&CLIENTS[1], None);
+    let body = create_body(&CLIENTS[1], None, 1_620.5);
     assert_eq!(body.copy, Some(true));
+    assert_eq!(body.start, Some(1_620.5));
     assert_eq!(body.transport.as_deref(), Some("hlsjs"));
     assert_eq!(body.presentation.as_deref(), Some("vod"));
     assert!(body.caps.is_some() && body.request_id.is_some());
     assert_eq!(body.aac, None);
-    assert_eq!(create_body(&CLIENTS[2], None).transport, None);
+    assert_eq!(create_body(&CLIENTS[2], None, 0.0).transport, None);
 }
 
 /// The request an operator posts: unknown keys are refused, so a
