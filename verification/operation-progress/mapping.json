@@ -363,7 +363,7 @@
         "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
         "scope": "item",
         "item": "#![cfg_attr(plurx_dv_segment_probe, allow(dead_code))] #![cfg_attr(test, allow(clippy::disallowed_methods))] file > fn spawn_background_loops",
-        "item_sha256": "73336ee89d0ae361c029fac35330ceb8ed9ba423f3e5ab1070b120c4e86a3887"
+        "item_sha256": "11d02899b9ef33232f2a96a7bad545057766ea66a38fddb80bd9b5d3a0633f2c"
       },
       {
         "table": "45 completion trigger updates waiter and parent job",
@@ -619,7 +619,7 @@
         "anchor": "fn notify_scan_waiter(&self, request_id: &str) {",
         "scope": "item",
         "item": "impl JobManager > fn notify_scan_waiter",
-        "item_sha256": "62fd08d6825122bbd6703b4de52ebc227e43bf1b75b5411d16b7ae1db3633663"
+        "item_sha256": "196e91cdb433d173ec26d7ed3b7d277d3f5da5250faf5298174576471af3e4ca"
       },
       {
         "table": "same-file dependency of perform: env.rs fn is_targeted",

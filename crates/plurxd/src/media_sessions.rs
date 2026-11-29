@@ -4016,13 +4016,20 @@ impl MediaSessionCoordinator {
         node_id: &str,
         deadline: tokio::time::Instant,
     ) -> Result<String, PeerTransportError> {
-        owner_base(
-            tokio::time::timeout_at(
-                deadline,
-                self.directory.peers(crate::cluster::Purpose::MediaWorkers),
-            )
+        self.peer_base_for(node_id, deadline, crate::cluster::Purpose::MediaWorkers)
             .await
-            .ok(),
+    }
+
+    async fn peer_base_for(
+        &self,
+        node_id: &str,
+        deadline: tokio::time::Instant,
+        purpose: crate::cluster::Purpose,
+    ) -> Result<String, PeerTransportError> {
+        owner_base(
+            tokio::time::timeout_at(deadline, self.directory.peers(purpose))
+                .await
+                .ok(),
             node_id,
         )
     }
@@ -4382,7 +4389,15 @@ impl MediaSessionCoordinator {
         let deadline = deadline_after(Duration::from_millis(
             u64::try_from(remaining).map_err(|_| PeerTransportError::InvalidResponse)?,
         ));
-        let base = self.peer_base(ingress_node, deadline).await?;
+        // An ingress can retain an accepted driver while ineligible for
+        // media placement. The close endpoint independently verifies the
+        // signed owner, exact registration, and live driver.
+        let purpose = if request.principal_kind == "source" {
+            crate::cluster::Purpose::Operations
+        } else {
+            crate::cluster::Purpose::MediaWorkers
+        };
+        let base = self.peer_base_for(ingress_node, deadline, purpose).await?;
         let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
         let response = self
             .transport

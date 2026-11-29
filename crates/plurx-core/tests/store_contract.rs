@@ -750,6 +750,11 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "request_dv_fel_head",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
+    // store_contract/dv_refit_jobs.rs: versioned M7 reopen, its record and
+    // the administrator's re-evaluation.
+    "reopen_stale_dv_m7_titles",
+    "dv_m7_title_outcome",
+    "clear_dv_m7_title_outcomes",
     "dv_title_readiness",
     "dv_title_demands",
     "dv_title_demands_through",
@@ -757,6 +762,14 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "bind_dv_title_demand",
     "carry_forward_dv_title_verdicts",
     "publish_dv_title_job",
+    "record_dv_m7_receipt",
+    "record_dv_m7_title_facts",
+    "anchor_dv_m7_candidate",
+    "legacy_m7_rate_stop",
+    "supersede_m7_rate_stop",
+    "dv_m7_candidate_slots",
+    "reserve_dv_m7_candidate_slot",
+    "dv_m7_receipt",
     "publish_dv_title_from_analysis",
     "probe_can_preempt_title",
     // F+ curve fits: demand, the one-write fenced publication, the current
@@ -22818,20 +22831,21 @@ fn contract_inventory_matches_every_store_method() {
     // place. Named in BACKGROUND_JOB_METHODS and exercised on both backends by
     // dv_title_jobs::title_verdicts_carry_forward_only_where_the_successor_reproduces_them.
     // No new trait or supertrait of `Store`.
-    // 637 -> 639: the HDR10+ first-frame walk on `MediaStore` (E-3EDECE2CA6):
+    // 637 -> 648: M7 outcomes, receipts, candidate attempts and supersession.
+    // 648 -> 650: the HDR10+ first-frame walk on `MediaStore` (E-3EDECE2CA6):
     // `files_with_plain_hdr10` pages plain-HDR10 HEVC/AV1 rows and
     // `set_file_hdr10plus` relabels one fenced to that snapshot and to the row
     // still being plain HDR10. Both are named in `MEDIA_METHODS` and covered on
     // both backends by `hdr10plus_candidates_and_writes_are_exactly_fenced`.
     // No new trait or supertrait of `Store`.
-    // 639 -> 642: generated HDR10+ for Dolby Vision titles (E-3EDECE2CA6
+    // 650 -> 653: generated HDR10+ for Dolby Vision titles (E-3EDECE2CA6
     // AC-4): `hdr10plus_generation_candidates` pages DV titles with an HDR10
     // base and no current scan, `put_hdr10plus_generation` records a scan
     // fenced to the file identity, `hdr10plus_generation` reads the current
     // one. Named in `MEDIA_METHODS`, covered on both backends by
     // `generated_hdr10plus_rows_are_fenced_to_the_file_and_version`.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 642, "review the Store method count");
+    assert_eq!(declared.len(), 653, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -34952,6 +34966,92 @@ async fn media_contract_runs_through_dyn_store() {
             grafted.get("chapters").is_some(),
             "the graft keeps the rest of the probe"
         );
+        // A census run on another node that concluded nothing does not undo
+        // a verdict for the same revision; for a revision the verdict does
+        // not describe, or after more index attempts, it is written.
+        let inconclusive = r#"{"revision":1,"verdict":"inconclusive","size":0,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(!store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                inconclusive
+            )
+            .await
+            .expect("inconclusive over a verdict"));
+        let census_verdict = |probe: Option<String>| -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(&probe.expect("probe JSON"))
+                .expect("probe JSON parses")["plurx_hevc_parameter_sets"]
+                .clone()
+        };
+        assert_eq!(
+            census_verdict(store.get_file_probe_json(movie_file).await.expect("probe"))["verdict"],
+            "varying"
+        );
+        let other_revision = r#"{"revision":1,"verdict":"inconclusive","size":1,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                other_revision
+            )
+            .await
+            .expect("inconclusive for another revision"));
+        let counted = r#"{"revision":1,"verdict":"inconclusive","size":1,"mtime":0,"samples":1,"differing":0,"index_attempts":1}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, counted)
+            .await
+            .expect("a counted index attempt"));
+        assert!(!store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                other_revision
+            )
+            .await
+            .expect("an uncounted run over a counted one"));
+        assert_eq!(
+            census_verdict(store.get_file_probe_json(movie_file).await.expect("probe"))
+                ["index_attempts"],
+            1
+        );
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
+            .await
+            .expect("a verdict over an inconclusive record"));
+        // A record this build cannot read (a later build's verdict) answers
+        // nothing here, so it does not hold back an inconclusive record.
+        let unknown = r#"{"revision":1,"verdict":"later","size":2,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, unknown)
+            .await
+            .expect("an unknown verdict"));
+        let after_unknown = r#"{"revision":1,"verdict":"inconclusive","size":2,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                after_unknown
+            )
+            .await
+            .expect("inconclusive over an unknown verdict"));
+        let no_verdict = r#"{"revision":1,"size":3,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, no_verdict)
+            .await
+            .expect("a record with no verdict"));
+        let after_none = r#"{"revision":1,"verdict":"inconclusive","size":3,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, after_none)
+            .await
+            .expect("inconclusive over a record with no verdict"));
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
+            .await
+            .expect("the verdict again"));
         assert!(!store
             .merge_file_probe_hevc_parameter_sets(empty_file, 2_000, 20, census)
             .await

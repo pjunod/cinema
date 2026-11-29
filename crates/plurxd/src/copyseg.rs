@@ -909,6 +909,32 @@ fn rolling_profile81_opening() -> (Init, Published) {
 }
 
 #[cfg(test)]
+pub(crate) async fn write_native_fel_opening_for_http_test(
+    dir: &std::path::Path,
+    inventory: std::sync::Arc<NativeSplitInventory>,
+) -> NativeSplitInitIds {
+    let (init, opening) = rolling_profile81_opening();
+    let mut writer = SessionDir::new(dir.to_owned(), 0, 16, None);
+    writer.split_inventory = Some(std::sync::Arc::clone(&inventory));
+    writer
+        .write_init(&init)
+        .await
+        .expect("stage native FEL init");
+    writer
+        .write_segment(&opening)
+        .await
+        .expect("publish native FEL opening");
+    assert!(
+        inventory.primary_video(),
+        "writer owns the primary video paths"
+    );
+    inventory
+        .active_ids()
+        .expect("sealed split identities")
+        .clone()
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn rolling_native_split_muxes_the_opening_before_publication_on_refusal() {
     let (init, opening) = rolling_profile81_opening();

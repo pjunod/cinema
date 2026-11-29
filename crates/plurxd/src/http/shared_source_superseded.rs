@@ -1,0 +1,472 @@
+//! Settlement of a Source incarnation whose owner process is gone.
+//!
+//! A Source owner keeps an invocation's authority in its process: the
+//! retained entry and the accepted-driver registry whose boot the custody
+//! ledger routes to. When that process dies, nothing in the new process can
+//! answer for the incarnation, yet its durable rows remain: a `held` binding
+//! that counts against the grant's occupancy, its request, its media session
+//! and an unsealed custody ledger. Without this module every End for it is
+//! refused as retryable forever, and the binding never releases.
+//!
+//! The new process proves the old one is gone from durable facts only: the
+//! binding's request names this node, the ledger routes to this node under a
+//! registry boot, and this node's live membership now publishes a different
+//! boot (the data-directory lock admits one process per node, and each boot
+//! is one process lifetime). From that it may do exactly what the dead
+//! process's End would have done, through the same guarded store writes:
+//! seal the ledger, take real closure receipts from ingress drivers that are
+//! still alive, record slots whose own boot is superseded as supersession
+//! (never as a closure receipt), end the media session, release the binding.
+//! Start, media and Register never come here and stay fail-closed, and a
+//! request this node never assigned finds no row and stays unresolved.
+use super::*;
+use crate::http::sharing_direct_wire::SourceDirectStart;
+use plurx_core::sharing_source_sessions::SupersededSourceIncarnation;
+use plurx_core::store::sharing_source_ingress_custody::SourceCustodyWrite;
+use std::time::{Duration, Instant};
+
+const RECONCILE_BATCH: usize = 16;
+const MAX_RECOVERY_DRAINS: usize = 8;
+
+/// Dispatched incarnations this node routed under a superseded boot.
+pub(super) async fn lookup(
+    state: &crate::state::AppState,
+    incarnation: Option<Uuid>,
+    after: Option<Uuid>,
+    limit: usize,
+) -> Result<Vec<SupersededSourceIncarnation>, ApiError> {
+    let members = state
+        .cluster
+        .source_members()
+        .observe()
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    state
+        .store
+        .superseded_source_incarnations(
+            &state.node_id,
+            state.sharing.accepted_drivers.boot_id(),
+            incarnation,
+            after,
+            &members,
+            limit,
+        )
+        .await
+        .map_err(|_| unavailable())
+}
+
+/// The one superseded incarnation a forwarded authority names, when every
+/// signed identity field agrees with the durable rows. Never from a missing
+/// entry alone: the wire must name this node and the exact dead boot.
+pub(super) async fn forwarded(
+    state: &crate::state::AppState,
+    wire: &forwarding::ForwardAuthority,
+) -> Option<SupersededSourceIncarnation> {
+    if wire.owner_node_id != state.node_id
+        || wire.dispatch_generation != 1
+        || wire.expected_registry_boot == state.sharing.accepted_drivers.boot_id()
+    {
+        return None;
+    }
+    let found = lookup(state, Some(wire.incarnation_id), None, 1)
+        .await
+        .ok()?;
+    let [found] = found.as_slice() else {
+        return None;
+    };
+    let assignment = found.assignment();
+    let binding = assignment.binding();
+    let target = &wire.reference;
+    (found.dead_boot() == wire.expected_registry_boot
+        && found.credential_matches(&wire.credential_hash)
+        && assignment.custody_identity() == wire.owner_identity
+        && binding.principal() == &wire.principal
+        && binding.request_id() == wire.request_id.to_string()
+        && binding.request_fingerprint() == wire.request_fingerprint
+        && binding.playback_id() == wire.playback_id
+        && binding.source_server_id() == target.server_id
+        && binding.catalogue_epoch() == target.catalogue_epoch
+        && binding.library_id() == &target.library_id
+        && binding.item_id() == &target.item_id
+        && binding.file_id() == &target.file_id
+        && binding.file_revision() == &target.revision)
+        .then(|| found.clone())
+}
+
+/// The superseded incarnation an End or cleanup Status names, found the way
+/// the ingress routes it: by credential, viewer, request and exact target.
+async fn named(
+    state: &crate::state::AppState,
+    hash: &str,
+    viewer: &str,
+    input: &SourceStartInput,
+) -> Option<(SupersededSourceIncarnation, bool)> {
+    let target = &input.reference;
+    let route = state
+        .store
+        .lookup_source_ingress_route(
+            hash,
+            viewer,
+            &input.request_id.to_string(),
+            target.server_id,
+            target.catalogue_epoch,
+            target.library_id.as_str(),
+            target.item_id.as_str(),
+            target.file_id.as_str(),
+            target.revision.as_str(),
+        )
+        .await
+        .ok()??;
+    if route.owner_node_id != state.node_id
+        || route.dispatch_generation != 1
+        || route.registry_boot_id == state.sharing.accepted_drivers.boot_id()
+        || (route.request_fingerprint != ingress::fingerprint(input)
+            && route.request_fingerprint
+                != ingress::fingerprint_recipe(&input.canonical_recipe, false))
+    {
+        return None;
+    }
+    let found = lookup(state, Some(route.incarnation_id), None, 1)
+        .await
+        .ok()?;
+    let [found] = found.as_slice() else {
+        return None;
+    };
+    let assignment = found.assignment();
+    (found.dead_boot() == route.registry_boot_id
+        && assignment.custody_identity() == route.owner_identity
+        && assignment.binding().request_fingerprint() == route.request_fingerprint
+        && assignment.binding().playback_id() == route.playback_id)
+        .then(|| (found.clone(), route.sealed))
+}
+
+/// One receipt per incarnation, the same on every replay. Derived, so an End
+/// answered after a lost reply, or by another attempt, carries the same id.
+pub(super) fn confirmation(
+    assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
+) -> Uuid {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"plurx.sharing-source-superseded-end.v1\0");
+    hash.update(assignment.custody_identity().as_bytes());
+    let bytes: [u8; 32] = hash.finalize().into();
+    let mut random = [0_u8; 16];
+    random.copy_from_slice(&bytes[..16]);
+    uuid::Builder::from_random_bytes(random).into_uuid()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SettlementFailure {
+    Pending,
+    Store,
+}
+
+impl From<plurx_core::error::StoreError> for SettlementFailure {
+    fn from(_: plurx_core::error::StoreError) -> Self {
+        Self::Store
+    }
+}
+
+/// Bring the dead incarnation to the state the guarded release accepts.
+/// Background recovery leaves live ingress drivers alone. An explicit End
+/// may use the same graceful drain as a live owner's End.
+async fn settle(
+    state: &crate::state::AppState,
+    found: &SupersededSourceIncarnation,
+    drain_deadline: Option<Instant>,
+) -> Result<Uuid, SettlementFailure> {
+    let assignment = found.assignment();
+    if found.released() {
+        return Ok(confirmation(assignment));
+    }
+    let incarnation = assignment.binding().incarnation_id().to_string();
+    let route = state
+        .store
+        .media_session_route_by_incarnation(&incarnation)
+        .await?;
+    if route.as_ref().is_some_and(|route| {
+        route.owner_epoch != 1
+            || route.owner_node_id != assignment.owner_node_id()
+            || route.principal != *assignment.binding().principal()
+    }) {
+        return Err(SettlementFailure::Pending);
+    }
+    // A child can start before route activation, and an ended route does
+    // not attest to physical shutdown. Outside Linux and Windows, require
+    // the exact direct response, which identifies delivery without a child.
+    if !cfg!(any(target_os = "linux", windows))
+        && !route.as_ref().is_some_and(|route| {
+            serde_json::from_str::<SourceDirectStart>(&route.response_json)
+                .is_ok_and(|start| start.session_id == route.session_id && start.validate().is_ok())
+        })
+    {
+        return Err(SettlementFailure::Pending);
+    }
+    if !matches!(
+        state.store.seal_source_ingress_custody(assignment).await?,
+        SourceCustodyWrite::Applied | SourceCustodyWrite::ExactReplay
+    ) {
+        return Err(SettlementFailure::Pending);
+    }
+    let ledger = state
+        .store
+        .source_ingress_custody(assignment)
+        .await?
+        .ok_or(SettlementFailure::Pending)?;
+    for slot in ledger.state.open().cloned().collect::<Vec<_>>() {
+        // The Store refuses slots without a fresh replacement boot.
+        state
+            .store
+            .supersede_source_ingress_custody(assignment, &slot)
+            .await?;
+    }
+    let ledger = state
+        .store
+        .source_ingress_custody(assignment)
+        .await?
+        .ok_or(SettlementFailure::Pending)?;
+    if !ledger.state.settled() {
+        let deadline = drain_deadline.ok_or(SettlementFailure::Pending)?;
+        ingress::retire_custody(state, assignment, deadline)
+            .await
+            .map_err(|_| SettlementFailure::Pending)?;
+    }
+    let outcome = match route {
+        Some(route) => {
+            let terminal = if route.state == "ended" {
+                route
+            } else {
+                state
+                    .store
+                    .end_media_session_if_owner(&plurx_core::domain::MediaSessionEnd {
+                        incarnation_id: route.incarnation_id,
+                        session_id: route.session_id,
+                        expected_owner_node_id: route.owner_node_id,
+                        expected_owner_epoch: route.owner_epoch,
+                        expected_lease_expires_at_ms: route.lease_expires_at_ms,
+                        terminal_reason: "deleted".into(),
+                        now_ms: crate::fragment_index_cluster::unix_ms(),
+                    })
+                    .await?
+                    .ok_or(SettlementFailure::Pending)?
+            };
+            state
+                .store
+                .settle_source_terminal_worker(assignment, &terminal)
+                .await
+        }
+        None => {
+            state
+                .store
+                .settle_source_assigned_without_activation(assignment)
+                .await
+        }
+    }?;
+    match outcome {
+        plurx_core::sharing_source_sessions::SourceReleaseOutcome::Released
+        | plurx_core::sharing_source_sessions::SourceReleaseOutcome::ExactReplay => {
+            tracing::info!(
+                target: "plurx::sharing",
+                stage = "source_superseded.settled",
+                incarnation_id = %assignment.binding().incarnation_id(),
+                dead_boot = %found.dead_boot(),
+                "Source incarnation of a superseded owner boot settled"
+            );
+            Ok(confirmation(assignment))
+        }
+        plurx_core::sharing_source_sessions::SourceReleaseOutcome::Refused => {
+            Err(SettlementFailure::Pending)
+        }
+    }
+}
+
+/// End for an incarnation this process has no entry for: settle it when a
+/// superseded boot of this node owned it, otherwise the original refusal.
+pub(super) async fn end(
+    state: &crate::state::AppState,
+    headers: &SourceHeaders,
+    hash: &str,
+    viewer: &str,
+    input: &SourceOperationInput,
+    connection: Option<&crate::SharingConnectionCancellation>,
+    missing: SourceStartFailure,
+) -> Result<SourceEndReceipt, ApiError> {
+    let Some((found, _)) = named(state, hash, viewer, &input.start).await else {
+        return Err(missing.response());
+    };
+    validate_known(&found, input.known.as_ref())?;
+    let deadline = headers.deadline(Duration::from_secs(9));
+    if !found.released() {
+        let drivers = ingress::end_request_drivers(state, headers, connection);
+        if ingress::assignment_end_uses_registered_driver(state, found.assignment(), &drivers)
+            .await?
+        {
+            // That connection must send this response before it can drain.
+            // Keep one bounded settlement task for the incarnation.
+            start_drain(state, found, deadline);
+            return Err(SourceStartFailure::Unresolved.response());
+        }
+    }
+    let published = found.published();
+    let confirmation_id = settle(state, &found, Some(deadline))
+        .await
+        .map_err(|_| SourceStartFailure::Unresolved.response())?;
+    Ok(SourceEndReceipt {
+        reference: input.start.reference.clone(),
+        request_id: input.start.request_id,
+        incarnation_id: found.assignment().binding().incarnation_id(),
+        session_id: published.map(|(session, _)| session),
+        control_epoch: published.map(|(_, epoch)| epoch),
+        state: "settled",
+        confirmation_id,
+        settled: true,
+    })
+}
+
+fn start_drain(
+    state: &crate::state::AppState,
+    found: SupersededSourceIncarnation,
+    deadline: Instant,
+) {
+    let incarnation = found.assignment().binding().incarnation_id();
+    let mut drains = state
+        .transcode
+        .source_http_starts
+        .superseded_drains
+        .lock()
+        .expect("superseded Source drains");
+    drains.retain(|_, task| !task.is_finished());
+    if drains.len() >= MAX_RECOVERY_DRAINS {
+        return;
+    }
+    drains.entry(incarnation).or_insert_with(|| {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                settle(&state, &found, Some(deadline)),
+            )
+            .await;
+        })
+    });
+}
+
+fn validate_known(
+    found: &SupersededSourceIncarnation,
+    known: Option<&SourcePublishedLineage>,
+) -> Result<(), ApiError> {
+    if known.is_some_and(|known| {
+        known.incarnation_id != found.assignment().binding().incarnation_id()
+            || found.published() != Some((known.session_id, known.control_epoch))
+    }) {
+        return Err(SourceStartFailure::Conflict.response());
+    }
+    Ok(())
+}
+
+/// Cleanup-only Status for such an incarnation observes; it never settles.
+pub(super) async fn status(
+    state: &crate::state::AppState,
+    hash: &str,
+    viewer: &str,
+    input: &SourceOperationInput,
+    require_sealed: bool,
+) -> Result<Option<serde_json::Value>, ApiError> {
+    let Some((found, sealed)) = named(state, hash, viewer, &input.start).await else {
+        return Ok(None);
+    };
+    if require_sealed && !sealed {
+        return Ok(None);
+    }
+    validate_known(&found, input.known.as_ref())?;
+    let mut facts = serde_json::json!({
+        "reference": input.start.reference,
+        "request_id": input.start.request_id,
+        "incarnation_id": found.assignment().binding().incarnation_id(),
+        "state": if found.released() { "settled" } else { "unresolved" },
+    });
+    if let Some((session, epoch)) = found.published() {
+        facts["session_id"] = serde_json::json!(session);
+        facts["control_epoch"] = serde_json::json!(epoch);
+    }
+    Ok(Some(facts))
+}
+
+/// Acknowledge an actual ingress closure receipt against the durable ledger
+/// of a superseded incarnation. The receipt is the ingress registry's own;
+/// only the retained entry that used to verify the owner is gone.
+pub(super) async fn acknowledge(
+    state: &crate::state::AppState,
+    found: &SupersededSourceIncarnation,
+    registration: &plurx_core::sharing_ingress_custody::IngressRegistration,
+    confirmation: &str,
+) -> Result<SourceCustodyWrite, ApiError> {
+    let outcome = state
+        .store
+        .acknowledge_source_ingress_custody(found.assignment(), registration, confirmation)
+        .await
+        .map_err(|_| unavailable())?;
+    if matches!(
+        outcome,
+        SourceCustodyWrite::Applied | SourceCustodyWrite::ExactReplay
+    ) && settle(state, found, None).await == Err(SettlementFailure::Store)
+    {
+        // The exact ACK is replayable if settlement failed after recording
+        // this natural close. An eligible ledger can settle on that replay.
+        return Err(unavailable());
+    }
+    Ok(outcome)
+}
+
+/// Recover at startup and when the applied view observes a new ingress
+/// registry boot. An ordinary heartbeat with the same boots has no work.
+pub(crate) async fn reconcile_loop(
+    state: crate::state::AppState,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut observed = None;
+    loop {
+        let Some(watch) = state.cluster.ingress_boot_watch() else {
+            // A production Source owner is an admitted, embedded member.
+            return;
+        };
+        if let Ok(boots) = state.cluster.local_source_ingress_boots().await {
+            if observed.as_ref() != Some(&boots) {
+                let result = tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    result = reconcile_boots(&state) => result,
+                };
+                if result.is_ok() {
+                    observed = Some(boots);
+                }
+            }
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = watch.changed() => {}
+        }
+    }
+}
+
+async fn reconcile_boots(state: &crate::state::AppState) -> Result<(), ApiError> {
+    let mut after = None;
+    let mut store_failed = false;
+    loop {
+        let batch = lookup(state, None, after, RECONCILE_BATCH).await?;
+        let more = batch.len() == RECONCILE_BATCH;
+        for found in batch {
+            after = Some(found.assignment().binding().incarnation_id());
+            store_failed |= settle(state, &found, None).await == Err(SettlementFailure::Store);
+        }
+        if !more {
+            // Retry Store faults on the next applied event. A live ingress
+            // left pending is expected and does not reopen the same scan.
+            return if store_failed {
+                Err(unavailable())
+            } else {
+                Ok(())
+            };
+        }
+    }
+}

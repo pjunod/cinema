@@ -383,6 +383,7 @@ impl TranscodeManager {
                     .map_err(|error| error.to_string())?,
             ),
             prepared: std::sync::Mutex::new(None),
+            verified_output_grid: None,
             window_run: Default::default(),
             failure_episode,
             preparation_budget: Duration::from_secs(30),

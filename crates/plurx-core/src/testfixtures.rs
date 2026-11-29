@@ -234,6 +234,45 @@ pub fn source_with_eac3_audio() -> PathBuf {
     path
 }
 
+/// The repository's authored PGS track (`scripts/mkpgs 1920 1080`): two
+/// cues, 1–7 s and 9–15 s, on a 1920×1080 canvas.
+const AUTHORED_PGS: &[u8] = include_bytes!("../../../fuzz/corpus/inspect_sup/mkpgs-1920x1080.sup");
+
+/// A broadcast-shaped MPEG-TS with one DVB image subtitle track.
+///
+/// 640×360 black MPEG-2 video for three seconds, and the authored PGS cues
+/// re-encoded bitmap-to-bitmap as `dvb_subtitle` and delayed by one second,
+/// so the first cue appears about one second into the picture and every
+/// frame before it has no subtitle. The subtitle canvas (1920×1080) is larger
+/// than the picture, as a DVB track's often is on a downscaled delivery, so a
+/// graph that forgot to scale the subtitle plane would draw nothing at all.
+pub fn dvb_subtitle_source() -> PathBuf {
+    require_ffmpeg();
+    let dir = fixture_dir();
+    let path = dir.join("dvb-subtitle.ts");
+    publish_fixture_if_absent(&path, "dvb-subtitle.ts", |temporary| {
+        let pgs = scratch_path(&dir, "dvb-subtitle-input.sup");
+        std::fs::write(&pgs, AUTHORED_PGS).expect("writing the PGS input");
+        let mut cmd = Command::new(ffmpeg());
+        cmd.args(["-y", "-v", "error"])
+            .args(["-f", "lavfi", "-i", "color=c=black:s=640x360:r=25:d=3"])
+            .args(["-itsoffset", "1", "-f", "sup", "-i"])
+            .arg(&pgs)
+            .args(["-map", "0:v", "-map", "1:s"])
+            .args(["-c:v", "mpeg2video", "-q:v", "31", "-c:s", "dvbsub"])
+            .args(["-metadata:s:s:0", "language=deu", "-f", "mpegts"])
+            .arg(temporary);
+        let out = cmd.output().expect("running ffmpeg");
+        let _ = std::fs::remove_file(&pgs);
+        assert!(
+            out.status.success(),
+            "{cmd:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+    path
+}
+
 /// The production pipe command — the same arguments `copy_pipe_args` builds —
 /// run against a fixture, cached beside the source.
 pub fn pipe(kind: &str) -> Vec<u8> {

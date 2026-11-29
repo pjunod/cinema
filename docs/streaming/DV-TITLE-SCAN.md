@@ -21,7 +21,16 @@ Deploy the store guard with the existing scanner first. Verify that every
 eligible title worker runs the guard before deploying a scanner change.
 Advance `TITLE_SCANNER_GENERATION` when changing scanner releases and verify
 that the eligible workers for that release report the same title scanner
-digest. Existing jobs can drain against their exact bound revisions.
+digest. A source change that keeps the generation strands every title still
+bound to the old digest: no worker may rebind it and its queued scan waits for
+an executable no node has (66 titles after #2024). `TITLE_SCANNER_SOURCE_HISTORY`
+holds one reviewed source hash per generation, so a re-pin must append and
+advance together. List the old digest in `TITLE_SCANNER_PREDECESSORS` when its
+complete results still hold, so they carry forward instead of being read again.
+Existing jobs can drain against their exact bound revisions. Upgrade every
+node that serves playback with the advance: once a title is bound at the new
+generation, a viewer or FEL requalification on an older node is refused, so
+that node's viewers lose title-scan priority until it upgrades.
 Workers from before the guard skip fresh reads with a retained aggregate
 because their reuse logic cannot distinguish it from a current result.
 

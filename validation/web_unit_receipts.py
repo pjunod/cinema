@@ -34,7 +34,7 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # Reviewed Main ff74993e3 web inventory and requested-lane producer. The
 # full shared-workflow and original-execution checks still bind receipt reuse.
 CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
-MAKEFILE_SHA256 = '1d14c5e0154a310699dfad422cc04f1d3c0070df9237ec59cda47b3855b43ec1'
+MAKEFILE_SHA256 = 'd5eadabb14508f8964732f20494d51952b376c04e2e27a3a0d85987ebf95b31c'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

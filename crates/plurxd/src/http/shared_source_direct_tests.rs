@@ -117,8 +117,8 @@ struct Peer {
     stop: tokio::sync::oneshot::Sender<()>,
     server: tokio::task::JoinHandle<anyhow::Result<crate::HttpDrain>>,
 }
-async fn peer(fixture: &RealSourceStartFixture, gate: Option<Arc<SourceReadJobGate>>) -> Peer {
-    let mut app = crate::http::sharing::peer_router((*fixture.state).clone());
+async fn peer(state: &crate::state::AppState, gate: Option<Arc<SourceReadJobGate>>) -> Peer {
+    let mut app = crate::http::sharing::peer_router(state.clone());
     if let Some(gate) = gate {
         app = app.layer(axum::Extension(gate));
     }
@@ -279,7 +279,7 @@ async fn sharing_source_direct_start_requires_actual_direct_decision() {
         session.known["session_id"].as_str().expect("session")
     );
     // A direct session has no HLS resources.
-    let peer = peer(&fixture, None).await;
+    let peer = peer(&fixture.state, None).await;
     let mut resource = session.known.clone();
     resource["resource"] = json!("index.m3u8");
     let response = actual_resource_request(
@@ -334,7 +334,7 @@ async fn sharing_source_direct_counts_grant_and_source_slots() {
 async fn sharing_source_direct_range_matches_local_serve_file_range() {
     let fixture = stable_direct_fixture().await;
     let session = started(&fixture).await;
-    let peer = peer(&fixture, None).await;
+    let peer = peer(&fixture.state, None).await;
     let len = session.length;
     let s = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
     let cases = vec![
@@ -361,7 +361,7 @@ async fn sharing_source_direct_range_matches_local_serve_file_range() {
 async fn sharing_source_direct_if_range_ignores_range_like_local() {
     let fixture = stable_direct_fixture().await;
     let session = started(&fixture).await;
-    let peer = peer(&fixture, None).await;
+    let peer = peer(&fixture.state, None).await;
     let s = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
     let cases = vec![
         (Method::GET, s(&["bytes=2-4"]), true),
@@ -415,7 +415,7 @@ async fn sharing_source_direct_body_stops_on_revocation() {
     let fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
     let session = started(&fixture).await;
     let gate = Arc::new(SourceReadJobGate::default());
-    let peer = peer(&fixture, Some(Arc::clone(&gate))).await;
+    let peer = peer(&fixture.state, Some(Arc::clone(&gate))).await;
     let response = parked_body(&fixture, &session, &peer, &gate).await;
     let reading = tokio::spawn(async move { response.bytes().await });
     fixture
@@ -449,7 +449,7 @@ async fn sharing_source_direct_read_join_before_end_receipt() {
     let fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
     let session = started(&fixture).await;
     let gate = Arc::new(SourceReadJobGate::default());
-    let peer = peer(&fixture, Some(Arc::clone(&gate))).await;
+    let peer = peer(&fixture.state, Some(Arc::clone(&gate))).await;
     let response = parked_body(&fixture, &session, &peer, &gate).await;
     let client = reqwest::Client::builder().build().expect("End client");
     let end_url = direct_url(peer.address, &fixture, &session, "end");
@@ -491,13 +491,118 @@ async fn sharing_source_direct_read_join_before_end_receipt() {
     fixture.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_end_settles_after_owner_restart() {
+    Box::pin(direct_end_across_restart(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_end_keeps_live_receipt_after_owner_restart() {
+    Box::pin(direct_end_across_restart(true)).await;
+}
+
+async fn direct_end_across_restart(end_before_restart: bool) {
+    let fixture = Box::pin(stable_direct_fixture()).await;
+    let session = Box::pin(started(&fixture)).await;
+    let end = |peer: &Peer| {
+        let address = peer.address;
+        let url = direct_url(address, &fixture, &session, "end");
+        let headers = fixture.headers.clone();
+        let body = serde_json::to_vec(&session.known).expect("known Source lineage");
+        async move {
+            let response = actual_resource_request(address, true, &url, headers, body).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .expect("End body");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            serde_json::from_slice::<Value>(&bytes).expect("End receipt")
+        }
+    };
+    let original = if end_before_restart {
+        let original = peer(&fixture.state, None).await;
+        let receipt = end(&original).await;
+        original.stop().await;
+        Some(receipt)
+    } else {
+        assert_eq!(fixture.held_source_bindings().await, 1);
+        None
+    };
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    let replacement = peer(&restarted, None).await;
+    let receipt = end(&replacement).await;
+    assert_eq!(receipt["settled"], true);
+    for field in ["incarnation_id", "session_id", "control_epoch"] {
+        assert_eq!(receipt[field], session.known[field]);
+    }
+    assert_eq!(fixture.held_source_bindings().await, 0);
+    if let Some(original) = original {
+        assert_eq!(original, receipt);
+    }
+    assert_eq!(end(&replacement).await, receipt);
+    replacement.stop().await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_owner_restart_reconciles_on_applied_boot_change() {
+    Box::pin(direct_reconcile_on_boot_change()).await;
+}
+
+async fn direct_reconcile_on_boot_change() {
+    let fixture = Box::pin(stable_direct_fixture()).await;
+    let _session = Box::pin(started(&fixture)).await;
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    let membership = restarted.cluster.test_membership();
+    let old_boot = fixture.state.sharing.accepted_drivers.boot_id();
+    let new_boot = restarted.sharing.accepted_drivers.boot_id();
+    // Restore the old marker while the replacement waits for its real
+    // publication. Do not manually seal the ledger or send End.
+    membership.set_ingress_custody_boot(Some(old_boot));
+    membership
+        .publish_ingress_custody_boot()
+        .await
+        .expect("old marker");
+    let watch = restarted
+        .cluster
+        .ingress_boot_watch()
+        .expect("real applied watch");
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let recovery = tokio::spawn(super::super::superseded::reconcile_loop(
+        (*restarted).clone(),
+        shutdown.clone(),
+    ));
+    assert_eq!(fixture.held_source_bindings().await, 1);
+    membership.set_ingress_custody_boot(Some(new_boot));
+    membership
+        .publish_ingress_custody_boot()
+        .await
+        .expect("replacement marker");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        watch.changed().await;
+        while fixture.held_source_bindings().await != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the applied boot event reclaims direct custody without an End");
+    shutdown.cancel();
+    recovery.await.expect("recovery owner joined");
+    fixture.shutdown().await;
+}
+
 // Creating a symlink is a Unix fixture step (Windows needs a privilege).
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_direct_symlink_or_resized_file_refuses() {
     let fixture = stable_direct_fixture().await;
     let session = started(&fixture).await;
-    let peer = peer(&fixture, None).await;
+    let peer = peer(&fixture.state, None).await;
     let url = direct_url(peer.address, &fixture, &session, "direct");
     let request = || direct_body(&session, &get_all());
     let ok = actual_resource_request(
