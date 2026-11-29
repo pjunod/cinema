@@ -128,7 +128,7 @@ jobs:
       rust: ${{ steps.scope.outputs.rust }}
       # The content selector must see every ready PR: Rust tests also read
       # documentation and fixtures that compile-scope intentionally ignores.
-      rust_units: ${{ steps.scope.outputs.rust_units || 'true' }}
+      rust_units: ${{ steps.scope.outputs.rust_units }}
       apple: ${{ steps.scope.outputs.apple }}
       desktop_macos: ${{ steps.scope.outputs.desktop_macos }}
       android_jvm: ${{ steps.scope.outputs.android_jvm }}
@@ -575,8 +575,8 @@ jobs:
 
   # The Rust unit tests this change can affect, each at most once per set of
   # inputs, fanned out over idle runners: docs/ci/RUST-UNIT-FANOUT.md. Its own
-  # gate job is the stage's one result; a failure that also fails at the
-  # merge-base is reported there and does not block.
+  # gate is the stage's one result. Every due case requires a positive pass.
+  # The merge-base check classifies failures for diagnosis.
   rust_units:
     name: Rust unit tests
     needs: [scope, preflight]
@@ -841,6 +841,7 @@ jobs:
           WORKER_CONTROL_RESULT: ${{ needs.worker_control_proof.result }}
           RUST_RESULT: ${{ needs.rust_compile.result }}
           RUST_UNITS_RESULT: ${{ needs.rust_units.result }}
+          RUST_UNITS_REQUIRED: ${{ needs.scope.outputs.rust_units }}
           WEB_RESULT: ${{ needs.web_compile.result }}
           APPLE_RESULT: ${{ needs.apple_compile.result }}
           ANDROID_RESULT: ${{ needs.android_compile.result }}
@@ -850,17 +851,23 @@ jobs:
           if [ "$PAPERWORK_RESULT" != success ]; then
             echo "paperwork ended with: $PAPERWORK_RESULT"; exit 1
           fi
-          # The gate runs only on a requested run, where preflight is always
-          # selected (validation/lane_request.py): it must have run and passed.
-          if [ "$PREFLIGHT_RESULT" != success ]; then
-            echo "The requested run's preflight ended with: $PREFLIGHT_RESULT"; exit 1
+          if [ "$SCOPE_RESULT" != success ]; then
+            echo "Required scope did not pass: $SCOPE_RESULT"; exit 1
           fi
+          if [ "$PREFLIGHT_RESULT" != success ]; then
+            echo "Required preflight did not pass: $PREFLIGHT_RESULT"; exit 1
+          fi
+          case "$RUST_UNITS_REQUIRED" in
+            true)
+              [ "$RUST_UNITS_RESULT" = success ] || { echo "Selected Rust units did not pass: $RUST_UNITS_RESULT"; exit 1; } ;;
+            false) ;;
+            *) echo "Missing or invalid Rust unit scope: $RUST_UNITS_REQUIRED"; exit 1 ;;
+          esac
           if [ "$WORKER_CONTROL_RESULT" != success ]; then
             echo "The required production worker controller proof ended with: $WORKER_CONTROL_RESULT"
             exit 1
           fi
           for result in \
-            "$SCOPE_RESULT" "$PREFLIGHT_RESULT" \
             "$RUST_RESULT" "$RUST_UNITS_RESULT" "$WEB_RESULT" "$APPLE_RESULT" \
             "$ANDROID_RESULT"; do
             case "$result" in

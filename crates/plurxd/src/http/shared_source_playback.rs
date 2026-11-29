@@ -24,6 +24,10 @@ use ingress::{
 #[path = "shared_source_direct.rs"]
 pub(crate) mod direct;
 
+#[path = "shared_source_superseded.rs"]
+mod superseded;
+pub(crate) use superseded::reconcile_loop as superseded_reconcile_loop;
+
 struct SourceStartInput {
     reference: SourcePlaybackTarget,
     session: CreateSession,
@@ -35,6 +39,7 @@ struct SourceStartInput {
 #[derive(Default)]
 pub(crate) struct SourceStartRegistry {
     forwarding: forwarding::ForwardingRegistry,
+    superseded_drains: Mutex<BTreeMap<Uuid, tokio::task::JoinHandle<()>>>,
     entries: std::sync::Mutex<Vec<std::sync::Arc<SourceStartEntry>>>,
     settled: std::sync::Mutex<std::collections::VecDeque<std::sync::Arc<SourceStartEntry>>>,
     #[cfg(test)]
@@ -531,7 +536,10 @@ impl SourceStartEntry {
                 .cleanup_confirmation
                 .lock()
                 .expect("Source cleanup confirmation");
-            confirmation.get_or_insert_with(Uuid::new_v4);
+            confirmation.get_or_insert_with(|| match &cleanup {
+                SourceUninvokedCleanup::G1(assignment) => superseded::confirmation(assignment),
+                _ => Uuid::new_v4(),
+            });
         }
         Ok((
             cleanup.incarnation(),
@@ -685,9 +693,8 @@ impl SourceStartEntry {
                     .lock()
                     .expect("actual Source publication")
                     .clone();
-                // This nonce identifies one actual terminal receipt. It is
-                // created once, after physical/body/SQL settlement, never from
-                // an absent worker, timeout or client-supplied acknowledgement.
+                // Use the same receipt identity as a durable replay after
+                // restart, once physical/body/SQL settlement has completed.
                 Ok(SourceEndReceipt {
                     reference: entry.identity.reference.clone(),
                     request_id: entry.identity.request_id,
@@ -695,7 +702,7 @@ impl SourceStartEntry {
                     session_id: published.as_ref().map(|p| p.session_id),
                     control_epoch: published.as_ref().map(|p| p.control_epoch),
                     state: "settled",
-                    confirmation_id: Uuid::new_v4(),
+                    confirmation_id: superseded::confirmation(&owned.assignment),
                     settled: true,
                 })
             }
@@ -1092,6 +1099,23 @@ async fn status(
             .transcode
             .source_http_starts
             .cleanup_entry(&hash, &viewer, &input.start),
+    };
+    let entry = match entry {
+        Ok(entry) => Ok(entry),
+        // Cleanup-only observation of a superseded boot's incarnation: the
+        // durable terminal fact only, never live content or readiness.
+        Err(missing) => {
+            let require_sealed = current.is_ok() && !headers.cleanup_only();
+            if !require_sealed || !headers.arrived_forwarded() {
+                if let Some(facts) =
+                    Box::pin(superseded::status(&state, &hash, &viewer, &input, require_sealed))
+                        .await?
+                {
+                    return Ok(axum::Json(facts).into_response());
+                }
+            }
+            Err(missing)
+        }
     }
     .inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.entry", error_class = "operation_refused", "Source status refused"); }).map_err(SourceStartFailure::response)?;
     entry
@@ -1234,34 +1258,41 @@ async fn end(
     let hash = source_credential_hash(&headers)?;
     // Cleanup authenticates only the exact previously owned obligation. It
     // grants no resource/status content permission and reads no expired grant.
-    let entry = state
+    let entry = match state
         .transcode
         .source_http_starts
         .cleanup_entry(&hash, &viewer, &input.start)
-        .map_err(SourceStartFailure::response)?;
+    {
+        Ok(entry) => entry,
+        // No entry in this process. A superseded boot of this node may have
+        // owned it; that settles from durable rows, anything else refuses.
+        Err(missing) => {
+            return Box::pin(superseded::end(
+                &state,
+                &headers,
+                &hash,
+                &viewer,
+                &input,
+                connection.as_ref().map(|extension| &extension.0),
+                missing,
+            ))
+            .await
+            .map(axum::Json);
+        }
+    };
     entry
         .validate_known(input.known.as_ref())
         .map_err(SourceStartFailure::response)?;
     let owner = entry.end(std::sync::Arc::new(state.clone()));
-    let mut drivers = Vec::with_capacity(2);
-    if let Some(ingress) = headers.forwarded_ingress() {
-        drivers.push(ingress.driver.clone());
-    }
-    if let Some(connection) = connection.as_ref() {
-        if let Ok(captured) = state
-            .sharing
-            .accepted_drivers
-            .capture(&connection.0, &state.node_id)
-        {
-            drivers.push(captured.id().clone());
-        }
-    }
-    for driver in drivers {
-        if ingress::end_uses_registered_driver(&state, &entry, &driver).await? {
-            // Either the ingress writer or a pooled internal writer may carry
-            // existing media debt. Return before waiting for that same writer.
-            return Err(SourceStartFailure::Unresolved.response());
-        }
+    let drivers = ingress::end_request_drivers(
+        &state,
+        &headers,
+        connection.as_ref().map(|extension| &extension.0),
+    );
+    if ingress::end_uses_registered_driver(&state, &entry, &drivers).await? {
+        // Either the ingress writer or a pooled internal writer may carry
+        // existing media debt. Return before waiting for that same writer.
+        return Err(SourceStartFailure::Unresolved.response());
     }
     let receipt = owner
         // A different driver may await the retained owner for a bounded reply;
@@ -1352,8 +1383,6 @@ impl SourceStartFailure {
             }
             Self::Deadline => (StatusCode::SERVICE_UNAVAILABLE, "sharing_start_deadline"),
         };
-        #[cfg(test)]
-        eprintln!("actual Source Start refusal={code}");
         ApiError::typed(status, code, "Shared start is unavailable")
     }
 }
@@ -2639,6 +2668,150 @@ pub(in crate::http) fn viewer_hash<H: AuthenticationHeaders + ?Sized>(
     Ok(value.to_owned())
 }
 
+// Test diagnostics only: these retained observations never authorize admission
+// or infer a durable/physical outcome from an absent registry entry.
+#[cfg(test)]
+fn fixture_task_diagnostic(entry: &SourceStartEntry) -> Value {
+    let observed_at_ms = crate::state::clock_ms();
+    let (stage, incarnation, factory_refusal, retained_assignment_freshness) = {
+        let stage = entry.task.stage.lock().expect("diagnostic Source stage");
+        let name = match &*stage {
+            SourceStartTaskStage::Registered => "registered",
+            SourceStartTaskStage::ReadingIntent { .. } => "reading_intent",
+            SourceStartTaskStage::IntentReady { .. } => "intent_ready",
+            SourceStartTaskStage::Claiming { .. } => "claiming",
+            SourceStartTaskStage::Unclaimed { .. } => "unclaimed",
+            SourceStartTaskStage::Acquired(_) => "acquired",
+            SourceStartTaskStage::Assigning(_) => "assigning",
+            SourceStartTaskStage::Assigned(_) => "assigned",
+            SourceStartTaskStage::Activating(_) => "activating",
+            SourceStartTaskStage::InvokingFactory(_) => "invoking_factory",
+            SourceStartTaskStage::FactoryRefused(_) => "factory_refused",
+        };
+        let refusal = match &*stage {
+            SourceStartTaskStage::FactoryRefused(receipt) => {
+                Some(format!("{:?}", receipt.reason()))
+            }
+            _ => None,
+        };
+        let assignment = match &*stage {
+            SourceStartTaskStage::Assigned(assignment)
+            | SourceStartTaskStage::Activating(assignment)
+            | SourceStartTaskStage::InvokingFactory(assignment) => Some(assignment),
+            SourceStartTaskStage::FactoryRefused(receipt) => Some(receipt.assignment()),
+            _ => None,
+        };
+        let freshness = assignment.map(|assignment| {
+            format!(
+                "{:?}",
+                assignment.validate_observation_freshness(observed_at_ms)
+            )
+        });
+        (name, stage.incarnation(), refusal, freshness)
+    };
+    let joined = match &*entry.task.joined.lock().expect("diagnostic Source join") {
+        None => "pending",
+        Some(SourceStartTaskJoined::Returned) => "returned",
+        Some(SourceStartTaskJoined::PanickedOrCancelled) => "panicked_or_cancelled",
+    };
+    let result = entry
+        .result
+        .lock()
+        .expect("diagnostic Source result")
+        .clone();
+    let (result, actor_settlement) = match result {
+        None => ("pending".to_owned(), None),
+        Some(Err(error)) => (format!("{error:?}"), None),
+        Some(Ok(owned)) => (
+            "ready".to_owned(),
+            Some(format!("{:?}", owned.actor.settlement_status())),
+        ),
+    };
+    let cleanup = match &*entry
+        .task
+        .cleanup
+        .lock()
+        .expect("diagnostic Source cleanup")
+    {
+        None => "none",
+        Some(SourceUninvokedCleanup::UncertainG0 { .. }) => "uncertain_g0",
+        Some(SourceUninvokedCleanup::Unclaimed { .. }) => "unclaimed",
+        Some(SourceUninvokedCleanup::G0(_)) => "g0",
+        Some(SourceUninvokedCleanup::G1(_)) => "g1",
+    };
+    serde_json::json!({
+        "request_id":entry.identity.request_id,
+        "stage":stage,
+        "incarnation_id":incarnation,
+        "joined":joined,
+        "result":result,
+        "factory_refusal":factory_refusal,
+        "diagnostic_observed_at_ms":observed_at_ms,
+        "retained_assignment_freshness_at_diagnostic":retained_assignment_freshness,
+        // Claiming retains an opaque intent, not the original members proof.
+        // Its absence cannot establish freshness at the earlier claim write.
+        "claim_members_observation_retained":false,
+        "actor_settlement":actor_settlement,
+        "cleanup":cleanup,
+        "cleanup_confirmed":entry.task.cleanup_confirmation.lock().expect("diagnostic cleanup confirmation").is_some(),
+    })
+}
+#[cfg(test)]
+fn fixture_start_diagnostic(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+    bytes: &[u8],
+    item: &str,
+    file: &str,
+) -> Value {
+    use sha2::Digest;
+    let Ok(input) = parse_start_request(bytes, item, file) else {
+        return serde_json::json!({"request":"unparsed","entries":[]});
+    };
+    let headers: SourceHeaders = headers.clone().into();
+    let (Ok(viewer), Ok(hash)) = (viewer_hash(&headers), source_credential_hash(&headers)) else {
+        return serde_json::json!({"request_id":input.request_id,"identity":"unparsed","entries":[]});
+    };
+    let recipe_hash: [u8; 32] = sha2::Sha256::digest(&input.canonical_recipe).into();
+    let registry = &state.transcode.source_http_starts;
+    // Separate, non-coherent diagnostic snapshots: no registry lock remains
+    // held while inspecting an entry or its authentication/task observations.
+    let active = registry
+        .entries
+        .lock()
+        .expect("diagnostic active Source tasks")
+        .iter()
+        .map(std::sync::Arc::clone)
+        .collect::<Vec<_>>();
+    let settled = registry
+        .settled
+        .lock()
+        .expect("diagnostic settled Source tasks")
+        .iter()
+        .map(std::sync::Arc::clone)
+        .collect::<Vec<_>>();
+    let matching = active
+        .into_iter()
+        .map(|entry| ("active", entry))
+        .chain(settled.into_iter().map(|entry| ("settled", entry)))
+        .filter(|(_, entry)| {
+            entry.identity.request_id == input.request_id
+                && entry.identity.reference == input.reference
+                && entry.identity.recipe_hash == recipe_hash
+                && entry.viewer == viewer
+                && entry
+                    .authenticated_hashes
+                    .lock()
+                    .expect("diagnostic task authentication")
+                    .contains(&hash)
+        })
+        .take(2)
+        .collect::<Vec<_>>();
+    let entries = matching.into_iter().map(|(registry, entry)| {
+        serde_json::json!({"registry":registry,"task":fixture_task_diagnostic(&entry)})
+    }).collect::<Vec<_>>();
+    serde_json::json!({"request_id":input.request_id,"entries":entries})
+}
 #[cfg(test)]
 async fn fixture_start(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
@@ -2646,6 +2819,7 @@ async fn fixture_start(
     axum::extract::Path((item, file)): axum::extract::Path<(String, String)>,
     body: axum::body::Body,
 ) -> Result<axum::response::Response, ApiError> {
+    let started = std::time::Instant::now();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("actual Source fixture listener");
@@ -2655,18 +2829,24 @@ async fn fixture_start(
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(crate::serve_http(
         listener,
-        super::sharing::peer_router(state),
+        super::sharing::peer_router(state.clone()),
         async move {
             let _ = stopped.await;
         },
         crate::HTTP_TIMEOUTS,
     ));
-    let bytes = axum::body::to_bytes(body, 128 * 1024)
+    let request_bytes = axum::body::to_bytes(body, 128 * 1024)
         .await
         .map_err(|_| invalid())?;
     let url = format!("http://{address}/sharing/v1/items/{item}/files/{file}/sessions");
-    let response =
-        tests::actual_resource_request(address, false, &url, headers, bytes.to_vec()).await;
+    let response = tests::actual_resource_request(
+        address,
+        false,
+        &url,
+        headers.clone(),
+        request_bytes.to_vec(),
+    )
+    .await;
     let _ = stop.send(());
     server
         .await
@@ -2679,6 +2859,12 @@ async fn fixture_start(
     let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
         .await
         .map_err(|_| invalid())?;
+    eprintln!(
+        "Source fixture Start failure: status={status} elapsed_ms={} body={} retained={}",
+        started.elapsed().as_millis(),
+        String::from_utf8_lossy(&bytes),
+        fixture_start_diagnostic(&state, &headers, &request_bytes, &item, &file),
+    );
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let code = [
         "sharing_start_conflict",
@@ -2816,6 +3002,61 @@ impl RealSourceStartFixture {
             .await
             .expect("read the fresh fixture roster")
             .is_some());
+    }
+    /// The State a restarted owner process builds over this fixture's store
+    /// and node: an empty Source registry and a new accepted-driver registry
+    /// boot, published to membership as the restart publishes it.
+    pub(crate) async fn restarted_state(&self) -> std::sync::Arc<crate::state::AppState> {
+        let mut state = std::sync::Arc::new(super::tests::test_state_with_store(
+            std::sync::Arc::clone(&self.selected.store),
+            self.selected.identity.node_id.clone(),
+        ));
+        let restarted = std::sync::Arc::get_mut(&mut state).expect("sole restarted State");
+        restarted.applied = self.selected.applied_view();
+        restarted.replace_membership(self.selected.membership_manager());
+        restarted.clock_observer =
+            crate::clock_offset::ClockObserver::new(restarted.cluster.operations().clock());
+        restarted.node_id = self.selected.identity.node_id.clone();
+        restarted.catalogue = self.selected.catalogue_reader();
+        restarted.replace_replication(self.selected.replication_monitor());
+        restarted.media_sessions = crate::media_sessions::MediaSessionCoordinator::new(
+            restarted.cluster.test_membership().clone(),
+            std::sync::Arc::clone(&restarted.store),
+        );
+        restarted.sharing = std::sync::Arc::new(crate::sharing::SharingManager::new(
+            std::sync::Arc::clone(&self.selected.credential_key),
+            self._directory.path().join("database"),
+            plurx_core::config::Config::default().sharing,
+        ));
+        assert_ne!(
+            restarted.sharing.accepted_drivers.boot_id(),
+            self.state.sharing.accepted_drivers.boot_id()
+        );
+        let membership = restarted.cluster.test_membership();
+        membership.set_ingress_custody_boot(Some(restarted.sharing.accepted_drivers.boot_id()));
+        membership
+            .publish_ingress_custody_boot()
+            .await
+            .expect("restarted registry boot publication");
+        membership.heartbeat().await.expect("restarted roster");
+        state
+    }
+    /// Source bindings still holding a grant's occupancy.
+    pub(crate) async fn held_source_bindings(&self) -> i64 {
+        let client = self
+            .selected
+            .local_client()
+            .expect("actual Source selected voter client");
+        let mut rows = client
+            .query_consistent(
+                "SELECT CAST(COUNT(*) AS TEXT) AS payload FROM sharing_source_session_bindings WHERE reservation_state=$1",
+                hiqlite::params!("held"),
+            )
+            .await
+            .expect("actual Source read-only binding count");
+        assert_eq!(rows.len(), 1);
+        let count: String = rows.remove(0).get("payload");
+        count.parse().expect("decimal count")
     }
     pub async fn shutdown(self) {
         drop(self.shutdown_retaining_fixture_budget().await);
@@ -3111,8 +3352,8 @@ async fn build_real_source_start_fixture(
         config.server.bind = address;
         config.cluster.artwork_url = format!("http://{address}");
     }
-    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("Raft port");
-    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("API port");
+    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("owned Raft listener");
+    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("owned API listener");
     config.cluster.raft_bind = raft.local_addr().expect("Raft address");
     config.cluster.api_bind = api.local_addr().expect("API address");
     config.cluster.advertise_host = "localhost".into();

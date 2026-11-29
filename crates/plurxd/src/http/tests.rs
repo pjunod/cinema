@@ -10520,10 +10520,14 @@ async fn storage_is_reported_and_remeasurable() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // With a library, the probe runs and the mount appears — here with no
-    // file big enough to sample, which is the honest answer for the path
-    // and still tells the operator the path resolved.
+    // With a library, the probe runs and the mount appears with a number.
+    // A sparse file big enough to sample keeps the probe from writing its own
+    // 512 MB temporary file into the test's directory.
     let dir = crate::test_tempdir().expect("tempdir");
+    std::fs::File::create(dir.path().join("big.mkv"))
+        .expect("create")
+        .set_len(512 * 1024 * 1024)
+        .expect("size");
     let (status, _) = call(
         &app,
         post(
@@ -10543,7 +10547,8 @@ async fn storage_is_reported_and_remeasurable() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(st["ran"], true);
     assert_eq!(st["mounts"].as_array().expect("mounts").len(), 1);
-    assert!(st["mounts"][0]["note"].is_string());
+    assert!(st["mounts"][0]["read_bps"].is_number(), "{st}");
+    assert_eq!(st["mounts"][0]["temporary_file"], false);
 
     // And it is the same report GET /system serves, not a second one.
     let (_, body) = call(&app, get("/api/v1/system", Some(&admin))).await;
@@ -21307,6 +21312,134 @@ async fn an_hdr_burn_of_a_track_stored_as_empty_is_the_copy_it_asked_for() {
     );
 }
 
+/// A DVB subtitle is an image, on every native route that reads the
+/// classification. Before the shared `SubtitleKind` it was reported as text
+/// (`text: true`, `subtitle_route: "sidecar"`), its `.vtt` request reached
+/// ffmpeg and came back 500, and it was offered for translation. Beside it, a
+/// teletext track no decoder here can read is not offered, and an explicit
+/// ask for it is refused plainly.
+#[tokio::test]
+async fn a_dvb_subtitle_is_an_image_track_on_every_native_route() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let s = seed_content(&state).await;
+
+    let dir = crate::test_temp_path(format!("plurx-dvb-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("Rundschau.2026.DVB.ts");
+    std::fs::write(&path, b"placeholder").expect("write");
+    let probe = plurx_core::domain::ProbeResult {
+        duration_ms: Some(600_000),
+        container: Some("mpegts".into()),
+        video_codec: Some("h264".into()),
+        width: Some(1280),
+        height: Some(720),
+        bit_depth: Some(8),
+        audio_streams: vec![plurx_core::domain::AudioStream {
+            index: 0,
+            codec: "aac".into(),
+            channels: Some(2),
+            language: Some("deu".into()),
+            default: true,
+            ..Default::default()
+        }],
+        subtitle_streams: vec![
+            plurx_core::domain::SubtitleStream {
+                index: 0,
+                codec: "dvb_subtitle".into(),
+                language: Some("deu".into()),
+                ..Default::default()
+            },
+            plurx_core::domain::SubtitleStream {
+                index: 1,
+                codec: "dvb_teletext".into(),
+                language: Some("deu".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let file = state
+        .store
+        .upsert_file(s.movie, &path.to_string_lossy(), 99, 1, &probe)
+        .await
+        .expect("file");
+    let decision = |subtitle: i64| {
+        get(
+            &format!(
+                "/api/v1/files/{file}/decision?vcodec=h264&acodec=aac&container=mpegts&hdr=0&subtitle={subtitle}"
+            ),
+            Some(&admin),
+        )
+    };
+
+    // The track list and the selected route.
+    let (status, dvb) = call(&app, decision(0)).await;
+    assert_eq!(status, StatusCode::OK, "{dvb}");
+    assert_eq!(dvb["subtitles"][0]["text"], false, "{dvb}");
+    assert_eq!(dvb["subtitles"][0]["native"], false, "{dvb}");
+    assert_eq!(dvb["selection"]["subtitle_route"], "burn", "{dvb}");
+    assert_eq!(dvb["selection"]["subtitle_requires_burn_in"], true, "{dvb}");
+
+    let (status, teletext) = call(&app, decision(1)).await;
+    assert_eq!(status, StatusCode::OK, "{teletext}");
+    let listed = teletext["subtitles"]
+        .as_array()
+        .expect("subtitles")
+        .iter()
+        .map(|track| track["index"].as_i64().expect("index"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        vec![0],
+        "a track no client can be given is never offered: {teletext}"
+    );
+    assert_eq!(
+        teletext["selection"]["subtitle_route"], "unavailable",
+        "{teletext}"
+    );
+    assert_eq!(
+        teletext["selection"]["subtitle_requires_burn_in"], false,
+        "nothing can draw it, so no burn is planned: {teletext}"
+    );
+
+    // The WebVTT route refuses both by name, before any ffmpeg runs.
+    for index in [0, 1] {
+        let (status, body) = call_text(
+            &app,
+            get(
+                &format!("/api/v1/files/{file}/subs/{index}.vtt"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "track {index}: {body}");
+    }
+
+    // And neither is a translation source.
+    for index in [0, 1] {
+        let (status, body) = call(
+            &app,
+            post(
+                &format!("/api/v1/files/{file}/subtitles/{index}/translation"),
+                Some(&admin),
+                serde_json::json!({
+                    "version": 1,
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "source_size": "99",
+                    "source_mtime": "1",
+                    "source_language": "deu",
+                    "target_language": "en",
+                    "model_id": crate::subtitle_text_translation::MODEL_ID,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "track {index}: {body}");
+        assert_eq!(body["code"], "subtitle_not_text", "track {index}: {body}");
+    }
+}
+
 /// The reported defect, end to end: a Blu-ray remux whose English PGS
 /// track carries the container's `default` flag, with an English SRT
 /// beside it, on an HDR delivery.
@@ -24995,4 +25128,50 @@ fn compatibility_and_federation_dtos_never_read_curation() {
             assert!(!source.contains(needle), "{name} must not read {needle}");
         }
     }
+}
+
+/// Re-evaluate M7: reanalyze's sibling for a title's recorded M7 outcome.
+/// Admin-only, 404 for an item that is not there, a count of the outcomes it
+/// forgot, and a plain 409 on a server with no M7 experiment directory rather
+/// than an action that silently does nothing.
+#[tokio::test]
+async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
+    let (_, mut state) = test_state();
+    // The fixture's data directory is empty, so it configures no M7; give
+    // this server the experiment directory a daemon derives from its own.
+    let unconfigured = state.clone();
+    state.m7_experiment_dir = Some(crate::test_temp_path(format!(
+        "plurx-m7-{}",
+        uuid::Uuid::new_v4()
+    )));
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let s = seed_content(&state).await;
+    let path = format!("/api/v1/items/{}/m7/reevaluate", s.ep);
+    assert_eq!(
+        call(&app, post(&path, None, json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            &app,
+            post(
+                "/api/v1/items/999999/m7/reevaluate",
+                Some(&admin),
+                json!({})
+            )
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, report) = call(&app, post(&path, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "body: {report:?}");
+    assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
+
+    assert!(unconfigured.m7_experiment_dir.is_none());
+    let app = router(unconfigured);
+    let (status, body) = call(&app, post(&path, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "M7 is not configured on this server");
 }
