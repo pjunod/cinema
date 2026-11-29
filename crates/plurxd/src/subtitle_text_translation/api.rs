@@ -93,7 +93,7 @@ pub(crate) async fn options(
         .await?
         .ok_or(ApiError::NotFound("file"))?;
     Ok(Json(
-        json!({"version":1,"file_id":file.id.to_string(),"source_size":file.size.to_string(),"source_mtime":file.mtime.to_string(),"subtitles":file.subtitle_streams.iter().map(|track|json!({"index":track.index,"language":track.language,"title":track.title,"downloaded_subtitle_id":file.downloaded_subtitle(track.index).map(|caption|caption.stable_id()),"text_eligible":!plurx_core::tracks::is_bitmap_subtitle(&track.codec)})).collect::<Vec<_>>(),"configuration":config::read(&state).await?,"model_id":MODEL_ID,"input_languages":artifacts::catalog_public()["input_languages"],"workers":super::workers(&state).await?,"permissions":{"read":true,"create":user.is_admin},"server_now_ms":crate::state::clock_ms()}),
+        json!({"version":1,"file_id":file.id.to_string(),"source_size":file.size.to_string(),"source_mtime":file.mtime.to_string(),"subtitles":file.subtitle_streams.iter().map(|track|json!({"index":track.index,"language":track.language,"title":track.title,"downloaded_subtitle_id":file.downloaded_subtitle(track.index).map(|caption|caption.stable_id()),"text_eligible":plurx_core::tracks::is_text_subtitle(&track.codec)})).collect::<Vec<_>>(),"configuration":config::read(&state).await?,"model_id":MODEL_ID,"input_languages":artifacts::catalog_public()["input_languages"],"workers":super::workers(&state).await?,"permissions":{"read":true,"create":user.is_admin},"server_now_ms":crate::state::clock_ms()}),
     ))
 }
 async fn model_action(
@@ -162,6 +162,25 @@ pub(crate) async fn create(
             "Choose English text translation with the supported model".into(),
         ));
     }
+    let file = state
+        .store
+        .get_file(file_id)
+        .await?
+        .ok_or(ApiError::NotFound("file"))?;
+    // What the track *is* does not depend on this server's translation
+    // state, so it is answered first and by name: an image or undecodable
+    // subtitle is never a translation source (the same classification the
+    // track list's `text_eligible` reports).
+    if file
+        .subtitle_streams
+        .get(usize::try_from(index).unwrap_or(usize::MAX))
+        .is_some_and(|track| !plurx_core::tracks::is_text_subtitle(&track.codec))
+    {
+        return Err(invalid(
+            "subtitle_not_text",
+            "Only a text subtitle can be translated; this track is an image or has no decoder",
+        ));
+    }
     if !config::read(&state).await?.enabled {
         return Err(conflict(
             "disabled",
@@ -169,11 +188,6 @@ pub(crate) async fn create(
         ));
     }
     let language = super::normalize_language(&input.source_language)?;
-    let file = state
-        .store
-        .get_file(file_id)
-        .await?
-        .ok_or(ApiError::NotFound("file"))?;
     if file.downloaded_subtitles.len() >= plurx_core::store::MAX_DOWNLOADED_SUBTITLES {
         return Err(conflict(
             "quota_exceeded",

@@ -2049,11 +2049,21 @@ impl MediaStore for SqliteStore {
         let census = census_json.to_owned();
         self.with_conn(move |conn| {
             // The same in-SQL graft as the chapters above, fenced to the
-            // measured revision.
+            // measured revision, and never an inconclusive record over a
+            // verdict for that revision (the trait's contract).
             Ok(conn.execute(
                 "UPDATE files
                     SET probe_json = json_set(probe_json, '$.plurx_hevc_parameter_sets', json(?1))
-                  WHERE id = ?2 AND size = ?3 AND mtime = ?4 AND probe_json IS NOT NULL",
+                  WHERE id = ?2 AND size = ?3 AND mtime = ?4 AND probe_json IS NOT NULL
+                    AND NOT (
+                        json_extract(?1, '$.verdict') IS 'inconclusive'
+                        AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.revision') IS json_extract(?1, '$.revision')
+                        AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.size') IS json_extract(?1, '$.size')
+                        AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.mtime') IS json_extract(?1, '$.mtime')
+                        AND (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict'), '') IN ('constant', 'varying')
+                             OR (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict'), '') = 'inconclusive'
+                                 AND COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.index_attempts'), 0)
+                                    >= COALESCE(json_extract(?1, '$.index_attempts'), 0))))",
                 params![census, file_id, size, mtime],
             )? == 1)
         })

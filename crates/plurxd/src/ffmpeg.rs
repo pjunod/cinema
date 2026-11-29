@@ -3727,6 +3727,11 @@ pub(crate) async fn bounded_command_output_cancellable(
 /// FFmpeg probe with explicit source descriptors and audited argument roles.
 /// Legacy inheritance hooks cannot be combined with this API; the profile
 /// preserves input checks and never qualifies source confinement.
+///
+/// An error is a child that never ran to an exit (it could not start, it
+/// overran `timeout`, or it was cancelled); a child that exited, however it
+/// exited, is the outcome, so the caller can tell what the input said apart
+/// from what stopped the read.
 pub(crate) async fn bounded_ffmpeg_output_descriptors_cancellable(
     command: tokio::process::Command,
     timeout: Duration,
@@ -3735,8 +3740,8 @@ pub(crate) async fn bounded_ffmpeg_output_descriptors_cancellable(
     cancel: Option<&tokio_util::sync::CancellationToken>,
     work: crate::process_control::ChildWork,
     descriptors: crate::producer_spawn::Descriptors,
-) -> Result<BoundedOutput, String> {
-    let outcome = bounded_command_capture_descriptors_cancellable(
+) -> Result<BoundedCommandOutcome, String> {
+    bounded_command_capture_descriptors_cancellable(
         command,
         timeout,
         max_bytes,
@@ -3748,11 +3753,7 @@ pub(crate) async fn bounded_ffmpeg_output_descriptors_cancellable(
             crate::producer_spawn::ArgumentProfile::Ffmpeg { drm_device: None },
         )),
     )
-    .await?;
-    if !outcome.status.success() {
-        return Err(format!("{label} exited {}", outcome.status));
-    }
-    outcome.output
+    .await
 }
 
 pub(crate) async fn bounded_command_capture_cancellable(

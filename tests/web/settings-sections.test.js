@@ -48,6 +48,31 @@ const QUEUE = [];
 function test(name, run) { QUEUE.push({ name, run }); }
 const TEST_FILTER = process.env.SETTINGS_TEST_FILTER;
 
+test("Cinema generates a named token with only the selected permissions and clears its secret on Done", async () => {
+  const requests=[], input={focus(){},select(){}}, first={focus(){}};
+  const result={hidden:true,querySelector:()=>input};
+  const button={disabled:false}, status={};
+  const form={isConnected:true,parentElement:{querySelector:()=>result},reset(){},
+    querySelector:selector=>selector==="input"?first:selector.startsWith("button")?button:status};
+  result.parentElement={querySelector:()=>form};
+  const scopes=[];
+  class Data {get(){return "  Curator  ";} getAll(){return [...scopes];}}
+  const {generateApiToken,dismissApiToken}=new Function("api","FormData",
+    shippedSource("generateApiToken")+shippedSource("dismissApiToken")+";return {generateApiToken,dismissApiToken};")(
+    async (path,options)=>{requests.push([path,options]);return {key_secret:"test-secret"};},Data);
+  await generateApiToken(form);
+  assert.match(status.textContent,/permission/);
+  assert.equal(requests.length,0);
+  scopes.push("playback:read");
+  await generateApiToken(form);
+  assert.deepEqual(requests,[["/keys",{method:"POST",body:{name:"Curator",scopes:["playback:read"]}}]]);
+  assert.equal(result.hidden,false);
+  assert.equal(input.value,"test-secret");
+  dismissApiToken({closest:()=>result});
+  assert.equal(input.value,"");
+  assert.equal(form.hidden,false);
+});
+
 test("media support warning remains prominent for a working encoder with missing required Metal", () => {
   const render = new Function("esc", `${shippedSource("ffmpegSupportWarning")}\nreturn ffmpegSupportWarning;`)(esc);
   const html=render({encoders:{videotoolbox:true},ffmpeg_support:{executable:'/operator/ffmpeg<wrong>',package_problems:[],rows:[
@@ -330,11 +355,11 @@ test("moved cards render in their new panels with the same ids and saves, and no
   assert.match(remotes, /HEAD:Remotes & devices\|/);
   assert.ok(remotes.includes("FOOT:saveCinemaRemote") && remotes.includes("FOOT:saveCinemaRemoteInvitations") && remotes.includes("LOCALCARDS"),
     "Remotes holds the server switches then the device-local cards");
-  assert.match(panels.cinemaSharingCard({ sharing_enabled: true }, readiness), /TOG:cinema-sharing-enabled\|/);
   assert.match(panels.jellyfinCompatibilityCard({ jellyfin_compatibility_enabled: true }, readiness), /CARDHEAD:Jellyfin client compatibility\|/);
   assert.match(shippedSource("integrationsPanel"), /jellyfinCompatibilityCard\(/);
   const panel = shippedSource("settingsPanel");
-  assert.match(panel, /sharingManagementPanel\(d\)\+cinemaSharingCard\(d\.settings,d\.developerReadiness\)/);
+  // The sharing switch is the first card of Settings → Sharing itself.
+  assert.match(panel, /if\(tab==="sharing"\)\s*return sharingManagementPanel\(d\);/);
   assert.match(panel, /systemPanel\(d\.sys,httpsSettingsMount\(d\.https\),sourceLaunchMount\(d\.sourceLaunch\)\)/);
   for (const [tab, key] of [["system", "https"], ["system", "sourceLaunch"]])
     assert.match(shippedConst("SETTINGS_MANIFEST"), new RegExp(`${tab}:\\{[^}]*secondary:\\[[^\\]]*"${key}"`));
@@ -364,7 +389,7 @@ test("every section is a route, grouped in the rail's order", () => {
     users: "usersPanel(d.users,d.settings)",
     system: "systemPanel(d.sys,httpsSettingsMount(d.https),sourceLaunchMount(d.sourceLaunch))",
     cluster: "clusterPanel(d)",
-    sharing: "sharingManagementPanel(d)+cinemaSharingCard(d.settings,d.developerReadiness)",
+    sharing: "sharingManagementPanel(d)",
     remotes: "remotesPanel(d.settings,d.developerReadiness)",
     integrations: "integrationsPanel(d.settings,d.trakt)",
     developer: "developerPanel(d.settings,d.developerReadiness)",
@@ -747,7 +772,7 @@ function developerPanels(){
       // portable backup and fenced restore and reached `developerPanel`
       // without being composed here, so this whole gate died on its name.
       shippedSource("clusterBackupCard"),
-      shippedSource("cinemaSharingCard"), shippedSource("cinemaRemoteCard"), shippedSource("cinemaRemoteInvitationsCard"), "const cinemaRemoteLocalCards=()=>'LOCALCARDS';", shippedSource("remotesPanel"), shippedSource("integrationsPanel"), shippedSource("systemPanel"),
+      shippedSource("cinemaRemoteCard"), shippedSource("cinemaRemoteInvitationsCard"), "const cinemaRemoteLocalCards=()=>'LOCALCARDS';", shippedSource("remotesPanel"), shippedSource("apiTokenCard"), shippedSource("integrationsPanel"), shippedSource("systemPanel"),
 
       shippedSource("preparedQualityCard"), shippedSource("dvrCard"),
       // 2026-10-10: the graduated cards are drawn by their own sections.
@@ -771,7 +796,7 @@ function developerPanels(){
       "const SETTINGS_DATA=null,ME={is_admin:true},PLAYER=null;",
       shippedSource("developerPanel"),
       shippedSource("liveTvPanel"),
-      "return {server:SERVER,developerPanel,remotesPanel,integrationsPanel,systemPanel,jellyfinCompatibilityCard,cinemaSharingCard,cinemaRemoteCard,cinemaRemoteInvitationsCard,sourceLaunchCard,preparedQualityCard,clusterBackupCard,liveTvPanel,dvrCard,playbackPanel,metadataPanel,maintenancePanel,analysisSettingsPanel,clusterSettingsSection};",
+      "return {server:SERVER,developerPanel,remotesPanel,integrationsPanel,systemPanel,jellyfinCompatibilityCard,cinemaRemoteCard,cinemaRemoteInvitationsCard,sourceLaunchCard,preparedQualityCard,clusterBackupCard,liveTvPanel,dvrCard,playbackPanel,metadataPanel,maintenancePanel,analysisSettingsPanel,clusterSettingsSection};",
     ].join("\n");
   const panels = new Function(
     "setHead", "setCard", "cardHead", "togRow", "setCardFoot", "esc", "window", "Hls",
@@ -1240,7 +1265,14 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   assert.deepEqual(translationReplacement.replaced.draft,{enabled:true,profile:"saved-model-choice",language:"de"});
   assert.equal(translation.child.focused,1,"translation focus survives the repaint");
 
-  assert.deepEqual(keep.capture("integrations").nodes,[],"unowned sections redraw everything, as before");
+  const tokenCard=make("cinema-api-tokens");
+  dom={"cinema-api-tokens":tokenCard}; active=tokenCard.child;
+  const tokenKeep=keep.capture("integrations");
+  const replacement=make("cinema-api-tokens"); dom={"cinema-api-tokens":replacement};
+  keep.restore(tokenKeep);
+  assert.equal(replacement.replaced,tokenCard,"Integrations preserves the one-time token across repaint");
+  assert.equal(tokenCard.child.focused,1);
+  assert.deepEqual(keep.capture("system").nodes,[],"unowned sections redraw everything, as before");
   const render=shippedSource("renderSettings");
   assert.ok(render.indexOf("captureSettingsMounts(tab)")<render.indexOf('innerHTML=`<div class="setlayout">'),"captured before the repaint");
   assert.ok(render.indexOf("restoreSettingsMounts(keep)")>render.indexOf('innerHTML=`<div class="setlayout">'),"restored after it");
@@ -1874,28 +1906,6 @@ test("HEVC override saves either choice without consulting advisory readiness", 
   }
 });
 
-test("Cinema sharing saves both choices with unknown network qualification", async () => {
-  const readiness={items:[{id:"cinema_sharing",requirements:[{id:"network",status:"unknown",evidence:"No qualified network receipt."}]}]};
-  const writes=[];
-  const nodes={"cinema-sharing-enabled":{checked:false},"cinema-sharing-error":{textContent:""},"cinema-sharing-settings":{outerHTML:""}};
-  let reject=false;
-  const save=new Function("document","api","cacheSettings","cinemaSharingCard","DEVELOPER_READINESS",
-    `${shippedSource("saveCinemaSharing")}\nreturn saveCinemaSharing;`)(
-      {getElementById:id=>{assert.ok(id in nodes);return nodes[id];}},
-      async(path,request)=>{writes.push([path,request.body]);if(reject)throw new Error("Write unavailable");return request.body;},
-      value=>value,(settings,evidence)=>{assert.equal(evidence,readiness);return `saved:${settings.sharing_enabled}`;},readiness);
-  for(const enabled of [true,false]){
-    nodes["cinema-sharing-enabled"].checked=enabled;
-    const button={disabled:false};await save(button);
-    assert.deepEqual(writes.at(-1),["/settings",{sharing_enabled:enabled}]);
-    assert.equal(nodes["cinema-sharing-settings"].outerHTML,`saved:${enabled}`);
-    assert.equal(button.disabled,false);
-  }
-  reject=true;await save({disabled:false});
-  assert.equal(nodes["cinema-sharing-error"].textContent,"Write unavailable");
-  assert.equal(nodes["cinema-sharing-settings"].outerHTML,"saved:false");
-});
-
 test("Jellyfin compatibility saves both explicit choices without a readiness veto", async () => {
   for(const enabled of [true,false]) {
     const calls=[],err={textContent:""},btn={disabled:false};
@@ -2051,7 +2061,7 @@ test("a standalone server keeps every local switch; cluster switches live only i
   panels.server.cluster_enabled=false;
   const html=panels.developerPanel(settings,{items:[]});
   assert.doesNotMatch(html,/Cluster work|Portable cluster backup|Cluster clock guard|Cluster media placement|Local catalogue reads|Share stored subtitle tracks|href="#\/settings\/cluster"/);
-  assert.match(panels.cinemaSharingCard(settings,{items:[]}),/TOG:cinema-sharing-enabled\|/,"sharing still applies to this server");
+  assert.doesNotMatch(html,/cinema-sharing-enabled/,"the sharing switch lives on Settings → Sharing, not Developer");
   assert.match(panels.maintenancePanel(settings,null,{items:[]}),/TOG:subsrc\|[^|]*\|[^|]*\|checked=true/,"stored tracks are a local choice");
   assert.match(panels.analysisSettingsPanel(settings,null,{items:[]}),/TOG:subbackfill\|[^|]*\|[^|]*\|checked=true/,"so is backfill");
   assert.match(panels.liveTvPanel(settings,{items:[]}),/TOG:lt-enable\|/,"and the Live TV switch");
@@ -2173,16 +2183,15 @@ main().then(() => {
 // client-fix: web.sharing-current-source-activation source=crates/plurxd/src/web/pages/sharing-management.js anchor="Current Source activation"
 test("Cinema sharing reports current activation during rolling upgrade without a restart gate", () => {
   const requirements=[];
-  const card=new Function("setCard","cardHead","togRow","devReq","setCardFoot",
-    `${shippedSource("cinemaSharingCard")} return cinemaSharingCard;`)(
-      value=>value,()=>"",()=>"",
+  const card=new Function("devReq",
+    `${shippedSource("sharingReadinessHTML")} return readiness=>sharingReadinessHTML({readiness});`)(
       (readiness,item,id,title,detail)=>{
         requirements.push({id,title,detail});
         return readiness.items[0].requirements.find(row=>row.id===id)?.evidence || detail;
-      },()=>"",()=>"");
+      });
   for(const ready of [false,true]) {
     const evidence=ready?"Current layout verified.":"Source activation is pending.";
-    const html=card({sharing_enabled:true},{items:[{id:"cinema_sharing",requirements:[{id:"source_activation",status:ready?"met":"unmet",evidence}]}]});
+    const html=card({items:[{id:"cinema_sharing",requirements:[{id:"source_activation",status:ready?"met":"unmet",evidence}]}]});
     assert.ok(html.includes(evidence));
     assert.ok(!html.includes("coordinated drained restart"));
   }
@@ -2194,18 +2203,18 @@ test("Cinema sharing reports current activation during rolling upgrade without a
 });
 
 test("Cinema sharing lists endpoint setup and unverified host network without gating the switch", () => {
-  const requirements=[];let enabled;
-  const card=new Function("setCard","cardHead","togRow","devReq","setCardFoot",
-    `${shippedSource("cinemaSharingCard")} return cinemaSharingCard;`)(
-      value=>value,()=>"",(id,title,detail,choice)=>{enabled=choice;return detail;},
-      (readiness,item,id,title,detail)=>{requirements.push({id,detail});return detail;},()=>"",()=>"");
-  const html=card({sharing_enabled:true},{items:[]});
-  assert.equal(enabled,true);
+  const requirements=[];
+  const card=new Function("devReq",
+    `${shippedSource("sharingReadinessHTML")} return readiness=>sharingReadinessHTML({readiness});`)(
+      (readiness,item,id,title,detail)=>{requirements.push({id,detail});return detail;});
+  const html=card({items:[]});
+  // Readiness is advice only: the switch (sharingToggle) never reads it.
+  assert.doesNotMatch(shippedSource("sharingToggle"),/readiness|devReq|DEVELOPER_READINESS/);
   assert.match(requirements.find(row=>row.id==="endpoints").detail,/Settings → Sharing/);
   assert.match(html,/Saved endpoints do not prove connectivity/);
   assert.match(requirements.find(row=>row.id==="network").detail,/host component/);
   assert.match(html,/Pairing still verifies the other Cinema/);
-  assert.match(html,/Your choice is saved even when setup needs attention/);
+  assert.match(html,/your choice is saved even when setup needs attention/);
 });
 
 

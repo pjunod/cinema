@@ -210,7 +210,7 @@ final class LiveTvTests: XCTestCase {
 
     // client-fix: apple.library-channel-playback-decision source=clients/apple/Sources/LibraryChannels.swift anchor="let plan = try await model.playbackDecision(fileId: occurrence.fileId)"
     func testLibraryChannelExecutesPlaybackDecision() throws {
-        let caps = Caps.snapshot().document
+        let caps = Caps.snapshot(displayPeak: .auto).document
         func request(_ decision: Decision) -> CreateSessionRequest {
             LibraryChannelPlayerController.playbackRequest(
                 decision: decision, caps: caps, playbackId: "channel-player", positionMs: 3_217_072
