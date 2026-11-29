@@ -6979,6 +6979,14 @@ impl PreparedSourcePlayback {
     pub(crate) fn request(&self) -> &crate::transcode::SessionRequest {
         &self.resolved.request
     }
+    /// The Source copy should carry the title's generated HDR10+: it strips
+    /// Dolby Vision for a viewer whose caps report no peak to target.
+    pub(crate) fn wants_generated_hdr10plus(&self) -> bool {
+        crate::hdr10plus_copy_serving::wants_generated_for(
+            &self.resolved.request.kind,
+            Some(&self.copy_head_caps),
+        )
+    }
     pub(crate) fn file(&self) -> &MediaFile {
         &self.file
     }

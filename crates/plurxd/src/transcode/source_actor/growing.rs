@@ -637,6 +637,28 @@ impl TranscodeManager {
             preserve_dolby_vision,
             convert_dolby_vision,
         );
+        // Generated HDR10+ for a stripped copy whose viewer reported no peak:
+        // the recipe names the scan, so this range is never the plain copy's.
+        *stage = "growing.hdr10plus";
+        let (video, hdr10plus) = if prepared.wants_generated_hdr10plus() {
+            match crate::hdr10plus_copy_serving::rendition_generated(
+                self.store.as_ref(),
+                prepared.file(),
+                video,
+                true,
+            )
+            .await
+            {
+                Ok(generated) => generated,
+                Err(error) => {
+                    tracing::warn!(target: "plurxd::hdr10plus", %error,
+                        "reading the generated HDR10+ scan for a Source copy");
+                    (video.with_hdr10plus_generated(None), None)
+                }
+            }
+        } else {
+            (video, None)
+        };
         // The copy's memory is admitted first, before it takes a copy slot or
         // reads its head: a start waiting for memory holds nothing another
         // copy needs and discards no work. A node whose copies hold their
@@ -848,6 +870,10 @@ impl TranscodeManager {
             memory,
         )
         .map_err(|_| SourceWorkerError::Unsupported)?;
+        let mux = match hdr10plus {
+            Some(generation) => mux.with_hdr10plus(generation),
+            None => mux,
+        };
         *stage = "growing.copy_args";
         let args = recipe
             .args(&file, prepared.request().start_seconds)
@@ -1252,6 +1278,10 @@ impl TranscodeManager {
                         .zip(files.canonical_init())
                         .map(|(checkpoint, init)| (init, checkpoint))
                 };
+                // A range carrying generated HDR10+ is not the bytes an
+                // Analysis fill of the plain copy would seal.
+                let candidate =
+                    candidate.filter(|_| backing.recipe.video.hdr10plus_generated().is_none());
                 if let Some((init, checkpoint)) = candidate {
                     // Advisory only: a failed authority read skips this
                     // notification; authority loss is the renewal tick's call.
