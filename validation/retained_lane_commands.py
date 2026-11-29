@@ -46,13 +46,14 @@ def successful_terminal(lines):
 
 def device_summary(raw):
     text = clean(raw)
-    execution = '[command]/usr/bin/sh -c ' + DEVICE_COMMAND
+    executions = {'[command]' + shell + ' -c ' + DEVICE_COMMAND
+                  for shell in ('/bin/sh', '/usr/bin/sh')}
     lines = text.splitlines()
+    anchors = [line for line in lines if line in executions]
     successful_terminal(lines)
     summaries = list(re.finditer(r'^OK \(([1-9]\d*) tests\)$', text, re.M))
-    receipts.require(lines.count(execution) == 1 and len(summaries) == 1
-                     and lines.count('🏁  Job succeeded') == 1
-                     and text.index(execution) < summaries[0].start() < text.index('🏁  Job succeeded')
+    receipts.require(len(anchors) == 1 and len(summaries) == 1
+                     and text.index(anchors[0]) < summaries[0].start() < text.index('🏁  Job succeeded')
                      and not re.search(r'^FAILURES!!!|^INSTRUMENTATION_FAILED:', text, re.M),
                      'Incomplete or contradictory native instrumentation command')
     return int(summaries[0][1])

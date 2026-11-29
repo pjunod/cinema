@@ -96,6 +96,7 @@ def fixture(fmt):
 class NativeCommandCase(unittest.TestCase):
     def test_commands_preserve_whole_command_accounting_and_actual_node_cases(self):
         self.assertEqual(native.device_summary(DEVICE), 85)
+        self.assertEqual(native.device_summary(DEVICE.replace('/usr/bin/sh', '/bin/sh')), 85)
         self.assertEqual(native.jvm_outcomes(JVM), {'make android-test': 'pass'})
         self.assertEqual(native.web_outcomes(WEB, PRIOR, source), dict.fromkeys(native.WEB_SCRIPTS, 'pass'))
         for fmt in native.FORMATS:
@@ -107,7 +108,9 @@ class NativeCommandCase(unittest.TestCase):
         for raw in (DEVICE.replace('OK (85 tests)', ''), DEVICE.replace('OK (85 tests)', 'OK (0 tests)'),
                     DEVICE + 'OK (85 tests)\n', DEVICE.replace('🏁  Job succeeded', '🏁 Job failed'),
                     DEVICE.replace('Time:', 'FAILURES!!!\nTime:'), DEVICE + 'untrusted result\n',
-                    DEVICE.replace(native.DEVICE_COMMAND, 'echo ' + native.DEVICE_COMMAND)):
+                    DEVICE.replace(native.DEVICE_COMMAND, 'echo ' + native.DEVICE_COMMAND),
+                    DEVICE.replace('/usr/bin/sh', '/usr/local/bin/sh'),
+                    '[command]/bin/sh -c ' + native.DEVICE_COMMAND + '\n' + DEVICE):
             with self.subTest(raw=raw), self.assertRaises(ReceiptError):
                 native.device_summary(raw)
 
