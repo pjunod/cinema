@@ -32,6 +32,13 @@ pub(crate) struct VodResponsePublication<T> {
 }
 
 impl MediaResponseOwner {
+    pub(crate) fn has_original_subtitle_catalog(&self) -> bool {
+        match &self.0 {
+            MediaResponseOwnerKind::Vod(owner) => owner.original_subtitle_catalog,
+            MediaResponseOwnerKind::Rolling { session, .. } => session.takeover.is_none(),
+        }
+    }
+
     /// Structural identity of the exact attached presentation, not a request hint.
     pub(crate) fn is_scalar_vod(&self) -> bool {
         match &self.0 {

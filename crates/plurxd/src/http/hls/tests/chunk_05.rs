@@ -3986,8 +3986,7 @@ async fn negotiated_relay_uses_owner_local_acquisition_and_preserves_cached_mani
             .expect("deadline"),
         headers: RelayHeaders::default(),
     };
-    let deadline = Instant::now() + request.owner_budget_at(unix_ms()).expect("relay budget");
-    let response = relay_local(&fixture.state, request, deadline).await;
+    let response = relay_from_wire_for_test(&fixture.state, request).await;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(response.into_body(), 1_048_576)
         .await

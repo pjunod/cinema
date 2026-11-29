@@ -55,6 +55,7 @@ internal class CaptionProducerOwnership(private val newId: () -> String = { UUID
     private var releaseDemand: (() -> Unit)? = null
     fun claim(): Any = Any().also { owner = it; transferExpected = false }
     fun owns(token: Any): Boolean = owner === token
+    fun willTransfer(token: Any): Boolean = owns(token) && transferExpected
     fun retain(token: Any, release: () -> Unit) { if (owns(token)) releaseDemand = release }
     fun prepareTransfer() { if (owner != null) transferExpected = true }
     fun retireDemand() { val release = releaseDemand; releaseDemand = null; release?.invoke() }

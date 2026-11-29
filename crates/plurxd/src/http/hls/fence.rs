@@ -22,6 +22,7 @@ pub(crate) const HLS_SESSION_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/hls/{session}/master.m3u8", true),
     ("GET", "/hls/{session}/index.m3u8", true),
     ("GET", "/hls/{session}/video.m3u8", true),
+    ("GET", "/hls/{session}/prepared-video.m3u8", true),
     ("GET", "/hls/{session}/subs/{index}/index.m3u8", true),
     ("GET", "/hls/{session}/subs/{index}/{segment}", true),
     ("GET", "/hls/{session}/status", true),

@@ -438,6 +438,36 @@ const TABLES: &[TablePlan] = &[
         parent_first: false,
     },
     TablePlan {
+        // Import before background_jobs: the range enqueue trigger needs its parent.
+        name: "subtitle_translation_operations",
+        columns: &[
+            "id",
+            "recipe_key",
+            "file_id",
+            "source_json",
+            "profile_json",
+            "audio_index",
+            "spoken_language",
+            "duration_ms",
+            "target_node_id",
+            "operation_epoch",
+            "view_revision",
+            "state",
+            "stopped",
+            "asset_id",
+            "preparation_job_id",
+            "reason",
+            "retryable",
+            "created_at_ms",
+            "updated_at_ms",
+        ],
+        order_by: "id",
+        minimum_schema: 112,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
         name: "background_jobs",
         columns: &[
             "id",
@@ -471,6 +501,26 @@ const TABLES: &[TablePlan] = &[
         ],
         order_by: "id",
         minimum_schema: super::background_jobs::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_ranges",
+        columns: &[
+            "operation_id",
+            "operation_epoch",
+            "core_index",
+            "range_revision",
+            "state",
+            "job_id",
+            "attempts",
+            "reason",
+            "retryable",
+            "updated_at_ms",
+        ],
+        order_by: "operation_id, operation_epoch, core_index",
+        minimum_schema: 112,
         import_filter: None,
         sealed_columns: &[],
         parent_first: false,
@@ -855,6 +905,134 @@ const TABLES: &[TablePlan] = &[
         ],
         order_by: "id",
         minimum_schema: 5,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_assets",
+        columns: &[
+            "id",
+            "operation_id",
+            "file_id",
+            "source_json",
+            "source_sha256",
+            "profile_json",
+            "profile_id",
+            "audio_index",
+            "spoken_language",
+            "duration_ms",
+            "core_count",
+            "manifest_revision",
+            "accepted_bytes",
+            "created_at_ms",
+            "last_read_at_ms",
+            "retired_at_ms",
+        ],
+        order_by: "id",
+        minimum_schema: 112,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_segments",
+        columns: &[
+            "asset_id",
+            "core_index",
+            "segment_id",
+            "publication_id",
+            "digest",
+            "body",
+            "start_ms",
+            "end_ms",
+            "accepted_revision",
+            "created_at_ms",
+        ],
+        order_by: "asset_id, core_index",
+        minimum_schema: 112,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_stored_tracks",
+        columns: &[
+            "asset_id",
+            "file_id",
+            "source_size",
+            "source_mtime",
+            "caption_json",
+        ],
+        order_by: "asset_id",
+        minimum_schema: super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_demands",
+        columns: &[
+            "id",
+            "operation_id",
+            "operation_epoch",
+            "user_id",
+            "playback_id",
+            "generation",
+            "position_ms",
+            "playback_rate",
+            "paused",
+            "released",
+            "expires_at_ms",
+            "created_at_ms",
+            "updated_at_ms",
+            "continuity_id",
+        ],
+        order_by: "id",
+        minimum_schema: 112,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_range_continuities",
+        columns: &["job_id", "fence", "demand_id", "continuity_id"],
+        order_by: "job_id, fence, demand_id",
+        minimum_schema: 119,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_requests",
+        columns: &[
+            "user_id",
+            "request_id",
+            "body_digest",
+            "outcome_json",
+            "created_at_ms",
+            "expires_at_ms",
+        ],
+        order_by: "user_id, request_id",
+        minimum_schema: 112,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_finish_demands",
+        columns: &["operation_id", "requested_by"],
+        order_by: "operation_id",
+        minimum_schema: super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_schedule_exclusions",
+        columns: &["file_id", "source_size", "source_mtime"],
+        order_by: "file_id",
+        minimum_schema: super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA,
         import_filter: None,
         sealed_columns: &[],
         parent_first: false,
@@ -1555,6 +1733,7 @@ const TABLES: &[TablePlan] = &[
             "last_access_at",
             "expires_at",
             "audio_recipe",
+            "subtitle_cache_identity",
         ],
         order_by: "id",
         minimum_schema: 14,
@@ -2799,12 +2978,44 @@ impl HiqliteAuthStore {
         self.import_instance_setting(&metadata).await?;
 
         for table in TABLES {
+            if table.name == "subtitle_translation_ranges" && schema_version >= table.minimum_schema
+            {
+                // Replaying the queue initialized range projections in this empty target.
+                // Restore the source rows and their exact revisions before verifying parity.
+                self.client()
+                    .execute(
+                        "import_sqlite_backup_inner",
+                        "DELETE FROM subtitle_translation_ranges WHERE true",
+                        params!(),
+                    )
+                    .await?;
+            }
+            if table.name == "settings" {
+                // Import targets are exclusively owned and discarded after any failure.
+                // Keep raw settings rows identical to the backup until parity is proven.
+                self.client()
+                    .execute(
+                        "import_sqlite_backup_inner",
+                        super::ai_subtitle_compat::BEGIN_MIRROR,
+                        params!(),
+                    )
+                    .await?;
+            }
             self.import_table(
                 &source,
                 schema_version,
                 table.capacity_provenance(&metadata),
             )
             .await?;
+            if table.name == "settings" {
+                self.client()
+                    .execute(
+                        "import_sqlite_backup_inner",
+                        super::ai_subtitle_compat::END_MIRROR,
+                        params!(),
+                    )
+                    .await?;
+            }
         }
 
         // This CAS counter is derived coordination state, not application
@@ -2868,6 +3079,14 @@ impl HiqliteAuthStore {
             });
         }
 
+        self.client()
+            .execute(
+                "import_sqlite_backup_inner",
+                super::ai_subtitle_compat::seed(),
+                params!(),
+            )
+            .await?;
+
         if schema_version < super::background_jobs::SQLITE_INTRODUCED_SCHEMA {
             // Triggers were installed at bootstrap; now capture the imported
             // legacy rows in the same finite schema-defined snapshot.
@@ -2881,6 +3100,17 @@ impl HiqliteAuthStore {
                 .execute(
                     "import_sqlite_backup_inner",
                     super::background_jobs_subtitle::RESET_LEGACY,
+                    params!(),
+                )
+                .await?;
+        }
+        if schema_version < super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
+            // A read-only backup predates the SQLite migration that ended legacy
+            // speech jobs. Apply the same transition after verifying copied rows.
+            self.client()
+                .execute(
+                    "import_sqlite_backup_inner",
+                    super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS,
                     params!(),
                 )
                 .await?;
@@ -3764,6 +3994,8 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
                 // Origin is mutation context, never restored authority. Replaying
                 // it could advance an otherwise fenced binding during import.
                 "NULL".to_owned()
+            } else if table.name == "subtitle_translation_demands" && *column == "continuity_id" && schema_version < 119 {
+                "NULL".to_owned()
             } else if table.name == "watch_state" && *column == "manual_revision" && schema_version < 101 {
                 "0".to_owned()
             } else if table.name == "media_playback_pointers"
@@ -3929,6 +4161,9 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
                 || (table.name == "offline_packages"
                     && *column == "audio_recipe"
                     && schema_version < super::sqlite::OFFLINE_AUDIO_RECIPE_SCHEMA)
+                || (table.name == "offline_packages"
+                    && *column == "subtitle_cache_identity"
+                    && schema_version < super::sqlite::OFFLINE_STORED_SUBTITLE_SCHEMA)
             {
                 "NULL".to_owned()
             } else if table.name == "offline_packages"

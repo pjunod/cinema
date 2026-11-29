@@ -52,7 +52,8 @@ class PlaybackFileContext private constructor(
     }
     fun path(resource: String, query: Map<String, String> = emptyMap()): String {
         requireCurrent()
-        require(Regex("(decision|hls/sessions|direct|stream\\.mp4|subs/[0-9]{1,6}(\\.vtt|/overlay\\.json|/overlay/[0-9a-f]{64}/objects/[0-9a-f]{64}\\.png)?|chapters/[0-9]{1,6}/thumb|captions(/[0-9a-f]{64}/(manifest|segments/[0-9a-f]{64}))?)").matches(resource))
+        require(resource == "subs/stored.vtt" && reference == null && query.keys == setOf("track_id") ||
+            Regex("(decision|hls/sessions|direct|stream\\.mp4|subs/[0-9]{1,6}(\\.vtt|/overlay\\.json|/overlay/[0-9a-f]{64}/objects/[0-9a-f]{64}\\.png)?|chapters/[0-9]{1,6}/thumb|captions(/[0-9a-f]{64}/(manifest|segments/[0-9a-f]{64}))?)").matches(resource))
         // A Shared track or chapter index is the Source wire grammar: canonical
         // decimal 0..4095, the bound B and every Source enforce. Local keeps its own.
         if (resource == "captions" || resource.startsWith("captions/")) require(reference != null)

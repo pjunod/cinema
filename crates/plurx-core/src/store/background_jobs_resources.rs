@@ -503,7 +503,12 @@ pub(super) async fn resume_background<T: QueueSql>(
         "job.owner_node_id",
         "json_extract($1,'$.now_ms')",
     );
-    let live = live_job_interest!("job.id", "job.fence", "json_extract($1,'$.now_ms')");
+    let live = live_job_interest!(
+        "job.id",
+        "job.fence",
+        "json_extract($1,'$.now_ms')",
+        current
+    );
     let maintenance = super::source_leases::maintenance_reader(
         "resource.value",
         "job.owner_node_id",

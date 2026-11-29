@@ -10,6 +10,18 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+pub fn recipe_key(
+    source: &SourceRevision,
+    profile: &TranslationProfile,
+    audio_index: i64,
+    spoken_language: &str,
+    duration_ms: i64,
+) -> Result<String, StoreError> {
+    digest(
+        &json!({"source":source,"profile":profile,"audio_index":audio_index,"spoken_language":spoken_language,"duration_ms":duration_ms}),
+    )
+}
+
 pub const TRANSLATION_VERSION: u8 = 1;
 pub const MAX_TRANSLATION_DURATION_MS: i64 = 14_400_000;
 pub const MAX_TRANSLATION_SEGMENT_BYTES: usize = 16 * 1024;
@@ -130,7 +142,10 @@ impl TranslationProfile {
             || !identifier(&self.model_id)
             || !valid_digest(&self.model_sha256)
             || self.adapter_contract != "whisper.cpp-1.9.2-cpu-v1"
-            || self.pipeline_revision != "translation-window-v1"
+            || !matches!(
+                self.pipeline_revision.as_str(),
+                "translation-window-v1" | "translation-window-v2" | "translation-window-v2-fast"
+            )
             || self.timeline_contract != "source-audio-clock-v1"
             || !(1_000..=30_000).contains(&self.core_ms)
             || self.left_context_ms > 5_000
@@ -222,7 +237,7 @@ impl RangeRecipe {
     }
 
     pub fn expected_asset_id(&self) -> Result<String, StoreError> {
-        digest(&json!({
+        let mut identity = json!({
             "version": TRANSLATION_VERSION,
             "task": self.profile.task.name(),
             "source": self.source,
@@ -232,7 +247,18 @@ impl RangeRecipe {
             "output_language": self.profile.task.output_language(&self.spoken_language),
             "profile_id": self.profile.id()?,
             "duration_ms": self.duration_ms,
-        }))
+        });
+        // The VAD profiles can resolve an automatic recipe to the same
+        // language as a separate explicit recipe. Each producer owns its
+        // own publication and read snapshot. Retrying changes only the epoch.
+        if matches!(
+            self.profile.pipeline_revision.as_str(),
+            "translation-window-v2" | "translation-window-v2-fast"
+        ) {
+            identity["asset_identity_version"] = 2.into();
+            identity["operation_id"] = self.operation_id.clone().into();
+        }
+        digest(&identity)
     }
 }
 

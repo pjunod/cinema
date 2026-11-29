@@ -300,7 +300,9 @@ pub async fn output_command_captured(
     output_command_with_descriptors(command, wall_time, max_output_bytes, work, manifest).await
 }
 
-/// A bounded service child with a descriptor manifest bound at launch.
+/// The same service environment and lifetime as [`output_command`], binding
+/// the prepared descriptor manifest after final command configuration.
+/// The manifest must describe null stdin and piped stdout and stderr.
 pub async fn output_command_with_descriptors(
     command: &mut Command,
     wall_time: Duration,
