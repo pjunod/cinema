@@ -23,10 +23,11 @@ const SHARED_ARTWORK=(()=>{
     const id="(?:0|[1-9][0-9]{0,18})",uuid="[0-9a-f-]{36}";
     if(!new RegExp(`^/shared/(?:libraries|continue-watching|imports/${uuid}/(?:libraries|continue-watching|items/${id}(?:/children)?|libraries/${id}/items))$`).test(url.pathname))throw new Error("Invalid Shared metadata route");
     if(url.pathname.startsWith("/shared/imports/")){const parts=url.pathname.split("/");sharedCatalogueUuid(parts[3]);if(parts[4]==="items"||parts[4]==="libraries"&&parts.length>5)sharedCatalogueId(parts[5]);}
-    const allowed=url.pathname.includes("/items")?["q","cursor","limit"]:url.pathname.endsWith("continue-watching")?["limit"]:[];
+    const allowed=/\/libraries\/[0-9]+\/items$/.test(url.pathname)?["q","cursor","limit","sort","show"]:url.pathname.includes("/items")?["q","cursor","limit"]:url.pathname.endsWith("continue-watching")?["limit"]:[];
     for(const key of url.searchParams.keys())if(!allowed.includes(key)||url.searchParams.getAll(key).length!==1)throw new Error("Invalid Shared metadata query");
-    const limit=url.searchParams.get("limit"),q=url.searchParams.get("q"),cursor=url.searchParams.get("cursor");
-    if(limit!==null&&!/^(?:100|200)$/.test(limit)||q!==null&&(q.length>512||/[\u0000-\u001f\u007f]/.test(q))||cursor!==null&&(!cursor||cursor.length>4096))throw new Error("Invalid Shared metadata query");
+    const limit=url.searchParams.get("limit"),q=url.searchParams.get("q"),cursor=url.searchParams.get("cursor"),sort=url.searchParams.get("sort"),show=url.searchParams.get("show");
+    if(sort!==null&&!["added","year","resolution"].includes(sort)||show!==null&&!["unwatched","inprogress","watched"].includes(show))throw new Error("Invalid Shared metadata query");
+    if(limit!==null&&!/^(?:12|100|200)$/.test(limit)||q!==null&&(q.length>512||/[\u0000-\u001f\u007f]/.test(q))||cursor!==null&&(!cursor||cursor.length>4096))throw new Error("Invalid Shared metadata query");
     return path;
   }
   async function metadata(path,capture){

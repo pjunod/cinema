@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-28, plurx has 450 routes declared by the ordinary listener's
+As of 2026-11-28, plurx has 451 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 450 routes across the registered routers.
+plurx has 451 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -4468,12 +4468,14 @@ including errors, carries `Cache-Control: no-store`.
 | GET / PUT | `/api/v1/sharing/network-authorization` | Inspect node-local authorization/cleanup facts or seal a verified user-owned Tailscale API key; never returns the key. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
 | POST | `/api/v1/sharing/connection` | Inspect a combined invitation, return bounded Tailscale consent links, or probe pinned reachability with `probe: true`; never accepts provider permissions on behalf of the recipient. |
 | POST | `/api/v1/sharing/invitations` | Issue one expiring Cinema invitation including single-use Tailscale device shares for selected local movie/show libraries. `include_network: false` explicitly issues the legacy format for an existing private connection. |
+| GET | `/api/v1/sharing/invitations` | List this Source's open, unexpired invitations that nobody has used yet: `id`, `library_ids`, `created_at_ms`, `expires_at_ms`. Never returns the secret. |
 | DELETE | `/api/v1/sharing/invitations/{id}` | Cancel the invitation. |
-| GET | `/api/v1/sharing/exports` | List source grants and their pending or active authority. |
+| GET | `/api/v1/sharing/exports` | List pending and active source grants. Ended grants are never rows; the first page also returns `ended`: grants the recipient ended, kept as notices until dismissed with DELETE. |
 | POST | `/api/v1/sharing/exports/{id}/approve` | Approve the compared pairing code using the expected grant generation. |
 | PUT | `/api/v1/sharing/exports/{id}/libraries` | Replace the selected library scope using the expected generation. |
-| DELETE | `/api/v1/sharing/exports/{id}` | Revoke the source grant. |
-| GET / POST | `/api/v1/sharing/imports` | List imports or begin a pinned, identity-checked invitation claim. |
+| PUT | `/api/v1/sharing/exports/{id}/name` | Rename this Source's local label for a pending or active recipient using the expected current name; advances `mutation_generation`. |
+| DELETE | `/api/v1/sharing/exports/{id}` | Delete the share (revoke the grant) or dismiss a recipient-ended notice. The hidden record keeps the old credential refused. |
+| GET / POST | `/api/v1/sharing/imports` | List claiming, pending and active imports plus `ended` notices for shares the Source ended, or begin a pinned, identity-checked invitation claim. A new invitation from a Source whose share was deleted or ended pairs into that hidden import. |
 | PUT | `/api/v1/sharing/imports/{id}/name` | Rename the recipient's local share label using the expected current name. |
 | POST | `/api/v1/sharing/imports/{id}/re-pair` | Explicitly pair a replacement invitation into the selected import. |
 | POST | `/api/v1/sharing/imports/{id}/rotate` | Persist a replacement credential before the recoverable upstream rotation. |
@@ -4481,7 +4483,7 @@ including errors, carries `Cache-Control: no-store`.
 | GET | `/api/v1/sharing/imports/{import}/libraries` | Read fresh Source library scope using the current administrator login and import authority, independently of viewer assignments. |
 | PUT | `/api/v1/sharing/imports/{id}/endpoints` | Update recipient-side numeric hints, retaining approved pins unless an owner explicitly confirms replacements. |
 | GET | `/api/v1/sharing/imports/{id}/connection` | Diagnose this serving node's pinned connection to the import's approved source endpoints; read-only, sends no credential. |
-| DELETE | `/api/v1/sharing/imports/{id}` | Disconnect the import and advance its lifecycle. |
+| DELETE | `/api/v1/sharing/imports/{id}` | Delete the import (or dismiss its ended notice): hidden from every list, viewer assignments cleared, lifecycle advanced. The Source is told through `POST /sharing/v1/grant/end`, retried until delivered. |
 | ANY | `/sharing` | Refuse peer traffic on the ordinary listener with `404 sharing_not_found`. |
 | ANY | `/sharing/{*path}` | Refuse every peer path on the ordinary listener with the same typed 404. |
 
@@ -4603,7 +4605,7 @@ retain their copy semantics; H.264 remux can still build its index on demand.
 |---|---|---|
 | GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names. Availability is explicitly unverified until the Source is read. |
 | GET | `/api/v1/shared/imports/{import}/libraries` | Read current Source libraries visible through this viewer's assignments. |
-| GET | `/api/v1/shared/imports/{import}/libraries/{library}/items` | Read a bounded catalogue page with its Source cursor. |
+| GET | `/api/v1/shared/imports/{import}/libraries/{library}/items` | Read a bounded catalogue page with its Source cursor. Optional `sort` (`title`, `added`, `year`, `resolution`) and `show` (`all`, `unwatched`, `inprogress`, `watched`). Rows carry `resolution` and this viewer's `watch`; the first page also returns `sorts` (the orders this Source offers) and, unfiltered, `total`. `watched` and `inprogress` come from this server's own history (at most 200, newest first). |
 | GET | `/api/v1/shared/imports/{import}/items/{item}/children` | Read a bounded page of children after authorizing the current parent item. |
 | GET | `/api/v1/shared/imports/{import}/items/{item}` | Read current item/file facts, full references, signed file aliases when available and recipient watch state. `delivery_status` is `available` exactly when B issued a signed file alias for a file: launch capability, never producer readiness. |
 | POST | `/api/v1/shared/imports/{import}/items:batch` | Read a validated metadata batch from a body of at most 16 KiB. Missing items retain their own result identities. |

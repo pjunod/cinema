@@ -988,7 +988,8 @@ async fn sharing_endpoint_cas_and_re_pair_preserve_private_viewer_identity() {
         assert_eq!(pending.summary.lifecycle_generation, 3);
         assert_eq!(pending.summary.state, "claiming");
         assert!(pending.summary.remote_grant_id.is_none());
-        assert_eq!(pending.summary.assignment_generation, 3);
+        // Delete clears viewers (one advance) and re-pair advances it again.
+        assert_eq!(pending.summary.assignment_generation, 4);
         assert!(s
             .authorize_share_viewer(id, remote_library.clone(), user.id)
             .await
@@ -1067,15 +1068,11 @@ async fn sharing_endpoint_cas_and_re_pair_preserve_private_viewer_identity() {
             .await
             .expect("repaired matrix")
             .expect("import");
-        assert_eq!(repaired.expected_assignment_generation, 3);
+        // The import was deleted before this re-pair: its viewers went with
+        // it, so the re-paired share starts with nobody assigned.
+        assert_eq!(repaired.expected_assignment_generation, 4);
         assert_eq!(repaired.lifecycle_generation, 3);
-        assert_eq!(
-            repaired.assignments,
-            vec![ImportAssignmentGroup {
-                library_id: remote_library.clone(),
-                user_ids: vec![user.id]
-            }]
-        );
+        assert!(repaired.assignments.is_empty());
         let settled = s
             .sharing_import(id)
             .await
@@ -1101,6 +1098,22 @@ async fn sharing_endpoint_cas_and_re_pair_preserve_private_viewer_identity() {
                 .summary
                 .state,
             "active"
+        );
+        // Assigned again after the re-pair, the user keeps their private
+        // viewer identity: it belongs to the user, not to the deleted share.
+        assert_eq!(
+            s.assign_share_viewers(
+                id,
+                4,
+                vec![Assignment {
+                    library_id: remote_library.clone(),
+                    user_id: user.id
+                }],
+                1007
+            )
+            .await
+            .expect("assign after re-pair"),
+            MutationOutcome::Applied
         );
         assert_eq!(
             s.authorize_share_viewer(id, remote_library, user.id)
@@ -1465,6 +1478,337 @@ async fn sharing_network_retains_only_open_invites_and_live_grants() {
                 .expect("revoked grant"),
             "{b}"
         );
+    })
+    .await;
+}
+
+fn synthetic_import(local: Uuid, key: &plurx_core::secrets::CredentialKey) -> NewImport {
+    let id = Uuid::new_v4();
+    NewImport {
+        id,
+        source: SharingIdentity {
+            server_id: Uuid::new_v4(),
+            catalogue_epoch: Uuid::new_v4(),
+            created_at_ms: 1000,
+        },
+        source_name: "Remote Cinema".into(),
+        claim_id: Uuid::new_v4(),
+        credential: key
+            .seal_sharing(SharingSecretPurpose::Credential, local, id, "credential")
+            .expect("credential"),
+        claim_secret: key
+            .seal_sharing(SharingSecretPurpose::Claim, local, id, "invitation")
+            .expect("claim"),
+        endpoints: vec![Endpoint {
+            ipv4: "100.101.102.103".parse().expect("address"),
+            ipv6: None,
+            ts_fqdn: "source.fixture.ts.net".into(),
+            port: 32443,
+            spki_sha256: hash(7),
+        }],
+        now_ms: 1000,
+    }
+}
+
+#[tokio::test]
+async fn sharing_ended_shares_leave_every_list_and_keep_their_hidden_record() {
+    for_each_backend(|s, b| async move {
+        let local = s.sharing_identity(1000).await.expect("identity");
+        let lib = library(s.as_ref(), "Ended share fixture").await;
+        // Open invitations list public facts only, until used.
+        let invite = invitation(s.as_ref(), vec![lib], 9_000_000).await;
+        let open = s.sharing_open_invitations(1001).await.expect("open list");
+        assert_eq!(open.len(), 1, "{b}");
+        assert_eq!(open[0].id, invite.id);
+        assert_eq!(
+            open[0].library_ids,
+            vec![SourceId::parse(&lib.to_string()).expect("id")]
+        );
+        assert!(s
+            .sharing_open_invitations(9_000_000)
+            .await
+            .expect("expired")
+            .is_empty());
+        let claim = claim(&invite);
+        let grant = match s.claim_share(claim.clone()).await.expect("claim") {
+            ClaimOutcome::Created(grant) => grant,
+            other => panic!("{b}: {other:?}"),
+        };
+        assert!(
+            s.sharing_open_invitations(1002)
+                .await
+                .expect("used")
+                .is_empty(),
+            "{b}"
+        );
+        // Export rename: CAS on the current label, advances the mutation generation.
+        let before = s.sharing_exports(None).await.expect("exports")[0].clone();
+        assert_eq!(
+            s.rename_share_export(grant.id, "Synthetic Cinema", "Riley", 1003)
+                .await
+                .expect("rename"),
+            MutationOutcome::Applied
+        );
+        let renamed = s.sharing_exports(None).await.expect("exports")[0].clone();
+        assert_eq!(renamed.recipient_name, "Riley");
+        assert_eq!(
+            renamed.grant.mutation_generation,
+            before.grant.mutation_generation + 1
+        );
+        assert_eq!(
+            s.rename_share_export(grant.id, "Synthetic Cinema", "Stale", 1004)
+                .await
+                .expect("stale"),
+            MutationOutcome::Conflict
+        );
+        assert!(s
+            .rename_share_export(grant.id, "Riley", " ", 1004)
+            .await
+            .is_err());
+        // The recipient ends it: a notice, not a row, and the credential is refused.
+        assert_eq!(
+            s.end_share_by_recipient(&claim.credential_hash, 1005)
+                .await
+                .expect("end"),
+            RecipientEndOutcome::Ended
+        );
+        assert_eq!(
+            s.end_share_by_recipient(&claim.credential_hash, 1006)
+                .await
+                .expect("again"),
+            RecipientEndOutcome::AlreadyEnded,
+            "{b}: idempotent"
+        );
+        assert_eq!(
+            s.end_share_by_recipient(&hash(9), 1006)
+                .await
+                .expect("unknown"),
+            RecipientEndOutcome::NotFound
+        );
+        assert!(
+            s.sharing_exports(None).await.expect("exports").is_empty(),
+            "{b}"
+        );
+        let ended = s.sharing_recipient_ended_exports().await.expect("notices");
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].grant.state, GrantState::Disabled);
+        assert!(ended[0].grant.mutation_generation > renamed.grant.mutation_generation);
+        assert_eq!(
+            s.authorize_share(&claim.credential_hash, None, 1007)
+                .await
+                .expect("refused"),
+            Authorization::Denied
+        );
+        assert_eq!(
+            s.rename_share_export(grant.id, "Riley", "Too late", 1007)
+                .await
+                .expect("ended"),
+            MutationOutcome::NotFound
+        );
+        // Dismissing the notice is the ordinary revoke; the hidden record stays.
+        s.revoke_share(grant.id, 1008).await.expect("dismiss");
+        assert!(s
+            .sharing_recipient_ended_exports()
+            .await
+            .expect("notices")
+            .is_empty());
+        assert!(
+            s.sharing_grant_status(&claim.credential_hash)
+                .await
+                .expect("record")
+                .is_some(),
+            "{b}"
+        );
+        assert!(!s
+            .sharing_network_retained(invite.id, 1009)
+            .await
+            .expect("retained"));
+
+        // Imports: delete hides the row, clears viewers and keeps the end outbox.
+        let key = plurx_core::secrets::CredentialKey::generate();
+        let import = synthetic_import(local.server_id, &key);
+        let id = import.id;
+        assert_eq!(
+            s.create_share_import(import.clone()).await.expect("create"),
+            ImportOutcome::Created
+        );
+        let remote = Uuid::new_v4();
+        s.settle_share_claim(id, remote, true, 1010)
+            .await
+            .expect("active");
+        let user = s
+            .create_user("ended-viewer", "synthetic-password-hash", false)
+            .await
+            .expect("user");
+        let library_id = SourceId::parse("7").expect("id");
+        assert_eq!(
+            s.assign_share_viewers(
+                id,
+                1,
+                vec![Assignment {
+                    library_id: library_id.clone(),
+                    user_id: user.id
+                }],
+                1011
+            )
+            .await
+            .expect("assign"),
+            MutationOutcome::Applied
+        );
+        // A rotation in flight when the share is deleted keeps its credential:
+        // the Source may already hold it, so the end outbox offers it too.
+        let lifecycle = s
+            .sharing_import(id)
+            .await
+            .expect("r")
+            .expect("i")
+            .summary
+            .lifecycle_generation;
+        assert_eq!(
+            s.begin_share_import_rotation(ImportRotation {
+                import_id: id,
+                request_id: Uuid::new_v4(),
+                credential: key
+                    .seal_sharing(
+                        SharingSecretPurpose::Rotation,
+                        local.server_id,
+                        id,
+                        "replacement"
+                    )
+                    .expect("seal rotation"),
+                lifecycle_generation: lifecycle,
+                now_ms: 1011,
+            })
+            .await
+            .expect("begin rotation"),
+            MutationOutcome::Applied,
+            "{b}"
+        );
+        assert!(
+            s.sharing_import_end_rotation(id)
+                .await
+                .expect("live")
+                .is_none(),
+            "{b}: only a deleted import offers it"
+        );
+        s.disable_share_import(id, 1012).await.expect("delete");
+        assert!(
+            s.sharing_import_end_rotation(id)
+                .await
+                .expect("kept")
+                .is_some(),
+            "{b}: the pending credential survives the delete"
+        );
+        let hidden = s.sharing_import(id).await.expect("record").expect("kept");
+        assert_eq!(hidden.summary.state, "disabled", "{b}");
+        assert_eq!(
+            hidden.summary.remote_grant_id,
+            Some(remote),
+            "{b}: end not delivered yet"
+        );
+        let snapshot = s
+            .sharing_import_assignments(id)
+            .await
+            .expect("snapshot")
+            .expect("import");
+        assert!(
+            snapshot.assignments.is_empty(),
+            "{b}: viewers go with the share"
+        );
+        assert!(s
+            .authorize_share_viewer(id, library_id.clone(), user.id)
+            .await
+            .expect("viewer")
+            .is_none());
+        s.settle_share_import_end(id, Uuid::new_v4())
+            .await
+            .expect("other grant");
+        assert_eq!(
+            s.sharing_import(id)
+                .await
+                .expect("r")
+                .expect("i")
+                .summary
+                .remote_grant_id,
+            Some(remote)
+        );
+        s.settle_share_import_end(id, remote)
+            .await
+            .expect("delivered");
+        assert!(
+            s.sharing_import_end_rotation(id)
+                .await
+                .expect("settled")
+                .is_none(),
+            "{b}: settling forgets it"
+        );
+        assert_eq!(
+            s.sharing_import(id)
+                .await
+                .expect("r")
+                .expect("i")
+                .summary
+                .remote_grant_id,
+            None
+        );
+        // Re-accepting from the same Source finds the hidden row to pair into.
+        assert_eq!(
+            s.create_share_import(import.clone()).await.expect("again"),
+            ImportOutcome::AlreadyImported(id)
+        );
+        let lifecycle = s
+            .sharing_import(id)
+            .await
+            .expect("r")
+            .expect("i")
+            .summary
+            .lifecycle_generation;
+        let mut fresh = import.clone();
+        fresh.claim_id = Uuid::new_v4();
+        assert_eq!(
+            s.re_pair_share_import(fresh, lifecycle)
+                .await
+                .expect("re-pair"),
+            MutationOutcome::Applied
+        );
+        let remote = Uuid::new_v4();
+        s.settle_share_claim(id, remote, true, 1013)
+            .await
+            .expect("active again");
+        // The Source ends it: only the lifecycle CAS winner applies.
+        let active = s.sharing_import(id).await.expect("r").expect("i").summary;
+        assert_eq!(active.state, "active");
+        assert_eq!(
+            s.end_share_import_by_source(id, active.lifecycle_generation, 1014)
+                .await
+                .expect("end"),
+            MutationOutcome::Applied
+        );
+        assert_eq!(
+            s.end_share_import_by_source(id, active.lifecycle_generation, 1015)
+                .await
+                .expect("lost race"),
+            MutationOutcome::Conflict,
+            "{b}"
+        );
+        let ended = s.sharing_import(id).await.expect("r").expect("i").summary;
+        assert_eq!(ended.state, "revoked");
+        // Dismissing that notice needs no message to the Source.
+        s.disable_share_import(id, 1016).await.expect("dismiss");
+        let dismissed = s.sharing_import(id).await.expect("r").expect("i").summary;
+        assert_eq!(
+            (dismissed.state.as_str(), dismissed.remote_grant_id),
+            ("disabled", None),
+            "{b}"
+        );
+        // Hidden rows sort after live ones and do not use live capacity.
+        let other = synthetic_import(local.server_id, &key);
+        assert_eq!(
+            s.create_share_import(other.clone()).await.expect("create"),
+            ImportOutcome::Created
+        );
+        let listed = s.sharing_imports().await.expect("list");
+        assert_eq!(listed[0].id, other.id, "{b}: live rows first");
     })
     .await;
 }

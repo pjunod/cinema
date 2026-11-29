@@ -529,7 +529,14 @@ start at 1, use checked increment, and reject overflow. Invitation
 library IDs are snapshotted choices; recheck existence/type on approval.
 
 Keep an import after disconnect as `disabled`/`revoked`; it cannot expose
-cached content. Re-pairing the same source/epoch updates that import by explicit
+cached content. `disabled` means deleted here (hidden; its viewer assignments
+are cleared); `revoked` means the Source ended it (a claim refusal, or an
+authenticated grant status of `revoked`/`disabled`) and is shown once as a
+dismissible notice. A `disabled` import that still holds `remote_grant_id`
+has not yet told the Source; the claim loop offers `POST /sharing/v1/grant/end`
+until it is delivered. On the Source, export `disabled` means the recipient
+ended the grant (a notice until dismissed) and `revoked` means ended here;
+neither is a list row. A future "pause a share" would need a new state. Re-pairing the same source/epoch updates that import by explicit
 admin action. Preserve watch history so a legitimate re-grant resumes, but
 never surface it in Home without current authorization. A new catalogue epoch
 starts a distinct identity; no automatic provider-ID watch migration.
@@ -734,8 +741,9 @@ to the requirement for an active grant.
 | GET `/grant` | Own pending/active/disabled/revoked state, named generation counters and supported media |
 | GET `/endpoints` | Active grant only; approved source endpoint manifest, revision and both source IDs |
 | POST `/grant/rotation`, GET `/grant/rotation/{id}` | §3.3; old credential status-only after swap |
+| POST `/grant/end` | The credential holder ends its own grant (pending or active → `disabled`); idempotent. Advertised as identity feature `grant_end_v1`; a receiver sends it only to a Source that advertises it |
 | GET `/libraries` | This grant's local movie/show libraries |
-| GET `/libraries/{id}/items` | §6 paginated browse/search |
+| GET `/libraries/{id}/items` | §6 paginated browse/search. Browse v2 (identity feature `catalogue_browse_v2`): `browse=2` with optional `sort` (`added`, `year`, `resolution`; title is the default and keeps its cursor digest) answers the first page with `total` and every movie or episode with `resolution` (best stored file height). A receiver sends that form only to a Source that advertises it; a v1 Source answers in title order with neither field |
 | GET `/items/{id}`, GET `/items/{id}/children` | Grant-checked metadata and hierarchy |
 | POST `/items:batch` | At most 200 IDs; per-ID current metadata/authorization outcome, no out-of-scope metadata; §6 |
 | GET `/art/{resource}` | Grant-bound opaque artwork resource; no filename lookup supplied by B |
