@@ -3663,10 +3663,10 @@ impl TranscodeManager {
                             "the requested subtitle track no longer exists",
                         )
                     })?;
-                Ok::<_, String>(plurx_core::transcode::SubtitleBurn {
-                    subtitle_index: index,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
-                })
+                plurx_core::transcode::SubtitleBurn::for_codec(index, &stream.codec)
+                    .map_err(|refusal| {
+                        vod_refusal_error("vod_subtitle_undeliverable", refusal.to_string())
+                    })
             })
             .transpose()?;
         if let Some(burn) = &subtitle_burn {
