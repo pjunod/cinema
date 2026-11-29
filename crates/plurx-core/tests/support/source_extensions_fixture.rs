@@ -762,7 +762,12 @@ pub(crate) const STORAGE_PENDING_FIXTURE_SHAPE_SQL: &str =
         'background_storage_domains_apply','background_storage_domain_pending_schema'))
         ORDER BY type,name";
 
-pub(crate) const STORAGE_PENDING_REWIND_SQL: &str = "DROP TRIGGER background_storage_domains_apply;
+pub(crate) const STORAGE_PENDING_REWIND_SQL: &str =
+    "DROP TRIGGER IF EXISTS adaptive_source_scope_legacy_apply;
+             DROP VIEW IF EXISTS adaptive_source_scope_mapping_blockers;
+             DROP VIEW IF EXISTS adaptive_source_scope_changes;
+             DROP VIEW IF EXISTS adaptive_source_scope_holders;
+             DROP TRIGGER background_storage_domains_apply;
              DROP VIEW background_storage_domain_affected_jobs;
              DROP VIEW background_storage_domain_disturbed;
              DROP VIEW background_storage_domain_changed_roots;

@@ -12,7 +12,7 @@ use plurx_core::cluster::membership::{
 use serde::Deserialize;
 
 use super::cluster_operations::{
-    acquire_planned_outage_preflight, local_owned_media_sessions,
+    acquire_planned_outage_preflight, local_media_drain_snapshot,
     run_serialized_planned_outage_task, PlannedOutageOperation,
 };
 use super::error::ApiError;
@@ -264,8 +264,7 @@ pub async fn enter_maintenance(
                 "maintenance preparation expired before pre-existing admissions settled; run preflight again",
             ));
         }
-        let active_sessions = local_owned_media_sessions(&state).await;
-        let drain = state.cluster.operations().drain_status(active_sessions).await;
+        let (_active_sessions, _owned_work, drain) = local_media_drain_snapshot(&state).await;
         if !drain.new_admissions_blocked {
             lease.release().await;
             return Err(ApiError::typed(
@@ -354,12 +353,7 @@ pub async fn exit_maintenance(
             }
             return Ok(Json(status));
         }
-        let active_sessions = local_owned_media_sessions(&state).await;
-        let drain = state
-            .cluster
-            .operations()
-            .drain_status(active_sessions)
-            .await;
+        let (active_sessions, _owned_work, drain) = local_media_drain_snapshot(&state).await;
         if !drain.drained {
             return Err(ApiError::typed(
                 StatusCode::CONFLICT,
@@ -754,7 +748,7 @@ mod tests {
             .0;
         assert!(exit.contains("if !state.cluster.maintenance_active()"));
         assert!(
-            exit.find("local_owned_media_sessions")
+            exit.find("local_media_drain_snapshot")
                 .expect("local inventory")
                 < exit
                     .find(".resume_member(&node_id)")

@@ -537,14 +537,8 @@ async fn prepare_owned(
         }
     }
     current_topology(&state).await?;
-    let active = cluster_operations::local_owned_media_sessions(&state).await;
-    if !state
-        .cluster
-        .operations()
-        .drain_status(active)
-        .await
-        .drained
-    {
+    let (_active, _owned, drain) = cluster_operations::local_media_drain_snapshot(&state).await;
+    if !drain.drained {
         return Err(unsafe_shutdown(
             "playback, recordings or response delivery remain active; wait for idle and try again",
         ));
@@ -620,8 +614,21 @@ async fn prepare_owned(
             "preparation expired before media admissions drained",
         ));
     }
-    let active = cluster_operations::local_owned_media_sessions(&state).await;
-    if active != 0 || !state.cluster.operations().outage_is_current(token).await {
+    if cluster_operations::require_adaptive_outage_zero(&state, lease.claim(), token)
+        .await
+        .is_err()
+    {
+        lease.release().await;
+        return Err(unsafe_shutdown(
+            "adaptive cleanup is active or its exact replicated inventory is unavailable",
+        ));
+    }
+    let (active, owned, drain) = cluster_operations::local_media_drain_snapshot(&state).await;
+    if active != 0
+        || !owned.is_empty()
+        || !drain.drained
+        || !state.cluster.operations().outage_is_current(token).await
+    {
         lease.release().await;
         return Err(unsafe_shutdown(
             "playback or recordings remain active; wait for idle and try again",
@@ -714,7 +721,21 @@ async fn commit_owned(
             "topology or protocol generation changed; prepare again",
         ));
     }
-    let active = cluster_operations::local_owned_media_sessions(&state).await;
+    // Preparation's earlier zero is not final-commit evidence. Read again
+    // from the first page under the same original lease and live local token.
+    cluster_operations::require_adaptive_outage_zero(&state, lease.claim(), prepared.token)
+        .await
+        .map_err(|_| {
+            unsafe_shutdown(
+                "adaptive cleanup is active or its exact replicated inventory is unavailable",
+            )
+        })?;
+    let (active, owned, drain) = cluster_operations::local_media_drain_snapshot(&state).await;
+    if !owned.is_empty() || !drain.drained {
+        return Err(unsafe_shutdown(
+            "owned work inventory is active or unavailable",
+        ));
+    }
     binding(&context.control, &peer, &request.process_nonce)?;
     if !state
         .cluster
@@ -1369,31 +1390,17 @@ mod tests {
                 selected.backend,
                 plurx_core::cluster::migration::SelectedBackend::Replicated
             ));
-            let store = Arc::clone(&selected.store);
+            let store = &selected.store;
             if configured {
                 store
                     .create_user("native-admin", "synthetic test hash", true)
                     .await
                     .expect("desktop control fixture");
             }
-            let mut state = crate::build_state(
+            let mut state = AppState::from_selected_store_for_test(
                 &config,
-                selected.identity.node_id.clone(),
-                selected.identity.cluster_id.clone(),
-                Arc::clone(&selected.credential_key),
-                selected.local_client().map(crate::cluster::backup_source),
-                crate::cluster::ClusterParts::of(&selected),
-                selected.catalogue_reader(),
-                selected.applied_view(),
-                store,
+                &selected,
                 crate::create_dirs_for_config(&config).expect("desktop control fixture"),
-                Default::default(),
-                Default::default(),
-                crate::logbuf::LogBuffers {
-                    general: Arc::new(crate::logbuf::LogBuffer::new(32)),
-                    cluster: Arc::new(crate::logbuf::LogBuffer::new(32)),
-                    sharing: Arc::new(crate::logbuf::LogBuffer::new(32)),
-                },
             );
             state.clock_observer = observation.observer().await.expect("startup clock owner");
             state
@@ -1468,7 +1475,7 @@ mod tests {
                 confirm_interruption: true,
                 target_version: None,
             };
-            let prepared = match Box::pin(prepare_owned(
+            let mut prepared = match Box::pin(prepare_owned(
                 state.clone(),
                 Arc::clone(&context),
                 native_peer.clone(),
@@ -1479,13 +1486,137 @@ mod tests {
                 Ok(Json(prepared)) => prepared,
                 Err(error) => panic!("real sole-voter preparation: {}", error.2),
             };
-            let commit = ShutdownCommitRequestV1 {
+            let commit_request = |prepared: &ShutdownPreparedV1| ShutdownCommitRequestV1 {
                 schema_version: 1,
-                operation_id: prepared.operation_id,
-                process_nonce: prepared.process_nonce,
-                generation: prepared.generation,
-                owner_capability: prepared.owner_capability,
+                operation_id: prepared.operation_id.clone(),
+                process_nonce: prepared.process_nonce.clone(),
+                generation: prepared.generation.clone(),
+                owner_capability: prepared.owner_capability.clone(),
             };
+            if configured {
+                let stale_token = context
+                    .control
+                    .operation
+                    .lock()
+                    .await
+                    .as_ref()
+                    .expect("real retained preparation")
+                    .token;
+                assert!(matches!(
+                    state
+                        .cluster
+                        .operations()
+                        .release_restart_claim(&state.node_id)
+                        .await,
+                    Ok(plurx_core::cluster::membership::ClusterOperationCleanupOutcome::Confirmed)
+                ));
+                {
+                    let operation = context.control.operation.lock().await;
+                    let original = operation.as_ref().expect("real retained preparation");
+                    let lease = original.lease.as_ref().expect("real retained lease");
+                    // The token is still current, so this refusal comes from
+                    // reasserting the exactly released durable claim.
+                    let error = cluster_operations::require_adaptive_outage_zero(
+                        &state,
+                        lease.claim(),
+                        original.token,
+                    )
+                    .await
+                    .expect_err("a released claim cannot authorize zero");
+                    assert!(
+                        matches!(
+                            &error,
+                            crate::http::error::ApiError::Typed {
+                                status: StatusCode::CONFLICT,
+                                code,
+                                ..
+                            } if *code
+                                == plurx_core::cluster::membership::MembershipError::ClusterOperationPending.code()
+                        ),
+                        "released claim refusal: {error:?}"
+                    );
+                }
+                // The original prepared response and live local token cannot
+                // authorize final commitment after its exact durable release.
+                assert!(commit_owned(
+                    state.clone(),
+                    Arc::clone(&context),
+                    native_peer.clone(),
+                    commit_request(&prepared),
+                )
+                .await
+                .is_err());
+                assert!(!state.shutdown.is_cancelled());
+                assert!(
+                    state
+                        .cluster
+                        .operations()
+                        .outage_is_current(stale_token)
+                        .await
+                );
+                if let Err(error) = cancel(
+                    State(state.clone()),
+                    Extension(Arc::clone(&context)),
+                    Extension(native_peer.clone()),
+                    Ok(Json(commit_request(&prepared))),
+                )
+                .await
+                {
+                    panic!("cancelling released real preparation: {}", error.2);
+                }
+                prepared = match prepare_owned(
+                    state.clone(),
+                    Arc::clone(&context),
+                    native_peer.clone(),
+                    ShutdownPrepareRequestV1 {
+                        schema_version: 1,
+                        operation_id: uuid::Uuid::new_v4().to_string(),
+                        operation: Operation::Restart,
+                        process_nonce: control.process.nonce.clone(),
+                        confirm_interruption: true,
+                        target_version: None,
+                    },
+                )
+                .await
+                {
+                    Ok(Json(prepared)) => prepared,
+                    Err(error) => {
+                        panic!("real preparation after exact cancellation: {}", error.2)
+                    }
+                };
+                let operation = context.control.operation.lock().await;
+                let replacement = operation.as_ref().expect("real replacement preparation");
+                let lease = replacement.lease.as_ref().expect("real replacement lease");
+                // This token came from the actual earlier owner, not a
+                // fabricated generation. The replacement must reject it.
+                let error = cluster_operations::require_adaptive_outage_zero(
+                    &state,
+                    lease.claim(),
+                    stale_token,
+                )
+                .await
+                .expect_err("a superseded token cannot authorize zero");
+                assert!(
+                    matches!(
+                        &error,
+                        crate::http::error::ApiError::Typed {
+                            status: StatusCode::CONFLICT,
+                            code: "restart_preparation_expired",
+                            ..
+                        }
+                    ),
+                    "superseded token refusal: {error:?}"
+                );
+                assert!(
+                    state
+                        .cluster
+                        .operations()
+                        .outage_is_current(replacement.token)
+                        .await
+                );
+                assert!(!state.shutdown.is_cancelled());
+            }
+            let commit = commit_request(&prepared);
             let operation_id = commit.operation_id.clone();
             let committed =
                 match Box::pin(commit_owned(state.clone(), context, native_peer, commit)).await {

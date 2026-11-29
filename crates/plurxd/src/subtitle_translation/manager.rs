@@ -861,6 +861,7 @@ pub(crate) async fn worker_pass(
         else {
             continue;
         };
+        let admission = std::sync::Arc::new(admission);
         let now = crate::state::clock_ms();
         let kind = source.kind();
         let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
@@ -898,6 +899,7 @@ pub(crate) async fn worker_pass(
             cancel.clone(),
             execute(state, &source, &fence, &cancel, &admission),
         );
+        let operation = crate::subtitle_models::admitted_work::scope(Some(&admission), operation);
         let operation = crate::background_jobs::budgeted(fence.source_budget(), operation);
         tokio::pin!(operation);
         let result = loop {

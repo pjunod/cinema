@@ -15,6 +15,8 @@ use axum::body::Body;
 use axum::http::{header, Response, StatusCode};
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
+use plurx_core::process::observation::{Metric, UnknownReason};
+use plurx_core::resource_observation::{ServiceUnit, ServiceWindow, WorkPhase, WorkSample};
 use plurx_core::store::{keys, Store};
 use plurx_core::transcode::{
     EffectiveRateControl, Encoder, MacosProcessingAvailability, MacosProcessingContext,
@@ -45,6 +47,28 @@ pub(crate) mod webhook;
 pub(crate) use guide::{
     GuideFreshness, GuideWindow, LiveTvGuide, LiveTvGuideChannel, LiveTvProgramme,
 };
+
+/// The serving manager that owns local entry to the durable capture gate.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct LocalDvrTrialAuthority(Arc<LiveTvManager>);
+
+#[cfg(target_os = "linux")]
+impl LocalDvrTrialAuthority {
+    pub(crate) async fn capture_exclusion_before(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Option<crate::admission::CaptureTrialProof> {
+        let epoch = self.0.transcode.admissions().capture_trial_epoch()?;
+        let exclusion = self
+            .0
+            .store
+            .local_dvr_trial_exclusion(deadline.into())
+            .await
+            .ok()??;
+        (std::time::Instant::now() < deadline).then(|| epoch.with_exclusion(exclusion))
+    }
+}
 
 pub(crate) const SNAPSHOT_PATH: &str = "/_internal/v1/live-tv/snapshot";
 pub(crate) const START_PATH: &str = "/_internal/v1/live-tv/start";
@@ -1255,6 +1279,26 @@ pub(crate) struct LiveTvActivity {
     /// Activity page shows it after the channel name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) programme_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output_service: Option<LiveTvOutputService>,
+}
+
+/// A sample of final segment bytes first verified in the original owner's
+/// accepted playlists. Tuner-paced output supplies no encoder capacity rate.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct LiveTvOutputService {
+    pub(crate) generation: u64,
+    pub(crate) phase: WorkPhase,
+    pub(crate) committed_segment_bytes: u64,
+    pub(crate) sample_age_ms: u64,
+}
+
+impl LiveTvOutputService {
+    pub(crate) fn bounded(&self) -> bool {
+        self.generation > 0
+            && self.phase == WorkPhase::InputPaced
+            && self.committed_segment_bytes > 0
+    }
 }
 
 /// What a retire did. `Stopped` means a stream was running and is not any
@@ -1373,6 +1417,7 @@ struct LiveTvSessionState {
     newest_listed: Option<u64>,
     media_sequence: u64,
     publication: Option<ScratchInventory>,
+    output_progress: LiveTvOutputProgress,
     encoder: String,
     error: Option<String>,
     terminal_error: Option<LiveTvError>,
@@ -1442,6 +1487,8 @@ struct LiveTvProcess {
 /// never removes a directory a still-alive FFmpeg may be writing into.
 struct OrphanSession {
     capability: String,
+    #[cfg(target_os = "linux")]
+    protection: Option<crate::admission::ProtectedPlaybackLane>,
     directory: PathBuf,
     /// Present while the child's exit is unconfirmed.
     process: Option<LiveTvProcess>,
@@ -3707,12 +3754,13 @@ pub(crate) struct LiveTvManager {
     caption_proofs: StdMutex<Vec<caption_probe::CaptionProof>>,
     source_formats: StdMutex<HashMap<SourceFormatKey, CachedSourceFormat>>,
     source_facts: StdMutex<HashMap<SourceFormatKey, CachedSourceFacts>>,
+    pub(crate) capture_owners: Arc<dvr::capture_owner::CaptureOwners>,
     registry: Arc<StdMutex<LiveTvRegistry>>,
     /// Owner-sampled during the DVR loop. Public overview reads this atomic;
     /// they never stat the recording filesystem themselves.
     dvr_storage_free_bytes: AtomicU64,
     scratch_claims: StdMutex<HashSet<PathBuf>>,
-    scratch_sweep_gate: tokio::sync::Mutex<()>,
+    scratch_sweep_gate: Arc<tokio::sync::Mutex<()>>,
     /// The one settings observation every live session on this node validates
     /// against, refreshed by `settings_observer_loop`.
     fence: FenceObserver,
@@ -3764,6 +3812,13 @@ pub(crate) struct LiveTvManager {
 }
 
 impl LiveTvManager {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn local_dvr_trial_authority(self: &Arc<Self>) -> Option<LocalDvrTrialAuthority> {
+        self.store
+            .has_local_dvr_commit_authority()
+            .then(|| LocalDvrTrialAuthority(Arc::clone(self)))
+    }
+
     /// Live TV's serving authority, for the loop that resolves its losses.
     pub(crate) fn authority(&self) -> LiveTvAuthority {
         self.serving.clone()
@@ -3805,10 +3860,11 @@ impl LiveTvManager {
             caption_proofs: StdMutex::new(Vec::new()),
             source_formats: StdMutex::new(HashMap::new()),
             source_facts: StdMutex::new(HashMap::new()),
+            capture_owners: dvr::capture_owner::CaptureOwners::new(),
             registry: Arc::clone(&metrics.registry),
             dvr_storage_free_bytes: AtomicU64::new(u64::MAX),
             scratch_claims: StdMutex::new(HashSet::new()),
-            scratch_sweep_gate: tokio::sync::Mutex::new(()),
+            scratch_sweep_gate: Arc::new(tokio::sync::Mutex::new(())),
             fence: FenceObserver::new(Arc::clone(&metrics)),
             observer_wake: tokio::sync::Notify::new(),
             settings_changes: StdMutex::new(Some(SettingsChangeSource::LocalOnly)),
@@ -4342,6 +4398,13 @@ impl LiveTvManager {
         // keeps that refusal ahead of any tuner reservation.
         let path = format!("/auto/v{}", channel.guide_number);
         pinned_url(address, 5004, &path)?;
+        #[cfg(target_os = "linux")]
+        let viewer_protection = self
+            .transcode
+            .admissions()
+            .acquire_protected_playback_lane((started + STARTUP_TIMEOUT).into_std())
+            .await
+            .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?;
         self.resource_start(
             &request,
             &device_id,
@@ -4407,6 +4470,7 @@ impl LiveTvManager {
                 newest_listed: None,
                 media_sequence: 0,
                 publication: None,
+                output_progress: LiveTvOutputProgress::default(),
                 encoder: "pending".to_owned(),
                 error: None,
                 terminal_error: None,
@@ -4453,6 +4517,12 @@ impl LiveTvManager {
         // One decision per registry lock hold, and at most one retry after
         // waiting for a transport to close — never a wait while holding the
         // lock, and never a second transport for one channel.
+        #[cfg(target_os = "linux")]
+        let transport_protection = self
+            .transcode
+            .admissions()
+            .try_acquire_protected_playback_lane()
+            .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?;
         let mut waited = false;
         let (raced_session, opened) = loop {
             let decision = {
@@ -4563,13 +4633,26 @@ impl LiveTvManager {
             (None, _) => LiveStartKind::Joined,
         };
         if let Some(transport) = opened {
-            self.spawn_transport_worker(&transport, client);
+            self.spawn_transport_worker(
+                &transport,
+                client,
+                #[cfg(target_os = "linux")]
+                transport_protection,
+            );
         }
 
         let manager = Arc::downgrade(self);
         let worker_session = Arc::clone(&session);
         let worker = tokio::spawn(async move {
-            run_live_session(manager, worker_session, config, kind).await;
+            run_live_session(
+                manager,
+                worker_session,
+                config,
+                kind,
+                #[cfg(target_os = "linux")]
+                Some(viewer_protection),
+            )
+            .await;
         });
         *session
             .worker
@@ -4668,6 +4751,14 @@ impl LiveTvManager {
     pub(crate) async fn resource_local(
         &self,
         request: LiveTvResourceRequest,
+    ) -> Result<Response<Body>, LiveTvError> {
+        self.resource_local_with_restart(request, None).await
+    }
+
+    pub(crate) async fn resource_local_with_restart(
+        &self,
+        request: LiveTvResourceRequest,
+        restart: Option<Arc<crate::serving_fence::RestartAdmission>>,
     ) -> Result<Response<Body>, LiveTvError> {
         validate_capability_owner(request.capability(), &self.node_id)?;
         let session = self.session(request.capability())?;
@@ -4788,10 +4879,25 @@ impl LiveTvManager {
                         })?
                 };
                 let path = session.directory.join(&name);
+                let deadline = tokio::time::Instant::now() + LOCAL_RESOURCE_NO_PROGRESS_TIMEOUT;
+                #[cfg(target_os = "linux")]
+                let lane = Arc::new(
+                    self.transcode
+                        .admissions()
+                        .acquire_protected_playback_lane(deadline.into_std())
+                        .await
+                        .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?,
+                );
+                let lifetime = crate::http::stream::RelayLifetime::new(
+                    restart,
+                    #[cfg(target_os = "linux")]
+                    Some(lane),
+                );
+                let open = open_owned_bounded_segment(path, expected_len, lifetime.clone());
                 let file = tokio::select! {
                     biased;
                     _ = session.cancel.cancelled() => return Err(LiveTvError::CapabilityExpired("the live-TV session stopped".into())),
-                    result = tokio::time::timeout(LOCAL_RESOURCE_NO_PROGRESS_TIMEOUT, open_bounded_segment(&path, expected_len)) => {
+                    result = tokio::time::timeout_at(deadline, open) => {
                         result.map_err(|_| LiveTvError::StreamFailed("opening the live-TV segment timed out".into()))??
                     }
                 };
@@ -4804,13 +4910,14 @@ impl LiveTvManager {
                 } else {
                     "video/mp2t"
                 };
-                Response::builder()
+                let response = Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, content_type)
                     .header(header::CACHE_CONTROL, "no-store")
                     .header(header::CONTENT_LENGTH, expected_len)
                     .body(body)
-                    .map_err(|error| LiveTvError::StreamFailed(error.to_string()))
+                    .map_err(|error| LiveTvError::StreamFailed(error.to_string()))?;
+                Ok(lifetime.protect(response))
             }
             LiveTvResourceRequest::Init { .. } => {
                 let permit = Arc::clone(&session.resource_admission)
@@ -4832,16 +4939,29 @@ impl LiveTvManager {
                             "the live-TV init segment is not published".into(),
                         )
                     })?;
-                let file =
-                    open_bounded_segment(&session.directory.join(&name), expected_len).await?;
+                let path = session.directory.join(&name);
+                #[cfg(target_os = "linux")]
+                let lane = Arc::new(
+                    self.transcode
+                        .admissions()
+                        .try_acquire_protected_playback_lane()
+                        .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?,
+                );
+                let lifetime = crate::http::stream::RelayLifetime::new(
+                    restart,
+                    #[cfg(target_os = "linux")]
+                    Some(lane),
+                );
+                let file = open_owned_bounded_segment(path, expected_len, lifetime.clone()).await?;
                 let body = bounded_segment_body(file, expected_len, session.cancel.clone(), permit);
-                Response::builder()
+                let response = Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "video/mp4")
                     .header(header::CACHE_CONTROL, "no-store")
                     .header(header::CONTENT_LENGTH, expected_len)
                     .body(body)
-                    .map_err(|error| LiveTvError::StreamFailed(error.to_string()))
+                    .map_err(|error| LiveTvError::StreamFailed(error.to_string()))?;
+                Ok(lifetime.protect(response))
             }
             LiveTvResourceRequest::Status { .. } => {
                 let mut status = session.status(&self.node_id);
@@ -4908,6 +5028,8 @@ impl LiveTvManager {
     }
 
     pub(crate) async fn shutdown(&self) -> Result<usize, LiveTvError> {
+        let deadline = tokio::time::Instant::now() + SESSION_DRAIN_TIMEOUT;
+        self.capture_owners.seal(deadline);
         self.close_all_transports().await;
         let sessions = {
             let mut registry = self
@@ -4918,10 +5040,16 @@ impl LiveTvManager {
             registry.sessions.values().cloned().collect::<Vec<_>>()
         };
         let drained = self.cancel_and_wait(sessions, OrphanScope::All).await;
+        // One stuck original capture must not skip the existing session/
+        // orphan drain or leave the admission registry open during shutdown.
+        let captures = self.capture_owners.shutdown(deadline).await;
         // A clean stop is the last moment this process is seen. A capability
         // presented to the next process soon after is explained as a restart.
         self.incarnation.write();
-        drained
+        match drained {
+            Err(error) => Err(error),
+            Ok(count) => captures.map(|()| count),
+        }
     }
 
     async fn cancel_and_wait(
@@ -5011,7 +5139,11 @@ impl LiveTvManager {
     /// Take over what a session's failed cleanup left: its process, if the
     /// child's exit was not confirmed, and its directory. Claimed for the
     /// sweeper before the session leaves the registry.
-    async fn adopt_orphan(&self, session: &LiveTvSession) {
+    async fn adopt_orphan(
+        &self,
+        session: &LiveTvSession,
+        #[cfg(target_os = "linux")] protection: Option<crate::admission::ProtectedPlaybackLane>,
+    ) {
         let process = session.process.lock().await.take();
         self.scratch_claims
             .lock()
@@ -5020,6 +5152,8 @@ impl LiveTvManager {
         let mut orphans = self.orphans.lock().await;
         orphans.push(OrphanSession {
             capability: session.capability.clone(),
+            #[cfg(target_os = "linux")]
+            protection,
             directory: session.directory.clone(),
             process,
             removal: None,
@@ -5043,12 +5177,14 @@ impl LiveTvManager {
                 let _ = process.child.start_kill();
                 match process.child.try_wait() {
                     Ok(Some(_)) => {
-                        if let Some(stderr) = process.stderr.take() {
+                        let stderr = process.stderr.take();
+                        if let Some(stderr) = stderr.as_ref() {
                             stderr.abort();
                         }
-                        if let Some(sink) = process.sink.take() {
+                        let sink = process.sink.take();
+                        if sink.is_some() || stderr.is_some() {
                             orphan.removal =
-                                Some(self.spawn_orphan_removal(&orphan.directory, Some(sink)));
+                                Some(self.spawn_orphan_removal(&orphan.directory, sink, stderr));
                         }
                         // Drops the job and the encoder admission with it.
                         orphan.process = None;
@@ -5072,8 +5208,13 @@ impl LiveTvManager {
                 .take()
                 .and_then(futures_util::FutureExt::now_or_never);
             match finished {
-                Some(Ok(Ok(()))) => return true,
-                Some(Ok(Err(error))) if error.kind() == io::ErrorKind::NotFound => return true,
+                Some(Ok(Ok(()))) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(lane) = orphan.protection.take() {
+                        lane.known_finished();
+                    }
+                    return true;
+                }
                 Some(Ok(Err(error))) => {
                     if orphan.attempts.is_power_of_two() {
                         tracing::warn!(
@@ -5090,7 +5231,7 @@ impl LiveTvManager {
                 None => {}
             }
         }
-        orphan.removal = Some(self.spawn_orphan_removal(&orphan.directory, None));
+        orphan.removal = Some(self.spawn_orphan_removal(&orphan.directory, None, None));
         false
     }
 
@@ -5099,6 +5240,7 @@ impl LiveTvManager {
         &self,
         directory: &Path,
         sink: Option<crate::scratch_put::PutSink>,
+        stderr: Option<tokio::task::JoinHandle<()>>,
     ) -> OrphanRemoval {
         #[cfg(test)]
         if self.hang_orphan_removals.load(Ordering::Acquire) {
@@ -5106,6 +5248,9 @@ impl LiveTvManager {
         }
         let directory = directory.to_owned();
         tokio::spawn(async move {
+            if let Some(stderr) = stderr {
+                let _ = stderr.await;
+            }
             if let Some(sink) = sink {
                 sink.drain().await;
             }
@@ -5115,7 +5260,10 @@ impl LiveTvManager {
                     "live-TV response still holds cache media",
                 ));
             }
-            tokio::fs::remove_dir_all(&directory).await
+            match tokio::fs::remove_dir_all(&directory).await {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
         })
     }
 
@@ -5477,6 +5625,13 @@ impl LiveTvManager {
                     output_height: session.output().height,
                     state: session_phase_name(state.phase).to_owned(),
                     delivery: session.delivery(),
+                    output_service: if session.cancel.is_cancelled()
+                        || state.phase == LiveTvSessionPhase::Failed
+                    {
+                        None
+                    } else {
+                        state.output_progress.snapshot(now.into_std())
+                    },
                     programme_title: titles
                         .get(&session.channel.guide_number)
                         .and_then(|rows| {
@@ -6696,6 +6851,8 @@ struct ScratchInventory {
     listed_seconds: f64,
     target_duration: u64,
     init: Option<(String, u64)>,
+    /// Bytes of the exact listed names, in ascending segment order.
+    listed_segment_bytes: Vec<(u64, u64)>,
     segments: HashMap<u64, (String, u64)>,
 }
 
@@ -6727,6 +6884,61 @@ fn record_producer_inventory(
     // sample and authorization from another.
     state.publication = Some(inventory);
     publishable
+}
+
+#[derive(Default)]
+struct LiveTvOutputProgress {
+    newest: Option<u64>,
+    completed: u64,
+    window: ServiceWindow,
+}
+
+impl LiveTvOutputProgress {
+    fn record(&mut self, generation: u64, inventory: &ScratchInventory, now: std::time::Instant) {
+        let listed = &inventory.listed_segment_bytes;
+        let seen = listed
+            .partition_point(|(sequence, _)| self.newest.is_some_and(|prior| *sequence <= prior));
+        let new = &listed[seen..];
+        let Some(&(newest, _)) = new.last() else {
+            return;
+        };
+        let Some(completed) = new.iter().try_fold(self.completed, |total, (_, bytes)| {
+            total.checked_add(*bytes)
+        }) else {
+            return;
+        };
+        self.newest = Some(newest);
+        self.completed = completed;
+        self.window.observe(WorkSample {
+            generation,
+            phase: WorkPhase::InputPaced,
+            unit: ServiceUnit::Bytes,
+            completed,
+            deadline_slack_ms: Metric::Unknown(UnknownReason::InsufficientEvidence),
+            queued_bytes: Metric::Unknown(UnknownReason::InsufficientEvidence),
+            at: now,
+        });
+    }
+
+    fn snapshot(&self, now: std::time::Instant) -> Option<LiveTvOutputService> {
+        let (sample, observation) = self.window.snapshot_with_sample(now)?;
+        Some(LiveTvOutputService {
+            generation: observation.generation,
+            phase: observation.phase,
+            committed_segment_bytes: observation.completed,
+            sample_age_ms: u64::try_from(now.duration_since(sample.at).as_millis())
+                .unwrap_or(u64::MAX),
+        })
+    }
+}
+
+impl LiveTvSessionState {
+    fn record_output_service(&mut self, generation: u64, now: tokio::time::Instant) {
+        if let Some(inventory) = self.publication.as_ref() {
+            self.output_progress
+                .record(generation, inventory, now.into_std());
+        }
+    }
 }
 
 async fn wait_for_startup(
@@ -6893,7 +7105,12 @@ async fn run_live_session(
     session: Arc<LiveTvSession>,
     config: LiveTvConfig,
     kind: LiveStartKind,
+    #[cfg(target_os = "linux")] mut protection: Option<crate::admission::ProtectedPlaybackLane>,
 ) {
+    #[cfg(target_os = "linux")]
+    if let Some(lane) = protection.as_mut() {
+        lane.arm_physical();
+    }
     let result = run_live_session_inner(&manager, &session, &config, kind).await;
     session.cancel.cancel();
     // Detach before anything slower: the transport's fan-out sees this
@@ -6959,7 +7176,19 @@ async fn run_live_session(
             kind = %error,
             "Live TV session cleanup did not finish before its deadline; the owner keeps retrying it"
         );
-        manager.adopt_orphan(&session).await;
+        manager
+            .adopt_orphan(
+                &session,
+                #[cfg(target_os = "linux")]
+                protection.take(),
+            )
+            .await;
+    }
+    #[cfg(target_os = "linux")]
+    if cleanup.is_ok() {
+        if let Some(lane) = protection.take() {
+            lane.known_finished();
+        }
     }
     session
         .state
@@ -7166,6 +7395,7 @@ async fn run_live_session_inner(
     let support = live_execution_support(&owner.system);
     let system = Arc::clone(&owner.system);
     drop(owner);
+    let mut output_generation = 1;
     loop {
         let owner = manager
             .upgrade()
@@ -7543,7 +7773,11 @@ async fn run_live_session_inner(
                                 .state
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            record_producer_inventory(&mut state, inventory, now)
+                            let publishable = record_producer_inventory(&mut state, inventory, now);
+                            if published {
+                                state.record_output_service(output_generation, now);
+                            }
+                            publishable
                         };
                         if !published && publishable && opening_verified {
                             let owner = manager.upgrade().ok_or_else(|| {
@@ -7568,6 +7802,10 @@ async fn run_live_session_inner(
                             state.phase = LiveTvSessionPhase::Provisional;
                             state.provisional_at = Some(now);
                             state.startup = Some(Ok(provisional));
+                            state.record_output_service(
+                                output_generation,
+                                tokio::time::Instant::now(),
+                            );
                             drop(state);
                             session.record_codec_qualification_publication(
                                 &owner.transcode,
@@ -7739,6 +7977,7 @@ async fn run_live_session_inner(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.publication = None;
+                    state.output_progress = LiveTvOutputProgress::default();
                     state.newest_listed = None;
                     state.media_sequence = 0;
                     state.last_progress = tokio::time::Instant::now();
@@ -7761,6 +8000,9 @@ async fn run_live_session_inner(
                 );
                 source = probed;
                 verifying = false;
+                // The old scan is detached and its writer drained before
+                // the replacement can open this scratch directory.
+                output_generation += 1;
                 continue;
             }
             other => other.map(|_| ()),
@@ -8233,6 +8475,8 @@ async fn probe_live_source(
         .map_err(|error| {
             LiveTvError::StreamFailed(format!("reserving bounded source probe: {error}"))
         })?;
+    plurx_core::process::bounded::check_cancellation()
+        .map_err(|error| LiveTvError::StreamFailed(format!("source probe cancelled: {error}")))?;
     tokio::fs::write(&sample, prefix).await.map_err(|error| {
         LiveTvError::StreamFailed(format!("writing bounded source probe: {error}"))
     })?;
@@ -8262,13 +8506,50 @@ async fn probe_live_source(
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
-    let (mut child, _child_job) = crate::process_control::spawn_job_owned(
-        &mut command,
-        crate::process_control::ChildWork::new(work.class, "Live TV source probe"),
-    )
-    .map_err(|error| {
-        LiveTvError::CodecUnsupported(format!("starting bounded source probe: {error}"))
-    })?;
+    let result = capture_live_source_probe(&mut command, work).await;
+    let remove = tokio::fs::remove_file(&sample).await;
+    if let Err(error) = remove {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(LiveTvError::StreamFailed(format!(
+                "removing bounded source probe: {error}"
+            )));
+        }
+    }
+    result
+}
+
+/// The transport's optional original keeper retains this exact child and
+/// pipes after the controlling tuner future is cancelled.
+async fn capture_live_source_probe(
+    command: &mut tokio::process::Command,
+    work: SourceProbeWork,
+) -> Result<LiveSourceFacts, LiveTvError> {
+    let child_work = crate::process_control::ChildWork::new(work.class, "Live TV source probe");
+    #[cfg(target_os = "linux")]
+    if plurx_core::process::bounded::original_keeper().is_some() {
+        let out = plurx_core::process::bounded::output_command_inherited_env(
+            command,
+            work.budget,
+            MAX_SOURCE_PROBE_JSON_BYTES + 1,
+            child_work,
+        )
+        .await
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                LiveTvError::StartupTimeout(format!(
+                    "source_probe_incomplete: FFprobe exceeded its {} s budget",
+                    work.budget.as_secs(),
+                ))
+            } else {
+                LiveTvError::StreamFailed(format!("waiting for source probe: {error}"))
+            }
+        })?;
+        return source_probe_facts(out.status, &out.stdout);
+    }
+    let (mut child, _child_job) = crate::process_control::spawn_job_owned(command, child_work)
+        .map_err(|error| {
+            LiveTvError::CodecUnsupported(format!("starting bounded source probe: {error}"))
+        })?;
     let stdout = child.stdout.take().ok_or_else(|| {
         LiveTvError::StreamFailed("bounded source probe did not expose stdout".into())
     })?;
@@ -8282,19 +8563,9 @@ async fn probe_live_source(
         let status = child.wait().await.map_err(|error| {
             LiveTvError::StreamFailed(format!("waiting for source probe: {error}"))
         })?;
-        if !status.success() {
-            return Err(LiveTvError::InvalidResponse(
-                "source_probe_incomplete: FFprobe could not identify the retained prefix".into(),
-            ));
-        }
-        if bytes.len() > MAX_SOURCE_PROBE_JSON_BYTES {
-            return Err(LiveTvError::InvalidResponse(
-                "source_probe_incomplete: FFprobe JSON exceeded 256 KiB".into(),
-            ));
-        }
-        parse_probe_facts(&bytes)
+        source_probe_facts(status, &bytes)
     };
-    let result = match tokio::time::timeout(work.budget, probe).await {
+    match tokio::time::timeout(work.budget, probe).await {
         Ok(result) => result,
         Err(_) => {
             let _ = child.start_kill();
@@ -8304,16 +8575,24 @@ async fn probe_live_source(
                 work.budget.as_secs()
             )))
         }
-    };
-    let remove = tokio::fs::remove_file(&sample).await;
-    if let Err(error) = remove {
-        if error.kind() != io::ErrorKind::NotFound {
-            return Err(LiveTvError::StreamFailed(format!(
-                "removing bounded source probe: {error}"
-            )));
-        }
     }
-    result
+}
+
+fn source_probe_facts(
+    status: std::process::ExitStatus,
+    bytes: &[u8],
+) -> Result<LiveSourceFacts, LiveTvError> {
+    if !status.success() {
+        return Err(LiveTvError::InvalidResponse(
+            "source_probe_incomplete: FFprobe could not identify the retained prefix".into(),
+        ));
+    }
+    if bytes.len() > MAX_SOURCE_PROBE_JSON_BYTES {
+        return Err(LiveTvError::InvalidResponse(
+            "source_probe_incomplete: FFprobe JSON exceeded 256 KiB".into(),
+        ));
+    }
+    parse_probe_facts(bytes)
 }
 
 /// A tuner stream cannot expose codec/profile facts until after its HTTP body
@@ -9466,7 +9745,7 @@ fn split_media_response(
     let length = bytes.len() as u64;
     let body = bounded_resource_body(
         std::io::Cursor::new(bytes),
-        None,
+        async |_| {},
         length,
         session.cancel.clone(),
         permit,
@@ -9511,12 +9790,16 @@ async fn inspect_scratch(directory: &Path) -> Result<Option<ScratchInventory>, L
     if parsed.segments.is_empty() {
         return Ok(None);
     }
-    for sequence in &parsed.segments {
-        let Some((_, len)) = final_segments.get(sequence) else {
+    let mut listed_segment_bytes = Vec::with_capacity(parsed.segments.len());
+    for &(sequence, listed_name) in &parsed.segments {
+        let Some((final_name, len)) = final_segments.get(&sequence) else {
             return Ok(None);
         };
         if *len == 0 {
             return Ok(None);
+        }
+        if final_name == listed_name {
+            listed_segment_bytes.push((sequence, *len));
         }
     }
     if parsed.init.is_some() != init.is_some() {
@@ -9524,7 +9807,12 @@ async fn inspect_scratch(directory: &Path) -> Result<Option<ScratchInventory>, L
     }
     let unlisted = final_segments
         .keys()
-        .filter(|sequence| !parsed.segments.contains(sequence))
+        .filter(|sequence| {
+            !parsed
+                .segments
+                .iter()
+                .any(|(listed, _)| listed == *sequence)
+        })
         .filter(|sequence| {
             !final_segments
                 .get(sequence)
@@ -9537,30 +9825,31 @@ async fn inspect_scratch(directory: &Path) -> Result<Option<ScratchInventory>, L
         ));
     }
     Ok(Some(ScratchInventory {
-        playlist,
         split: None,
         media_sequence: parsed.media_sequence,
         listed: parsed.segments.len(),
         listed_seconds: parsed.listed_seconds,
         target_duration: parsed.target_duration,
+        playlist,
         init,
         // Include FFmpeg's one deletion-lag segment. A browser which received
         // the immediately previous manifest may still request it after the
         // current manifest is sampled; discarding it here turned a physically
         // present, valid segment into a false 410.
         segments: final_segments,
+        listed_segment_bytes,
     }))
 }
 
-struct ParsedPlaylist {
+struct ParsedPlaylist<'a> {
     media_sequence: u64,
     target_duration: u64,
     listed_seconds: f64,
     init: Option<String>,
-    segments: Vec<u64>,
+    segments: Vec<(u64, &'a str)>,
 }
 
-fn parse_playlist_bytes(bytes: &[u8]) -> Result<ParsedPlaylist, LiveTvError> {
+fn parse_playlist_bytes(bytes: &[u8]) -> Result<ParsedPlaylist<'_>, LiveTvError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| LiveTvError::StreamFailed("live-TV playlist is not UTF-8".into()))?;
     if text
@@ -9654,13 +9943,13 @@ fn parse_playlist_bytes(bytes: &[u8]) -> Result<ParsedPlaylist, LiveTvError> {
             })?;
             if segments
                 .last()
-                .is_some_and(|previous| *previous >= sequence)
+                .is_some_and(|(previous, _)| *previous >= sequence)
             {
                 return Err(LiveTvError::StreamFailed(
                     "live-TV playlist segment order is invalid".into(),
                 ));
             }
-            segments.push(sequence);
+            segments.push((sequence, line));
             expect_segment = false;
         }
     }
@@ -9674,7 +9963,7 @@ fn parse_playlist_bytes(bytes: &[u8]) -> Result<ParsedPlaylist, LiveTvError> {
             "live-TV playlist exceeds {MAX_LISTED_SEGMENTS} segments"
         )));
     }
-    let media_sequence = match (media_sequence, segments.first().copied()) {
+    let media_sequence = match (media_sequence, segments.first()) {
         (Some(sequence), _) => sequence,
         (None, None) => 0,
         (None, Some(_)) => {
@@ -9685,7 +9974,7 @@ fn parse_playlist_bytes(bytes: &[u8]) -> Result<ParsedPlaylist, LiveTvError> {
     };
     if segments
         .first()
-        .is_some_and(|first| *first != media_sequence)
+        .is_some_and(|(first, _)| *first != media_sequence)
     {
         return Err(LiveTvError::StreamFailed(
             "live-TV media sequence does not match its first segment".into(),
@@ -9772,6 +10061,26 @@ async fn read_bounded_regular_file(path: &Path, max: u64) -> Result<Vec<u8>, Liv
 struct LiveSegmentFile {
     file: tokio::fs::File,
     cache_pin: Option<crate::playback_cache::CachePin>,
+    lifetime: crate::http::stream::RelayLifetime,
+}
+
+async fn open_owned_bounded_segment(
+    path: PathBuf,
+    expected_len: u64,
+    lifetime: crate::http::stream::RelayLifetime,
+) -> Result<LiveSegmentFile, LiveTvError> {
+    if !lifetime.is_owned() {
+        return open_bounded_segment(&path, expected_len).await;
+    }
+    // Keep the original open and any unclaimed file result charged
+    // through cancellation of the response that requested it.
+    tokio::spawn(async move {
+        let mut file = open_bounded_segment(&path, expected_len).await?;
+        file.lifetime = lifetime;
+        Ok(file)
+    })
+    .await
+    .map_err(|error| LiveTvError::StreamFailed(format!("opening live segment: {error}")))?
 }
 
 async fn open_bounded_segment(
@@ -9797,7 +10106,11 @@ async fn open_bounded_segment(
             "live segment failed its opened-file inventory check".into(),
         ));
     }
-    Ok(LiveSegmentFile { file, cache_pin })
+    Ok(LiveSegmentFile {
+        file,
+        cache_pin,
+        lifetime: crate::http::stream::RelayLifetime::default(),
+    })
 }
 
 async fn open_regular_file(path: &Path) -> Result<tokio::fs::File, LiveTvError> {
@@ -9903,16 +10216,40 @@ fn bounded_segment_body(
     cancel: CancellationToken,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Body {
-    bounded_resource_body(opened.file, opened.cache_pin, expected_len, cancel, permit)
+    let LiveSegmentFile {
+        file,
+        cache_pin,
+        lifetime,
+    } = opened;
+    bounded_resource_body(
+        file,
+        async move |file: tokio::fs::File| {
+            if lifetime.is_owned() {
+                // Join a blocking file read before releasing its original custody.
+                drop(file.into_std().await);
+            } else {
+                drop(file);
+            }
+            drop(cache_pin);
+            drop(lifetime);
+        },
+        expected_len,
+        cancel,
+        permit,
+    )
 }
 
-fn bounded_resource_body(
-    mut reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-    cache_pin: Option<crate::playback_cache::CachePin>,
+fn bounded_resource_body<R, F>(
+    mut reader: R,
+    finish: impl FnOnce(R) -> F + Send + 'static,
     expected_len: u64,
     cancel: CancellationToken,
     permit: tokio::sync::OwnedSemaphorePermit,
-) -> Body {
+) -> Body
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     // A child cancellation token prevents one slow response from stopping the
     // viewing session. Its independent watchdog releases even an unpolled
     // body's queue and admission permit, not just the producer task.
@@ -9966,35 +10303,33 @@ fn bounded_resource_body(
     });
     let producer_cancel = cancel.clone();
     tokio::spawn(async move {
-        // Hold the disk pin as long as the file descriptor can retain blocks.
-        let _cache_pin = cache_pin;
         let cancel = producer_cancel;
         let mut sent = 0_u64;
         let mut buffer = vec![0_u8; LOCAL_RESOURCE_CHUNK_BYTES];
-        loop {
+        'read: loop {
             let remaining = expected_len.saturating_sub(sent);
             if remaining == 0 {
-                return;
+                break 'read;
             }
             let read_len = buffer
                 .len()
                 .min(usize::try_from(remaining).unwrap_or(usize::MAX));
             let read = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return,
+                _ = cancel.cancelled() => break 'read,
                 result = tokio::time::timeout_at(deadline, reader.read(&mut buffer[..read_len])) => {
                     match result {
                         Ok(Ok(read)) => read,
                         Ok(Err(error)) => {
                             let _ = sender.try_send(Err(error));
-                            return;
+                            break 'read;
                         }
                         Err(_) => {
                             let _ = sender.try_send(Err(io::Error::new(
                                 io::ErrorKind::TimedOut,
                                 "live-TV segment exceeded its total response deadline",
                             )));
-                            return;
+                            break 'read;
                         }
                     }
                 }
@@ -10004,7 +10339,7 @@ fn bounded_resource_body(
                     io::ErrorKind::UnexpectedEof,
                     "live-TV segment changed while streaming",
                 )));
-                return;
+                break 'read;
             }
             sent = sent.saturating_add(read as u64);
             let chunk = bytes::Bytes::copy_from_slice(&buffer[..read]);
@@ -10012,13 +10347,14 @@ fn bounded_resource_body(
                 deadline.min(tokio::time::Instant::now() + LOCAL_RESOURCE_NO_PROGRESS_TIMEOUT);
             let delivered = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return,
+                _ = cancel.cancelled() => break 'read,
                 result = tokio::time::timeout_at(progress_deadline, sender.send(Ok(chunk))) => result,
             };
             if !matches!(delivered, Ok(Ok(()))) {
-                return;
+                break 'read;
             }
         }
+        finish(reader).await;
     });
     Body::from_stream(LocalResourceStream { state, cancel })
 }

@@ -194,11 +194,11 @@ async fn subtitle_playlist_for_catalog_before(
     unreachable!("bounded subtitle playlist reclassification loop always returns")
 }
 
-async fn complete_subtitle_playlist_response(
+async fn complete_subtitle_playlist_response<V: AsRef<[u8]>>(
     state: &AppState,
     session: &str,
     (slot, catalog): (i64, Option<&PreparedSubtitleCatalog>),
-    video: Vec<u8>,
+    video: V,
     owner: crate::transcode::MediaResponseOwner,
     deadline: Instant,
 ) -> Result<Response, ApiError> {
@@ -252,8 +252,9 @@ async fn complete_subtitle_playlist_response(
     } else {
         ("index.m3u8", "")
     };
-    let response =
-        playlist_response(subtitle_media_playlist_with_prefix(&video, segment_prefix).into_bytes());
+    let response = playlist_response(
+        subtitle_media_playlist_with_prefix(video.as_ref(), segment_prefix).into_bytes(),
+    );
     state
         .transcode
         .hooks()
