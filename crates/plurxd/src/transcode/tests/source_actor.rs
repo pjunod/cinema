@@ -95,6 +95,16 @@ async fn source_preparing_bootstrap_outlives_the_retained_ingress_observation() 
     Box::pin(source_copy_preadmission_fixture(64)).await;
 }
 
+/// A non-growing Source start that is refused at a stage whose error used to
+/// be discarded records the stage and the underlying error it logs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_non_growing_source_start_records_its_stage_and_reason() {
+    Box::pin(source_copy_preadmission_fixture(
+        SOURCE_FIXTURE_REFUSED_START_BUDGET,
+    ))
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_retained_permission_survives_zero_open_connections_and_reconnect() {
     Box::pin(source_copy_preadmission_fixture(54)).await;
@@ -257,6 +267,8 @@ const SOURCE_FIXTURE_PROFILE5_PROOF: u8 = 66;
 const SOURCE_FIXTURE_PROCESSED_SETTLEMENT: u8 = 67;
 const SOURCE_FIXTURE_PROCESSED_DEADLINE: u8 = 68;
 const SOURCE_FIXTURE_PROCESSED_ADMIN_STOP: u8 = 69;
+/// The non-growing owner's start budget read fails (VOD presentation off).
+const SOURCE_FIXTURE_REFUSED_START_BUDGET: u8 = 70;
 
 /// Activity is visible under the admitted Source owner before any processed
 /// Start publishes, and its admin Stop waits for the owned child and reader.
@@ -2020,6 +2032,13 @@ async fn source_actual_actor(
     } else {
         None
     };
+    if mode == SOURCE_FIXTURE_REFUSED_START_BUDGET {
+        state
+            .store
+            .put_setting(keys::VOD_PRESENTATION, " 0 ")
+            .await
+            .expect("VOD presentation off");
+    }
     let admitted = Box::pin(manager.start_source_worker(
         Arc::clone(&state),
         assignment.clone(),
@@ -2043,6 +2062,18 @@ async fn source_actual_actor(
         return;
     }
     let actor = admitted.expect("owned Source task");
+    if mode == SOURCE_FIXTURE_REFUSED_START_BUDGET {
+        assert!(actor
+            .wait_ready(Instant::now() + Duration::from_secs(15))
+            .await
+            .is_err());
+        assert_eq!(actor.startup_failure_stage(), Some("startup_budget"));
+        let reason = actor
+            .startup_failure_reason()
+            .expect("the budget error is kept");
+        assert!(!reason.is_empty(), "{reason}");
+        return;
+    }
     if mode == 54 {
         actor
             .wait_ready(Instant::now() + Duration::from_secs(15))

@@ -1449,6 +1449,21 @@ async fn sharing_source_http_refused_claim_settles_end_and_frees_its_registry_sl
     );
     let refusal: Value = serde_json::from_slice(&bytes).expect("typed refusal");
     assert_eq!(refusal["code"], "sharing_start_unavailable");
+    // AC-7: this receiver did not affirm `stage-v1`, so the body is exactly
+    // what an older receiver's strict decoder reads.
+    assert!(
+        !fixture
+            .headers
+            .contains_key(super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER),
+        "the fixture receiver does not affirm stage-v1"
+    );
+    let keys: Vec<_> = refusal
+        .as_object()
+        .expect("object")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(keys, ["code", "message"], "{refusal}");
     fixture
         .state
         .store

@@ -443,44 +443,6 @@ async fn validate_copy_init_before_publication_inner(
             },
         )?;
     }
-    // The copy-head conditions the shared Source start also checks: the head
-    // agrees with the scan row this playback was planned from. Only a single
-    // readable video entry is compared (local copies multi-description, audio
-    // only and other codecs too), and a fact the scan never recorded is not
-    // asked for here, since a local start never required it.
-    if let (
-        Some(presentation),
-        SessionKind::Copy {
-            preserve_dolby_vision,
-            ..
-        },
-        false,
-    ) = (
-        session.frozen_presentation.as_ref(),
-        &session.kind,
-        matches!(
-            layout,
-            plurx_core::fmp4::HevcSampleEntryLayout::Multiple { .. }
-        ),
-    ) {
-        if let Ok(facts) = plurx_core::fmp4::copy_video_sample_entry_facts(&init) {
-            match crate::http::hls::copy_head_agrees_with_scan(
-                &presentation.file,
-                *preserve_dolby_vision,
-                &facts,
-            ) {
-                Err(refusal)
-                    if refusal.class()
-                        != crate::http::hls::CopyHeadRefusalClass::ScanFactMissing =>
-                {
-                    return Err(CopyInitValidationError::Invalid(format!(
-                        "emitted init {init_name} disagrees with its scan: {refusal}"
-                    )));
-                }
-                _ => {}
-            }
-        }
-    }
     Ok(layout)
 }
 

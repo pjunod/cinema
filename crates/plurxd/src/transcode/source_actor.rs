@@ -749,6 +749,8 @@ struct SourceViewerState {
     /// [`crate::http::shared_source_playback::SOURCE_START_STAGES`]: recorded
     /// once, beside the one "Source producer startup failed" line.
     startup_failure_stage: Option<&'static str>,
+    /// The underlying error that line logged as `reason`, when it had one.
+    startup_failure_reason: Option<String>,
     /// A direct owner's published session, in place of `start`.
     direct_start:
         Option<Result<crate::http::sharing_direct_wire::SourceDirectStart, SourceWorkerError>>,
@@ -927,6 +929,15 @@ impl SourceViewerActor {
             .lock()
             .expect("Source worker state")
             .startup_failure_stage
+    }
+    /// The underlying error this owner's start failed with, as it was logged.
+    pub(crate) fn startup_failure_reason(&self) -> Option<String> {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .startup_failure_reason
+            .clone()
     }
     /// Transport bookkeeping only. This observes the real physical/body/SQL
     /// result; a missing actor, lease expiry or acknowledgement cannot mint it.
@@ -2136,6 +2147,7 @@ impl TranscodeManager {
                 bodies: 0,
                 planned_session: None,
                 startup_failure_stage: None,
+                startup_failure_reason: None,
                 native: None,
                 presentation_probe: None,
                 direct_start: None,
@@ -3219,11 +3231,11 @@ impl TranscodeManager {
         // Every start that does not publish ends here with its stage, once.
         if let Err(error) = &start {
             tracing::warn!(target: "plurxd::transcode", stage = startup_stage, error_class = ?error, reason = startup_reason.as_deref(), retirement_requested = owner.state.lock().expect("Source worker state").retirement_requested, "Source producer startup failed");
-            owner
-                .state
-                .lock()
-                .expect("Source worker state")
-                .startup_failure_stage = Some(startup_stage);
+            {
+                let mut current = owner.state.lock().expect("Source worker state");
+                current.startup_failure_stage = Some(startup_stage);
+                current.startup_failure_reason = startup_reason.clone();
+            }
         }
         if start.is_ok() {
             // Readiness helpers have returned; join their independent owners
