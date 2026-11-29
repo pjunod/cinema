@@ -1148,6 +1148,10 @@ impl SharingManager {
     /// delivered yet; success, an already ended grant or a definitive
     /// credential refusal settles it. A Source that does not advertise
     /// [`crate::sharing_client::GRANT_END_FEATURE`] keeps it pending.
+    /// Run the claim loop's next pass now (for example to deliver an end).
+    pub(crate) fn wake_claims(&self) {
+        self.wake.claims.notify_one();
+    }
     pub(crate) async fn deliver_import_end(
         &self,
         state: &AppState,

@@ -948,13 +948,8 @@ async fn disconnect(
         if before.summary.state != "revoked" {
             tracing::info!(target: "plurx::sharing", "Deleted the share from {}", before.summary.source_name);
         }
-        // Tell the Source now; the end outbox retries whatever this misses.
-        let state = state.clone();
-        tokio::spawn(async move {
-            if let Ok(Some(import)) = state.store.sharing_import(import_id).await {
-                let _ = state.sharing.deliver_import_end(&state, import).await;
-            }
-        });
+        // The claim loop owns the end outbox; wake it so the Source is told now.
+        state.sharing.wake_claims();
     }
     Ok(Json(json!({"disabled":true})))
 }
