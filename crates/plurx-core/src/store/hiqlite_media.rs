@@ -3976,6 +3976,81 @@ impl MediaStore for HiqliteAuthStore {
         Ok(changed == 1)
     }
 
+    async fn files_with_plain_hdr10(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        #[derive(Debug)]
+        struct CandidateRow {
+            id: i64,
+            path: String,
+            size: i64,
+            mtime: i64,
+            probe_json: String,
+        }
+        impl From<&mut Row<'_>> for CandidateRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    id: row.get("id"),
+                    path: row.get("path"),
+                    size: row.get("size"),
+                    mtime: row.get("mtime"),
+                    probe_json: row.get("probe_json"),
+                }
+            }
+        }
+        // The walk's cursor passes ids for good, so a page read from a
+        // lagging replica could skip a committed HDR10 row forever.
+        Ok(self
+            .client()
+            // authority: the cursor never revisits an id it has passed.
+            .query_consistent_map::<CandidateRow, _>(
+                "files_with_plain_hdr10",
+                "SELECT id, path, size, mtime, probe_json FROM files \
+                  WHERE hdr = 'hdr10' AND hdr_format = 'HDR10' \
+                    AND video_codec IN ('hevc', 'av1') \
+                    AND probe_json IS NOT NULL AND id > $1 \
+                  ORDER BY id LIMIT $2",
+                params!(after_id, limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| MissingVideoCodecTag {
+                id: row.id,
+                path: row.path,
+                size: row.size,
+                mtime: row.mtime,
+                probe_json: row.probe_json,
+            })
+            .collect())
+    }
+
+    async fn set_file_hdr10plus(
+        &self,
+        candidate: &MissingVideoCodecTag,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "set_file_hdr10plus",
+                "UPDATE files SET hdr_format = 'HDR10+' \
+                  WHERE id = $1 AND path = $2 AND size = $3 AND mtime = $4 \
+                    AND probe_json = $5 AND hdr = 'hdr10' AND hdr_format = 'HDR10'",
+                params!(
+                    candidate.id,
+                    candidate.path.as_str(),
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json.as_str()
+                ),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
     async fn set_file_frame_luminance(
         &self,
         candidate: &MissingVideoCodecTag,
