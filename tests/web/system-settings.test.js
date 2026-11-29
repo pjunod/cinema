@@ -120,6 +120,15 @@ test('Pipeline columns reject duplicate measurements rather than choosing an arb
   assert.match(html,/VA-API/);
 });
 
+test('Unmeasured storage says so and offers the measurement instead of claiming one is running',()=>{
+  const h=harness(),sys=fixture('linux');
+  sys.storage={ran:false,mounts:[],measured_at:null};
+  const html=h.systemStorageCard(sys);
+  assert.match(html,/Not measured since this server started/);
+  assert.match(html,/>Not measured<\/span>/);
+  assert.match(html,/remeasureStorage\(this\)/);
+  assert.doesNotMatch(html,/measuring/);
+});
 test('Storage remeasurement preserves open details and unsaved preference and rejects a different node',async()=>{
   const sys=fixture('macos'),data={sys},preference={value:'software'};
   const storage={ran:true,mounts:[]};

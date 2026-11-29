@@ -186,7 +186,7 @@ pub use applied_view::{
 pub use applied_view::{
     AppliedRoute, AppliedSettings, AppliedSnapshot, AppliedTable, AppliedView, AppliedViewMetrics,
     AppliedViewObservation, FactInstant, SettingsDigest, SettingsWriteFloor, StampCheck,
-    ViewFallback, ViewSource, ViewStamp, APPLIED_VIEW_TABLES,
+    ViewFallback, ViewSource, ViewStamp, APPLIED_VIEW_TABLES, LIBRARY_RECEIPT_WATCH_TABLE,
 };
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite;
@@ -296,6 +296,9 @@ pub mod classification_schedule;
 mod copy_index_v3_tests;
 pub(crate) mod curation_sql;
 mod custody_retention;
+pub mod dv_m7_attempts;
+pub mod dv_m7_outcomes;
+pub mod dv_m7_receipts;
 pub mod dv_refit_jobs;
 pub mod dv_title_jobs;
 mod dv_title_jobs_schema;
@@ -3956,6 +3959,12 @@ pub trait MediaStore: Send + Sync + 'static {
     /// size and mtime, and a probe to graft onto, or nothing is written and
     /// the answer is `false`. A rescan that replaced the file replaces the
     /// probe too, so a census can never outlive the bytes it described.
+    ///
+    /// Monotonic for one revision: an `inconclusive` record is refused (and
+    /// the answer is `false`) over a record for the same revision, size and
+    /// mtime that is conclusive, or inconclusive after at least as many
+    /// index attempts. Census runs on two nodes are not serialised, so a
+    /// start that stalled must not undo another node's verdict.
     async fn merge_file_probe_hevc_parameter_sets(
         &self,
         file_id: i64,

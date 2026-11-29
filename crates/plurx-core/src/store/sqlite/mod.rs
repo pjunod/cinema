@@ -510,10 +510,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // genres per title, 18 distinct, a third of the paged library matching):
     // with 6.7k items in the library the filtered first page costs 3.2 ms
     // unfiltered / 7.5 ms via `json_each` / 1.4 ms via an indexed join; at
-    // 67k it is 47 / 100 / 25 ms. The join wins because it narrows *before*
-    // the sort, where `json_each` roughly doubles a partition scan that was
-    // happening anyway. Three reasons that outlast those milliseconds say
-    // column regardless:
+    // 67k it is 47 / 100 / 25 ms. In those runs the join narrowed the
+    // partition before sorting. The v70 partial title index now gives both
+    // Title pages their order directly. The count still walks the partition,
+    // with `json_each` checking membership when a genre is requested.
+    // Three reasons to keep genres on the item:
     //
     //   1. The filter is not the dominant consumer — *displaying* genres is.
     //      Every card, detail page, hub row and search hit wants them, and a
@@ -533,11 +534,6 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     //   3. `tags` is already a JSON list of strings on this row, seeded from
     //      the same NFO element. Storing the neighbouring fact a second,
     //      different way is a tax every future reader pays.
-    //
-    // Revisit if a real library makes the filtered page slow. The number to
-    // beat is the *unfiltered* page on that same library, not zero: both scan
-    // the same partition and sort it in a temp B-tree, so the filter moves
-    // the constant, never the class.
     //
     // NOT NULL DEFAULT '[]', like `tags`: "the provider named no genres" and
     // "nobody has asked yet" are deliberately not distinguished here, because
@@ -1387,6 +1383,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v141: source leases contract: the v1 source-owner objects go. A
     // single SQLite process has no older binary to wait for.
     super::source_leases::CONTRACT,
+    // v142: a source-keyed frozen M7 protocol and single-use candidate slots.
+    super::dv_m7_attempts::SQLITE_MIGRATION,
+    // v143: each title generation's M7 outcome, its identity and fitted table.
+    super::dv_m7_outcomes::SCHEMA,
+    // v144: preserve the legacy rate-admission outcome and candidate ledger.
+    super::dv_m7_attempts::SQLITE_SUPERSESSION_MIGRATION,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2006,6 +2008,8 @@ impl SqliteStore {
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;
         super::analysis_source_scope::verify_sqlite(conn)?;
+        super::dv_m7_attempts::verify_sqlite(conn)?;
+        super::dv_m7_outcomes::verify_sqlite(conn)?;
 
         // First startup: mint the permanent instance id.
         let existing: Option<String> = conn

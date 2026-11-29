@@ -13,14 +13,65 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from types import SimpleNamespace
+import textwrap
 import unittest
 from unittest import mock
+from xml.sax.saxutils import escape
 import zipfile
 
 from validation import rust_units as ru
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+def workflow_gate(**outputs):
+    """Exercise the actual checked-in gate shell, not a copied predicate."""
+    workflow = (ROOT / ".github/workflows/rust-units.yml").read_text()
+    gate = workflow.split("\n  gate:\n", 1)[1]
+    run = gate.split("        run: |\n", 1)[1]
+    script_lines = []
+    for line in run.splitlines():
+        if line.strip() and not line.startswith("          "):
+            break
+        script_lines.append(line)
+    script = textwrap.dedent("\n".join(script_lines))
+    values = dict(SELECT="success", BUILD="true", ARCHIVE="success", SHARDS="[1, 2]",
+                  SHARD="success", VERDICT="success", COMPLETE="true", FAILURES="false", BASELINE="success")
+    values.update(outputs)
+    environment = os.environ.copy()
+    for name, value in values.items():
+        if value is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = value
+    return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], env=environment,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def main_promotion_gate(**outputs):
+    """Exercise only the actual main promotion prerequisite shell block."""
+    workflow = (ROOT / ".github/workflows/main-fast-lane.yml").read_text()
+    gate = workflow.split("\n  promotion_gate:\n", 1)[1]
+    run = gate.split("        run: |\n", 1)[1]
+    script_lines = []
+    for line in run.splitlines():
+        if line.strip() and not line.startswith("          "):
+            break
+        script_lines.append(line)
+    values = dict(PAPERWORK_RESULT="success", SCOPE_RESULT="success", PREFLIGHT_RESULT="success",
+                  WORKER_CONTROL_RESULT="success", RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
+                  RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped", ANDROID_RESULT="skipped")
+    values.update(outputs)
+    environment = os.environ.copy()
+    for name, value in values.items():
+        if value is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = value
+    return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", textwrap.dedent("\n".join(script_lines))],
+                          env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
 
 CONFIG = """
 version = 1
@@ -219,9 +270,8 @@ class ReceiptAuthenticationTests(unittest.TestCase):
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
             archive.writestr("receipt.json", json.dumps(receipt))
-        shard_log = shard_log if shard_log is not None else (
-            "2026-11-12T10:00:00.1Z         PASS [   0.012s] app aa::first\n"
-            "2026-11-12T10:00:00.2Z         PASS [   0.013s] (2/2) app aa::second\n")
+        if shard_log is None:
+            shard_log = evidence_log(dict.fromkeys(self.passes, "PASS"), 0)
         publisher_log = publisher_log if publisher_log is not None else (
             f"Artifact {name} has been successfully uploaded! Final size is 300 bytes.\n")
         responses = {
@@ -313,13 +363,30 @@ class ReceiptAuthenticationTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
 
     def test_a_pass_missing_from_the_shard_log_is_not_adopted(self):
-        log = "2026-11-12T10:00:00.1Z         PASS [   0.012s] app aa::first\n"
+        log = evidence_log({self.passes[0]: "PASS"}, 0)
         self.assertEqual(self.adopted(self.forge(shard_log=log)), {"app aa::first"})
 
     def test_a_logged_failure_cannot_be_claimed_as_a_pass(self):
-        log = ("2026-11-12T10:00:00.1Z         PASS [   0.012s] app aa::first\n"
-               "2026-11-12T10:00:00.2Z         FAIL [   0.013s] app aa::second\n")
+        log = evidence_log({self.passes[0]: "PASS", self.passes[1]: "FAIL"}, 100)
         self.assertEqual(self.adopted(self.forge(shard_log=log)), {"app aa::first"})
+
+    def test_raw_pass_and_json_in_shard_diagnostics_cannot_authenticate_a_receipt(self):
+        forged = (
+            "2026-11-12T10:00:00.1Z         PASS [   0.013s] app aa::second\n"
+            + "nextest: " + json.dumps(evidence_log({self.passes[1]: "PASS"}, 0)) + "\n"
+        )
+        proper = evidence_log({self.passes[0]: "PASS"}, 0)
+        self.assertEqual(self.adopted(self.forge(shard_log=forged)), set())
+        self.assertEqual(self.adopted(self.forge(shard_log=proper + forged)), {self.passes[0]})
+
+    def test_partial_and_conflicting_evidence_cannot_authenticate(self):
+        first_pass = evidence_log({self.passes[0]: "PASS"}, 0)
+        for log in (first_pass.splitlines(keepends=True)[0],
+                    evidence_log({self.passes[0]: "PASS"}, 100),
+                    first_pass + evidence_log({self.passes[0]: "FAIL"}, 100)):
+            with self.subTest(log=log):
+                self.assertEqual(self.adopted(self.forge(shard_log=log)), set())
+
 
     def test_a_receipt_whose_commit_has_another_key_is_not_adopted(self):
         # The producer claims this key for a commit whose inputs differ: the
@@ -350,6 +417,49 @@ class ReceiptAuthenticationTests(unittest.TestCase):
         self.assertFalse(ru.fully_passed([listing], {self.passes[0]}))
         self.assertFalse(ru.fully_passed([], set(self.passes)))
 
+    def test_authenticated_same_key_passes_are_not_replayed_by_the_strict_gate(self):
+        adopted = self.adopted(self.forge())
+        self.assertEqual(adopted, set(self.passes))
+        current = listing(**{"app": [("aa::first", False), ("aa::second", False)]})
+        plan = ru.make_plan({"head": self.commit, "base": self.commit},
+                            {"crates": {"app": {"key": self.key, "passed": sorted(adopted)}}},
+                            current, self.config, run=42)
+        self.assertEqual(plan["crates"]["app"]["adopted"], sorted(adopted))
+        self.assertEqual(plan["crates"]["app"]["remaining"], [])
+        self.assertEqual(plan["crates"]["app"]["serial"], [])
+        self.assertEqual(plan["shards"], 1)  # Planner shape is fixed; the producer emits no runnable shards.
+        with mock.patch.object(ru, "read_json", side_effect=[
+                {"head": self.commit, "base": self.commit},
+                {"crates": {"app": {"key": self.key, "passed": sorted(adopted)}}}, current]), \
+                mock.patch.object(ru.Config, "load", return_value=self.config), \
+                mock.patch.object(ru, "write_json"), mock.patch.object(ru, "summarize"), \
+                mock.patch.object(ru, "emit") as emitted:
+            self.assertEqual(ru.command_plan(SimpleNamespace(selection="selection", pending="pending",
+                              listing="listing", output="plan")), 0)
+        produced = dict(call.args for call in emitted.call_args_list)
+        self.assertEqual(produced["shards"], [])
+        self.assertEqual(produced["tests"], "0")
+        result = workflow_gate(SHARDS=json.dumps(produced["shards"]), SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_valid_empty_selection_produces_explicit_false_without_a_workflow_default(self):
+        real_tree = ru.Tree
+        with mock.patch.object(ru, "read_json", return_value={"head": self.commit, "base": self.commit, "crates": {}}), \
+                mock.patch.object(ru, "Tree", side_effect=lambda ref: real_tree(ref, self.repo.root)), \
+                mock.patch.object(ru, "write_json"), mock.patch.object(ru, "emit") as emitted, \
+                mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ru.command_adopt(SimpleNamespace(selection="selection", output="pending")), 0)
+        produced = dict(call.args for call in emitted.call_args_list)
+        self.assertEqual(produced["build"], "false")
+        self.assertEqual(produced["crates"], [])
+
+
+def evidence_log(outcomes, returncode):
+    """The structured records rendered by a shard, with Forgejo timestamps."""
+    lines = [ru.EVIDENCE_CASE + json.dumps([test, status]) for test, status in outcomes.items()]
+    lines.append(ru.EVIDENCE_END + json.dumps([returncode, len(outcomes), ru.evidence_digest(outcomes)]))
+    return "".join("2026-11-12T10:00:00.1Z " + line + "\n" for line in lines)
+
 
 def listing(**suites):
     return {"rust-suites": {binary: {"testcases": {name: {"ignored": ignored} for name, ignored in cases}}
@@ -374,6 +484,42 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(app["listing"]["count"], 4)
         self.assertEqual(plan["shards"], 1)
         self.assertNotIn("core", plan["crates"])
+
+    def test_ignored_cases_outside_required_ids_do_not_create_gate_failures(self):
+        plan = ru.make_plan(self.selection, {"crates": {"app": {"key": "1" * 64, "passed": []}}},
+                            self.listing, self.config, run=5)
+        required = plan["crates"]["app"]["remaining"] + plan["crates"]["app"]["serial"]
+        self.assertNotIn("app other::ignored", required)
+        self.assertIn("app slow::one", required)
+        receipt = {"schema": 1, "run": 5, "head": plan["head"], "shards": 1, "index": 1,
+                   "results": {"app": {"passed": required, "failed": [], "skipped": []}}}
+        outcome, problems = ru.collect(plan, [receipt])
+        self.assertEqual(problems, [])
+        self.assertTrue(all(outcome[test] == "passed" for test in required))
+        result = workflow_gate(SHARDS="[1]")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_malformed_listing_and_missing_pending_crate_cannot_become_zero_work(self):
+        pending = {"crates": {"app": {"key": "1" * 64, "passed": []}}}
+        for document in ({}, {"rust-suites": None}, {"rust-suites": []}, {"rust-suites": {}},
+                         listing(other=[]), {"rust-suites": {"app": {}}},
+                         {"rust-suites": {"app": {"testcases": []}}},
+                         {"rust-suites": {"app": {"testcases": {"case": {}}}}},
+                         {"rust-suites": {"app": {"testcases": {"case": {"ignored": "false"}}}}}):
+            with self.subTest(document=document), self.assertRaises(ru.UnitsError):
+                ru.make_plan(self.selection, pending, document, self.config, run=5)
+
+    def test_explicit_zero_test_and_filtered_suites_remain_valid_zero_work(self):
+        config = ru.Config.load(CONFIG)
+        pending = {"crates": {"app": {"key": "1" * 64, "passed": []}}}
+        for document in (listing(app=[]), {"rust-suites": {"app": {"testcases": {
+                "excluded": {"ignored": False, "filter-match": {"status": "mismatch", "reason": "default-filter"}}
+        }}}}):
+            with self.subTest(document=document):
+                plan = ru.make_plan(self.selection, pending, document, config, run=5)
+                self.assertEqual(plan["crates"]["app"]["listing"]["count"], 0)
+                self.assertEqual(plan["crates"]["app"]["remaining"], [])
+                self.assertEqual(plan["crates"]["app"]["serial"], [])
 
     def test_filters_select_exactly_the_remaining_tests(self):
         pending = {"crates": {"app": {"key": "1" * 64, "passed": ["app t::a"]}}}
@@ -436,6 +582,27 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertEqual(outcome["app t::b"], "failed")
 
+    def test_all_actual_planned_passes_allow_the_strict_gate(self):
+        outcome, problems = ru.collect(self.plan, [self.receipt(1, ["app t::a", "app s::c"]),
+                                                   self.receipt(2, ["app t::b"])])
+        self.assertEqual(problems, [])
+        self.assertEqual(set(outcome.values()), {"passed"})
+        result = workflow_gate(COMPLETE="true", FAILURES="false")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_all_skipped_and_mixed_pass_skipped_cases_cannot_authorize(self):
+        for first_passes in ([], ["app t::a"]):
+            with self.subTest(first_passes=first_passes):
+                first = self.receipt(1, first_passes)
+                first["results"]["app"]["skipped"] = sorted({"app t::a", "app s::c"} - set(first_passes))
+                second = self.receipt(2)
+                second["results"]["app"]["skipped"] = ["app t::b"]
+                outcome, problems = ru.collect(self.plan, [first, second])
+                self.assertTrue(problems)
+                self.assertEqual(outcome["app t::b"], "skipped")
+                # There are no FAILs, but the required positive coverage is incomplete.
+                self.assertNotEqual(workflow_gate(COMPLETE="false", FAILURES="false").returncode, 0)
+
     def test_a_missing_shard_is_reported_and_its_tests_are_missing(self):
         _outcome, problems = ru.collect(self.plan, [self.receipt(1, ["app t::a"])])
         self.assertEqual(len(problems), 2)
@@ -475,10 +642,79 @@ class VerdictTests(unittest.TestCase):
                "2026-11-12T10:00:00.1234567Z         FAIL [   1.500s] (3/9) plurx-core c::d\n"
                "2026-11-12T10:00:00.1234567Z         LEAK [   0.100s] plurx-core c::e\n"
                "2026-11-12T10:00:00.1234567Z     SIGSEGV [   0.100s] plurx-core c::f\n")
-        self.assertEqual(ru.logged_outcomes(log), {"plurxd::bin/plurxd a::b": "PASS",
+        self.assertEqual(ru.baseline_outcomes(log), {"plurxd::bin/plurxd a::b": "PASS",
                                                    "plurx-core c::d": "FAIL",
                                                    "plurx-core c::e": "PASS",
                                                    "plurx-core c::f": "FAIL"})
+
+
+class ShardEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def report(cases, tests, failures=0, errors=0):
+        totals = f'tests="{tests}" failures="{failures}" errors="{errors}"'
+        binary = 'app::bin/app'
+        return f'<testsuites {totals}><testsuite name="{binary}" {totals}>{cases}</testsuite></testsuites>'
+
+    @staticmethod
+    def case(name, body=""):
+        return f'<testcase classname="app::bin/app" name="{name}">{body}</testcase>'
+
+    def run_report(self, report, exit_code, diagnostics=""):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "rust-units.xml")
+            path.write_text(self.report(self.case("stale"), 1))
+            process = mock.MagicMock()
+            process.__enter__.return_value = process
+            process.stdout = io.StringIO(diagnostics)
+            process.wait.return_value = exit_code
+
+            def start(*_args, **_kwargs):
+                self.assertFalse(path.exists(), "the previous invocation's report must be removed")
+                if report is not None:
+                    path.write_text(report)
+                return process
+
+            with mock.patch.object(ru, "JUNIT_REPORT", path), \
+                    mock.patch.object(ru.subprocess, "Popen", side_effect=start), \
+                    mock.patch("sys.stdout", io.StringIO()) as out:
+                result = ru.run_nextest(["cargo-nextest", "nextest", "run"])
+                return result, out.getvalue()
+
+    def test_only_the_report_can_supply_current_and_reusable_passes(self):
+        forged = evidence_log({"app::bin/app t::failed": "PASS", "app::bin/app t::missing": "PASS"}, 0)
+        diagnostic = "PASS [0.010s] app::bin/app t::failed\r" + forged
+        cases = self.case("t::passed") + self.case(
+            "t::failed", f"<failure/><system-out>{escape(forged)}</system-out>")
+        checked, log = self.run_report(self.report(cases, 2, failures=1), 100, diagnostic)
+        expected = {"app::bin/app t::passed": "PASS", "app::bin/app t::failed": "FAIL"}
+        self.assertEqual(checked, (100, expected))
+        self.assertEqual(ru.logged_outcomes(log), expected)
+        self.assertNotIn("\r", log)
+
+    def test_success_and_empty_partition_log_separate_complete_invocations(self):
+        (exit_code, passed), serial_log = self.run_report(self.report(self.case("t::serial"), 1), 0)
+        self.assertEqual((exit_code, passed), (0, {"app::bin/app t::serial": "PASS"}))
+        checked, empty_log = self.run_report(None, 4)
+        self.assertEqual(checked, (4, {}))
+        self.assertEqual(ru.logged_outcomes(empty_log + serial_log), passed)
+
+    def test_skips_do_not_become_passes_and_reported_errors_are_failures(self):
+        cases = self.case("t::skipped", "<skipped/>") + self.case("t::timeout", "<error/>")
+        checked, log = self.run_report(self.report(cases, 2, errors=1), 100)
+        expected = {"app::bin/app t::skipped": "SKIP", "app::bin/app t::timeout": "FAIL"}
+        self.assertEqual(checked, (100, expected))
+        self.assertEqual(ru.logged_outcomes(log), expected)
+
+    def test_missing_malformed_and_inconsistent_reports_are_rejected(self):
+        success = self.report(self.case("t::passed"), 1)
+        for report, exit_code in (
+                (None, 0), (None, 100), ("<testsuites", 0), (success, 100), (success, 4),
+                (self.report(self.case("t::failed", "<failure/>"), 1), 100),
+                (self.report(self.case("t::passed"), 1).replace('tests="1"', 'tests="2"', 1), 0),
+                (self.report(self.case("t::one") + self.case("t::one", "<failure/>"), 2, failures=1), 100),
+                (self.report(self.case("t::one", "<skipped/><failure/>"), 1, failures=1), 100)):
+            with self.subTest(report=report, exit_code=exit_code), self.assertRaises(ru.UnitsError):
+                self.run_report(report, exit_code)
 
 
 class RepositoryContractTests(unittest.TestCase):
@@ -532,7 +768,7 @@ class RepositoryContractTests(unittest.TestCase):
         unit_job = lane.split("\n  rust_units:\n", 1)[1].split("\n  web_compile:", 1)[0]
         self.assertIn("needs.scope.outputs.rust_units == 'true'", unit_job)
         self.assertNotIn("needs.scope.outputs.rust ==", unit_job)
-        self.assertIn("rust_units: ${{ steps.scope.outputs.rust_units || 'true' }}", lane)
+        self.assertIn("rust_units: ${{ steps.scope.outputs.rust_units }}", lane)
 
     def test_the_default_filter_covers_exactly_the_argv_detected_child_fixtures(self):
         children = set()
@@ -551,6 +787,103 @@ class RepositoryContractTests(unittest.TestCase):
         makefile = (ROOT / "Makefile").read_text()
         unit = makefile.split("\nunit: ", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(list(self.config.excluded), re.findall(r"--exclude (\S+)", unit))
+
+
+class StrictGateTests(unittest.TestCase):
+    def test_actual_workflow_output_bindings_preserve_missing_producer_outputs(self):
+        workflow = (ROOT / ".github/workflows/rust-units.yml").read_text()
+        select = workflow.split("\n  select:\n", 1)[1].split("\n  rust_units_archive:\n", 1)[0]
+        archive = workflow.split("\n  rust_units_archive:\n", 1)[1].split("\n  shard:\n", 1)[0]
+        build_binding = re.search(r"^      build: (.+)$", select, re.MULTILINE).group(1)
+        shards_binding = re.search(r"^      shards: (.+)$", archive, re.MULTILINE).group(1)
+        self.assertEqual(build_binding, "${{ steps.adopt.outputs.build }}")
+        self.assertEqual(shards_binding, "${{ steps.plan.outputs.shards }}")
+        adopt = select.split("        id: adopt\n", 1)[1].split("      - name:", 1)[0]
+        self.assertNotRegex(adopt, r"(?m)^\s+if:")
+        # Direct bindings propagate absent output as empty; neither may turn
+        # a successful job with a missing producer result into an exemption.
+        missing_build = workflow_gate(BUILD="", ARCHIVE="skipped", SHARDS="", SHARD="skipped",
+                                      VERDICT="skipped", COMPLETE="", FAILURES="")
+        self.assertNotEqual(missing_build.returncode, 0)
+        missing_plan = workflow_gate(SHARDS="", SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="")
+        self.assertNotEqual(missing_plan.returncode, 0)
+
+    def test_baseline_failure_never_substitutes_for_a_positive_pass(self):
+        for baseline in ("success", "failure", "skipped", ""):
+            with self.subTest(baseline=baseline):
+                result = workflow_gate(FAILURES="true", BASELINE=baseline)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_missing_malformed_and_unknown_required_outputs_fail_closed(self):
+        for name in ("SELECT", "BUILD", "ARCHIVE", "SHARD", "VERDICT", "COMPLETE", "FAILURES"):
+            for value in (None, "", "unknown", "TRUE"):
+                with self.subTest(name=name, value=value):
+                    result = workflow_gate(**{name: value})
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        for value in (None, "", "null", "{}", "broken", "[0]", "[2]", "[1, true]", "[1, 1]", "[1,2,3,4,5,6,7]"):
+            with self.subTest(shards=value):
+                result = workflow_gate(SHARDS=value)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_missing_partition_and_incomplete_verdict_cannot_authorize(self):
+        for fields in ({"SHARD": "failure"}, {"VERDICT": "failure"}, {"COMPLETE": "false"}):
+            with self.subTest(fields=fields):
+                self.assertNotEqual(workflow_gate(**fields).returncode, 0)
+
+    def test_no_due_cases_require_literal_false_and_skipped_downstream_jobs(self):
+        fields = dict(BUILD="false", ARCHIVE="skipped", SHARDS="", SHARD="skipped", VERDICT="skipped",
+                      COMPLETE="", FAILURES="")
+        result = workflow_gate(**fields)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        fields["ARCHIVE"] = "failure"
+        self.assertNotEqual(workflow_gate(**fields).returncode, 0)
+
+    def test_all_adopted_cases_require_a_valid_empty_plan_and_no_downstream_results(self):
+        # Parse the JSON instead of comparing its raw spelling to "[]".
+        fields = dict(SHARDS="[ ]", SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="")
+        result = workflow_gate(**fields)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for unexpected in ({"SHARD": "success"}, {"VERDICT": "success"},
+                           {"COMPLETE": "true"}, {"FAILURES": "false"}):
+            with self.subTest(unexpected=unexpected):
+                self.assertNotEqual(workflow_gate(**{**fields, **unexpected}).returncode, 0)
+
+    def test_no_build_selection_rejects_unexpected_outputs(self):
+        fields = dict(BUILD="false", ARCHIVE="skipped", SHARDS="", SHARD="skipped", VERDICT="skipped",
+                      COMPLETE="", FAILURES="")
+        for unexpected in ({"SHARDS": "[]"}, {"COMPLETE": "true"}, {"FAILURES": "false"}):
+            with self.subTest(unexpected=unexpected):
+                self.assertNotEqual(workflow_gate(**{**fields, **unexpected}).returncode, 0)
+
+
+class MainPromotionGateTests(unittest.TestCase):
+    def test_successful_selected_rust_units_allow_promotion(self):
+        workflow = (ROOT / ".github/workflows/main-fast-lane.yml").read_text()
+        gate = workflow.split("\n  promotion_gate:\n", 1)[1]
+        self.assertIn("RUST_UNITS_REQUIRED: ${{ needs.scope.outputs.rust_units }}", gate)
+        result = main_promotion_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_selected_rust_units_must_succeed(self):
+        for result in ("skipped", "failure", "cancelled", "", None):
+            with self.subTest(result=result):
+                self.assertNotEqual(main_promotion_gate(RUST_UNITS_RESULT=result).returncode, 0)
+
+    def test_explicitly_unaffected_rust_units_may_be_skipped(self):
+        result = main_promotion_gate(RUST_UNITS_REQUIRED="false", RUST_UNITS_RESULT="skipped")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(main_promotion_gate(RUST_UNITS_REQUIRED="false", RUST_UNITS_RESULT="failure").returncode, 0)
+
+    def test_missing_or_unknown_rust_unit_scope_refuses_promotion(self):
+        for required in (None, "", "unknown", "TRUE"):
+            with self.subTest(required=required):
+                self.assertNotEqual(main_promotion_gate(RUST_UNITS_REQUIRED=required).returncode, 0)
+
+    def test_scope_and_preflight_must_succeed(self):
+        for stage in ("SCOPE_RESULT", "PREFLIGHT_RESULT"):
+            for result in ("skipped", "failure", "cancelled", "", None):
+                with self.subTest(stage=stage, result=result):
+                    self.assertNotEqual(main_promotion_gate(**{stage: result}).returncode, 0)
 
 
 class TestDiskTests(unittest.TestCase):

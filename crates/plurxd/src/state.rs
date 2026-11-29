@@ -858,6 +858,8 @@ pub struct AppState {
     pub(crate) clock_observer: crate::clock_offset::ClockObserver,
     pub(crate) copy_analysis: Arc<crate::copy_analysis::CopyAnalysisRegistry>,
     pub(crate) copy_observation_dir: Option<PathBuf>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) m7_experiment_dir: Option<PathBuf>,
     /// Bounded authenticated client for node-local activity snapshots.
     #[allow(dead_code)] // aggregation child #326 is the first consumer
     pub peer_activity: crate::http::internal_activity::PeerActivityClient,
@@ -1244,6 +1246,8 @@ impl AppState {
         } = config;
         let copy_observation_dir = (!data_dir.as_os_str().is_empty())
             .then(|| data_dir.join("copy-ranges").join("observations"));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let m7_experiment_dir = (!data_dir.as_os_str().is_empty()).then(|| data_dir.join("dv-m7"));
         let cluster = crate::cluster::Cluster::compose(cluster_parts, applied.applied_mark());
         let node_hostname = cluster.own_hostname();
         let clock_observer = crate::clock_offset::ClockObserver::new(cluster.operations().clock());
@@ -1465,6 +1469,8 @@ impl AppState {
             clock_observer,
             copy_analysis,
             copy_observation_dir,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            m7_experiment_dir,
             node_hostname,
             cluster,
             media_pool,
@@ -1911,10 +1917,8 @@ pub struct JobManager {
     pub(crate) title_viewer_wake: tokio::sync::Notify,
     /// Wake durable library consumers promptly after local admission.
     library_wake: tokio::sync::Notify,
-    /// Per-request completion signals for a `POST /scan` that waits
-    /// (`wait_ms`). Local only: a request finished by another node is found
-    /// by the waiter's own re-read of the durable record.
-    scan_waiters: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Local completion signals for HTTP requests waiting on a scan receipt.
+    scan_waiters: std::sync::Mutex<HashMap<String, library_work::ScanWaiters>>,
     library_readiness: crate::background_jobs::LibraryReadiness,
     /// Shared with TranscodeManager when attached; standalone managers have
     /// no other encoder pool. Foreground subtitles reserve one CPU thread.
@@ -9443,7 +9447,10 @@ impl JobManager {
                     self.settle_index_priority(&transcode, file_id);
                     continue;
                 };
-                if plurx_core::transcode::hevc_census::needs_census(&file, probe.as_deref()) {
+                if plurx_core::transcode::hevc_census::needs_conclusive_census(
+                    &file,
+                    probe.as_deref(),
+                ) {
                     let Some(held) =
                         admit_local_fragment_work(&transcode, &mut took_queued_turn).await
                     else {
@@ -9452,7 +9459,7 @@ impl JobManager {
                     let established = local_index_until_foreground(
                         &transcode,
                         &held,
-                        crate::hevc_census::ensure_index_census(self.store.as_ref(), &file),
+                        crate::hevc_census::ensure_local_index_census(self.store.as_ref(), &file),
                     )
                     .await;
                     match established {
@@ -10110,7 +10117,10 @@ impl JobManager {
                 let Ok(probe) = self.store.get_file_probe_json(file.id).await else {
                     continue;
                 };
-                if plurx_core::transcode::hevc_census::needs_census(&file, probe.as_deref()) {
+                if plurx_core::transcode::hevc_census::needs_conclusive_census(
+                    &file,
+                    probe.as_deref(),
+                ) {
                     match self
                         .request_file_analysis_for_identity(
                             file_id,

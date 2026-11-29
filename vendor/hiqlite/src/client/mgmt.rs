@@ -893,6 +893,8 @@ impl Client {
                 tracing::warn!("retained startup cleanup still owns accepted SQLite snapshot work");
             }
             state.raft_db.raft.shutdown().await?;
+            state.raft_db.storage_drain.request_retirement();
+            state.raft_db.storage_drain.wait().await;
             // Plurx patch 34: the SQL writer's shutdown removes the lock file,
             // so it runs whatever the WAL's shutdown returns (a WAL whose
             // writer died on an IO error fails here) and a clean stop is not
@@ -1175,6 +1177,8 @@ impl Client {
                 ));
             }
             state.raft_db.raft.shutdown().await?;
+            state.raft_db.storage_drain.request_retirement();
+            state.raft_db.storage_drain.wait().await;
             info!("Shutting down sqlite logs writer");
             // Plurx patch 34: the SQL writer's shutdown removes the lock file,
             // so it runs whatever the WAL's shutdown returns (a WAL whose
@@ -1367,6 +1371,8 @@ mod tests {
             observing_node_id: 2,
             observed_at_unix_ms: 17,
             owned_async_tasks: 0,
+            raft_connection_async_tasks: 0,
+            raft_connections: Vec::new(),
             observations: Vec::new(),
             local_request_started_at: None,
             local_receipt_at: None,

@@ -3819,6 +3819,14 @@ fn spawn_background_loops(
             background_shutdown.clone(),
         ),
     );
+    // Source counterpart: settle incarnations an earlier boot of this node
+    // owned, so their bindings and the grant's occupancy release.
+    tokio::spawn(
+        crate::http::shared_source_playback::superseded_reconcile_loop(
+            state.clone(),
+            background_shutdown.clone(),
+        ),
+    );
     tokio::spawn(crate::clock_offset::run(
         state.clone(),
         background_shutdown.clone(),
@@ -4003,13 +4011,10 @@ fn spawn_background_loops(
             .run(std::sync::Arc::new(state.cluster.jobs().clone())),
     );
 
-    // What the libraries' storage reads at. Deliberately after the listener
-    // would come up rather than inline with the encoder and tone-map probes:
-    // those measure local hardware in milliseconds, this one may be talking to
-    // a NAS that is asleep, on a link that is down, or behind a mount that
-    // will block for thirty seconds before admitting it. None of that should
-    // delay a server answering requests, and all of it is worth knowing.
-    tokio::spawn(crate::http::system::probe_storage(state.clone(), 0.0));
+    // Library storage is not measured at start. The measurement reads media
+    // from every root outside source arbitration, so a daemon that took it
+    // unasked competed with whatever a viewer started in the same seconds.
+    // An admin asks for it from System settings (`remeasure_storage`).
 
     // Scheduled jobs: library scans, metadata refreshes, probe retries, and
     // transcode-cache cleanup. Every interval defaults to off, so this loop

@@ -70,6 +70,10 @@ requested heads together as one `lane-batch/` pull request; a member's verdict
 then arrives as a `Main promotion gate (batch)` status that `scripts/land`
 verifies (REQUESTED-LANE.md, "Batches"). Nothing changes for a session.
 
+When `main` moves, review the merge result. Keep the reviewed green PR head
+and reuse passing tests when the code and test inputs they cover are unchanged.
+Rerun only the checks affected by integration changes.
+
 A merge goes through `scripts/land <pr> --head <sha>`, never the raw merge
 API. `<sha>` is the full 40-character head you reviewed. The script refuses a
 draft, a moved head, a head with no green `Main promotion gate`
@@ -205,14 +209,14 @@ of them at once. If the clone and `cargo` are on different machines — the usua
 shape for an agent here — use the source-only loop in
 [docs/ci/AGENT-COMPILE-LOOP.md](docs/ci/AGENT-COMPILE-LOOP.md) and
 [DEVELOPMENT_PIPELINE.md §4](docs/DEVELOPMENT_PIPELINE.md#4-compile-before-ci-send-source-to-the-compiler-never-credentials).
+Apply the test-reuse rule above when following either guide.
 
 - Archive committed source with `git archive`; transfer neither `.git` nor a
   repository credential to the toolchain host.
 - Keep its `target/` warm and run check, clippy `-D warnings`, rustfmt and the
   focused tests the change needs before pushing.
-- After porting the patch to the current intended base, archive that exact
-  branch and run the loop again; results against an older snapshot are not
-  evidence for a branch whose base moved.
+- If porting the patch changes code or inputs covered by a check, archive the
+  updated branch and run the affected checks. Reuse applicable passing results.
 - Verify `rustc --version` (pinned 1.97.1) rather than trusting the default
   `cargo`. Remove stale source extractions when disk gets tight.
 - **Never build uncapped on a Raft voter.** Use a learner or lab host; on a
@@ -283,9 +287,9 @@ the merge base's. The plan and the slice order are in
   and the affected compile checks before pushing.
 - When the effort is complete, freeze task merges, merge current `main` into
   the effort, and open `effort/<project>` into `main`.
-- Merge only after `Main promotion gate` passes on the current candidate and
-  the qualification receipt exists. If `main` or the effort moves, qualify the
-  new tree again.
+- Merge only after `Main promotion gate` passes on the reviewed PR head and
+  the qualification receipt exists. If `main` or the effort moves, review the
+  merge result and qualify only the code affected by the change.
 
 **The one bounded exception.** A multi-task project may branch each task from
 `main` and merge it there instead, when its implementation plan says so *and*

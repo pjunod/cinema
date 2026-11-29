@@ -1821,6 +1821,47 @@
     }
 
     #[tokio::test]
+    async fn writer_native_fel_split_master_uses_its_in_band_video_init() {
+        let dir = crate::test_tempdir().expect("split session directory");
+        let session = uuid::Uuid::new_v4().to_string();
+        let (fixture, ids) =
+            HlsDeliveryFixture::publish_writer_native_split_actor_managed(dir.path(), &session)
+                .await;
+        activate_fixture_route(&fixture, &session, "native-fel-split").await;
+
+        let init_bytes = tokio::fs::read(dir.path().join("init.mp4"))
+            .await
+            .expect("primary video init");
+        let mut reader = plurx_core::fmp4::FragmentReader::new();
+        reader.push(&init_bytes);
+        let Some(plurx_core::fmp4::Unit::Init(init)) = reader.next_unit().expect("video init")
+        else {
+            panic!("expected the projected video init");
+        };
+        assert!(!plurx_core::fmp4::hevc_parameter_sets_complete(&init).expect("sample entry"));
+        assert!(!dir.path().join("split-video.mp4").exists());
+
+        let master = master_playlist_response(
+            State(fixture.state.clone()),
+            AxPath(session.clone()),
+            Query(PlaylistQuery::default()),
+            HeaderMap::new(),
+        )
+        .await
+        .expect("serve the split master from the writer's attested in-band video facts");
+        assert_eq!(master.status(), StatusCode::OK);
+        let master = axum::body::to_bytes(master.into_body(), 16_384)
+            .await
+            .expect("split master body");
+        let master = std::str::from_utf8(&master).expect("UTF-8 split master");
+        assert!(master.contains("CODECS=\"hev1."), "{master}");
+        assert!(master.contains("SUPPLEMENTAL-CODECS=\"dvhe.08.06/db1p\""), "{master}");
+        assert!(master.contains("VIDEO-RANGE=PQ,AUDIO=\"audio\""), "{master}");
+        assert!(master.contains(&format!("video/{}/index.m3u8", ids.video)));
+        assert!(master.contains(&format!("audio/{}/index.m3u8", ids.audio)));
+    }
+
+    #[tokio::test]
     async fn rolling_status_authz_does_not_change_vod_status_publication() {
         let dir = crate::test_tempdir().expect("VOD status directory");
         let fixture = HlsDeliveryFixture::publish(dir.path(), "rolling-unused").await;
