@@ -266,14 +266,20 @@ RETIRED_ROOT_RECOVERY_STEP = (
 # Reviewed check job with three official-only Rust partitions.
 OFFICIAL_RUST_CHECK_SHA256 = 'fec3b7b6826a2eed20fe84a9571db3713b47c59fda7e77d00e203a4e9104e462'
 
+# This exact workflow swaps the independent rust_compile job to the pinned
+# Firecracker image. Its preflight and workspace test jobs are byte-identical
+# to the reviewed continuation workflow.
+FIRECRACKER_RUST_GATE_WORKFLOW_SHA256 = '2e26c8d0a20fa08ed306e4d9c37128d8c0ead22372c112e5f1138abaf5a92788'
+
 
 def continuation_preflight_recipe(raw):
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
     import hashlib
     from validation import source_gate_repair as continuation
-    receipts.require(hashlib.sha256(raw).hexdigest() == continuation.WORKFLOW_SHA256,
-                     'Unreviewed ordinary source-gate continuation workflow')
+    receipts.require(hashlib.sha256(raw).hexdigest() in (
+        continuation.WORKFLOW_SHA256, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256,
+    ), 'Unreviewed ordinary source-gate continuation workflow')
     original = retention.git_bytes(continuation.PREDECESSOR['head'], '.github/workflows/ci.yml')
     preflight = job_body(raw, 'preflight', 'rust_compile')
     previous = job_body(original, 'preflight', 'rust_compile')

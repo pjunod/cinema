@@ -88,6 +88,8 @@ class SelectedNodePreflightTests(unittest.TestCase):
         for bad in (moved, raw.replace(b'validation.native_python_execute node',
                                        b'validation.native_python_execute unsupported'),
                     raw.replace(b"&& needs.preflight.outputs.apple_native_retained != 'true'",
-                                b'&& false')):
+                                b'&& false'),
+                    raw.replace(b'\n  rust_compile:\n', b'\n  rust_compile:\n    # unreviewed compiler job\n', 1),
+                    raw + b'\n# unreviewed workflow change\n'):
             with self.subTest(bad=bad[-100:]), self.assertRaises(r.ReceiptError):
                 workspace.selected_preflight_projection(bad)
