@@ -635,7 +635,7 @@
         "anchor": "fn notify_scan_waiter(&self, request_id: &str) {",
         "scope": "item",
         "item": "impl JobManager > fn notify_scan_waiter",
-        "item_sha256": "62fd08d6825122bbd6703b4de52ebc227e43bf1b75b5411d16b7ae1db3633663"
+        "item_sha256": "196e91cdb433d173ec26d7ed3b7d277d3f5da5250faf5298174576471af3e4ca"
       },
       {
         "table": "same-file dependency of perform: env.rs fn is_targeted",

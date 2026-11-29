@@ -6595,7 +6595,11 @@ impl HiqliteAuthStore {
                 "DELETE FROM background_fragment_targets".to_owned(),
                 params!(),
             ),
-            ("DELETE FROM background_job_waiters".to_owned(), params!()),
+            // Keep row-delete hooks enabled for the library receipt watch.
+            (
+                "DELETE FROM background_job_waiters WHERE 1".to_owned(),
+                params!(),
+            ),
             (
                 "DELETE FROM background_job_reservations".to_owned(),
                 params!(),

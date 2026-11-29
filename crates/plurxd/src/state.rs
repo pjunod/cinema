@@ -1911,10 +1911,8 @@ pub struct JobManager {
     pub(crate) title_viewer_wake: tokio::sync::Notify,
     /// Wake durable library consumers promptly after local admission.
     library_wake: tokio::sync::Notify,
-    /// Per-request completion signals for a `POST /scan` that waits
-    /// (`wait_ms`). Local only: a request finished by another node is found
-    /// by the waiter's own re-read of the durable record.
-    scan_waiters: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Local completion signals for HTTP requests waiting on a scan receipt.
+    scan_waiters: std::sync::Mutex<HashMap<String, library_work::ScanWaiters>>,
     library_readiness: crate::background_jobs::LibraryReadiness,
     /// Shared with TranscodeManager when attached; standalone managers have
     /// no other encoder pool. Foreground subtitles reserve one CPU thread.

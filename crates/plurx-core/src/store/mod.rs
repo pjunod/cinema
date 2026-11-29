@@ -187,7 +187,7 @@ pub use applied_view::{
 pub use applied_view::{
     AppliedRoute, AppliedSettings, AppliedSnapshot, AppliedTable, AppliedView, AppliedViewMetrics,
     AppliedViewObservation, FactInstant, SettingsDigest, SettingsWriteFloor, StampCheck,
-    ViewFallback, ViewSource, ViewStamp, APPLIED_VIEW_TABLES,
+    ViewFallback, ViewSource, ViewStamp, APPLIED_VIEW_TABLES, LIBRARY_RECEIPT_WATCH_TABLE,
 };
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite;
