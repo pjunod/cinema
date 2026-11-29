@@ -159,6 +159,8 @@ pub(crate) async fn rehearse_start_window(
     let mut init_seen = false;
     let mut reached = None;
     let observed = async {
+        let expires = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+        tokio::pin!(expires);
         // Applies one step's events and says whether the window is reached.
         let mut apply = |events: Vec<CopyMuxEvent>| -> Result<bool, String> {
             for event in events {
@@ -187,8 +189,14 @@ pub(crate) async fn rehearse_start_window(
                     }
                 }
                 if reached.is_none()
-                    && start_window_state(origin, seconds, segments, false, requested_ms, forward_ms)
-                        == StartWindowState::Eligible
+                    && start_window_state(
+                        origin,
+                        seconds,
+                        segments,
+                        false,
+                        requested_ms,
+                        forward_ms,
+                    ) == StartWindowState::Eligible
                 {
                     reached = Some(Instant::now());
                 }
@@ -202,7 +210,7 @@ pub(crate) async fn rehearse_start_window(
                 .ok_or("copy_output_readers_missing")?;
             let event = tokio::select! {biased;
                 ()=stop.cancelled()=>return Err("copy_range_cancelled".to_owned()),
-                ()=tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))=>return Err("copy_range_start_deadline".to_owned()),
+                ()=&mut expires=>return Err("copy_range_start_deadline".to_owned()),
                 event=pipes.next()=>event.ok_or("copy_output_readers_lost")?,
             };
             let eof = pipes.all_eof();
@@ -214,7 +222,7 @@ pub(crate) async fn rehearse_start_window(
                 let step = mux.step(event, &step_stop, &pause);
                 tokio::pin!(step);
                 tokio::select! { biased;
-                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    () = &mut expires => {
                         step_stop.cancel();
                         let _ = step.await;
                         return Err("copy_range_start_deadline".to_owned());
@@ -239,7 +247,7 @@ pub(crate) async fn rehearse_start_window(
             .map_err(|_| "copy_reap_unavailable".to_owned())?;
         let status = tokio::select! {biased;
             ()=stop.cancelled()=>return Err("copy_range_cancelled".to_owned()),
-            ()=tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))=>return Err("copy_range_start_deadline".to_owned()),
+            ()=&mut expires=>return Err("copy_range_start_deadline".to_owned()),
             status=running.registration.wait_child_exit()=>status,
         };
         if !status.success() {
