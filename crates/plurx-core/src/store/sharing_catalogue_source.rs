@@ -184,8 +184,16 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
+        // Fixed-width keys keep BINARY keyset order exact for every sort:
+        // newest, latest year and sharpest first, then title, then id.
+        let height = "(SELECT max(f.height) FROM files f WHERE f.item_id=i.id AND f.height BETWEEN 1 AND 65535)";
         let sort_key = if r.parent_id.is_none() {
-            "i.sort_title"
+            match r.sort {
+                CatalogueSort::Title => "i.sort_title",
+                CatalogueSort::Added => "printf('%020d:%s',9223372036854775807-max(coalesce(i.added_at,0),0),i.sort_title)",
+                CatalogueSort::Year => "printf('%05d:%s',99999-min(max(coalesce(i.year,0),0),99999),i.sort_title)",
+                CatalogueSort::Resolution => "printf('%05d:%s',99999-coalesce((SELECT max(f.height) FROM files f WHERE f.item_id=i.id AND f.height BETWEEN 1 AND 65535),0),i.sort_title)",
+            }
         } else {
             "printf('%010d:%010d:%s',coalesce(i.season_number,2147483647),coalesce(i.episode_number,2147483647),i.sort_title)"
         };
@@ -204,7 +212,7 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
         } else {
             format!("({sort_key} COLLATE BINARY,i.id) > (json_extract($5,'$.sort_key') COLLATE BINARY,cast(json_extract($5,'$.item_id') AS INTEGER))")
         };
-        let sql=format!("WITH allowed AS (SELECT e.scope_generation,e.catalogue_generation,c.order_revision FROM sharing_exports e JOIN sharing_export_libraries x ON x.grant_id=e.id JOIN libraries l ON l.id=x.library_id JOIN sharing_catalogue_revisions c ON c.library_id=l.id WHERE e.token_hash=$1 AND e.id=$2 AND e.state='active' AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND importing=0) AND l.id=$3 AND l.kind IN ('movies','shows') AND (json_type($6,'$')='null' OR EXISTS(SELECT 1 FROM items p WHERE p.id=cast(json_extract($6,'$') AS INTEGER) AND p.library_id=l.id AND p.kind IN ('show','season')))), page AS (SELECT {RECORD} AS record FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND EXISTS(SELECT 1 FROM allowed) AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\' AND {seek} ORDER BY {sort_key} COLLATE BINARY,i.id LIMIT $7) SELECT json_object('scope_generation',a.scope_generation,'catalogue_generation',a.catalogue_generation,'library_revision',a.order_revision,'records',json(coalesce((SELECT json_group_array(json(record)) FROM page),'[]'))) AS payload FROM allowed a");
+        let sql=format!("WITH allowed AS (SELECT e.scope_generation,e.catalogue_generation,c.order_revision FROM sharing_exports e JOIN sharing_export_libraries x ON x.grant_id=e.id JOIN libraries l ON l.id=x.library_id JOIN sharing_catalogue_revisions c ON c.library_id=l.id WHERE e.token_hash=$1 AND e.id=$2 AND e.state='active' AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND importing=0) AND l.id=$3 AND l.kind IN ('movies','shows') AND (json_type($6,'$')='null' OR EXISTS(SELECT 1 FROM items p WHERE p.id=cast(json_extract($6,'$') AS INTEGER) AND p.library_id=l.id AND p.kind IN ('show','season')))), page AS (SELECT json_set({RECORD},'$.boundary_sort_key',{sort_key},'$.resolution',CASE WHEN i.kind IN ('movie','episode') THEN {height} ELSE NULL END) AS record FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND EXISTS(SELECT 1 FROM allowed) AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\' AND {seek} ORDER BY {sort_key} COLLATE BINARY,i.id LIMIT $7) SELECT json_object('scope_generation',a.scope_generation,'catalogue_generation',a.catalogue_generation,'library_revision',a.order_revision,'records',json(coalesce((SELECT json_group_array(json(record)) FROM page),'[]')),'total',CASE WHEN $8 THEN (SELECT count(*) FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\') ELSE NULL END) AS payload FROM allowed a");
         let rows = self
             .sharing_read(
                 &sql,
@@ -216,6 +224,7 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
                     json(&r.boundary)?.into(),
                     json(&r.parent_id)?.into(),
                     (r.limit as i64 + 1).into(),
+                    i64::from(r.count && r.boundary.is_none()).into(),
                 ],
             )
             .await?;
@@ -225,6 +234,7 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
             catalogue_generation: i64,
             library_revision: i64,
             records: Vec<SourceCatalogueRecord>,
+            total: Option<i64>,
         }
         let Some(row) = rows.first() else {
             return Ok(None);
@@ -234,6 +244,7 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
             || page.catalogue_generation <= 0
             || page.library_revision <= 0
             || page.records.len() > r.limit + 1
+            || page.total.is_some_and(|n| n < 0)
         {
             return Err(invalid());
         }
@@ -253,6 +264,7 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
                 library_revision: page.library_revision,
             },
             has_more,
+            total: page.total,
         }))
     }
     async fn source_catalogue_batch(
@@ -520,6 +532,8 @@ mod tests {
                         query: String::new(),
                         boundary: None,
                         limit: 60,
+                        sort: CatalogueSort::Title,
+                        count: false,
                     })
                     .await
                     .expect("page")
@@ -636,6 +650,8 @@ mod tests {
             query: String::new(),
             boundary,
             limit: 60,
+            sort: CatalogueSort::Title,
+            count: false,
         }
     }
     async fn install(s: &SqliteStore) {
@@ -730,6 +746,107 @@ mod tests {
                 "the synthetic scan must actually write during paging"
             );
         }
+    }
+    #[tokio::test]
+    async fn sharing_catalogue_source_browse_v2_orders_counts_and_reports_resolution() {
+        let s = SqliteStore::open_in_memory().expect("source fixture");
+        let (library, _, grant) = setup(&s).await;
+        install(&s).await;
+        // (title, year, added, best height)
+        let rows = [
+            ("Alpha", 2001, 30, 720),
+            ("Bravo", 2024, 10, 2160),
+            ("Charlie", 2015, 20, 1080),
+            ("Delta", 2015, 40, 0),
+        ];
+        let mut statements = Vec::new();
+        for (n, (title, year, added, height)) in rows.iter().enumerate() {
+            let id = 100 + n as i64;
+            statements.push(("INSERT INTO items(id,library_id,kind,title,sort_title,year,added_at) VALUES($1,$2,'movie',$3,$4,$5,$6)".into(),
+                vec![id.into(), library.into(), (*title).to_owned().into(), title.to_lowercase().into(), (*year as i64).into(), (*added as i64).into()]));
+            if *height > 0 {
+                statements.push(("INSERT INTO files(item_id,path,size,mtime,height) VALUES($1,$2,1,1,$3),($1,$4,1,1,480)".into(),
+                    vec![id.into(), format!("/m/{n}.mkv").into(), (*height as i64).into(), format!("/m/{n}-low.mkv").into()]));
+            }
+        }
+        s.sharing_txn(statements).await.expect("finite fixture");
+        let titles = |page: &SourceCataloguePage| {
+            page.records
+                .iter()
+                .map(|r| r.item.title.clone())
+                .collect::<Vec<_>>()
+        };
+        let page_for = |sort, count| {
+            let mut r = request(library, grant, None);
+            r.sort = sort;
+            r.count = count;
+            r
+        };
+        let title = s
+            .source_catalogue_page(page_for(CatalogueSort::Title, false))
+            .await
+            .expect("title")
+            .expect("authorized");
+        assert_eq!(titles(&title), ["Alpha", "Bravo", "Charlie", "Delta"]);
+        assert_eq!(title.total, None, "v1 pages are not counted");
+        let added = s
+            .source_catalogue_page(page_for(CatalogueSort::Added, true))
+            .await
+            .expect("added")
+            .expect("authorized");
+        assert_eq!(titles(&added), ["Delta", "Alpha", "Charlie", "Bravo"]);
+        assert_eq!(added.total, Some(4));
+        let year = s
+            .source_catalogue_page(page_for(CatalogueSort::Year, true))
+            .await
+            .expect("year")
+            .expect("authorized");
+        assert_eq!(
+            titles(&year),
+            ["Bravo", "Charlie", "Delta", "Alpha"],
+            "ties keep title order"
+        );
+        let res = s
+            .source_catalogue_page(page_for(CatalogueSort::Resolution, true))
+            .await
+            .expect("resolution")
+            .expect("authorized");
+        assert_eq!(titles(&res), ["Bravo", "Charlie", "Alpha", "Delta"]);
+        assert_eq!(
+            res.records.iter().map(|r| r.resolution).collect::<Vec<_>>(),
+            [Some(2160), Some(1080), Some(720), None]
+        );
+        // Keyset paging is exact on the alternate order.
+        let mut first = page_for(CatalogueSort::Year, true);
+        first.limit = 2;
+        let one = s
+            .source_catalogue_page(first.clone())
+            .await
+            .expect("page one")
+            .expect("authorized");
+        assert!(one.has_more);
+        let last = one.records.last().expect("boundary");
+        let mut second = first;
+        second.boundary = Some(CatalogueBoundary {
+            sort_key: last.boundary_sort_key.clone(),
+            item_id: last.item.item_id.clone(),
+        });
+        let two = s
+            .source_catalogue_page(second)
+            .await
+            .expect("page two")
+            .expect("authorized");
+        assert_eq!(titles(&two), ["Delta", "Alpha"]);
+        assert_eq!(two.total, None, "only the first page is counted");
+        // A search narrows the total too.
+        let mut search = page_for(CatalogueSort::Title, true);
+        search.query = "a".into();
+        let found = s
+            .source_catalogue_page(search)
+            .await
+            .expect("search")
+            .expect("authorized");
+        assert_eq!(found.total, Some(found.records.len() as i64));
     }
     #[tokio::test]
     async fn sharing_catalogue_source_keyset_survives_boundary_deletion_and_moves_with_exact_huge_ties(

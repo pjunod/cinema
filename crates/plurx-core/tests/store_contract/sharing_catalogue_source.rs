@@ -353,6 +353,8 @@ async fn sharing_catalogue_source_three_voters_refuse_removed_scope_and_preserve
         query: String::new(),
         boundary: None,
         limit: 60,
+        sort: CatalogueSort::Title,
+        count: false,
     };
     let page = store
         .source_catalogue_page(request.clone())
