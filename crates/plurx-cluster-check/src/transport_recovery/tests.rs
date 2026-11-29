@@ -1957,6 +1957,11 @@ fn a_sample_needs_one_agreed_leader() {
         None
     );
     assert_eq!(agreed_leader(&[(1, sample(None)), (2, sample(None))]), None);
+    // A stale id naming no sampled node is no leader to read roles against.
+    assert_eq!(
+        agreed_leader(&[(1, sample(Some(7))), (2, sample(Some(7)))]),
+        None
+    );
     let report = describe_resource_wait(&[], &[], true, &[resource_counts(1, 10, 10, 10)], None, 0);
     assert_eq!(report, "the nodes to agree on one database Raft leader");
 }

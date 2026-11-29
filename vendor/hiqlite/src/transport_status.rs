@@ -300,7 +300,9 @@ struct Inner {
     /// The node's one Raft client pool, shared by both groups' factories.
     /// Held weakly: the factories own it, so it and every connection parked
     /// in it are dropped when Raft stops, exactly as before it was shared.
-    idle_raft_connections: Mutex<std::sync::Weak<crate::network::raft_client::IdleConnections>>,
+    /// Normally one pool, which both factories take; every pool handed out
+    /// is kept so none is ever left out of the report.
+    idle_raft_connections: Mutex<Vec<std::sync::Weak<crate::network::raft_client::IdleConnections>>>,
     state: Mutex<State>,
 }
 
@@ -374,7 +376,7 @@ impl LocalSnapshotTransportStatus {
                 owned_async_tasks: AtomicU64::new(0),
                 raft_connection_async_tasks: AtomicU64::new(0),
                 raft_connections: Mutex::new(BTreeMap::new()),
-                idle_raft_connections: Mutex::new(std::sync::Weak::new()),
+                idle_raft_connections: Mutex::new(Vec::new()),
                 state: Mutex::new(State {
                     next_inbound_attempt: 0,
                     next_inbound_socket_epoch: 0,
@@ -516,16 +518,17 @@ impl LocalSnapshotTransportStatus {
     pub(crate) fn idle_raft_connections(
         &self,
     ) -> Arc<crate::network::raft_client::IdleConnections> {
-        let mut pool = self
+        let mut pools = self
             .inner
             .idle_raft_connections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(live) = pool.upgrade() {
+        pools.retain(|pool| pool.strong_count() > 0);
+        if let Some(live) = pools.iter().find_map(std::sync::Weak::upgrade) {
             return live;
         }
         let created = Arc::new(crate::network::raft_client::IdleConnections::default());
-        *pool = Arc::downgrade(&created);
+        pools.push(Arc::downgrade(&created));
         created
     }
 
@@ -533,14 +536,19 @@ impl LocalSnapshotTransportStatus {
     /// ones are parked in the pool.
     #[must_use]
     pub fn raft_connection_counts(&self) -> Vec<RaftConnectionCount> {
-        let parked = self
+        let mut parked = BTreeMap::<(&'static str, u64), u64>::new();
+        for pool in self
             .inner
             .idle_raft_connections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .upgrade()
-            .map(|pool| pool.live_by_target())
-            .unwrap_or_default();
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+        {
+            for (key, count) in pool.live_by_target() {
+                *parked.entry(key).or_insert(0) += count;
+            }
+        }
         self.inner
             .raft_connections
             .lock()
@@ -1715,6 +1723,18 @@ mod tests {
         let snapshot = status.snapshot();
         assert_eq!(snapshot.owned_async_tasks, 0);
         assert_eq!(snapshot.raft_connection_async_tasks, 0);
+    }
+
+    #[test]
+    fn both_raft_factories_share_the_status_pool_while_it_lives() {
+        let status = LocalSnapshotTransportStatus::new(1, BTreeSet::from([2]));
+        let sqlite = status.idle_raft_connections();
+        let cache = status.idle_raft_connections();
+        assert!(Arc::ptr_eq(&sqlite, &cache));
+        drop((sqlite, cache));
+        // Once every factory is gone the pool is gone; the next one is new.
+        let next = status.idle_raft_connections();
+        assert_eq!(Arc::strong_count(&next), 1);
     }
 
     #[test]

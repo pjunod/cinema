@@ -2693,11 +2693,14 @@ async fn request_resources_for_nodes(
     Ok(samples)
 }
 
-/// The leader every sampled node agrees on, if they all name the same one.
+/// The leader every sampled node agrees on, if they all name the same one
+/// and it is one of them.
 fn agreed_leader(samples: &[(u64, NodeResourceSample)]) -> Option<u64> {
     let mut leaders = samples.iter().map(|(_, sample)| sample.raft_leader);
     let first = leaders.next().flatten()?;
-    leaders.all(|leader| leader == Some(first)).then_some(first)
+    (leaders.all(|leader| leader == Some(first))
+        && samples.iter().any(|(node_id, _)| *node_id == first))
+    .then_some(first)
 }
 
 async fn wait_for_applied_index(
@@ -4185,6 +4188,12 @@ pub(super) async fn process_resources(
             }
             let after = ledger(&status.snapshot());
             if before != after {
+                continue;
+            }
+            // A socket closes before its ledger entry drops; until it does,
+            // the ledger can count more than the scan saw. Read again.
+            let stream_sockets: u64 = after.0.iter().map(|stream| stream.open).sum();
+            if stream_sockets > sockets || after.2 > after.1 {
                 continue;
             }
             let (raft_connections, owned_async_tasks, raft_stream_async_tasks) = after;
