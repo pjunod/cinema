@@ -119,7 +119,7 @@ above provides the reviewable observations without requiring those files.
 The candidate changes three files: the
 [player](../../crates/plurxd/src/web/index.html),
 [playback regression tests](../../tests/playback/web-control.test.js), and
-[corrective-history mappings](../../tests/client-fixes.toml).
+[corrective-history mappings](../../validation/client-fix-history.toml) (now `client-fix:` markers in the tests).
 
 The subscription retains its player, element, original presentation epoch,
 native request handle, and cancellation generation. Its transitions are:

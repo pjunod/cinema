@@ -2059,8 +2059,8 @@ class ClientFixMarkerCase(RepositoryFixture):
             load_client_fixes(self.root)
 
     def test_markdown_shows_the_form_without_being_a_marker(self):
-        (self.root / "docs/guide.md").write_text(f"    // {self.MARKER}\n    func testX()\n", encoding="utf-8")
-        subprocess.run(["git", "add", "docs/guide.md"], cwd=self.root, check=True)
+        (self.root / "guide.md").write_text(f"    // {self.MARKER}\n    func testX()\n", encoding="utf-8")
+        subprocess.run(["git", "add", "guide.md"], cwd=self.root, check=True)
         self.assertEqual(load_client_fixes(self.root).fixes, ())
 
 
