@@ -125,6 +125,7 @@ class Playback(LauncherCase):
                 values.append(current)
         return values
 
+    # client-fix: linux-player.cinema-route-keeps-decoder-claims source=clients/linux-player/plurx_player/playback.py anchor="def follow_audio_route(self):"
     def test_mpv_follows_the_receiver_without_claiming_passthrough(self):
         self.close_at(6)
         self.assertEqual(self.run_launcher(routes=support.FakeRoutes(RECEIVER)), 0)
@@ -153,6 +154,7 @@ class Playback(LauncherCase):
         self.assertFalse(any(c[:2] == ["set_property", "aid"] for c in commands[change + 1:]))
         self.assertEqual(sum(1 for c in commands if c[0] == "loadfile"), 1, "no reload for direct play")
 
+    # client-fix: linux-player.cinema-route-policy-retry source=clients/linux-player/plurx_player/playback.py anchor="def apply_audio_route(self, route):"
     def test_audio_policy_retries_after_ipc_failure(self):
         routes = support.FakeRoutes(RECEIVER)
         attempts = []
@@ -201,6 +203,7 @@ class Playback(LauncherCase):
         self.assertTrue(self.server.calls("DELETE", "/api/v1/hls/"))
         self.assertTrue(self.server.revoked)
 
+    # client-fix: linux-player.cinema-route-keeps-playing-track source=clients/linux-player/plurx_player/playback.py anchor="def follow_audio_route(self):"
     def test_hls_follows_output_without_reselecting_audio_or_recreating_session(self):
         routes = support.FakeRoutes(SPEAKERS)
         self.mpv.state.setdefault("props", {})["aid"] = 2
