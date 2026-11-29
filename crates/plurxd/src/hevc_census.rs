@@ -296,6 +296,7 @@ pub(crate) async fn ensure_source_census(
             file,
             // A viewer on the receiver waits on the copy this decides.
             plurx_core::process::ChildWork::realtime("HEVC Source census"),
+            None,
         )
         .await
         {
@@ -326,10 +327,34 @@ pub(crate) async fn ensure_source_census(
 /// A study under the shared source budget never exposes a raw descriptor to
 /// the child. The local lane uses the same held-descriptor policy as its
 /// fragment pass.
-async fn measure_for_index(file: &MediaFile) -> Result<Option<Census>, String> {
+///
+/// The shared-start qualifier measures through this too and records nothing:
+/// it grafts the answer onto its own copy of the probe.
+pub(crate) async fn measure_for_index(file: &MediaFile) -> Result<Option<Census>, String> {
     measure_held(
         file,
         plurx_core::process::ChildWork::background("HEVC index census"),
+        None,
+    )
+    .await
+}
+
+/// What a caller is shown of each sample the census read: where in the film
+/// it was taken and the keyframe copy itself.
+pub(crate) type SampleObserver<'a> = &'a mut (dyn FnMut(f64, &[u8]) + Send);
+
+/// [`measure_for_index`], showing `observer` every sample it read. The
+/// shared-start qualifier reports which parameter sets a title redefines
+/// from the same reads the verdict came from.
+#[cfg(unix)]
+pub(crate) async fn measure_for_index_observed(
+    file: &MediaFile,
+    observer: SampleObserver<'_>,
+) -> Result<Option<Census>, String> {
+    measure_held(
+        file,
+        plurx_core::process::ChildWork::background("HEVC index census"),
+        Some(observer),
     )
     .await
 }
@@ -339,6 +364,7 @@ async fn measure_for_index(file: &MediaFile) -> Result<Option<Census>, String> {
 async fn measure_held(
     file: &MediaFile,
     work: plurx_core::process::ChildWork,
+    mut observer: Option<SampleObserver<'_>>,
 ) -> Result<Option<Census>, String> {
     use plurx_core::process::bounded;
     let object = crate::fragment_index_cluster::inspect_source(file).await?;
@@ -382,6 +408,10 @@ async fn measure_held(
                 budget,
                 cancel.as_ref(),
                 work,
+                match observer.as_mut() {
+                    Some(observer) => Some(&mut **observer),
+                    None => None,
+                },
             )
             .await
             {
@@ -456,6 +486,7 @@ async fn sample_for_index(
     budget: Duration,
     cancel: Option<&tokio_util::sync::CancellationToken>,
     work: plurx_core::process::ChildWork,
+    observer: Option<SampleObserver<'_>>,
 ) -> Result<InBandParameterSets, String> {
     if input_url.is_none() {
         file.rewind().map_err(|error| error.to_string())?;
@@ -497,6 +528,9 @@ async fn sample_for_index(
     } else {
         pass.await
     }?;
+    if let Some(observer) = observer {
+        observer(at_seconds, &output.stdout);
+    }
     hevc_census::observe(&output.stdout)
 }
 

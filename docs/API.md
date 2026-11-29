@@ -3156,6 +3156,9 @@ The preparation status read requires an authenticated viewer; every other route 
 | GET | `/api/v1/analysis/summary` | Counters plus a queue-health verdict |
 | GET | `/api/v1/analysis/coverage` | This node's index coverage measurement: the one running (progress) and the last result |
 | POST | `/api/v1/analysis/coverage` | Starts a measurement in the background unless one is running. 202 either way; `started` says which |
+| GET | `/api/v1/analysis/shared-start` | This node's shared-start qualification: `state` (`idle` · `running` · `finished` · `yielded` · `stopped` · `failed`), progress, `next_file_id` where an unfinished run stopped, and the result `lines` after `?after=` (pass the previous answer's `next`). [PLAYBACK-TESTING.md](PLAYBACK-TESTING.md#shared-start-qualification--the-landing-gate-for-shared-playback) defines the lines |
+| POST | `/api/v1/analysis/shared-start` | Starts a qualification on this node: `{"library_id", "scope": "all"\|"hdr", "file_ids": [], "clients": [], "from_file_id"}`; a `library_id` or `file_ids` is required. 202 with the status; 409 while one runs. It creates no session and writes nothing to the store |
+| POST | `/api/v1/analysis/shared-start/stop` | Stops the running qualification; its children are joined before it reports `stopped` |
 | GET | `/api/v1/analysis/jobs` | Keyset history page with server-side filter and search |
 | GET | `/api/v1/analysis/jobs/{id}` | One job's exact durable state and attempt history |
 | DELETE | `/api/v1/analysis/jobs/{id}` | Cooperative cancellation |

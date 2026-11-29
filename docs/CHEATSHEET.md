@@ -106,6 +106,18 @@ result. Reporting exits 1 for failures and 2 when `--wait` expires with pending
 jobs. A rejected or unsuccessful retry exits nonzero; an uncertain network
 response requires checking the job status before trying again.
 
+Before a shared playback change lands, qualify the shared titles on the
+Source node, in a window where nobody is watching from it
+([PLAYBACK-TESTING.md](PLAYBACK-TESTING.md#shared-start-qualification--the-landing-gate-for-shared-playback)):
+
+```bash
+plurxd sharing qualify-start --token-file ~/.plurx-admin-token --library 3 --scope hdr --file 1421 > qualify.ndjson
+```
+
+One JSON line per title and client; exit 1 means at least one shared start
+would be refused, 3 that the run yielded to playback and must be continued
+with `--from-file`.
+
 ## 3. When something's off (quick triage)
 
 ```bash

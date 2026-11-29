@@ -5,6 +5,11 @@ use crate::fragment_index_cluster::HeldSource as _;
 #[path = "source_actor/growing.rs"]
 mod growing;
 #[cfg(unix)]
+#[path = "source_actor/start_rehearsal.rs"]
+mod start_rehearsal;
+#[cfg(unix)]
+pub(crate) use start_rehearsal::StartRehearsalVerdict;
+#[cfg(unix)]
 pub(crate) use growing::{
     SourceGrowingBacking, SourceGrowingPreparation, GROWING_LEASE_TIMEOUT_MS,
 };

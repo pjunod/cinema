@@ -6841,6 +6841,10 @@ fn session_store_error(operation: &'static str, error: plurx_core::error::StoreE
     ApiError::ServiceUnavailable(format!("{operation}: {error}"))
 }
 
+#[path = "source_start_rehearsal_plan.rs"]
+mod source_start_rehearsal_plan;
+pub(crate) use source_start_rehearsal_plan::plan_source_start_rehearsal;
+
 #[cfg(test)]
 mod processed_delivery_projection_tests;
 
@@ -7186,14 +7190,7 @@ pub(crate) async fn prepare_source_playback<
         sharing_catalogue_details::CatalogueRevisionKey,
         store::sharing_catalogue_details::SourceDetailsRead,
     };
-    let refused = |_stage: &str| {
-        tracing::warn!(target: "plurxd::http::hls", stage = _stage, "Source preparation refused");
-        ApiError::typed(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sharing_playback_authority_unavailable",
-            "Shared playback authority is unavailable",
-        )
-    };
+    let refused = source_preparation_refused;
     if !crate::sharing::enabled(state.store.as_ref()).await?
         || target.server_id.is_nil()
         || target.catalogue_epoch.is_nil()
@@ -7269,11 +7266,87 @@ pub(crate) async fn prepare_source_playback<
         .as_str()
         .parse::<i64>()
         .map_err(|_| refused("file_id"))?;
+    let SourcePlan {
+        file,
+        resolved,
+        decision,
+        processed_upgrade_ask,
+        processed_upgrade_requested,
+        processed_upgrade_offered,
+    } = plan_source_playback(state, &principal, file_id, &caps, body).await?;
+    let SourceDetailsRead::Authorized(current) = read_witness().await? else {
+        return Err(refused("final_witness"));
+    };
+    if !current.matches_source_file(
+        target.server_id,
+        target.catalogue_epoch,
+        &target.library_id,
+        &target.item_id,
+        &target.file_id,
+    ) || key.file_revision(&current)? != target.revision
+        || !crate::sharing::enabled(state.store.as_ref()).await?
+        || super::super::shared_library::authority(state, headers).await? != (hash.clone(), grant)
+    {
+        return Err(refused("final_tuple_revision_switch_grant"));
+    }
+    let source_fingerprint = source_playback_fingerprint(
+        &resolved.intent_fingerprint,
+        resolved.native_subtitles,
+        resolved.native_subtitle,
+    );
+    Ok(PreparedSourcePlayback {
+        source_fingerprint,
+        source_invocation_fingerprint: None,
+        source_presentation: None,
+        copy_head_caps: caps,
+        processed_upgrade_requested,
+        processed_upgrade_offered,
+        processed_upgrade_ask,
+        target,
+        principal,
+        file,
+        resolved,
+        decision,
+        relays_enhancement: false,
+    })
+}
+
+fn source_preparation_refused(stage: &str) -> ApiError {
+    tracing::warn!(target: "plurxd::http::hls", stage, "Source preparation refused");
+    ApiError::typed(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "sharing_playback_authority_unavailable",
+        "Shared playback authority is unavailable",
+    )
+}
+
+/// What the shared planning engine resolved for one Source file and client.
+struct SourcePlan {
+    file: MediaFile,
+    resolved: ResolvedPlan,
+    decision: super::super::stream::DecisionResponse,
+    processed_upgrade_ask: crate::transcode::ProcessedUpgradeAsk,
+    processed_upgrade_requested: bool,
+    processed_upgrade_offered: bool,
+}
+
+/// The planning half of [`prepare_source_playback`]: everything it decides
+/// from the catalogue row, the client's capabilities and the request body,
+/// after the grant produced the Source tuple and before the final witness.
+/// The shared-start qualifier plans through this same function, so a step
+/// added to shared planning is a step its dry run takes.
+async fn plan_source_playback(
+    state: &AppState,
+    principal: &plurx_core::playback_principal::PlaybackPrincipal,
+    file_id: i64,
+    caps: &plurx_core::playback::DeviceCaps,
+    body: CreateSession,
+) -> Result<SourcePlan, ApiError> {
     let snapshot = state
         .store
         .playback_planning_snapshot(file_id, &crate::transcode::QUALITY_PLANNING_KEYS)
         .await?
-        .ok_or_else(|| refused("planning_snapshot"))?;
+        .ok_or_else(|| source_preparation_refused("planning_snapshot"))?;
     let file = snapshot.file.clone();
     let q = super::super::stream::Caps {
         caps_v2: Some(caps.clone()),
@@ -7286,7 +7359,7 @@ pub(crate) async fn prepare_source_playback<
     let decision = super::super::stream::decision_for_source_file(state, file.clone(), q).await?;
     let node = super::super::stream::render_caps_from_snapshot(state, &snapshot);
     let review = review_client_plan(
-        &caps,
+        caps,
         body.overrides.as_ref(),
         &file,
         &node,
@@ -7297,7 +7370,7 @@ pub(crate) async fn prepare_source_playback<
     let hdr10_requested = review.hdr10;
     let processed_upgrade = body.processed_upgrade;
     let processed_query =
-        body.selection_catalog_request(&file, &caps, body.reviewed_copy_scope(Some(&review)));
+        body.selection_catalog_request(&file, caps, body.reviewed_copy_scope(Some(&review)));
     let mut resolved = resolve_plan_for_principal(
         FilePlanInputs {
             snapshot: Some(&snapshot),
@@ -7306,7 +7379,7 @@ pub(crate) async fn prepare_source_playback<
             source: Some(&file),
             network_prior: None,
         },
-        &principal,
+        principal,
         Some(review),
         body,
     )
@@ -7317,7 +7390,7 @@ pub(crate) async fn prepare_source_playback<
     let mut processed_upgrade_ask = crate::transcode::ProcessedUpgradeAsk::accepted(
         caps.clone(),
         ordinary_rendition_height(Some(&file), &resolved.request)
-            .ok_or_else(|| refused("processed_height"))?,
+            .ok_or_else(|| source_preparation_refused("processed_height"))?,
         ordinary_delivered_grade(Some(&file), &resolved.request),
         matches!(
             resolved.request.kind,
@@ -7381,9 +7454,9 @@ pub(crate) async fn prepare_source_playback<
     // decides the copy; the census is not part of the file revision.
     let probe_json = snapshot.probe_json.as_deref();
     if probe_json.is_some_and(|probe| probe.len() > 1024 * 1024) {
-        return Err(refused("stored_probe_bound"));
+        return Err(source_preparation_refused("stored_probe_bound"));
     }
-    validate_hevc_copy_transport_from_probe(&file, &caps, &resolved.request, probe_json)?;
+    validate_hevc_copy_transport_from_probe(&file, caps, &resolved.request, probe_json)?;
     if burn_would_discard_this_session_hdr(
         state,
         Some(&file),
@@ -7397,40 +7470,13 @@ pub(crate) async fn prepare_source_playback<
             serde_json::json!({"code":"hdr_subtitle_burn_refused","error":HDR_SUBTITLE_BURN_REFUSAL}),
         ));
     }
-    let SourceDetailsRead::Authorized(current) = read_witness().await? else {
-        return Err(refused("final_witness"));
-    };
-    if !current.matches_source_file(
-        target.server_id,
-        target.catalogue_epoch,
-        &target.library_id,
-        &target.item_id,
-        &target.file_id,
-    ) || key.file_revision(&current)? != target.revision
-        || !crate::sharing::enabled(state.store.as_ref()).await?
-        || super::super::shared_library::authority(state, headers).await? != (hash.clone(), grant)
-    {
-        return Err(refused("final_tuple_revision_switch_grant"));
-    }
-    let source_fingerprint = source_playback_fingerprint(
-        &resolved.intent_fingerprint,
-        resolved.native_subtitles,
-        resolved.native_subtitle,
-    );
-    Ok(PreparedSourcePlayback {
-        source_fingerprint,
-        source_invocation_fingerprint: None,
-        source_presentation: None,
-        copy_head_caps: caps,
-        processed_upgrade_requested: processed_upgrade == Some(true),
-        processed_upgrade_offered: processed_upgrade == Some(false) && destination.is_some(),
-        processed_upgrade_ask,
-        target,
-        principal,
+    Ok(SourcePlan {
         file,
         resolved,
         decision,
-        relays_enhancement: false,
+        processed_upgrade_ask,
+        processed_upgrade_requested: processed_upgrade == Some(true),
+        processed_upgrade_offered: processed_upgrade == Some(false) && destination.is_some(),
     })
 }
 

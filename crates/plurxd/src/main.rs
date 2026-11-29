@@ -54,6 +54,8 @@ mod fontenv;
 mod fragindex;
 mod fragment_index_cluster;
 mod hevc_census;
+#[cfg(unix)]
+mod hevc_parameter_set_survey;
 mod http;
 mod https;
 mod job_lease;
@@ -95,6 +97,7 @@ mod seam_hooks;
 mod serving_fence;
 mod settings_changes;
 mod shared_cache;
+mod shared_start_cli;
 mod sharing;
 mod sharing_client;
 mod sharing_connection_custody;
@@ -563,6 +566,30 @@ enum SharingCommand {
         #[arg(long)]
         key_directory: PathBuf,
     },
+    /// Dry-run the shared start of a library's titles on a running Source
+    /// node; prints one JSON line per title and client.
+    QualifyStart {
+        #[arg(long, default_value = "http://127.0.0.1:32400")]
+        server: String,
+        /// Owner-only file containing the admin bearer token.
+        #[arg(long, env = "PLURX_ADMIN_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+        /// Qualify every file of this library, narrowed by --scope.
+        #[arg(long)]
+        library: Option<i64>,
+        /// `hdr` keeps only files scanned as HDR or Dolby Vision.
+        #[arg(long, default_value = "all", value_parser = ["all", "hdr"])]
+        scope: String,
+        /// A file to qualify whatever the library and scope say. Repeatable.
+        #[arg(long = "file")]
+        files: Vec<i64>,
+        /// A client to ask as (default: all). Repeatable.
+        #[arg(long = "client")]
+        clients: Vec<String>,
+        /// Skip files with a smaller id: where an unfinished run resumes.
+        #[arg(long)]
+        from_file: Option<i64>,
+    },
 }
 
 #[cfg(windows)]
@@ -769,6 +796,29 @@ async fn dispatch(
         } => {
             println!("{{\"schema_version\":1,\"managed_host_egress_guard\":true}}");
             Ok(())
+        }
+        Command::Sharing {
+            command:
+                SharingCommand::QualifyStart {
+                    server,
+                    token_file,
+                    library,
+                    scope,
+                    files,
+                    clients,
+                    from_file,
+                },
+        } => {
+            shared_start_cli::qualify_start(shared_start_cli::QualifyStart {
+                server,
+                token_file,
+                library,
+                scope,
+                files,
+                clients,
+                from_file,
+            })
+            .await
         }
         Command::Sharing {
             command: SharingCommand::InitTls { key_directory },
