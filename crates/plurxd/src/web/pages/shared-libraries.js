@@ -143,7 +143,7 @@ async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
       const libHref=sharedCatalogueHref(ref,"library"),crumbs=[{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{href:libHref,label:libraryName}];
       if(parsed.kind==="item") await sharedCatalogueItemPage(parsed,ref,base,capture,paint,{source,crumbs,admin});
       else{
-        const head=pageHead(crumbs.slice(0,2).concat([{label:libraryName}]),"").replace('<div class="pagehead">','<div class="pagehead">')+`<h2 class="phtitle">${esc(libraryName)}${sharedCatalogueSourcePill(source)}</h2>`;
+        const head=pageHead([...crumbs.slice(0,2),{href:"",label:libraryName}],"")+`<h2 class="phtitle">${esc(libraryName)}${sharedCatalogueSourcePill(source)}</h2>`;
         paint(`${head}<div id="shared-libbar">${sharedCatalogueLibbarHtml(parsed,["title"],watchable)}</div><div id="libbody"><div id="shared-items" class="grid shared-grid"></div></div>`);
         sharedCatalogueWireLibbar(parsed,ref,capture);
         await sharedCatalogueLoadPage(`${base}/libraries/${ref.library_id}/items`,ref,capture,"shared-items",{q:parsed.q,sort:parsed.sort,show:watchable?parsed.show:"all"},page=>{
