@@ -149,21 +149,22 @@ mod tests {
     const SPEECH: &str = "subtitles.translation.config.v1";
 
     fn put(conn: &rusqlite::Connection, key: &str, value: &str) {
-        conn.execute("INSERT INTO settings(key,value,updated_at) VALUES(?1,?2,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value]).unwrap();
+        conn.execute("INSERT INTO settings(key,value,updated_at) VALUES(?1,?2,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value]).expect("write fixture setting");
     }
     fn value(conn: &rusqlite::Connection, key: &str) -> String {
         conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
             r.get(0)
         })
-        .unwrap()
+        .expect("read fixture setting")
     }
     fn policy(conn: &rusqlite::Connection) -> Value {
-        serde_json::from_str(&value(conn, SETTINGS_KEY)).unwrap()
+        serde_json::from_str(&value(conn, SETTINGS_KEY)).expect("decode stored AI subtitle policy")
     }
 
     #[test]
     fn first_ai_authority_switch_folds_legacy_settings_and_accepts_rolling_edits() {
-        let conn = SqliteStore::open_migrated_through(144).unwrap();
+        let conn = SqliteStore::open_migrated_through(144)
+            .expect("open SQLite at the last legacy policy migration");
         put(&conn, SPEECH, r#"{"version":1,"enabled":true}"#);
         conn.execute_batch(r#"INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1);
  INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','["/media"]');
@@ -175,21 +176,22 @@ mod tests {
  VALUES('d','op',1,1,'viewer',1,0,1,0,60000,0,0);
  INSERT INTO background_jobs(id,kind,payload_version,payload_json,dedupe_key,priority,state,not_before_ms,created_at_ms,updated_at_ms)
  VALUES('prep','subtitle_translation_prepare',1,'{"kind":"subtitle_translation_prepare","operation_id":"op","operation_epoch":1,"file_id":1,"target_node_id":"node"}','prep',0,'queued',0,0,0);
- INSERT INTO dispatch_turn_attempt(singleton,owner,work,keys_json,now_ms,queued_ms,allowed) VALUES(1,'job','prep','[]',10,0,0);"#).unwrap();
+ INSERT INTO dispatch_turn_attempt(singleton,owner,work,keys_json,now_ms,queued_ms,allowed) VALUES(1,'job','prep','[]',10,0,0);"#).expect("seed legacy subtitle demand and its queued job");
         let held = || {
             conn.query_row(
                 "SELECT count(*) FROM dispatch_turn_translation_viewer WHERE job_id='prep'",
                 [],
                 |r| r.get::<_, i64>(0),
             )
-            .unwrap()
+            .expect("count admitted viewer jobs")
         };
         assert_eq!(
             held(),
             1,
             "the published policy recognizes this active demand"
         );
-        SqliteStore::apply_next_migration_for_test(&conn).unwrap();
+        SqliteStore::apply_next_migration_for_test(&conn)
+            .expect("apply the first unified subtitle policy migration");
         assert_eq!(
             held(),
             1,
@@ -232,12 +234,14 @@ mod tests {
     fn forward_ai_authority_repair_preserves_an_existing_operator_choice() {
         // Reproduce a database that had the old v145..149 objects, before the
         // compatibility bridge existed. The repair only needs its settings KV.
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at INTEGER NOT NULL) STRICT; PRAGMA user_version=149").unwrap();
+        let conn =
+            rusqlite::Connection::open_in_memory().expect("open in-memory settings database");
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at INTEGER NOT NULL) STRICT; PRAGMA user_version=149").expect("create the legacy settings table");
         put(&conn, SPEECH, r#"{"version":1,"enabled":true}"#);
         let explicit = json!({"version":1,"who":"admins","quality":"fast","from_audio":false,"download_match":false,"ahead_of_time":false,"translate_text":false});
         put(&conn, SETTINGS_KEY, &explicit.to_string());
-        SqliteStore::apply_next_migration_for_test(&conn).unwrap();
+        SqliteStore::apply_next_migration_for_test(&conn)
+            .expect("apply the forward subtitle policy repair");
         assert_eq!(policy(&conn), explicit);
         put(
             &conn,
@@ -247,7 +251,7 @@ mod tests {
         assert_eq!(policy(&conn)["translate_text"], true);
         assert_eq!(policy(&conn)["from_audio"], false);
         assert_eq!(value(&conn, SETTINGS_GENERATION_KEY), "1");
-        install_sqlite(&conn).unwrap();
+        install_sqlite(&conn).expect("reinstall subtitle policy compatibility SQL");
         assert_eq!(value(&conn, SETTINGS_GENERATION_KEY), "1");
     }
 
@@ -255,7 +259,8 @@ mod tests {
     #[test]
     fn rolling_ai_settings_use_replayable_sql() {
         for sql in install_statements() {
-            crate::store::hiqlite::validate_sql(&sql).unwrap();
+            crate::store::hiqlite::validate_sql(&sql)
+                .expect("compatibility SQL must be replayable in Hiqlite");
         }
     }
 }

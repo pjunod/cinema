@@ -3640,7 +3640,12 @@ async fn revoked_audio_finishes_free_slots_and_resume_within_the_global_bound() 
             .await
             .expect("viewer finish");
         assert_eq!(receipt["outcome"], "accepted", "{receipt}");
-        original.push(receipt["operation_id"].as_str().unwrap().to_owned());
+        original.push(
+            receipt["operation_id"]
+                .as_str()
+                .expect("accepted finish includes an operation ID")
+                .to_owned(),
+        );
     }
     let full = store
         .mutate_subtitle_translation(finish_request(1, 16))

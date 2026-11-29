@@ -235,7 +235,7 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO users(id,username,password_hash,is_admin) VALUES(2,'viewer','hash',0);
              UPDATE settings SET value=json_set(value,'$.who','everyone') WHERE key='subtitles.ai.v1';",
-        ).unwrap();
+        ).expect("allow the non-admin viewer to request AI subtitles");
         let mut jobs = Vec::new();
         for index in 1..=4 {
             let id = uuid::Uuid::new_v4().to_string();
@@ -244,7 +244,8 @@ mod tests {
             payload["admin_user_id"] = json!(2);
             let input = EnqueueJob {
                 id: id.clone(),
-                payload: serde_json::from_value(payload).unwrap(),
+                payload: serde_json::from_value(payload)
+                    .expect("decode the text translation job payload"),
                 dedupe_key: format!("text-finish-slot-{index}"),
                 priority: 1,
                 not_before_ms: 1_200,
@@ -260,12 +261,15 @@ mod tests {
                     retain_identity: false,
                 },
             };
-            store.enqueue_job(input).await.unwrap();
+            store
+                .enqueue_job(input)
+                .await
+                .expect("enqueue the viewer text translation job");
             if index < 4 {
                 assert_eq!(conn.execute(
                     "UPDATE background_job_waiters SET consumer_kind='subtitle_text_finish' WHERE job_id=?1",
                     [&id],
-                ).unwrap(), 1);
+                ).expect("mark the waiter as detached text finish work"), 1);
             }
             jobs.push(id);
         }
@@ -288,7 +292,7 @@ mod tests {
             "UPDATE background_job_waiters SET state='cancelled' WHERE job_id=?1",
             [&jobs[3]],
         )
-        .unwrap();
+        .expect("cancel the interactive text translation waiter");
         assert!(check(0) && check(1));
         assert!(!check(2));
     }
