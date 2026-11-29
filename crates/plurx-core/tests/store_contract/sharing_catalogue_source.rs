@@ -353,6 +353,8 @@ async fn sharing_catalogue_source_three_voters_refuse_removed_scope_and_preserve
         query: String::new(),
         boundary: None,
         limit: 60,
+        sort: CatalogueSort::Title,
+        count: false,
     };
     let page = store
         .source_catalogue_page(request.clone())
@@ -686,11 +688,13 @@ async fn sharing_catalogue_file_witness_three_voters_binds_current_file_and_refu
     scope.files[0].file_id = tuples[0].2.clone();
     client
         .execute(
-            "UPDATE files SET probe_json='{\"benign\":true}'",
+            // Chapters are the probe fact the receiver reads, so this is a
+            // real new revision; a measurement graft would not be one.
+            "UPDATE files SET probe_json='{\"chapters\":[{\"start_time\":\"0\"}]}'",
             hiqlite::params!(),
         )
         .await
-        .expect("benign revision");
+        .expect("chapters revision");
     assert!(store
         .source_scope_authorized(&"b".repeat(64), grant, &scope)
         .await

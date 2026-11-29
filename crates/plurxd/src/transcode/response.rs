@@ -2,7 +2,7 @@ use super::*;
 
 /// A segment, open and ready to stream.
 pub struct SegmentFile {
-    pub file: tokio::fs::File,
+    pub(crate) file: crate::vodserve::ReadyFile,
     pub len: u64,
     pub(crate) delivery: SegmentDelivery,
 }
@@ -831,6 +831,30 @@ pub struct HlsContext {
     pub frame_rate: Option<f64>,
 }
 
+impl HlsContext {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        self.codecs
+            .capacity()
+            .checked_add(
+                self.supplemental_codecs
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )?
+            .checked_add(
+                self.codec_facts
+                    .as_ref()
+                    .map_or(Some(0), FrozenHlsCodecFacts::requested_heap_bytes)?,
+            )
+    }
+}
+
 /// The frozen component facts of a session's output, separate from the
 /// legacy diagnostic string. They are part of the producer identity and carry
 /// the retained-output bandwidth. Missing audio is not evidence of a
@@ -841,6 +865,31 @@ pub(crate) struct FrozenHlsCodecFacts {
     audio: CodecAudioFact,
     #[serde(skip_serializing_if = "Option::is_none")]
     retained_output: Option<RetainedOutputFacts>,
+}
+
+impl FrozenHlsCodecFacts {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        self.video
+            .as_ref()
+            .map_or(0, |(codec, _)| codec.capacity())
+            .checked_add(match &self.audio {
+                CodecAudioFact::ResolvedOutput(codec) => codec.capacity(),
+                _ => 0,
+            })?
+            .checked_add(self.retained_output.as_ref().map_or(Some(0), |output| {
+                output
+                    .artifact_id
+                    .capacity()
+                    .checked_add(output.output_identity.capacity())
+            })?)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1073,9 +1122,40 @@ pub(crate) fn prepared_frame_rate_bound(timescale: u32, interval_ticks: u64) -> 
     (reparsed.is_finite() && f64::from(reparsed) >= required).then_some(rate)
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn prepared_encoded_frame_rate_bound(
+    encoding_grid: plurx_core::transcode::VodFrameGrid,
+    verified_grid: Option<plurx_core::transcode::VodFrameGrid>,
+    timescale: u32,
+) -> Option<f64> {
+    let grid =
+        verified_grid.filter(|grid| *grid == encoding_grid && grid.numerator == timescale)?;
+    prepared_frame_rate_bound(grid.numerator, u64::from(grid.denominator))
+}
+
 #[cfg(test)]
 mod prepared_timing_tests {
-    use super::prepared_frame_rate_bound;
+    use super::{prepared_encoded_frame_rate_bound, prepared_frame_rate_bound};
+    use plurx_core::transcode::VodFrameGrid;
+
+    #[test]
+    fn only_the_verified_encoded_grid_supplies_a_prepared_frame_rate() {
+        let grid = VodFrameGrid::new(24_000, 1_001).expect("valid output grid");
+        let other = VodFrameGrid::new(24, 1).expect("valid alternate grid");
+        assert_eq!(prepared_encoded_frame_rate_bound(grid, None, 24_000), None);
+        assert_eq!(
+            prepared_encoded_frame_rate_bound(grid, Some(other), 24_000),
+            None
+        );
+        assert_eq!(
+            prepared_encoded_frame_rate_bound(grid, Some(grid), 1_000),
+            None
+        );
+        assert_eq!(
+            prepared_encoded_frame_rate_bound(grid, Some(grid), 24_000),
+            prepared_frame_rate_bound(24_000, 1001)
+        );
+    }
 
     #[test]
     fn playlist_float_roundtrip_never_widens_the_verified_interval() {

@@ -166,6 +166,14 @@ pub fn no_source_tuner_spawn<T>(schemes: &'static [&'static str], spawn: impl Fn
     )
 }
 
+/// Keep the same pinned command manifest in scope through an awaited graph launch.
+pub async fn with_async_descriptors<T>(
+    manifest: Arc<DescriptorManifest>,
+    launch: impl Future<Output = T>,
+) -> T {
+    MANIFEST.scope(manifest, launch).await
+}
+
 /// Called by the single descriptor builder around only its final launcher.
 /// Detached tasks inherit neither declaration nor manifest.
 pub fn with_descriptors<T>(manifest: Arc<DescriptorManifest>, spawn: impl FnOnce() -> T) -> T {
@@ -206,6 +214,18 @@ pub fn prepare_stdio_std(
     let manifest = Arc::new(DescriptorManifest::new(Vec::new(), facts, None)?);
     manifest.bind(command)?;
     Ok(manifest)
+}
+
+/// The empty, still unbound manifest for the bounded launcher's own captured
+/// stdio (null stdin, piped stdout and stderr). That launcher rewrites the
+/// environment before it spawns, so it binds this itself afterwards; a
+/// manifest bound earlier by `prepare_stdio` would no longer match.
+pub fn captured_stdio_manifest() -> io::Result<Arc<DescriptorManifest>> {
+    Ok(Arc::new(DescriptorManifest::new(
+        Vec::new(),
+        StdioFacts::CAPTURED,
+        None,
+    )?))
 }
 
 pub(super) fn before_spawn(command: &mut std::process::Command, purpose: &'static str) {

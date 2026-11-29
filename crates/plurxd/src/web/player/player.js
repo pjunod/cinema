@@ -1269,7 +1269,6 @@ function scheduleHlsNetworkRetry(video,player,detail){
   return true;
 }
 function attachHls(video, playlistUrl, startAt){
-  if(PLAYER) PLAYER.selectedAudioRendition=null;
   const attachedPlayer=PLAYER;
   const attachment=beginHlsAttachment(video,attachedPlayer);
   if(!preferNativeHls(video) && window.Hls && Hls.isSupported()){

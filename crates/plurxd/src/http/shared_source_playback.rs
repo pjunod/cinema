@@ -24,6 +24,10 @@ use ingress::{
 #[path = "shared_source_direct.rs"]
 pub(crate) mod direct;
 
+#[path = "shared_source_superseded.rs"]
+mod superseded;
+pub(crate) use superseded::reconcile_loop as superseded_reconcile_loop;
+
 struct SourceStartInput {
     reference: SourcePlaybackTarget,
     session: CreateSession,
@@ -35,6 +39,7 @@ struct SourceStartInput {
 #[derive(Default)]
 pub(crate) struct SourceStartRegistry {
     forwarding: forwarding::ForwardingRegistry,
+    superseded_drains: Mutex<BTreeMap<Uuid, tokio::task::JoinHandle<()>>>,
     entries: std::sync::Mutex<Vec<std::sync::Arc<SourceStartEntry>>>,
     settled: std::sync::Mutex<std::collections::VecDeque<std::sync::Arc<SourceStartEntry>>>,
     #[cfg(test)]
@@ -54,6 +59,8 @@ struct SourceStartEntry {
     registration_gate: std::sync::Arc<ingress::RegistrationGate>,
     changed: tokio::sync::Notify,
     result: std::sync::Mutex<Option<Result<SourceStartOwned, SourceStartFailure>>>,
+    // HTTP terminal observation only. Never native/application close authority.
+    direct_terminal: std::sync::Mutex<Option<SourceDirectTerminal>>,
     task: SourceStartTask,
 }
 // These are retained observations of this exact task, not wire authority or a
@@ -414,6 +421,7 @@ impl SourceStartRegistry {
             registration_gate: Default::default(),
             changed: tokio::sync::Notify::new(),
             result: std::sync::Mutex::new(None),
+            direct_terminal: Default::default(),
             task: SourceStartTask::default(),
         });
         entry.remember_authenticated_hash(authenticated_hash)?;
@@ -464,45 +472,126 @@ impl SourceEndOwner {
         }
     }
 }
+#[derive(Clone, Copy)]
+struct SourceDirectTerminal {
+    incarnation_id: Uuid,
+}
+
+impl SourceStartRegistry {
+    /// At most eight working entries plus 64 cached terminal receipts. Take
+    /// only bounded handles under maps, then destroy rich aliases outside them.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_direct_applications(&self) {
+        let entries: [Option<std::sync::Arc<SourceStartEntry>>; 72] = {
+            let active = self.entries.lock().expect("Source HTTP starts");
+            let settled = self.settled.lock().expect("Source settled HTTP receipts");
+            let mut entries = std::array::from_fn(|_| None);
+            for (slot, entry) in entries.iter_mut().zip(active.iter().chain(settled.iter())) {
+                *slot = Some(std::sync::Arc::clone(entry));
+            }
+            entries
+        };
+        for entry in entries.into_iter().flatten() {
+            entry.compact_direct_application();
+        }
+    }
+}
+impl SourceStartEntry {
+    fn direct_terminal(&self) -> Option<SourceDirectTerminal> {
+        *self
+            .direct_terminal
+            .lock()
+            .expect("Source direct terminal observation")
+    }
+    fn compact_direct_application(&self) {
+        let retired = {
+            let mut result = self.result.lock().expect("Source HTTP outcome");
+            let Some(Ok(owned)) = result.as_ref() else {
+                return;
+            };
+            if !owned.actor.is_direct() || owned.actor.settlement_status() != Some(Ok(())) {
+                return;
+            }
+            // This records the original actor's known HTTP/native/SQL outcome,
+            // solely to replay terminal responses after dropping our alias.
+            *self
+                .direct_terminal
+                .lock()
+                .expect("Source direct terminal observation") = Some(SourceDirectTerminal {
+                incarnation_id: owned.assignment.binding().incarnation_id(),
+            });
+            result.replace(Err(SourceStartFailure::Unavailable))
+        };
+        drop(retired);
+        self.changed.notify_waiters();
+    }
+    fn terminal_end_receipt(&self, terminal: SourceDirectTerminal) -> SourceEndReceipt {
+        let published = self.published.lock().expect("actual Source publication");
+        SourceEndReceipt {
+            reference: self.identity.reference.clone(),
+            request_id: self.identity.request_id,
+            incarnation_id: terminal.incarnation_id,
+            session_id: published.as_ref().map(|p| p.session_id),
+            control_epoch: published.as_ref().map(|p| p.control_epoch),
+            state: "settled",
+            confirmation_id: Uuid::new_v4(),
+            settled: true,
+        }
+    }
+}
+fn terminal_status_facts(entry: &SourceStartEntry, incarnation_id: Uuid, settled: bool) -> Value {
+    let published = entry
+        .published
+        .lock()
+        .expect("actual Source publication")
+        .clone();
+    let mut facts = serde_json::json!({"reference":entry.identity.reference,"request_id":entry.identity.request_id,"incarnation_id":incarnation_id,"state":if settled {"settled"} else {"unresolved"}});
+    if let Some(published) = published {
+        facts["session_id"] = serde_json::json!(published.session_id);
+        facts["control_epoch"] = serde_json::json!(published.control_epoch);
+    }
+    facts
+}
+
 impl SourceStartEntry {
     fn actual_settled(&self) -> bool {
-        self.result
-            .lock()
-            .expect("Source HTTP outcome")
-            .as_ref()
-            .is_some_and(|result| {
-                result
-                    .as_ref()
-                    .is_ok_and(|owned| owned.actor.settlement_status() == Some(Ok(())))
-            })
+        let result = self.result.lock().expect("Source HTTP outcome");
+        if self.direct_terminal().is_some() {
+            return true;
+        }
+        result.as_ref().is_some_and(|result| {
+            result
+                .as_ref()
+                .is_ok_and(|owned| owned.actor.settlement_status() == Some(Ok(())))
+        })
     }
     /// A joined error may still own an ambiguous durable/physical obligation.
     /// Only an exact cleanup receipt allows that acquired obligation to leave
     /// admission capacity. Failure before any claim owns no durable work here.
     fn actual_finished(&self) -> bool {
-        self.result
-            .lock()
-            .expect("Source HTTP outcome")
-            .as_ref()
-            .is_some_and(|result| match result {
-                Ok(owned) => owned.actor.settlement_status() == Some(Ok(())),
-                Err(_) => {
-                    self.task
-                        .cleanup_confirmation
-                        .lock()
-                        .expect("Source cleanup confirmation")
-                        .is_some()
-                        || (matches!(
-                            *self.task.joined.lock().expect("Source joined task"),
-                            Some(SourceStartTaskJoined::Returned)
-                        ) && matches!(
-                            *self.task.stage.lock().expect("Source start stage"),
-                            SourceStartTaskStage::Registered
-                                | SourceStartTaskStage::ReadingIntent { .. }
-                                | SourceStartTaskStage::IntentReady { .. }
-                        ))
-                }
-            })
+        let result = self.result.lock().expect("Source HTTP outcome");
+        if self.direct_terminal().is_some() {
+            return true;
+        }
+        result.as_ref().is_some_and(|result| match result {
+            Ok(owned) => owned.actor.settlement_status() == Some(Ok(())),
+            Err(_) => {
+                self.task
+                    .cleanup_confirmation
+                    .lock()
+                    .expect("Source cleanup confirmation")
+                    .is_some()
+                    || (matches!(
+                        *self.task.joined.lock().expect("Source joined task"),
+                        Some(SourceStartTaskJoined::Returned)
+                    ) && matches!(
+                        *self.task.stage.lock().expect("Source start stage"),
+                        SourceStartTaskStage::Registered
+                            | SourceStartTaskStage::ReadingIntent { .. }
+                            | SourceStartTaskStage::IntentReady { .. }
+                    ))
+            }
+        })
     }
     async fn release_uninvoked(
         &self,
@@ -528,7 +617,10 @@ impl SourceStartEntry {
                 .cleanup_confirmation
                 .lock()
                 .expect("Source cleanup confirmation");
-            confirmation.get_or_insert_with(Uuid::new_v4);
+            confirmation.get_or_insert_with(|| match &cleanup {
+                SourceUninvokedCleanup::G1(assignment) => superseded::confirmation(assignment),
+                _ => Uuid::new_v4(),
+            });
         }
         Ok((
             cleanup.incarnation(),
@@ -649,6 +741,9 @@ impl SourceStartEntry {
                 let owned = match entry.wait(deadline).await {
                     Ok(owned) => owned,
                     Err(_) => {
+                        if let Some(terminal) = entry.direct_terminal() {
+                            return Ok(entry.terminal_end_receipt(terminal));
+                        }
                         if let Some(assignment) = ingress::actual_assignment(&entry) {
                             ingress::retire_custody(&state, &assignment, deadline)
                                 .await
@@ -682,9 +777,8 @@ impl SourceStartEntry {
                     .lock()
                     .expect("actual Source publication")
                     .clone();
-                // This nonce identifies one actual terminal receipt. It is
-                // created once, after physical/body/SQL settlement, never from
-                // an absent worker, timeout or client-supplied acknowledgement.
+                // Use the same receipt identity as a durable replay after
+                // restart, once physical/body/SQL settlement has completed.
                 Ok(SourceEndReceipt {
                     reference: entry.identity.reference.clone(),
                     request_id: entry.identity.request_id,
@@ -692,11 +786,14 @@ impl SourceStartEntry {
                     session_id: published.as_ref().map(|p| p.session_id),
                     control_epoch: published.as_ref().map(|p| p.control_epoch),
                     state: "settled",
-                    confirmation_id: Uuid::new_v4(),
+                    confirmation_id: superseded::confirmation(&owned.assignment),
                     settled: true,
                 })
             }
             .await;
+            if result.is_ok() {
+                entry.compact_direct_application();
+            }
             *task.result.lock().expect("Source End outcome") = Some(result);
             task.changed.notify_waiters();
         });
@@ -1089,17 +1186,51 @@ async fn status(
             .transcode
             .source_http_starts
             .cleanup_entry(&hash, &viewer, &input.start),
+    };
+    let entry = match entry {
+        Ok(entry) => Ok(entry),
+        // Cleanup-only observation of a superseded boot's incarnation: the
+        // durable terminal fact only, never live content or readiness.
+        Err(missing) => {
+            let require_sealed = current.is_ok() && !headers.cleanup_only();
+            if !require_sealed || !headers.arrived_forwarded() {
+                if let Some(facts) =
+                    Box::pin(superseded::status(&state, &hash, &viewer, &input, require_sealed))
+                        .await?
+                {
+                    return Ok(axum::Json(facts).into_response());
+                }
+            }
+            Err(missing)
+        }
     }
     .inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.entry", error_class = "operation_refused", "Source status refused"); }).map_err(SourceStartFailure::response)?;
     entry
         .validate_known(input.known.as_ref())
         .inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.known_lineage", error_class = "operation_refused", "Source status refused"); })
         .map_err(SourceStartFailure::response)?;
-    let owned = entry
-        .wait(deadline)
-        .await
-        .inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.entry_wait", error_class = "operation_refused", "Source status refused"); })
-        .map_err(SourceStartFailure::response)?;
+    if let Some(terminal) = entry.direct_terminal() {
+        return Ok(
+            axum::Json(terminal_status_facts(&entry, terminal.incarnation_id, true))
+                .into_response(),
+        );
+    }
+    let owned = match entry.wait(deadline).await {
+        Ok(owned) => owned,
+        Err(error) => {
+            // Compaction may have replaced the live outcome after the first
+            // terminal observation. Re-read before mapping a live-only error.
+            if let Some(terminal) = entry.direct_terminal() {
+                return Ok(axum::Json(terminal_status_facts(
+                    &entry,
+                    terminal.incarnation_id,
+                    true,
+                ))
+                .into_response());
+            }
+            return Err(error.response());
+        }
+    };
     let ledger = state
         .store
         .source_ingress_custody(&owned.assignment)
@@ -1204,16 +1335,11 @@ async fn status(
     tracing::debug!(target: "plurx::sharing", stage = "source_status.cleanup_projection", cleanup_only, current_authority = current.is_ok(), "Source status returns terminal-only projection");
     // Revoked grants get no live metadata, resources or readiness. The exact
     // retained cleanup identity may observe only genuine terminal settlement.
-    let published = entry
-        .published
-        .lock()
-        .expect("actual Source publication")
-        .clone();
-    let mut facts = serde_json::json!({"reference":entry.identity.reference,"request_id":entry.identity.request_id,"incarnation_id":owned.assignment.binding().incarnation_id(),"state":if owned.actor.settlement_status()==Some(Ok(())){"settled"}else{"unresolved"}});
-    if let Some(published) = published {
-        facts["session_id"] = serde_json::json!(published.session_id);
-        facts["control_epoch"] = serde_json::json!(published.control_epoch);
-    }
+    let facts = terminal_status_facts(
+        &entry,
+        owned.assignment.binding().incarnation_id(),
+        owned.actor.settlement_status() == Some(Ok(())),
+    );
     Ok(axum::Json(facts).into_response())
 }
 async fn end(
@@ -1231,34 +1357,41 @@ async fn end(
     let hash = source_credential_hash(&headers)?;
     // Cleanup authenticates only the exact previously owned obligation. It
     // grants no resource/status content permission and reads no expired grant.
-    let entry = state
+    let entry = match state
         .transcode
         .source_http_starts
         .cleanup_entry(&hash, &viewer, &input.start)
-        .map_err(SourceStartFailure::response)?;
+    {
+        Ok(entry) => entry,
+        // No entry in this process. A superseded boot of this node may have
+        // owned it; that settles from durable rows, anything else refuses.
+        Err(missing) => {
+            return Box::pin(superseded::end(
+                &state,
+                &headers,
+                &hash,
+                &viewer,
+                &input,
+                connection.as_ref().map(|extension| &extension.0),
+                missing,
+            ))
+            .await
+            .map(axum::Json);
+        }
+    };
     entry
         .validate_known(input.known.as_ref())
         .map_err(SourceStartFailure::response)?;
     let owner = entry.end(std::sync::Arc::new(state.clone()));
-    let mut drivers = Vec::with_capacity(2);
-    if let Some(ingress) = headers.forwarded_ingress() {
-        drivers.push(ingress.driver.clone());
-    }
-    if let Some(connection) = connection.as_ref() {
-        if let Ok(captured) = state
-            .sharing
-            .accepted_drivers
-            .capture(&connection.0, &state.node_id)
-        {
-            drivers.push(captured.id().clone());
-        }
-    }
-    for driver in drivers {
-        if ingress::end_uses_registered_driver(&state, &entry, &driver).await? {
-            // Either the ingress writer or a pooled internal writer may carry
-            // existing media debt. Return before waiting for that same writer.
-            return Err(SourceStartFailure::Unresolved.response());
-        }
+    let drivers = ingress::end_request_drivers(
+        &state,
+        &headers,
+        connection.as_ref().map(|extension| &extension.0),
+    );
+    if ingress::end_uses_registered_driver(&state, &entry, &drivers).await? {
+        // Either the ingress writer or a pooled internal writer may carry
+        // existing media debt. Return before waiting for that same writer.
+        return Err(SourceStartFailure::Unresolved.response());
     }
     let receipt = owner
         // A different driver may await the retained owner for a bounded reply;
@@ -1334,8 +1467,6 @@ impl SourceStartFailure {
             }
             Self::Deadline => (StatusCode::SERVICE_UNAVAILABLE, "sharing_start_deadline"),
         };
-        #[cfg(test)]
-        eprintln!("actual Source Start refusal={code}");
         ApiError::typed(status, code, "Shared start is unavailable")
     }
 }
@@ -1439,16 +1570,70 @@ pub(crate) fn peer_router(state: crate::state::AppState) -> axum::Router<crate::
         ))
 }
 #[cfg(test)]
-#[derive(Default)]
 pub(crate) struct SourceReadJobGate {
     pub(crate) entered: std::sync::atomic::AtomicBool,
     pub(crate) complete: std::sync::atomic::AtomicBool,
     pub(crate) file_closed: std::sync::atomic::AtomicBool,
     released: std::sync::Mutex<bool>,
     release: std::sync::Condvar,
+    #[cfg(target_os = "linux")]
+    core: std::sync::Arc<
+        plurx_core::adaptive_resources::runtime::direct_source::DirectSourceReadGate,
+    >,
+}
+#[cfg(test)]
+impl Default for SourceReadJobGate {
+    fn default() -> Self {
+        Self {
+            entered: std::sync::atomic::AtomicBool::new(false),
+            complete: std::sync::atomic::AtomicBool::new(false),
+            file_closed: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::Mutex::new(false),
+            release: std::sync::Condvar::new(),
+            #[cfg(target_os = "linux")]
+            core: plurx_core::adaptive_resources::runtime::direct_source::DirectSourceReadGate::new(
+            ),
+        }
+    }
 }
 #[cfg(test)]
 impl SourceReadJobGate {
+    pub(crate) fn entered(&self) -> bool {
+        self.entered.load(std::sync::atomic::Ordering::SeqCst) || {
+            #[cfg(target_os = "linux")]
+            {
+                self.core.entered()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        }
+    }
+    pub(crate) fn complete(&self) -> bool {
+        self.complete.load(std::sync::atomic::Ordering::SeqCst) || {
+            #[cfg(target_os = "linux")]
+            {
+                self.core.complete()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        }
+    }
+    pub(crate) fn file_closed(&self) -> bool {
+        self.file_closed.load(std::sync::atomic::Ordering::SeqCst) || {
+            #[cfg(target_os = "linux")]
+            {
+                self.core.file_closed()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        }
+    }
     fn park(&self) -> std::io::Result<()> {
         let mut released = self.released.lock().expect("read job gate");
         self.entered
@@ -1471,6 +1656,8 @@ impl SourceReadJobGate {
     pub(crate) fn release(&self) {
         *self.released.lock().expect("read gate") = true;
         self.release.notify_all();
+        #[cfg(target_os = "linux")]
+        self.core.release();
     }
 }
 struct SourceReadFile {
@@ -1505,16 +1692,38 @@ struct SourceFileReader {
     guard: std::sync::Arc<crate::transcode::source_actor::SourceResponseGuard>,
     _source_custody: Option<crate::source_custody::SourceCustody>,
 }
-static SOURCE_READ_JOBS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8)));
+const SOURCE_READ_JOB_LIMIT: usize = 8;
+pub(super) static SOURCE_READ_JOBS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(SOURCE_READ_JOB_LIMIT))
+    });
+
+pub(crate) fn source_read_job_occupancy() -> (usize, usize) {
+    (
+        SOURCE_READ_JOB_LIMIT.saturating_sub(SOURCE_READ_JOBS.available_permits()),
+        SOURCE_READ_JOB_LIMIT,
+    )
+}
 async fn source_file_body(
-    file: tokio::fs::File,
+    file: crate::vodserve::ReadyFile,
     guard: std::sync::Arc<crate::transcode::source_actor::SourceResponseGuard>,
     len: u64,
     start: Option<u64>,
     pins: Option<SourceMediaPins>,
     #[cfg(test)] gate: Option<std::sync::Arc<SourceReadJobGate>>,
 ) -> Result<axum::body::Body, ApiError> {
+    // Source custody currently selects the concrete legacy file owner. A
+    // counted finite output has its own original native reader, which cannot
+    // be converted into an uncounted Tokio file for this actor.
+    let file = match file {
+        crate::vodserve::ReadyFile::Local(file) => file,
+        #[cfg(unix)]
+        crate::vodserve::ReadyFile::Finite { .. } => return Err(unavailable()),
+        // A selected copy object is likewise read only through its counted
+        // native reader; it is never converted into an uncounted file here.
+        #[cfg(target_os = "linux")]
+        crate::vodserve::ReadyFile::Copy { .. } => return Err(unavailable()),
+    };
     let source_custody = match &guard.source_request {
         Some(request) => Some(
             request
@@ -2621,6 +2830,150 @@ pub(in crate::http) fn viewer_hash<H: AuthenticationHeaders + ?Sized>(
     Ok(value.to_owned())
 }
 
+// Test diagnostics only: these retained observations never authorize admission
+// or infer a durable/physical outcome from an absent registry entry.
+#[cfg(test)]
+fn fixture_task_diagnostic(entry: &SourceStartEntry) -> Value {
+    let observed_at_ms = crate::state::clock_ms();
+    let (stage, incarnation, factory_refusal, retained_assignment_freshness) = {
+        let stage = entry.task.stage.lock().expect("diagnostic Source stage");
+        let name = match &*stage {
+            SourceStartTaskStage::Registered => "registered",
+            SourceStartTaskStage::ReadingIntent { .. } => "reading_intent",
+            SourceStartTaskStage::IntentReady { .. } => "intent_ready",
+            SourceStartTaskStage::Claiming { .. } => "claiming",
+            SourceStartTaskStage::Unclaimed { .. } => "unclaimed",
+            SourceStartTaskStage::Acquired(_) => "acquired",
+            SourceStartTaskStage::Assigning(_) => "assigning",
+            SourceStartTaskStage::Assigned(_) => "assigned",
+            SourceStartTaskStage::Activating(_) => "activating",
+            SourceStartTaskStage::InvokingFactory(_) => "invoking_factory",
+            SourceStartTaskStage::FactoryRefused(_) => "factory_refused",
+        };
+        let refusal = match &*stage {
+            SourceStartTaskStage::FactoryRefused(receipt) => {
+                Some(format!("{:?}", receipt.reason()))
+            }
+            _ => None,
+        };
+        let assignment = match &*stage {
+            SourceStartTaskStage::Assigned(assignment)
+            | SourceStartTaskStage::Activating(assignment)
+            | SourceStartTaskStage::InvokingFactory(assignment) => Some(assignment),
+            SourceStartTaskStage::FactoryRefused(receipt) => Some(receipt.assignment()),
+            _ => None,
+        };
+        let freshness = assignment.map(|assignment| {
+            format!(
+                "{:?}",
+                assignment.validate_observation_freshness(observed_at_ms)
+            )
+        });
+        (name, stage.incarnation(), refusal, freshness)
+    };
+    let joined = match &*entry.task.joined.lock().expect("diagnostic Source join") {
+        None => "pending",
+        Some(SourceStartTaskJoined::Returned) => "returned",
+        Some(SourceStartTaskJoined::PanickedOrCancelled) => "panicked_or_cancelled",
+    };
+    let result = entry
+        .result
+        .lock()
+        .expect("diagnostic Source result")
+        .clone();
+    let (result, actor_settlement) = match result {
+        None => ("pending".to_owned(), None),
+        Some(Err(error)) => (format!("{error:?}"), None),
+        Some(Ok(owned)) => (
+            "ready".to_owned(),
+            Some(format!("{:?}", owned.actor.settlement_status())),
+        ),
+    };
+    let cleanup = match &*entry
+        .task
+        .cleanup
+        .lock()
+        .expect("diagnostic Source cleanup")
+    {
+        None => "none",
+        Some(SourceUninvokedCleanup::UncertainG0 { .. }) => "uncertain_g0",
+        Some(SourceUninvokedCleanup::Unclaimed { .. }) => "unclaimed",
+        Some(SourceUninvokedCleanup::G0(_)) => "g0",
+        Some(SourceUninvokedCleanup::G1(_)) => "g1",
+    };
+    serde_json::json!({
+        "request_id":entry.identity.request_id,
+        "stage":stage,
+        "incarnation_id":incarnation,
+        "joined":joined,
+        "result":result,
+        "factory_refusal":factory_refusal,
+        "diagnostic_observed_at_ms":observed_at_ms,
+        "retained_assignment_freshness_at_diagnostic":retained_assignment_freshness,
+        // Claiming retains an opaque intent, not the original members proof.
+        // Its absence cannot establish freshness at the earlier claim write.
+        "claim_members_observation_retained":false,
+        "actor_settlement":actor_settlement,
+        "cleanup":cleanup,
+        "cleanup_confirmed":entry.task.cleanup_confirmation.lock().expect("diagnostic cleanup confirmation").is_some(),
+    })
+}
+#[cfg(test)]
+fn fixture_start_diagnostic(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+    bytes: &[u8],
+    item: &str,
+    file: &str,
+) -> Value {
+    use sha2::Digest;
+    let Ok(input) = parse_start_request(bytes, item, file) else {
+        return serde_json::json!({"request":"unparsed","entries":[]});
+    };
+    let headers: SourceHeaders = headers.clone().into();
+    let (Ok(viewer), Ok(hash)) = (viewer_hash(&headers), source_credential_hash(&headers)) else {
+        return serde_json::json!({"request_id":input.request_id,"identity":"unparsed","entries":[]});
+    };
+    let recipe_hash: [u8; 32] = sha2::Sha256::digest(&input.canonical_recipe).into();
+    let registry = &state.transcode.source_http_starts;
+    // Separate, non-coherent diagnostic snapshots: no registry lock remains
+    // held while inspecting an entry or its authentication/task observations.
+    let active = registry
+        .entries
+        .lock()
+        .expect("diagnostic active Source tasks")
+        .iter()
+        .map(std::sync::Arc::clone)
+        .collect::<Vec<_>>();
+    let settled = registry
+        .settled
+        .lock()
+        .expect("diagnostic settled Source tasks")
+        .iter()
+        .map(std::sync::Arc::clone)
+        .collect::<Vec<_>>();
+    let matching = active
+        .into_iter()
+        .map(|entry| ("active", entry))
+        .chain(settled.into_iter().map(|entry| ("settled", entry)))
+        .filter(|(_, entry)| {
+            entry.identity.request_id == input.request_id
+                && entry.identity.reference == input.reference
+                && entry.identity.recipe_hash == recipe_hash
+                && entry.viewer == viewer
+                && entry
+                    .authenticated_hashes
+                    .lock()
+                    .expect("diagnostic task authentication")
+                    .contains(&hash)
+        })
+        .take(2)
+        .collect::<Vec<_>>();
+    let entries = matching.into_iter().map(|(registry, entry)| {
+        serde_json::json!({"registry":registry,"task":fixture_task_diagnostic(&entry)})
+    }).collect::<Vec<_>>();
+    serde_json::json!({"request_id":input.request_id,"entries":entries})
+}
 #[cfg(test)]
 async fn fixture_start(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
@@ -2628,6 +2981,7 @@ async fn fixture_start(
     axum::extract::Path((item, file)): axum::extract::Path<(String, String)>,
     body: axum::body::Body,
 ) -> Result<axum::response::Response, ApiError> {
+    let started = std::time::Instant::now();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("actual Source fixture listener");
@@ -2637,18 +2991,24 @@ async fn fixture_start(
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(crate::serve_http(
         listener,
-        super::sharing::peer_router(state),
+        super::sharing::peer_router(state.clone()),
         async move {
             let _ = stopped.await;
         },
         crate::HTTP_TIMEOUTS,
     ));
-    let bytes = axum::body::to_bytes(body, 128 * 1024)
+    let request_bytes = axum::body::to_bytes(body, 128 * 1024)
         .await
         .map_err(|_| invalid())?;
     let url = format!("http://{address}/sharing/v1/items/{item}/files/{file}/sessions");
-    let response =
-        tests::actual_resource_request(address, false, &url, headers, bytes.to_vec()).await;
+    let response = tests::actual_resource_request(
+        address,
+        false,
+        &url,
+        headers.clone(),
+        request_bytes.to_vec(),
+    )
+    .await;
     let _ = stop.send(());
     server
         .await
@@ -2661,6 +3021,12 @@ async fn fixture_start(
     let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
         .await
         .map_err(|_| invalid())?;
+    eprintln!(
+        "Source fixture Start failure: status={status} elapsed_ms={} body={} retained={}",
+        started.elapsed().as_millis(),
+        String::from_utf8_lossy(&bytes),
+        fixture_start_diagnostic(&state, &headers, &request_bytes, &item, &file),
+    );
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let code = [
         "sharing_start_conflict",
@@ -2799,6 +3165,61 @@ impl RealSourceStartFixture {
             .expect("read the fresh fixture roster")
             .is_some());
     }
+    /// The State a restarted owner process builds over this fixture's store
+    /// and node: an empty Source registry and a new accepted-driver registry
+    /// boot, published to membership as the restart publishes it.
+    pub(crate) async fn restarted_state(&self) -> std::sync::Arc<crate::state::AppState> {
+        let mut state = std::sync::Arc::new(super::tests::test_state_with_store(
+            std::sync::Arc::clone(&self.selected.store),
+            self.selected.identity.node_id.clone(),
+        ));
+        let restarted = std::sync::Arc::get_mut(&mut state).expect("sole restarted State");
+        restarted.applied = self.selected.applied_view();
+        restarted.replace_membership(self.selected.membership_manager());
+        restarted.clock_observer =
+            crate::clock_offset::ClockObserver::new(restarted.cluster.operations().clock());
+        restarted.node_id = self.selected.identity.node_id.clone();
+        restarted.catalogue = self.selected.catalogue_reader();
+        restarted.replace_replication(self.selected.replication_monitor());
+        restarted.media_sessions = crate::media_sessions::MediaSessionCoordinator::new(
+            restarted.cluster.test_membership().clone(),
+            std::sync::Arc::clone(&restarted.store),
+        );
+        restarted.sharing = std::sync::Arc::new(crate::sharing::SharingManager::new(
+            std::sync::Arc::clone(&self.selected.credential_key),
+            self._directory.path().join("database"),
+            plurx_core::config::Config::default().sharing,
+        ));
+        assert_ne!(
+            restarted.sharing.accepted_drivers.boot_id(),
+            self.state.sharing.accepted_drivers.boot_id()
+        );
+        let membership = restarted.cluster.test_membership();
+        membership.set_ingress_custody_boot(Some(restarted.sharing.accepted_drivers.boot_id()));
+        membership
+            .publish_ingress_custody_boot()
+            .await
+            .expect("restarted registry boot publication");
+        membership.heartbeat().await.expect("restarted roster");
+        state
+    }
+    /// Source bindings still holding a grant's occupancy.
+    pub(crate) async fn held_source_bindings(&self) -> i64 {
+        let client = self
+            .selected
+            .local_client()
+            .expect("actual Source selected voter client");
+        let mut rows = client
+            .query_consistent(
+                "SELECT CAST(COUNT(*) AS TEXT) AS payload FROM sharing_source_session_bindings WHERE reservation_state=$1",
+                hiqlite::params!("held"),
+            )
+            .await
+            .expect("actual Source read-only binding count");
+        assert_eq!(rows.len(), 1);
+        let count: String = rows.remove(0).get("payload");
+        count.parse().expect("decimal count")
+    }
     pub async fn shutdown(self) {
         drop(self.shutdown_retaining_fixture_budget().await);
     }
@@ -2928,6 +3349,25 @@ pub(crate) enum SourceFixtureMode {
     RangeWebNativeAudioCopy,
 }
 
+#[cfg(test)]
+impl SourceFixtureMode {
+    /// The modes whose Start resolves an encoded recipe.
+    fn encoded(self) -> bool {
+        matches!(
+            self,
+            Self::Encoded
+                | Self::SplitEncoded
+                | Self::NativeEncoded
+                | Self::BurnText
+                | Self::BurnBitmap
+                | Self::Hdr10Sdr
+                | Self::Hdr10
+                | Self::DolbyVisionProfile5Encoded
+                | Self::DolbyVisionCompatibleEncoded
+        )
+    }
+}
+
 /// A Dolby Vision HEVC Main10 MP4 built from the fixture's generated PQ
 /// source: the real Profile 7 RPU from `plurx_core::testfixtures` appended to
 /// every sample (rewritten to Profile 8.1 for `profile == 8`) under a
@@ -3032,7 +3472,15 @@ pub(crate) fn real_source_start_fixture_with(
     Box::pin(async move {
         let fixture_body_budget =
             crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-        build_real_source_start_fixture(mode, recipient_server_id, None, fixture_body_budget).await
+        // Keep this forwarding fixture frame small without changing the
+        // original current-thread Direct test's scheduling or runtime.
+        Box::pin(build_real_source_start_fixture(
+            mode,
+            recipient_server_id,
+            None,
+            fixture_body_budget,
+        ))
+        .await
     })
 }
 #[cfg(test)]
@@ -3062,6 +3510,59 @@ fn real_source_start_fixture_at(
     ))
 }
 #[cfg(test)]
+pub(crate) fn source_http_fixture_store(
+    config: plurx_core::config::Config,
+    startup_clock: Option<std::sync::Arc<crate::StartupObservationHttp>>,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    plurx_core::cluster::migration::SelectedStore,
+                    plurx_core::error::StoreError,
+                >,
+            > + Send,
+    >,
+> {
+    Box::pin(async move {
+        // Only pre-R Store setup gets the existing fixture debug-frame
+        // allowance. Construct AND poll the selector on this owned thread,
+        // using the ORIGINAL runtime for its tasks, timers and I/O.
+        let runtime = tokio::runtime::Handle::current();
+        let bootstrap = std::thread::Builder::new()
+            .name("source-http-fixture-store-bootstrap".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                runtime.block_on(Box::pin(async move {
+                    if let Some(clock) = startup_clock {
+                        Box::pin(
+                            plurx_core::cluster::migration::select_daemon_store_observing(
+                                &config,
+                                Some(&crate::cluster::StartupClockAdapter(clock.as_ref())),
+                            ),
+                        )
+                        .await
+                    } else {
+                        crate::sharing_fixture_clock::select_applied_singleton(&config).await
+                    }
+                }))
+            })
+            .expect("owned Source HTTP fixture Store bootstrap thread");
+        // The current-thread runtime must keep driving I/O while setup runs.
+        // This bridge owns and positively joins the SAME setup thread, with
+        // no cancellable await inside the bridge and no replacement runtime.
+        let mut joined = tokio::task::spawn_blocking(move || match bootstrap.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        });
+        match (&mut joined).await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => panic!("owned Source HTTP Store join bridge cancelled: {error}"),
+        }
+    })
+}
+
+#[cfg(test)]
 async fn build_real_source_start_fixture(
     mode: SourceFixtureMode,
     recipient_server_id: Option<Uuid>,
@@ -3075,7 +3576,6 @@ async fn build_real_source_start_fixture(
         .with_env_filter("warn,hiqlite=error")
         .try_init();
     use plurx_core::{
-        cluster::migration::select_daemon_store_observing,
         config::Config,
         domain::{ItemKind, LibraryKind, NewItem, NewLibrary},
         sharing::{new_secret, secret_hash, InvitationRecord, SecretDomain, ShareClaim, SourceId},
@@ -3083,6 +3583,7 @@ async fn build_real_source_start_fixture(
         store::{keys, sharing_catalogue_details::SourceDetailsRead},
     };
     use std::sync::Arc;
+    eprintln!("real Source HTTP fixture: entered original fixture body");
     let directory = crate::test_tempdir().expect("real Source fixture");
     let mut config = Config::default();
     config.storage.data_dir = directory.path().join("database");
@@ -3093,30 +3594,27 @@ async fn build_real_source_start_fixture(
         config.server.bind = address;
         config.cluster.artwork_url = format!("http://{address}");
     }
-    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("Raft port");
-    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("API port");
+    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("owned Raft listener");
+    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("owned API listener");
     config.cluster.raft_bind = raft.local_addr().expect("Raft address");
     config.cluster.api_bind = api.local_addr().expect("API address");
     config.cluster.advertise_host = "localhost".into();
     // Keep the bound sockets: the voter serves on them, so no other socket
     // can take either port before it starts.
     config.cluster.listeners = plurx_core::config::ClusterListeners::owned(raft, api);
+    crate::canonicalize_storage_roots(&mut config)
+        .expect("production non-destructive storage preflight before Store ownership");
     let startup_clock = advertised_http.map(|listener| {
         Arc::new(
             crate::StartupObservationHttp::from_listener(listener)
                 .expect("owned HTTP observation listener"),
         )
     });
-    let mut selected = if let Some(clock) = &startup_clock {
-        Box::pin(select_daemon_store_observing(
-            &config,
-            Some(&crate::cluster::StartupClockAdapter(clock.as_ref())),
-        ))
+    eprintln!("real Source HTTP fixture: before original Store selector");
+    let mut selected = source_http_fixture_store(config.clone(), startup_clock.clone())
         .await
-    } else {
-        crate::sharing_fixture_clock::select_applied_singleton(&config).await
-    }
-    .expect("actual one voter");
+        .expect("actual one voter");
+    eprintln!("real Source HTTP fixture: original Store selector returned");
     selected
         .store
         .put_setting(keys::SHARING_ENABLED, "true")
@@ -3124,9 +3622,26 @@ async fn build_real_source_start_fixture(
         .expect("saved choice");
     // Run the real pre-serving factory before constructing State/listeners.
     // No manual candidate DDL or synthetic capability rows admit this fixture.
+    eprintln!("real Source HTTP fixture: before original Source schema factory");
     assert!(Box::pin(selected.prepare_source_schema_before_serving())
         .await
         .expect("actual startup factory"));
+    eprintln!("real Source HTTP fixture: original Source schema factory returned");
+    // The daemon opens custody before it serves; on Linux a direct play and
+    // an encoded Source recipe both run through it.
+    #[cfg(target_os = "linux")]
+    let direct_runtime = if matches!(mode, SourceFixtureMode::Direct) || mode.encoded() {
+        eprintln!("real Source HTTP fixture: before original custody startup");
+        Some(
+            crate::resource_runtime::open_before_cleanup(&mut selected, &config)
+                .await
+                .expect("production direct custody startup")
+                .expect("Linux direct custody runtime"),
+        )
+    } else {
+        None
+    };
+    eprintln!("real Source HTTP fixture: original custody startup returned or not selected");
     let client = selected.local_client().expect("local voter client");
     let mut state = Arc::new(super::tests::test_state_with_store(
         Arc::clone(&selected.store),
@@ -3134,6 +3649,10 @@ async fn build_real_source_start_fixture(
     ));
     let state_mut = Arc::get_mut(&mut state).expect("sole initial State");
     state_mut.replace_membership(selected.membership_manager());
+    #[cfg(target_os = "linux")]
+    if let Some(runtime) = direct_runtime {
+        state_mut.resource_runtime = Some(runtime);
+    }
     state_mut.clock_observer = if let Some(clock) = &startup_clock {
         clock
             .observer()
@@ -3268,18 +3787,7 @@ async fn build_real_source_start_fixture(
         mode,
         SourceFixtureMode::Hdr10Sdr | SourceFixtureMode::Hdr10 | SourceFixtureMode::NativeHdr10Copy
     ) || dolby_vision.is_some();
-    let encoded = matches!(
-        mode,
-        SourceFixtureMode::Encoded
-            | SourceFixtureMode::SplitEncoded
-            | SourceFixtureMode::NativeEncoded
-            | SourceFixtureMode::BurnText
-            | SourceFixtureMode::BurnBitmap
-            | SourceFixtureMode::Hdr10Sdr
-            | SourceFixtureMode::Hdr10
-            | SourceFixtureMode::DolbyVisionProfile5Encoded
-            | SourceFixtureMode::DolbyVisionCompatibleEncoded
-    );
+    let encoded = mode.encoded();
     let (width, height) = if matches!(mode, SourceFixtureMode::Hdr10) {
         (1920, 1080)
     } else {
@@ -3384,7 +3892,9 @@ async fn build_real_source_start_fixture(
             .arg("color=s=320x180:r=24")
             .args(["-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y"]);
     }
+    eprintln!("real Source HTTP fixture: before actual fixture FFmpeg");
     let generated = generate.arg(&file).output().await.expect("actual FFmpeg");
+    eprintln!("real Source HTTP fixture: actual fixture FFmpeg returned");
     assert!(
         generated.status.success(),
         "{}",
@@ -3848,6 +4358,23 @@ async fn build_real_source_start_fixture(
             .copy_observation_dir = Some(directory.path().join("copy-ranges").join("observations"));
     }
     let manager = manager.with_dv_strippable(strips);
+    // An encoded recipe runs through the node runtime the daemon's manager
+    // holds, with the regenerable layout the daemon configures.
+    #[cfg(target_os = "linux")]
+    let manager = match state.resource_runtime.as_ref().filter(|_| encoded) {
+        Some(runtime) => manager.with_cache_layout(
+            directory.path().join("cache"),
+            directory.path().join("runtime"),
+            directory.path().join("subs"),
+            directory.path().join("renditions"),
+            "fixture".into(),
+            state.node_id.clone(),
+            Some(state.cluster.calls()),
+            Some(state.cluster.directory()),
+            Some(Arc::clone(runtime)),
+        ),
+        None => manager,
+    };
     let manager =
         if matches!(mode, SourceFixtureMode::NativeHdr10Copy) || dolby_vision_copy || range_copy {
             manager.with_cache(
@@ -3877,6 +4404,23 @@ async fn build_real_source_start_fixture(
                 SourceFixtureMode::DolbyVisionProfile5Encoded
             )),
     );
+    // The global playback budget the daemon's state registers over every
+    // regenerable namespace, with this manager as an owner; finite encoded
+    // output reserves its operator quota from it.
+    #[cfg(target_os = "linux")]
+    if encoded && state.resource_runtime.is_some() {
+        let budget = crate::playback_cache::PlaybackCacheBudget::new(
+            Arc::clone(&state.store),
+            ["cache", "runtime", "subs", "renditions", "workers"]
+                .into_iter()
+                .map(|namespace| directory.path().join(namespace))
+                .collect(),
+        );
+        state.transcode.register_playback_cache(&budget);
+        Arc::get_mut(&mut state)
+            .expect("sole State before listeners")
+            .playback_cache = budget;
+    }
     let mut headers = HeaderMap::new();
     headers.insert(
         "authorization",

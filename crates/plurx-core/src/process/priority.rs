@@ -39,7 +39,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Who is waiting on a child. See the module table.
@@ -148,13 +148,10 @@ pub(crate) fn apply_policy(command: &mut std::process::Command, policy: ChildPol
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        #[cfg(not(target_os = "linux"))]
         let nice = policy.nice;
         #[cfg(target_os = "linux")]
-        let parent = unsafe { libc::getpid() };
-        #[cfg(target_os = "linux")]
-        let ioprio = linux::ioprio_value(policy.io_level);
-        #[cfg(target_os = "linux")]
-        let oom = linux::OomBytes::new(policy.oom_score_adj);
+        let native = LinuxChildPriority::new(policy);
         // SAFETY: the closure makes raw syscalls on values computed above,
         // before the fork: no allocation, no lock, no logging. Each result is
         // ignored for priority. Linux lifetime setup must succeed before exec.
@@ -162,30 +159,16 @@ pub(crate) fn apply_policy(command: &mut std::process::Command, policy: ChildPol
             command.pre_exec(move || {
                 #[cfg(target_os = "linux")]
                 {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    if native.install_parent_death() != 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    // The owner can die between fork and prctl: no signal is
-                    // delivered retroactively, so never exec an orphan.
-                    if libc::getppid() != parent {
-                        libc::_exit(127);
-                    }
+                    native.apply();
                 }
-                let current = libc::getpriority(libc::PRIO_PROCESS, 0);
-                if current < nice {
-                    libc::setpriority(libc::PRIO_PROCESS, 0, nice);
-                }
-                #[cfg(target_os = "linux")]
+                #[cfg(not(target_os = "linux"))]
                 {
-                    libc::syscall(libc::SYS_ioprio_set, linux::IOPRIO_WHO_PROCESS, 0, ioprio);
-                    let fd = libc::open(
-                        c"/proc/self/oom_score_adj".as_ptr(),
-                        libc::O_WRONLY | libc::O_CLOEXEC,
-                    );
-                    if fd >= 0 {
-                        let bytes = oom.as_bytes();
-                        libc::write(fd, bytes.as_ptr().cast(), bytes.len());
-                        libc::close(fd);
+                    let current = libc::getpriority(libc::PRIO_PROCESS, 0);
+                    if current < nice {
+                        libc::setpriority(libc::PRIO_PROCESS, 0, nice);
                     }
                 }
                 Ok(())
@@ -194,6 +177,64 @@ pub(crate) fn apply_policy(command: &mut std::process::Command, policy: ChildPol
     }
     #[cfg(not(unix))]
     let _ = (command, policy);
+}
+
+/// Fixed Linux pre-exec policy shared by the trusted and contained launchers.
+#[cfg(target_os = "linux")]
+pub(super) struct LinuxChildPriority {
+    parent: libc::pid_t,
+    nice: i32,
+    ioprio: libc::c_int,
+    oom: linux::OomBytes,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxChildPriority {
+    pub(super) fn new(policy: ChildPolicy) -> Self {
+        Self {
+            parent: unsafe { libc::getpid() },
+            nice: policy.nice,
+            ioprio: linux::ioprio_value(policy.io_level),
+            oom: linux::OomBytes::new(policy.oom_score_adj),
+        }
+    }
+
+    /// Runs in the child before exec. Only fixed syscalls, no locks/allocations.
+    pub(super) unsafe fn install_parent_death(&self) -> libc::c_int {
+        let result = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+        // A death between clone/fork and prctl sends no retroactive signal.
+        // Never proceed to exec after losing the original daemon parent.
+        if result == 0 && unsafe { libc::getppid() } != self.parent {
+            unsafe { libc::_exit(127) };
+        }
+        result
+    }
+
+    /// Apply the already formatted priority policy in the unexecuted child.
+    /// As before, OS refusal of these priority requests is advisory.
+    pub(super) unsafe fn apply(&self) {
+        unsafe {
+            let current = libc::getpriority(libc::PRIO_PROCESS, 0);
+            if current < self.nice {
+                libc::setpriority(libc::PRIO_PROCESS, 0, self.nice);
+            }
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                linux::IOPRIO_WHO_PROCESS,
+                0,
+                self.ioprio,
+            );
+            let fd = libc::open(
+                c"/proc/self/oom_score_adj".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                let bytes = self.oom.as_bytes();
+                libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+                libc::close(fd);
+            }
+        }
+    }
 }
 
 /// What the kernel reports for a running child.
@@ -290,6 +331,13 @@ pub struct RunningChild {
     /// Whether [`stop`] can kill it without any risk of signalling a
     /// recycled pid (Linux, through the pidfd opened at spawn).
     pub stoppable: bool,
+    /// Identity-bound leader counters. Successful reads do not imply complete
+    /// descendant measurement or verified packaged output.
+    pub resources: super::observation::ProcessObservation,
+    /// Node-local diagnostic grouping of actual managed launcher children;
+    /// never a permit, lifetime fence or proof of complete descendant custody.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_graph: Option<u64>,
 }
 
 /// Per-class counters for `/metrics`.
@@ -306,6 +354,18 @@ struct Entry {
     work: ChildWork,
     program: String,
     started_at_ms: u64,
+    resources: Arc<Mutex<super::observation::ProcessObserver>>,
+    resource_graph: Option<u64>,
+    // Changes on any exact-key control request, including a failed signal.
+    // A cost window spanning pause, resume or termination cannot be reused.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "The exact-control cost-window epoch is retained on every registration; the selected sampler currently consumes it only on Linux."
+        )
+    )]
+    control_epoch: u64,
     #[cfg(target_os = "linux")]
     pidfd: Option<std::os::fd::OwnedFd>,
 }
@@ -337,6 +397,137 @@ pub struct Registration {
     key: u64,
 }
 
+/// A signal capability for exactly one registered child. It carries only the
+/// registry key: the registration remains owned by `ChildJob`, and dropping
+/// that job removes the row even when this value was copied elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegisteredChildControl {
+    key: u64,
+}
+
+impl Registration {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn close_original_native(&self) -> std::io::Result<()> {
+        use std::os::fd::IntoRawFd;
+        let pidfd = registry()
+            .entries
+            .remove(&self.key)
+            .and_then(|entry| entry.pidfd)
+            .ok_or_else(|| std::io::Error::other("original native registration missing"))?;
+        if unsafe { libc::close(pidfd.into_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn control(&self) -> RegisteredChildControl {
+        RegisteredChildControl { key: self.key }
+    }
+}
+
+impl RegisteredChildControl {
+    /// Sample only the observer created for this exact registration. The
+    /// registry lock is released before the cached observer reads the OS.
+    /// Removal returns None; there is no numeric-PID fallback.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "The selected Linux finite cost-window adapter is the current caller; other platforms retain the same exact-registration API without PID fallback."
+        )
+    )]
+    pub(crate) fn snapshot_resources(
+        self,
+        now: std::time::Instant,
+    ) -> Option<(
+        super::observation::ProcessObservation,
+        u64,
+        std::time::Instant,
+    )> {
+        let (observer, epoch) = {
+            let registry = registry();
+            let entry = registry.entries.get(&self.key)?;
+            (Arc::clone(&entry.resources), entry.control_epoch)
+        };
+        let snapshot = observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot_stamped(now);
+        // The row must still be the same registration after the OS read.
+        if registry().entries.get(&self.key)?.control_epoch != epoch {
+            return None;
+        }
+        Some((snapshot.0, epoch, snapshot.1))
+    }
+
+    /// Request SIGKILL through the pidfd opened for this registration.
+    /// A removed registration is already gone; a missing pidfd is a refusal.
+    pub(crate) fn start_kill(self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut registry = registry();
+            let Some(entry) = registry.entries.get_mut(&self.key) else {
+                return Ok(());
+            };
+            entry.control_epoch = entry
+                .control_epoch
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("registered child control epoch exhausted"))?;
+            let pidfd = entry.pidfd.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this registered child has no pidfd for safe control",
+                )
+            })?;
+            linux::pidfd_signal(pidfd, libc::SIGKILL).map(|_| ())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "registered child control requires Linux pidfd support",
+            ))
+        }
+    }
+
+    /// Signal this registration only. `false` means its registration was
+    /// removed or its original process has exited.
+    pub(crate) fn signal(self, signal: super::ProcessSignal) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut registry = registry();
+            let Some(entry) = registry.entries.get_mut(&self.key) else {
+                return Ok(false);
+            };
+            entry.control_epoch = entry
+                .control_epoch
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("registered child control epoch exhausted"))?;
+            let pidfd = entry.pidfd.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this registered child has no pidfd for safe control",
+                )
+            })?;
+            let native = match signal {
+                super::ProcessSignal::Suspend => libc::SIGSTOP,
+                super::ProcessSignal::Resume => libc::SIGCONT,
+                super::ProcessSignal::Terminate => libc::SIGTERM,
+            };
+            linux::pidfd_signal(pidfd, native)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (self, signal);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "registered child control requires Linux pidfd support",
+            ))
+        }
+    }
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
         registry().entries.remove(&self.key);
@@ -351,6 +542,21 @@ pub(crate) fn register(
     work: ChildWork,
 ) -> Option<Registration> {
     let pid = pid?;
+    Some(register_child(
+        pid,
+        program,
+        work,
+        #[cfg(target_os = "linux")]
+        linux::pidfd_open(pid),
+    ))
+}
+
+fn register_child(
+    pid: u32,
+    program: &std::ffi::OsStr,
+    work: ChildWork,
+    #[cfg(target_os = "linux")] pidfd: Option<std::os::fd::OwnedFd>,
+) -> Registration {
     SPAWNED[work.class.index()].fetch_add(1, Ordering::Relaxed);
     *SPAWNED_BY_WORK
         .lock()
@@ -373,14 +579,37 @@ pub(crate) fn register(
         work,
         program,
         started_at_ms,
+        resources: Arc::new(Mutex::new(super::observation::ProcessObserver::new(pid))),
+        resource_graph: super::observation::current_graph(),
+        control_epoch: 0,
         #[cfg(target_os = "linux")]
-        pidfd: linux::pidfd_open(pid),
+        pidfd,
     };
     let mut registry = registry();
     let key = registry.next;
     registry.next += 1;
     registry.entries.insert(key, entry);
-    Some(Registration { key })
+    Registration { key }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn native_registration_requested_bytes(program: &std::ffi::OsStr) -> Option<usize> {
+    use std::mem::size_of;
+    let name = std::path::Path::new(program).file_name()?.to_str()?;
+    size_of::<Entry>()
+        .checked_add(size_of::<Mutex<super::observation::ProcessObserver>>())?
+        .checked_add(2 * size_of::<usize>())?
+        .checked_add(name.len())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn register_original_pidfd(
+    pid: u32,
+    program: &std::ffi::OsStr,
+    work: ChildWork,
+    original: std::os::fd::OwnedFd,
+) -> Registration {
+    register_child(pid, program, work, Some(original))
 }
 
 /// Whether [`register`] counts a just-started child as unapplied: its
@@ -407,27 +636,53 @@ pub fn running() -> Vec<RunningChild> {
                 entry.program.clone(),
                 entry.started_at_ms,
                 stoppable,
+                Arc::clone(&entry.resources),
+                entry.resource_graph,
             )
         })
         .collect::<Vec<_>>();
     rows.into_iter()
-        .map(|(pid, work, program, started_at_ms, stoppable)| {
-            let policy = work.class.policy();
-            let observed = observe(pid);
-            RunningChild {
-                pid,
-                class: work.class,
-                purpose: work.purpose,
-                reason: work.class.reason(),
-                program,
-                started_at_ms,
-                requested: cfg!(unix).then_some(policy),
-                applied: observed.applied(policy),
-                observed,
-                stoppable,
-            }
-        })
+        .map(
+            |(pid, work, program, started_at_ms, stoppable, resources, resource_graph)| {
+                let policy = work.class.policy();
+                let observed = observe(pid);
+                let resources = resources
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot(std::time::Instant::now());
+                RunningChild {
+                    pid,
+                    class: work.class,
+                    purpose: work.purpose,
+                    reason: work.class.reason(),
+                    program,
+                    started_at_ms,
+                    requested: cfg!(unix).then_some(policy),
+                    applied: observed.applied(policy),
+                    observed,
+                    stoppable,
+                    resources,
+                    resource_graph,
+                }
+            },
+        )
         .collect()
+}
+
+/// Sample owned children without depending on Activity polling. The registry
+/// mutex is released before any observer lock or OS read.
+pub fn sample_resources() {
+    let observers = registry()
+        .entries
+        .values()
+        .map(|entry| Arc::clone(&entry.resources))
+        .collect::<Vec<_>>();
+    for observer in observers {
+        observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot(std::time::Instant::now());
+    }
 }
 
 /// Kill one listed child. `Ok(false)` when no listed child has that pid.
@@ -672,27 +927,30 @@ mod linux {
         Some(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    pub(super) fn pidfd_kill(pidfd: &OwnedFd) -> std::io::Result<()> {
-        // SAFETY: the descriptor is a live pidfd owned by the registry.
+    pub(super) fn pidfd_signal(pidfd: &OwnedFd, signal: libc::c_int) -> std::io::Result<bool> {
+        // SAFETY: the descriptor is the original pidfd owned by the registry.
         let result = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
                 pidfd.as_raw_fd(),
-                libc::SIGKILL,
+                signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
             )
         };
         if result == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let error = std::io::Error::last_os_error();
-        // The child exited between the listing and the stop: already done.
         if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
+            Ok(false)
         } else {
             Err(error)
         }
+    }
+
+    pub(super) fn pidfd_kill(pidfd: &OwnedFd) -> std::io::Result<()> {
+        pidfd_signal(pidfd, libc::SIGKILL).map(|_| ())
     }
 }
 
@@ -1052,6 +1310,77 @@ mod tests {
         drop(job);
         assert!(!running().iter().any(|row| row.pid == pid));
         assert!(!stop(pid).expect("an unlisted pid is not an error"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removed_control_never_selects_another_row_with_the_same_pid() {
+        let work = ChildWork::background("exact registration control test");
+        // This impossible pid has no pidfd. Two rows deliberately share its
+        // number so any accidental PID search would select the second row.
+        let first = register(Some(u32::MAX), std::ffi::OsStr::new("fixture"), work)
+            .expect("first registration");
+        let second = register(Some(u32::MAX), std::ffi::OsStr::new("fixture"), work)
+            .expect("second registration");
+        let stale = first.control();
+        assert_ne!(first.key, second.key);
+        drop(first);
+        assert!(!stale
+            .signal(super::super::ProcessSignal::Resume)
+            .expect("stale registration query"));
+        stale.start_kill().expect("a removed key is already gone");
+        assert!(registry().entries.contains_key(&second.key));
+        drop(second);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn registered_control_without_original_pidfd_refuses_signals() {
+        let registration = register(
+            Some(u32::MAX),
+            std::ffi::OsStr::new("fixture"),
+            ChildWork::background("missing pidfd control test"),
+        )
+        .expect("registration");
+        let control = registration.control();
+        assert_eq!(
+            control.start_kill().expect_err("no original pidfd").kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            control
+                .signal(super::super::ProcessSignal::Terminate)
+                .expect_err("no original pidfd")
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        drop(registration);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn registered_control_kills_root_while_waiter_owns_child() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (mut child, job) = spawn_job_owned(
+            &mut sleeper(),
+            ChildWork::background("registered root kill test"),
+        )
+        .expect("spawn owned child");
+        let control = job.registered_control().expect("actual registration");
+        let waiter = tokio::spawn(async move { child.wait().await });
+        tokio::task::yield_now().await;
+        control.start_kill().expect("kill original pidfd");
+        let status = tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("waiter completes")
+            .expect("waiter task")
+            .expect("child wait");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        drop(job);
+        assert!(!control
+            .signal(super::super::ProcessSignal::Resume)
+            .expect("retired registration query"));
     }
 
     #[cfg(target_os = "linux")]

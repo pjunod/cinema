@@ -1,6 +1,8 @@
 # Operation progress — what the finite model can establish
 
-**Status:** independently approved; all nine configurations qualified. Delivery and the current main gate are recorded in the status page.
+**Status:** all nine configurations qualified at the original reviewed
+source. The adaptive/current-main integration requires fresh source mapping
+and promotion checks. See the status page for delivery and gate results.
 
 Companion to [README.md](README.md) (commands and configuration registry)
 and [WAIT-MAP.md](WAIT-MAP.md) (source waits and external boundaries).
@@ -91,6 +93,41 @@ queries count expired source custody, and the daemon caches that count for
 Activity and its sampler warning. These reads have no effect on claim,
 renewal, physical settlement, or any modeled transition. The focused queue
 regressions cover the observable rates and warnings.
+
+## Composed main/effort source correspondence — 2026-10-28
+
+The resolved merge combines maintenance `96ab7f0e82de` and main
+`66a33d723096`. The exact resolved source bytes are recorded in `mapping.json`;
+this source-only review does not qualify the new merge or transfer either
+parent's execution receipts. Earlier review and model qualification identities
+below remain historical.
+
+Main's caption-kind demand predicates, managed-v2 active resource view, exact
+predecessor/transaction guards and strict rewind fixtures are retained. The
+selected library kinds keep their source-domain/provider requirements. Caption
+work can compete for existing resources; caption fairness and online schema
+upgrade correctness remain outside these finite models. The progressive speech
+path retains the effort's original restart admission through its capacity wait
+and the admitted work; this adds no native-close or resource-refund witness.
+
+The effort's `finish_original_controller` anchor, retained heartbeat/token mutex
+and acknowledged/resolved retirement abstraction remain authoritative. The old
+move-consuming `finish(mut self)` anchor is not restored. Failed joins,
+ambiguous retirement, last-alias release, native closure and the separate title
+requalification read/bind TOCTOU keep their recorded limits. Queue renewal and
+resource-currentness SQL are byte-identical to both parents; the selected
+fragment admission remains try-only. Conformance registration is unchanged. The
+formal-publication module is identical to maintenance; its sole difference
+from main relocates an Arc import into the replicated test module.
+
+Six distinct mapped files require new whole-file pins: the shared queue,
+replicated store, SQLite store, conformance parent, daemon state and transcode
+manager constructor. Every mapped anchor remains unique. Both parents' source
+reviews and exclusions, including main's subtitle/managed-v2 authority and the
+effort's title/Linux-cfg review, are preserved. Models, configurations, bounds,
+fairness premises, properties, action/check/test inventories and validators do
+not change. No tests, compilers or models ran for this correspondence review;
+no new acceptance or qualification is claimed.
 
 ## Artifact-only text translation — scoped source review on 2026-10-28
 

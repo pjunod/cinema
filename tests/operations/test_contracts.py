@@ -2007,6 +2007,31 @@ assert.equal(context.ACT_TIMER, null);
                 for name, block in jobs.items():
                     self.assertTrue(set(workflow_job_needs(block)) <= jobs.keys(), name)
 
+    def test_effort_compile_pool_checks_real_bounds_before_compilation(self):
+        job = workflow_job_blocks(".github/workflows/effort-ci.yml")["rust_compile"]
+        header = job.split("    steps:", 1)[0]
+        self.assertEqual(self_hosted_label_sets(header), [("ci-nonvoter-compile-amd64",)])
+        self.assertIn("options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096", header)
+        steps = workflow_step_blocks(job)
+        bound_check = steps["Verify effective nonvoter resource bounds"]
+        for fact in (
+            "memory.max=21474836480",
+            "memory.swap.max=0",
+            "cpu.max=400000 100000",
+            "cpuset.cpus.effective=0-3",
+            "pids.max=4096",
+            'if [ "$actual" != "$expected" ]; then',
+        ):
+            self.assertIn(fact, bound_check)
+        names = list(steps)
+        self.assertLess(names.index("Verify effective nonvoter resource bounds"), names.index("Check out the candidate"))
+        self.assertLess(names.index("Require the gate image built from this tree"),
+                        names.index("Compile every Rust target without executing tests"))
+        compile_step = steps["Compile every Rust target without executing tests"]
+        self.assertIn("make effort-rust-check", compile_step)
+        self.assertIn("make hiqlite-vendor-clippy", compile_step)
+        self.assertNotIn("cargo test", job)
+
     def test_pr_ci_selects_expensive_surfaces_and_has_one_aggregate_gate(self):
         workflow = read(".github/workflows/ci.yml")
         fast_lane = read(".github/workflows/main-fast-lane.yml")
@@ -3687,6 +3712,22 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--test store_contract -- --test-threads=1", makefile)
         self.assertIn("--features cluster-read-cost-validation,hiqlite-contract-tests", makefile)
 
+    def test_official_rust_matrix_preserves_the_legacy_job_identity(self):
+        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
+        matrices = [json.loads(value) for value in re.findall(r"rust_matrix=([^']+)", scope)]
+        self.assertEqual(matrices, [{"partition": ["core", "store", "daemon"]}, {"include": [{}]}])
+        check = jobs["check"]
+        self.assertIn("name: Rust unit and SQLite contracts", check)
+        self.assertIn("matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}", check)
+        steps = workflow_step_blocks(check)
+        self.assertIn("!matrix.partition && inputs.workspace_rust_evidence == ''",
+                      steps["Run format, Clippy, unit, and SQLite contracts"])
+        self.assertIn("!matrix.partition || matrix.partition == 'core'",
+                      steps["Validate HDR measurement colour conversion"])
+        self.assertEqual(workflow_step_scalar(steps["Run an official Rust partition"], "if"),
+                         "matrix.partition")
+
     def test_official_store_verdict_requires_shard_union_and_full_lineage(self):
         jobs = workflow_job_blocks(".github/workflows/ci.yml")
         shard_jobs = workflow_job_blocks(".github/workflows/store-shards.yml")
@@ -4355,7 +4396,7 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertEqual(len(contract_commands), 7)
         self.assertEqual(contract_commands[0], 'test "$(uname -s)" = Linux')
-        self.assertIn("PLURX_EXPECT_TEST_COUNT=79", contract_commands[1])
+        self.assertIn("PLURX_EXPECT_TEST_COUNT=85", contract_commands[1])
         self.assertIn("PLURX_EXPECT_TEST_NAMES=", contract_commands[1])
         self.assertIn("scripts/require-test-count", contract_commands[1])
         self.assertIn("transport_recovery --lib", contract_commands[1])
@@ -5242,6 +5283,13 @@ assert.equal(context.ACT_TIMER, null);
                         # main that takes inputs, with no content pin or switch.
                         self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
                         self.assertRegex(workflow, r"(?m)^on:\n  workflow_dispatch:\n    inputs:\n")
+                        self.assertNotRegex(workflow, r"(?m)^  (push|pull_request|pull_request_target|schedule|workflow_call):")
+                        self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [f"${{{{ {main_only} }}}}"])
+                    elif profile.get("trust") == "content":
+                        # An unconditional production route still needs
+                        # CI Fleet's reviewed content policy and the main ref.
+                        self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
+                        self.assertRegex(workflow, r"(?m)^on:\n  workflow_dispatch:\n\njobs:\n")
                         self.assertNotRegex(workflow, r"(?m)^  (push|pull_request|pull_request_target|schedule|workflow_call):")
                         self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [f"${{{{ {main_only} }}}}"])
                     else:

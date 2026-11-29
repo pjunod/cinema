@@ -1885,11 +1885,13 @@ impl DvTitleRide {
     /// Start the scanner from the pass's held source capability. A budgeted
     /// scan reads exclusively through the shared source service bridge. The
     /// caller retains and joins this task through scanner and read cleanup.
+    #[cfg(target_os = "linux")]
     fn spawn(
         &self,
         source: &std::fs::File,
         runtime_cache: &Path,
         wall_time: Duration,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Option<DvTitleScan> {
         let held = match source.try_clone() {
             Ok(held) => held,
@@ -1898,14 +1900,26 @@ impl DvTitleRide {
                 return None;
             }
         };
+        let cancel = cancel
+            .cloned()
+            .or_else(plurx_core::process::bounded::cancellation)
+            .unwrap_or_default()
+            .child_token();
+        let source_budget = crate::background_jobs::source_budget();
+        if source_budget.is_none() {
+            return Some(DvTitleScanInput::spawn(
+                held,
+                self.tools.scanner.clone(),
+                self.stream_index.to_string(),
+                wall_time,
+                cancel,
+            ));
+        }
+        let keeper = plurx_core::process::bounded::original_keeper();
         let scanner = self.tools.scanner.clone();
         let runtime_cache = runtime_cache.to_owned();
         let index = self.stream_index.to_string();
-        let source_budget = crate::background_jobs::source_budget();
         let pause = plurx_core::process::bounded::source_pause_controller();
-        let cancel = plurx_core::process::bounded::cancellation()
-            .unwrap_or_default()
-            .child_token();
         let worker_cancel = cancel.clone();
         let task = tokio::spawn(async move {
             let work = async move {
@@ -1949,9 +1963,17 @@ impl DvTitleRide {
                     None => work.await,
                 }
             };
-            match pause {
-                Some(pause) => plurx_core::process::bounded::pausable(pause, work).await,
-                None => work.await,
+            let paced = async move {
+                match pause {
+                    Some(pause) => plurx_core::process::bounded::pausable(pause, work).await,
+                    None => work.await,
+                }
+            };
+            match keeper {
+                Some(keeper) => {
+                    plurx_core::process::bounded::with_original_work_keeper(keeper, paced).await
+                }
+                None => paced.await,
             }
         });
         Some(DvTitleScan { task, cancel })
@@ -1992,6 +2014,83 @@ impl DvTitleRide {
             })
             .map_err(refused)
             .ok()
+    }
+}
+
+// Field order closes the original held descriptor before releasing its
+// original admission, including when the spawned future was never polled.
+#[cfg(target_os = "linux")]
+struct DvTitleScanInput {
+    held: std::fs::File,
+    scanner: std::path::PathBuf,
+    index: String,
+    cancel: tokio_util::sync::CancellationToken,
+    keeper: Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
+    pause: Option<plurx_core::process::bounded::SourcePauseController>,
+}
+
+#[cfg(target_os = "linux")]
+impl DvTitleScanInput {
+    fn spawn(
+        held: std::fs::File,
+        scanner: std::path::PathBuf,
+        index: String,
+        wall_time: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> DvTitleScan {
+        let input = Self {
+            held,
+            scanner,
+            index,
+            cancel: cancel.clone(),
+            keeper: plurx_core::process::bounded::original_keeper(),
+            pause: plurx_core::process::bounded::source_pause_controller(),
+        };
+        let task = tokio::spawn(async move { input.run(wall_time).await });
+        DvTitleScan { task, cancel }
+    }
+
+    async fn run(
+        self,
+        wall_time: Duration,
+    ) -> Result<plurx_core::process::bounded::Output, String> {
+        use plurx_core::process::bounded;
+        use std::os::fd::AsRawFd;
+        let keeper = self.keeper.clone();
+        let cancel = self.cancel.clone();
+        let pause = self.pause.clone();
+        let work = async move {
+            let mut command = tokio::process::Command::new(&self.scanner);
+            command.args(["/proc/self/fd/3", &self.index]);
+            crate::ffmpeg::inherit_raw_file_descriptors_with_cwd(
+                &mut command,
+                &[(self.held.as_raw_fd(), 3)],
+                None,
+            );
+            let output = bounded::output_command_clean_env(
+                &mut command,
+                wall_time,
+                64 * 1024,
+                plurx_core::process::ChildWork::background(
+                    "complete-title Dolby Vision scan (content-analysis pass)",
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string());
+            drop(self); // Keep the whole input, not independently captured fields.
+            output
+        };
+        let work = bounded::cancellable(cancel, work);
+        let work = async {
+            match pause {
+                Some(pause) => bounded::pausable(pause, work).await,
+                None => work.await,
+            }
+        };
+        match keeper {
+            Some(keeper) => bounded::with_original_work_keeper(keeper, work).await,
+            None => work.await,
+        }
     }
 }
 
@@ -3261,7 +3360,7 @@ async fn build_attested_pass(
         #[cfg(target_os = "linux")]
         let dv_title = match DvTitleRide::for_file(file, probed.expectation.stream_index).await {
             Some(ride) => ride
-                .spawn(source, runtime_cache, budget)
+                .spawn(source, runtime_cache, budget, cancel)
                 .map(|task| (ride, task)),
             None => None,
         };
@@ -3399,6 +3498,17 @@ async fn build_with_args_shared(
         None,
     )
     .await
+}
+
+#[cfg(target_os = "linux")]
+async fn settle_original_index_group(pid: u32) {
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    while !plurx_core::process::bounded::source_group_quiescent(pid as i32, false)
+        .await
+        .unwrap_or(false)
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3665,6 +3775,10 @@ async fn build_with_args_owned(
                     Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = source_pause_pid {
+            settle_original_index_group(pid).await;
         }
         return all(IndexOutcome::Failed(Box::new(IndexFailure::new(
             IndexFailureCode::IndexProcessFailed,
@@ -3935,13 +4049,7 @@ async fn build_with_args_owned(
     }
     #[cfg(target_os = "linux")]
     if let Some(pid) = source_pause_pid {
-        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-        while !plurx_core::process::bounded::source_group_quiescent(pid as i32, false)
-            .await
-            .unwrap_or(false)
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        settle_original_index_group(pid).await;
     }
     // `scan` is `None` unless the reader ran to the end of the stream: a
     // scan that did not finish cannot vouch that no slave failed.
@@ -4222,6 +4330,8 @@ mod equality_tests;
 /// future is dropped.
 #[cfg(test)]
 mod ride_along_tests;
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+pub(crate) use ride_along_tests::paced_index_until_reclaimed;
 
 #[cfg(test)]
 #[path = "fragindex/refit_acceptance_tests.rs"]

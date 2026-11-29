@@ -933,7 +933,9 @@ pub(crate) async fn worker_pass(
                 continue;
             }
             match state.transcode.admit_progressive_speech(shutdown).await {
-                Some(a) if state.transcode.speech_capacity_available(&a) => Some(a),
+                Some(a) if state.transcode.speech_capacity_available(&a) => {
+                    Some(std::sync::Arc::new(a))
+                }
                 _ => continue,
             }
         };
@@ -977,10 +979,11 @@ pub(crate) async fn worker_pass(
                 &source,
                 &fence,
                 &cancel,
-                admission.as_ref(),
+                admission.as_deref(),
                 expected_model_identity.as_deref(),
             ),
         );
+        let operation = crate::subtitle_models::admitted_work::scope(admission.as_ref(), operation);
         let operation = async {
             if !model {
                 crate::background_jobs::budgeted(fence.source_budget(), operation).await

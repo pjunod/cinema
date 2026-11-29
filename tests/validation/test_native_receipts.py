@@ -306,7 +306,7 @@ class NativeSpecBoundaryTests(unittest.TestCase):
 class NativeCaseReceiptTests(unittest.TestCase):
     def test_current_case_specs_match_reviewed_boundary_and_refuse_extensions(self):
         root = Path(__file__).resolve().parents[2]
-        specs = native.FAMILY_SPECS['tv_navigation']
+        specs = [*native.FAMILY_SPECS['tv_navigation'], native.CASE_TRANSCRIPT]
         source = {path: (root / path).read_bytes() for path in specs}
         tree = ''.join('100644 blob ' + 'a' * 40 + '\t' + path + '\0' for path in specs)
         extended_path = 'clients/apple/project.yml'
@@ -334,6 +334,9 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 with self.subTest(path=extended_path, extension=extension), self.assertRaisesRegex(
                         ReceiptError, '^Unreviewed native build specification: ' + extended_path.replace('.', '[.]') + '$'):
                     native.case_input_compatibility('original', 'current')
+            extended_path, extension = native.CASE_TRANSCRIPT, b'\n# unreviewed parser change\n'
+            with self.assertRaisesRegex(ReceiptError, 'Unreviewed native transcript parser'):
+                native.case_input_compatibility('original', 'current')
 
     def receipt(self):
         selected = ['Suite/testOne', 'Suite/testTwo']
@@ -372,6 +375,43 @@ class NativeCaseReceiptTests(unittest.TestCase):
             with self.subTest(log=log[:100]), self.assertRaises(ReceiptError):
                 native.case_outcomes(log, selected)
 
+    def test_named_xctest_timeout_retains_only_reconciled_passes(self):
+        receipt = self.receipt()
+        restart = 'Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.'
+        timeout = (
+            "exceeded execution time allowance of 3 minutes. The test may have hung; "
+            "check Xcode's test report for additional diagnostics. If the test requires additional time, "
+            "use -[XCTestCase executionTimeAllowance] or one of xcodebuild's command-line overrides."
+        )
+        log = self.log().replace('failed (2.345 seconds).', timeout) + restart + '\n'
+        failure = {'targetName': 'plurx-tvOSUITests', 'testIdentifierString': 'Suite/testTwo()',
+                   'failureText': 'Test exceeded execution time allowance of 3 minutes'}
+        receipt['test_summary']['testFailures'] = [failure]
+        with patch.object(native, 'required_tests', return_value=receipt['required_tests']), \
+                patch.object(native, 'full_source_digest', return_value='digest'):
+            self.assertEqual(native.verify_tv_cases(receipt, log, 'a' * 40), {'Suite/testOne'})
+            for broken in (log.replace(restart, ''), restart + '\n' + log, log + self.log()):
+                with self.subTest(log=broken), self.assertRaises(ReceiptError):
+                    native.verify_tv_cases(receipt, broken, 'a' * 40)
+            for changes in ({'testIdentifierString': 'Suite/testOne()'},
+                            {'failureText': 'Test exceeded execution time allowance of 4 minutes'},
+                            {'targetName': 'other'}):
+                wrong = {**receipt['test_summary'], 'testFailures': [{**failure, **changes}]}
+                with self.subTest(changes=changes), self.assertRaises(ReceiptError):
+                    native.verify_tv_cases({**receipt, 'test_summary': wrong}, log, 'a' * 40)
+            legacy = {**receipt, 'case_results': {}, 'error': 'Native named outcomes and result summary disagree'}
+            producer = b'pinned pre-timeout producer'
+            with patch.object(native, 'CASE_PRE_TIMEOUT_RUNNER_SHA256', hashlib.sha256(producer).hexdigest()), \
+                    patch.object(native.subprocess, 'check_output', return_value=producer) as show:
+                self.assertEqual(native.verify_tv_cases(legacy, log, 'a' * 40), {'Suite/testOne'})
+                show.return_value = b'different producer'
+                with self.assertRaises(ReceiptError):
+                    native.verify_tv_cases(legacy, log, 'a' * 40)
+            with patch.object(native.subprocess, 'check_output', return_value=producer), \
+                    patch.dict(native.BUILD_SPECS, {'scripts/apple-tv-navigation-test': hashlib.sha256(producer).hexdigest()}):
+                with self.assertRaisesRegex(ReceiptError, 'Legacy native receipt cannot prove a named timeout'):
+                    native.verify_tv_cases({**receipt, 'schema': 1}, log, 'a' * 40)
+
     def test_legacy_failed_source_requires_the_exact_reviewed_full_producer(self):
         receipt = self.receipt()
         receipt['schema'] = 1
@@ -392,10 +432,12 @@ class NativeCaseReceiptTests(unittest.TestCase):
         trees = [f'100644 blob {oid}\t{path}\0' for oid in ('a' * 40, 'b' * 40)]
         with patch.object(native, 'regular_inputs'), \
                 patch.object(native, 'FAMILY_SPECS', {'tv_navigation': []}), \
-                patch.object(native, 'FIXTURE_TRANSITIONS', {path: pair}):
+                patch.object(native, 'FIXTURE_TRANSITIONS',
+                             {path: (*pair, native.HISTORICAL_FIXTURE_INVALIDATIONS)}):
             with patch.object(native, 'git', side_effect=trees), \
                     patch.object(native.subprocess, 'check_output', side_effect=[old, new]):
-                self.assertEqual(native.case_input_compatibility('old', 'new'), native.TRANSITION_INVALIDATES)
+                self.assertEqual(native.case_input_compatibility('old', 'new'),
+                                 native.HISTORICAL_FIXTURE_INVALIDATIONS)
             with patch.object(native, 'git', side_effect=trees), \
                     patch.object(native.subprocess, 'check_output', side_effect=[old, new + b' extra']), \
                     self.assertRaises(ReceiptError):
@@ -403,6 +445,42 @@ class NativeCaseReceiptTests(unittest.TestCase):
             with patch.object(native, 'git', side_effect=[trees[0], trees[1].replace('100644', '100755')]), \
                     self.assertRaises(ReceiptError):
                 native.case_input_compatibility('old', 'new')
+
+    def test_fixture_transitions_invalidate_only_their_affected_journeys(self):
+        shared = 'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift'
+        historical = 'clients/apple/UITests/TVNavigationTestCase.swift'
+        affected = {
+            shared: {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'},
+            historical: native.HISTORICAL_FIXTURE_INVALIDATIONS,
+        }
+
+        def contents(path, revision):
+            return f'{path} {revision}'.encode()
+
+        approved = {
+            path: (hashlib.sha256(contents(path, 'old')).hexdigest(),
+                   hashlib.sha256(contents(path, 'new')).hexdigest(),
+                   journeys)
+            for path, journeys in affected.items()
+        }
+        for changed in ({shared}, {shared, historical}):
+            def tree(*args):
+                return ''.join(
+                    f"100644 blob {('b' if args[-1] == 'new' and path in changed else 'a') * 40}\t{path}\0"
+                    for path in affected
+                )
+
+            def show(command, timeout):
+                revision, path = command[-1].split(':', 1)
+                return contents(path, revision)
+
+            with self.subTest(changed=changed), patch.object(native, 'regular_inputs'), \
+                    patch.object(native, 'FAMILY_SPECS', {'tv_navigation': []}), \
+                    patch.object(native, 'FIXTURE_TRANSITIONS', approved), \
+                    patch.object(native, 'git', side_effect=tree), \
+                    patch.object(native.subprocess, 'check_output', side_effect=show):
+                self.assertEqual(native.case_input_compatibility('old', 'new'),
+                                 set().union(*(affected[path] for path in changed)))
 
     def test_local_resume_plan_requires_reauthenticated_original_records(self):
         plan = {'scope': {'pr': 1}, 'current_commit': 'current', 'current_run': 2,

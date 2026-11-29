@@ -15,6 +15,7 @@
 //!   value is pending, and the response exposes only the durable state.
 //! - Implementations are shared via `Arc`, never cloned per-request.
 
+pub mod adaptive_resource_attempts;
 pub mod analysis_coordination;
 mod analysis_source_scope;
 mod copy_index_v3;
@@ -55,6 +56,8 @@ pub mod sharing_receiver_retirement;
 pub use sharing_receiver_retirement::SharingReceiverRetirementStore;
 pub mod sharing_receiver_sessions;
 pub use sharing_receiver_progress::SharingReceiverProgressStore;
+#[cfg(any(test, feature = "hiqlite-store"))]
+pub(crate) mod sharing_source_layout;
 #[cfg(feature = "hiqlite-store")]
 pub(crate) mod sharing_source_schema;
 pub use sharing_receiver_sessions::SharingReceiverSessionStore;
@@ -186,7 +189,7 @@ pub use applied_view::{
 pub use applied_view::{
     AppliedRoute, AppliedSettings, AppliedSnapshot, AppliedTable, AppliedView, AppliedViewMetrics,
     AppliedViewObservation, FactInstant, SettingsDigest, SettingsWriteFloor, StampCheck,
-    ViewFallback, ViewSource, ViewStamp, APPLIED_VIEW_TABLES,
+    ViewFallback, ViewSource, ViewStamp, APPLIED_VIEW_TABLES, LIBRARY_RECEIPT_WATCH_TABLE,
 };
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite;
@@ -264,6 +267,7 @@ mod consistent_read_census;
 
 #[macro_use]
 pub mod background_jobs;
+pub(crate) mod encoded_output_publications;
 pub use background_jobs::{AnalysisViewerInterest, ArtifactViewerInterest, BackgroundJobStore};
 mod background_job_turns;
 pub mod background_jobs_artwork;
@@ -296,6 +300,9 @@ pub mod classification_schedule;
 mod copy_index_v3_tests;
 pub(crate) mod curation_sql;
 mod custody_retention;
+pub mod dv_m7_attempts;
+pub mod dv_m7_outcomes;
+pub mod dv_m7_receipts;
 pub mod dv_refit_jobs;
 pub mod dv_title_jobs;
 mod dv_title_jobs_schema;
@@ -304,7 +311,10 @@ mod library_annotations_schema;
 mod library_curation_schema;
 pub mod offline_claim;
 pub mod offline_expiry;
+mod planning_capacity;
 pub mod replicated;
+mod resource_settings_schema;
+pub use planning_capacity::{CapacityInstallation, PlanningCapacity};
 pub mod scan_request_v2;
 mod source_leases;
 #[cfg(all(test, feature = "hiqlite-store"))]
@@ -772,6 +782,12 @@ pub(crate) const MEDIA_SESSION_PREPARATIONS_SCHEMA: &str =
         updated_at_ms                      INTEGER NOT NULL,
         PRIMARY KEY (user_id, playback_id)
     ) STRICT;";
+
+// Common caps for ordinary and adaptive session preparation.
+pub(crate) const MEDIA_SESSION_MAX_CURRENT_PER_USER: i64 = 64;
+pub(crate) const MEDIA_SESSION_MAX_SESSION_ROWS_PER_USER: i64 = 4_096;
+pub(crate) const MEDIA_SESSION_MAX_OWNED: i64 = 4_096;
+pub(crate) const MEDIA_SESSION_MAX_MEDIA_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_000;
 
 /// The server-owned recovery epoch, on the session row that carries it.
 ///
@@ -2114,6 +2130,9 @@ pub struct PlaybackPlanningSnapshot {
     pub file: crate::domain::MediaFile,
     pub probe_json: Option<String>,
     pub settings: BTreeMap<String, String>,
+    /// Saved intent and independently verified installation from this same
+    /// statement. Raw numeric/companion bytes remain unchanged in settings.
+    pub capacity: PlanningCapacity,
     pub generation: i64,
     /// The file's item title, sub-selected in the same statement, so a
     /// session start that names its item for attribution needs no
@@ -2544,6 +2563,8 @@ pub mod keys {
     /// right number is a property of the silicon: a discrete card with two
     /// NVENC chips is not a NUC.
     pub const MAX_HW_SESSIONS: &str = "transcode.max_hw_sessions";
+    /// Versioned operator provenance bound to the stored numeric bytes.
+    pub const MAX_HW_SESSIONS_PROVENANCE: &str = "transcode.max_hw_sessions.provenance";
     /// Background readers per configured source root, default 2 (1-16).
     /// One additional slot is reserved for live demand. The replicated
     /// writer applies lower limits to new admissions without stopping readers.
@@ -2566,6 +2587,8 @@ pub mod keys {
     /// write pins one machine's core count on the whole cluster — which is why
     /// the page sends this field only when an operator actually moved it.
     pub const SW_POOL_THREADS: &str = "transcode.software_pool_threads";
+    /// Absent legacy provenance never proves an intentional Automatic choice.
+    pub const SW_POOL_THREADS_PROVENANCE: &str = "transcode.software_pool_threads.provenance";
     /// Disk the pre-transcode cache may occupy, in gigabytes. `0` turns the
     /// cache off: nothing is produced, and what is already there is evicted.
     ///
@@ -2699,6 +2722,18 @@ pub trait SettingsStore: Send + Sync + 'static {
     /// single snapshot keeps those values mutually consistent and, on a
     /// replicated backend, avoids paying one linearizable read per field.
     async fn settings_snapshot(&self) -> Result<BTreeMap<String, String>, StoreError>;
+    /// Exact revision and four stored capacity keys from one snapshot. None
+    /// means absent/partial/unknown schema: no adaptive typed write is allowed.
+    async fn resource_capacity_snapshot(
+        &self,
+    ) -> Result<Option<crate::resource_settings::CapacitySnapshot>, StoreError>;
+    /// Atomic operator mode/limit update. Every legacy numeric writer changes
+    /// this revision too, including a same-value UPSERT. False is a stale form,
+    /// not success; no key is written on that path.
+    async fn put_resource_capacity(
+        &self,
+        update: &crate::resource_settings::CapacityUpdate,
+    ) -> Result<bool, StoreError>;
     /// One setting as this node's own replica holds it, read without
     /// consensus and without a leader round trip.
     ///
@@ -2804,6 +2839,9 @@ pub(crate) fn validate_generated_settings(
     expected_generation: i64,
     values: &[(&str, &str)],
 ) -> Result<(), StoreError> {
+    crate::resource_settings::validate_legacy_keys(
+        std::iter::once(generation_key).chain(values.iter().map(|(key, _)| *key)),
+    )?;
     let next = expected_generation
         .checked_add(1)
         .ok_or_else(|| StoreError::Database("settings generation exhausted".to_owned()))?;
@@ -3150,6 +3188,115 @@ pub trait LibraryChannelStore: Send + Sync + 'static {
     ) -> Result<Option<crate::library_channels::LibraryChannelGeneration>, StoreError>;
 }
 
+// Both backends inspect latent and active capture commitments in one snapshot.
+// Unknown states and unknown rule enablement conservatively withhold a trial.
+#[cfg(target_os = "linux")]
+const DVR_TRIAL_OBLIGATIONS_CLEAR_SQL: &str = "SELECT NOT (
+    EXISTS(SELECT 1 FROM dvr_recordings WHERE state IS NULL OR state NOT IN
+        ('done','partial','failed','missed','cancelled','deleted'))
+    OR EXISTS(SELECT 1 FROM dvr_rules WHERE enabled IS NULL OR enabled != 0)
+) AS count";
+
+/// Original database authority retained with a finite trial through its close.
+#[cfg(target_os = "linux")]
+pub struct DvrTrialExclusion(DvrTrialExclusionKind);
+
+#[cfg(target_os = "linux")]
+enum DvrTrialExclusionKind {
+    Sqlite,
+    #[cfg(feature = "hiqlite-store")]
+    Replicated {
+        owner: ::hiqlite::LocalSingletonWriteAuthority,
+        changes: Arc<::hiqlite::AppliedWatch>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for DvrTrialExclusion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DvrTrialExclusion").finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DvrTrialExclusion {
+    /// The same boot still owns the database mutation boundary.
+    pub fn is_current(&self) -> bool {
+        match &self.0 {
+            DvrTrialExclusionKind::Sqlite => true,
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Replicated { owner, changes } => {
+                owner.is_current() && !changes.moved()
+            }
+        }
+    }
+
+    /// A non-owning observer for the original trial driver.
+    #[must_use]
+    pub fn invalidation(&self) -> DvrTrialInvalidation {
+        match &self.0 {
+            DvrTrialExclusionKind::Sqlite => DvrTrialInvalidation::default(),
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Replicated { owner, changes } => {
+                DvrTrialInvalidation(Some((owner.watch(), Arc::clone(changes))))
+            }
+        }
+    }
+}
+
+/// Signals durable capture changes or loss of replicated database authority.
+/// This observer retains no authority to hold or release the membership gate.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default)]
+pub struct DvrTrialInvalidation(
+    #[cfg(feature = "hiqlite-store")]
+    Option<(
+        ::hiqlite::LocalSingletonAuthorityWatch,
+        Arc<::hiqlite::AppliedWatch>,
+    )>,
+);
+
+#[cfg(target_os = "linux")]
+impl DvrTrialInvalidation {
+    #[must_use]
+    pub fn moved(&self) -> bool {
+        #[cfg(feature = "hiqlite-store")]
+        if let Some((membership, changes)) = &self.0 {
+            return !membership.is_current() || changes.moved();
+        }
+        false
+    }
+
+    pub async fn changed(&self) {
+        #[cfg(feature = "hiqlite-store")]
+        if let Some((membership, changes)) = &self.0 {
+            tokio::select! {
+                () = membership.invalidated() => {},
+                () = changes.changed() => {},
+            }
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
+
+    /// The replicated watch's shared allocation and two subscribed revisions.
+    /// The observer and the Arc handle are already in the charged signal.
+    #[must_use]
+    pub fn requested_heap_bytes() -> Option<usize> {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            let revisions = applied_view::DVR_TRIAL_WATCH_TABLES
+                .len()
+                .checked_mul(std::mem::size_of::<(::hiqlite::AppliedSlot, u64)>())?;
+            std::mem::size_of::<::hiqlite::AppliedWatch>()
+                .checked_add(2 * std::mem::size_of::<usize>())?
+                .checked_add(revisions)
+        }
+        #[cfg(not(feature = "hiqlite-store"))]
+        Some(0)
+    }
+}
+
 /// Recording rules, the airings they and people schedule, and reminders.
 ///
 /// Three habits run through every method here, and each one exists because of
@@ -3166,6 +3313,24 @@ pub trait LibraryChannelStore: Send + Sync + 'static {
 ///   so a 30-second progress write racing a viewer's Stop cannot erase it.
 #[async_trait]
 pub trait DvrStore: Send + Sync + 'static {
+    /// Local capture commits use the serving daemon's protected entry path.
+    /// The backend must separately grant exclusive authority for a trial.
+    #[cfg(target_os = "linux")]
+    fn has_local_dvr_commit_authority(&self) -> bool {
+        false
+    }
+
+    /// Prove the absence of capture obligations while owning the backend's
+    /// relevant writer boundary. The caller retains this through trial close
+    /// and rechecks its local capture epoch before entering physical work.
+    #[cfg(target_os = "linux")]
+    async fn local_dvr_trial_exclusion(
+        &self,
+        _deadline: tokio::time::Instant,
+    ) -> Result<Option<DvrTrialExclusion>, StoreError> {
+        Ok(None)
+    }
+
     async fn list_dvr_rules(&self) -> Result<Vec<crate::dvr::DvrRule>, StoreError>;
 
     async fn get_dvr_rule(&self, id: &str) -> Result<Option<crate::dvr::DvrRule>, StoreError>;
@@ -3956,6 +4121,12 @@ pub trait MediaStore: Send + Sync + 'static {
     /// size and mtime, and a probe to graft onto, or nothing is written and
     /// the answer is `false`. A rescan that replaced the file replaces the
     /// probe too, so a census can never outlive the bytes it described.
+    ///
+    /// Monotonic for one revision: an `inconclusive` record is refused (and
+    /// the answer is `false`) over a record for the same revision, size and
+    /// mtime that is conclusive, or inconclusive after at least as many
+    /// index attempts. Census runs on two nodes are not serialised, so a
+    /// start that stalled must not undo another node's verdict.
     async fn merge_file_probe_hevc_parameter_sets(
         &self,
         file_id: i64,
@@ -6679,6 +6850,7 @@ pub trait TimelineAnnotationStore: Send + Sync + 'static {
 /// The full storage boundary — what plurxd holds as `Arc<dyn Store>`.
 pub trait Store:
     crate::live_tv_resource::LiveTvResourceStore
+    + adaptive_resource_attempts::AdaptiveResourceAttemptStore
     + SharingStore
     + SharingCatalogueStore
     + SharingFileLocatorStore
@@ -6741,6 +6913,7 @@ pub trait Store:
 
 impl<T> Store for T where
     T: crate::live_tv_resource::LiveTvResourceStore
+        + adaptive_resource_attempts::AdaptiveResourceAttemptStore
         + SharingStore
         + SharingCatalogueStore
         + SharingFileLocatorStore

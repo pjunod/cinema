@@ -21,6 +21,9 @@ use plurx_core::store::background_jobs_resources::{StorageDomainApply, StorageDo
 use plurx_core::store::RootRemovalOutcome;
 use queue_fixture::QueueFixture;
 
+#[path = "../src/store/adaptive_resource_attempts/contract_tests.rs"]
+mod adaptive_resource_attempts;
+
 /// Install a mapping for fixture setup using the deferred save/apply API.
 /// Tests that exercise waiting behavior call the two Store methods directly.
 async fn set_storage_domains(
@@ -132,12 +135,16 @@ mod jellyfin_play;
 mod library_schedule;
 #[path = "store_contract/offload.rs"]
 mod offload;
+#[path = "store_contract/planning_capacity.rs"]
+mod planning_capacity;
 #[path = "store_contract/playback_device_caps.rs"]
 mod playback_device_caps;
 #[path = "store_contract/playback_handoffs.rs"]
 mod playback_handoffs;
 #[path = "store_contract/remote.rs"]
 mod remote;
+#[path = "store_contract/resource_settings.rs"]
+mod resource_settings;
 #[path = "store_contract/scan_request_v2.rs"]
 mod scan_request_v2;
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -401,6 +408,10 @@ const SETTINGS_METHODS: &[&str] = &[
     // expected generation uses it.
     "put_settings_if_generation",
     "instance_id",
+    // The typed operator capacity intent and its consistent read; both run on
+    // each backend in store_contract/resource_settings.rs.
+    "resource_capacity_snapshot",
+    "put_resource_capacity",
 ];
 const DV_CONVERSION_METHODS: &[&str] = &[
     "dv_conversion",
@@ -505,6 +516,10 @@ const DVR_METHODS: &[&str] = &[
     "delete_dvr_reminder",
     "transition_dvr_reminders",
     "set_dvr_reminder_state",
+    // The singleton trial's capture census: SQLite in
+    // sqlite/dvr.rs dormant_recordings_and_enabled_rules_block_sqlite_trial_authority,
+    // Hiqlite in membership/directory/invalidation_tests.rs.
+    "local_dvr_trial_exclusion",
 ];
 
 const LIBRARY_CHANNEL_METHODS: &[&str] = &[
@@ -745,6 +760,11 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "request_dv_fel_head",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
+    // store_contract/dv_refit_jobs.rs: versioned M7 reopen, its record and
+    // the administrator's re-evaluation.
+    "reopen_stale_dv_m7_titles",
+    "dv_m7_title_outcome",
+    "clear_dv_m7_title_outcomes",
     "dv_title_readiness",
     "dv_title_demands",
     "dv_title_demands_through",
@@ -752,6 +772,14 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "bind_dv_title_demand",
     "carry_forward_dv_title_verdicts",
     "publish_dv_title_job",
+    "record_dv_m7_receipt",
+    "record_dv_m7_title_facts",
+    "anchor_dv_m7_candidate",
+    "legacy_m7_rate_stop",
+    "supersede_m7_rate_stop",
+    "dv_m7_candidate_slots",
+    "reserve_dv_m7_candidate_slot",
+    "dv_m7_receipt",
     "publish_dv_title_from_analysis",
     "probe_can_preempt_title",
     // F+ curve fits: demand, the one-write fenced publication, the current
@@ -805,11 +833,19 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "publish_transcription_job",
     "publish_copy_output_job",
     "publish_encoded_output_job",
+    // The retained original publication command a lost await reconciles
+    // from; read back after publish and reconcile in background_jobs_copy_output.rs
+    // encoded_output_closed_intent_and_exact_settlement_preserve_copy_history (SQLite).
+    "encoded_output_publication",
     "media_preparation_history",
     "join_analysis_viewer",
     "join_artifact_viewer",
     "analysis_preparation_observation",
     "source_io_holders",
+    // Placement's common source pressure, one QueueSql statement both backends
+    // run; background_jobs_resources.rs
+    // placement_source_pressure_requires_a_matching_stamp_and_distinct_common_holders.
+    "placement_source_pressure",
     "sync_predictions",
     "embedding_for",
     "publish_embedding_job",
@@ -22813,7 +22849,15 @@ fn contract_inventory_matches_every_store_method() {
     // place. Named in BACKGROUND_JOB_METHODS and exercised on both backends by
     // dv_title_jobs::title_verdicts_carry_forward_only_where_the_successor_reproduces_them.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 637, "review the Store method count");
+    // 637 -> 642: five adaptive-playback methods that landed without an
+    // inventory entry, now listed with what covers them:
+    // `resource_capacity_snapshot` and `put_resource_capacity` (cb7bc7588) in
+    // SETTINGS_METHODS, `local_dvr_trial_exclusion` (34eecfab4) in
+    // DVR_METHODS, and `encoded_output_publication` (fd2d5578c, b87f323e6)
+    // and `placement_source_pressure` (93e4e2922) in BACKGROUND_JOB_METHODS.
+    // No new trait or supertrait of `Store`.
+    // 642 -> 653: M7 outcomes, receipts, candidate attempts and supersession.
+    assert_eq!(declared.len(), 653, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -23115,11 +23159,54 @@ async fn every_planning_key_write_moves_the_playback_input_generation() {
         bound.sort_unstable();
         bound.dedup();
         for key in bound {
+            // Limit provenance has one writer, the typed capacity update; a
+            // generic write of it is refused by design.
+            let store_ref = &store;
+            let typed = |choice| async move {
+                let store = store_ref;
+                let revision = store
+                    .resource_capacity_snapshot()
+                    .await
+                    .expect("capacity snapshot")
+                    .expect("capacity schema")
+                    .revision;
+                let mut update = plurx_core::resource_settings::CapacityUpdate {
+                    expected_revision: revision,
+                    hardware_sessions: None,
+                    software_pool_threads: None,
+                };
+                if key == plurx_core::store::keys::MAX_HW_SESSIONS_PROVENANCE {
+                    update.hardware_sessions = Some(choice);
+                } else {
+                    update.software_pool_threads = Some(choice);
+                }
+                assert!(store
+                    .put_resource_capacity(&update)
+                    .await
+                    .expect("typed capacity write"));
+                store
+                    .get_setting(key)
+                    .await
+                    .expect("provenance read")
+                    .expect("the typed write records provenance")
+            };
+            let provenance = key.ends_with(".provenance");
             let before = generation().await;
-            store.put_setting(key, "one").await.expect("insert");
+            let first = if provenance {
+                Some(typed(plurx_core::resource_settings::LimitChoice::Automatic).await)
+            } else {
+                store.put_setting(key, "one").await.expect("insert");
+                None
+            };
             let inserted = generation().await;
             assert!(inserted > before, "{backend}: insert {key}");
-            store.put_setting(key, "two").await.expect("update");
+            if provenance {
+                let second =
+                    typed(plurx_core::resource_settings::LimitChoice::Explicit { value: 3 }).await;
+                assert_ne!(first, Some(second), "{backend}: update {key}");
+            } else {
+                store.put_setting(key, "two").await.expect("update");
+            }
             let updated = generation().await;
             assert!(updated > inserted, "{backend}: update {key}");
             raw.delete_setting(key).await;
@@ -34783,6 +34870,92 @@ async fn media_contract_runs_through_dyn_store() {
             grafted.get("chapters").is_some(),
             "the graft keeps the rest of the probe"
         );
+        // A census run on another node that concluded nothing does not undo
+        // a verdict for the same revision; for a revision the verdict does
+        // not describe, or after more index attempts, it is written.
+        let inconclusive = r#"{"revision":1,"verdict":"inconclusive","size":0,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(!store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                inconclusive
+            )
+            .await
+            .expect("inconclusive over a verdict"));
+        let census_verdict = |probe: Option<String>| -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(&probe.expect("probe JSON"))
+                .expect("probe JSON parses")["plurx_hevc_parameter_sets"]
+                .clone()
+        };
+        assert_eq!(
+            census_verdict(store.get_file_probe_json(movie_file).await.expect("probe"))["verdict"],
+            "varying"
+        );
+        let other_revision = r#"{"revision":1,"verdict":"inconclusive","size":1,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                other_revision
+            )
+            .await
+            .expect("inconclusive for another revision"));
+        let counted = r#"{"revision":1,"verdict":"inconclusive","size":1,"mtime":0,"samples":1,"differing":0,"index_attempts":1}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, counted)
+            .await
+            .expect("a counted index attempt"));
+        assert!(!store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                other_revision
+            )
+            .await
+            .expect("an uncounted run over a counted one"));
+        assert_eq!(
+            census_verdict(store.get_file_probe_json(movie_file).await.expect("probe"))
+                ["index_attempts"],
+            1
+        );
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
+            .await
+            .expect("a verdict over an inconclusive record"));
+        // A record this build cannot read (a later build's verdict) answers
+        // nothing here, so it does not hold back an inconclusive record.
+        let unknown = r#"{"revision":1,"verdict":"later","size":2,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, unknown)
+            .await
+            .expect("an unknown verdict"));
+        let after_unknown = r#"{"revision":1,"verdict":"inconclusive","size":2,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                after_unknown
+            )
+            .await
+            .expect("inconclusive over an unknown verdict"));
+        let no_verdict = r#"{"revision":1,"size":3,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, no_verdict)
+            .await
+            .expect("a record with no verdict"));
+        let after_none = r#"{"revision":1,"verdict":"inconclusive","size":3,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, after_none)
+            .await
+            .expect("inconclusive over a record with no verdict"));
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
+            .await
+            .expect("the verdict again"));
         assert!(!store
             .merge_file_probe_hevc_parameter_sets(empty_file, 2_000, 20, census)
             .await
@@ -44005,6 +44178,9 @@ async fn sqlite_v70_migration_adds_the_read_indexes_and_keeps_the_catalogue() {
         .expect("count read indexes")
     };
     let conn = rusqlite::Connection::open(&path).expect("open downgrade fixture");
+    // The post-migration extensions guard the queue tables this rewind
+    // rewrites; drop them while empty and the reopen reinstalls them.
+    queue_fixture::remove_empty_post_migration_extensions(&conn);
     queue_fixture::remove_common_queue_schema(&conn);
     assert_eq!(
         count_indexes(&conn),
@@ -44233,6 +44409,9 @@ async fn sqlite_v69_migration_from_v68_preserves_file_grants_and_live_analysis_r
     drop(store);
 
     let conn = rusqlite::Connection::open(&path).expect("open downgrade fixture");
+    // The post-migration extensions guard the queue tables this rewind
+    // rewrites; drop them while empty and the reopen reinstalls them.
+    queue_fixture::remove_empty_post_migration_extensions(&conn);
     queue_fixture::remove_common_queue_schema(&conn);
     let current_table: String = conn
         .query_row(

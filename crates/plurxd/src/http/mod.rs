@@ -451,6 +451,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/items/{id}/classification"
         | "/api/v1/items/{id}/photo"
         | "/api/v1/items/{id}/reanalyze"
+        | "/api/v1/items/{id}/m7/reevaluate"
         | "/api/v1/items/{id}/get-it-back"
         | "/api/v1/items/{id}/offload-status"
         | "/api/v1/items/{id}/refresh-artwork"
@@ -651,6 +652,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/server/node"
         | crate::discovery::PATH
         | "/api/v1/settings"
+        | "/api/v1/settings/transcode-capacity"
         | "/api/v1/subtitle-transcription"
         | "/api/v1/subtitle-translation"
         | "/api/v1/subtitle-translation/models"
@@ -787,6 +789,11 @@ fn http_route_group(path: &str) -> usize {
         | hls::QUALITY_SCHEDULE_PATH
         | hls::RETAIN_OUTPUT_PATH
         | crate::media_sessions::CONTROL_PATH => 7,
+        #[cfg(target_os = "linux")]
+        crate::media_sessions::ADAPTIVE_ATTEMPT_PREPARE_PATH
+        | crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH
+        | crate::media_sessions::ADAPTIVE_ATTEMPT_CANCEL_PATH
+        | crate::media_sessions::ADAPTIVE_ATTEMPT_STATUS_PATH => 7,
         _ => 8,
     }
 }
@@ -2119,6 +2126,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/settings", put(system::update_settings))
         .route(
+            "/settings/transcode-capacity",
+            put(system::update_resource_capacity),
+        )
+        .route(
             "/system/https",
             put(https_admin::put).layer(DefaultBodyLimit::max(16 * 1024)),
         )
@@ -2237,6 +2248,7 @@ pub fn router(state: AppState) -> Router {
             post(libraries::reset_root_identity),
         )
         .route("/items/{id}/reanalyze", post(items::reanalyze))
+        .route("/items/{id}/m7/reevaluate", post(items::reevaluate_m7))
         .route("/items/{id}/get-it-back", post(offload::get_it_back))
         .route("/items/{id}/offload-status", get(offload::offload_status))
         .route("/items/{id}/refresh-artwork", post(items::refresh_artwork))
@@ -2680,6 +2692,7 @@ pub fn router(state: AppState) -> Router {
                 crate::media_sessions::MAX_CONTROL_REQUEST_BYTES,
             )),
         )
+        .merge(internal_media_sessions::adaptive_attempt_router())
         .merge(shared_receiver_playback::internal_forwarding_router())
         .route(
             crate::media_sessions::ACTIVATE_PATH,
@@ -3406,9 +3419,52 @@ async fn desktop_http_admission_gate(
         )
             .into_response();
     };
-    next.run(request)
-        .await
-        .map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, Some(admission))))
+    with_http_restart_admission(admission, next.run(request)).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+tokio::task_local! {
+    static HTTP_RESTART_ADMISSION: std::cell::RefCell<Option<HttpRestartAdmission>>;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn with_http_restart_admission(
+    admission: crate::serving_fence::RestartAdmission,
+    response: impl std::future::Future<Output = Response>,
+) -> Response {
+    let mut scope = std::pin::pin!(HTTP_RESTART_ADMISSION.scope(
+        std::cell::RefCell::new(Some(HttpRestartAdmission::Original { _owner: admission })),
+        response,
+    ));
+    let response = scope.as_mut().await;
+    let admission = scope
+        .as_mut()
+        .take_value()
+        .and_then(std::cell::RefCell::into_inner);
+    response.map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, admission)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn retain_relay_restart_admission(
+) -> Option<std::sync::Arc<crate::serving_fence::RestartAdmission>> {
+    HTTP_RESTART_ADMISSION
+        .try_with(|admission| {
+            let mut admission = admission.borrow_mut();
+            let owner = match admission.take()? {
+                HttpRestartAdmission::Original { _owner: owner } => std::sync::Arc::new(owner),
+                HttpRestartAdmission::Shared(owner) => owner,
+            };
+            *admission = Some(HttpRestartAdmission::Shared(std::sync::Arc::clone(&owner)));
+            Some(owner)
+        })
+        .ok()
+        .flatten()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn retain_relay_restart_admission(
+) -> Option<std::sync::Arc<crate::serving_fence::RestartAdmission>> {
+    None
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn desktop_http_admission_gate(
@@ -3419,17 +3475,22 @@ async fn desktop_http_admission_gate(
     next.run(request).await
 }
 
+enum HttpRestartAdmission {
+    Original {
+        _owner: crate::serving_fence::RestartAdmission,
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Shared(std::sync::Arc<crate::serving_fence::RestartAdmission>),
+}
+
 /// Direct response bodies (including Range reconnects) own admission until
 /// delivery finishes or the connection closes, rather than merely to headers.
 struct RestartAdmissionBody {
     body: axum::body::Body,
-    _admission: Option<crate::serving_fence::RestartAdmission>,
+    _admission: Option<HttpRestartAdmission>,
 }
 impl RestartAdmissionBody {
-    fn new(
-        body: axum::body::Body,
-        mut admission: Option<crate::serving_fence::RestartAdmission>,
-    ) -> Self {
+    fn new(body: axum::body::Body, mut admission: Option<HttpRestartAdmission>) -> Self {
         if http_body::Body::is_end_stream(&body) {
             admission.take();
         }
@@ -3519,8 +3580,12 @@ async fn serving_gate(
     };
     let Some(policy) = state.cluster.http_refusal(request.uri().path()) else {
         let response = next.run(request).await;
-        return response
-            .map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, restart_admission)));
+        return response.map(|body| {
+            axum::body::Body::new(RestartAdmissionBody::new(
+                body,
+                restart_admission.map(|owner| HttpRestartAdmission::Original { _owner: owner }),
+            ))
+        });
     };
 
     let mut response = (

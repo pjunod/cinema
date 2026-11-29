@@ -1143,6 +1143,83 @@ struct PeerEndpointManifest {
     endpoints: Vec<plurx_core::sharing::Endpoint>,
 }
 impl SharingManager {
+    /// The end outbox: tell the Source that an import deleted here has ended.
+    /// A `disabled` import that still holds its grant id has not been
+    /// delivered yet; success, an already ended grant or a definitive
+    /// credential refusal settles it. A Source that does not advertise
+    /// [`crate::sharing_client::GRANT_END_FEATURE`] keeps it pending.
+    /// Run the claim loop's next pass now (for example to deliver an end).
+    pub(crate) fn wake_claims(&self) {
+        self.wake.claims.notify_one();
+    }
+    pub(crate) async fn deliver_import_end(
+        &self,
+        state: &AppState,
+        import: plurx_core::sharing::StoredImport,
+    ) -> Result<bool, crate::sharing_client::PeerError> {
+        use crate::sharing_client::{PeerConnection, PeerError, GRANT_END_FEATURE};
+        use plurx_core::{secrets::SharingSecretPurpose, sharing::SharingIdentity};
+        let Some(grant) = import.summary.remote_grant_id else {
+            return Ok(true);
+        };
+        if import.summary.state != "disabled" {
+            return Ok(false);
+        }
+        let local = state
+            .store
+            .sharing_identity(clock_ms())
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        let credentials = ImportCredential::open(self, local.server_id, &import)
+            .map_err(|_| PeerError::Unavailable)?;
+        let source = SharingIdentity {
+            server_id: import.summary.source_server_id,
+            catalogue_epoch: import.summary.catalogue_epoch,
+            created_at_ms: 0,
+        };
+        let (mut peer, identity) =
+            PeerConnection::verified(self, &import.summary.endpoints, &source).await?;
+        if !identity.supports(GRANT_END_FEATURE) {
+            return Ok(false);
+        }
+        // A rotation interrupted by the delete may have moved the Source to
+        // the replacement credential: offer both. Only when the pinned,
+        // identity-verified Source refuses every credential this server holds
+        // is the grant gone there.
+        let mut offered = vec![credentials.credential];
+        if let Some(sealed) = state
+            .store
+            .sharing_import_end_rotation(import.summary.id)
+            .await
+            .map_err(|_| PeerError::Unavailable)?
+        {
+            let clear = self
+                .key
+                .open_sharing(
+                    SharingSecretPurpose::Rotation,
+                    local.server_id,
+                    import.summary.id,
+                    &sealed,
+                )
+                .map_err(|_| PeerError::Unavailable)?;
+            let replacement: ImportCredential =
+                serde_json::from_str(clear.expose()).map_err(|_| PeerError::InvalidResponse)?;
+            offered.push(replacement.credential);
+        }
+        for credential in &offered {
+            match peer.end_grant(credential).await {
+                Ok(_) => break,
+                Err(PeerError::Authentication) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        state
+            .store
+            .settle_share_import_end(import.summary.id, grant)
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        Ok(true)
+    }
     pub(crate) async fn refresh_active_import(
         &self,
         state: &AppState,
@@ -1176,6 +1253,30 @@ impl SharingManager {
             || grant.protocol_min > grant.protocol_max
         {
             return Err(PeerError::ProtocolUnsupported);
+        }
+        if matches!(grant.state.as_str(), "revoked" | "disabled") {
+            // An authenticated, identity-matched answer that the grant ended:
+            // the Source ended this share. Only the lifecycle CAS winner
+            // writes the activity entry, so cluster nodes record it once.
+            if state
+                .store
+                .end_share_import_by_source(
+                    import.summary.id,
+                    import.summary.lifecycle_generation,
+                    clock_ms(),
+                )
+                .await
+                .map_err(|_| PeerError::Unavailable)?
+                == MutationOutcome::Applied
+            {
+                tracing::info!(
+                    target: "plurx::sharing",
+                    import_id = %import.summary.id,
+                    "{} stopped sharing with you; its libraries were removed from this server",
+                    import.summary.source_name
+                );
+            }
+            return Ok(());
         }
         if grant.state != "active" {
             return Err(PeerError::Unavailable);
@@ -1457,6 +1558,8 @@ impl SharingManager {
         // its predecessor's backoff.
         let mut retry =
             std::collections::HashMap::<uuid::Uuid, (u32, tokio::time::Instant, i64)>::new();
+        // When the end of each deleted import is next offered to its Source.
+        let mut end_due = std::collections::HashMap::<uuid::Uuid, tokio::time::Instant>::new();
         loop {
             if shutdown.is_cancelled() {
                 return;
@@ -1496,6 +1599,12 @@ impl SharingManager {
                                 )
                         })
                     });
+                    let ends: Vec<uuid::Uuid> = imports
+                        .iter()
+                        .filter(|i| i.state == "disabled" && i.remote_grant_id.is_some())
+                        .map(|i| i.id)
+                        .collect();
+                    end_due.retain(|id, _| ends.contains(id));
                     let mut requests = FuturesUnordered::new();
                     let state = &state;
                     let manager = &self;
@@ -1582,6 +1691,29 @@ impl SharingManager {
                             }
                         }
                     }
+                    // At most four ends per pass, so unreachable Sources cannot
+                    // hold the claim loop for long; the rest wait their turn.
+                    let due_now: Vec<_> = ends
+                        .into_iter()
+                        .filter(|id| {
+                            end_due
+                                .get(id)
+                                .is_none_or(|due| *due <= tokio::time::Instant::now())
+                        })
+                        .take(4)
+                        .collect();
+                    for id in due_now {
+                        let now = tokio::time::Instant::now();
+                        if end_due.get(&id).is_some_and(|due| *due > now) {
+                            continue;
+                        }
+                        end_due.insert(id, now + ENDED_IMPORT_RETRY);
+                        if let Ok(Some(import)) = state.store.sharing_import(id).await {
+                            if let Err(error) = manager.deliver_import_end(state, import).await {
+                                tracing::debug!(import_id = %id, code = crate::http::sharing::peer_error_code(&error), "ended share not yet delivered to its source; retrying");
+                            }
+                        }
+                    }
                     next_due = retry.values().map(|(_, due, _)| *due).min();
                 }
             }
@@ -1615,6 +1747,9 @@ impl SharingManager {
         }
     }
 }
+/// How often a deleted import's end is offered again to an unreachable or
+/// not yet upgraded Source.
+const ENDED_IMPORT_RETRY: Duration = Duration::from_secs(300);
 /// How long an import waits after a pass before it is looked at again.
 /// Failures back off from 10 s to a 60 s ceiling, jittered so the fleet does
 /// not retry a lost peer in step. A claim still in flight is followed every
@@ -1896,6 +2031,10 @@ pub(crate) enum CatalogueRead {
         q: String,
         cursor: Option<String>,
         limit: usize,
+        /// Root-list order. Used only with a Source that advertises browse
+        /// v2; any other Source answers in title order, which the reply
+        /// shows by carrying no `total`.
+        sort: plurx_core::sharing_catalogue::CatalogueSort,
     },
     Batch(plurx_core::sharing_catalogue::MetadataBatch),
     Item(plurx_core::sharing::SourceId),
@@ -2519,13 +2658,14 @@ impl SharingManager {
             created_at_ms: 0,
         };
         let verify_started = std::time::Instant::now();
-        let (mut peer, _) = PeerConnection::verified(self, &import.summary.endpoints, &expected)
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(phase = "catalogue_verify", %import_id, ?error,
+        let (mut peer, identity) =
+            PeerConnection::verified(self, &import.summary.endpoints, &expected)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(phase = "catalogue_verify", %import_id, ?error,
                     elapsed_ms = verify_started.elapsed().as_millis() as u64,
                     "shared catalogue peer verification failed");
-            })?;
+                })?;
         self.ensure_current(state, &import.summary).await?;
         let request_started = std::time::Instant::now();
         let mut reply = async {
@@ -2541,14 +2681,21 @@ impl SharingManager {
                     q,
                     cursor,
                     limit,
+                    sort,
                 } => CatalogueReply::Page(
                     peer.catalogue_page(
                         &credentials.credential,
                         &library,
                         parent.as_ref(),
-                        &q,
-                        cursor.as_deref(),
-                        limit,
+                        crate::sharing_client::PageQuery {
+                            q: &q,
+                            cursor: cursor.as_deref(),
+                            limit,
+                            browse: (parent.is_none()
+                                && identity
+                                    .supports(crate::sharing_client::CATALOGUE_BROWSE_FEATURE))
+                            .then_some(sort),
+                        },
                     )
                     .await?,
                 ),
@@ -3203,6 +3350,7 @@ mod catalogue_cache_tests {
             );
         }
         let page = |q: &str, cursor: Option<String>| CatalogueRead::Page {
+            sort: Default::default(),
             library: plurx_core::sharing::SourceId::parse("1").expect("ID"),
             parent: None,
             q: q.into(),

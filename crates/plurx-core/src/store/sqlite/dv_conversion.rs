@@ -1280,6 +1280,9 @@ mod tests {
         let connection = rusqlite::Connection::open(&path).expect("downgrade fixture");
         crate::queue_fixture::remove_jellyfin_compatibility_schema(&connection);
         crate::queue_fixture::remove_common_queue_schema(&connection);
+        // v43 predates the session columns and queue tables that the
+        // post-migration extensions guard; the reopen reinstalls them.
+        crate::queue_fixture::remove_empty_post_migration_extensions(&connection);
         connection
             .execute_batch(
                 "DROP TRIGGER IF EXISTS playback_settings_insert;
@@ -1794,6 +1797,11 @@ mod tests {
             // lease table and restores the v1 owners and replaced dependents.
             "CREATE TABLE source_leases",
             "UPDATE source_lease_schema SET version=3",
+            // v142–v144: the shared title rewind removes the three empty M7
+            // tables and the two outcome triggers before rewinding source leases.
+            "CREATE TABLE dv_m7_candidate_attempts_v1",
+            "CREATE TABLE dv_m7_title_outcomes_v1",
+            "CREATE TABLE dv_m7_rate_supersessions_v1",
         ];
 
         assert!(

@@ -166,7 +166,10 @@ parameter sets vary, on the first copy of that file, after the decision
 early on `!needs_census` — which requires `probe_json.is_some()`
 (`transcode/hevc_census.rs:144`) — or `recently_failed`; per-file
 `IN_FLIGHT` async mutex; in-memory `FAILED` keyed `(id, size, mtime)` with
-`RETRY_AFTER_FAILURE = 600 s`; budgets `SAMPLE_WALL_TIME = 5 s`,
+`RETRY_AFTER_FAILURE = 600 s` (removed 2026-11-28: an inconclusive census is
+now recorded against the revision as `inconclusive`, and only index work
+measures it again, [HEVC-IN-BAND-PARAMETER-SETS.md §3](HEVC-IN-BAND-PARAMETER-SETS.md));
+budgets `SAMPLE_WALL_TIME = 5 s`,
 `CENSUS_BUDGET = 6 s`, `SAMPLE_MAX_BYTES = 64 MiB`; each sample is
 `plurx_core::process::bounded::output(ffmpeg_bin(), &args, wall, max_bytes,
 ChildWork::realtime("HEVC parameter-set census"))` with `-map 0:V:0`
@@ -297,7 +300,9 @@ ffmpeg … -bsf:v filter_units=remove_types=62-63 -f null -
   and the feature would have silently done nothing.
 - `Filter`, `UnitsOnly`, `Broken` are recorded; `Inconclusive` goes to
   the in-memory `FAILED` map for `RETRY_AFTER_FAILURE` and the plan is
-  unchanged — "we did not find out" must not move a strip that most Profile
+  unchanged (that map no longer exists in the census this copies; whoever
+  builds this records `Inconclusive` against the revision the way the
+  census now does, rather than reintroducing a timed memo) — "we did not find out" must not move a strip that most Profile
   7 sources need.
 
 ### 3.3 Where the verdict lives

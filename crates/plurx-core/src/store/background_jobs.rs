@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::background_jobs_copy_output::PUBLISH_COPY_OUTPUT_SQL;
 pub use super::background_jobs_copy_output::{
-    CopyOutputJobOutput, PublishCopyOutputJob, PublishEncodedOutputJob,
+    CopyOutputJobOutput, EncodedOutputPublicationRecord, PublishCopyOutputJob,
+    PublishEncodedOutputJob,
 };
 pub use super::background_jobs_delivery::{
     hydration_identity, DeliveryIntent, JobWaiter, WaiterCursor, WaiterPage, WaiterQuery,
@@ -433,6 +434,9 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       AND d.scanner_digest=json_extract(body,'$.payload.scanner_digest')
       AND f.size=json_extract(body,'$.payload.source_size') AND f.mtime=json_extract(body,'$.payload.source_mtime')
       AND CASE
+        WHEN json_extract(body,'$.m7_reopen')=1 THEN d.terminal=1
+          AND prior_job IS NULL AND active_job IS NULL
+          AND json_extract(body,'$.request.scope')='dv-title'
         WHEN json_type(body,'$.native_fel_head_reopen') IS NULL THEN d.terminal=0
         ELSE json_extract(body,'$.native_fel_head_reopen')=1 AND d.terminal=1 AND prior_job IS NULL
           AND json_extract(body,'$.request.scope')='dv-native-fel-head'
@@ -2517,6 +2521,17 @@ pub struct JobToken {
 }
 
 impl JobToken {
+    /// A renewal may advance the revision and lease expiry while retaining
+    /// the original durable claim. This compares only that claim identity;
+    /// it is a negative binding check, not evidence of a live native owner.
+    pub fn same_claim_as(&self, other: &Self) -> bool {
+        self.job_id == other.job_id
+            && self.node_id == other.node_id
+            && self.boot_id == other.boot_id
+            && self.claim_id == other.claim_id
+            && self.fence == other.fence
+    }
+
     pub fn validate(&self) -> Result<(), StoreError> {
         if uuid::Uuid::parse_str(&self.job_id).is_err()
             || !identifier(&self.node_id)
@@ -2530,6 +2545,39 @@ impl JobToken {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn renewed_background_token_keeps_only_its_original_claim_identity() {
+    let original = JobToken {
+        job_id: uuid::Uuid::new_v4().to_string(),
+        node_id: "media1".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        fence: 7,
+        revision: 3,
+        lease_expires_ms: 1_000,
+    };
+    let mut renewed = original.clone();
+    renewed.revision += 1;
+    renewed.lease_expires_ms += 1_000;
+    assert!(renewed.same_claim_as(&original));
+    let mut foreign = renewed.clone();
+    foreign.job_id = uuid::Uuid::new_v4().to_string();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed.clone();
+    foreign.node_id = "media2".into();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed.clone();
+    foreign.boot_id = uuid::Uuid::new_v4().to_string();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed.clone();
+    foreign.claim_id = uuid::Uuid::new_v4().to_string();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed;
+    foreign.fence += 1;
+    assert!(!foreign.same_claim_as(&original));
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3274,6 +3322,24 @@ pub trait BackgroundJobStore: Send + Sync {
     /// Settled FEL titles whose verdict another FEL identity measured.
     async fn dv_fel_stale_titles(&self, identity: &str, limit: u32)
         -> Result<Vec<i64>, StoreError>;
+    /// Reopen settled Profile 7 enhancement-layer titles whose M7 outcome is
+    /// missing, or `unsupported` under another M7 `identity` or fitted table
+    /// (under `fit_version`), marking each reopen `pending` for both.
+    async fn reopen_stale_dv_m7_titles(
+        &self,
+        identity: &str,
+        fit_version: &str,
+        limit: u32,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError>;
+    /// The M7 outcome recorded for the file's current title generation.
+    async fn dv_m7_title_outcome(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<super::dv_m7_outcomes::M7TitleOutcomeRecord>, StoreError>;
+    /// Forget the M7 outcomes of the item's files' current title
+    /// generations, so the idle sweep re-evaluates them. Returns how many.
+    async fn clear_dv_m7_title_outcomes(&self, item_id: i64) -> Result<u64, StoreError>;
     async fn dv_title_demands(
         &self,
         scanner: &str,
@@ -3319,6 +3385,54 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: super::dv_title_jobs::PublishTitleJob,
     ) -> Result<JobPublishOutcome, StoreError>;
+    /// Persist a bounded measurement without settling the title attempt.
+    async fn record_dv_m7_receipt(
+        &self,
+        request: super::dv_m7_receipts::RecordM7Receipt,
+    ) -> Result<bool, StoreError>;
+
+    async fn record_dv_m7_title_facts(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+        stats: &crate::scan::dv_title::DvTitleStats,
+    ) -> Result<bool, StoreError>;
+
+    async fn anchor_dv_m7_candidate(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+        plan: super::dv_m7_attempts::M7CandidatePlan,
+    ) -> Result<super::dv_m7_attempts::M7CandidateAnchor, StoreError>;
+
+    async fn legacy_m7_rate_stop(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+        fit_table: [u8; 32],
+    ) -> Result<Option<super::dv_m7_attempts::M7LegacyRateStop>, StoreError>;
+    async fn supersede_m7_rate_stop(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+        legacy: &super::dv_m7_attempts::M7LegacyRateStop,
+        fit_table: [u8; 32],
+        plan: super::dv_m7_attempts::M7CandidatePlan,
+    ) -> Result<super::dv_m7_attempts::M7CandidateAnchor, StoreError>;
+    async fn dv_m7_candidate_slots(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+    ) -> Result<Option<super::dv_m7_attempts::M7CandidateLedger>, StoreError>;
+
+    async fn reserve_dv_m7_candidate_slot(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+        intent: super::dv_m7_attempts::M7CandidateIntent,
+    ) -> Result<super::dv_m7_attempts::M7CandidateReservation, StoreError>;
+
+    /// Reuse a measurement only for the same current source and experiment.
+    async fn dv_m7_receipt(
+        &self,
+        binding: &crate::transcode::dv_m7_receipt::M7Binding,
+        source_probe: &crate::transcode::dv_m7_receipt::M7SourceProbe,
+    ) -> Result<Option<crate::transcode::dv_m7_receipt::M7Receipt>, StoreError>;
+
     /// Offer a content-analysis pass's complete-title aggregate to the
     /// title's current demand.
     async fn publish_dv_title_from_analysis(
@@ -3554,6 +3668,13 @@ pub trait BackgroundJobStore: Send + Sync {
     ) -> Result<EnqueueOutcome, StoreError>;
     /// Authoritative single-job lookup for ownership-sensitive cleanup.
     async fn background_job(&self, id: &str) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Original immutable publication command for this exact claim ID.
+    /// A caller must compare its full request and positive result to the
+    /// retained artifact; the command grants no physical custody.
+    async fn encoded_output_publication(
+        &self,
+        claim_id: &str,
+    ) -> Result<Option<EncodedOutputPublicationRecord>, StoreError>;
     async fn background_staging_jobs(&self, node_id: &str) -> Result<Vec<String>, StoreError>;
     async fn enqueue_job(&self, request: EnqueueJob) -> Result<EnqueueOutcome, StoreError>;
     /// A fresh administrator interest, never resurrection of old consumers.
@@ -3626,6 +3747,13 @@ pub trait BackgroundJobStore: Send + Sync {
         file_id: i64,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    async fn placement_source_pressure(
+        &self,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        now_ms: i64,
+    ) -> Result<super::background_jobs_resources::SourcePlacementPressure, StoreError>;
     async fn list_foreground_source_owners(
         &self,
         node_id: &str,
@@ -4446,6 +4574,24 @@ LIMIT 1
     ) -> Result<Vec<i64>, StoreError> {
         super::dv_title_jobs::stale_fel_titles(self, identity, limit).await
     }
+    async fn reopen_stale_dv_m7_titles(
+        &self,
+        identity: &str,
+        fit_version: &str,
+        limit: u32,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        super::dv_title_jobs::reopen_stale_m7(self, identity, fit_version, limit, now_ms).await
+    }
+    async fn dv_m7_title_outcome(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<super::dv_m7_outcomes::M7TitleOutcomeRecord>, StoreError> {
+        super::dv_m7_outcomes::outcome(self, file_id).await
+    }
+    async fn clear_dv_m7_title_outcomes(&self, item_id: i64) -> Result<u64, StoreError> {
+        super::dv_m7_outcomes::clear_item(self, item_id).await
+    }
     async fn dv_title_demands_through(
         &self,
         scanner: &str,
@@ -4505,6 +4651,68 @@ LIMIT 1
     ) -> Result<JobPublishOutcome, StoreError> {
         super::dv_title_jobs::publish(self, request).await
     }
+    async fn record_dv_m7_receipt(
+        &self,
+        request: super::dv_m7_receipts::RecordM7Receipt,
+    ) -> Result<bool, StoreError> {
+        super::dv_m7_receipts::record(self, request).await
+    }
+
+    async fn record_dv_m7_title_facts(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+        stats: &crate::scan::dv_title::DvTitleStats,
+    ) -> Result<bool, StoreError> {
+        super::dv_m7_attempts::record_title_facts(self, authority, stats).await
+    }
+
+    async fn anchor_dv_m7_candidate(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+        plan: super::dv_m7_attempts::M7CandidatePlan,
+    ) -> Result<super::dv_m7_attempts::M7CandidateAnchor, StoreError> {
+        super::dv_m7_attempts::anchor(self, authority, plan).await
+    }
+
+    async fn legacy_m7_rate_stop(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+        fit_table: [u8; 32],
+    ) -> Result<Option<super::dv_m7_attempts::M7LegacyRateStop>, StoreError> {
+        super::dv_m7_attempts::legacy_rate_stop(self, authority, fit_table).await
+    }
+    async fn supersede_m7_rate_stop(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+        legacy: &super::dv_m7_attempts::M7LegacyRateStop,
+        fit_table: [u8; 32],
+        plan: super::dv_m7_attempts::M7CandidatePlan,
+    ) -> Result<super::dv_m7_attempts::M7CandidateAnchor, StoreError> {
+        super::dv_m7_attempts::supersede(self, authority, legacy, fit_table, plan).await
+    }
+    async fn dv_m7_candidate_slots(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+    ) -> Result<Option<super::dv_m7_attempts::M7CandidateLedger>, StoreError> {
+        super::dv_m7_attempts::lookup(self, authority).await
+    }
+
+    async fn reserve_dv_m7_candidate_slot(
+        &self,
+        authority: &super::dv_m7_attempts::M7CandidateAuthority,
+        intent: super::dv_m7_attempts::M7CandidateIntent,
+    ) -> Result<super::dv_m7_attempts::M7CandidateReservation, StoreError> {
+        super::dv_m7_attempts::reserve(self, authority, intent).await
+    }
+
+    async fn dv_m7_receipt(
+        &self,
+        binding: &crate::transcode::dv_m7_receipt::M7Binding,
+        source_probe: &crate::transcode::dv_m7_receipt::M7SourceProbe,
+    ) -> Result<Option<crate::transcode::dv_m7_receipt::M7Receipt>, StoreError> {
+        super::dv_m7_receipts::lookup(self, binding, source_probe).await
+    }
+
     async fn publish_dv_title_from_analysis(
         &self,
         output: super::dv_title_jobs::AnalysisTitleOutput,
@@ -4948,6 +5156,22 @@ LIMIT 1
         }
         let rows = self.queue_sql(format!("SELECT {JOB_JSON} AS result_json FROM background_jobs WHERE id = json_extract($1, '$.id')"),
             encode(&serde_json::json!({"id": id}))?, false, true).await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+
+    async fn encoded_output_publication(
+        &self,
+        claim_id: &str,
+    ) -> Result<Option<EncodedOutputPublicationRecord>, StoreError> {
+        if uuid::Uuid::parse_str(claim_id).is_err() {
+            return Err(invalid("invalid encoded publication claim id"));
+        }
+        let rows = self.queue_sql(
+            // The command row itself is transient (its trigger deletes it);
+            // the encoded publication record keeps the first positive one.
+            "SELECT json_object('request', json(request_json), 'result', json(result_json)) AS result_json FROM encoded_output_publications WHERE claim_id = json_extract($1, '$.claim_id')".into(),
+            encode(&serde_json::json!({"claim_id": claim_id}))?, false, true,
+        ).await?;
         rows.first().map(|row| decode(row)).transpose()
     }
 
@@ -5993,6 +6217,22 @@ LIMIT 1
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::background_jobs_resources::foreground_pressure(self, file_id, now_ms).await
+    }
+    async fn placement_source_pressure(
+        &self,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        now_ms: i64,
+    ) -> Result<super::background_jobs_resources::SourcePlacementPressure, StoreError> {
+        super::background_jobs_resources::placement_source_pressure(
+            self,
+            file_id,
+            source_size,
+            source_mtime,
+            now_ms,
+        )
+        .await
     }
     async fn list_foreground_source_owners(
         &self,

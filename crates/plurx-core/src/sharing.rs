@@ -30,6 +30,10 @@ impl SourceId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        Some(self.0.capacity())
+    }
 }
 impl<'de> Deserialize<'de> for SourceId {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -207,6 +211,15 @@ pub enum MutationOutcome {
     NotFound,
     Expired,
 }
+/// The Source's answer when a recipient ends its own import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipientEndOutcome {
+    /// This call moved the grant to `disabled` (shown as an ended notice).
+    Ended,
+    /// The grant was already ended (by either side); nothing changed.
+    AlreadyEnded,
+    NotFound,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authorization {
     Allowed(ExportGrant),
@@ -219,6 +232,15 @@ pub struct InvitationRecord {
     pub id: Uuid,
     pub token_hash: String,
     pub library_ids: Vec<i64>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+/// An invitation this Source created that nobody has used yet. Only its
+/// public facts: the secret exists only in the blob the owner sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenInvitation {
+    pub id: Uuid,
+    pub library_ids: Vec<SourceId>,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
 }

@@ -44,17 +44,20 @@ pub(crate) async fn start_raft_db(
     do_reset_metadata: bool,
     snapshot_transport: crate::LocalSnapshotTransportStatus,
     staged_startup: bool,
+    keepalive: crate::startup_cleanup::Keepalive,
 ) -> Result<StateRaftDB, Error> {
     // We always want to start stopped and set to `false` as soon as we found out,
     // that we are not pristine node and need cleanup.
     let is_raft_stopped = Arc::new(AtomicBool::new(true));
 
     let mut startup_owner = crate::startup_cleanup::StartupStorageOwner::new(staged_startup);
+    startup_owner.retain(keepalive.clone());
     let log_store = crate::startup_cleanup::start_wal::<TypeConfigSqlite>(
         logs::logs_dir_db(&node_config.data_dir),
         node_config.wal_sync.clone(),
         node_config.wal_size,
         staged_startup,
+        keepalive.clone(),
     )
     .await?;
     startup_owner.protect_wal(log_store.shutdown_handle());
@@ -76,26 +79,31 @@ pub(crate) async fn start_raft_db(
         #[cfg(feature = "backup")]
         let backup_keep_days = node_config.backup_keep_days_local;
         let constructor_mark = std::sync::Arc::clone(&applied_mark);
-        crate::startup_cleanup::construct_sqlite(async move {
-            StateMachineSqlite::new(
-                &data_dir,
-                &filename,
-                node_id,
-                log_statements,
-                statement_capacity,
-                read_pool_size,
-                snapshot_deferral,
-                #[cfg(feature = "s3")]
-                s3_config,
-                do_reset_metadata,
-                #[cfg(feature = "backup")]
-                backup_keep_days,
-                true,
-                constructor_mark,
-            )
-            .await
-            .map_err(|error| Error::Error(format!("SQLite startup constructor: {error}").into()))
-        })
+        crate::startup_cleanup::construct_sqlite(
+            async move {
+                StateMachineSqlite::new(
+                    &data_dir,
+                    &filename,
+                    node_id,
+                    log_statements,
+                    statement_capacity,
+                    read_pool_size,
+                    snapshot_deferral,
+                    #[cfg(feature = "s3")]
+                    s3_config,
+                    do_reset_metadata,
+                    #[cfg(feature = "backup")]
+                    backup_keep_days,
+                    true,
+                    constructor_mark,
+                )
+                .await
+                .map_err(|error| {
+                    Error::Error(format!("SQLite startup constructor: {error}").into())
+                })
+            },
+            keepalive.clone(),
+        )
         .await?
     } else {
         StateMachineSqlite::new(
@@ -120,7 +128,8 @@ pub(crate) async fn start_raft_db(
 
     let is_startup_finished = Arc::new(AtomicBool::new(false));
     let sql_writer = state_machine_store.write_tx.clone();
-    startup_owner.protect_writer(sql_writer.clone());
+    let storage_drain = state_machine_store.storage_owner.drain();
+    startup_owner.protect_sqlite_writer(sql_writer.clone(), Some(storage_drain.clone()));
     let read_pool = state_machine_store.read_pool.clone();
 
     let network = NetworkStreaming {
@@ -135,20 +144,34 @@ pub(crate) async fn start_raft_db(
             node_config,
         ),
         snapshot_transport: snapshot_transport.clone(),
-        idle_connections: Default::default(),
+        idle_connections: snapshot_transport.idle_raft_connections(),
     };
 
     let shutdown_handle = log_store.shutdown_handle();
 
-    let raft = openraft::Raft::new(
-        node_config.node_id,
-        raft_config.clone(),
-        network,
-        log_store,
-        state_machine_store,
+    let node_id = node_config.node_id;
+    let constructor_config = raft_config.clone();
+    // The constructor may build an initial snapshot before its worker/core
+    // exists. Transfer the partial writer/WAL guards into its task owner;
+    // caller cancellation must not close them while inline I/O is live.
+    startup_owner.handoff();
+    let raft = crate::startup_cleanup::construct_db_raft(
+        async move {
+            openraft::Raft::new(
+                node_id,
+                constructor_config,
+                network,
+                log_store,
+                state_machine_store,
+            )
+            .await
+        },
+        storage_drain.clone(),
+        shutdown_handle.clone(),
+        sql_writer.clone(),
+        keepalive,
     )
-    .await
-    .expect("Raft create failed");
+    .await?;
     snapshot_transport.bind_sqlite_membership(raft.metrics());
     let snapshot_executor = crate::network::snapshot_executor::start_snapshot_executor(
         raft.clone(),
@@ -164,6 +187,7 @@ pub(crate) async fn start_raft_db(
         shutdown_handle,
         wal_status,
         sql_writer,
+        storage_drain,
         read_pool,
         applied_mark,
         log_statements: node_config.log_statements,
@@ -197,6 +221,7 @@ pub(crate) async fn start_raft_cache<C>(
     raft_config: Arc<RaftConfig>,
     snapshot_transport: crate::LocalSnapshotTransportStatus,
     staged_startup: bool,
+    keepalive: crate::startup_cleanup::Keepalive,
 ) -> Result<StateRaftCache, Error>
 where
     C: Debug + CacheVariants,
@@ -206,15 +231,19 @@ where
     // We always want to start stopped and set to `false` as soon as we found out,
     // that we are not pristine node and need cleanup.
     let is_raft_stopped = Arc::new(AtomicBool::new(true));
+    // Cache partial construction has no complete shutdown receipt before Raft handoff.
+    let mut construction_claim = crate::startup_cleanup::CompletionClaim::new(&keepalive);
     let is_startup_finished = Arc::new(AtomicBool::new(false));
     let mut startup_owner = crate::startup_cleanup::StartupStorageOwner::new(staged_startup);
+    startup_owner.retain(keepalive.clone());
 
     let state_machine_store = Arc::new(if staged_startup {
         let data_dir = node_config.data_dir.clone();
         let in_memory_only = !node_config.cache_storage_disk;
-        crate::startup_cleanup::construct_cache(async move {
-            StateMachineMemory::new::<C>(&data_dir, in_memory_only).await
-        })
+        crate::startup_cleanup::construct_cache(
+            async move { StateMachineMemory::new::<C>(&data_dir, in_memory_only).await },
+            keepalive.clone(),
+        )
         .await?
     } else {
         StateMachineMemory::new::<C>(&node_config.data_dir, !node_config.cache_storage_disk).await?
@@ -231,7 +260,7 @@ where
             node_config,
         ),
         snapshot_transport: snapshot_transport.clone(),
-        idle_connections: Default::default(),
+        idle_connections: snapshot_transport.idle_raft_connections(),
     };
 
     let tx_caches = state_machine_store.tx_caches.clone();
@@ -249,6 +278,7 @@ where
             node_config.wal_sync.clone(),
             node_config.wal_size,
             staged_startup,
+            keepalive.clone(),
         )
         .await?;
         let shutdown_handle = log_store.shutdown_handle();
@@ -318,6 +348,7 @@ where
     )
     .await?;
 
+    construction_claim.confirmed();
     startup_owner.handoff();
     Ok(state)
 }
