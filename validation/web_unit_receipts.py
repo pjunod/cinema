@@ -7,17 +7,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
 import subprocess
+import zipfile
 
 from validation import mirror_guard
 from validation.main_preflight_adoption import (
     UNADOPTABLE, api_context, bind_event, commit_available, git, journal_key,
     reason, terminal_status,
 )
-from validation.python_unit_receipts import IntegrityError, atomic_json, positive, require
+from validation.python_unit_receipts import IntegrityError, atomic_json, bounded_json, positive, require
 
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 JOB = 'fast web syntax gate'
@@ -29,7 +31,15 @@ COMMANDS = {
 }
 LEGACY_JOB_SHA256 = '438b7d51e99d364e7f7ba1c2ea287d1872b9f18d2b0732d1e9eba04a7071f793'
 WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa8722194f3'
-MAKEFILE_SHA256 = 'a8dfee1e29ba93b43cf58ee5233a5aef1aeddd381765a759d47b05c8126b23c2'
+# Reviewed Main ff74993e3 web inventory and requested-lane producer. The
+# full shared-workflow and original-execution checks still bind receipt reuse.
+CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
+MAKEFILE_SHA256 = '1d14c5e0154a310699dfad422cc04f1d3c0070df9237ec59cda47b3855b43ec1'
+# The exact pre-migration wrapper executed CI8682 originals but could not
+# recognize its own producer. Admit only those reviewed bytes, never an
+# arbitrary older wrapper or a pass under the former Makefile inventory.
+PREDECESSOR_WRAPPER_BLOB = '639abdf4787d1a505743862752d9e1a1f744a466'
+PREDECESSOR_WRAPPER_SHA256 = 'cd9107838332418a6e2e8530a253bda30a2e9f81e4584e537c6c7a30faf5bb76'
 MAX_CANDIDATES = 16
 MAX_ARTIFACT_PAGES = 4
 REPORTS = Path('.main-preflight-receipts/web-unit')
@@ -66,8 +76,8 @@ def producer(commit, current):
     now = mirror_guard.strip(git('show', current + ':' + WORKFLOW))
     block = job_block(old, 'web_compile')
     digest = hashlib.sha256(block.encode()).hexdigest()
-    require(digest in (LEGACY_JOB_SHA256, WRAPPED_JOB_SHA256), 'Unknown web command producer')
-    require(hashlib.sha256(job_block(now, 'web_compile').encode()).hexdigest() == WRAPPED_JOB_SHA256,
+    require(digest in (LEGACY_JOB_SHA256, WRAPPED_JOB_SHA256, CURRENT_JOB_SHA256), 'Unknown web command producer')
+    require(hashlib.sha256(job_block(now, 'web_compile').encode()).hexdigest() == CURRENT_JOB_SHA256,
             'Current web command environment/control flow changed')
     # Global env, defaults, permissions and the other producer jobs cannot
     # drift unnoticed while the workflow file is outside the unit closure.
@@ -75,9 +85,15 @@ def producer(commit, current):
         old = old.replace(job_block(old, name), '')
         now = now.replace(job_block(now, name), '')
     require(old == now, 'Shared workflow configuration changed')
-    if digest == WRAPPED_JOB_SHA256:
-        require(git('rev-parse', commit + ':validation/web_unit_receipts.py') ==
-                git('rev-parse', current + ':validation/web_unit_receipts.py'),
+    if digest != LEGACY_JOB_SHA256:
+        old_wrapper = git('rev-parse', commit + ':validation/web_unit_receipts.py')
+        current_wrapper = git('rev-parse', current + ':validation/web_unit_receipts.py')
+        predecessor = (digest == CURRENT_JOB_SHA256
+                       and old_wrapper == PREDECESSOR_WRAPPER_BLOB
+                       and hashlib.sha256(subprocess.check_output(
+                           ['git', 'show', commit + ':validation/web_unit_receipts.py'],
+                           timeout=10)).hexdigest() == PREDECESSOR_WRAPPER_SHA256)
+        require(old_wrapper == current_wrapper or predecessor,
                 'Unknown historical web wrapper implementation')
     return 'legacy' if digest == LEGACY_JOB_SHA256 else 'wrapped'
 
@@ -138,6 +154,56 @@ def candidate_runs(api, scope, current_run):
     return sorted(found, reverse=True)[:MAX_CANDIDATES]
 
 
+def original_report(api, scope, rid, commit, command, node, lines):
+    """Bind the wrapped producer's original report, never an adopted pass."""
+    name = f'web-unit-adoption-{rid}-1'
+    artifacts = [artifact for artifact in api.pages('/actions/artifacts', {'name': name})
+                 if artifact.get('name') == name and artifact.get('run_id') == rid]
+    require(len(artifacts) == 1, 'Missing or ambiguous web original artifact')
+    artifact = artifacts[0]
+    size = artifact.get('size_in_bytes')
+    require(artifact.get('expired') is False and type(size) is int and 0 < size <= 65_536,
+            'Expired or oversized web original artifact')
+    aid = positive(artifact['id'])
+    publication = (f'Artifact {name} has been successfully uploaded! '
+                   f'Final size is {size} bytes. Artifact ID is {aid}')
+    require(lines.count(publication) == 1, 'Web original artifact publication unavailable')
+    raw = api.bytes(f'/actions/artifacts/{aid}/zip')
+    require(len(raw) == size, 'Web original artifact size mismatch')
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        members = archive.infolist()
+        expected = {key + '.json' for key in COMMANDS}
+        require(len(members) == len(expected)
+                and {member.filename for member in members} == expected,
+                'Unexpected or duplicate web original archive members')
+        for member in members:
+            require(not member.is_dir() and not member.flag_bits & 1
+                    and (member.external_attr >> 16) & 0o170000 != 0o120000
+                    and 0 < member.file_size <= 16_384,
+                    'Unsafe web original archive member')
+        # Reading every member verifies CRCs, including unselected reports.
+        contents = {member.filename: archive.read(member) for member in members}
+        reports = {name: bounded_json(data) for name, data in contents.items()}
+    report = reports[command + '.json']
+    require(isinstance(report, dict) and set(report) == {
+                'version', 'scope', 'current_commit', 'current_run', 'disposition',
+                'command', 'returncode', 'source_unchanged', 'node'}
+            and type(report['version']) is int and report['version'] == 1
+            and report['scope'] == scope
+            and all(type(report['scope'].get(key)) is int for key in ('repository', 'pr'))
+            and report['current_commit'] == commit
+            and type(report['current_run']) is int and report['current_run'] == rid
+            and report['disposition'] == 'executed'
+            and report['command'] == COMMANDS[command]
+            and type(report['returncode']) is int and report['returncode'] == 0
+            and report['source_unchanged'] is True
+            and isinstance(node, str) and re.fullmatch(r'v22\.[0-9]+\.[0-9]+', node)
+            and report['node'] == node,
+            'Web original report identity/execution/toolchain mismatch')
+    return {'artifact': aid, 'artifact_sha256': hashlib.sha256(raw).hexdigest(),
+            'report_sha256': hashlib.sha256(contents[command + '.json']).hexdigest()}
+
+
 def authenticate(api, scope, current, current_run, rid, command, node):
     require(type(rid) is int and 0 < rid < current_run, 'Invalid web origin run')
     run = api.get(f'/actions/runs/{rid}')
@@ -160,7 +226,7 @@ def authenticate(api, scope, current, current_run, rid, command, node):
     lines = [re.sub(r'^\d{4}-\d\d-\d\dT[^ ]+ ', '', line) for line in raw.decode().splitlines()]
     log = '\n'.join(lines)
     versions = re.findall(r'^node: (v22\.[0-9]+\.[0-9]+)$', log, re.MULTILINE)
-    require(versions == [node] and commit + f":refs/remotes/pull/{scope['pr']}/head" in log
+    require(commit + f":refs/remotes/pull/{scope['pr']}/head" in log
             and lines[-1:] == ['🏁  Job succeeded']
             and re.search(r'^# tests [1-9][0-9]*$', log, re.MULTILINE)
             and re.search(r'^# fail 0$', log, re.MULTILINE)
@@ -169,12 +235,16 @@ def authenticate(api, scope, current, current_run, rid, command, node):
     # The exact legacy block executes all three commands unconditionally.
     # A newer wrapper may have adopted a command; only its own post-execution
     # marker can authenticate that command as a new original pass.
+    artifact_proof = {}
     if kind == 'wrapped':
         marker = f'WEB-UNIT-ORIGINAL-PASS {command} {commit}'
         require(lines.count(marker) == 1, 'Adopted web wrapper is not original execution evidence')
+        artifact_proof = original_report(api, scope, rid, commit, command, node, lines)
+    else:
+        require(versions == [node], 'Legacy web Node toolchain proof unavailable')
     return {'repository': scope['repository'], 'pr': scope['pr'], 'run': rid,
             'job': job['id'], 'attempt': 1, 'commit': commit, 'command': COMMANDS[command],
-            'node': node, 'log_sha256': hashlib.sha256(raw).hexdigest(), **inputs}
+            'node': node, 'log_sha256': hashlib.sha256(raw).hexdigest(), **artifact_proof, **inputs}
 
 
 def write_report(command, report):

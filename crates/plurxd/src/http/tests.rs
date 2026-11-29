@@ -23687,6 +23687,13 @@ async fn a_cancelled_request_reads_failed_cancelled_and_its_replay_answers_it() 
         .expect("request")
         .remove(0)
         .job_id;
+    let wait_uri = format!("/api/v1/scan/requests/{id}?wait_ms=15000");
+    let read = app.clone().oneshot(get(&wait_uri, Some(&key)));
+    tokio::pin!(read);
+    tokio::select! {
+        _ = &mut read => panic!("queued receipt returned before its wait expired"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+    }
     let (status, cancelled) = call(
         &app,
         post(
@@ -23698,6 +23705,18 @@ async fn a_cancelled_request_reads_failed_cancelled_and_its_replay_answers_it() 
     .await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
 
+    let live = tokio::time::timeout(std::time::Duration::from_secs(3), read)
+        .await
+        .expect("the live receipt should settle before the wait expires")
+        .expect("live receipt response");
+    assert_eq!(live.status(), StatusCode::OK);
+    assert_eq!(live.headers()["x-cinema-scan-wait"], "1");
+    let bytes = axum::body::to_bytes(live.into_body(), 64 * 1024)
+        .await
+        .expect("read live receipt body");
+    let live: Value = serde_json::from_slice(&bytes).expect("decode live receipt");
+    assert_eq!(live["status"], "failed");
+    assert_eq!(live["code"], "cancelled");
     let (status, record) = call(
         &app,
         get(&format!("/api/v1/scan/requests/{id}"), Some(&key)),
@@ -24776,6 +24795,66 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         "{home}"
     );
 
+    // Customize Home says which listed rows are empty and why; Home leaves
+    // them out. A row on a tag nobody has applied names that tag.
+    let (status, empty_tag) = call(
+        &app,
+        post("/api/v1/tags", Some(&admin), json!({"name": "gay-themed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{empty_tag}");
+    let empty_tag = empty_tag["id"].as_i64().expect("id");
+    let (status, empty_row) = call(
+        &app,
+        post(
+            "/api/v1/rows",
+            Some(&admin),
+            json!({"title": "Gay-Themed", "spec": {"all_of": [{"tag": empty_tag}]}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{empty_row}");
+    // The save answers with the same count, so the panel needs no re-read.
+    assert_eq!(empty_row["matching"], 0, "{empty_row}");
+    assert_eq!(empty_row["empty_tags"][0]["id"], empty_tag, "{empty_row}");
+    let empty_row = empty_row["id"].as_i64().expect("id");
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    let listed = |id: i64| {
+        layout["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .expect("row listed")
+    };
+    let full = listed(row_id);
+    assert_eq!(full["matching"], 1, "{layout}");
+    assert_eq!(full["empty_tags"], json!([]), "{layout}");
+    assert_eq!(
+        full["title"], "Date night",
+        "row fields stay flat: {layout}"
+    );
+    let empty = listed(empty_row);
+    assert_eq!(empty["matching"], 0, "{layout}");
+    assert_eq!(
+        empty["empty_tags"],
+        json!([{"id": empty_tag, "name": "gay-themed", "editable": true}]),
+        "{layout}"
+    );
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert!(
+        home["rows"].get(empty_row.to_string()).is_none(),
+        "an empty row stays off Home: {home}"
+    );
+    for uri in [
+        format!("/api/v1/rows/{empty_row}"),
+        format!("/api/v1/tags/{empty_tag}"),
+    ] {
+        let (status, _) = call(&app, delete(&uri, Some(&admin))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+    }
+
     // Move the row first and hide Next up.
     let (status, _) = call(
         &app,
@@ -24916,4 +24995,50 @@ fn compatibility_and_federation_dtos_never_read_curation() {
             assert!(!source.contains(needle), "{name} must not read {needle}");
         }
     }
+}
+
+/// Re-evaluate M7: reanalyze's sibling for a title's recorded M7 outcome.
+/// Admin-only, 404 for an item that is not there, a count of the outcomes it
+/// forgot, and a plain 409 on a server with no M7 experiment directory rather
+/// than an action that silently does nothing.
+#[tokio::test]
+async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
+    let (_, mut state) = test_state();
+    // The fixture's data directory is empty, so it configures no M7; give
+    // this server the experiment directory a daemon derives from its own.
+    let unconfigured = state.clone();
+    state.m7_experiment_dir = Some(crate::test_temp_path(format!(
+        "plurx-m7-{}",
+        uuid::Uuid::new_v4()
+    )));
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let s = seed_content(&state).await;
+    let path = format!("/api/v1/items/{}/m7/reevaluate", s.ep);
+    assert_eq!(
+        call(&app, post(&path, None, json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            &app,
+            post(
+                "/api/v1/items/999999/m7/reevaluate",
+                Some(&admin),
+                json!({})
+            )
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, report) = call(&app, post(&path, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "body: {report:?}");
+    assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
+
+    assert!(unconfigured.m7_experiment_dir.is_none());
+    let app = router(unconfigured);
+    let (status, body) = call(&app, post(&path, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "M7 is not configured on this server");
 }

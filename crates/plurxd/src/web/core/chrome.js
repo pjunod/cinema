@@ -19,7 +19,7 @@ function mountLayoutFrame(markup){
   const template=document.createElement("template");template.innerHTML=markup;
   const next=template.content.querySelector("[data-layout-shell]");
   if(!current||!main||!next) return;
-  const search=current.querySelector("#q"),incoming=next.querySelector("#q");
+  const search=current.querySelector("#header-search"),incoming=next.querySelector("#header-search");
   if(search&&incoming) incoming.replaceWith(search);
   for(const attribute of Array.from(current.attributes)) current.removeAttribute(attribute.name);
   for(const attribute of Array.from(next.attributes)) current.setAttribute(attribute.name,attribute.value);
@@ -57,7 +57,7 @@ function classicChrome(active, inner){
      <span class="spacer"></span>
      <button class="dvr-global" id="dvr-global" onclick="location.hash='#/activity'" aria-label="Recording status"></button>
      <span class="activity" id="activity" onclick="location.hash='#/activity'"></span>
-     <input class="search" id="q" type="search" name="q" autocomplete="off" placeholder="Search…" aria-label="Search ${APP_NAME}" value="${esc(getQ())}">
+     ${headerSearchHtml()}
      <div class="topctl"><button class="ghost sm mobile-search" onclick="toggleMobileSearch()" aria-label="Search" aria-expanded="${!!(getQ()||searchFocus)}" aria-controls="q">⌕</button>
        <div style="position:relative">
          <button class="ghost sm lookbtn" onclick="toggleLookMenu(event)" title="Appearance — layout, theme, light or dark, poster size" aria-label="Appearance" aria-haspopup="menu"><span class="tsw"></span><span class="lookword">Appearance</span></button>
@@ -80,21 +80,36 @@ function classicChrome(active, inner){
 }
 function getQ(){ const m=location.hash.match(/^#\/search\/(.*)$/); return m?decodeURIComponent(m[1]):""; }
 
+function headerSearchHtml(placeholder="Search…"){
+  return `<form class="search" id="header-search" role="search" autocomplete="off">
+    <input id="q" type="search" name="q" autocomplete="off" enterkeyhint="search" placeholder="${esc(placeholder)}" aria-label="Search ${APP_NAME}" value="${esc(getQ())}">
+    <button class="ghost" type="submit" aria-label="Submit search" title="Search">${catalogIcon("search")}</button>
+  </form>`;
+}
+
 function wireSearchInput(q){
   if(!q||SEARCH_INPUTS.has(q)) return;
   SEARCH_INPUTS.add(q);
   let timer;
+  const go=value=>{location.hash=value?"#/search/"+encodeURIComponent(value):"#/";};
+  q.form.addEventListener("submit",event=>{
+    event.preventDefault();
+    clearTimeout(timer);
+    const value=q.value;
+    if(!value&&!location.hash.startsWith("#/search/")) return;
+    q.focus({preventScroll:true});
+    go(value);
+  });
   q.addEventListener("input",()=>{
     clearTimeout(timer);
-    // Saved-login autofill can mistake the header for a username beside a
-    // Settings API-key field. Only editing the search field may navigate.
-    if(document.activeElement!==q) return;
-    const route=location.hash, value=q.value;
+    const route=location.hash;
+    // Autofill can change a focused field. Only submit may start a search
+    // from another page. Editing an existing search still updates it live.
+    if(!route.startsWith("#/search/")||document.activeElement!==q) return;
+    const value=q.value;
     timer=setTimeout(()=>{
-      // A pending search belongs to this header and route, not the page the
-      // user opened while the debounce was waiting.
       if(!q.isConnected||location.hash!==route) return;
-      location.hash=value?("#/search/"+encodeURIComponent(value)):"#/";
+      go(value);
     },300);
   });
 }
