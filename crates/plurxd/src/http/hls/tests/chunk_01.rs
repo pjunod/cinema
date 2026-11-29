@@ -1880,11 +1880,12 @@
 
     #[tokio::test]
     async fn prepared_writer_fel_split_keeps_saved_subtitle_identity_on_local_and_relay_reads() {
-        fn wire_request(session: &str, resource: RelayResource) -> RelayRequest {
+        fn wire_request(session: &str, resource: RelayResource, deadline: Instant) -> RelayRequest {
             let sent = RelayRequest {
                 session_id: session.to_owned(),
                 resource,
-                deadline_unix_ms: unix_ms().saturating_add(5_000),
+                deadline_unix_ms: resource_deadline_unix_ms(deadline)
+                    .expect("unexpired public request deadline"),
                 headers: RelayHeaders::default(),
             };
             let bytes = serde_json::to_vec(&sent).expect("serialize ingress request");
@@ -1914,6 +1915,11 @@
                     RelayResource::SubtitleSegment {
                         index: slot,
                         segment: name.to_owned(),
+                    },
+                    if name == "prepared.m3u8" {
+                        playlist_request_deadlines(&fixture.state).1
+                    } else {
+                        response_publication_deadline()
                     },
                 ),
             )
@@ -1983,7 +1989,7 @@
             )
             .await;
 
-            let (_, _, owner) = session_file(
+            let (context, media_file, owner) = session_file(
                 &fixture.state,
                 &session,
                 Instant::now() + Duration::from_secs(5),
@@ -2014,6 +2020,7 @@
                         acquisition_start_ms,
                     }
                     .for_acquisition_peer(true),
+                    playlist_request_deadlines(&fixture.state).1,
                 ),
             )
             .await;
@@ -2040,8 +2047,18 @@
                 .as_ref()
                 .expect("writer-attested video sample entry");
             assert!(facts.codec.starts_with("hev1."), "{facts:?}");
+            let fallback_bps = media_file.bitrate.unwrap_or(25_000_000).max(128_000) as u64;
+            let (peak, average) = context
+                .bandwidth
+                .map_or((fallback_bps, fallback_bps), |budget| {
+                    (budget.peak_bps, budget.average_bps)
+                });
+            let frame_rate = context
+                .frame_rate
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
+                .map_or_else(String::new, |rate| format!(",FRAME-RATE={rate:.3}"));
             let variant = format!(
-                "#EXT-X-STREAM-INF:BANDWIDTH=25000000,AVERAGE-BANDWIDTH=25000000,RESOLUTION={}x{},\
+                "#EXT-X-STREAM-INF:BANDWIDTH={peak},AVERAGE-BANDWIDTH={average},RESOLUTION={}x{}{frame_rate},\
                  CODECS=\"{},{}\",SUPPLEMENTAL-CODECS=\"dvhe.08.06/db1p\",VIDEO-RANGE=PQ,AUDIO=\"audio\",SUBTITLES=\"subs\"",
                 facts.width, facts.height, facts.codec, ids.audio_codec
             );
