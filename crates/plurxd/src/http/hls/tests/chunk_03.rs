@@ -782,7 +782,7 @@
             .store
             .upsert_file(
                 source.item_id,
-                source.path.to_str().unwrap(),
+                source.path.to_str().expect("UTF-8 staging source path"),
                 source.size,
                 source.mtime,
                 &plurx_core::domain::ProbeResult {
@@ -792,17 +792,18 @@
                 },
             )
             .await
-            .unwrap();
+            .expect("persist the probed staging source");
         assert!(fixture
             .store
             .add_downloaded_subtitle(source.id, &caption)
             .await
-            .unwrap());
+            .expect("insert the saved transcription"));
         source = staging_source(&fixture).await;
         install_vod_http_session(&fixture, dir.path(), &session_id).await;
-        let mut start = control_start_response(&route).unwrap();
+        let mut start = control_start_response(&route).expect("predecessor HLS start response");
         start.playlist_url = format!("/api/v1/hls/{session_id}/master.m3u8?subtitle={original_index}");
-        route.response_json = serde_json::to_string(&start).unwrap();
+        route.response_json = serde_json::to_string(&start)
+            .expect("encode the predecessor HLS start response");
 
         let mut candidate = staged_candidate_request();
         candidate.file_id = source.id;
@@ -828,15 +829,15 @@
             .store
             .staged_media_session_for_playback(&route.principal, &route.playback_id)
             .await
-            .unwrap()
+            .expect("read the staged playback session")
             .expect("a native successor");
         assert_eq!(
             fixture
                 .store
                 .media_session_route_for_playback(&route.principal, &route.playback_id)
                 .await
-                .unwrap()
-                .unwrap()
+                .expect("read the active playback route")
+                .expect("predecessor remains the active route")
                 .incarnation_id,
             route.incarnation_id
         );
@@ -844,10 +845,10 @@
             .store
             .media_session_route_by_incarnation(&staged.staged_incarnation_id)
             .await
-            .unwrap()
-            .unwrap();
+            .expect("look up the staged incarnation")
+            .expect("route for the staged incarnation");
         assert_eq!(
-            control_start_response(&successor).unwrap().playlist_url,
+            control_start_response(&successor).expect("successor HLS start response").playlist_url,
             format!("/api/v1/hls/{}/index.m3u8?native=2&acquisition_start_ms={STAGED_ACCEPTED_FILM_TIME_MS}", successor.session_id)
         );
         // Only a durable recipe exists here. The fixture contains no
@@ -896,20 +897,28 @@
         .expect("staged subtitle master");
         let master = axum::body::to_bytes(master.into_body(), 65_536)
             .await
-            .unwrap();
-        let text = std::str::from_utf8(&master).unwrap();
+            .expect("body of the staged subtitle master");
+        let text = std::str::from_utf8(&master).expect("UTF-8 staged subtitle master");
         let uri = text
             .lines()
             .find(|line| line.contains("NAME=\"English · English\""))
             .expect("selected native rendition")
             .split_once("URI=\"")
-            .unwrap()
+            .expect("URI attribute on the native subtitle rendition")
             .1
             .trim_end_matches('"');
         let mut path = uri.split('/');
         assert_eq!(path.next(), Some("subs"));
-        let slot = path.next().unwrap().parse::<i64>().unwrap();
-        let (playlist_name, identity) = path.next().unwrap().split_once('?').unwrap();
+        let slot = path
+            .next()
+            .expect("catalog slot in the subtitle URI")
+            .parse::<i64>()
+            .expect("numeric subtitle catalog slot");
+        let (playlist_name, identity) = path
+            .next()
+            .expect("playlist name in the subtitle URI")
+            .split_once('?')
+            .expect("track identity query on the subtitle playlist");
         assert_eq!(playlist_name, "prepared.m3u8");
         assert_eq!(identity, format!("track_id={}", caption.stable_id()));
         assert!(text.contains("SUBTITLES=\"subs\""));
@@ -933,7 +942,7 @@
         assert_eq!(
             axum::body::to_bytes(remote.into_body(), 65_536)
                 .await
-                .unwrap(),
+                .expect("body of the relayed subtitle master"),
             master
         );
         let stripped = relay_local(
@@ -974,12 +983,12 @@
         assert_eq!(subtitles.status(), StatusCode::OK);
         let subtitles = axum::body::to_bytes(subtitles.into_body(), 65_536)
             .await
-            .unwrap();
+            .expect("body of the prepared subtitle playlist");
         let segment = std::str::from_utf8(&subtitles)
-            .unwrap()
+            .expect("UTF-8 prepared subtitle playlist")
             .lines()
             .find(|line| !line.starts_with('#') && !line.is_empty())
-            .unwrap();
+            .expect("first segment URI in the prepared subtitle playlist");
         assert_eq!(segment, "prepared-seg00000.vtt");
 
         // Re-use the original published URI after a real Store reordering and
@@ -990,32 +999,36 @@
             source_mtime: source.mtime,
         };
         let mut other = caption.clone();
-        other.transcription.as_mut().unwrap().artifact_key = "f".repeat(64);
+        other
+            .transcription
+            .as_mut()
+            .expect("transcription metadata for the replacement track")
+            .artifact_key = "f".repeat(64);
         other.vtt = caption.vtt.replace("Selected", "Different caption");
         fixture
             .store
             .delete_ai_subtitle_track(revision.clone(), &caption.stable_id())
             .await
-            .unwrap();
+            .expect("remove the saved track before reordering");
         for track in [&other, &caption] {
             assert!(fixture
                 .store
                 .add_downloaded_subtitle(source.id, track)
                 .await
-                .unwrap());
+                .expect("insert the reordered subtitle track"));
         }
         let reordered = staging_source(&fixture).await;
         assert_eq!(
             reordered
                 .downloaded_subtitle(original_index as i64)
-                .unwrap()
+                .expect("replacement track at the former ordinal")
                 .stable_id(),
             other.stable_id()
         );
         assert_eq!(
             reordered
                 .downloaded_subtitle(original_index as i64 + 1)
-                .unwrap()
+                .expect("selected track at the next ordinal")
                 .stable_id(),
             caption.stable_id()
         );
@@ -1053,8 +1066,10 @@
         assert_eq!(read_caption(playlist_name).await.status(), StatusCode::OK);
         let cue = read_caption(segment).await;
         assert_eq!(cue.status(), StatusCode::OK);
-        let cue = axum::body::to_bytes(cue.into_body(), 65_536).await.unwrap();
-        let cue = std::str::from_utf8(&cue).unwrap();
+        let cue = axum::body::to_bytes(cue.into_body(), 65_536)
+            .await
+            .expect("body of the reordered subtitle segment");
+        let cue = std::str::from_utf8(&cue).expect("UTF-8 reordered subtitle cue");
         assert!(
             cue.contains("Selected") && !cue.contains("Different caption"),
             "{cue}"
@@ -1066,11 +1081,13 @@
                 "500",
             )
             .await
-            .unwrap();
+            .expect("save timing for the selected subtitle track");
         let shifted = read_caption(segment).await;
         assert_eq!(shifted.status(), StatusCode::OK);
-        let shifted = axum::body::to_bytes(shifted.into_body(), 65_536).await.unwrap();
-        let shifted = std::str::from_utf8(&shifted).unwrap();
+        let shifted = axum::body::to_bytes(shifted.into_body(), 65_536)
+            .await
+            .expect("body of the timing-adjusted segment");
+        let shifted = std::str::from_utf8(&shifted).expect("UTF-8 timing-adjusted subtitle cue");
         assert!(shifted.contains("00:00:00.500 --> 00:00:02.500"), "{shifted}");
         // A frozen completed asset may outlive its authoritative VTT. Its
         // file-ordinal cache must never substitute a different saved track.
@@ -1079,10 +1096,10 @@
         unavailable
             .downloaded_subtitles
             .last_mut()
-            .unwrap()
+            .expect("selected track at the end of the reordered catalog")
             .transcription
             .as_mut()
-            .unwrap()
+            .expect("transcription metadata for the unavailable asset")
             .progressive_asset_id = Some("b".repeat(64));
         let window = crate::subtitles::vtt_window_path(
             &fixture.state.subs_dir,
@@ -1091,12 +1108,12 @@
             0,
             fixture.state.subtitle_window_seconds().await,
         );
-        tokio::fs::create_dir_all(window.parent().unwrap())
+        tokio::fs::create_dir_all(window.parent().expect("subtitle window cache directory"))
             .await
-            .unwrap();
+            .expect("create the subtitle window cache directory");
         tokio::fs::write(window, other.vtt.as_bytes())
             .await
-            .unwrap();
+            .expect("seed the cached window with the other track");
         fixture
             .state
             .transcode
@@ -1106,27 +1123,32 @@
         let unavailable = read_caption(segment).await;
         assert_eq!(unavailable.status(), StatusCode::OK);
         assert_eq!(unavailable.headers()[header::CACHE_CONTROL], "no-store");
-        let unavailable = axum::body::to_bytes(unavailable.into_body(), 65_536).await.unwrap();
-        let unavailable = std::str::from_utf8(&unavailable).unwrap();
+        let unavailable = axum::body::to_bytes(unavailable.into_body(), 65_536)
+            .await
+            .expect("body of the unavailable-asset segment");
+        let unavailable = std::str::from_utf8(&unavailable)
+            .expect("UTF-8 segment for the unavailable asset");
         assert!(unavailable.starts_with("WEBVTT") && !unavailable.contains("Different caption"));
         fixture
             .store
             .delete_ai_subtitle_track(revision.clone(), &caption.stable_id())
             .await
-            .unwrap();
+            .expect("delete the selected subtitle track");
         install_vod_http_session(&fixture, dir.path(), &successor.session_id).await;
         assert_eq!(read_caption(playlist_name).await.status(), StatusCode::NOT_FOUND);
         let deleted = read_caption(segment).await;
         assert_eq!(deleted.status(), StatusCode::OK);
         assert_eq!(deleted.headers()[header::CACHE_CONTROL], "no-store");
-        let deleted = axum::body::to_bytes(deleted.into_body(), 65_536).await.unwrap();
-        let deleted = std::str::from_utf8(&deleted).unwrap();
+        let deleted = axum::body::to_bytes(deleted.into_body(), 65_536)
+            .await
+            .expect("body of the deleted-track segment");
+        let deleted = std::str::from_utf8(&deleted).expect("UTF-8 segment for the deleted track");
         assert!(deleted.starts_with("WEBVTT") && !deleted.contains("Different caption") && !deleted.contains("Selected"));
         fixture
             .store
             .delete_ai_subtitle_track(revision, &other.stable_id())
             .await
-            .unwrap();
+            .expect("delete the remaining saved subtitle track");
         let embedded_only = staging_source(&fixture).await;
         install_vod_http_session(&fixture, dir.path(), &session_id).await;
         assert!(super::preparation::predecessor_subtitle_catalog(
@@ -1141,7 +1163,8 @@
             segment: "prepared-video-1125.m3u8".into(),
         };
         assert_eq!(
-            serde_json::to_value(video_resource.for_acquisition_peer(false)).unwrap(),
+            serde_json::to_value(video_resource.for_acquisition_peer(false))
+                .expect("encode the prepared video resource for a legacy peer"),
             serde_json::json!({"resource":"segment","segment":"prepared-video-1125.m3u8"})
         );
         let generic_fetch = super::segment::segment(
@@ -1208,7 +1231,7 @@
         assert_eq!(relayed.status(), StatusCode::OK);
         let relayed = axum::body::to_bytes(relayed.into_body(), 1_048_576)
             .await
-            .unwrap();
+            .expect("body of the relayed prepared video playlist");
         let video = prepared_video_playlist(
             State(fixture.state.clone()),
             AxPath(successor.session_id.clone()),
@@ -1222,10 +1245,10 @@
         .expect("scalar video child");
         let video = axum::body::to_bytes(video.into_body(), 1_048_576)
             .await
-            .unwrap();
+            .expect("body of the local prepared video playlist");
         assert_eq!(video, relayed);
         assert!(std::str::from_utf8(&video)
-            .unwrap()
+            .expect("UTF-8 prepared video playlist")
             .contains("#EXT-X-START:TIME-OFFSET=1.125,PRECISE=NO"));
         let mut different_revision = source.clone();
         different_revision.mtime += 1;
@@ -1249,7 +1272,7 @@
 
     #[tokio::test]
     async fn prepared_subtitle_master_refuses_first_capture_after_rolling_takeover() {
-        let dir = crate::test_tempdir().unwrap();
+        let dir = crate::test_tempdir().expect("rolling takeover fixture directory");
         let session = uuid::Uuid::new_v4().to_string();
         let incarnation = uuid::Uuid::new_v4().to_string();
         let fixture = HlsDeliveryFixture::publish_takeover(dir.path(), &session, &incarnation, 2).await;
@@ -1259,7 +1282,7 @@
             Instant::now() + Duration::from_secs(5),
         )
         .await
-        .unwrap();
+        .expect("reconstruct the session owner after takeover");
         assert!(!owner.has_original_subtitle_catalog());
     }
 

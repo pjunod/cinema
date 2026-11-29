@@ -395,7 +395,10 @@ mod tests {
         let mut legacy_speech = mirrored;
         legacy_speech.enabled = false;
         store
-            .put_setting(SPEECH_KEY, &serde_json::to_string(&legacy_speech).unwrap())
+            .put_setting(
+                SPEECH_KEY,
+                &serde_json::to_string(&legacy_speech).expect("serialize legacy speech settings"),
+            )
             .await
             .expect("an older voter switches off speech");
         let changed = read_store(&store).await.expect("rolling change");
@@ -409,17 +412,21 @@ mod tests {
             "the old voter fenced the stale settings page"
         );
         assert_eq!(
-            store.get_setting(DOWNLOAD_KEY).await.unwrap().as_deref(),
+            store
+                .get_setting(DOWNLOAD_KEY)
+                .await
+                .expect("read mirrored download setting")
+                .as_deref(),
             Some("false")
         );
     }
 
     #[tokio::test]
     async fn ai_settings_mirror_preserves_managed_setup_and_its_existing_schedule() {
-        let store = SqliteStore::open_in_memory().unwrap();
+        let store = SqliteStore::open_in_memory().expect("open in-memory settings store");
         let managed_key = crate::subtitle_models::config::MANAGED_KEY;
-        let legacy =
-            serde_json::to_value(crate::subtitle_transcription::Settings::default()).unwrap();
+        let legacy = serde_json::to_value(crate::subtitle_transcription::Settings::default())
+            .expect("serialize default transcription settings");
         let initial = serde_json::json!({"version":1,"revision":uuid::Uuid::new_v4().to_string(),"mode":"managed","enabled":true,"interval_mins":45,"language":"en","model_id":"base.en","advanced":{"command":"whisper-cli","model_path":""},"legacy_snapshot":legacy});
         store
             .put_settings(&[
@@ -427,17 +434,23 @@ mod tests {
                 (managed_key, &initial.to_string()),
             ])
             .await
-            .unwrap();
-        let first = read_store(&store).await.unwrap();
+            .expect("seed legacy and managed settings");
+        let first = read_store(&store)
+            .await
+            .expect("read initial managed settings");
         assert!(first.settings.from_audio && first.settings.ahead_of_time);
         let saved = save_store(&store, update(&first.revision, false, false, Who::Admins))
             .await
-            .unwrap();
+            .expect("disable managed transcription");
         let read_managed = || async {
             serde_json::from_str::<serde_json::Value>(
-                &store.get_setting(managed_key).await.unwrap().unwrap(),
+                &store
+                    .get_setting(managed_key)
+                    .await
+                    .expect("read managed configuration")
+                    .expect("managed configuration exists"),
             )
-            .unwrap()
+            .expect("decode stored managed configuration")
         };
         let mirrored = read_managed().await;
         assert_eq!(mirrored["enabled"], false);
@@ -447,7 +460,9 @@ mod tests {
         assert_ne!(mirrored["revision"], initial["revision"]);
         let mut resume = update(&saved.revision, false, true, Who::Admins);
         resume.ahead_of_time = true;
-        save_store(&store, resume).await.unwrap();
+        save_store(&store, resume)
+            .await
+            .expect("resume managed transcription");
         let resumed = read_managed().await;
         assert_eq!(resumed["enabled"], true);
         assert_eq!(resumed["interval_mins"], 45);

@@ -433,23 +433,25 @@ async fn downloaded_captions_rebuild_cache_without_embedded_streams_or_provider(
     .await
     .expect("selected stored subtitle");
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut current, &mut bytes).unwrap();
+    std::io::Read::read_to_end(&mut current, &mut bytes).expect("read selected stored subtitle");
     assert_eq!(bytes, new_vtt.as_bytes());
     assert_eq!(
-        tokio::fs::read(previous_path).await.unwrap(),
+        tokio::fs::read(previous_path)
+            .await
+            .expect("read previous revision from disk"),
         vtt.as_bytes()
     );
     assert!(
         read_cached_revision(dir.path(), &file, 0, &previous_revision, None)
             .await
-            .unwrap()
+            .expect("look up stale subtitle revision")
             .is_none()
     );
     let revision = vtt_filename(&file, 0);
     assert_eq!(
         read_cached_revision(dir.path(), &file, 0, &revision, None)
             .await
-            .unwrap(),
+            .expect("read current subtitle revision"),
         Some((new_vtt.into_bytes(), true)),
     );
 }

@@ -4088,7 +4088,11 @@ fn prepared_subtitle_master_resolves_reordered_ids_and_refuses_missing_tracks() 
     let mut successor = file_with_stored_ai_rendition();
     let captured = PreparedSubtitleCatalog::capture(&successor).expect("predecessor catalog");
     let mut another = successor.downloaded_subtitles[0].clone();
-    another.text_translation.as_mut().unwrap().artifact_key = "f".repeat(64);
+    another
+        .text_translation
+        .as_mut()
+        .expect("translation metadata for the reordered track")
+        .artifact_key = "f".repeat(64);
     successor.downloaded_subtitles.insert(0, another);
     successor
         .subtitle_streams
@@ -4100,7 +4104,7 @@ fn prepared_subtitle_master_resolves_reordered_ids_and_refuses_missing_tracks() 
     let selected = media
         .lines()
         .find(|line| line.contains("English · English (3)"))
-        .unwrap();
+        .expect("selected English rendition in the restored catalog");
     assert!(selected.contains(&format!(
         "URI=\"subs/2/prepared.m3u8?track_id={}\"",
         "a".repeat(64)

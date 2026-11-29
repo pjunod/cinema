@@ -1479,7 +1479,8 @@ mod tests {
         without_identity.subtitle_cache_identity = None;
         assert!(!master_playlist(&without_identity).contains("SUBTITLES="));
         let cache = fixture.manager.transcode.subtitle_cache_dir();
-        let bound = subtitle_sidecar_path(cache, &package, 0).unwrap();
+        let bound = subtitle_sidecar_path(cache, &package, 0)
+            .expect("package binds the selected subtitle sidecar");
         assert_eq!(bound, crate::subtitles::vtt_path(cache, &file, 0));
 
         file.subtitle_streams.push(SubtitleStream {

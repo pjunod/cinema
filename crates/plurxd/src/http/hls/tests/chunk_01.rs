@@ -1928,11 +1928,11 @@
             assert_eq!(relay.status(), StatusCode::OK, "{name}");
             let bytes = axum::body::to_bytes(local.into_body(), 16_384)
                 .await
-                .unwrap();
+                .expect("body of the local prepared subtitle child");
             assert_eq!(
                 axum::body::to_bytes(relay.into_body(), 16_384)
                     .await
-                    .unwrap(),
+                    .expect("body of the relayed prepared subtitle child"),
                 bytes,
                 "{name}"
             );
@@ -1974,7 +1974,11 @@
             let selected = &mut predecessor.downloaded_subtitles[0];
             assert_eq!(selected.stable_id(), saved.stable_id());
             if missing {
-                selected.text_translation.as_mut().unwrap().artifact_key = "f".repeat(64);
+                selected
+                    .text_translation
+                    .as_mut()
+                    .expect("translation metadata for the selected track")
+                    .artifact_key = "f".repeat(64);
             }
             let catalog = PreparedSubtitleCatalog::capture(&predecessor).expect("captured track");
             let response = serde_json::json!({
@@ -2036,12 +2040,16 @@
             let (local_head, local_body) = local.expect("prepared split master").into_parts();
             assert_eq!(local_head.status, StatusCode::OK);
             assert_eq!(relay_head.status, StatusCode::OK);
-            let bytes = axum::body::to_bytes(local_body, 16_384).await.unwrap();
+            let bytes = axum::body::to_bytes(local_body, 16_384)
+                .await
+                .expect("body of the local prepared split master");
             assert_eq!(
-                axum::body::to_bytes(relay_body, 16_384).await.unwrap(),
+                axum::body::to_bytes(relay_body, 16_384)
+                    .await
+                    .expect("body of the relayed prepared split master"),
                 bytes
             );
-            let master = std::str::from_utf8(&bytes).unwrap();
+            let master = std::str::from_utf8(&bytes).expect("UTF-8 prepared split master");
             let facts = ids
                 .video_facts
                 .as_ref()
@@ -2086,20 +2094,22 @@
             );
             let uri = rendition
                 .split_once("URI=\"")
-                .unwrap()
+                .expect("URI attribute on the saved subtitle rendition")
                 .1
                 .trim_end_matches('"');
             let path = uri
                 .split_once('?')
-                .unwrap()
+                .expect("track identity query on the saved subtitle URI")
                 .0
                 .strip_prefix("subs/")
-                .unwrap();
-            let (slot, playlist_name) = path.split_once('/').unwrap();
-            let slot = slot.parse::<i64>().unwrap();
+                .expect("subtitle catalog path under subs/");
+            let (slot, playlist_name) = path
+                .split_once('/')
+                .expect("subtitle catalog slot and playlist name");
+            let slot = slot.parse::<i64>().expect("numeric subtitle catalog slot");
             let playlist = read_child(&fixture, &session, slot, playlist_name).await;
             let segment = std::str::from_utf8(&playlist)
-                .unwrap()
+                .expect("UTF-8 prepared subtitle playlist")
                 .lines()
                 .find(|line| !line.is_empty() && !line.starts_with('#'))
                 .expect("the writer's first prepared subtitle segment");

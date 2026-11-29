@@ -1419,7 +1419,7 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
                 [],
                 |r| r.get::<_, i64>(0)
             )
-            .unwrap(),
+            .expect("count idle subtitle compatibility singletons"),
             1
         );
         conn.execute_batch(
