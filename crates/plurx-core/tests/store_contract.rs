@@ -46716,19 +46716,22 @@ pub(crate) fn expanded_source_lease_witness() -> &'static ExpandedLeaseWitness {
                 (name.clone(), count)
             })
             .collect();
-        let directory = tempfile::tempdir().expect("contracted background witness");
-        let path = directory.path().join("current.db");
-        drop(plurx_core::store::SqliteStore::open(&path).expect("contracted current witness"));
-        let current = rusqlite::Connection::open(path).expect("contracted catalogue");
+        let lease_shape =
+            queue_fixture::source_extensions_fixture::source_lease_rewind_objects(&conn);
+        let background = background_trigger_rows(&conn);
+        // Compare lease generations on the same historical catalogue. A fresh
+        // current store also includes later, independent extensions such as M7.
+        for statement in &contract {
+            conn.execute_batch(statement)
+                .expect("apply the published source-lease contract to the witness");
+        }
         ExpandedLeaseWitness {
-            lease_shape: queue_fixture::source_extensions_fixture::source_lease_rewind_objects(
-                &conn,
-            ),
+            lease_shape,
             source_shape,
             source_counts,
             contract,
-            background: background_trigger_rows(&conn),
-            contracted_background: background_trigger_rows(&current),
+            background,
+            contracted_background: background_trigger_rows(&conn),
         }
     })
 }
