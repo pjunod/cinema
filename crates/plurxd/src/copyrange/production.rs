@@ -361,6 +361,10 @@ pub(crate) struct CopyRangeProduction {
     stall: ProductionStall,
     seek_bootstrap: crate::source_input::SourceSeekBootstrap,
     wanted_ms: i64,
+    /// The playback output's decode clock at the playlist's start (its first
+    /// fragment's earliest decode time, as ticks and timescale), set with the
+    /// origin. A player places captions against this clock.
+    output_zero: std::sync::OnceLock<(u64, u32)>,
     /// The most this copy was charged. The charge itself belongs to the mux
     /// alone, so it returns to the pool the moment the mux is dropped, when
     /// `run` ends however it ends; the production only reads its peak.
@@ -408,6 +412,7 @@ impl CopyRangeProduction {
             outcome: Mutex::new(None),
             seek_bootstrap,
             wanted_ms: initial_anchor_ms,
+            output_zero: std::sync::OnceLock::new(),
             bank: AsyncMutex::new(ReadBank {
                 observer,
                 anchor_ms: initial_anchor_ms,
@@ -513,6 +518,13 @@ impl CopyRangeProduction {
         }
         bank.held = hold;
         Ok(())
+    }
+    /// [`Self::output_zero`] in 90 kHz ticks, the clock a WebVTT
+    /// `X-TIMESTAMP-MAP` is written in; `None` until the origin is known.
+    pub(crate) fn output_zero_90khz(&self) -> Option<u64> {
+        let &(ticks, timescale) = self.output_zero.get()?;
+        let scaled = u128::from(ticks) * 90_000 / u128::from(timescale);
+        u64::try_from(scaled).ok()
     }
     pub(crate) fn is_live(&self) -> bool {
         !self.stop.is_cancelled() && self.failed().is_none()
@@ -672,6 +684,9 @@ impl CopyRangeProduction {
                         timescale,
                         av_start,
                     )?)?;
+                    if self.output_zero.set(av_start).is_err() {
+                        return Err("copy_init_contract_changed".into());
+                    }
                     self.seek_bootstrap.verified_landing();
                 }
                 CopyMuxEvent::Segment(output) => {

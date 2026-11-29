@@ -771,11 +771,17 @@ pub(super) fn format_vtt_timestamp(seconds: f64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
 }
 
+/// `mpegts_zero` is the video's decode clock, in 90 kHz ticks, at the
+/// playlist's start: a player shows a cue at its time plus the map's
+/// `MPEGTS` minus that clock (hls.js `initPTS`), so the map is written in the
+/// video's clock. A session whose output starts at zero passes 0; a growing
+/// Source copy keeps the source's clock, so its zero is its landing.
 pub(super) fn slice_webvtt(
     bytes: &[u8],
     offset_seconds: f64,
     segment_start: f64,
     segment_end: f64,
+    mpegts_zero: u64,
 ) -> Vec<u8> {
     let normalized = String::from_utf8_lossy(bytes)
         .replace("\r\n", "\n")
@@ -833,7 +839,9 @@ pub(super) fn slice_webvtt(
         .first_mut()
         .filter(|header| header.starts_with("WEBVTT"))
     {
-        let timestamp = ((segment_start.max(0.0) * 90_000.0).round() as u64) % (1_u64 << 33);
+        let timestamp = mpegts_zero
+            .wrapping_add((segment_start.max(0.0) * 90_000.0).round() as u64)
+            % (1_u64 << 33);
         let mut lines: Vec<String> = header
             .lines()
             .filter(|line| !line.starts_with("X-TIMESTAMP-MAP="))
@@ -890,18 +898,21 @@ pub(crate) fn source_native_segment_window(video: &[u8], sequence: u64) -> Optio
         && window.end_seconds > window.start_seconds)
         .then_some((window.start_seconds, window.end_seconds))
 }
+/// `mpegts_zero`: the copy's decode clock at the playlist's start, in 90 kHz
+/// ticks ([`slice_webvtt`]).
 pub(crate) fn source_native_slice(
     track: &[u8],
     origin: f64,
     start: f64,
     end: f64,
+    mpegts_zero: u64,
 ) -> Option<Vec<u8>> {
     // Native origins are signed: a film zero before the item's first
     // sample projects to a positive item cue. Only JS-safe values cross.
     if !origin.is_finite() || (origin * 1000.0).abs() > 9_007_199_254_740_991.0 {
         return None;
     }
-    Some(slice_webvtt(track, origin, start, end))
+    Some(slice_webvtt(track, origin, start, end, mpegts_zero))
 }
 
 #[cfg(test)]
@@ -912,11 +923,29 @@ mod signed_source_native_projection_tests {
         let track = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nfilm-zero\n";
         let (start, end) =
             super::source_native_segment_window(video, 0).expect("first segment window");
-        let bytes = super::source_native_slice(track, -0.083, start, end)
+        let bytes = super::source_native_slice(track, -0.083, start, end, 0)
             .expect("signed-origin native slice");
         let text = std::str::from_utf8(&bytes).expect("UTF-8 WebVTT slice");
         assert!(text.contains("00:00:00.083 --> 00:00:01.083"));
         assert!(text.contains("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"));
-        assert!(super::source_native_slice(track, f64::NAN, start, end).is_none());
+        assert!(super::source_native_slice(track, f64::NAN, start, end, 0).is_none());
+    }
+    /// A seeked copy keeps the source's clock: its first fragment decodes at
+    /// its landing (here 82 500 ticks, 0.917 s), so each segment's map is in
+    /// that clock, not the playlist's.
+    #[test]
+    fn a_seeked_copys_map_is_in_its_video_clock() {
+        let video=b"#EXTM3U\n#EXT-X-TARGETDURATION:16\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:6.0,\nseg00000.m4s\n#EXTINF:6.0,\nseg00001.m4s\n";
+        let track = b"WEBVTT\n\n00:00:07.000 --> 00:00:08.000\nlater\n";
+        let (start, end) =
+            super::source_native_segment_window(video, 1).expect("second segment window");
+        let bytes = super::source_native_slice(track, 0.917, start, end, 82_500)
+            .expect("seeked native slice");
+        let text = std::str::from_utf8(&bytes).expect("UTF-8 WebVTT slice");
+        assert!(
+            text.contains("X-TIMESTAMP-MAP=MPEGTS:622500,LOCAL:00:00:00.000"),
+            "{text}"
+        );
+        assert!(text.contains("00:00:00.083 --> 00:00:01.083"), "{text}");
     }
 }

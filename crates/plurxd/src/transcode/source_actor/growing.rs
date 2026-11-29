@@ -402,6 +402,9 @@ impl SourceViewerActor {
                 let video = files.playlist();
                 // Known once the copy's first landing is verified.
                 let origin = files.media_origin_ms().ok_or(pending)? as f64 / 1000.0;
+                // Captions are placed against the copy's own decode clock,
+                // which keeps the source's: its landing, not zero.
+                let mpegts_zero = backing.production.output_zero_90khz().ok_or(pending)?;
                 drop(files);
                 match (kind, tracks) {
                     (SharingHlsResourceKind::Master, tracks) => {
@@ -488,7 +491,14 @@ impl SourceViewerActor {
                             // Source uses; no separate whole-track extraction.
                             let bytes = tracks
                                 .segment(
-                                    &manager, index, &video, sequence, origin, &custody, deadline,
+                                    &manager,
+                                    index,
+                                    &video,
+                                    sequence,
+                                    origin,
+                                    mpegts_zero,
+                                    &custody,
+                                    deadline,
                                 )
                                 .await
                                 .map_err(subtitle_refusal)?
