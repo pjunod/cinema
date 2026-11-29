@@ -11,7 +11,7 @@ private final class CaptionHandoffItem: AVPlayerItem {
     override var status: AVPlayerItem.Status { .readyToPlay }
     override func currentTime() -> CMTime { time }
 }
-private final class CaptionHandoffPlayer: AVPlayer {
+private class CaptionHandoffPlayer: AVPlayer {
     private var attached: AVPlayerItem?
     private var observedRate: Float = 0
     var simulatedExternalPlayback = false
@@ -25,11 +25,20 @@ private final class CaptionHandoffPlayer: AVPlayer {
     override func pause() { observedRate = 0 }
 }
 
+/// Seek fixtures advance their own clock. Only stop may publish their progress.
+private final class CaptionSeekHandoffPlayer: CaptionHandoffPlayer {
+    override func addPeriodicTimeObserver(
+        forInterval interval: CMTime, queue: DispatchQueue?, using block: @escaping @Sendable (CMTime) -> Void
+    ) -> Any { NSObject() }
+    override func removeTimeObserver(_ observer: Any) {}
+}
+
 /// Synthetic HTTP exercises the production native session. It is not a claim
 /// of shipped model quality, server execution, or physical output acceptance.
 private final class CaptionFixture: @unchecked Sendable {
     let lock = NSLock()
     var requests: [URLRequest] = []
+    private var progressReplies: [URLRequest] = []
     var invalidCue = false
     var substituteSavedRendition = false
     var largeCueWindow = false
@@ -120,6 +129,15 @@ private final class CaptionFixture: @unchecked Sendable {
         return data([:])
     }
     var captured: [URLRequest] { lock.lock(); defer { lock.unlock() }; return requests }
+    func recordReply(to request: URLRequest) {
+        guard request.httpMethod == "POST", request.url?.path == "/api/v1/items/7/progress" else { return }
+        lock.lock(); defer { lock.unlock() }
+        progressReplies.append(request)
+    }
+    var completedProgress: [URLRequest] {
+        lock.lock(); defer { lock.unlock() }
+        return progressReplies
+    }
 }
 private final class CaptionFixtureProtocol: URLProtocol {
     static var fixture: CaptionFixture?
@@ -150,13 +168,13 @@ private final class CaptionFixtureProtocol: URLProtocol {
         }
         let body = fixture.reply(recorded)
         if let held = Self.holdRequest, request.httpMethod == held.method, request.url?.path == held.path {
-            Self.releaseHeld = { [weak self] in self?.deliver(body) }
+            Self.releaseHeld = { [weak self] in self?.deliver(body, for: recorded, fixture: fixture) }
             Self.onHeld?()
             return
         }
-        deliver(body)
+        deliver(body, for: recorded, fixture: fixture)
     }
-    private func deliver(_ body: Data) {
+    private func deliver(_ body: Data, for request: URLRequest, fixture: CaptionFixture) {
         guard !cancelled else { return }
         let status=Self.statusOverrides.first { request.url?.path.hasSuffix($0.key)==true }?.value
             ?? (request.httpMethod == "DELETE" ? 204 : 200)
@@ -165,6 +183,7 @@ private final class CaptionFixtureProtocol: URLProtocol {
         let payload = status == 409 ? Data(#"{"code":"source_changed"}"#.utf8) : body
         client?.urlProtocol(self, didLoad: payload)
         client?.urlProtocolDidFinishLoading(self)
+        fixture.recordReply(to: request)
     }
     override func stopLoading() { cancelled = true }
 }
@@ -763,7 +782,9 @@ final class ProgressiveCaptionTests: XCTestCase {
             default: false, forced: false, text: true, native: true, downloadedSubtitleId: fixture.asset)
         var refreshed = initial
         refreshed.subtitles = [saved]
-        let caps = Caps.snapshot(displayPeak: .nits1000).document, player = CaptionHandoffPlayer()
+        let seeks = outcome == .seekDuringSelection || outcome == .seekDuringCreate
+        let player = seeks ? CaptionSeekHandoffPlayer() : CaptionHandoffPlayer()
+        let caps = Caps.snapshot(displayPeak: .nits1000).document
         player.allowsExternalPlayback = true
         var decisions = 0, starts = 0, exactPreparations = 0, nativeCommits = 0
         var allowSaved = outcome == .sameNameReplacement
@@ -815,22 +836,40 @@ final class ProgressiveCaptionTests: XCTestCase {
         let captions = controller.progressiveCaptions
         captions.waitForAIPoll = { try await Task.sleep(for: .milliseconds(10)) }
         captionOwners.append(captions)
-        defer {
-            held?.resume()
-            (player.currentItem as? CaptionHandoffItem)?.time = .zero
-            controller.stop()
-        }
         let injected = try XCTUnwrap(transport)
         let model = AppModel(startServices: false, makeAPI: { _ in
             PlurxAPI(origin: "https://captions.test", testTransport: injected)
         })
+        defer {
+            if !seeks {
+                held?.resume()
+                (player.currentItem as? CaptionHandoffItem)?.time = .zero
+                controller.stop()
+            }
+        }
+        if seeks {
+            addTeardownBlock { @MainActor in
+                held?.resume()
+                held = nil
+                let position = controller.positionForPlaybackStop()
+                XCTAssertTrue(self.fixture.completedProgress.isEmpty)
+                withExtendedLifetime(model) { controller.stop() }
+                // A pending seek still owns the final progress write after captions retire.
+                guard position > 0 else { return }
+                try await self.eventually { !self.fixture.completedProgress.isEmpty }
+                let replies = self.fixture.completedProgress
+                XCTAssertEqual(replies.count, 1)
+                let progress = try XCTUnwrap(replies.first)
+                XCTAssertEqual(try self.body(progress)["position_ms"] as? Int, position)
+            }
+        }
         controller.start(model: model, itemId: 7, fileId: 7, startMs: 0, durationMs: 120000, title: "Saved track",
             selection: PrePlaySelection(audioIndex: 2, subtitleIndex: PrePlaySelection.subtitleOff))
         try await eventually { player.currentItem != nil && !controller.isChangingStream && captions.aiOptions != nil }
         let incumbent = try XCTUnwrap(player.currentItem)
         previousItem = incumbent
         controller.selectAISubtitles()
-        if outcome == .seekDuringSelection || outcome == .seekDuringCreate {
+        if seeks {
             try await eventually { held != nil }
             controller.seek(toMs: 65_000)
             allowSaved = true
@@ -872,6 +911,9 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertEqual(nativeCommits, outcome == .rejectedCreate ? 0 : 1)
         XCTAssertEqual(controller.selectedSubtitle, outcome == .rejectedCreate ? nil : saved.index)
         XCTAssertEqual(fixture.captured.filter { $0.httpMethod == "DELETE" }.count, 1)
+        if seeks {
+            XCTAssertEqual(controller.positionForPlaybackStop(), 65_000)
+        }
         if outcome == .sameNameReplacement {
             controller.selectQuality(720)
             try await eventually { starts == 4 && !controller.isChangingStream && controller.selectedSubtitle == nil }
