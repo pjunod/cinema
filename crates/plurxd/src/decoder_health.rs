@@ -977,6 +977,7 @@ impl HealthAccumulator {
         Some(kind)
     }
 
+    #[cfg(test)]
     pub fn fault(&self) -> Option<DecodeFaultKind> {
         self.fault
     }

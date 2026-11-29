@@ -2096,7 +2096,7 @@ pub(crate) async fn ack_reminder(
 
 /// Whether a rule matches a guide programme on a channel.
 ///
-/// The rule editor and scheduler use the same matching rules.
+/// Used when scheduling and reconciling recordings.
 pub(crate) fn rule_matches(rule: &DvrRule, channel_id: &str, programme: &LiveTvProgramme) -> bool {
     if !rule.enabled {
         return false;
