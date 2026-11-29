@@ -834,8 +834,51 @@ pub enum ToneMap {
 pub struct SubtitleBurn {
     /// 0-based index among the file's subtitle streams.
     pub subtitle_index: i64,
-    /// Whether the sub is a bitmap format (PGS/VobSub) → overlay, vs text.
+    /// Whether the sub is a bitmap format (PGS/VobSub/DVB) → overlay, vs text.
     pub bitmap: bool,
+}
+
+/// A burn was asked for a subtitle no filter graph can draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndeliverableSubtitle {
+    /// The scanned codec name, for the refusal's message.
+    pub codec: String,
+}
+
+impl std::fmt::Display for UndeliverableSubtitle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the selected subtitle ({}) cannot be shown: this server has no decoder for it",
+            self.codec
+        )
+    }
+}
+
+impl SubtitleBurn {
+    /// The one way production code turns a selected track into a burn.
+    ///
+    /// The graph is chosen by the shared [`crate::tracks::SubtitleKind`]:
+    /// bitmaps (PGS included) are composited with `overlay`, text is drawn
+    /// with libass, and a codec of neither kind is refused here — once — so
+    /// no caller can build a libass filter over an image stream or a graph
+    /// over a stream nothing decodes.
+    pub fn for_codec(subtitle_index: i64, codec: &str) -> Result<Self, UndeliverableSubtitle> {
+        use crate::tracks::SubtitleKind;
+        let bitmap = match crate::tracks::subtitle_kind(codec) {
+            SubtitleKind::Pgs | SubtitleKind::Bitmap => true,
+            SubtitleKind::NativeText | SubtitleKind::Text | SubtitleKind::StyledText => false,
+            SubtitleKind::Undeliverable => {
+                return Err(UndeliverableSubtitle {
+                    codec: codec.to_owned(),
+                })
+            }
+        };
+        Ok(Self {
+            subtitle_index,
+            bitmap,
+        })
+    }
 }
 
 /// Everything needed to build a transcode command.

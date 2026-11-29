@@ -6833,6 +6833,12 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "vod_subtitle_track_missing",
             ),
+            // The track exists but no decoder can read it (teletext, ARIB,
+            // TTML, an unclassified codec). Picking another track is the fix.
+            "vod_subtitle_undeliverable" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "vod_subtitle_undeliverable",
+            ),
             "vod_invalid_height" => (StatusCode::BAD_REQUEST, "vod_invalid_height"),
             "vod_recipe_unresolved" => (StatusCode::INTERNAL_SERVER_ERROR, "vod_recipe_unresolved"),
             "vod_reopen_required" => (StatusCode::CONFLICT, "vod_reopen_required"),
