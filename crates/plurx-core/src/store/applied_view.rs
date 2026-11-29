@@ -121,7 +121,10 @@ pub fn applied_mark_tables() -> impl Iterator<Item = &'static str> {
     let tables = tables.chain(WORK_WATCH_TABLES);
     #[cfg(feature = "hiqlite-store")]
     let tables = tables.chain(PEER_AUTH_WATCH_TABLES);
-    tables.copied().chain([LIBRARY_RECEIPT_WATCH_TABLE])
+    let tables = tables.copied().chain([LIBRARY_RECEIPT_WATCH_TABLE]);
+    #[cfg(feature = "hiqlite-store")]
+    let tables = tables.chain(["cluster_node_capabilities"]);
+    tables
 }
 
 /// A table observer's wait for its next look. Armed before the
@@ -1721,13 +1724,16 @@ mod tests {
         );
         #[cfg(feature = "hiqlite-store")]
         {
-            assert_eq!(tables.len(), 21);
+            assert_eq!(tables.len(), 22);
             assert_eq!(
                 &tables[17..19],
                 &["offline_source_probes", "offline_packages"]
             );
             assert_eq!(tables[19], "cluster_node_activity_keys");
+            assert_eq!(tables[20], "background_job_waiters");
+            assert_eq!(tables[21], "cluster_node_capabilities");
         }
+        #[cfg(not(feature = "hiqlite-store"))]
         assert_eq!(tables.last(), Some(&"background_job_waiters"));
         assert!(tables.len() <= 32, "fork applied mark slot capacity");
         assert!(

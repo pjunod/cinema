@@ -57,6 +57,42 @@ private final class PDFReaderURLProtocol: URLProtocol {
 }
 #endif
 
+private final class PeakTestTokenStore: TokenStoring {
+    func read() -> String? { nil }
+    func write(_ token: String) -> Bool { true }
+    func clear() {}
+}
+
+/// Records each POSTed `/decision` body and answers with the smallest valid decision.
+private final class DecisionCaptureHTTP: URLProtocol {
+    static var bodies: [Data] = []
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var body = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                body.append(contentsOf: buffer.prefix(count))
+            }
+            stream.close()
+        }
+        Self.bodies.append(body)
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"file_id":1,"method":"direct_play","play_url":"/stream"}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private struct LayoutWidthPreferenceKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
 
@@ -8386,6 +8422,161 @@ final class AppleClientTests: XCTestCase {
             JSONSerialization.jsonObject(with: encoder.encode(noHEVC)) as? [String: Any]
         )
         XCTAssertNil(noHEVCJSON["progressive_hevc_sample_entries"])
+    }
+
+    private func encodedDisplay(_ document: DeviceCaps) throws -> [String: Any] {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoder.encode(document)) as? [String: Any]
+        )
+        return try XCTUnwrap(json["display"] as? [String: Any])
+    }
+
+    /// A chosen peak rides `display.max_nits` with `peak_source: "viewer"`;
+    /// Auto sends neither key. Apple never sends a platform source.
+    func testAppleCapsSendAViewerChosenPeakAndOmitBothKeysForAuto() throws {
+        for peak in HDRDisplayPeak.allCases where peak != .auto {
+            let nits = try XCTUnwrap(peak.nits)
+            let display = try encodedDisplay(Caps.capsDocument(
+                hevc: true, av1: false, displayHDR: true, dolbyVision: false, displayPeak: peak
+            ))
+            XCTAssertEqual(display["max_nits"] as? Int, nits)
+            XCTAssertEqual(display["peak_source"] as? String, "viewer")
+        }
+
+        for document in [
+            Caps.capsDocument(hevc: true, av1: false, displayHDR: true, dolbyVision: false, displayPeak: .auto),
+            Caps.capsDocument(hevc: true, av1: false, displayHDR: true, dolbyVision: false),
+        ] {
+            let display = try encodedDisplay(document)
+            XCTAssertNil(display["max_nits"])
+            XCTAssertNil(display["peak_source"])
+            XCTAssertNil(document.display.maxNits)
+            XCTAssertNil(document.display.peakSource)
+        }
+    }
+
+    func testHDRDisplayPeakStorageUsesAndroidsValuesAndFallsBackToAuto() throws {
+        XCTAssertEqual(HDRDisplayPeak.allCases.map(\.storageValue),
+                       ["auto", "400", "600", "1000", "1600", "2000", "4000"])
+        XCTAssertEqual(HDRDisplayPeak.allCases.map(\.label),
+                       ["Auto (unknown)", "400 nits", "600 nits", "1000 nits", "1600 nits", "2000 nits", "4000 nits"])
+        XCTAssertNil(HDRDisplayPeak.auto.nits)
+        for peak in HDRDisplayPeak.allCases {
+            XCTAssertEqual(HDRDisplayPeak.fromStorage(peak.storageValue), peak)
+        }
+        XCTAssertEqual(HDRDisplayPeak.fromStorage(nil), .auto)
+        XCTAssertEqual(HDRDisplayPeak.fromStorage("800"), .auto)
+
+        let suite = "tv.plurx.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(SettingsStore(defaults: defaults).hdrDisplayPeak, .auto)
+        defaults.set("bright", forKey: "plurx.hdrDisplayPeak")
+        XCTAssertEqual(SettingsStore(defaults: defaults).hdrDisplayPeak, .auto)
+        SettingsStore(defaults: defaults).hdrDisplayPeak = .nits1000
+        XCTAssertEqual(defaults.string(forKey: "plurx.hdrDisplayPeak"), "1000")
+        XCTAssertEqual(SettingsStore(defaults: defaults).hdrDisplayPeak, .nits1000)
+    }
+
+    /// A playback keeps the peak admitted at its first decision, including
+    /// "unknown", across later decisions; a changed setting is the next
+    /// playback's.
+    func testAdmittedDisplayPeakSurvivesASettingChangeDuringThePlayback() {
+        func display(_ peak: HDRDisplayPeak) -> DisplayCaps {
+            Caps.capsDocument(hevc: true, av1: false, displayHDR: true, dolbyVision: false, displayPeak: peak).display
+        }
+
+        // Admitted at 1000, then the viewer picks 4000 or Auto: still 1000.
+        let admitted1000 = display(.nits1000)
+        for changed in [HDRDisplayPeak.nits4000, .auto] {
+            let redecided = display(changed).withPeak(from: admitted1000)
+            XCTAssertEqual(redecided.maxNits, 1000)
+            XCTAssertEqual(redecided.peakSource, .viewer)
+        }
+
+        // Admitted as unknown, then the viewer picks 600: still unknown.
+        let admittedUnknown = display(.auto)
+        let stillUnknown = display(.nits600).withPeak(from: admittedUnknown)
+        XCTAssertNil(stillUnknown.maxNits)
+        XCTAssertNil(stillUnknown.peakSource)
+
+        // Nothing admitted yet (first decision, next playback): the setting applies.
+        XCTAssertEqual(display(.nits600).withPeak(from: nil), display(.nits600))
+
+        // Other display facts keep refreshing; only the peak is carried.
+        let refreshed = DisplayCaps(hdr: false, dolbyVision: false, presentationTarget: PresentationTarget(widthPx: 3840, heightPx: 2160, revision: 2))
+            .withPeak(from: admitted1000)
+        XCTAssertFalse(refreshed.hdr)
+        XCTAssertEqual(refreshed.presentationTarget?.revision, 2)
+        XCTAssertEqual(refreshed.maxNits, 1000)
+    }
+
+    /// `playbackDecision` reads the peak from the settings the model was built
+    /// with, not from standard defaults, and sends exactly that on the wire.
+    @MainActor
+    func testPlaybackDecisionSendsThePeakOfTheInjectedSettings() async throws {
+        let one = try await peakDecision(setting: .nits1000)
+        XCTAssertEqual(one.caps.display.maxNits, 1000)
+        XCTAssertEqual(one.caps.display.peakSource, .viewer)
+        XCTAssertEqual(one.sent["max_nits"] as? Int, 1000)
+        XCTAssertEqual(one.sent["peak_source"] as? String, "viewer")
+
+        let auto = try await peakDecision(setting: .auto)
+        XCTAssertNil(auto.caps.display.maxNits)
+        XCTAssertNil(auto.sent["max_nits"])
+        XCTAssertNil(auto.sent["peak_source"])
+    }
+
+    /// A playback keeps the peak its first decision admitted: a setting of 1000
+    /// does not replace an admitted 600, and an admitted unknown stays unknown.
+    @MainActor
+    func testPlaybackDecisionKeepsTheAdmittedPeakOverTheSetting() async throws {
+        let admitted600 = DisplayCaps(hdr: true, dolbyVision: false, maxNits: 600, peakSource: .viewer)
+        let kept = try await peakDecision(setting: .nits1000, admitted: admitted600)
+        XCTAssertEqual(kept.caps.display.maxNits, 600)
+        XCTAssertEqual(kept.sent["max_nits"] as? Int, 600)
+        XCTAssertEqual(kept.sent["peak_source"] as? String, "viewer")
+
+        let admittedUnknown = DisplayCaps(hdr: true, dolbyVision: false)
+        let unknown = try await peakDecision(setting: .nits1000, admitted: admittedUnknown)
+        XCTAssertNil(unknown.caps.display.maxNits)
+        XCTAssertNil(unknown.caps.display.peakSource)
+        XCTAssertNil(unknown.sent["max_nits"])
+        XCTAssertNil(unknown.sent["peak_source"])
+    }
+
+    /// One `playbackDecision` through a stubbed transport; returns the caps it
+    /// reports and the `display` object it actually POSTed.
+    @MainActor
+    private func peakDecision(
+        setting: HDRDisplayPeak, admitted: DisplayCaps? = nil
+    ) async throws -> (caps: DeviceCaps, sent: [String: Any]) {
+        let suite = "tv.plurx.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DecisionCaptureHTTP.self]
+        let transport = URLSession(configuration: configuration)
+        DecisionCaptureHTTP.bodies = []
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            transport.invalidateAndCancel()
+            DecisionCaptureHTTP.bodies = []
+        }
+        let settings = SettingsStore(defaults: defaults, tokenVault: PeakTestTokenStore(), persistentDomainName: suite)
+        settings.hdrDisplayPeak = setting
+        let model = AppModel(startServices: false, settings: settings, makeAPI: { _ in
+            var api = PlurxAPI(origin: "https://peak.test"); api.testTransport = transport; return api
+        })
+        defer { model.discovery.stop() }
+        let result = try await Caps.PresentationContext.$admittedDisplay.withValue(admitted) {
+            try await model.playbackDecision(fileId: 1)
+        }
+        let body = try XCTUnwrap(DecisionCaptureHTTP.bodies.first, "the decision request was not sent")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let caps = try XCTUnwrap(json["caps"] as? [String: Any])
+        return (result.caps, try XCTUnwrap(caps["display"] as? [String: Any]))
     }
 
     func testAudioSinkClaimFollowsTheRouteAndPassesThroughOnlyToAMultichannelReceiver() throws {

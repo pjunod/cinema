@@ -2159,6 +2159,14 @@ impl TranscodeManager {
             .find(|line| line.starts_with("#EXT-X-TARGETDURATION:"))?;
         let mut playlist =
             format!("#EXTM3U\n#EXT-X-VERSION:7\n{target}\n#EXT-X-MEDIA-SEQUENCE:{first}\n",);
+        // Both children start at the position selected by the served rolling
+        // snapshot. Without its hint, Safari can start near the live edge.
+        if let Some(start) = legacy
+            .lines()
+            .find(|line| line.starts_with("#EXT-X-START:"))
+        {
+            let _ = writeln!(playlist, "{start}");
+        }
         if let Some(sequence) = legacy
             .lines()
             .find(|line| line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:"))

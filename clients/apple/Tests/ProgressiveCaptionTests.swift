@@ -692,7 +692,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         {"sessionId":"\(id)","playlistUrl":"/hls/\(id)/index.m3u8","mediaOriginMs":0,"durationMs":120000,"vod":true}
         """.utf8)) }
         let queued=outcome.hasPrefix("queued")
-        let caps=Caps.snapshot().document,entered=expectation(description:"subtitle-off successor held")
+        let caps=Caps.snapshot(displayPeak: .auto).document,entered=expectation(description:"subtitle-off successor held")
         var calls=0,release:CheckedContinuation<HlsStart,Error>?
         var initialAttached=false,holdNextChange=false
         let controller=PlayerController(player:CaptionHandoffPlayer(),
@@ -729,13 +729,18 @@ final class ProgressiveCaptionTests: XCTestCase {
         captions.configure(api:PlurxAPI(origin:"https://captions.test",testTransport:transport),fileId:7,sourceAudioIndex:2,
                            now:{(65000,0,1,false)},current:{true})
         await fulfillment(of:[loaded],timeout:2);captions.spokenLanguage="en"
-        let before=fixture.captured.filter{$0.httpMethod=="POST" && $0.url?.path.hasSuffix("/subtitle-translation")==true}.count
+        func generationPostCount() -> Int {
+            fixture.captured.count { request in
+                request.httpMethod == "POST" && request.url?.path.hasSuffix("/subtitle-translation") == true
+            }
+        }
+        let before=generationPostCount()
         holdNextChange=true
         if queued { controller.selectQuality(720);await fulfillment(of:[entered],timeout:2) }
         if generate { controller.selectProgressiveCaptions(.transcribe) } else { controller.selectProgressiveAsset(publishedAsset) }
         if !queued { await fulfillment(of:[entered],timeout:2) }
         XCTAssertFalse(captions.selected);XCTAssertTrue(controller.player.currentItem===incumbent)
-        XCTAssertEqual(fixture.captured.filter{$0.httpMethod=="POST" && $0.url?.path.hasSuffix("/subtitle-translation")==true}.count,before)
+        XCTAssertEqual(generationPostCount(),before)
         if outcome=="newer-off" { controller.selectSubtitle(nil) }
         if queued { try await eventually { !controller.progressiveCaptionOutputSelected } }
         let continuation=try XCTUnwrap(release);release=nil
@@ -744,11 +749,13 @@ final class ProgressiveCaptionTests: XCTestCase {
         if outcome=="success" {
             try await eventually { captions.selected }
             XCTAssertFalse(controller.player.currentItem===incumbent)
-            XCTAssertEqual(fixture.captured.filter{$0.httpMethod=="POST" && $0.url?.path.hasSuffix("/subtitle-translation")==true}.count,before+(generate ? 1:0))
+            // Selection updates before the generation task sends its request.
+            if generate { try await eventually { generationPostCount() > before } }
+            XCTAssertEqual(generationPostCount(),before+(generate ? 1:0))
         } else {
             try await eventually { !controller.isChangingStream && !controller.progressiveCaptionOutputSelected }
             XCTAssertFalse(captions.selected)
-            XCTAssertEqual(fixture.captured.filter{$0.httpMethod=="POST" && $0.url?.path.hasSuffix("/subtitle-translation")==true}.count,before)
+            XCTAssertEqual(generationPostCount(),before)
             if outcome=="failure" || outcome=="queued-failure" { XCTAssertTrue(controller.player.currentItem===incumbent) }
             if outcome=="queued" { XCTAssertGreaterThanOrEqual(calls,3,"the existing reopen owner still drains the queued removal") }
         }
@@ -784,7 +791,7 @@ final class ProgressiveCaptionTests: XCTestCase {
          "durationMs":120000,"vod":true,"deliveredDynamicRange":"hdr10"}
         """.utf8))
         let player = CaptionHandoffPlayer()
-        let caps = Caps.snapshot().document
+        let caps = Caps.snapshot(displayPeak: .auto).document
         var sessionStarts = 0
         var nativeSelections: [Int?] = []
         let controller = PlayerController(

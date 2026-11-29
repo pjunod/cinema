@@ -472,6 +472,294 @@ async fn sharing_source_ingress_seal_retries_accounting_races_without_losing_clo
 }
 
 #[tokio::test]
+async fn sharing_source_ingress_supersession_requires_a_current_replacement_heartbeat() {
+    use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+    use crate::sharing_ingress_custody::IngressRegistration;
+    use crate::store::sharing_source_ingress_custody::SourceCustodyWrite;
+
+    let store = SqliteStore::open_in_memory().expect("actual Store");
+    let (grant, credential) = setup(&store).await;
+    install_fixture_ingress_context(&store).await;
+    let planned = intent(&store, grant, &credential, "supersession-heartbeat").await;
+    let SourceClaimOutcome::Acquired(binding) = store
+        .claim_source_media_session(&planned, &proof())
+        .await
+        .expect("claim")
+    else {
+        panic!("fresh claim");
+    };
+    let assignment = store
+        .assign_source_dispatch(&binding, &credential, &proof())
+        .await
+        .expect("assignment")
+        .expect("exact owner");
+    let first = IngressRegistration {
+        node_id: "voter".into(),
+        boot_id: planned.request.ingress_registry_boot_id,
+        connection_id: Uuid::new_v4(),
+        driver_sequence: 1,
+        registration_sequence: 1,
+        closed_confirmation: None,
+    };
+    let second = IngressRegistration {
+        connection_id: Uuid::new_v4(),
+        driver_sequence: 2,
+        registration_sequence: 2,
+        ..first.clone()
+    };
+    let third = IngressRegistration {
+        connection_id: Uuid::new_v4(),
+        driver_sequence: 3,
+        registration_sequence: 3,
+        ..first.clone()
+    };
+    for slot in [&first, &second, &third] {
+        assert_eq!(
+            store
+                .register_source_ingress_custody(&assignment, slot, &proof())
+                .await
+                .expect("register"),
+            SourceCustodyWrite::Applied
+        );
+    }
+    assert_eq!(
+        store
+            .supersede_source_ingress_custody(&assignment, &first)
+            .await
+            .expect("unsealed ledger refuses"),
+        SourceCustodyWrite::Refused
+    );
+    assert_eq!(
+        store
+            .seal_source_ingress_custody(&assignment)
+            .await
+            .expect("seal"),
+        SourceCustodyWrite::Applied
+    );
+    let original = store
+        .source_ingress_custody(&assignment)
+        .await
+        .expect("read")
+        .expect("held ledger");
+    let observed = now_ms().expect("heartbeat clock");
+    let old_boot = format!("sharing_ingress_boot_v1:{}", first.boot_id);
+    let replacement = format!("sharing_ingress_boot_v1:{}", Uuid::new_v4());
+    for (case, age, marker_delta, marker, retain_old, should_apply) in [
+        ("no marker", 0, 0, None, false, false),
+        ("same boot", 0, 0, Some(&old_boot), false, false),
+        ("old marker retained", 0, 0, Some(&replacement), true, false),
+        (
+            "timestamp mismatch",
+            0,
+            -1,
+            Some(&replacement),
+            false,
+            false,
+        ),
+        (
+            "heartbeat expired",
+            NODE_REACHABLE_WINDOW_MS + 1,
+            0,
+            Some(&replacement),
+            false,
+            false,
+        ),
+        ("fresh replacement", 0, 0, Some(&replacement), false, true),
+    ] {
+        let node_time = observed - age;
+        let marker_time = node_time + marker_delta;
+        let mut heartbeat = vec![
+            ("UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(), vec![node_time.into()]),
+            ("DELETE FROM cluster_node_capabilities WHERE node_id='voter' AND capability GLOB 'sharing_ingress_boot_v1:*'".into(), vec![]),
+        ];
+        for capability in marker.into_iter().chain(retain_old.then_some(&old_boot)) {
+            heartbeat.push((
+                "INSERT INTO cluster_node_capabilities VALUES('voter',$1,$2)".into(),
+                vec![capability.clone().into(), marker_time.into()],
+            ));
+        }
+        store
+            .sharing_txn(heartbeat)
+            .await
+            .expect("publish fixture heartbeat");
+        let result = store
+            .supersede_source_ingress_custody(&assignment, &first)
+            .await;
+        let current = store
+            .source_ingress_custody(&assignment)
+            .await
+            .expect("read")
+            .expect("held ledger");
+        if should_apply {
+            assert_eq!(
+                result.expect("exact replacement closes slot"),
+                SourceCustodyWrite::Applied
+            );
+            assert_eq!(current.state.open().count(), 2);
+        } else {
+            assert_eq!(
+                result.expect("the guarded update can refuse without a Store fault"),
+                SourceCustodyWrite::Refused,
+                "{case}"
+            );
+            assert_eq!(current.revision, original.revision, "{case}");
+            assert_eq!(current.state.open().count(), 3, "{case}");
+        }
+    }
+    assert_eq!(
+        store
+            .supersede_source_ingress_custody(&assignment, &first)
+            .await
+            .expect("exact supersession replay"),
+        SourceCustodyWrite::ExactReplay
+    );
+    let fault = AdmissionInterleavedStore {
+        store: &store,
+        assignment: &assignment,
+        action: std::sync::Mutex::new(Some(AdmissionInterleave::SqlFault)),
+        writes: None,
+        second: second.clone(),
+    };
+    assert!(fault
+        .supersede_source_ingress_custody(&assignment, &second)
+        .await
+        .is_err());
+    let interleaved = AdmissionInterleavedStore {
+        store: &store,
+        assignment: &assignment,
+        action: std::sync::Mutex::new(Some(AdmissionInterleave::Ack)),
+        writes: None,
+        second: second.clone(),
+    };
+    assert_eq!(
+        interleaved
+            .supersede_source_ingress_custody(&assignment, &second)
+            .await
+            .expect("ACK wins the ledger revision"),
+        SourceCustodyWrite::Refused
+    );
+    assert_eq!(
+        store
+            .acknowledge_source_ingress_custody(&assignment, &second, &"e".repeat(64))
+            .await
+            .expect("exact ACK survives the race"),
+        SourceCustodyWrite::ExactReplay
+    );
+    store
+        .sharing_txn(vec![(
+            "UPDATE cluster_nodes SET removed_at=last_seen_at WHERE node_id='voter'".into(),
+            vec![],
+        )])
+        .await
+        .expect("remove the fixture member");
+    assert_eq!(
+        store
+            .supersede_source_ingress_custody(&assignment, &third)
+            .await
+            .expect("removed ingress is a refusal"),
+        SourceCustodyWrite::Refused,
+        "removal forbids supersession even with a matching fresh replacement marker"
+    );
+    let remaining = store
+        .source_ingress_custody(&assignment)
+        .await
+        .expect("read")
+        .expect("held ledger");
+    assert_eq!(remaining.state.open().count(), 1);
+}
+
+#[tokio::test]
+async fn sharing_source_superseded_lookup_requires_exact_durable_owner_and_replacement_boot() {
+    let store = SqliteStore::open_in_memory().expect("actual Store");
+    let (grant, credential) = setup(&store).await;
+    install_fixture_ingress_context(&store).await;
+    let planned = intent(&store, grant, &credential, "superseded-owner").await;
+    let SourceClaimOutcome::Acquired(binding) = store
+        .claim_source_media_session(&planned, &proof())
+        .await
+        .expect("claim")
+    else {
+        panic!("fresh claim");
+    };
+    let assignment = store
+        .assign_source_dispatch(&binding, &credential, &proof())
+        .await
+        .expect("assignment")
+        .expect("exact owner");
+    let incarnation = binding.incarnation_id();
+    let old = planned.request.ingress_registry_boot_id;
+    let current = Uuid::new_v4();
+    let now = now_ms().expect("current heartbeat");
+    store
+        .sharing_txn(vec![
+            (
+                "UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(),
+                vec![now.into()],
+            ),
+            (
+                "UPDATE cluster_node_capabilities SET last_seen_at=$1 WHERE node_id='voter'".into(),
+                vec![now.into()],
+            ),
+            (
+                "DELETE FROM cluster_node_capabilities WHERE node_id='voter' AND capability GLOB 'sharing_ingress_boot_v1:*'".into(),
+                vec![],
+            ),
+            (
+                "INSERT INTO cluster_node_capabilities VALUES('voter',$1,$2)".into(),
+                vec![
+                    format!("sharing_ingress_boot_v1:{current}").into(),
+                    now.into(),
+                ],
+            ),
+        ])
+        .await
+        .expect("certified replacement heartbeat");
+    for (owner, boot, exact) in [
+        ("another", current, incarnation),
+        ("voter", old, incarnation),
+        ("voter", Uuid::new_v4(), incarnation),
+        ("voter", current, Uuid::new_v4()),
+    ] {
+        assert!(store
+            .superseded_source_incarnations(owner, boot, Some(exact), None, &proof(), 1)
+            .await
+            .expect("read exact lookup")
+            .is_empty());
+    }
+    let rows = store
+        .superseded_source_incarnations("voter", current, Some(incarnation), None, &proof(), 1)
+        .await
+        .expect("read certified replacement");
+    let [found] = rows.as_slice() else {
+        panic!("one exact record")
+    };
+    assert_eq!(found.dead_boot(), old);
+    assert_eq!(
+        found.assignment().custody_identity(),
+        assignment.custody_identity()
+    );
+    assert!(found.credential_matches(&"b".repeat(64)));
+    assert!(!found.released());
+    let rows = store
+        .superseded_source_incarnations("voter", current, None, Some(incarnation), &proof(), 1)
+        .await
+        .expect("page after incarnation");
+    assert!(rows.is_empty());
+    store
+        .sharing_txn(vec![(
+            "INSERT OR REPLACE INTO cluster_node_capabilities VALUES('voter',$1,$2)".into(),
+            vec![format!("sharing_ingress_boot_v1:{old}").into(), now.into()],
+        )])
+        .await
+        .expect("ambiguous boot markers");
+    assert!(store
+        .superseded_source_incarnations("voter", current, Some(incarnation), None, &proof(), 1)
+        .await
+        .expect("refuse the ambiguous marker")
+        .is_empty());
+}
+
+#[tokio::test]
 async fn sharing_source_ingress_ack_retries_seal_race_without_losing_actual_receipt() {
     use crate::sharing_ingress_custody::IngressRegistration;
     use crate::store::sharing_source_ingress_custody::SourceCustodyWrite;
