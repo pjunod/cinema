@@ -2,7 +2,7 @@
 
 [![PR gate](../badges-pr-ci/ci.svg)](docs/DEVELOPMENT_PIPELINE.md)
 [![PR lint](../badges-pr-lint/lint.svg)](docs/VALIDATION.md)
-[![unit coverage](../badges/coverage.svg)](docs/VALIDATION.md)
+[![unit coverage](https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges/coverage.svg)](docs/VALIDATION.md)
 
 A self-hosted media server for movies, TV, anime, ebooks, audiobooks, home
 videos, and photos. Cinema combines a Rust server, a browser player and admin

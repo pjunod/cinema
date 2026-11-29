@@ -234,14 +234,14 @@ affect their contracts. Ready pull requests run the unit suite in the fast Rust
 lane. After the current-head and base gate passes, it publishes the PR gate
 badge; the PR lint badge updates when that PR also ran the Rust lane. Coverage
 runs independently through [coverage.yml](../.github/workflows/coverage.yml)
-on every push to `main`, with a manual dispatch option on `main` for retries.
-It runs on the general high-CPU pool inside Ubuntu 24.04, which supplies the
-pinned FFmpeg 6 even when the host has FFmpeg 8; the retired FFmpeg 6 runner
-labels are not required. It measures Rust workspace line coverage, excluding
-`plurx-cluster-check`, and publishes the percentage with its UTC measurement
-date. Runs are serialized and check out current `main` when they start so retries cannot publish an older
-event snapshot. A failed measurement or publication fails the workflow and
-leaves the last successful badge in place; its date makes that age visible.
+on Forgejo each Saturday at 07:17 UTC, with manual dispatch on `main` for
+retries. The heavy nonvoter runner launches a bounded Ubuntu 24.04 container
+with FFmpeg 6. Each run checks out current `main` when it starts and measures
+Rust workspace line coverage excluding `plurx-cluster-check`. A successful
+run publishes the percentage and UTC measurement date to Forgejo's `badges`
+branch. Both READMEs load the same SVG from the public GitHub mirror after
+that branch syncs. A failed run leaves the last successful percentage and date
+in place.
 This diagnostic is separate from the current PR verdict and full CI sweep.
 [CI_TEST_OVERHAUL_PLAN.md](ci/CI_TEST_OVERHAUL_PLAN.md)
 records the measured failure history and the remaining suite-splitting,

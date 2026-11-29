@@ -52,10 +52,9 @@
 > surfaces. A passing subset does not close the whole-app or physical-device
 > acceptance matrix, and no periodic schedule is introduced.
 
-> **Coverage amendment, 2026-10-29:** [coverage.yml](../.github/workflows/coverage.yml)
-> refreshes the dated unit coverage badge only by manual dispatch on `main`.
-> It uses the existing capacity-one `unit-memory-16g` host registration, sharing
-> that queue with full-unit qualification rather than general merge jobs.
+> **Coverage amendment, 2026-10-29, updated 2026-11-29:** [coverage.yml](../.github/workflows/coverage.yml)
+> refreshes the dated unit coverage badge weekly on Forgejo `main` and supports
+> manual retries. Coverage uses the `ci-nonvoter-heavy-amd64` host pool.
 > [The coverage command](../scripts/unit-coverage) launches a standard Docker
 > child with three CPUs, 16 GiB resident/18 GiB combined memory, one Cargo job
 > and two test threads. Its fixed corpus covers default workspace tests,

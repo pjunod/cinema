@@ -1,7 +1,9 @@
 name: coverage
 
-# Manual diagnostics share the existing capacity-one full-unit registration.
+# Measure once per week and allow manual retries on Forgejo main.
 on:
+  schedule:
+    - cron: "17 7 * * 6"
   workflow_dispatch:
 
 env:
@@ -9,13 +11,13 @@ env:
 
 concurrency:
   group: coverage-main
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   coverage:
     name: coverage
-    runs-on: [self-hosted, Linux, X64, lab, unit-memory-16g]
-    # The existing :host registration launches one bounded standard Docker child.
+    runs-on: [ci-nonvoter-heavy-amd64]
+    # The heavy host launches one bounded standard Docker child.
     # Fixed default, sharing and replicated corpora need more than the old 120m.
     timeout-minutes: 240
     if: github.server_url != 'https://github.com' && (github.ref == 'refs/heads/main')

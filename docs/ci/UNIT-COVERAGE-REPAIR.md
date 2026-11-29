@@ -193,8 +193,8 @@ cannot qualify the corrected source or update the badge.
 
 ## Reproducing the measurement
 
-The manual workflow uses `scripts/unit-coverage` on the existing capacity-one
-`unit-memory-16g` host registration. It archives committed source without Git
+The weekly workflow and manual retries use `scripts/unit-coverage` on the
+`ci-nonvoter-heavy-amd64` host pool. It archives committed source without Git
 metadata, creates one bounded standard Docker child, and uses an isolated CGNAT
 bridge for sharing fixtures. No additional container capabilities or host
 network namespace are required. The command preserves source archives, full

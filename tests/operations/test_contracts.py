@@ -2201,7 +2201,7 @@ assert.equal(context.ACT_TIMER, null);
         for badge in (
             "../badges-pr-ci/ci.svg",
             "../badges-pr-lint/lint.svg",
-            "../badges/coverage.svg",
+            "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges/coverage.svg",
         ):
             self.assertIn(badge, readme)
         self.assertEqual(
@@ -2406,16 +2406,18 @@ assert.equal(context.ACT_TIMER, null);
         workflow = read(".github/workflows/coverage.yml")
         trigger = workflow.split("\non:\n", 1)[1].split("\nenv:", 1)[0]
         self.assertNotIn("  push:", trigger)
+        self.assertIn('  schedule:\n    - cron: "17 7 * * 6"', trigger)
         self.assertIn("  workflow_dispatch:", trigger)
         self.assertNotIn("pull_request", trigger)
         self.assertNotIn("paths", trigger)
         self.assertIn("group: coverage-main", workflow)
-        self.assertIn("cancel-in-progress: true", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
         jobs = workflow_job_blocks(".github/workflows/coverage.yml")
         self.assertEqual(set(jobs), {"coverage"})
         coverage = jobs["coverage"]
         self.assertEqual(workflow_job_needs(coverage), ())
-        self.assertIn("if: github.ref == 'refs/heads/main'", coverage)
+        self.assertIn("github.server_url != 'https://github.com'", coverage)
+        self.assertIn("github.ref == 'refs/heads/main'", coverage)
         self.assertIn("ref: main", coverage)
         self.assertIn("persist-credentials: false", coverage)
         self.assertIn("components: llvm-tools-preview", coverage)
@@ -2445,7 +2447,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_coverage_uses_general_runner_with_pinned_ffmpeg_container(self):
         # Retain this historical regression anchor through the host-wrapper move.
         coverage = workflow_job_blocks(".github/workflows/coverage.yml")["coverage"]
-        self.assertIn("runs-on: [self-hosted, Linux, X64, lab, unit-memory-16g]\n", coverage)
+        self.assertIn("runs-on: [ci-nonvoter-heavy-amd64]\n", coverage)
         self.assertNotIn("    container:", coverage)
         self.assertIn("timeout-minutes: 240", coverage)
         self.assertIn('CARGO_BUILD_JOBS: "1"', coverage)
