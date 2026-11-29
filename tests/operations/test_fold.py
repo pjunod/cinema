@@ -90,14 +90,12 @@ class PaperworkFoldCase(unittest.TestCase):
         return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
                               capture_output=True, text=True).stdout.strip()
 
-    def test_a_pull_request_may_not_edit_status_md_or_add_ledger_rows(self):
+    def test_a_pull_request_may_not_edit_status_md(self):
         base = self.head()
         if subprocess.run(["git", "cat-file", "-e", f"{base}:scripts/fold"], cwd=ROOT).returncode:
             self.skipTest("HEAD predates scripts/fold; the cutover pull request writes STATUS.md")
-        row = '[[fixes]]\nid = "x"\n'
         texts = {
             "STATUS.md": ("old page\n", "hand-edited page\n"),
-            "tests/client-fixes.toml": ("version = 1\n" + row, "version = 1\n" + row + row),
             "Cargo.toml": ("", ""),
         }
         original = self.PAPERWORK._at
@@ -109,22 +107,17 @@ class PaperworkFoldCase(unittest.TestCase):
 
         self.PAPERWORK._at = at
         self.addCleanup(setattr, self.PAPERWORK, "_at", original)
-        refused = self.PAPERWORK.check_folded_pages(
-            base, ["STATUS.md", "tests/client-fixes.toml"], "fix: something")
+        refused = self.PAPERWORK.check_folded_pages(base, ["STATUS.md"], "fix: something")
         self.assertFalse(refused.ok)
         self.assertIn("generated from status.d/", refused.detail)
-        self.assertIn("gained 1 [[fixes]] row", refused.detail)
         # A fold's title and paths are not enough: it must be exactly the fold of its base.
         hand_fold = self.PAPERWORK.check_folded_pages(
-            base, ["STATUS.md", "tests/client-fixes.toml"], "chore(fold): fold fragment folders")
+            base, ["STATUS.md"], "chore(fold): fold fragment folders")
         self.assertFalse(hand_fold.ok)
         self.assertIn("the fold of", hand_fold.detail)
         # The title alone does not exempt a pull request that also changes code.
         self.assertFalse(self.PAPERWORK.check_folded_pages(
             base, ["STATUS.md", "crates/plurxd/src/main.rs"], "chore(fold): sneaky").ok)
-        # Editing an existing ledger row (a re-anchor) is allowed.
-        texts["tests/client-fixes.toml"] = ("version = 1\n" + row, "version = 1\n" + row.replace("x", "y"))
-        self.assertTrue(self.PAPERWORK.check_folded_pages(base, ["tests/client-fixes.toml"], "fix: x").ok)
 
     def test_only_a_raised_workspace_version_in_the_own_diff_is_a_release_cut(self):
         base = self.head()
@@ -147,29 +140,8 @@ class PaperworkFoldCase(unittest.TestCase):
         self.assertFalse(self.PAPERWORK._is_release_cut(base, ["Cargo.toml"]))
 
 
-class ClientFixesFoldCase(unittest.TestCase):
-    def test_rows_move_into_the_ledger_past_the_bound_or_at_a_release(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name)
-        (root / "tests/client-fixes.d").mkdir(parents=True)
-        (root / "tests/client-fixes.toml").write_text(
-            'version = 1\nenforce_after = "abcdef1"\n\n[[fixes]]\nid = "old"\n', encoding="utf-8")
-        (root / "tests/client-fixes.d/a.toml").write_text('[[fixes]]\nid = "new"\n', encoding="utf-8")
-        text, absorbed = FOLD.render_client_fixes(root, everything=False)
-        self.assertEqual(absorbed, [])
-        text, absorbed = FOLD.render_client_fixes(root, everything=True)
-        self.assertEqual(absorbed, ["tests/client-fixes.d/a.toml"])
-        self.assertLess(text.index('id = "new"'), text.index('id = "old"'))
-        self.assertTrue(text.startswith('version = 1\nenforce_after = "abcdef1"\n'))
-        for index in range(FOLD.CLIENT_FIXES_BOUND):
-            (root / f"tests/client-fixes.d/b{index:02}.toml").write_text(
-                f'[[fixes]]\nid = "b{index}"\n', encoding="utf-8")
-        _, absorbed = FOLD.render_client_fixes(root, everything=False)
-        self.assertEqual(len(absorbed), FOLD.CLIENT_FIXES_BOUND + 1)
-
 class FoldTree(unittest.TestCase):
-    """A committed tree with one status entry and a client-fix folder past its bound."""
+    """A committed tree whose status page lags its folder by one entry."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -177,13 +149,8 @@ class FoldTree(unittest.TestCase):
         self.root = root = Path(temporary.name)
         (root / "status.d").mkdir()
         (root / "status.d/2026-11-01-base.md").write_text("- **2026-11-01 · Base:** x.\n", encoding="utf-8")
-        (root / "tests/client-fixes.d").mkdir(parents=True)
-        (root / "tests/client-fixes.toml").write_text(
-            'version = 1\nenforce_after = "0"\n\n[[fixes]]\nid = "old"\nsource = "a"\n', encoding="utf-8")
-        for number in range(FOLD.CLIENT_FIXES_BOUND + 1):
-            (root / f"tests/client-fixes.d/row-{number:02}.toml").write_text(
-                f'# row {number}\n[[fixes]]\nid = "row-{number:02}"\nsource = "s{number}"\n', encoding="utf-8")
         (root / "STATUS.md").write_text(FOLD.render_status(root), encoding="utf-8")
+        (root / "status.d/2026-11-02-later.md").write_text("- **2026-11-02 · Later:** y.\n", encoding="utf-8")
         for args in (("init", "-q", "-b", "main"), ("config", "user.name", "Fold Test"),
                      ("config", "user.email", "fold@example.invalid"), ("add", "-A"),
                      ("commit", "-qm", "base")):
@@ -199,25 +166,23 @@ class FoldTree(unittest.TestCase):
 
 
 class VerifyFoldCase(FoldTree):
-    """`verify`: the one check a fold lands on -- exactly a fold of its base, nothing lost."""
+    """`verify`: the one check a fold lands on -- exactly a fold of its base."""
 
     def test_a_real_fold_verifies(self):
         paths = self.fold()
-        self.assertIn("tests/client-fixes.toml", paths)
+        self.assertEqual(paths, ["STATUS.md"])
         self.assertEqual(FOLD.verify(self.root, "HEAD", paths), [])
 
-    def test_a_fold_that_drops_or_alters_a_row_is_refused(self):
+    def test_a_fold_that_alters_the_page_is_refused(self):
         paths = self.fold()
-        ledger = self.root / "tests/client-fixes.toml"
-        ledger.write_text(ledger.read_text(encoding="utf-8").replace('source = "s3"', 'source = "s33"'),
-                          encoding="utf-8")
-        problems = FOLD.verify(self.root, "HEAD", paths)
-        self.assertEqual(problems, ["tests/client-fixes.toml is not the fold of HEAD's folder"])
+        page = self.root / "STATUS.md"
+        page.write_text(page.read_text(encoding="utf-8").replace("Later", "Sooner"), encoding="utf-8")
+        self.assertEqual(FOLD.verify(self.root, "HEAD", paths), ["STATUS.md is not the fold of HEAD's folder"])
 
     def test_an_incomplete_fold_is_refused(self):
-        (self.root / "tests/client-fixes.d/row-00.toml").unlink()
-        problems = FOLD.verify(self.root, "HEAD", ["tests/client-fixes.d/row-00.toml"])
-        self.assertIn("tests/client-fixes.toml: the fold of HEAD changes it, but this does not", problems)
+        (self.root / "README.md").write_text("x\n", encoding="utf-8")
+        problems = FOLD.verify(self.root, "HEAD", ["README.md"])
+        self.assertIn("STATUS.md: the fold of HEAD changes it, but this does not", problems)
 
     def test_removing_a_status_entry_or_touching_another_file_is_refused(self):
         paths = self.fold()
@@ -230,24 +195,10 @@ class VerifyFoldCase(FoldTree):
 
     def test_a_fold_that_adds_an_entry_of_its_own_is_refused(self):
         paths = self.fold()
-        (self.root / "status.d/2026-11-02-new.md").write_text("- **2026-11-02 · New:** y.\n", encoding="utf-8")
+        (self.root / "status.d/2026-11-03-new.md").write_text("- **2026-11-03 · New:** z.\n", encoding="utf-8")
         (self.root / "STATUS.md").write_text(FOLD.render_status(self.root), encoding="utf-8")
-        problems = FOLD.verify(self.root, "HEAD", [*paths, "status.d/2026-11-02-new.md"])
-        self.assertIn("status.d/2026-11-02-new.md: changed, but the fold of HEAD does not change it", problems)
-
-    def test_a_release_style_fold_of_everything_verifies(self):
-        for path in sorted((self.root / "tests/client-fixes.d").glob("*.toml"))[1:]:
-            path.unlink()
-        subprocess.run(["git", "commit", "-qam", "under the bound"], cwd=self.root, check=True)
-        self.assertEqual(FOLD.changes(self.root), ({}, []))
-        pages, removed = FOLD.changes(self.root, everything=True)
-        for page, text in pages.items():
-            (self.root / page).write_text(text, encoding="utf-8")
-        for path in removed:
-            (self.root / path).unlink()
-        self.assertEqual(FOLD.verify(self.root, "HEAD", [*pages, *removed]), [])
-        # The same result is not the fold of an older base with more fragments.
-        self.assertNotEqual(FOLD.verify(self.root, "HEAD~1", [*pages, *removed]), [])
+        problems = FOLD.verify(self.root, "HEAD", [*paths, "status.d/2026-11-03-new.md"])
+        self.assertIn("status.d/2026-11-03-new.md: changed, but the fold of HEAD does not change it", problems)
 
     def test_a_page_with_other_line_endings_is_not_the_fold(self):
         paths = self.fold()
@@ -255,12 +206,6 @@ class VerifyFoldCase(FoldTree):
         page.write_bytes(page.read_bytes().replace(b"\n", b"\r\n"))
         problems = FOLD.verify(self.root, "HEAD", sorted({*paths, "STATUS.md"}))
         self.assertTrue(any(problem.startswith("STATUS.md") for problem in problems), problems)
-
-    def test_a_fragment_with_a_non_ascii_name_folds_and_verifies(self):
-        (self.root / "tests/client-fixes.d/row-00.toml").rename(self.root / "tests/client-fixes.d/é.toml")
-        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
-        subprocess.run(["git", "commit", "-qm", "rename"], cwd=self.root, check=True)
-        self.assertEqual(FOLD.verify(self.root, "HEAD", self.fold()), [])
 
 
 class PublishFoldCase(FoldTree):
@@ -313,8 +258,8 @@ class PublishFoldCase(FoldTree):
 
     def test_a_fold_that_does_not_verify_is_never_pushed(self):
         paths = self.fold()
-        ledger = self.root / "tests/client-fixes.toml"
-        ledger.write_text(ledger.read_text(encoding="utf-8") + '\n[[fixes]]\nid = "extra"\n', encoding="utf-8")
+        page = self.root / "STATUS.md"
+        page.write_text(page.read_text(encoding="utf-8") + "hand edit\n", encoding="utf-8")
         code, calls = self.publish(paths)
         self.assertEqual(code, 1)
         self.assertEqual(calls, [])

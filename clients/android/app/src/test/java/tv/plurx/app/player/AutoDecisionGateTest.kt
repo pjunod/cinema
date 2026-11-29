@@ -76,8 +76,8 @@ class AutoDecisionGateTest {
         // 720p rung the continuous session started on.
         assertEquals("480", autoCandidateAfterEffectiveSelection("480", "720", continuousMember = true))
         assertEquals("480", autoCandidateAfterEffectiveSelection("480", "720", continuousMember = true, onScreen = "480"))
-        // client-fix: android.continuous-rung-from-frame-on-screen source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousAttachment.kt anchor="return onScreenLoads(observed).singleOrNull()?.resource?.row?.text(\"candidate_id\")"
         // A lost presentation report left 480p; the frame on screen is 720p.
+        // client-fix: android.continuous-rung-from-frame-on-screen source=clients/android/app/src/main/java/tv/plurx/app/player/ContinuousAttachment.kt anchor="return onScreenLoads(observed).singleOrNull()?.resource?.row?.text(\"candidate_id\")"
         assertEquals("720", autoCandidateAfterEffectiveSelection("480", "720", continuousMember = true, onScreen = "720"))
         assertEquals("720", autoCandidateAfterEffectiveSelection("480", "720", continuousMember = false, onScreen = "480"))
         assertEquals(null, autoCandidateAfterEffectiveSelection("480", null, continuousMember = false))

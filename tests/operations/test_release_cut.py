@@ -594,7 +594,7 @@ class HistoryAnchorsSurviveACutCase(unittest.TestCase):
     def anchors(self):
         import tomllib
 
-        registries = [ROOT / "tests" / "client-fixes.toml", ROOT / "validation" / "merge-errata.toml"]
+        registries = [ROOT / "validation" / "merge-errata.toml"]
         registries += sorted((ROOT / "validation" / "regressions.d").glob("*.toml"))
 
         def walk(node, where):
@@ -611,6 +611,10 @@ class HistoryAnchorsSurviveACutCase(unittest.TestCase):
         for registry in registries:
             if registry.exists():
                 yield from walk(tomllib.loads(registry.read_text(encoding="utf-8")), registry.name)
+        from validation.history import load_client_fixes
+
+        for entry in load_client_fixes(ROOT).fixes:
+            yield f"{entry.test}:{entry.line}", entry.source, "source_anchor", entry.source_anchor
 
     def test_no_history_anchor_in_a_cut_file_quotes_a_version(self):
         cut_files = self.cut_files()

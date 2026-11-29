@@ -52,8 +52,6 @@ EXEMPT = {
     'tests/operations/test_apple_tv_navigation_gate.py',
     'tests/operations/test_apple_tv_navigation_runner.py',
     'tests/operations/test_web_test_inventory.py',
-    # Corrective-history metadata is not read by the audited Node inventory.
-    'tests/client-fixes.toml',
     'docs/features/PROJECT-BACKLOG.md', 'docs/features/SUBTITLE-COMPLETION-STATUS.md',
 }
 # No Node filesystem reader traverses Apple UI test sources or the Rust clock
@@ -107,7 +105,7 @@ def source_inputs(commit):
         mode, kind, oid = header.split()
         require(mode in ('100644', '100755') and kind == 'blob',
                 'Web source tree contains a symlink/submodule: ' + path)
-        if path in EXEMPT or path.startswith(('clients/apple/UITests/', 'tests/client-fixes.d/')):
+        if path in EXEMPT or path.startswith('clients/apple/UITests/'):
             continue
         files[path] = (mode, kind, oid)
     return files

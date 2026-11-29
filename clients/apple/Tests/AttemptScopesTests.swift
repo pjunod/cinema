@@ -73,9 +73,9 @@ final class AttemptScopesTests: XCTestCase {
     /// Each migrated fence's scope set, copied from the conjunction it
     /// replaced (the removed lines are in PR #464's diff). This table is the
     /// pin: swapping, widening or narrowing any fence's set in `AttemptFence`
-    // client-fix: apple.missing-cost-refresh-independent-fence source=clients/apple/Sources/PlayerAttempt.swift anchor="case autoMissingCostCatalogRefresh"
     /// fails `testEachMigratedFenceComparesExactlyTheFieldsItsConjunctionDid`,
     /// and a fence migrated without a row here fails it too.
+    // client-fix: apple.missing-cost-refresh-independent-fence source=clients/apple/Sources/PlayerAttempt.swift anchor="case autoMissingCostCatalogRefresh"
     private static let migratedFences: [AttemptFence: Set<Attempt.Scope>] = [
         // `self.openGeneration == recoveryGeneration`,
         // `self.viewerActionEpoch == recoveryActionEpoch`,

@@ -1,7 +1,7 @@
 version = 1
 
 # Frozen. The client fixes that landed before the cutover, by the id of the
-# client-fix: marker in the test that proves each (validation/client_fix_markers.py).
+# marker in the test that proves each (validation/client_fix_markers.py).
 # A later fix is bound by the landing that adds its marker; nothing is added here.
 # `enforce_after`: client commits after it need a marker.
 enforce_after = "e8a910f"

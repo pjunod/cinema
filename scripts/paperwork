@@ -368,6 +368,39 @@ def check_folded_pages(base: str, paths: list[str], title: str) -> Result:
     return Result(name, not problems, time.monotonic() - start, "\n".join(problems), hint)
 
 
+def check_client_fix_markers(base: str, body: str | None, merge_target: str) -> Result:
+    """Markers parse, and a pull request that removes one retires it in its description."""
+
+    start = time.monotonic()
+    sys.path.insert(0, str(ROOT))
+    from validation import client_fix_markers as markers  # noqa: PLC0415
+
+    name = "client-fix markers: well formed; a removed one is retired"
+    hint = (f"put one `{markers.RETIRED_FIELD}: <id> — <reason>` line per removed marker in the "
+            "pull request description (it lands on the merge commit), or restore the marker; "
+            "the marker form is in validation/client_fix_markers.py")
+    try:
+        markers.scan(ROOT)
+        removed = markers.changes(ROOT, base).removed
+    except markers.MarkerError as error:
+        return Result(name, False, time.monotonic() - start, str(error), hint)
+    if not removed:
+        return Result(name, True, time.monotonic() - start)
+    listing = ", ".join(sorted(removed))
+    if body is None or merge_target.rsplit("/", 1)[-1] != "main":
+        return Result(name, True, time.monotonic() - start,
+                      f"this change removes client-fix marker(s) {listing}; the pull request into "
+                      f"main must retire each in its description", hint, warn=True)
+    try:
+        retired = markers.parse_retired(body)
+    except markers.MarkerError as error:
+        return Result(name, False, time.monotonic() - start, str(error), hint)
+    missing = sorted(removed - set(retired))
+    detail = (f"removes client-fix marker(s) {', '.join(missing)} with no "
+              f"{markers.RETIRED_FIELD}: line in the description") if missing else ""
+    return Result(name, not missing, time.monotonic() - start, detail, hint)
+
+
 def check_mobile_versions() -> Result:
     start = time.monotonic()
     code, out = run(
@@ -445,7 +478,9 @@ def print_list() -> None:
     print("  catalog            every governed file maps to a functionality point")
     print("  Regression-Test    fix(/perf( commits need `Regression-Test:` lines in the PR description")
     print("  Changelog          PRs into main carry `Changelog:` lines in the description; CHANGELOG.md is release-only")
-    print("  folded pages       STATUS.md is generated; new client-fixes rows go in tests/client-fixes.d/")
+    print("  folded pages       STATUS.md is generated from status.d/; only the fold writes it")
+    print("  client-fix markers a client fix's `client-fix:` marker sits in its test; removing one needs")
+    print("                     `Client-Fix-Retired: <id> — <reason>` in the PR description")
     print("  mobile versions    marketing versions match; build numbers derived, never stored")
     for module, guard, hint in TEST_RULES:
         print(f"  {module:<26} {guard}\n  {'':<26} fix: {hint}")
@@ -528,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         results.append(web)
     results.append(check_changelog(base, body, args.merge_target, paths))
     results.append(check_folded_pages(base, paths, title))
+    results.append(check_client_fix_markers(base, body, args.merge_target))
 
     failed = [r for r in results if not r.ok]
     for result in results:

@@ -3,8 +3,8 @@ name: fold fragment folders
 # Pages that every pull request used to edit at one insertion point are now
 # folded from per-pull-request fragment folders (`scripts/fold --list`).
 # A pull request edits only its own fragment; this rewrites the pages, checks
-# the result with `scripts/fold`'s `verify` (only folded pages change, no
-# client-fix row is lost or altered, a second fold changes nothing), and lands
+# the result with `scripts/fold`'s `verify` (only folded pages change, a
+# second fold changes nothing), and lands
 # it as a `chore(fold):` pull request merged at the head it verified. The fold
 # only moves what is already on `main`, so that check is the only one it waits
 # for; it does not take the requested lane (AGENTS.md, "Landing on main"). A

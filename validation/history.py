@@ -15,12 +15,12 @@ import sys
 import tomllib
 from typing import Callable
 
+from validation import client_fix_markers
 from validation.runner import Catalog, REPO_ROOT, load_catalog, matches
 from validation.test_markers import TEST_ADDITION_RE, defines_test
 
 
 DEFAULT_COVERAGE = REPO_ROOT / "validation" / "regressions.d"
-DEFAULT_CLIENT_FIXES = REPO_ROOT / "tests" / "client-fixes.toml"
 DEFAULT_MERGE_LEDGER = REPO_ROOT / "validation" / "merge-errata.toml"
 COVERAGE_FIELDS = frozenset({"commits", "points", "checks", "reason", "ignore"})
 ISSUE_RE = re.compile(
@@ -127,15 +127,20 @@ class ClientFixEntry:
     test: str
     test_anchor: str
     supplements: str | None = None
-    # The tests/client-fixes.d/ fragment the row lives in; None for a ledger row.
-    # Errors about the row are the pull request's own when it touched this file.
+    # The file and line the marker sits on. Errors about the marker are the
+    # pull request's own when it touched this file.
     file: Path | None = None
+    line: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
 class ClientFixLedger:
     enforce_after: str | None
     fixes: tuple[ClientFixEntry, ...]
+    # Commits at or before `cutover` are anchored by `history` (id -> commit
+    # prefixes); later ones by the landing that adds their marker.
+    cutover: str | None = None
+    history: dict[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -398,98 +403,47 @@ def load_coverage(path: Path = DEFAULT_COVERAGE) -> tuple[CoverageEntry, ...]:
     )
 
 
-def client_fix_fragments(path: Path) -> list[Path]:
-    """The fragment files beside the ledger: `tests/client-fixes.d/*.toml`, in name order.
+def load_client_fixes(root: Path = REPO_ROOT, history_path: Path | None = None) -> ClientFixLedger:
+    """The client-fix markers in `root`'s tests, with the frozen pre-cutover commit map.
 
-    A pull request adds its new rows as a file of its own there, so two pull
-    requests adding fixes never edit the same lines; `scripts/fold` moves them
-    into the ledger after merge once the folder passes its bound, and at every
-    release cut.
+    The markers are the ledger (`validation/client_fix_markers.py`): each
+    becomes one entry whose `test` is the file it sits in and whose
+    `test_anchor` is the line it sits above. A marker's commits come only
+    from `validation/client-fix-history.toml`, which holds the commits that
+    landed before the cutover; a later fix is bound by the landing that adds
+    its marker (`audit_history`).
     """
 
-    folder = path.with_name(path.stem + ".d")
-    return sorted(folder.glob("*.toml")) if folder.is_dir() else []
-
-
-def _client_fix_rows(path: Path, raw: dict) -> list[tuple[str, object, Path | None]]:
-    rows: list[tuple[str, object, Path | None]] = [
-        (f"fixes[{index}]", item, None) for index, item in enumerate(raw.get("fixes", []))
-    ]
-    for fragment in client_fix_fragments(path):
-        try:
-            with fragment.open("rb") as handle:
-                extra = tomllib.load(handle)
-        except (OSError, tomllib.TOMLDecodeError) as exc:
-            raise HistoryError(f"cannot read {fragment}: {exc}") from exc
-        if set(extra) != {"fixes"} or not isinstance(extra["fixes"], list) or not extra["fixes"]:
+    for retired in MIGRATED_CLIENT_LEDGER:
+        if (root / retired).exists():
             raise HistoryError(
-                f"{fragment.name} must hold only one or more [[fixes]] rows "
-                "(version and enforce_after live in the ledger)"
+                f"{retired} was retired at the cutover; a client fix is a client-fix: marker "
+                f"in its test now (validation/client_fix_markers.py)"
             )
-        rows.extend(
-            (f"{fragment.name} fixes[{index}]", item, fragment) for index, item in enumerate(extra["fixes"])
-        )
-    return rows
-
-
-def load_client_fixes(path: Path) -> ClientFixLedger:
-    if not path.exists():
-        return ClientFixLedger(enforce_after=None, fixes=())
     try:
-        with path.open("rb") as handle:
-            raw = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise HistoryError(f"cannot read {path}: {exc}") from exc
-    if raw.get("version") != 1:
-        raise HistoryError("client fix ledger version must be 1")
-    enforce_after = raw.get("enforce_after")
-    if enforce_after is not None and (
-        not isinstance(enforce_after, str)
-        or not re.fullmatch(r"[0-9a-f]{7,40}", enforce_after)
-    ):
-        raise HistoryError("client fix enforce_after must be a Git SHA prefix")
-
-    entries: list[ClientFixEntry] = []
-    for where, item, fragment in _client_fix_rows(path, raw):
-        if not isinstance(item, dict):
-            raise HistoryError(f"{where} must be a table")
-        required = {
-            "id",
-            "commits",
-            "source",
-            "source_anchor",
-            "test",
-            "test_anchor",
-        }
-        if set(item) not in (required, required | {"supplements"}):
-            raise HistoryError(
-                f"{where} must contain exactly {', '.join(sorted(required))} "
-                "and optionally supplements"
-            )
-        supplements = item.get("supplements")
-        if "supplements" in item and (
-            not isinstance(supplements, str) or not supplements.strip()
-        ):
-            raise HistoryError(f"{where}.supplements must be a nonempty primary fix id")
-        entries.append(
-            ClientFixEntry(
-                id=str(item["id"]),
-                commits=_commit_prefixes(item["commits"], f"{where}.commits"),
-                source=str(item["source"]),
-                source_anchor=str(item["source_anchor"]),
-                test=str(item["test"]),
-                test_anchor=str(item["test_anchor"]),
-                supplements=supplements,
-                file=fragment,
-            )
+        history = client_fix_markers.load_history(history_path or root / client_fix_markers.HISTORY)
+        markers = client_fix_markers.scan(root)
+    except client_fix_markers.MarkerError as exc:
+        raise HistoryError(str(exc)) from exc
+    entries = tuple(
+        ClientFixEntry(
+            id=marker.id,
+            commits=history.commits.get(marker.id, ()),
+            source=marker.source,
+            source_anchor=marker.source_anchor,
+            test=marker.file,
+            test_anchor=marker.test_anchor,
+            supplements=marker.supplements,
+            file=Path(marker.file),
+            line=marker.line,
         )
-    # A supplementary row adds live obligations to exactly one primary; it
+        for marker in markers
+    )
+    # A supplementary marker adds live obligations to exactly one primary; it
     # does not own a second copy of that primary's corrective commit.
-    for index, entry in enumerate(entries):
-        where = f"fixes[{index}]"
+    for entry in entries:
+        where = f"{entry.test}:{entry.line} ({entry.id})"
         if entry.supplements is None:
-            if not entry.commits:
-                raise HistoryError(f"{where} primary fix has no commits")
             continue
         if entry.commits:
             raise HistoryError(f"{where} supplementary fix cannot claim commits")
@@ -500,7 +454,12 @@ def load_client_fixes(path: Path) -> ClientFixLedger:
             raise HistoryError(f"{where} supplements must identify one existing primary fix")
         if parents[0].supplements is not None:
             raise HistoryError(f"{where} supplements must reference a primary, not a supplement")
-    return ClientFixLedger(enforce_after=enforce_after, fixes=tuple(entries))
+    return ClientFixLedger(
+        enforce_after=history.enforce_after,
+        fixes=entries,
+        cutover=history.cutover,
+        history=history.commits,
+    )
 
 
 def load_merge_ledger(path: Path = DEFAULT_MERGE_LEDGER) -> MergeLedger:
@@ -629,6 +588,18 @@ def _is_test_path(path: str) -> bool:
         or "/src/test/" in path
         or "/src/androidTest/" in path
     )
+
+
+# The client-fix ledger before the cutover. An edit to it was a commit's test
+# evidence while it existed; its rows now live as client-fix: markers in the
+# tests (validation/client-fix-history.toml), so that edit still counts.
+# `load_client_fixes` refuses a checkout that carries either path again, so
+# nothing after the cutover can earn evidence from them.
+MIGRATED_CLIENT_LEDGER = ("tests/client-fixes.toml", "tests/client-fixes.d/")
+
+
+def _is_migrated_client_ledger(path: str) -> bool:
+    return path == MIGRATED_CLIENT_LEDGER[0] or path.startswith(MIGRATED_CLIENT_LEDGER[1])
 
 
 def _audit_tips(root: Path) -> tuple[str, ...]:
@@ -976,12 +947,17 @@ def discover_issues(
         affected_points: set[str] = set()
         for path in paths:
             if path not in points_for_path:
+                # The retired ledger's commits keep the point its successor has.
+                owner = client_fix_markers.HISTORY if _is_migrated_client_ledger(path) else path
                 points_for_path[path] = frozenset(
-                    point.id for point in catalog.points if matches(path, point.paths)
+                    point.id for point in catalog.points if matches(owner, point.paths)
                 )
             affected_points.update(points_for_path[path])
         points = tuple(point.id for point in catalog.points if point.id in affected_points)
-        direct_evidence = any((root / path).is_file() for path in paths if _is_test_path(path))
+        direct_evidence = any(
+            (root / path).is_file() or _is_migrated_client_ledger(path)
+            for path in paths if _is_test_path(path)
+        )
         if not direct_evidence and any((root / path).is_file() for path in paths):
             patch = _git(root, "show", "--format=", "--unified=0", "--no-ext-diff", sha)
             direct_evidence = bool(TEST_ADDITION_RE.search(patch))
@@ -997,14 +973,155 @@ def discover_issues(
     return tuple(issues)
 
 
+class _MarkerAudit:
+    """How client-fix markers anchor commits past the cutover (`client_fix_markers`).
+
+    A corrective `clients/` commit is anchored by the change that brings it
+    onto the landed line: its landing commit M (the diff M^1..M), or the
+    commit itself when it sits on that line directly. That change must add a
+    primary marker whose `source` is a file the commit changed. A commit not
+    on the landed line yet is judged by its pull request as a whole: the
+    checkout against the merge base with the merge target.
+    """
+
+    def __init__(self, root: Path, post_cutover: frozenset[str], landed_tip: str | None,
+                 landed_line: frozenset[str], pending_base: str | None) -> None:
+        self.root = root
+        self.post_cutover = post_cutover
+        self.landed_tip = landed_tip
+        self.landed_line = landed_line
+        self.pending_base = pending_base
+        self.retired: set[str] = set()
+        self.bound: set[str] = set()
+        self._changes: dict[str, client_fix_markers.Change] = {}
+
+    def change(self, commit: str | None) -> client_fix_markers.Change:
+        """The marker change a landing made (None: the unlanded checkout against its base)."""
+
+        key = commit or ""
+        if key not in self._changes:
+            if commit is not None:
+                self._changes[key] = client_fix_markers.changes(self.root, f"{commit}^1", commit)
+            elif self.pending_base:
+                self._changes[key] = client_fix_markers.changes(self.root, self.pending_base)
+            else:
+                self._changes[key] = client_fix_markers.Change(added={}, removed=frozenset())
+        return self._changes[key]
+
+    def landing_of(self, sha: str) -> str | None:
+        """The landed-line commit that brought `sha` in, or None when it has not landed."""
+
+        if sha in self.landed_line:
+            return sha
+        if self.landed_tip is None:
+            return None
+        try:
+            _git(self.root, "merge-base", "--is-ancestor", sha, self.landed_tip)
+        except HistoryError:
+            return None
+        line = _git(self.root, "rev-list", "--first-parent", "--ancestry-path",
+                    f"{sha}..{self.landed_tip}", "--").split()
+        return line[-1] if line else None
+
+    def anchors(self, issue: IssueCommit, anchored: set[str]) -> bool:
+        if issue.sha in anchored:
+            return True
+        if issue.sha not in self.post_cutover:
+            return False
+        added = self.change(self.landing_of(issue.sha)).added
+        ok = any(
+            supplements is None and source in issue.paths
+            for source, supplements in added.values()
+        )
+        if ok:
+            self.bound.add(issue.sha)
+        return ok
+
+
+def _client_anchor_error(issue: IssueCommit) -> str:
+    return (
+        f"corrective client commit {issue.sha[:8]} needs a client-fix: marker, added by the "
+        f"pull request that lands it above the test that proves it, naming a source file the "
+        f"commit changed (validation/client_fix_markers.py): {issue.subject}"
+    )
+
+
+def _audit_client_markers(
+    root: Path,
+    history_heads: tuple[str, ...],
+    client_fixes: ClientFixLedger,
+    merge_ledger: MergeLedger,
+    errors: "_Errors",
+    merge_target: str | None,
+    pending_retired: frozenset[str] | None,
+) -> _MarkerAudit:
+    """Bind post-cutover client fixes, and refuse a silent marker removal.
+
+    The landed line is the merge target's first-parent history (HEAD's in a
+    full audit). Every commit on it past the cutover that removes a marker
+    must carry a `Client-Fix-Retired:` line for it (an erratum in
+    validation/merge-errata.toml excuses a landing that cannot be amended).
+    The unlanded change, with a merge target, is judged as one: what it
+    removes against the merge base must be retired in its description.
+    """
+
+    cutover = None
+    if client_fixes.cutover:
+        try:
+            cutover = _git(root, "rev-parse", "--verify", f"{client_fixes.cutover}^{{commit}}").strip()
+        except HistoryError:
+            errors.append(f"client fix cutover does not resolve: {client_fixes.cutover}")
+            return _MarkerAudit(root, frozenset(), None, frozenset(), None)
+    exclude = ("--not", cutover) if cutover else ()
+    post_cutover = frozenset(_git(root, "rev-list", *history_heads, *exclude, "--").split())
+    if merge_target is not None:
+        landed_tip = _git(root, "merge-base", "HEAD", merge_target).strip()
+        pending_base = landed_tip
+    else:
+        landed_tip = _git(root, "rev-parse", "HEAD").strip()
+        pending_base = _git(root, "log", "--first-parent", "--merges", "-1", "--format=%H",
+                            "HEAD", "--").strip() or cutover
+    landed_line = frozenset(_git(root, "rev-list", "--first-parent", landed_tip, *exclude, "--").split())
+    audit = _MarkerAudit(root, post_cutover, landed_tip, landed_line, pending_base)
+    audit.retired.update(pending_retired or ())
+    for landing in client_fix_markers.touching_landings(root, (landed_tip,), cutover):
+        if not _git(root, "show", "-s", "--format=%P", landing).split():
+            continue
+        removed = audit.change(landing).removed
+        message = _git(root, "show", "-s", "--format=%B", landing)
+        try:
+            retired = client_fix_markers.parse_retired(message)
+        except client_fix_markers.MarkerError as exc:
+            retired = {}
+            errors.add(f"landing commit {landing[:8]}: {exc}", (landing,), ())
+        audit.retired.update(retired)
+        missing = sorted(removed - set(retired))
+        if missing and _excuse(merge_ledger, landing) is None:
+            errors.add(
+                f"landing commit {landing[:8]} removes client-fix marker(s) {', '.join(missing)} "
+                f"with no {client_fix_markers.RETIRED_FIELD}: <id> — <reason> line for each",
+                (landing,), (),
+            )
+    # Only when the description is known: paperwork checks it otherwise.
+    if merge_target is not None and pending_retired is not None:
+        missing = sorted(audit.change(None).removed - pending_retired)
+        if missing:
+            errors.append(
+                f"this change removes client-fix marker(s) {', '.join(missing)}; retire each with "
+                f"a {client_fix_markers.RETIRED_FIELD}: <id> — <reason> line in the pull request description"
+            )
+    return audit
+
+
 def audit_history(
     root: Path = REPO_ROOT,
     catalog: Catalog | None = None,
     coverage_path: Path = DEFAULT_COVERAGE,
-    client_fixes_path: Path | None = None,
+    client_fix_history_path: Path | None = None,
     merge_ledger_path: Path | None = None,
     landed_baseline: str | None = None,
     merge_target: str | None = None,
+    pending_retired: frozenset[str] | None = None,
 ) -> HistoryReport:
     """The corrective-history audit.
 
@@ -1023,9 +1140,7 @@ def audit_history(
             raise HistoryError("promotion history baseline must be an immutable commit SHA")
         _git(root, "merge-base", "--is-ancestor", landed_baseline, "HEAD")
     entries = load_coverage(coverage_path)
-    client_fixes = load_client_fixes(
-        client_fixes_path or root / "tests" / "client-fixes.toml"
-    )
+    client_fixes = load_client_fixes(root, client_fix_history_path)
     merge_ledger = load_merge_ledger(
         merge_ledger_path or root / "validation" / "merge-errata.toml"
     )
@@ -1033,7 +1148,9 @@ def audit_history(
     history_heads = _history_heads(root)
     errors = _Errors()
     coverage_file = _relative(root, coverage_path)
-    client_fixes_file = _relative(root, client_fixes_path or root / "tests" / "client-fixes.toml")
+    client_fixes_file = _relative(
+        root, client_fix_history_path or root / client_fix_markers.HISTORY
+    )
     ledger_file = _relative(root, merge_ledger_path or root / "validation" / "merge-errata.toml")
     post_boundary: frozenset[str] = frozenset()
     boundary: str | None = None
@@ -1055,7 +1172,7 @@ def audit_history(
         root,
         catalog,
         tuple(prefix for entry in entries for prefix in entry.commits)
-        + tuple(prefix for entry in client_fixes.fixes for prefix in entry.commits),
+        + tuple(prefix for prefixes in client_fixes.history.values() for prefix in prefixes),
         history_heads,
         post_boundary,
     )
@@ -1154,29 +1271,42 @@ def audit_history(
                         entry_commits, catalog_paths,
                     )
 
-    anchor_ids: set[str] = set()
+    markers = _audit_client_markers(
+        root, history_heads, client_fixes, merge_ledger, errors, merge_target, pending_retired
+    )
+    live_ids: set[str] = set()
+    for entry in client_fixes.fixes:
+        where = f"{entry.test}:{entry.line} ({entry.id})"
+        with errors.about(named_by(entry.commits), (entry.test, entry.source)):
+            if entry.id in live_ids:
+                errors.append(f"{where} repeats client-fix id {entry.id}, which another marker already uses")
+            live_ids.add(entry.id)
+            target = root / entry.source
+            if not target.is_file():
+                errors.append(f"{where} missing source path {entry.source}")
+            elif entry.source_anchor not in target.read_text(encoding="utf-8"):
+                errors.append(f"{where} lost source anchor {entry.source_anchor!r} in {entry.source}")
+
+    # The frozen map. Its commits are anchored by their id while a marker
+    # carries it, or after a landing retired it; it never names a commit past
+    # the cutover, whose fixes are bound by the landing that adds the marker.
     anchor_prefixes: set[str] = set()
-    for index, entry in enumerate(client_fixes.fixes):
-        row_file = _relative(root, entry.file) if entry.file is not None else client_fixes_file
-        with errors.about(named_by(entry.commits), (row_file, entry.source, entry.test)):
-            where = f"fixes[{index}]"
-            if not entry.id or entry.id in anchor_ids:
-                errors.append(f"{where} has a missing or duplicate id {entry.id!r}")
-            anchor_ids.add(entry.id)
-            for path, anchor, kind in (
-                (entry.source, entry.source_anchor, "source"),
-                (entry.test, entry.test_anchor, "test"),
-            ):
-                target = root / path
-                if not target.is_file():
-                    errors.append(f"{where} missing {kind} path {path}")
-                elif anchor not in target.read_text(encoding="utf-8"):
-                    errors.append(f"{where} lost {kind} anchor {anchor!r} in {path}")
-            for prefix in entry.commits:
+    for id, prefixes in client_fixes.history.items():
+        with errors.about(named_by(prefixes), (client_fixes_file,)):
+            where = f"{client_fixes_file} commits.{id}"
+            if id not in live_ids and id not in markers.retired:
+                errors.append(f"{where}: no test carries a client-fix: {id} marker and no landing retired it")
+            for prefix in prefixes:
                 if prefix in anchor_prefixes:
                     errors.append(f"client fix commit {prefix} is anchored more than once")
                     continue
                 anchor_prefixes.add(prefix)
+                if any(sha.startswith(prefix) for sha in markers.post_cutover):
+                    errors.append(
+                        f"{where} names {prefix}, which is past the cutover {client_fixes.cutover}: "
+                        f"the pull request that lands it adds its client-fix: marker instead"
+                    )
+                    continue
                 matches_sha = tuple(sha for sha in by_sha if sha.startswith(prefix))
                 if len(matches_sha) != 1:
                     errors.append(
@@ -1217,12 +1347,8 @@ def audit_history(
             # plan freezes, so it still applies; everything else a pre-boundary
             # commit could offer (a fragment, a direct test change) is replaced
             # by the `Regression-Test:` lines on the commit that lands it.
-            if client_anchor_required and issue.sha not in anchored:
-                errors.add(
-                    f"corrective client commit {issue.sha[:8]} needs a "
-                    f"tests/client-fixes.toml anchor row: {issue.subject}",
-                    (issue.sha,), (client_fixes_file,),
-                )
+            if client_anchor_required and not markers.anchors(issue, anchored):
+                errors.add(_client_anchor_error(issue), (issue.sha,), (client_fixes_file,))
             if not is_corrective(issue.subject, issue.sha, post_boundary):
                 # Here only because a `tests/client-fixes.toml` row names it.
                 # The pull request field check asks `CORRECTIVE_RE` alone, so
@@ -1253,18 +1379,14 @@ def audit_history(
                 pending.add(issue.sha)
             continue
         if client_anchor_required:
-            if issue.sha not in anchored:
-                errors.add(
-                    f"corrective client commit {issue.sha[:8]} needs a "
-                    f"tests/client-fixes.toml anchor row: {issue.subject}",
-                    (issue.sha,), (client_fixes_file,),
-                )
+            if not markers.anchors(issue, anchored):
+                errors.add(_client_anchor_error(issue), (issue.sha,), (client_fixes_file,))
             continue
         runtime_mapping_required = issue.sha in explicit_commits and any(
             path.startswith("crates/") for path in issue.paths
         )
         if runtime_mapping_required:
-            if issue.sha not in resolved and issue.sha not in anchored:
+            if issue.sha not in resolved and not markers.anchors(issue, anchored):
                 errors.add(
                     f"corrective runtime commit {issue.sha[:8]} needs an explicit "
                     f"regressions.d mapping or client-fix anchor: {issue.subject}",
@@ -1289,7 +1411,7 @@ def audit_history(
         covered_by_entry=tuple(
             sorted(sha for sha, entry in resolved.items() if not entry.ignore)
         ),
-        covered_by_anchor=tuple(sorted(anchored)),
+        covered_by_anchor=tuple(sorted(anchored | markers.bound)),
         ignored=tuple(sorted(sha for sha, entry in resolved.items() if entry.ignore)),
         errors=failing,
         merges=landing.rows,
@@ -1455,7 +1577,21 @@ def main(argv: list[str] | None = None) -> int:
             print("regression-ledger migration preserves every legacy entry")
             return 0
         baseline = authenticated_history_baseline(dict(os.environ), REPO_ROOT)
-        report = audit_history(landed_baseline=baseline, merge_target=args.merge_target)
+        pending_retired: frozenset[str] | None = None
+        if args.merge_target:
+            # A pull request that removes a marker retires it in its
+            # description; the lane's event payload carries that text.
+            from validation import pr_event  # noqa: PLC0415
+
+            body = pr_event.body()
+            try:
+                if body is not None:
+                    pending_retired = frozenset(client_fix_markers.parse_retired(body))
+            except client_fix_markers.MarkerError as exc:
+                raise HistoryError(str(exc)) from exc
+        report = audit_history(
+            landed_baseline=baseline, merge_target=args.merge_target, pending_retired=pending_retired
+        )
     except HistoryError as exc:
         print(f"history audit error: {exc}", file=sys.stderr)
         return 2

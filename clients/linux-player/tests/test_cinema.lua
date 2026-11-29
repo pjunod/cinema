@@ -402,9 +402,9 @@ timers[1]()
 assert(overlay.data:find("● EL: plurx Player's Dolby renderer composed the enhancement layer",1,true))
 assert(overlay.data:find('(full or minimal is not reported)',1,true))
 update('native-dovi-target-state',nil)
--- client-fix: linux-player.cinema-el-pill-names-mel source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="local EL_KIND = {fel="
 -- The server's complete-title scan names the layer: a MEL title's EL pill says
 -- the composed layer is minimal and adds no picture detail, never FEL.
+-- client-fix: linux-player.cinema-el-pill-names-mel source=clients/linux-player/plurx_player/scripts/cinema.lua anchor="local EL_KIND = {fel="
 local mel_row='MEL: minimal enhancement layer delivered for the display — it adds no picture detail; the Dolby grade is in the RPU'
 test('el_pill_names_the_scanned_layer_kind',function()
     local data=pills_case(dv,native,nil,{active={'DYN'},el_kind='mel',details={{badge='FEL',active=false,text=mel_row}}})

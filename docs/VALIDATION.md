@@ -890,12 +890,28 @@ Pull requests may opt into the first-month report-only CI job with the
 files and writes the result to the job summary; Swift uses the documented
 manual command because Linux cannot run XCTest.
 
-Corrective client commits also add or update a row in
-[`tests/client-fixes.toml`](../tests/client-fixes.toml). Each row binds the
-commit to a current production symbol and a current test symbol. Removing or
-renaming either anchor fails the validation inventory. This is deliberately
-stronger than accepting any test edit in the same commit: an unrelated test
-cannot satisfy the post-review history policy.
+Corrective client commits are proven by a `client-fix:` marker, a comment
+directly above the test that proves the fix:
+
+```swift
+// client-fix: apple.ios-version-rows source=clients/apple/Sources/DetailView.swift anchor="struct VersionChoiceList: View {"
+func testIOSVersionRowsShowEachVersionsDolbyVisionLine() {
+```
+
+The marker names the fix (an id unique in the repository), the source file it
+fixed and a literal anchor (a JSON string) that must still occur there; the
+line below it is the test. The pull request that lands the fix adds the
+marker, and that landing binds it to the corrective commits it brings: a
+landing that brings a corrective `clients/` commit and adds no marker fails
+the audit. Losing the source anchor fails the audit. Removing a marker needs
+a `Client-Fix-Retired: <id> — <reason>` line in the pull request description,
+which lands on the merge commit, so a guard is never dropped silently. Fixes
+that landed before the markers existed keep their commit-to-id map, frozen,
+in [`validation/client-fix-history.toml`](../validation/client-fix-history.toml).
+The grammar and the reasons are in
+[`validation/client_fix_markers.py`](../validation/client_fix_markers.py).
+This is deliberately stronger than accepting any test edit in the same commit:
+an unrelated test cannot satisfy the post-review history policy.
 
 The scheduled workflow adds a second, exploratory layer. `cargo-mutants` is
 limited to Rust files changed in the previous seven days, gives each mutation

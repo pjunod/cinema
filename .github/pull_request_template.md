@@ -11,6 +11,11 @@ Write `Changelog: none` when nothing user-visible changed. -->
 
 Changelog: 
 
+<!-- A client fix: put a `client-fix: <id> source=<path> anchor="<text>"` comment
+directly above the test that proves it (validation/client_fix_markers.py). If this
+pull request removes such a marker, retire it here, one line per id:
+Client-Fix-Retired: <id> — <why the guard is no longer needed> -->
+
 ## Promotion checklist
 
 This checklist applies only when the pull request targets `main`.

@@ -66,7 +66,6 @@ import tv.plurx.app.ui.theme.PlurxTheme
  *    `FocusTargetModifierNode(Focusability.Never)`. A `focusProperties` block
  *    on the `LazyRow` modifier is therefore never seen by the cards it
  *    contains. `dpadUpFromACardReachesItsOwnShelfsViewAll` and
- // client-fix: android.shelf-focus-requester-reentry source=clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt anchor=".then(rowFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)"
  *    `dpadWalksDownThroughTheGroupByPickerAndBackUp` each name a destination
  *    that spatial search would *not* choose, so they fail the moment the
  *    declared order stops being consulted.
@@ -76,6 +75,7 @@ import tv.plurx.app.ui.theme.PlurxTheme
  * these tests exercise. `centrePressOpensTheFocusedCard` is labelled below as
  * a regression guard rather than a reproduction.
  */
+// client-fix: android.shelf-focus-requester-reentry source=clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt anchor=".then(rowFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)"
 class ShelfFocusTest {
     @get:Rule
     val compose = createComposeRule()

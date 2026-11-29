@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from unittest import mock
 
@@ -86,6 +87,51 @@ class RepositoryFixture(unittest.TestCase):
         return path
 
     @staticmethod
+    def write_client_fixes(root: Path, text: str) -> None:
+        """Write client fixes the way the repository holds them: markers and the frozen map.
+
+        `text` is the old ledger's TOML shape (version, enforce_after,
+        [[fixes]] rows), which keeps each case readable. Every row becomes a
+        `client-fix:` marker above its test anchor, replacing the markers a
+        previous call wrote; rows with commits go into
+        validation/client-fix-history.toml with the cutover at HEAD.
+        """
+
+        from validation import client_fix_markers as markers
+
+        raw = tomllib.loads(textwrap.dedent(text))
+        rows = raw.get("fixes", [])
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and ".git" not in path.parts and path.suffix != ".md":
+                try:
+                    lines = path.read_text(encoding="utf-8").split("\n")
+                except UnicodeDecodeError:
+                    continue
+                kept = [line for line in lines if not markers.LINE_RE.match(line)]
+                if kept != lines:
+                    path.write_text("\n".join(kept), encoding="utf-8")
+        for row in rows:
+            target = root / row["test"]
+            lines = target.read_text(encoding="utf-8").split("\n")
+            index = next(i for i, line in enumerate(lines) if row["test_anchor"] in line)
+            leader = "#" if target.suffix == ".py" else "//"
+            lines.insert(index, markers.render_line(
+                "", leader, row["id"], row["source"], row["source_anchor"], row.get("supplements")))
+            target.write_text("\n".join(lines), encoding="utf-8")
+            subprocess.run(["git", "add", "-N", "--", row["test"]], cwd=root, check=True)
+        history = ["version = 1"]
+        if raw.get("enforce_after"):
+            history.append(f'enforce_after = "{raw["enforce_after"]}"')
+        head = subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=root,
+                              text=True, stdout=subprocess.PIPE).stdout.strip()
+        if any(row.get("commits") for row in rows) and head:
+            history.append(f'cutover = "{head}"')
+        history.append("[commits]")
+        history += [f'"{row["id"]}" = {json.dumps(row["commits"])}' for row in rows if row.get("commits")]
+        (root / "validation").mkdir(exist_ok=True)
+        (root / markers.HISTORY).write_text("\n".join(history) + "\n", encoding="utf-8")
+
+    @staticmethod
     def commit(root: Path, subject: str):
         subprocess.run(["git", "add", "-A"], cwd=root, check=True)
         subprocess.run(["git", "commit", "-qm", subject], cwd=root, check=True)
@@ -102,8 +148,7 @@ class ClientFixSupplementsCase(RepositoryFixture):
         (root / "clients/app.swift").write_text("func primaryPolicy() {}\nfunc extraPolicy() {}\n")
         (root / "tests/client.swift").write_text("func testPrimaryPolicy() {}\nfunc testExtraPolicy() {}\n")
         sha = self.commit(root, "fix(client): restore policy and extra observation")
-        path = root / "tests/client-fixes.toml"
-        return root, catalog, coverage, path, sha
+        return root, catalog, coverage, root, sha
 
     @staticmethod
     def row(identifier, commits, supplements=None, extra=False):
@@ -119,9 +164,9 @@ class ClientFixSupplementsCase(RepositoryFixture):
 
     def test_supplement_retains_live_obligations_and_one_commit_owner(self):
         root, catalog, coverage, path, sha = self.fixture()
-        path.write_text("version = 1\n" + self.row("primary", [sha[:12]])
+        self.write_client_fixes(path, "version = 1\n" + self.row("primary", [sha[:12]])
                         + self.row("extra", [], "primary", extra=True))
-        ledger = load_client_fixes(path)
+        ledger = load_client_fixes(root)
         self.assertEqual(ledger.fixes[1].supplements, "primary")
         report = audit_history(root, catalog, coverage)
         self.assertEqual(report.errors, ())
@@ -135,35 +180,30 @@ class ClientFixSupplementsCase(RepositoryFixture):
             "self": primary + self.row("extra", [], "extra"),
             "chain": primary + self.row("extra", [], "primary") + self.row("next", [], "extra"),
             "cycle": self.row("one", [], "two") + self.row("two", [], "one"),
-            "orphan empty": primary + self.row("extra", []),
             "owned commits": primary + self.row("extra", [sha[:12]], "primary"),
-            "empty parent id": primary + self.row("extra", [], ""),
             "ambiguous parent": primary + primary + self.row("extra", [], "primary"),
         }
         for name, rows in cases.items():
             with self.subTest(relationship=name):
-                path.write_text("version = 1\n" + rows)
+                self.write_client_fixes(path, "version = 1\n" + rows)
                 with self.assertRaises(HistoryError):
-                    load_client_fixes(path)
+                    load_client_fixes(root)
 
     def test_supplement_lost_source_and_test_anchors_still_fail_audit(self):
         root, catalog, coverage, path, sha = self.fixture()
-        path.write_text("version = 1\n" + self.row("primary", [sha[:12]])
+        self.write_client_fixes(path, "version = 1\n" + self.row("primary", [sha[:12]])
                         + self.row("extra", [], "primary", extra=True))
-        for target, kept, kind in (
-            (root / "clients/app.swift", "func primaryPolicy() {}\n", "source"),
-            (root / "tests/client.swift", "func testPrimaryPolicy() {}\n", "test"),
-        ):
-            with self.subTest(anchor=kind):
-                original = target.read_text()
-                target.write_text(kept)
-                report = audit_history(root, catalog, coverage)
-                self.assertTrue(any(f"lost {kind} anchor" in error for error in report.errors))
-                target.write_text(original)
+        # A lost source anchor fails in the tree. A test deleted with its marker
+        # is a marker removal, which only a landing's Client-Fix-Retired: line
+        # allows (ClientFixMarkerCase).
+        target = root / "clients/app.swift"
+        target.write_text("func primaryPolicy() {}\n")
+        report = audit_history(root, catalog, coverage)
+        self.assertTrue(any("lost source anchor" in error for error in report.errors), report.errors)
 
     def test_supplement_does_not_allow_duplicate_primary_commit_ownership(self):
         root, catalog, coverage, path, sha = self.fixture()
-        path.write_text("version = 1\n" + self.row("primary", [sha[:8]])
+        self.write_client_fixes(path, "version = 1\n" + self.row("primary", [sha[:8]])
                         + self.row("second", [sha[:12]])
                         + self.row("extra", [], "primary", extra=True))
         report = audit_history(root, catalog, coverage)
@@ -341,6 +381,7 @@ class HistoryAuditCase(RepositoryFixture):
         self.assertEqual(report.errors, ())
         self.assertEqual(report.mapped_count, 1)
 
+    # client-fix: android.merge-resolution-fix source=clients/android/README.md anchor="> Status: **v"
     def test_client_anchor_survives_a_non_corrective_squash_title(self):
         root, catalog, coverage = self.repository()
         (root / "clients").mkdir()
@@ -353,8 +394,8 @@ class HistoryAuditCase(RepositoryFixture):
         subject = "Persist saved client policy (#120)"
         self.assertIsNone(ISSUE_RE.search(subject))
         sha = self.commit(root, subject)
-        (root / "tests/client-fixes.toml").write_text(
-            textwrap.dedent(
+        self.write_client_fixes(
+            root, textwrap.dedent(
                 f"""
                 version = 1
 
@@ -366,8 +407,7 @@ class HistoryAuditCase(RepositoryFixture):
                 test = "tests/client.swift"
                 test_anchor = "testRestoredPolicy"
                 """
-            ),
-            encoding="utf-8",
+            )
         )
 
         report = audit_history(root, catalog, coverage)
@@ -425,8 +465,8 @@ class HistoryAuditCase(RepositoryFixture):
                     """
                 )
             )
-        (root / "tests/client-fixes.toml").write_text(
-            "version = 1\n" + "".join(rows), encoding="utf-8"
+        self.write_client_fixes(
+            root, "version = 1\n" + "".join(rows)
         )
 
         report = audit_history(root, catalog, coverage)
@@ -495,14 +535,13 @@ class HistoryAuditCase(RepositoryFixture):
         (root / "tests/unrelated.rs").write_text(
             "#[test]\nfn unrelated() { assert_eq!(1, 1); }\n", encoding="utf-8"
         )
-        (root / "tests/client-fixes.toml").write_text(
-            textwrap.dedent(
+        self.write_client_fixes(
+            root, textwrap.dedent(
                 f"""
                 version = 1
                 enforce_after = "{base[:8]}"
                 """
-            ),
-            encoding="utf-8",
+            )
         )
         sha = self.commit(root, "Address runtime review feedback")
 
@@ -566,8 +605,8 @@ reason = "Focused current regression evidence covers the incoming behavior."
         root, catalog, coverage = self.repository()
         base, incoming = self.pending_merge(root)
         self.map_commit(coverage, incoming)
-        (root / "tests/client-fixes.toml").write_text(
-            f'version = 1\nenforce_after = "{base}"\n', encoding="utf-8"
+        self.write_client_fixes(
+            root, f'version = 1\nenforce_after = "{base}"\n'
         )
         report = audit_history(root, catalog, coverage)
         self.assertEqual(report.errors, ())
@@ -581,8 +620,8 @@ reason = "Focused current regression evidence covers the incoming behavior."
     def test_pending_merge_enforces_incoming_runtime_mapping(self):
         root, catalog, coverage = self.repository()
         base, incoming = self.pending_merge(root)
-        (root / "tests/client-fixes.toml").write_text(
-            f'version = 1\nenforce_after = "{base}"\n', encoding="utf-8"
+        self.write_client_fixes(
+            root, f'version = 1\nenforce_after = "{base}"\n'
         )
         report = audit_history(root, catalog, coverage)
         self.assertTrue(any(
@@ -593,12 +632,12 @@ reason = "Focused current regression evidence covers the incoming behavior."
     def test_pending_merge_enforces_incoming_client_anchor(self):
         root, catalog, coverage = self.repository()
         base, incoming = self.pending_merge(root, client=True)
-        (root / "tests/client-fixes.toml").write_text(
-            f'version = 1\nenforce_after = "{base}"\n', encoding="utf-8"
+        self.write_client_fixes(
+            root, f'version = 1\nenforce_after = "{base}"\n'
         )
         report = audit_history(root, catalog, coverage)
         self.assertTrue(any(
-            incoming[:8] in error and "needs a tests/client-fixes.toml anchor row" in error
+            incoming[:8] in error and "needs a client-fix: marker" in error
             for error in report.errors
         ), report.errors)
 
@@ -1048,8 +1087,8 @@ class CorrectiveBoundaryCase(RepositoryFixture):
         root, catalog, coverage = self.repository()
         (root / "crates/app.rs").write_text("pub fn a() -> u8 { 1 }\n", encoding="utf-8")
         seed = self.commit(root, "feat: seed")
-        (root / "tests/client-fixes.toml").write_text(
-            f'version = 1\nenforce_after = "{seed[:8]}"\nfixes = []\n', encoding="utf-8"
+        self.write_client_fixes(
+            root, f'version = 1\nenforce_after = "{seed[:8]}"\nfixes = []\n'
         )
         boundary = self.commit(root, "docs: draw the boundary")
         base = self.branch(root)
@@ -1107,8 +1146,8 @@ class CorrectiveBoundaryCase(RepositoryFixture):
                 f"func testA() {{}}\nfunc testKeptWire{number}() {{}}\n", encoding="utf-8"
             )
             sha = self.commit(root, subject)
-            (root / "tests/client-fixes.toml").write_text(
-                textwrap.dedent(
+            self.write_client_fixes(
+                root, textwrap.dedent(
                     f"""
                     version = 1
 
@@ -1120,8 +1159,7 @@ class CorrectiveBoundaryCase(RepositoryFixture):
                     test = "tests/client.swift"
                     test_anchor = "testKeptWire{number}"
                     """
-                ),
-                encoding="utf-8",
+                )
             )
             self.commit(root, "docs(client): anchor the kept wire")
             # What the fast lane's pre-merge check asks of this range.
@@ -1777,8 +1815,8 @@ class MergeTargetScopeCase(RepositoryFixture):
         (root / "clients/app.swift").write_text("func primaryPolicy() {}\n")
         (root / "tests/client.swift").write_text("func testPrimaryPolicy() {}\n")
         fix = self.commit(root, "fix(client): restore primary policy")
-        (root / "tests/client-fixes.toml").write_text(
-            "version = 1\n" + ClientFixSupplementsCase.row("primary", [fix[:12]])
+        self.write_client_fixes(
+            root, "version = 1\n" + ClientFixSupplementsCase.row("primary", [fix[:12]])
         )
         if missing_anchor:
             (root / "clients/app.swift").write_text("func unrelatedPolicy() {}\n")
@@ -1844,29 +1882,207 @@ class MergeTargetScopeCase(RepositoryFixture):
             audit_history(root, catalog, coverage, merge_ledger_path=ledger, merge_target="no-such-ref")
 
 
-class ClientFixFragmentCase(unittest.TestCase):
-    """tests/client-fixes.d/ rows are read as part of the ledger."""
+class ClientFixMarkerCase(RepositoryFixture):
+    """Client fixes as markers in their tests, bound by the landing that adds them."""
 
-    def test_fragment_rows_join_the_ledger_and_a_bad_fragment_is_refused(self):
-        from validation.history import HistoryError, load_client_fixes
-
-        row = (
-            '[[fixes]]\nid = "{id}"\ncommits = ["abcdef1"]\nsource = "s"\nsource_anchor = "a"\n'
-            'test = "t"\ntest_anchor = "b"\n'
+    def setUp(self):
+        self.root, self.catalog, self.coverage = self.repository()
+        root = self.root
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=root, check=True)
+        (root / "clients").mkdir()
+        (root / "clients/app.swift").write_text("func policy() {}\n", encoding="utf-8")
+        (root / "tests/client.swift").write_text("func testPolicy() {}\n", encoding="utf-8")
+        (root / "validation").mkdir()
+        (root / "validation/client-fix-history.toml").write_text("version = 1\n", encoding="utf-8")
+        self.seed = self.commit(root, "feat: seed")
+        (root / "validation/client-fix-history.toml").write_text(
+            f'version = 1\nenforce_after = "{self.seed[:8]}"\ncutover = "{self.seed}"\n[commits]\n',
+            encoding="utf-8",
         )
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "client-fixes.d").mkdir()
-            (root / "client-fixes.toml").write_text("version = 1\n" + row.format(id="ledger"), encoding="utf-8")
-            (root / "client-fixes.d/new.toml").write_text(row.format(id="fragment"), encoding="utf-8")
-            ledger = load_client_fixes(root / "client-fixes.toml")
-            self.assertEqual([fix.id for fix in ledger.fixes], ["ledger", "fragment"])
-            # A fragment row's errors belong to the pull request that touched the fragment.
-            self.assertIsNone(ledger.fixes[0].file)
-            self.assertEqual(ledger.fixes[1].file.name, "new.toml")
-            (root / "client-fixes.d/bad.toml").write_text('version = 1\n' + row.format(id="x"), encoding="utf-8")
-            with self.assertRaisesRegex(HistoryError, "bad.toml must hold only"):
-                load_client_fixes(root / "client-fixes.toml")
+        self.cutover = self.commit(root, "chore: set the cutover")
+        # The cutover itself is the boundary: commit the map naming it.
+        (root / "validation/client-fix-history.toml").write_text(
+            f'version = 1\nenforce_after = "{self.seed[:8]}"\ncutover = "{self.cutover}"\n[commits]\n',
+            encoding="utf-8",
+        )
+        self.cutover = self.commit(root, "chore: name the cutover")
+
+    MARKER = 'client-fix: client.policy source=clients/app.swift anchor="func policy"'
+
+    def land(self, branch: str, change, subject: str, body: str = "") -> str:
+        root = self.root
+        subprocess.run(["git", "checkout", "-q", "-b", branch], cwd=root, check=True)
+        change()
+        fix = self.commit(root, subject)
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        subprocess.run(["git", "merge", "-q", "--no-ff", "-m",
+                        f"Merge pull request '{subject}' (#7) from {branch} into main\n\n{body}", branch],
+                       cwd=root, check=True)
+        return fix
+
+    def audit(self, **extra):
+        return audit_history(self.root, self.catalog, self.coverage, **extra)
+
+    def fix_with_marker(self):
+        (self.root / "clients/app.swift").write_text("func policy() { fixed() }\n", encoding="utf-8")
+        (self.root / "tests/client.swift").write_text(f"// {self.MARKER}\nfunc testPolicy() {{}}\n",
+                                                       encoding="utf-8")
+
+    def test_the_landing_that_adds_the_marker_anchors_its_fix(self):
+        fix = self.land("fix", self.fix_with_marker, "fix(client): restore the policy")
+        report = self.audit()
+        self.assertEqual(report.errors, ())
+        self.assertIn(fix, report.covered_by_anchor)
+        ledger = load_client_fixes(self.root)
+        self.assertEqual([(f.id, f.test, f.test_anchor) for f in ledger.fixes],
+                         [("client.policy", "tests/client.swift", "func testPolicy() {}")])
+
+    def test_a_client_fix_whose_landing_adds_no_marker_fails(self):
+        def change():
+            (self.root / "clients/app.swift").write_text("func policy() { fixed() }\n", encoding="utf-8")
+        fix = self.land("fix", change, "fix(client): restore the policy")
+        report = self.audit()
+        self.assertTrue(any(fix[:8] in e and "needs a client-fix: marker" in e for e in report.errors),
+                        report.errors)
+
+    def test_an_unlanded_fix_is_anchored_by_the_markers_its_branch_adds(self):
+        subprocess.run(["git", "checkout", "-q", "-b", "topic"], cwd=self.root, check=True)
+        self.fix_with_marker()
+        fix = self.commit(self.root, "fix(client): restore the policy")
+        report = self.audit(merge_target="main")
+        self.assertEqual(report.errors, ())
+        self.assertIn(fix, report.covered_by_anchor)
+
+    def test_removing_a_marker_needs_a_retired_line_on_its_landing(self):
+        self.land("fix", self.fix_with_marker, "fix(client): restore the policy")
+        def drop():
+            (self.root / "tests/client.swift").write_text("func testPolicy() {}\n", encoding="utf-8")
+        self.land("drop", drop, "refactor(client): drop the policy test")
+        self.assertTrue(any("removes client-fix marker(s) client.policy" in e for e in self.audit().errors))
+
+        self.root, self.catalog, self.coverage = self.root, self.catalog, self.coverage
+        subprocess.run(["git", "reset", "-q", "--hard", "HEAD^1"], cwd=self.root, check=True)
+        self.land("drop2", drop, "refactor(client): drop the policy test",
+                  "Client-Fix-Retired: client.policy — the policy itself was removed\n")
+        self.assertEqual(self.audit().errors, ())
+
+    def test_a_moved_marker_is_neither_added_nor_removed(self):
+        from validation import client_fix_markers as markers
+
+        self.land("fix", self.fix_with_marker, "fix(client): restore the policy")
+        def move():
+            (self.root / "tests/client.swift").unlink()
+            (self.root / "tests/moved.swift").write_text(f"// {self.MARKER}\nfunc testPolicy() {{}}\n",
+                                                          encoding="utf-8")
+        landing_before = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, text=True,
+                                        stdout=subprocess.PIPE).stdout.strip()
+        self.land("move", move, "refactor(client): move the policy test")
+        self.assertEqual(markers.changes(self.root, landing_before, "HEAD"),
+                         markers.Change(added={}, removed=frozenset()))
+        self.assertEqual(self.audit().errors, ())
+
+    def test_an_unlanded_removal_is_retired_by_its_description(self):
+        self.land("fix", self.fix_with_marker, "fix(client): restore the policy")
+        subprocess.run(["git", "checkout", "-q", "-b", "drop"], cwd=self.root, check=True)
+        (self.root / "tests/client.swift").write_text("func testPolicy() {}\n", encoding="utf-8")
+        self.commit(self.root, "refactor(client): drop the policy test")
+        unretired = self.audit(merge_target="main", pending_retired=frozenset())
+        self.assertTrue(any("this change removes client-fix marker(s) client.policy" in e
+                            for e in unretired.errors), unretired.errors)
+        self.assertEqual(self.audit(merge_target="main", pending_retired=frozenset({"client.policy"})).errors, ())
+        # Without the description (a local run) paperwork judges it instead.
+        self.assertEqual(self.audit(merge_target="main").errors, ())
+
+    def test_merging_main_after_main_retired_a_marker_is_not_the_branchs_removal(self):
+        self.land("fix", self.fix_with_marker, "fix(client): restore the policy")
+        subprocess.run(["git", "checkout", "-q", "-b", "topic"], cwd=self.root, check=True)
+        (self.root / "src/feature.txt").write_text("feature\n", encoding="utf-8")
+        self.commit(self.root, "feat: a feature")
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=self.root, check=True)
+        def drop():
+            (self.root / "tests/client.swift").write_text("func testPolicy() {}\n", encoding="utf-8")
+        self.land("drop", drop, "refactor(client): drop the policy test",
+                  "Client-Fix-Retired: client.policy — the policy went away\n")
+        subprocess.run(["git", "checkout", "-q", "topic"], cwd=self.root, check=True)
+        subprocess.run(["git", "merge", "-q", "--no-ff", "-m", "Merge main into topic", "main"],
+                       cwd=self.root, check=True)
+        self.assertEqual(self.audit(merge_target="main", pending_retired=frozenset()).errors, ())
+
+    def test_a_marker_for_another_file_does_not_anchor_a_fix(self):
+        def change():
+            (self.root / "clients/other.swift").write_text("func other() {}\n", encoding="utf-8")
+            self.commit(self.root, "feat(client): add other")
+            (self.root / "clients/app.swift").write_text("func policy() { fixed() }\n", encoding="utf-8")
+            (self.root / "tests/client.swift").write_text(
+                '// client-fix: client.other source=clients/other.swift anchor="func other"\n'
+                "func testPolicy() {}\n", encoding="utf-8")
+        fix = self.land("fix", change, "fix(client): restore the policy")
+        self.assertTrue(any(fix[:8] in e for e in self.audit().errors))
+
+    def test_every_leader_the_parser_accepts_is_scanned(self):
+        (self.root / "tests/client.swift").write_text(f"/// {self.MARKER}\nfunc testPolicy() {{}}\n",
+                                                      encoding="utf-8")
+        self.assertEqual([f.id for f in load_client_fixes(self.root).fixes], ["client.policy"])
+        (self.root / "tests/client.swift").write_text(f"// {self.MARKER}\n}}\n", encoding="utf-8")
+        with self.assertRaisesRegex(HistoryError, "not directly above a test"):
+            load_client_fixes(self.root)
+
+    def test_a_commit_that_only_edited_the_retired_ledger_keeps_its_evidence_and_point(self):
+        root = self.root
+        catalog_path = root / "points.toml"
+        catalog_path.write_text(CATALOG.replace('"docs/**"]', '"docs/**", "validation/**"]'), encoding="utf-8")
+        subprocess.run(["git", "checkout", "-q", "-b", "old", self.seed], cwd=root, check=True)
+        (root / "tests/client-fixes.toml").write_text("version = 1\n", encoding="utf-8")
+        ledger_only = self.commit(root, "Anchor the episode regression")
+        (root / "tests/client-fixes.toml").unlink()
+        self.commit(root, "chore: retire the ledger")
+        report = audit_history(root, load_catalog(catalog_path), self.coverage)
+        self.assertEqual(report.errors, ())
+        issue = next(issue for issue in report.issues if issue.sha == ledger_only)
+        self.assertTrue(issue.direct_test_evidence)
+        self.assertEqual(issue.point_ids, ("app",))
+
+    def test_the_frozen_map_refuses_a_commit_past_the_cutover(self):
+        fix = self.land("fix", self.fix_with_marker, "fix(client): restore the policy")
+        history = self.root / "validation/client-fix-history.toml"
+        history.write_text(history.read_text() + f'"client.policy" = ["{fix[:12]}"]\n', encoding="utf-8")
+        self.assertTrue(any("past the cutover" in e for e in self.audit().errors))
+
+    def test_malformed_markers_and_the_old_ledger_are_refused(self):
+        (self.root / "tests/client.swift").write_text("// client-fix: client.policy anchor=x\nfunc t() {}\n",
+                                                      encoding="utf-8")
+        with self.assertRaisesRegex(HistoryError, "malformed client-fix marker"):
+            load_client_fixes(self.root)
+        (self.root / "tests/client.swift").write_text("func testPolicy() {}\n", encoding="utf-8")
+        (self.root / "tests/client-fixes.toml").write_text("version = 1\n", encoding="utf-8")
+        with self.assertRaisesRegex(HistoryError, "retired at the cutover"):
+            load_client_fixes(self.root)
+
+    def test_markdown_shows_the_form_without_being_a_marker(self):
+        (self.root / "docs/guide.md").write_text(f"    // {self.MARKER}\n    func testX()\n", encoding="utf-8")
+        subprocess.run(["git", "add", "docs/guide.md"], cwd=self.root, check=True)
+        self.assertEqual(load_client_fixes(self.root).fixes, ())
+
+
+class ClientFixMarkerSyntaxCase(unittest.TestCase):
+    def test_a_rendered_line_parses_back_to_its_values(self):
+        from validation import client_fix_markers as markers
+
+        anchor = 'say("hi")\n  and "more"\u2028 sep'
+        for leader in ("//", "#", "--"):
+            line = markers.render_line("    ", leader, "a.b-c", "clients/x.kt", anchor, "a.b")
+            self.assertEqual(markers.parse_line(line, "t"), ("a.b-c", "clients/x.kt", anchor, "a.b"))
+        self.assertIsNone(markers.parse_line("let x = 1 // not a marker", "t"))
+        with self.assertRaises(markers.MarkerError):
+            markers.parse_line('# client-fix: x source=../escape anchor="a"', "t")
+
+    def test_retired_lines_need_a_reason_and_ignore_comments(self):
+        from validation import client_fix_markers as markers
+
+        self.assertEqual(markers.parse_retired("Client-Fix-Retired: a.b — gone\n"), {"a.b": "gone"})
+        self.assertEqual(markers.parse_retired("<!-- Client-Fix-Retired: a.b — sample -->\n"), {})
+        with self.assertRaises(markers.MarkerError):
+            markers.parse_retired("Client-Fix-Retired: a.b\n")
 
 
 if __name__ == "__main__":
