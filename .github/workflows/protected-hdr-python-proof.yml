@@ -48,12 +48,14 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = fa74acc57a3893962fc1732900aade4dcfddbf7c
-          test "$(git rev-parse 'HEAD^^')" = f3b764a386413c30f2f0db553a1d60a1a636baa4
-          test "$(git rev-parse 'HEAD~2^{tree}')" = 6bfd6855f0c142c3ef4929979f798bcccb7cffdb
-          test "$(git rev-parse 'HEAD^1^{tree}')" = 7a2a6d26659bf376fe31b71b0450bdf801fc8d69
-          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/protected-hdr-python-proof.yml
-          diff -u <(printf '%s\n' .github/workflows/protected-hdr-python-proof.yml tests/validation/test_selected_python_dependencies.py validation/python_unit_receipts.py validation/selected_python_dependencies.py) <(git diff --name-only HEAD^^ HEAD)
+          runtime=f3b764a386413c30f2f0db553a1d60a1a636baa4
+          dependency_patch=fa74acc57a3893962fc1732900aade4dcfddbf7c
+          test "$(git rev-parse "$dependency_patch^")" = "$runtime"
+          test "$(git rev-parse "$runtime^{tree}")" = 6bfd6855f0c142c3ef4929979f798bcccb7cffdb
+          test "$(git rev-parse "$dependency_patch^{tree}")" = 7a2a6d26659bf376fe31b71b0450bdf801fc8d69
+          git merge-base --is-ancestor "$dependency_patch" HEAD
+          test "$(git diff --name-only "$dependency_patch" HEAD)" = .github/workflows/protected-hdr-python-proof.yml
+          diff -u <(printf '%s\n' .github/workflows/protected-hdr-python-proof.yml tests/validation/test_selected_python_dependencies.py validation/python_unit_receipts.py validation/selected_python_dependencies.py) <(git diff --name-only "$runtime" HEAD)
       - name: Check the ci image toolchain
         run: bash scripts/ci-toolchain-check
       - name: Restore attributable Python successes
