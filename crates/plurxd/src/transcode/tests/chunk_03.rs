@@ -3286,9 +3286,10 @@
         let ids = split.seed_for_http_test(2);
         split.choose(Some((0, 1))).expect("split layout");
         session.native_split = Some(split);
-        let raw = b"#EXTM3U\n#EXT-X-TARGETDURATION:16\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n#EXTINF:5.000,\nseg00000.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:6.000,\nseg00001.m4s\n#EXT-X-ENDLIST\n";
+        let start = "#EXT-X-START:TIME-OFFSET=0";
+        let raw = format!("#EXTM3U\n#EXT-X-TARGETDURATION:16\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n{start}\n#EXTINF:5.000,\nseg00000.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:6.000,\nseg00001.m4s\n#EXT-X-ENDLIST\n");
         session.publication.lock().await.served = Some(ServedPlaylistSnapshot {
-            raw: Arc::from(raw.as_slice()),
+            raw: Arc::from(raw.as_bytes()),
             producer_attempt: session.control.current_producer_attempt(),
             revision: 1,
             first_segment: 0,
@@ -3303,6 +3304,8 @@
             let (bytes, _) = manager.native_split_child_playlist("rolling-split", role, &id)
                 .await.expect("child playlist");
             let text = String::from_utf8(bytes).expect("playlist text");
+            assert_eq!(text.matches("#EXT-X-START:").count(), 1, "{text}");
+            assert!(text.contains(&format!("{start}\n")), "{text}");
             assert!(text.contains("#EXT-X-DISCONTINUITY-SEQUENCE:2"));
             assert!(text.contains(&format!("segment/0.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:{duration},\nsegment/1.m4s")));
             assert_eq!(text.matches("#EXT-X-DISCONTINUITY\n").count(), 1);
