@@ -62,6 +62,7 @@ list.
 | [CLIENT-APPLE-HANDOFF.md](CLIENT-APPLE-HANDOFF.md) | The implementation handoff for Apple prepared-switch message adaptation. | built |
 | [CLIENT-ANDROID-HANDOFF.md](CLIENT-ANDROID-HANDOFF.md) | The implementation handoff for Android prepared-switch message adaptation. | built |
 | [CLIENT-WEB-HANDOFF.md](CLIENT-WEB-HANDOFF.md) | The implementation handoff for web prepared-switch message adaptation. | built |
+| [PREPARATION-DEADLINE-ON-THE-WIRE.md](PREPARATION-DEADLINE-ON-THE-WIRE.md) | Proposed: tell clients a prepared successor's remaining lifetime so they withdraw before the server reaps it. | proposed |
 | [M6-APPLE-CLIENT-BUILD.md](M6-APPLE-CLIENT-BUILD.md) | Historical Apple M6 build brief; current enablement and retry policy lives in the lifecycle status. | superseded |
 | [M6-WEB-CLIENT-BUILD.md](M6-WEB-CLIENT-BUILD.md) | Historical web M6 build brief; current enablement and first-frame fallback lives in the lifecycle status. | superseded |
 | [M6-ANDROID-CLIENT-BUILD.md](M6-ANDROID-CLIENT-BUILD.md) | Historical Android M6 build brief; current enablement and retry policy lives in the lifecycle status. | superseded |
