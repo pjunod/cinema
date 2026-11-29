@@ -1189,6 +1189,8 @@ paths = [
   "crates/plurx-core/src/fmp4/hdr10_index.rs",
   "crates/plurx-core/src/fmp4/hdr10plus.rs",
   "crates/plurx-core/src/fmp4/hdr10plus_tests.rs",
+  "crates/plurx-core/src/hdr10plus_gen.rs",
+  "crates/plurx-core/src/hdr10plus_gen_tests.rs",
   "crates/plurx-core/src/fmp4/dvh1.rs",
   "crates/plurx-core/src/fmp4/dvh1_tests.rs",
   "crates/plurx-core/src/fmp4/track_projection.rs",

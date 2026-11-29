@@ -26,6 +26,7 @@ pub mod domain;
 pub mod dvr;
 pub mod error;
 pub mod fmp4;
+pub mod hdr10plus_gen;
 #[cfg(unix)]
 pub mod fs_secure;
 #[cfg(windows)]
