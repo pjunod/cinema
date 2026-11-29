@@ -564,7 +564,7 @@ pub(crate) async fn measure_for_rehearsal<
     observer: SampleObserver<'_>,
     collect_diagnostics: bool,
 ) -> Result<Option<Census>, String> {
-    if !collect_diagnostics && recently_failed(file, CensusScope::Source) {
+    if !collect_diagnostics && transient_at_start(file) {
         return Ok(None);
     }
     let lock = {
@@ -585,7 +585,7 @@ pub(crate) async fn measure_for_rehearsal<
             ),
         )
         .await
-        .map(|run| run.map(|run| run.census)),
+        .map(|run| run.filter(Run::durable).map(|run| run.census)),
         Err(_) => Err("source_census_busy".into()),
     };
     forget_census_lock(file.id, &lock);
