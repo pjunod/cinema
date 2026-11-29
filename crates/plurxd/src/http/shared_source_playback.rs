@@ -330,6 +330,7 @@ pub(crate) const SOURCE_START_REFUSAL_CODES: &[&str] = &[
     "copy_observation_skew",
     "hevc_configuration_unsupported",
     "source_declaration_unsupported",
+    "copy_recipe_disagrees",
     "sharing_start_unsupported",
 ];
 pub(crate) const SHARING_START_DOLBY_VISION_UNSUPPORTED: &str =
@@ -349,6 +350,8 @@ enum SourceStartFailure {
     HevcConfigurationUnsupported,
     /// The copy-head condition that found a declaration the copy cannot carry.
     SourceDeclarationUnsupported(&'static str),
+    /// The copy-head condition where the head disagrees with the copy recipe.
+    CopyRecipeDisagrees(&'static str),
     Capacity,
     Conflict,
     Unresolved,
@@ -1428,6 +1431,7 @@ impl From<crate::transcode::source_actor::SourceWorkerError> for SourceStartFail
             E::SourceDeclarationUnsupported(condition) => {
                 Self::SourceDeclarationUnsupported(condition)
             }
+            E::CopyRecipeDisagrees(condition) => Self::CopyRecipeDisagrees(condition),
             E::Capacity => Self::Capacity,
             E::Conflict => Self::Conflict,
             E::Deadline => Self::Deadline,
@@ -1465,6 +1469,18 @@ impl SourceStartFailure {
                     StatusCode::UNPROCESSABLE_ENTITY,
                     code,
                     format!("The copy cannot carry this file's {condition} declaration"),
+                );
+            }
+            // Named like a declaration refusal, but the disagreement is with
+            // this delivery's own copy recipe, not proven to be the file's.
+            Self::CopyRecipeDisagrees(condition) => {
+                let code = "copy_recipe_disagrees";
+                #[cfg(test)]
+                eprintln!("actual Source Start refusal={code}");
+                return ApiError::typed(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    code,
+                    format!("The copy did not carry the {condition} its delivery planned"),
                 );
             }
             Self::RetargetUnassigned => (StatusCode::CONFLICT, "sharing_start_relocate_unassigned"),
