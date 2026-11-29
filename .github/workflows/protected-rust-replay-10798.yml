@@ -1,0 +1,133 @@
+name: Protected Rust single-case diagnostic 10798
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  PYTHONUNBUFFERED: "1"
+  RUST_MIN_STACK: "8388608"
+  NEXTEST_VERSION: "0.9.151"
+  NEXTEST_SHA256: "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4"
+
+jobs:
+  replay:
+    if: github.repository == 'noirr/plurx' && github.server_url != 'https://github.com'
+    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the reviewed diagnostic harness
+        uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: diagnostic
+          persist-credentials: false
+
+      - name: Check out the original candidate for config and fixtures
+        uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: f3b764a386413c30f2f0db553a1d60a1a636baa4
+          path: source
+          persist-credentials: false
+
+      - name: Fetch original run 10798 artifact 20137
+        env:
+          ARTIFACT_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Scope the read token to the configured Forgejo origin. Do not follow redirects.
+          mkdir -m 700 "$RUNNER_TEMP/protected-rust-replay-10798"
+          python3 - <<'PY'
+          import os, pathlib, urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          api_url = os.environ["GITHUB_API_URL"].rstrip("/")
+          if api_url != "http://192.168.4.7:3000/api/v1":
+              raise SystemExit("unexpected source archive API origin")
+          request = urllib.request.Request(
+              api_url + "/repos/noirr/plurx/actions/artifacts/20137/zip",
+              headers={"Authorization": "token " + os.environ["ARTIFACT_READ_TOKEN"]},
+          )
+          maximum = 518562262
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "protected-rust-replay-10798/forgejo-20137.zip"
+          with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as source, path.open("xb") as destination:
+              remaining = maximum
+              while remaining:
+                  chunk = source.read(min(1024 * 1024, remaining))
+                  if not chunk:
+                      raise SystemExit("original archive is truncated")
+                  destination.write(chunk)
+                  remaining -= len(chunk)
+              if source.read(1):
+                  raise SystemExit("original archive exceeds its pinned size")
+          PY
+
+      - name: Provision the private D-Bus session runtime
+        run: |
+          set -euo pipefail
+          if ! command -v dbus-run-session >/dev/null 2>&1; then
+            apt-get -o Acquire::Retries=3 update
+            DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends dbus-daemon
+          fi
+          command -v dbus-run-session
+
+      - uses: ./source/.github/actions/ffmpeg
+        with:
+          major: "8"
+          binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
+
+      - name: Install the original pinned Nextest
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/nextest-$NEXTEST_VERSION"
+          mkdir -p "$dir"
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3             --connect-timeout 20 --max-time 180 --max-filesize 33554432             --output "$dir/nextest.tar.gz"             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          printf '%s  %s\n' "$NEXTEST_SHA256" "$dir/nextest.tar.gz" | sha256sum --check --status
+          tar -xzf "$dir/nextest.tar.gz" -C "$dir"
+          rm -- "$dir/nextest.tar.gz"
+          "$dir/cargo-nextest" nextest --version | grep -F "cargo-nextest $NEXTEST_VERSION"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Run only the selected protected case
+        working-directory: source
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/protected-rust-replay-10798"
+          mkdir -m 700 "$scratch/result"
+          python3 "$GITHUB_WORKSPACE/diagnostic/.github/protected-rust-replay-10798.py"             "$scratch/forgejo-20137.zip" "$scratch/result"
+
+      - name: Preserve diagnostic evidence
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
+        with:
+          name: protected-rust-single-case-10798-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/protected-rust-replay-10798/result/diagnostic.json
+            ${{ runner.temp }}/protected-rust-replay-10798/result/listing.json
+            ${{ runner.temp }}/protected-rust-replay-10798/result/rust-units.xml
+          if-no-files-found: ignore
+          overwrite: false
+          retention-days: 7
+
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          scratch="$RUNNER_TEMP/protected-rust-replay-10798"
+          rm -f -- "$scratch/forgejo-20137.zip" "$scratch/result/archive.tar.zst"
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
