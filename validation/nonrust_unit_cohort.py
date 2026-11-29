@@ -181,13 +181,6 @@ def blob(proof, reference):
     return retention.decoded_log(proof['logs'][digest]).encode()
 
 
-def canonical_python(test_id, kind, universe):
-    prefix = 'tests.' + kind + '.'
-    canonical = test_id[len(prefix):] if test_id.startswith(prefix) else test_id
-    receipts.require(canonical in universe, 'Unknown Python source-cohort identity')
-    return canonical
-
-
 def named_python_entrypoint(kind, command, binding, binding_raw, raw):
     """Keep one immutable original invocation notation without resolving paths."""
     if command[0] == binding['python_executable']:

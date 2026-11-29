@@ -174,20 +174,6 @@ def _needs(block: str) -> tuple[str, ...]:
     return ()
 
 
-def parse_workflows(files: dict[str, str]) -> list[Workflow]:
-    return [parse_workflow(name, text) for name, text in sorted(files.items())]
-
-
-def requested_pools(workflows: list[Workflow]) -> dict[frozenset[str], list[WorkflowJob]]:
-    """Each distinct self-hosted label set, with the jobs that request it."""
-    pools: dict[frozenset[str], list[WorkflowJob]] = {}
-    for workflow in workflows:
-        for job in workflow.jobs:
-            for labels in job.label_sets:
-                pools.setdefault(frozenset(labels), []).append(job)
-    return pools
-
-
 def _cron_field(text: str, low: int, high: int) -> set[int]:
     values: set[int] = set()
     for part in text.split(","):

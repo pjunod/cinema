@@ -285,10 +285,6 @@ def closure(crates, name):
     return seen
 
 
-def reverse_dependents(crates, name):
-    return {other for other in crates if name in closure(crates, other)}
-
-
 # --------------------------------------------------------------------------
 # Inputs and keys
 
