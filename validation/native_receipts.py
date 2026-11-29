@@ -534,6 +534,12 @@ def case_input_compatibility(commit, current):
     runner_path = 'scripts/apple-tv-navigation-test'
     legacy_runner = BUILD_SPECS[runner_path]
     allowed = {path: {pair} for path, pair in FIXTURE_TRANSITIONS.items()}
+    # The compact Settings XCTest waits for the iPad push to finish before
+    # counting disappearances. The tvOS UI test target does not compile it.
+    allowed['clients/apple/Tests/MeridianTests.swift'] = {
+        ('bd404698b37be6c09e00f9cb661ebc2f0079b43b30aed363632b4a1cfb47c3cf',
+         '318345cf4c6b8a5399c7a92bf4e03e8b27fdffe44e18951fc09439ca194cba41'),
+    }
     allowed[runner_path] = {
         (legacy_runner, CASE_PRE_TIMEOUT_RUNNER_SHA256),
         (legacy_runner, CASE_RUNNER_SHA256),
