@@ -587,6 +587,9 @@ fn refused_because<E: std::fmt::Display>(
 }
 
 impl TranscodeManager {
+    // `stage` and `reason` are the caller's one startup-failure record, kept
+    // as two out-parameters so the owner's many stage assignments stay plain.
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_source_growing(
         &self,
         owner: &Arc<SourceViewerInner>,
@@ -1157,7 +1160,10 @@ impl TranscodeManager {
                     &members,
                 )
                 .await
-                .map_err(|_| SourceWorkerError::Unresolved)?
+                .map_err(refused_because(
+                    &mut startup_reason,
+                    SourceWorkerError::Unresolved,
+                ))?
             else {
                 return Err(SourceWorkerError::Unavailable);
             };
@@ -1194,7 +1200,14 @@ impl TranscodeManager {
                 .store
                 .activate_source_media_session(&authority, &activation)
                 .await
-                .map_err(|_| SourceWorkerError::Unresolved)?
+                // The store's own error is the reason: a quorum timeout reads
+                // "replicated store operation timed out", a refusal reads as
+                // itself. Both stay unresolved, because the write may have
+                // committed.
+                .map_err(refused_because(
+                    &mut startup_reason,
+                    SourceWorkerError::Unresolved,
+                ))?
                 .ok_or(SourceWorkerError::Unavailable)?;
             authority
                 .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
@@ -1348,6 +1361,33 @@ impl TranscodeManager {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    /// A refused start keeps the underlying error as its reason, so a store
+    /// timeout at the activation write is told apart from a store refusal
+    /// though both answer unresolved.
+    #[test]
+    fn a_refused_start_keeps_the_store_error_that_refused_it() {
+        use plurx_core::error::StoreError;
+        let mut reason = None;
+        let timed_out = StoreError::Database("replicated store operation timed out".into());
+        let class = refused_because(&mut reason, SourceWorkerError::Unresolved)(timed_out);
+        assert_eq!(class, SourceWorkerError::Unresolved);
+        assert_eq!(
+            reason.as_deref(),
+            Some("database error: replicated store operation timed out")
+        );
+        let refused = StoreError::FenceRejected {
+            resource: "session".into(),
+            owner_node_id: "node-a".into(),
+            fence: 7,
+        };
+        let class = refused_because(&mut reason, SourceWorkerError::Unresolved)(refused);
+        assert_eq!(class, SourceWorkerError::Unresolved);
+        assert_eq!(
+            reason.as_deref(),
+            Some("lease fence rejected for session owned by node-a at fence 7")
+        );
+    }
 
     /// A copy that saw one relayed control exchange outlives the 60 s rolling
     /// window it used to retire on, and keeps exactly the lease its Start and
