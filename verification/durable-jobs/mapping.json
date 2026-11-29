@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1255",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "30067777a28350d7636a61e62c105329f831136a1f4cfbddebfeda441cff4806"
+        "item_sha256": "32741b47ccc3ded4efcb87075e3ced1fb32448bc9e9d9ce86cf520571a9ae016"
       },
       {
         "anchor": "async fn insert_item_fenced(",
