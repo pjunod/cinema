@@ -1502,44 +1502,8 @@ fn a_rolling_copys_first_fragment_clock_maps_every_later_sample() {
 
 fn rolling_copy_clock_maps_every_later_sample(kind: &str) {
     use crate::fmp4::{FragmentReader, Unit};
-    use crate::segplan::packet_clock::PictureClockParser;
-    use crate::testfixtures;
 
-    testfixtures::require_ffmpeg();
-    let mut file = hevc_dv();
-    file.path = testfixtures::source(kind);
-    file.audio_streams.push(crate::domain::AudioStream {
-        index: 1,
-        codec: "aac".into(),
-        channels: Some(1),
-        ..Default::default()
-    });
-    let clock_path = testfixtures::fixture_dir().join(format!(
-        "rolling-picture-clock-{kind}-{}.framehash",
-        std::process::id()
-    ));
-    let mut args = copy_pipe_args_with_picture_clock(
-        &file,
-        3.0,
-        Some(1),
-        false,
-        Pacing::unpaced(),
-        CopyVideoOptions::new(false, false),
-        None,
-        "pipe:7",
-        std::num::NonZeroUsize::new(100_000).expect("nonzero"),
-    )
-    .expect("picture clock args");
-    *args.last_mut().expect("clock output") = clock_path.to_string_lossy().into_owned();
-    let stream = testfixtures::run(std::process::Command::new(testfixtures::ffmpeg()).args(&args));
-    let framehash = std::fs::read_to_string(&clock_path).expect("framehash");
-    std::fs::remove_file(&clock_path).ok();
-    let mut parser = PictureClockParser::default();
-    let observed: Vec<_> = framehash
-        .lines()
-        .filter_map(|line| parser.push_line(line).expect("framehash row"))
-        .collect();
-
+    let (stream, observed) = crate::testfixtures::rolling_copy_with_picture_clock(kind, 3.0);
     let mut reader = FragmentReader::new();
     reader.push(&stream);
     let mut init = None;

@@ -825,3 +825,81 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleaning up");
     }
 }
+
+/// A stripped rolling copy of `source(kind)` from `start_seconds`, made by the
+/// production picture-clock recipe (`copy_pipe_args_with_picture_clock`) with
+/// its audio muxed beside it, and FFmpeg's record of every picture it copied.
+pub fn rolling_copy_with_picture_clock(
+    kind: &str,
+    start_seconds: f64,
+) -> (
+    Vec<u8>,
+    Vec<crate::segplan::packet_clock::SourcePictureObservation>,
+) {
+    use crate::segplan::packet_clock::PictureClockParser;
+    use crate::transcode::{copy_pipe_args_with_picture_clock, CopyVideoOptions, Pacing};
+
+    require_ffmpeg();
+    let file = crate::domain::MediaFile {
+        downloaded_subtitles: Vec::new(),
+        id: 1,
+        item_id: 1,
+        path: source(kind),
+        size: 1,
+        mtime: 1,
+        duration_ms: Some(12_000),
+        container: Some("mkv".into()),
+        video_codec: Some("hevc".into()),
+        video_codec_tag: None,
+        field_order: None,
+        video_profile: Some("Main".into()),
+        width: Some(640),
+        height: Some(360),
+        bit_depth: Some(8),
+        hdr: None,
+        hdr_format: None,
+        max_cll: None,
+        max_fall: None,
+        mastering_max_luminance: None,
+        luminance_source: None,
+        bitrate: None,
+        audio_streams: vec![crate::domain::AudioStream {
+            index: 1,
+            codec: "aac".into(),
+            channels: Some(1),
+            ..Default::default()
+        }],
+        subtitle_streams: vec![],
+        scanned_at: 1,
+        audio_offset_ms: 0,
+        probed: true,
+        dolby_vision: crate::domain::DolbyVisionFacts::default(),
+    };
+    let clock_path = fixture_dir().join(format!(
+        "rolling-picture-clock-{kind}-{}-{:?}.framehash",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let mut args = copy_pipe_args_with_picture_clock(
+        &file,
+        start_seconds,
+        Some(1),
+        false,
+        Pacing::unpaced(),
+        CopyVideoOptions::new(false, false),
+        None,
+        "pipe:7",
+        std::num::NonZeroUsize::new(100_000).expect("nonzero"),
+    )
+    .expect("picture clock args");
+    *args.last_mut().expect("clock output") = clock_path.to_string_lossy().into_owned();
+    let stream = run(Command::new(ffmpeg()).args(&args));
+    let framehash = std::fs::read_to_string(&clock_path).expect("framehash");
+    std::fs::remove_file(&clock_path).ok();
+    let mut parser = PictureClockParser::default();
+    let observed = framehash
+        .lines()
+        .filter_map(|line| parser.push_line(line).expect("framehash row"))
+        .collect();
+    (stream, observed)
+}

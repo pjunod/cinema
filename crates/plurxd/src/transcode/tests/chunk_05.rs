@@ -1224,6 +1224,7 @@
             dual_layer_as_copied: false,
             transcode_audio: false,
             preserve_dolby_vision: false,
+            hdr10plus_generated: false,
         };
         let initial = manager.start_copy(file_id, 0.0, None, options, "owner", "first")
             .await.expect("ordinary initial copy");
@@ -1356,6 +1357,7 @@
         let info = manager.start_copy(file_id, 0.0, None, CopySessionOptions {
             convert_dolby_vision: false, transcode_audio: false, preserve_dolby_vision: false,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         }, "owner", "refused-proof").await.expect("ordinary copy");
         let session = manager.sessions.lock().await.get(&info.session_id).cloned().expect("owner");
         let production = session.rolling_provenance.as_ref().expect("actual source binding");
@@ -1457,7 +1459,9 @@
         // No sampler runs in a test: publish the headroom it would have.
         manager.record_retained_headroom(1 << 50);
         let options = CopySessionOptions { convert_dolby_vision: false,
-            transcode_audio: false, preserve_dolby_vision: false, dual_layer_as_copied: false };
+            transcode_audio: false, preserve_dolby_vision: false, dual_layer_as_copied: false,
+    hdr10plus_generated: false,
+};
         let first = manager.start_copy(file_id, 0.0, None, options, "owner", "integrity-first")
             .await.expect("real producer");
         let incumbent = manager.sessions.lock().await.get(&first.session_id).cloned().expect("first");
@@ -1523,6 +1527,7 @@
         let info = manager.start_copy(file_id, 0.0, None, CopySessionOptions {
             convert_dolby_vision: false, transcode_audio: false, preserve_dolby_vision: false,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         }, "owner", "busy-proof").await.expect("ordinary start");
         let session = manager.sessions.lock().await.get(&info.session_id).cloned().expect("session");
         let collection = session.rolling_collection.as_ref().expect("optional reservation");
@@ -1594,6 +1599,7 @@
         let info = manager.start_copy_with_audio_offset(file_id, 0.0, None, 0, CopySessionOptions {
             convert_dolby_vision: false, transcode_audio: false, preserve_dolby_vision: false,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         }, "owner", &supersession_user, None, None, None, playback_id, false, None,
             (!retention).then_some(false), false, false, false, None, None,
             #[cfg(target_os = "linux")]
@@ -1792,6 +1798,7 @@
         let second_info = manager.start_copy(file_id, 0.0, None, CopySessionOptions {
             convert_dolby_vision: false, transcode_audio: false, preserve_dolby_vision: false,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         }, "owner", "d3-second").await.expect("second start");
         let second = manager.sessions.lock().await.get(&second_info.session_id).cloned()
             .expect("second");
@@ -2026,6 +2033,7 @@
                     dual_layer_as_copied: false,
                     transcode_audio: false,
                     preserve_dolby_vision: false,
+                    hdr10plus_generated: false,
                 },
                 "paul",
                 "pb-shipped-shape",
@@ -2223,6 +2231,7 @@
                     dual_layer_as_copied: false,
                     transcode_audio: false,
                     preserve_dolby_vision: false,
+                    hdr10plus_generated: false,
                 },
                 "paul",
                 "pb-paul",

@@ -1518,6 +1518,7 @@ impl TranscodeManager {
                         transcode_audio: aac,
                         preserve_dolby_vision,
                         dual_layer_as_copied,
+                        hdr10plus_generated: crate::hdr10plus_copy_serving::wants_generated(req),
                     },
                     user_name,
                     supersession_user,

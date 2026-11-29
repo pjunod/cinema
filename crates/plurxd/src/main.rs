@@ -55,6 +55,7 @@ mod fragindex;
 mod fragment_index_cluster;
 mod hdr10plus_copy_serving;
 mod hdr10plus_generation;
+mod hdr10plus_rolling;
 mod hevc_census;
 mod http;
 mod https;

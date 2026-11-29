@@ -150,9 +150,35 @@ HDR10+ display tone-maps each shot from that shot's own statistics.
   shared v3 index and the cluster cache refuse or skip it, because they
   write no post-muxer rewrite.
 
-Not yet: rolling, live and range copies (no source clock, so they keep the
-plain strip copy), and device checks on a real HDR10+ display (AC-5),
-including whether a target luminance of 0 behaves on real TVs.
+**Rolling copies** (Linux, where the picture clock runs). A rolling copy
+restarts its timestamps at zero in every FFmpeg process, so the copy alone
+does not say which source picture a sample is. For an eligible stripped
+copy on a display with no known peak, from a Matroska or MP4 source (a
+transport stream's timestamp jumps would pass through `-copyts`):
+- The process also writes FFmpeg's record of every picture it copies (the
+  Dolby Vision resume path's picture clock), and the first fragment is
+  proved against it picture by picture, by hash.
+- The translation that proof measures holds for the whole process, so each
+  later sample maps back to its source presentation time
+  (`CopiedPictureClock::source_pts`). It is measured on presentation times,
+  so an open-GOP opening, whose leading pictures Matroska reports at one
+  decode time, still binds.
+- Each sample gets its shot's message before the segmenter, for as long as
+  the fragments follow one another on the process's decode clock.
+- Anything unproved stops it for good (`hdr10plus_rolling`), and the copy
+  goes on as plain HDR10. The start waits for the first published segment
+  and says "generated" only if it carries it. Such a copy is never
+  retained, because its recipe names no HDR10+.
+- Evidence: the copy of real closed- and open-GOP sources after a seek, with
+  audio, maps every sample to FFmpeg's own record, and every sample carries
+  its own picture's shot message across cuts.
+
+Not yet: byte-range and live copies (they keep the plain strip copy), and
+device checks on a real HDR10+ display (AC-5), including whether a target
+luminance of 0 behaves on real TVs. A rolling copy that fails before it
+publishes and retries hands over to FFmpeg's own HLS muxer, which plurx
+never parses; that retry carries plain HDR10, and the start, which claims
+only a published segment, says so.
 
 The processed (libplacebo) grade never needs generated HDR10+. It renders
 for a reported peak only; a display with no supported peak gets the master
