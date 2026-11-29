@@ -106,6 +106,22 @@ jobs:
         with:
           ref: fe539422d0eb787d61c3d53bc6c44c74ddec9fb2
           persist-credentials: false
+      - name: Verify the pristine exact source checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          printf 'Fresh checkout %s tree %s\n' "$head" "$tree"
+          if [ "$head" != fe539422d0eb787d61c3d53bc6c44c74ddec9fb2 ] || [ "$tree" != 4dc65b10b804ea2450aebbcd4b2b9db28ea7b6d2 ]; then
+            echo '::error::Fresh checkout source or tree does not match the reviewed candidate.' >&2
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
+            echo '::error::The workspace was already dirty immediately after checkout.' >&2
+            git status --short
+            exit 1
+          fi
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
@@ -119,13 +135,25 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
 
-          # Run from the immutable checkout in the normal Linux x86_64 nonvoter CI image.
-          test "$(uname -s):$(uname -m)" = Linux:x86_64
-          test "$(git rev-parse HEAD)" = fe539422d0eb787d61c3d53bc6c44c74ddec9fb2
-          test "$(git rev-parse 'HEAD^{tree}')" = 4dc65b10b804ea2450aebbcd4b2b9db28ea7b6d2
-          test -z "$(git status --porcelain)"
+          platform="$(uname -s):$(uname -m)"
+          head="$(git rev-parse HEAD)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          printf 'Ready to test on %s, source %s tree %s\n' "$platform" "$head" "$tree"
+          if [ "$platform" != Linux:x86_64 ] || [ "$head" != fe539422d0eb787d61c3d53bc6c44c74ddec9fb2 ] || [ "$tree" != 4dc65b10b804ea2450aebbcd4b2b9db28ea7b6d2 ]; then
+            echo '::error::Runtime platform or exact source changed during setup.' >&2
+            exit 1
+          fi
+          # The standard Cargo setup can add a job-local cache to the workspace.
+          if ! git diff --quiet HEAD --; then
+            echo '::error::CI setup modified tracked source files.' >&2
+            git status --short --untracked-files=no
+            exit 1
+          fi
           rust_banner="$(rustc --version)"
-          case "$rust_banner" in "rustc 1.97.1 "*) ;; *) exit 1 ;; esac
+          case "$rust_banner" in
+            "rustc 1.97.1 "*) ;;
+            *) printf 'Unexpected Rust toolchain: %s\n' "$rust_banner" >&2; exit 1 ;;
+          esac
           printf '%s\n' "$rust_banner"
           printf 'qualified source %s tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
 
