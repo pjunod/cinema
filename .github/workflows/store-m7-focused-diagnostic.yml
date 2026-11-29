@@ -128,7 +128,7 @@ jobs:
         with:
           lane: cluster-store-legacy
       - uses: ./.github/actions/rust-native-deps
-      - name: Run the nine exact Store regressions and historical lineage
+      - name: Run exact Store regressions and historical lineage
         shell: bash
         run: |
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/store-m7-focused"
@@ -163,9 +163,16 @@ jobs:
             m7_fixture_rewind_rejects_partial_changed_and_populated_schema
             replicated_analysis_schema_bootstrap_and_stale_marker_retries_are_idempotent
             replicated_current_empty_subtitle_extensions_rewind_and_bootstrap_exactly
+            replicated_v10_store_migrates_exactly_to_current_on_daemon_open
+            replicated_v11_and_v12_migrations_are_atomic_restartable_and_stepwise
+            replicated_v23_store_migrates_the_conversion_ledger_on_daemon_open
             replicated_v24_store_migrates_recovery_guards_and_rejects_malformed_shape
+            replicated_v26_store_migrates_attempt_errors_on_daemon_open
             replicated_v27_store_migrates_the_request_identity_on_daemon_open
+            replicated_v32_store_migrates_the_producer_recovery_ledger_on_daemon_open
             replicated_v47_store_migrates_the_read_indexes_on_daemon_open
+            replicated_v5_store_migrates_atomically_through_v11_on_daemon_open
+            replicated_v6_store_migrates_atomically_to_v11_on_daemon_open
             replicated_v7_store_migrates_atomically_to_v11_on_daemon_open
             replicated_v8_store_migrates_exactly_to_v11_on_daemon_open
             replicated_v9_store_migrates_exactly_to_v11_on_daemon_open
@@ -176,7 +183,7 @@ jobs:
           for case_name in "${focused_cases[@]}"; do
             grep -F "test $case_name ... ok" store-m7-proof/store-contract.log
           done
-          grep -F 'test result: ok. 9 passed; 0 failed' store-m7-proof/store-contract.log
+          grep -F 'test result: ok. 16 passed; 0 failed' store-m7-proof/store-contract.log
           cargo test "${cargo_flags[@]}" --test schema_lineage_upgrade -- \
             --test-threads=1 --exact narrow_schema_lineage_bridge_preserves_and_refuses \
             2>&1 | tee store-m7-proof/schema-lineage.log
