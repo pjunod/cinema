@@ -291,7 +291,7 @@ impl SourceIdentity {
 pub(crate) struct SourceCustody {
     observer: SourceObserver,
     token: ForegroundSourceToken,
-    settled: bool,
+    settled: std::sync::atomic::AtomicBool,
 }
 #[derive(Clone)]
 pub(crate) struct SourceObserver {
@@ -556,7 +556,7 @@ impl SourceRequest {
                 foreground_bytes: self.foreground_epoch_bytes(),
                 startup_burst_bytes: self.startup_burst_bytes(),
             },
-            settled: false,
+            settled: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -570,14 +570,15 @@ impl SourceCustody {
     }
     /// A failed wait is not cleanup proof. The independent ledger owner keeps
     /// renewing the visible cleanup charge until the physical owner repairs it.
-    pub(crate) fn cleanup_pending(mut self) {
-        self.settled = true;
+    pub(crate) fn cleanup_pending(&self) {
+        self.settled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.observer.commands.send(Command::CleanupPending);
     }
 }
 impl Drop for SourceCustody {
     fn drop(&mut self) {
-        if !self.settled {
+        if !self.settled.load(std::sync::atomic::Ordering::Relaxed) {
             let _ = self.observer.commands.send(Command::Settled);
         }
     }

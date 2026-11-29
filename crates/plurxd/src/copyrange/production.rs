@@ -14,7 +14,15 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReadBankRule {
+    Source,
+    Rolling,
+}
+
 struct ReadBank {
+    rule: ReadBankRule,
+    startup_protected: bool,
     observer: crate::source_custody::SourceObserver,
     anchor_ms: i64,
     snapshot: Option<crate::playback_control::PlaybackDemandSnapshot>,
@@ -187,9 +195,9 @@ pub(crate) struct CopyRangeProduction {
     stall: ProductionStall,
     seek_bootstrap: crate::source_input::SourceSeekBootstrap,
     wanted_ms: i64,
-    /// The most this copy was charged. The charge itself belongs to the mux
-    /// alone, so it returns to the pool the moment the mux is dropped, when
-    /// `run` ends however it ends; the production only reads its peak.
+    /// The most this copy was charged. The mux owns the charge and the
+    /// local generation retains it through physical settlement. The
+    /// production itself only reads the peak.
     memory_peak: Arc<std::sync::atomic::AtomicU64>,
     /// The charge, without keeping it alive: a test can see it is gone.
     #[cfg(test)]
@@ -218,12 +226,39 @@ impl CopyRangeProduction {
         initial_anchor_ms: i64,
         watermarks: (u64, u64),
         seek_bootstrap: crate::source_input::SourceSeekBootstrap,
+        rule: ReadBankRule,
+    ) -> Arc<Self> {
+        let production = Self::new(
+            files,
+            observer,
+            initial_anchor_ms,
+            watermarks,
+            seek_bootstrap,
+            rule,
+            &mux.memory(),
+        );
+        let task = Arc::clone(&production);
+        tokio::spawn(async move {
+            task.run(running, mux, census, canonical_title_start).await;
+        });
+        production
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        files: CopyRangeFiles,
+        observer: crate::source_custody::SourceObserver,
+        initial_anchor_ms: i64,
+        watermarks: (u64, u64),
+        seek_bootstrap: crate::source_input::SourceSeekBootstrap,
+        rule: ReadBankRule,
+        memory: &Arc<crate::admission::CopyMemoryPermit>,
     ) -> Arc<Self> {
         let publisher = files.publisher();
-        let memory_peak = mux.memory().peak_handle();
+        let memory_peak = memory.peak_handle();
         #[cfg(test)]
-        let memory = Arc::downgrade(&mux.memory());
-        let production = Arc::new(Self {
+        let memory = Arc::downgrade(memory);
+        Arc::new(Self {
             memory_peak,
             #[cfg(test)]
             memory,
@@ -235,6 +270,8 @@ impl CopyRangeProduction {
             seek_bootstrap,
             wanted_ms: initial_anchor_ms,
             bank: AsyncMutex::new(ReadBank {
+                rule,
+                startup_protected: false,
                 observer,
                 anchor_ms: initial_anchor_ms,
                 snapshot: None,
@@ -244,12 +281,7 @@ impl CopyRangeProduction {
                 held: false,
             }),
             stall: ProductionStall::default(),
-        });
-        let task = Arc::clone(&production);
-        tokio::spawn(async move {
-            task.run(running, mux, census, canonical_title_start).await;
-        });
-        production
+        })
     }
     pub(crate) async fn observe_demand(
         &self,
@@ -269,6 +301,32 @@ impl CopyRangeProduction {
         }
         self.refresh_read_bank().await
     }
+    /// A local range's newly accepted control exchange, under the rolling
+    /// rule: its watermarks are the demand's own.
+    pub(crate) async fn observe_rolling_demand(
+        &self,
+        demand: crate::playback_control::PlaybackDemandSnapshot,
+        startup_protected: bool,
+    ) -> Result<(), String> {
+        {
+            let mut bank = self.bank.lock().await;
+            self.stall.cancel_reanchor();
+            bank.anchor_ms = demand.buffer_anchor_ms();
+            bank.snapshot = Some(demand);
+            bank.observed_at = Instant::now();
+            bank.startup_protected = startup_protected;
+        }
+        self.refresh_read_bank().await
+    }
+    /// Re-read a rolling-rule bank as its demand has aged and its session's
+    /// startup protection now stands.
+    pub(crate) async fn refresh_rolling_read_bank(
+        &self,
+        startup_protected: bool,
+    ) -> Result<(), String> {
+        self.bank.lock().await.startup_protected = startup_protected;
+        self.refresh_read_bank().await
+    }
     /// Existing Source IO arbitration closes the same gate checked by every
     /// actual positioned read. Holding retains custody/admission; it never
     /// equates a stale lease or paused observer with physical settlement.
@@ -282,34 +340,67 @@ impl CopyRangeProduction {
             bank.snapshot = None;
             bank.observed_at = Instant::now();
         }
+        let age = bank.observed_at.elapsed();
+        let files = self.files.lock().await;
+        let (lead, fresh) = match bank.rule {
+            ReadBankRule::Source => {
+                let position = bank
+                    .snapshot
+                    .as_ref()
+                    .map(|demand| {
+                        crate::playback_control::rolling_estimated_position_ms(demand, age)
+                    })
+                    .unwrap_or(bank.anchor_ms)
+                    .max(0);
+                let fresh = bank.snapshot.as_ref().is_some_and(|demand| {
+                    age <= std::time::Duration::from_secs(5)
+                        && demand.render_state == crate::playback_control::RenderState::Rendering
+                });
+                let lead = files.media_origin_ms().map(|origin| {
+                    let milliseconds = files
+                        .segments()
+                        .iter()
+                        .map(|segment| segment.seconds * 1000.0)
+                        .sum::<f64>();
+                    ((origin as f64 + milliseconds - position as f64)
+                        .floor()
+                        .max(0.0)
+                        .min(u64::MAX as f64)) as u64
+                });
+                (lead, fresh)
+            }
+            ReadBankRule::Rolling => {
+                // Produced media, measured from the range's media origin as
+                // a rolling session's is from its own.
+                let produced_end_ms = (!files.segments().is_empty())
+                    .then(|| {
+                        files
+                            .segments()
+                            .iter()
+                            .map(|segment| segment.seconds * 1000.0)
+                            .sum::<f64>()
+                            .floor()
+                            .clamp(0.0, i64::MAX as f64) as i64
+                    })
+                    .filter(|_| files.media_origin_ms().is_some());
+                let observation = crate::transcode::rolling_source_observation(
+                    bank.snapshot.as_ref(),
+                    bank.snapshot.as_ref().map(|_| age),
+                    bank.startup_protected,
+                    files.media_origin_ms().unwrap_or(0),
+                    produced_end_ms,
+                    bank.held,
+                );
+                bank.low_ms = observation.low_ms;
+                bank.high_ms = observation.high_ms;
+                (observation.lead_ms, observation.fresh)
+            }
+        };
+        let complete = files.complete();
+        drop(files);
         if bank.low_ms == 0 || bank.high_ms <= bank.low_ms {
             return Err("copy_source_watermarks_invalid".into());
         }
-        let age = bank.observed_at.elapsed();
-        let position = bank
-            .snapshot
-            .as_ref()
-            .map(|demand| crate::playback_control::rolling_estimated_position_ms(demand, age))
-            .unwrap_or(bank.anchor_ms)
-            .max(0);
-        let fresh = bank.snapshot.as_ref().is_some_and(|demand| {
-            age <= std::time::Duration::from_secs(5)
-                && demand.render_state == crate::playback_control::RenderState::Rendering
-        });
-        let files = self.files.lock().await;
-        let lead = files.media_origin_ms().map(|origin| {
-            let milliseconds = files
-                .segments()
-                .iter()
-                .map(|segment| segment.seconds * 1000.0)
-                .sum::<f64>();
-            ((origin as f64 + milliseconds - position as f64)
-                .floor()
-                .max(0.0)
-                .min(u64::MAX as f64)) as u64
-        });
-        let complete = files.complete();
-        drop(files);
         if complete {
             return Ok(());
         }
@@ -563,6 +654,10 @@ impl CopyRangeProduction {
         }
         Ok(())
     }
+    pub(super) fn end_on_drop(self: &Arc<Self>) -> RunEnded {
+        RunEnded(Arc::clone(self))
+    }
+
     async fn run(
         self: Arc<Self>,
         mut running: RunningCopyGeneration,
@@ -570,6 +665,7 @@ impl CopyRangeProduction {
         census: Arc<CopyClockCensus>,
         canonical_title_start: u64,
     ) {
+        let _ended = self.end_on_drop();
         let (incarnation, range_id) = self.files.lock().await.log_identity();
         let mut meter = ProductionMeter::new(incarnation, range_id, tokio::time::Instant::now());
         // The advertised target duration: a wait longer than one segment's
@@ -578,7 +674,8 @@ impl CopyRangeProduction {
             plurx_core::transcode::ROLLING_PRESENTATION_TARGET_SECS,
         ));
         let peak_held = mux.peak_held();
-        let observed=async{
+        use futures_util::FutureExt;
+        let observed = std::panic::AssertUnwindSafe(async {
             loop {
                 let pipes=running.pipes.as_mut().ok_or("copy_output_readers_missing")?;
                 let waiting=tokio::time::Instant::now();
@@ -619,7 +716,10 @@ impl CopyRangeProduction {
             self.stall.complete_now();
             self.changed.notify_waiters();
             Ok::<(),String>(())
-        }.await;
+        })
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err("copy_range_panicked".into()));
         let observed = observed.map_err(|error| {
             let reported = landing_failure(&self.seek_bootstrap, error.clone());
             // A failed range otherwise surfaces only as a later Unavailable
@@ -649,6 +749,28 @@ impl CopyRangeProduction {
         );
         *self.outcome.lock().expect("copy range outcome") = Some(result);
         self.changed.notify_waiters();
+    }
+}
+
+/// Held by the run task. A task that unwinds before it stored an outcome
+/// records an unconfirmed settlement so waiters can stop while the files remain
+/// available for boot cleanup.
+pub(super) struct RunEnded(Arc<CopyRangeProduction>);
+impl Drop for RunEnded {
+    fn drop(&mut self) {
+        let production = &self.0;
+        let mut outcome = production
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if outcome.is_some() {
+            return;
+        }
+        *outcome = Some(Err("copy_range_settlement_unconfirmed".into()));
+        drop(outcome);
+        production.publisher.retire();
+        production.stop.cancel();
+        production.changed.notify_waiters();
     }
 }
 
