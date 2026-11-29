@@ -409,7 +409,10 @@ async fn measure_held<B: crate::source_input::SourceInputByteBudget + 'static>(
         None
     };
     let result = async {
-        if let Some(input) = &input {
+        // Ordinary background index work keeps its read quota. The Source
+        // rehearsal uses the Source census's time and per-sample output
+        // bounds, with a broker for cooperative cancellation.
+        if let Some(input) = input.as_ref().filter(|_| rehearsal.is_none()) {
             input.seal_read_ceiling(128 * 1024 * 1024)?;
         }
         let started = Instant::now();
