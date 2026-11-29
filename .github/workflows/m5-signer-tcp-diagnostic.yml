@@ -1,0 +1,36 @@
+name: M5 signer TCP diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tcp:
+    name: Check one Forgejo TCP connection on the M5 signer
+    runs-on: [self-hosted, macOS, ARM64, mobile-release]
+    timeout-minutes: 2
+    steps:
+      - name: Verify signing host
+        run: |
+          test "$(/bin/hostname)" = pauls.macbook.pro.lan
+          test "$(/usr/bin/id -u)" = 501
+      - name: Check Forgejo TCP reachability
+        run: |
+          /usr/bin/python3 -B - <<'PY'
+          import errno
+          import socket
+
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+              probe.settimeout(2)
+              try:
+                  probe.connect(("192.168.4.7", 3000))
+              except TimeoutError:
+                  print("TCP timeout")
+                  raise SystemExit(1)
+              except OSError as error:
+                  print("TCP failure errno", errno.errorcode.get(error.errno, error.errno))
+                  raise SystemExit(1)
+              print("TCP connected")
+          PY
