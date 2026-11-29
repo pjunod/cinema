@@ -3,7 +3,7 @@
 //! Requests name a small, fixed set of canonical VOD files and carry their
 //! expected identities. This is an operation over already-held authority; it
 //! never resolves the directory through a pathname or manufactures a receipt.
-use super::{openat_owned, std_file_identity, FileIdentity};
+use super::{openat_owned, FileIdentity};
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
@@ -162,7 +162,7 @@ impl SyncIo {
                 .as_ref()
                 .expect("just installed opened sync file");
             let metadata = actual.metadata()?;
-            let actual_identity = std_file_identity(actual)?;
+            let actual_identity = crate::media_io::identity_in_place(actual)?;
             let expected = self.files[index].expected;
             let mount_matches = self.files[index]
                 .expected_mount_id

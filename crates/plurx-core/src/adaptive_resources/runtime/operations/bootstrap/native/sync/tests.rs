@@ -1,6 +1,7 @@
 //! Fixture-only sync custody tests; these are not ordinary-path or journal receipts.
+// Identity assertions below use files opened in local test scratch.
 use super::*;
-use crate::fs_secure::{std_file_identity, sync_files::SyncFile};
+use crate::fs_secure::{local_file_identity, sync_files::SyncFile};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -95,7 +96,7 @@ fn sync_for(name: &str, expected: crate::fs_secure::FileIdentity) -> Sync {
 }
 
 fn identity(path: &Path) -> crate::fs_secure::FileIdentity {
-    std_file_identity(&File::open(path).expect("open fixture file")).expect("file identity")
+    local_file_identity(&File::open(path).expect("open fixture file")).expect("file identity")
 }
 
 #[tokio::test]

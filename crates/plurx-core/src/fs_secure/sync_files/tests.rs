@@ -2,15 +2,16 @@
     clippy::unwrap_used,
     reason = "Original-file fixture assertions deliberately fail the test on the opposite result; production is checked separately."
 )]
+// Identity assertions below use files opened in local test scratch.
 use super::{SyncFile, SyncIo, SyncRequest};
-use crate::fs_secure::std_file_identity;
+use crate::fs_secure::local_file_identity;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 
 fn request_for(directory: &std::path::Path, name: &str) -> SyncRequest {
     let file = File::open(directory.join(name)).unwrap();
-    let identity = std_file_identity(&file).unwrap();
+    let identity = local_file_identity(&file).unwrap();
     SyncRequest::new(
         uuid::Uuid::new_v4(),
         vec![SyncFile::new(name, identity, None).unwrap()],
@@ -49,7 +50,7 @@ fn mismatched_open_file_is_retained_and_cannot_be_replayed() {
     let other = File::open(directory.join("seg00001.m4s")).unwrap();
     let request = SyncRequest::new(
         uuid::Uuid::new_v4(),
-        vec![SyncFile::new("init.mp4", std_file_identity(&other).unwrap(), None).unwrap()],
+        vec![SyncFile::new("init.mp4", local_file_identity(&other).unwrap(), None).unwrap()],
     )
     .unwrap();
     let mut io = SyncIo::from_held_directory(request, File::open(directory).unwrap());

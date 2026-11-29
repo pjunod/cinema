@@ -76,7 +76,7 @@ impl ProjectedObject {
     fn write(directory: &std::path::Path, bytes: &[u8]) -> Result<Self, VodError> {
         use std::io::Write;
         #[cfg(target_os = "linux")]
-        let mut file = tempfile::tempfile_in(directory).map_err(projection_io)?;
+        let mut file = open_projection_scratch(directory)?;
         #[cfg(not(target_os = "linux"))]
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(projection_io)?;
         file.write_all(bytes).map_err(projection_io)?;
@@ -118,6 +118,14 @@ impl ProjectedObject {
             projection_scratch: Some(scratch),
         })
     }
+}
+
+fn open_projection_scratch(directory: &Path) -> Result<std::fs::File, VodError> {
+    // A finite producer uses a separate custody root, so the regular VOD
+    // scratch directory may not exist on the first projected request.
+    #[cfg(target_os = "linux")]
+    std::fs::create_dir_all(directory).map_err(projection_io)?;
+    tempfile::tempfile_in(directory).map_err(projection_io)
 }
 
 fn projection_io(error: std::io::Error) -> VodError {
@@ -786,14 +794,29 @@ impl VodServe {
                 }
                 let init_mib = (init.bytes.len() as u64).div_ceil(MIB) as u32;
                 let scratch = reserve_projection_scratch(init_mib).ok_or_else(projection_busy)?;
-                let directory = self.encoded_projection_root(&found.rendition);
-                let file = tempfile::tempfile_in(directory).map_err(projection_io)?;
-                let mut file = tokio::fs::File::from_std(file);
-                use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-                file.write_all(&init.bytes).await.map_err(projection_io)?;
-                file.rewind().await.map_err(projection_io)?;
+                let directory = self.encoded_projection_root(&found.rendition).to_owned();
+                let projector = Arc::clone(&projection.projector);
+                let video = request.role == "video";
+                let custody = custody.cloned();
+                let (file, scratch) = tokio::task::spawn_blocking(move || {
+                    use std::io::{Seek, Write};
+
+                    // The file job can outlive the HTTP deadline.
+                    let _custody = custody;
+                    let init = if video {
+                        projector.video_init()
+                    } else {
+                        projector.audio_init()
+                    };
+                    let mut file = open_projection_scratch(&directory)?;
+                    file.write_all(&init.bytes).map_err(projection_io)?;
+                    file.rewind().map_err(projection_io)?;
+                    Ok::<_, VodError>((file, scratch))
+                })
+                .await
+                .map_err(|error| invalid(error.to_string()))??;
                 return Ok(Some(SegmentReady {
-                    file: file.into(),
+                    file: tokio::fs::File::from_std(file).into(),
                     len: init.bytes.len() as u64,
                     etag: init_id.to_owned(),
                     observed_media_duration_ms: None,

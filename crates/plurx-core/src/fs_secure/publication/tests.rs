@@ -3,6 +3,8 @@
     reason = "Original-file fixture assertions deliberately fail the test on the opposite result; production is checked separately."
 )]
 use super::*;
+// Identity assertions below use files opened in local test scratch.
+use crate::fs_secure::local_file_identity;
 use std::io::Write;
 
 #[test]
@@ -154,7 +156,7 @@ fn failed_publication_attempt_cannot_write_again() {
     );
     let file = native.file.as_ref().unwrap();
     let before = file.metadata().unwrap();
-    let identity_before = std_file_identity(file).unwrap();
+    let identity_before = local_file_identity(file).unwrap();
 
     assert!(native.publish_acquired().is_err());
     assert!(native.payload_capacity() > 0);
@@ -162,7 +164,9 @@ fn failed_publication_attempt_cannot_write_again() {
     let file = native.file.as_ref().unwrap();
     let after = file.metadata().unwrap();
     assert_eq!(after.len(), before.len());
-    assert!(std_file_identity(file).unwrap().same_inode(identity_before));
+    assert!(local_file_identity(file)
+        .unwrap()
+        .same_inode(identity_before));
 }
 
 #[test]

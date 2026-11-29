@@ -2103,18 +2103,11 @@ impl VodServe {
         // pipeline estimate. Adopt its SAME larger original entitlement, never
         // silently substitute a smaller old credit or charge another permit.
         // Keep the existing pool/family/native-shape validation authoritative.
-        if estimates.len() > 3 || estimates.len() != views.len() || media.len() != views.len() {
+        if estimates.len() != views.len() || media.len() != views.len() {
             return None;
         }
-        let mut actual = [crate::admission::TranscodeResourceEstimate {
-            hardware_slot: false,
-            cpu_threads: 0,
-            decoder_threads: None,
-        }; 3];
-        for (index, ((estimate, existing), rendition)) in
-            estimates.iter().zip(&views).zip(media).enumerate()
-        {
-            actual[index] = *estimate;
+        let mut actual = estimates.to_vec();
+        for ((estimate, existing), rendition) in actual.iter_mut().zip(&views).zip(media) {
             if rendition.dir.is_finite() {
                 if let Some(existing) = existing {
                     let held = existing
@@ -2125,14 +2118,14 @@ impl VodServe {
                     {
                         return None;
                     }
-                    actual[index].cpu_threads = held;
+                    estimate.cpu_threads = held;
                 }
             }
         }
         let (family, admitted) = admissions.try_admit_family(
             hardware_limit,
             software_budget,
-            &actual[..estimates.len()],
+            &actual,
             &views,
             priority,
         )?;
@@ -2787,15 +2780,19 @@ impl VodServe {
             Vec::new()
         };
 
-        let _split_cache_pins = if current_split && split {
+        let _split_cache_pins = if let Some(deadline) = split_deadline {
             let pins = std::iter::once(&rendition)
                 .chain(&split_renditions)
                 .map(|child| crate::playback_cache::pin(child.dir.path()))
                 .collect::<io::Result<Vec<_>>>()
                 .map_err(|error| refuse_split(&format!("pinning private split group: {error}")))?;
-            let verify =
-                self.prepare_split_copy_group(&rendition, &split_renditions, req.audio_index);
-            before_split_deadline(split_deadline, verify)
+            let verify = self.prepare_split_copy_group(
+                &rendition,
+                &split_renditions,
+                req.audio_index,
+                deadline,
+            );
+            before_split_deadline(Some(deadline), verify)
                 .await
                 .map_err(|error| refuse_split(&error))?;
             pins

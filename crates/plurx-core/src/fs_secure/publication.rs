@@ -1,6 +1,6 @@
 //! Concrete Unix publication I/O over a held directory descriptor.
 //! Callers still owe prearmed journal and ledger binding.
-use super::{open_directory_nofollow_blocking, std_file_identity, FileIdentity};
+use super::{open_directory_nofollow_blocking, FileIdentity};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -390,7 +390,8 @@ impl PublicationIo {
             changed_seconds: metadata.ctime(),
             changed_nanoseconds: metadata.ctime_nsec(),
         };
-        let parent = std_file_identity(self.directory.as_ref().expect("held parent"))?;
+        let parent =
+            crate::media_io::identity_in_place(self.directory.as_ref().expect("held parent"))?;
         if !metadata.is_file() || metadata.nlink() != 1 || identity.device != parent.device {
             return Err(io::Error::other(
                 "publication object is not an exclusive regular child",

@@ -312,7 +312,7 @@ impl SelectedStore {
             ));
         }
         self.resource_custody_startup_consumed = true;
-        let held = crate::fs_secure::std_file_identity(&self._daemon_lock).map_err(|_| {
+        let held = crate::media_io::identity_in_place(&self._daemon_lock).map_err(|_| {
             StoreError::Migration("resource custody lock identity unavailable".into())
         })?;
         let expected = crate::fs_secure::regular_file_identity_nofollow_blocking(

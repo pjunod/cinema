@@ -1,3 +1,4 @@
+// Identity assertions below use files opened in local test scratch.
 use super::super::{open_source_playback_fence, PlaybackOpenAfterOpen, PLAYBACK_OPEN_AFTER_OPEN};
 use crate::{
     serving_fence::{OwnedWorkInventory, OwnedWorkUnknown, ServingFence},
@@ -85,7 +86,7 @@ async fn actual_open_timeout_retains_original_work_and_unknown_after_worker_exit
     let path = directory.path().join("actual-source.mkv");
     std::fs::write(&path, b"real source bytes").expect("fixture source");
     let file = super::sampled_file(path);
-    let expected = plurx_core::fs_secure::std_file_identity(
+    let expected = plurx_core::fs_secure::local_file_identity(
         &std::fs::File::open(&file.path).expect("fixture comparison File"),
     )
     .expect("actual source identity");
@@ -99,7 +100,8 @@ async fn actual_open_timeout_retains_original_work_and_unknown_after_worker_exit
     let hook: PlaybackOpenAfterOpen = Arc::new(move |held| {
         // The actual no-follow native open has already happened in this same
         // original job. No metadata/path observation is used as close proof.
-        let identity = plurx_core::fs_secure::std_file_identity(held).expect("original held File");
+        let identity =
+            plurx_core::fs_secure::local_file_identity(held).expect("original held File");
         let _ = opened_tx
             .lock()
             .expect("open witness")
@@ -119,7 +121,7 @@ async fn actual_open_timeout_retains_original_work_and_unknown_after_worker_exit
             "fixture must release same original worker"
         );
         assert_eq!(
-            plurx_core::fs_secure::std_file_identity(held).expect("same still-owned File"),
+            plurx_core::fs_secure::local_file_identity(held).expect("same still-owned File"),
             identity
         );
         let _ = returned_tx
@@ -230,8 +232,8 @@ async fn known_actual_open_disarms_only_own_observation_and_never_clears_prior_u
     .await
     .expect("same original admitted work can observe known result");
     assert_eq!(
-        plurx_core::fs_secure::std_file_identity(&source.handle).expect("held identity"),
-        plurx_core::fs_secure::std_file_identity(&again.handle)
+        plurx_core::fs_secure::local_file_identity(&source.handle).expect("held identity"),
+        plurx_core::fs_secure::local_file_identity(&again.handle)
             .expect("new known actual File identity")
     );
     assert_eq!(assert_same_unknown(&serving).await.admissions_in_flight, 1);

@@ -1,5 +1,6 @@
 //! Actual legacy open/fstat/result custody. These bodies are authored only;
 //! original-keeper disposal never grants native closure or clears Unknown.
+// Identity assertions below use files opened in local test scratch.
 use super::super::{
     open_source_fence, LegacyOpenAfterMetadata, PlaybackOpenAfterOpen, LEGACY_OPEN_AFTER_METADATA,
     PLAYBACK_OPEN_AFTER_OPEN,
@@ -90,7 +91,7 @@ async fn lost_legacy_waiter(after_metadata: bool) {
     std::fs::write(&path, b"actual legacy source bytes").expect("real source");
     let file = super::sampled_file(path);
     let expected_size = file.size as u64;
-    let expected = plurx_core::fs_secure::std_file_identity(
+    let expected = plurx_core::fs_secure::local_file_identity(
         &std::fs::File::open(&file.path).expect("comparison File"),
     )
     .expect("actual source identity");
@@ -103,7 +104,7 @@ async fn lost_legacy_waiter(after_metadata: bool) {
     let returned_tx = Mutex::new(Some(returned_tx));
     let observe: PlaybackOpenAfterOpen = Arc::new(move |held| {
         let identity =
-            plurx_core::fs_secure::std_file_identity(held).expect("actual same held File");
+            plurx_core::fs_secure::local_file_identity(held).expect("actual same held File");
         entered_tx
             .lock()
             .expect("native witness")
@@ -124,7 +125,7 @@ async fn lost_legacy_waiter(after_metadata: bool) {
             "fixture must release same original worker"
         );
         assert_eq!(
-            plurx_core::fs_secure::std_file_identity(held).expect("same still-owned File"),
+            plurx_core::fs_secure::local_file_identity(held).expect("same still-owned File"),
             identity
         );
         let _ = returned_tx
@@ -311,8 +312,8 @@ async fn unix_legacy_reopen_still_follows_links_and_conditionally_checks_scanner
         .await
         .expect("same legacy source can reopen");
     assert_eq!(
-        plurx_core::fs_secure::std_file_identity(&held.handle).expect("original identity"),
-        plurx_core::fs_secure::std_file_identity(&reopened.handle)
+        plurx_core::fs_secure::local_file_identity(&held.handle).expect("original identity"),
+        plurx_core::fs_secure::local_file_identity(&reopened.handle)
             .expect("actual reopened identity")
     );
     assert_eq!(

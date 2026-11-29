@@ -61,13 +61,14 @@ impl VodServe {
         video: &Arc<Rendition>,
         audio: &[Arc<Rendition>],
         requested_audio: Option<i64>,
+        deadline: Instant,
     ) -> Result<(), String> {
         let mut verified = Vec::with_capacity(audio.len() + 1);
         let meter = Arc::new(crate::meter::Meter::for_method("remux"));
         for child in std::iter::once(video).chain(audio) {
             super::init::prepare_init_head(&self.shared, child).await?;
             let metadata = self
-                .read_split_child(child, Duration::ZERO, Arc::clone(&meter))
+                .read_split_child(child, Duration::ZERO, deadline, Arc::clone(&meter))
                 .await
                 .map_err(|error| format!("{error:?}"))?
                 .ok_or("split child init has no verified identity")?;
@@ -181,21 +182,25 @@ impl VodServe {
         {
             return Ok(None);
         }
+        let now = Instant::now();
         let budget = found
             .block_budget
-            .min(deadline.saturating_duration_since(Instant::now()));
-        self.read_split_child(rendition, budget, found.delivery)
+            .min(deadline.saturating_duration_since(now));
+        let read_deadline = deadline.min(now + budget);
+        self.read_split_child(rendition, budget, read_deadline, found.delivery)
             .await
     }
 
-    pub(super) async fn read_split_child(
+    async fn read_split_child(
         &self,
         rendition: &Arc<Rendition>,
-        budget: Duration,
+        readiness_budget: Duration,
+        deadline: Instant,
         delivery: Arc<crate::meter::Meter>,
     ) -> Result<Option<SplitChild>, VodError> {
-        let deadline = Instant::now() + budget;
-        let mut ready = self.serve_init(rendition, budget, delivery).await?;
+        let mut ready = self
+            .serve_init(rendition, readiness_budget, delivery)
+            .await?;
         let expected = rendition
             .identity
             .lock()

@@ -4,7 +4,8 @@
 )]
 //! Authored native regressions. Execution remains after whole-candidate review.
 use super::*;
-use plurx_core::fs_secure::{open_directory_nofollow_blocking, std_file_identity};
+// Identity assertions below use files opened in local test scratch.
+use plurx_core::fs_secure::{local_file_identity, open_directory_nofollow_blocking};
 use std::io;
 use std::os::fd::AsRawFd;
 
@@ -62,7 +63,7 @@ fn held_publication_conflict_retains_parent_and_file_without_false_transfer() {
         .path()
         .join(native.temporary_name().to_string_lossy().as_ref());
     let retained = std::fs::File::open(temporary).unwrap();
-    assert!(std_file_identity(&retained).unwrap().same_inode(observed));
+    assert!(local_file_identity(&retained).unwrap().same_inode(observed));
     assert!(native.has_unresolved_object());
     assert_eq!(
         std::fs::read(root.path().join(INIT_NAME)).unwrap(),

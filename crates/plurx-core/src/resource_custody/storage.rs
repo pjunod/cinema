@@ -100,9 +100,10 @@ fn secure_file(path: &Path, create: bool) -> Result<File, CustodyError> {
 
 #[cfg(unix)]
 fn same_file(path: &Path, retained: &File) -> Result<(), CustodyError> {
+    // Both handles are from the verified local custody directory.
     let current = secure_file(path, false)?;
-    if !crate::fs_secure::std_file_identity(&current)?
-        .same_inode(crate::fs_secure::std_file_identity(retained)?)
+    if !crate::fs_secure::local_file_identity(&current)?
+        .same_inode(crate::fs_secure::local_file_identity(retained)?)
     {
         return Err(CustodyError::new(
             ErrorKind::IdentityMismatch,
@@ -453,8 +454,11 @@ impl Storage {
                     ));
                 }
             }
+            // The custody root passed local filesystem validation at open.
             if !crate::fs_secure::directory_identity_nofollow_blocking(&self.guard.path)?
-                .same_inode(crate::fs_secure::std_file_identity(&self.guard.directory)?)
+                .same_inode(crate::fs_secure::local_file_identity(
+                    &self.guard.directory,
+                )?)
             {
                 return Err(codec::invalid());
             }
