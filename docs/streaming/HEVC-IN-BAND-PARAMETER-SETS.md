@@ -65,7 +65,9 @@ swept. A run in which any sample failed or overran can record a disagreement
 it saw but never agreement; otherwise it records nothing and the copy keeps
 the historical behaviour. The record is not a source fact, so the held-source
 probe comparison ignores it, and so does the shared-library file revision
-(`FILE_REVISION_PROJECTION_SQL` projects the probe without it).
+(`FILE_REVISION_PROJECTION_SQL` projects only the probe's `chapters`, the
+one part of it a receiver reads, so no measurement grafted into the probe
+re-keys a shared file).
 
 **Shared (Source) starts.** A receiver's copy of a shared title is cut on the
 Source, which must not move the file revision the grant was witnessed against
