@@ -1794,12 +1794,17 @@ mod tests {
             // lease table and restores the v1 owners and replaced dependents.
             "CREATE TABLE source_leases",
             "UPDATE source_lease_schema SET version=3",
-            // v142/v143 are reversed before the shared source-lease rewind.
+            // v142–v144: the shared title rewind removes the three empty M7
+            // tables and the two outcome triggers before rewinding source leases.
+            "CREATE TABLE dv_m7_candidate_attempts_v1",
+            "CREATE TABLE dv_m7_title_outcomes_v1",
+            "CREATE TABLE dv_m7_rate_supersessions_v1",
+            // v145/v146 are reversed before the shared source-lease rewind.
             "DROP VIEW dispatch_turn_translation_viewer",
             "DROP TRIGGER subtitle_translation_capture_continuity",
-            // v144 restores the predecessor mutation trigger and drops only empty tables.
+            // v147 restores the predecessor mutation trigger and drops only empty tables.
             "CREATE TABLE subtitle_translation_finish_demands(",
-            // v145 replaces two lease definitions removed by the lease rewind.
+            // v148 replaces two lease definitions removed by the lease rewind.
             "DROP TRIGGER IF EXISTS source_lease_resume_admission;",
         ];
 

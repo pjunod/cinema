@@ -751,6 +751,11 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "request_dv_fel_head",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
+    // store_contract/dv_refit_jobs.rs: versioned M7 reopen, its record and
+    // the administrator's re-evaluation.
+    "reopen_stale_dv_m7_titles",
+    "dv_m7_title_outcome",
+    "clear_dv_m7_title_outcomes",
     "dv_title_readiness",
     "dv_title_demands",
     "dv_title_demands_through",
@@ -758,6 +763,14 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "bind_dv_title_demand",
     "carry_forward_dv_title_verdicts",
     "publish_dv_title_job",
+    "record_dv_m7_receipt",
+    "record_dv_m7_title_facts",
+    "anchor_dv_m7_candidate",
+    "legacy_m7_rate_stop",
+    "supersede_m7_rate_stop",
+    "dv_m7_candidate_slots",
+    "reserve_dv_m7_candidate_slot",
+    "dv_m7_receipt",
     "publish_dv_title_from_analysis",
     "probe_can_preempt_title",
     // F+ curve fits: demand, the one-write fenced publication, the current
@@ -14352,6 +14365,18 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         "SELECT (SELECT count(*) FROM dv_title_jobs_demand) + (SELECT count(*) FROM background_jobs WHERE kind='dv_title_scan') + (SELECT count(*) FROM background_job_commands WHERE operation IN ('bind_dv_title','publish_dv_title')) + (SELECT count(*) FROM files WHERE json_valid(probe_json) AND (json_type(probe_json,'$.plurx_dv_title_v1') IS NOT NULL OR json_type(probe_json,'$.plurx_dv_fel_requests_v3') IS NOT NULL)) AS value", hiqlite::params!(),
     ).await.expect("complete title fixture data inventory");
     assert_eq!(title_data.len(), 1);
+    // Retiring the title demand would drop the M7 retirement trigger while
+    // leaving its table and publication trigger behind. Rewind them together.
+    use queue_fixture::source_extensions_fixture::{
+        validated_empty_m7_rewind, M7_FIXTURE_COUNT_SQL, M7_FIXTURE_SHAPE_SQL,
+    };
+    let m7_shape = extension_shape(client, M7_FIXTURE_SHAPE_SQL).await;
+    let m7_counts: Vec<I64Value> = client
+        .query_consistent_map(M7_FIXTURE_COUNT_SQL, hiqlite::params!())
+        .await
+        .expect("M7 fixture data inventory");
+    assert_eq!(m7_counts.len(), 1);
+    let m7_drops = validated_empty_m7_rewind(&m7_shape, m7_counts[0].value);
     let title_drops = queue_fixture::validated_empty_title_rewind(
         &title_shape,
         3,
@@ -14461,6 +14486,7 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         .chain(source_drops)
         .chain(tail_drops)
         .chain(handoff_drops)
+        .chain(m7_drops.into_iter().map(str::to_owned))
         .chain(title_drops)
         .chain(annotations_drops)
         .chain(translation_drops)
@@ -22840,10 +22866,11 @@ fn contract_inventory_matches_every_store_method() {
     // place. Named in BACKGROUND_JOB_METHODS and exercised on both backends by
     // dv_title_jobs::title_verdicts_carry_forward_only_where_the_successor_reproduces_them.
     // No new trait or supertrait of `Store`.
-    // 637 -> 643: AI subtitle admission, exact intent and viewer checks,
+    // 637 -> 648: M7 outcomes, receipts, candidate attempts and supersession.
+    // 648 -> 654: AI subtitle admission, exact intent and viewer checks,
     // source-revision deletion and schedule exclusion, and fenced retirement
     // of whole-file work. Named in BACKGROUND_JOB_METHODS.
-    assert_eq!(declared.len(), 643, "review the Store method count");
+    assert_eq!(declared.len(), 654, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

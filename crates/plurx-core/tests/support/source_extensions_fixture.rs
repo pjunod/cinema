@@ -155,7 +155,7 @@ pub(crate) fn source_tail_matches_authority(
         let witness = published_source_tail_witness(true, true);
         witness
             .execute_batch(include_str!("../../src/store/background_job_turns_v3.sql"))
-            .expect("published v142 dispatch authority");
+            .expect("published v145 dispatch authority");
         source_tail_objects(&witness)
             .into_iter()
             .find(|(_, name, _)| name == "dispatch_turn_translation_viewer")
@@ -996,22 +996,62 @@ pub(crate) fn source_lease_rewind_objects(
         .expect("complete source lease rewind inventory")
 }
 
+pub(crate) const M7_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND (name GLOB 'dv_m7_*' OR tbl_name GLOB 'dv_m7_*') ORDER BY name";
+pub(crate) const M7_FIXTURE_COUNT_SQL: &str =
+    "SELECT (SELECT count(*) FROM dv_m7_candidate_attempts_v1)
+    + (SELECT count(*) FROM dv_m7_title_outcomes_v1)
+    + (SELECT count(*) FROM dv_m7_rate_supersessions_v1) AS value";
+
+fn m7_fixture_shape(connection: &rusqlite::Connection) -> Vec<(String, String)> {
+    connection
+        .prepare(M7_FIXTURE_SHAPE_SQL)
+        .expect("fixture M7 objects")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("fixture M7 rows")
+        .collect::<Result<_, _>>()
+        .expect("complete fixture M7 catalog")
+}
+
+struct CurrentRewindShapes {
+    leases: Vec<(String, String, String)>,
+    m7: Vec<(String, String)>,
+}
+
+fn current_rewind_shapes() -> &'static CurrentRewindShapes {
+    static EXPECTED: std::sync::OnceLock<CurrentRewindShapes> = std::sync::OnceLock::new();
+    EXPECTED.get_or_init(|| {
+        let directory = tempfile::tempdir().expect("current rewind witness");
+        let path = directory.path().join("current.db");
+        drop(plurx_core::store::SqliteStore::open(&path).expect("canonical current SQLite store"));
+        let witness = rusqlite::Connection::open(&path).expect("current rewind catalogue");
+        CurrentRewindShapes {
+            leases: source_lease_rewind_objects(&witness),
+            m7: m7_fixture_shape(&witness),
+        }
+    })
+}
+
 pub(crate) fn current_source_lease_rewind_shape() -> &'static [(String, String, String)] {
-    static EXPECTED: std::sync::OnceLock<Vec<(String, String, String)>> =
-        std::sync::OnceLock::new();
-    EXPECTED
-        .get_or_init(|| {
-            let directory = tempfile::tempdir().expect("current lease rewind witness");
-            let path = directory.path().join("current.db");
-            drop(
-                plurx_core::store::SqliteStore::open(&path)
-                    .expect("canonical current SQLite store"),
-            );
-            let witness =
-                rusqlite::Connection::open(&path).expect("current lease rewind catalogue");
-            source_lease_rewind_objects(&witness)
-        })
-        .as_slice()
+    &current_rewind_shapes().leases
+}
+
+pub(crate) fn validated_empty_m7_rewind(
+    shape: &[(String, String)],
+    records: i64,
+) -> [&'static str; 5] {
+    assert_eq!(
+        shape,
+        current_rewind_shapes().m7,
+        "exact M7 catalog required"
+    );
+    assert_eq!(records, 0, "historical fixture must not discard M7 records");
+    [
+        "DROP TRIGGER dv_m7_title_outcomes_v1_publish;",
+        "DROP TRIGGER dv_m7_title_outcomes_v1_retire;",
+        "DROP TABLE dv_m7_rate_supersessions_v1;",
+        "DROP TABLE dv_m7_title_outcomes_v1;",
+        "DROP TABLE dv_m7_candidate_attempts_v1;",
+    ]
 }
 
 fn verify_current_source_lease_rewind_shape(connection: &rusqlite::Connection) {
@@ -1032,6 +1072,29 @@ fn verify_current_source_lease_rewind_shape(connection: &rusqlite::Connection) {
         (1, 1),
         "current lease rewind requires its singular contracted marker"
     );
+}
+
+/// Rewind the M7 tail on an owned, empty historical fixture.
+fn rewind_empty_m7_to_v141(connection: &rusqlite::Connection) {
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("fixture M7 ordinal");
+    if version != 144 {
+        return;
+    }
+    let shape = m7_fixture_shape(connection);
+    let records = connection
+        .query_row(M7_FIXTURE_COUNT_SQL, [], |row| row.get(0))
+        .expect("count fixture M7 records");
+    let drops = validated_empty_m7_rewind(&shape, records);
+    within_fixture_savepoint(connection, || {
+        connection
+            .execute_batch(&drops.join("\n"))
+            .expect("empty M7 fixture rewind");
+        connection
+            .pragma_update(None, "user_version", 141)
+            .expect("rewind M7 ordinal");
+    });
 }
 
 /// Rewind an owned, empty v140/v141 source-lease tail to pre-lease v139:
@@ -1183,7 +1246,7 @@ pub(crate) const CLAIM_EFFECTS_V1: [&str; 2] = [
     include_str!("../fixtures/background-job-claim-effects-v1.sql"),
 ];
 
-/// Rewind an owned, empty v127–v141 coordination tail to published v126;
+/// Rewind an owned, empty v127–v148 coordination tail to published v126;
 /// a fixture already at or below v126 is left alone. The caller owns
 /// atomicity (see [`within_fixture_savepoint`]).
 pub(crate) fn rewind_empty_coordination_tail_to_v126(connection: &rusqlite::Connection) {
@@ -1295,11 +1358,11 @@ fn translation_shape(connection: &rusqlite::Connection) -> Vec<(String, String)>
 
 /// Restore the published predecessor trigger only when the exact finish
 /// extension has no demands, stored tracks, or schedule exclusions.
-fn rewind_empty_translation_finish_to_v143(conn: &rusqlite::Connection) {
+fn rewind_empty_translation_finish_to_v146(conn: &rusqlite::Connection) {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .expect("AI finish ordinal");
-    if !matches!(version, 144 | 145) {
+    if !matches!(version, 147 | 148) {
         return;
     }
     assert_eq!(
@@ -1328,23 +1391,23 @@ fn rewind_empty_translation_finish_to_v143(conn: &rusqlite::Connection) {
          DROP TABLE subtitle_translation_stored_tracks;
          DROP TABLE subtitle_translation_schedule_exclusions;
          {former_trigger};
-         PRAGMA user_version=143;
+         PRAGMA user_version=146;
          RELEASE rewind_ai_finish;"
     ))
     .expect("published AI finish rewind");
 }
 
 /// Restore the continuity trigger and dispatch view from before AI authority.
-fn rewind_ai_authority_to_v141(conn: &rusqlite::Connection) {
-    rewind_empty_translation_finish_to_v143(conn);
+fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
+    rewind_empty_translation_finish_to_v146(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("AI authority ordinal");
-    if version <= 141 {
+    if version <= 144 {
         return;
     }
     assert!(
-        version <= 143,
+        version <= 146,
         "only the published AI authority tail can rewind"
     );
     let chunk = |source: &str, needle: &str| {
@@ -1356,7 +1419,7 @@ fn rewind_ai_authority_to_v141(conn: &rusqlite::Connection) {
             .to_owned()
     };
     let mut plan = vec!["SAVEPOINT rewind_ai_authority;".to_owned()];
-    if version == 143 {
+    if version == 146 {
         plan.push("DROP TRIGGER subtitle_translation_capture_continuity;".to_owned());
         plan.push(chunk(
             include_str!("../../src/store/subtitle_translation_continuity.sql"),
@@ -1368,7 +1431,7 @@ fn rewind_ai_authority_to_v141(conn: &rusqlite::Connection) {
         include_str!("../../src/store/background_job_turns.sql"),
         "CREATE VIEW dispatch_turn_translation_viewer",
     ));
-    plan.push("PRAGMA user_version=141; RELEASE rewind_ai_authority;".to_owned());
+    plan.push("PRAGMA user_version=144; RELEASE rewind_ai_authority;".to_owned());
     conn.execute_batch(&plan.join("\n"))
         .expect("published AI authority rewind");
 }
@@ -1377,9 +1440,10 @@ fn rewind_ai_authority_to_v141(conn: &rusqlite::Connection) {
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     within_fixture_savepoint(conn, || {
-        // Both rewritten lease objects from v145 are dropped by the lease
-        // rewind, so neither owner shape is exposed at an intermediate marker.
-        rewind_ai_authority_to_v141(conn);
+        // The lease rewind also removes the v148 AI overlay. Keep the
+        // intermediate ordinals inside this transaction.
+        rewind_ai_authority_to_v144(conn);
+        rewind_empty_m7_to_v141(conn);
         rewind_empty_source_leases_to_v139(conn);
     });
     rewind_title_v3_to_v138(conn);

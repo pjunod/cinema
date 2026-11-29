@@ -297,6 +297,9 @@ pub mod classification_schedule;
 mod copy_index_v3_tests;
 pub(crate) mod curation_sql;
 mod custody_retention;
+pub mod dv_m7_attempts;
+pub mod dv_m7_outcomes;
+pub mod dv_m7_receipts;
 pub mod dv_refit_jobs;
 pub mod dv_title_jobs;
 mod dv_title_jobs_schema;
@@ -330,6 +333,10 @@ pub fn validation_expanded_source_lease_fixture(
     let conn = sqlite::SqliteStore::open_migrated_through(source_leases::EXPANDED_VERSION)?;
     fragment_publication::install_sqlite(&conn)?;
     if ai_authority {
+        // Keep the current non-lease triggers in the expanded catalogue oracle.
+        conn.execute_batch(dv_m7_attempts::SQLITE_MIGRATION)?;
+        conn.execute_batch(dv_m7_outcomes::SCHEMA)?;
+        conn.execute_batch(dv_m7_attempts::SQLITE_SUPERSESSION_MIGRATION)?;
         conn.execute_batch(background_job_turns::AI_AUTHORITY_MIGRATION)?;
         conn.execute_batch(subtitle_translation_schema::AUTHORITY_MIGRATION)?;
         conn.execute_batch(subtitle_translation_schema::FINISH_MIGRATION)?;

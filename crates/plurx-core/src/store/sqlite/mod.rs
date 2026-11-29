@@ -1387,13 +1387,19 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v141: source leases contract: the v1 source-owner objects go. A
     // single SQLite process has no older binary to wait for.
     super::source_leases::CONTRACT,
-    // v142: a held translation's viewer follows `subtitles.ai.v1` authority.
+    // v142: a source-keyed frozen M7 protocol and single-use candidate slots.
+    super::dv_m7_attempts::SQLITE_MIGRATION,
+    // v143: each title generation's M7 outcome, its identity and fitted table.
+    super::dv_m7_outcomes::SCHEMA,
+    // v144: preserve the legacy rate-admission outcome and candidate ledger.
+    super::dv_m7_attempts::SQLITE_SUPERSESSION_MIGRATION,
+    // v145: a held translation's viewer follows `subtitles.ai.v1` authority.
     super::background_job_turns::AI_AUTHORITY_MIGRATION,
-    // v143: translation continuity capture follows `subtitles.ai.v1` authority.
+    // v146: translation continuity capture follows `subtitles.ai.v1` authority.
     super::subtitle_translation_schema::AUTHORITY_MIGRATION,
-    // v144: each new AI audio start can finish independently of live viewers.
+    // v147: each new AI audio start can finish independently of live viewers.
     super::subtitle_translation_schema::FINISH_MIGRATION,
-    // v145: source lease arbitration uses the AI subtitle viewer authority.
+    // v148: source lease arbitration uses the AI subtitle viewer authority.
     super::source_leases::AI_AUTHORITY_MIGRATION,
 ];
 
@@ -1925,26 +1931,26 @@ impl SqliteStore {
             if version == 138 {
                 super::analysis_source_scope::verify_predecessor(&tx)?;
             }
-            if version == 142 {
+            if version == 145 {
                 super::background_job_turns::verify_catalog(
                     &tx,
                     super::background_job_turns::LIVE_TITLES,
                 )?;
             }
-            if version == 143 {
+            if version == 146 {
                 super::subtitle_translation_schema::verify_authority_predecessor(&tx)?;
             }
-            if version == 144 {
+            if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
                 super::subtitle_translation_schema::verify_finish_predecessor(&tx)?;
             }
-            if version == 145 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
+            if version == 148 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
                 return Err(StoreError::Migration(
                     "incompatible source lease AI authority predecessor".into(),
                 ));
             }
             tx.execute_batch(sql)
                 .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
-            if version == 144 {
+            if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
                 tx.execute(
                     super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS,
                     [],
@@ -2067,6 +2073,8 @@ impl SqliteStore {
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;
         super::analysis_source_scope::verify_sqlite(conn)?;
+        super::dv_m7_attempts::verify_sqlite(conn)?;
+        super::dv_m7_outcomes::verify_sqlite(conn)?;
 
         // First startup: mint the permanent instance id.
         let existing: Option<String> = conn

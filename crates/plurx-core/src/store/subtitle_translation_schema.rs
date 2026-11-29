@@ -7,6 +7,7 @@ pub(crate) const RETARGET_MIGRATION: &str = include_str!("subtitle_translation_r
 pub(crate) const CONTINUITY_MIGRATION: &str = include_str!("subtitle_translation_continuity.sql");
 /// AI subtitles: continuity capture follows the `subtitles.ai.v1` user rule.
 pub(crate) const AUTHORITY_MIGRATION: &str = include_str!("subtitle_translation_authority.sql");
+pub(crate) const SQLITE_FINISH_SCHEMA: i64 = 147;
 pub(crate) const FINISH_MIGRATION: &str = include_str!("subtitle_translation_finish.sql");
 pub(crate) const SUPERSEDE_LEGACY_JOBS: &str = r#"UPDATE background_jobs
  SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE 'cancelling' END,
@@ -195,7 +196,7 @@ pub(crate) fn continuity_already_applied(conn: &rusqlite::Connection) -> Result<
         )),
     }
 }
-/// The v143 authority upgrade applies only to the exact continuity shape.
+/// The v146 authority upgrade applies only to the exact continuity shape.
 pub(crate) fn verify_authority_predecessor(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     if version(&rows(conn)?)? != Some(2) {
         return Err(StoreError::Migration(
