@@ -1879,6 +1879,15 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             .is_err(),
         "End refuses preparation"
     );
+    // This fixture ends the local session directly. Public Stop also
+    // terminates the durable route before the collector releases its slots.
+    let ended = schedule_store
+        .end_media_session(&parent, "deleted", crate::media_sessions::unix_ms())
+        .await
+        .expect("end the durable family route")
+        .expect("the family route exists");
+    assert_eq!(ended.state, "ended");
+    assert_eq!(ended.incarnation_id, generation);
     drop(master.owner);
     let mut dormant = Vec::with_capacity(owned.len());
     for rendition in owned {
