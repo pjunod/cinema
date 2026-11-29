@@ -140,16 +140,9 @@ async fn sharing_source_a_resumed_copys_captions_play_with_its_picture() {
     let mut fixture =
         real_source_start_fixture_with(SourceFixtureMode::RangeNativeCopy, None).await;
     fixture.keep_fixture_membership_stable().await;
-    // A caption window is extracted under a Source copy permit of its own,
-    // beside the one the running copy holds; the fixture's 4-thread pool fits
-    // one. This test is about where captions are shown, so its node has room
-    // for both.
-    fixture
-        .state
-        .store
-        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "8")
-        .await
-        .expect("a pool with room for the copy and its caption window");
+    // The fixture's 4-thread pool fits exactly one copy, the running one. Its
+    // caption windows ride on that session and need no slot of their own,
+    // so they are served on this node too.
     let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
     recipe["session"]["start"] = json!(1.5);
     fixture.request = serde_json::to_vec(&recipe).expect("resumed recipe");
