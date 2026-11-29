@@ -83,10 +83,13 @@ private final class DecisionCaptureHTTP: URLProtocol {
             stream.close()
         }
         Self.bodies.append(body)
-        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+        let reject = request.url?.host == "retry.peak.test" && Self.bodies.count == 1
+        let response = HTTPURLResponse(url: request.url!, statusCode: reject ? 422 : 200, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(#"{"file_id":1,"method":"direct_play","play_url":"/stream"}"#.utf8))
+        let answer = reject ? #"{"error":"decision refused for test"}"#
+            : #"{"file_id":1,"method":"direct_play","play_url":"/stream"}"#
+        client?.urlProtocol(self, didLoad: Data(answer.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -8592,6 +8595,52 @@ final class AppleClientTests: XCTestCase {
         let result = try await peakDecision(setting: .nits1000, initialCapabilities: captured)
         XCTAssertEqual(result.caps.display.maxNits, 600)
         XCTAssertEqual(result.sent["max_nits"] as? Int, 600)
+    }
+
+    @MainActor
+    func testRetryBeforeFirstDecisionKeepsTheCapabilitiesCapturedAtPlay() async throws {
+        let suite = "tv.plurx.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DecisionCaptureHTTP.self]
+        let transport = URLSession(configuration: configuration)
+        let settings = SettingsStore(defaults: defaults, tokenVault: PeakTestTokenStore(), persistentDomainName: suite)
+        settings.hdrDisplayPeak = .nits1000
+        let model = AppModel(startServices: false, settings: settings, makeAPI: { _ in
+            var api = PlurxAPI(origin: "https://retry.peak.test"); api.testTransport = transport; return api
+        })
+        let controller = PlayerController()
+        DecisionCaptureHTTP.bodies = []
+        defer {
+            controller.stop()
+            model.discovery.stop()
+            defaults.removePersistentDomain(forName: suite)
+            transport.invalidateAndCancel()
+            DecisionCaptureHTTP.bodies = []
+        }
+        controller.start(
+            model: model, itemId: 1, fileId: 1, startMs: 60_000, durationMs: 600_000, title: "Title",
+            initialCapabilities: Caps.snapshot(displayPeak: .nits600)
+        )
+        let firstDeadline = ContinuousClock.now + .seconds(3)
+        while !controller.isPlaybackBlocked, ContinuousClock.now < firstDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(controller.isPlaybackBlocked)
+        XCTAssertNil(controller.decision)
+        controller.retryAfterPlaybackFailure()
+        let retryDeadline = ContinuousClock.now + .seconds(3)
+        while controller.decision == nil, ContinuousClock.now < retryDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(controller.decision)
+        let peaks = try DecisionCaptureHTTP.bodies.map { body in
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let caps = try XCTUnwrap(json["caps"] as? [String: Any])
+            let display = try XCTUnwrap(caps["display"] as? [String: Any])
+            return try XCTUnwrap(display["max_nits"] as? Int)
+        }
+        XCTAssertEqual(peaks, [600, 600])
     }
 
     /// One `playbackDecision` through a stubbed transport; returns the caps it

@@ -657,6 +657,7 @@ final class PlayerController: ObservableObject {
         var selection = PrePlaySelection.none
         var quality = PlaybackQuality.auto
         var explicitHeight: Int?
+        var capabilities: CapabilitySnapshot?
     }
     /// Desired input exists before metadata does. Resolved/displayed selections
     /// below are outputs of this request, never defaults allowed to overwrite it.
@@ -1196,7 +1197,10 @@ final class PlayerController: ObservableObject {
         let generation: Int
         let action: Int
         let positionMs: Int
+        let expiresAt: ContinuousClock.Instant
     }
+    private nonisolated static let startupSurfaceFrameWindow = -100...250
+    private nonisolated static let startupSurfaceClockToleranceMs = 100
     private var startupSurfaceDestination: StartupSurfaceDestination?
     private var startupSurfaceDisplayLink: CADisplayLink?
     /// Declared by AVKit, never inferred: a PiP window is presentation this
@@ -1811,7 +1815,8 @@ final class PlayerController: ObservableObject {
         initialDecisionRequest = InitialDecisionRequest(
             selection: selection,
             quality: explicitHeight.map { Self.initialQuality(height: $0) } ?? model.playbackQuality,
-            explicitHeight: explicitHeight
+            explicitHeight: explicitHeight,
+            capabilities: initialCapabilities
         )
         selectedAudio = selection.audioIndex
         selectedSubtitle = selection.subtitleIndex.flatMap { $0 >= 0 ? $0 : nil }
@@ -1874,7 +1879,7 @@ final class PlayerController: ObservableObject {
         startPlaybackRecoveryMonitor()
         startSurfaceClock()
 
-        restartInitialDecision(lifecycle: lifecycle, initialCapabilities: initialCapabilities)
+        restartInitialDecision(lifecycle: lifecycle)
     }
 
     #if os(iOS)
@@ -3787,7 +3792,7 @@ final class PlayerController: ObservableObject {
         ))
     }
 
-    private func restartInitialDecision(lifecycle: Int, initialCapabilities: CapabilitySnapshot? = nil) {
+    private func restartInitialDecision(lifecycle: Int) {
         guard isCurrentLifecycle(lifecycle), decision == nil else { return }
         loadingTask?.cancel()
         initialDecisionDeadlineTask?.cancel()
@@ -3798,7 +3803,7 @@ final class PlayerController: ObservableObject {
         let start = positionForPlaybackIntent()
         loadingTask = Task {
             await load(startMs: start, lifecycle: lifecycle, generation: generation,
-                       file: file, request: request, initialCapabilities: initialCapabilities)
+                       file: file, request: request)
         }
         initialDecisionDeadlineTask = Task {
             guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
@@ -3976,7 +3981,7 @@ final class PlayerController: ObservableObject {
 
     private func load(
         startMs: Int, lifecycle: Int, generation: Int,
-        file: Int, request: InitialDecisionRequest, initialCapabilities: CapabilitySnapshot?
+        file: Int, request: InitialDecisionRequest
     ) async {
         guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
               initialDecisionGeneration == generation, let model else { return }
@@ -3998,7 +4003,7 @@ final class PlayerController: ObservableObject {
             let playbackDecision = try await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display) {
                 try await Caps.PresentationContext.$target.withValue(target) {
                     try await requestPlaybackDecision(model, try contextForFile(file), request.selection,
-                                                      request.quality, initialCapabilities)
+                                                      request.quality, request.capabilities)
                 }
             }
             let decision = playbackDecision.decision
@@ -4006,6 +4011,7 @@ final class PlayerController: ObservableObject {
                   initialDecisionGeneration == generation else { return }
             initialDecisionDeadlineTask?.cancel()
             initialDecisionDeadlineTask = nil
+            initialDecisionRequest.capabilities = nil
             decisionCaps = playbackDecision.caps
             self.decision = decision
             autoActiveCandidateId = decision.qualityCandidateId
@@ -6747,7 +6753,7 @@ final class PlayerController: ObservableObject {
         retireStartupSurfaceObservation()
         startupSurfaceDestination = StartupSurfaceDestination(
             item: ObjectIdentifier(item), generation: generation, action: viewerActionEpoch,
-            positionMs: positionMs
+            positionMs: positionMs, expiresAt: ContinuousClock.now + .seconds(2)
         )
         let target = StartupSurfaceDisplayTarget()
         target.controller = self
@@ -6766,6 +6772,7 @@ final class PlayerController: ObservableObject {
     /// Unsuccessful display probes leave the presenter's clock untouched.
     private func sampleStartupSurfaceFrame() {
         guard let destination = startupSurfaceDestination,
+              ContinuousClock.now < destination.expiresAt,
               let item = player.currentItem,
               destination.item == ObjectIdentifier(item),
               destination.generation == surface.attached, destination.generation == openGeneration,
@@ -6778,11 +6785,18 @@ final class PlayerController: ObservableObject {
             retireStartupSurfaceObservation()
             return
         }
+        let observedPosition = realPositionMs()
+        let (offset, overflow) = observedPosition.subtractingReportingOverflow(destination.positionMs)
+        guard !overflow,
+              offset <= Self.startupSurfaceFrameWindow.upperBound + Self.startupSurfaceClockToleranceMs
+        else {
+            retireStartupSurfaceObservation()
+            return
+        }
         let evidence = currentLocalVideoEvidence()
         guard player.rate > 0, evidence.frameReady, let seconds = sampleResumeVideoDisplaySeconds()
         else { return }
         let framePositionMs = baseMs + max(0, Int(seconds * 1_000))
-        let observedPosition = realPositionMs()
         guard Self.startupVideoFrameMatches(
             positionMs: framePositionMs, clockMs: observedPosition, destinationMs: destination.positionMs
         ) else { return }
@@ -6793,7 +6807,8 @@ final class PlayerController: ObservableObject {
         let (fromDestination, destinationOverflow) = positionMs.subtractingReportingOverflow(destinationMs)
         let (fromClock, clockOverflow) = positionMs.subtractingReportingOverflow(clockMs)
         return !destinationOverflow && !clockOverflow
-            && (-100...250).contains(fromDestination) && (-100...100).contains(fromClock)
+            && startupSurfaceFrameWindow.contains(fromDestination)
+            && (-startupSurfaceClockToleranceMs...startupSurfaceClockToleranceMs).contains(fromClock)
     }
 
     #if DEBUG
