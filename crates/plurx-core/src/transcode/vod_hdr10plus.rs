@@ -102,10 +102,29 @@ pub fn hdr10plus_span_reads(
     start: f64,
     duration: f64,
 ) -> Hdr10PlusSpanReads {
+    metadata_span_reads(
+        input,
+        codec.metadata_only(),
+        source_clock,
+        stream,
+        start,
+        duration,
+    )
+}
+
+/// [`hdr10plus_span_reads`] keeping whichever units `metadata_only` (a
+/// bitstream filter chain) passes.
+pub fn metadata_span_reads(
+    input: &str,
+    metadata_only: &str,
+    source_clock: VodSourceClock,
+    stream: usize,
+    start: f64,
+    duration: f64,
+) -> Hdr10PlusSpanReads {
     let read_start = (start - HDR10PLUS_SPAN_LEAD_SECONDS).max(0.0);
     let read_duration = duration + (start - read_start) + HDR10PLUS_SPAN_TAIL_SECONDS;
     let map = format!("0:{stream}");
-    let sei_only = codec.metadata_only();
     let input_args = |args: &mut Vec<String>| {
         args.extend(
             [
@@ -133,7 +152,16 @@ pub fn hdr10plus_span_reads(
     input_args(&mut listing);
     listing.extend(
         [
-            "-map", &map, "-map", &map, "-c:v", "copy", "-bsf:v:1", sei_only, "-f", "framecrc",
+            "-map",
+            &map,
+            "-map",
+            &map,
+            "-c:v",
+            "copy",
+            "-bsf:v:1",
+            metadata_only,
+            "-f",
+            "framecrc",
             "pipe:1",
         ]
         .map(str::to_owned),
@@ -142,7 +170,15 @@ pub fn hdr10plus_span_reads(
     input_args(&mut payloads);
     payloads.extend(
         [
-            "-map", &map, "-c:v", "copy", "-bsf:v", sei_only, "-f", "data", "pipe:1",
+            "-map",
+            &map,
+            "-c:v",
+            "copy",
+            "-bsf:v",
+            metadata_only,
+            "-f",
+            "data",
+            "pipe:1",
         ]
         .map(str::to_owned),
     );
@@ -230,6 +266,26 @@ pub fn assemble_hdr10plus_span(
     listing: &Hdr10PlusListing,
     payloads: &[u8],
 ) -> Result<Hdr10PlusTimeline, String> {
+    let mut timeline = Hdr10PlusTimeline::new(listing.time_base);
+    for pts in &listing.pictures {
+        timeline.picture(*pts);
+    }
+    for (pts, unit) in split_span_units(listing, payloads)? {
+        if let Some(payload) = codec.payload(unit)? {
+            timeline
+                .insert(pts, &payload)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(timeline)
+}
+
+/// The payload read's bytes cut into its listed packets, each with its
+/// presentation time, refused when the two reads disagree.
+pub fn split_span_units<'a>(
+    listing: &Hdr10PlusListing,
+    payloads: &'a [u8],
+) -> Result<Vec<(i64, &'a [u8])>, String> {
     let total: usize = listing.sei_packets.iter().map(|(_, size)| size).sum();
     if total != payloads.len() {
         return Err(format!(
@@ -237,21 +293,16 @@ pub fn assemble_hdr10plus_span(
             payloads.len()
         ));
     }
-    let mut timeline = Hdr10PlusTimeline::new(listing.time_base);
-    for pts in &listing.pictures {
-        timeline.picture(*pts);
-    }
     let mut at = 0;
-    for (pts, size) in &listing.sei_packets {
-        let unit = &payloads[at..at + size];
-        at += size;
-        if let Some(payload) = codec.payload(unit)? {
-            timeline
-                .insert(*pts, &payload)
-                .map_err(|error| error.to_string())?;
-        }
-    }
-    Ok(timeline)
+    Ok(listing
+        .sei_packets
+        .iter()
+        .map(|(pts, size)| {
+            let unit = &payloads[at..at + size];
+            at += size;
+            (*pts, unit)
+        })
+        .collect())
 }
 
 /// The payload for the encoded frame presenting at `film_ticks` (grid

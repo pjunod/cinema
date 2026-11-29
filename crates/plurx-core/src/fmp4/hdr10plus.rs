@@ -140,7 +140,7 @@ fn leb128(bytes: &[u8]) -> Result<(u64, usize), Fmp4Error> {
 
 /// NAL units between `00 00 01` start codes, each with the trailing zero
 /// bytes of the next start code (`00 00 00 01`) removed.
-fn annexb_nals(bytes: &[u8]) -> Vec<&[u8]> {
+pub fn annexb_nals(bytes: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 3 <= bytes.len() {

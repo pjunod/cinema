@@ -212,6 +212,111 @@ impl Bits {
     }
 }
 
+/// What one picture's Dolby Vision RPU says about shots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShotMark {
+    /// Level 1 (min, max, avg PQ, 12-bit), which a grade writes per shot.
+    pub level1: Option<(u16, u16, u16)>,
+    /// The RPU's `scene_refresh_flag`.
+    pub refresh: bool,
+}
+
+/// The shot facts of one RPU NAL unit (type 62, with its two-byte header),
+/// or `None` for one that does not parse or carries no display metadata.
+pub fn rpu_shot_mark(nal: &[u8]) -> Option<ShotMark> {
+    use dolby_vision::rpu::extension_metadata::blocks::ExtMetadataBlock;
+    use dolby_vision::rpu::extension_metadata::{DmData, WithExtMetadataBlocks};
+    let rpu = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(nal).ok()?;
+    let dm = rpu.vdr_dm_data.as_ref()?;
+    let level1 = [dm.cmv40_metadata.as_ref(), dm.cmv29_metadata.as_ref()]
+        .into_iter()
+        .flatten()
+        .flat_map(|data| match data {
+            DmData::V29(meta) => meta.blocks_ref().iter(),
+            DmData::V40(meta) => meta.blocks_ref().iter(),
+        })
+        .find_map(|block| match block {
+            ExtMetadataBlock::Level1(level1) => Some((level1.min_pq, level1.max_pq, level1.avg_pq)),
+            _ => None,
+        });
+    Some(ShotMark {
+        level1,
+        refresh: dm.scene_refresh_flag != 0,
+    })
+}
+
+/// Fewest pictures one shot's metadata covers, as the Dolby Vision refit
+/// pools its scenes (`crate::transcode::dv_refit::MIN_SCENE_FRAMES`): shorter
+/// runs make a display re-map every few frames, which reads as flicker.
+pub const MIN_SHOT_PICTURES: usize = crate::transcode::dv_refit::MIN_SCENE_FRAMES as usize;
+
+/// Where shots begin, as indices into pictures in presentation order.
+///
+/// Cuts come from the RPUs' `scene_refresh_flag`. Some encodes set it on
+/// nearly every picture, so when the flagged runs are shorter than
+/// [`MIN_SHOT_PICTURES`] at the median, the flag is not marking cuts (the
+/// refit's own `degenerate` test) and a change of Level 1 marks them
+/// instead, Level 1 being what a grade writes once per shot. A picture with
+/// no readable RPU continues its shot. Then any shot shorter than
+/// [`MIN_SHOT_PICTURES`] joins the one before it, so every shot but a lone
+/// one is at least that long. The first picture always starts a shot.
+pub fn shot_starts(marks: &[Option<ShotMark>]) -> Vec<usize> {
+    if marks.is_empty() {
+        return Vec::new();
+    }
+    let refreshed = |index: usize| marks[index].is_some_and(|mark| mark.refresh);
+    let flagged: Vec<usize> = (0..marks.len())
+        .filter(|&i| i == 0 || refreshed(i))
+        .collect();
+    let cuts = if median_run(&flagged, marks.len()) >= MIN_SHOT_PICTURES as f64 {
+        flagged
+    } else {
+        let mut cuts = vec![0];
+        let mut previous = marks[0].and_then(|mark| mark.level1);
+        for (index, mark) in marks.iter().enumerate().skip(1) {
+            if let Some(level1) = mark.and_then(|mark| mark.level1) {
+                if previous.is_some_and(|before| before != level1) {
+                    cuts.push(index);
+                }
+                previous = Some(level1);
+            }
+        }
+        cuts
+    };
+    // Pool: a cut stands only when it leaves at least MIN_SHOT_PICTURES
+    // behind it and before the next kept cut or the end.
+    let mut pooled: Vec<usize> = Vec::with_capacity(cuts.len());
+    for &cut in &cuts {
+        match pooled.last() {
+            None => pooled.push(cut),
+            Some(&last) if cut - last >= MIN_SHOT_PICTURES => pooled.push(cut),
+            Some(_) => {}
+        }
+    }
+    if pooled.len() > 1 && marks.len() - pooled[pooled.len() - 1] < MIN_SHOT_PICTURES {
+        pooled.pop();
+    }
+    pooled
+}
+
+/// The median length of the runs `starts` cut `total` pictures into.
+fn median_run(starts: &[usize], total: usize) -> f64 {
+    let mut runs: Vec<usize> = starts
+        .iter()
+        .zip(starts.iter().skip(1).chain(std::iter::once(&total)))
+        .map(|(start, end)| end - start)
+        .collect();
+    runs.sort_unstable();
+    let n = runs.len();
+    if n == 0 {
+        0.0
+    } else if n % 2 == 1 {
+        runs[n / 2] as f64
+    } else {
+        (runs[n / 2 - 1] + runs[n / 2]) as f64 / 2.0
+    }
+}
+
 #[cfg(test)]
 #[path = "hdr10plus_gen_tests.rs"]
 mod tests;

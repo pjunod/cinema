@@ -113,3 +113,36 @@ fn ffmpeg_parses_a_generated_message_field_for_field() {
     );
     assert_eq!(values("fraction_bright_pixels"), ["0/1000"]);
 }
+
+#[test]
+fn shots_follow_refresh_flags_pooled_to_a_minimum_length() {
+    let mark = |level1: u16, refresh| {
+        Some(ShotMark {
+            level1: Some((0, level1, level1 / 2)),
+            refresh,
+        })
+    };
+    // Flags every 30 pictures mark the cuts; a short 10-picture shot pools
+    // into the one before it.
+    let mut marks: Vec<_> = (0..100).map(|i| mark(1000, i % 30 == 0 && i > 0)).collect();
+    marks[95] = mark(1000, true);
+    assert_eq!(shot_starts(&marks), [0, 30, 60]);
+    // A flag on every picture is not marking cuts: Level 1 changes do.
+    let mut every: Vec<_> = (0..90)
+        .map(|i| mark(if i < 40 { 1000 } else { 2000 }, true))
+        .collect();
+    every[3] = None;
+    assert_eq!(shot_starts(&every), [0, 40]);
+    // A short final shot joins the one before it; a lone shot stands.
+    assert_eq!(shot_starts(&[mark(1, false); 10]), [0]);
+    assert!(shot_starts(&[]).is_empty());
+}
+
+#[test]
+fn a_real_rpu_yields_its_shot_mark() {
+    let mark = rpu_shot_mark(&testfixtures::p7_rpu()).expect("the fixture RPU parses");
+    if let Some((min, max, avg)) = mark.level1 {
+        assert!(min <= avg && avg <= max && max <= 4095);
+    }
+    assert!(rpu_shot_mark(&[0x7C, 0x01, 0xFF]).is_none());
+}
