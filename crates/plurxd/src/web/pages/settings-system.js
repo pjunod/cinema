@@ -240,8 +240,11 @@ function storageHtml(st){
     // other tool an operator reaches for (dd, iostat) reports bytes.
     const rate=`${(m.read_bps/1e6).toFixed(0)} Mb/s <span class="muted">(${(m.read_bps/8e6).toFixed(0)} MB/s)</span>`;
     const seek=m.seek_ms!=null?` <span class="muted">· seek ${m.seek_ms.toFixed(1)} ms</span>`:"";
+    // No library file here was big enough, so the probe wrote, read and
+    // removed a temporary one. Said so, because the number is from that file.
+    const temp=m.temporary_file?` <span class="muted">· temporary test file</span>`:"";
     const warn=m.cache_suspect?`<span class="stgpath"></span><span class="muted" style="color:var(--warn,#fbbf24)">${esc(m.note||"")}</span>`:"";
-    return `<span class="stgpath">${roots}</span><span class="stgrate">${rate}${seek}</span>${warn}`;
+    return `<span class="stgpath">${roots}</span><span class="stgrate">${rate}${seek}${temp}</span>${warn}`;
   }).join("");
   const hint=rows?`<div class="muted" style="font-size:12px;margin-top:4px">A remux or direct play needs its own bitrate sustained from here.</div>`:"";
   const when=st.measured_at?`<span class="muted" style="font-size:12px">measured ${fmtAgo(st.measured_at)}</span>`:"";

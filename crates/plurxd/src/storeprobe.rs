@@ -29,10 +29,24 @@
 //!    quietly reporting it, because a number that good is a measurement
 //!    failure and should read as one.
 //!
-//! It never writes to the library, never reads more than [`SAMPLE_BYTES`] per
-//! sample, and gives up rather than walking a huge tree looking for something
-//! to read. A diagnostic that costs real I/O on a spinning array is one people
-//! turn off.
+//! It never reads more than [`SAMPLE_BYTES`] per sample, and gives up rather
+//! than walking a huge tree looking for something to read. A diagnostic that
+//! costs real I/O on a spinning array is one people turn off.
+//!
+//! ## A mount with nothing big enough to read
+//!
+//! A DVR folder that has not recorded anything long yet, or a books library,
+//! holds no file of [`MIN_FILE_BYTES`]. "Nothing to measure" was the old
+//! answer, and it left that mount permanently unmeasured. Instead the probe
+//! writes its own temporary file of [`FIXTURE_BYTES`] into the root, measures
+//! it, and removes it. That is exactly the page-cache trap above, so the file
+//! is made safe to measure before it is read: its contents are pseudo-random
+//! (a compressing or deduplicating filesystem would otherwise store and serve
+//! almost nothing), it is synced to the device, and then the whole file is
+//! dropped from cache. The name is hidden and has no media extension, so no
+//! scan indexes it, and a copy left behind by a crashed probe is swept by the
+//! next one. A root that is read-only, or too full to spare the space, says
+//! that instead.
 //!
 //! ## Per mount, not per library
 //!
@@ -61,6 +75,18 @@ const SAMPLES: usize = 2;
 /// Only files at least this big are worth sampling — the offsets have to be
 /// deep enough that nothing playback touched is still resident.
 const MIN_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Size of the temporary file written when no library file is big enough.
+/// The same size a library file must be, so the offsets and the samples mean
+/// exactly what they mean on a real file.
+const FIXTURE_BYTES: u64 = MIN_FILE_BYTES;
+/// Name of that file: hidden, and with no media extension, so a scan skips it.
+const FIXTURE_PREFIX: &str = ".plurx-storeprobe-";
+const FIXTURE_SUFFIX: &str = ".tmp";
+/// A fixture this old belongs to a probe that died before removing it. Old
+/// rather than any, because another node may be probing a shared mount now.
+const FIXTURE_STALE: Duration = Duration::from_secs(3600);
+/// Free space a root must keep beyond the fixture before one is written there.
+const FIXTURE_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
 /// Stop hunting for a file to sample after this long...
 const FIND_BUDGET: Duration = Duration::from_secs(4);
 /// ...or after this many directory entries, whichever comes first.
@@ -287,6 +313,10 @@ pub struct MountSample {
     /// The throughput was too high to be storage. Kept and shown rather than
     /// discarded: "this file was already in RAM" is itself worth knowing.
     pub cache_suspect: bool,
+    /// No library file was big enough, so the numbers come from a temporary
+    /// file the probe wrote here, measured and removed.
+    #[serde(default)]
+    pub temporary_file: bool,
     /// Present only when a sustained probe was asked for. Costs real I/O
     /// (seconds × the read rate), so it is never taken at boot.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -321,12 +351,12 @@ impl MountSample {
 /// mount can sit in `read` for a long time and must not be holding a runtime
 /// worker while it does.
 pub async fn probe(roots: Vec<PathBuf>, sustained_secs: f64) -> StorageReport {
-    tokio::task::spawn_blocking(move || probe_blocking(&roots, sustained_secs))
+    tokio::task::spawn_blocking(move || probe_blocking(&roots, sustained_secs, FIXTURE_BYTES))
         .await
         .unwrap_or_default()
 }
 
-fn probe_blocking(roots: &[PathBuf], sustained_secs: f64) -> StorageReport {
+fn probe_blocking(roots: &[PathBuf], sustained_secs: f64, fixture_bytes: u64) -> StorageReport {
     let mut by_device: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
     let mut unreadable: Vec<PathBuf> = Vec::new();
     for root in roots {
@@ -341,7 +371,7 @@ fn probe_blocking(roots: &[PathBuf], sustained_secs: f64) -> StorageReport {
 
     let mut mounts: Vec<MountSample> = by_device
         .into_values()
-        .map(|group| sample_device(&group, sustained_secs))
+        .map(|group| sample_device(&group, sustained_secs, fixture_bytes))
         .collect();
     for root in unreadable {
         mounts.push(MountSample {
@@ -351,6 +381,7 @@ fn probe_blocking(roots: &[PathBuf], sustained_secs: f64) -> StorageReport {
             sampled: None,
             sampled_bytes: 0,
             cache_suspect: false,
+            temporary_file: false,
             sustained: None,
             verdicts: Vec::new(),
             note: Some("path does not resolve — unmounted, or not visible to plurx".to_owned()),
@@ -378,23 +409,37 @@ fn storage_device_key(root: &Path, _metadata: &std::fs::Metadata) -> u64 {
     hasher.finish()
 }
 
-fn sample_device(roots: &[PathBuf], sustained_secs: f64) -> MountSample {
+fn sample_device(roots: &[PathBuf], sustained_secs: f64, fixture_bytes: u64) -> MountSample {
     let names: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
-    let Some((path, size)) = find_sample_file(roots) else {
-        return MountSample {
-            roots: names,
-            read_bps: None,
-            seek_ms: None,
-            sampled: None,
-            sampled_bytes: 0,
-            cache_suspect: false,
-            sustained: None,
-            verdicts: Vec::new(),
-            note: Some(format!(
-                "no file of at least {} MB found to read — nothing to measure",
-                MIN_FILE_BYTES / (1024 * 1024)
-            )),
-        };
+    // Held for the whole measurement; dropping it removes the file, on every
+    // path out of this function including a panic.
+    let mut fixture: Option<TempFixture> = None;
+    let (path, size) = match find_sample_file(roots) {
+        Some(found) => found,
+        None => match TempFixture::write(roots, fixture_bytes) {
+            Ok(f) => {
+                let found = (f.path.clone(), f.size);
+                fixture = Some(f);
+                found
+            }
+            Err(why) => {
+                return MountSample {
+                    roots: names,
+                    read_bps: None,
+                    seek_ms: None,
+                    sampled: None,
+                    sampled_bytes: 0,
+                    cache_suspect: false,
+                    temporary_file: false,
+                    sustained: None,
+                    verdicts: Vec::new(),
+                    note: Some(format!(
+                        "no file of at least {} MB to read, and {why}",
+                        MIN_FILE_BYTES / (1024 * 1024)
+                    )),
+                };
+            }
+        },
     };
 
     let mut best: Option<f64> = None;
@@ -419,6 +464,8 @@ fn sample_device(roots: &[PathBuf], sustained_secs: f64) -> MountSample {
     }
 
     let cache_suspect = best.is_some_and(|b| b > CACHE_SUSPECT_BPS);
+    let temporary_file = fixture.is_some();
+    drop(fixture);
     MountSample {
         roots: names,
         read_bps: best,
@@ -426,6 +473,7 @@ fn sample_device(roots: &[PathBuf], sustained_secs: f64) -> MountSample {
         sampled: Some(path.display().to_string()),
         sampled_bytes: read_total,
         cache_suspect,
+        temporary_file,
         sustained: sustained.filter(|s| !s.windows_bps.is_empty()),
         verdicts: Vec::new(),
         note: if cache_suspect {
@@ -435,6 +483,134 @@ fn sample_device(roots: &[PathBuf], sustained_secs: f64) -> MountSample {
                 .then(|| err.unwrap_or_else(|| "read failed".to_owned()))
         },
     }
+}
+
+/// A file the probe wrote for itself, removed when this is dropped.
+struct TempFixture {
+    path: PathBuf,
+    size: u64,
+}
+
+impl TempFixture {
+    /// Write one into the first root that will take it, or say why none would.
+    fn write(roots: &[PathBuf], bytes: u64) -> Result<Self, String> {
+        let mut why = "there is no library root to write a temporary one into".to_owned();
+        for root in roots {
+            sweep_stale_fixtures(root);
+            match Self::write_in(root, bytes) {
+                Ok(f) => return Ok(f),
+                Err(e) => why = format!("a temporary one could not be written in {}: {e}", root.display()),
+            }
+        }
+        Err(why)
+    }
+
+    fn write_in(root: &Path, bytes: u64) -> Result<Self, String> {
+        if let Some(free) = free_bytes(root) {
+            let need = bytes.saturating_add(FIXTURE_HEADROOM_BYTES);
+            if free < need {
+                return Err(format!(
+                    "only {} MB free, and it needs {} MB",
+                    free / (1024 * 1024),
+                    need / (1024 * 1024)
+                ));
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = root.join(format!(
+            "{FIXTURE_PREFIX}{}-{nanos}{FIXTURE_SUFFIX}",
+            std::process::id()
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        // From here the guard owns the file, so a failed write removes it.
+        let fixture = Self { path, size: bytes };
+        fill_incompressible(&mut f, bytes).map_err(|e| e.to_string())?;
+        // On the device, then out of the cache: otherwise the read that follows
+        // times the write's own pages in RAM.
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop_cache(&f, 0, bytes);
+        Ok(fixture)
+    }
+}
+
+impl Drop for TempFixture {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %self.path.display(), error = %e, "storage probe: could not remove its temporary file");
+            }
+        }
+    }
+}
+
+/// Pseudo-random bytes, so compression or deduplication cannot turn the file
+/// into a few metadata blocks that read back at memory speed.
+fn fill_incompressible(f: &mut File, bytes: u64) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ u64::from(std::process::id());
+    let mut buf = vec![0u8; CHUNK_BYTES];
+    let mut left = bytes;
+    while left > 0 {
+        let n = (left as usize).min(CHUNK_BYTES);
+        for word in buf[..n].chunks_mut(8) {
+            // xorshift64: not for anything but defeating compression.
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            word.copy_from_slice(&state.to_le_bytes()[..word.len()]);
+        }
+        f.write_all(&buf[..n])?;
+        left -= n as u64;
+    }
+    Ok(())
+}
+
+/// Remove fixtures a crashed probe left directly in `root`.
+fn sweep_stale_fixtures(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with(FIXTURE_PREFIX) && name.ends_with(FIXTURE_SUFFIX)) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= FIXTURE_STALE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn free_bytes(root: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // Safety: a valid NUL-terminated path and a buffer statvfs fills on success.
+    if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let st = unsafe { st.assume_init() };
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_root: &Path) -> Option<u64> {
+    None
 }
 
 /// Breadth-first, bounded three ways, and it stops at the first file big
@@ -721,6 +897,7 @@ mod tests {
             sampled: None,
             sampled_bytes: 0,
             cache_suspect: false,
+            temporary_file: false,
             sustained: None,
             verdicts: Vec::new(),
             note: Some("unmounted".to_owned()),
@@ -739,6 +916,7 @@ mod tests {
             sampled: None,
             sampled_bytes: 0,
             cache_suspect: false,
+            temporary_file: false,
             sustained: None,
             verdicts: Vec::new(),
             note: None,
@@ -750,20 +928,84 @@ mod tests {
         assert!(m.realtime_multiple(400e6).expect("has a read rate") < 1.0);
     }
 
+    /// Enough for both samples to land at distinct offsets, and small enough
+    /// that a test writing one is not an event.
+    const SMALL_FIXTURE: u64 = SAMPLE_BYTES * 4;
+
+    /// The answer used to be "nothing to measure", forever. A mount with only
+    /// small files is measured on a temporary file, which is then gone.
     #[test]
-    fn a_probe_of_a_directory_with_only_small_files_says_so() {
+    fn a_mount_with_only_small_files_is_measured_on_a_temporary_file_that_is_removed() {
         let dir = crate::test_tempdir().expect("tempdir");
         std::fs::write(dir.path().join("small.mkv"), b"not a movie").expect("write");
-        let s = sample_device(&[dir.path().to_path_buf()], 0.0);
-        assert!(s.read_bps.is_none());
-        assert!(
-            s.note
-                .as_deref()
-                .unwrap_or_default()
-                .contains("nothing to measure"),
-            "{:?}",
-            s.note
-        );
+        let s = sample_device(&[dir.path().to_path_buf()], 0.5, SMALL_FIXTURE);
+        assert!(s.temporary_file);
+        assert!(s.read_bps.is_some_and(|b| b > 0.0), "{:?}", s.note);
+        assert!(s.seek_ms.is_some());
+        let sampled = s.sampled.as_deref().expect("names what it read");
+        assert!(sampled.contains(FIXTURE_PREFIX), "{sampled}");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("readdir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("small.mkv")], "the fixture must be removed");
+    }
+
+    /// The fixture's contents are not a run of one byte: a compressing
+    /// filesystem would store that as nothing and serve it from metadata.
+    #[test]
+    fn the_temporary_file_is_incompressible() {
+        let dir = crate::test_tempdir().expect("tempdir");
+        let path = dir.path().join("x");
+        let mut f = File::create(&path).expect("create");
+        fill_incompressible(&mut f, CHUNK_BYTES as u64 + 13).expect("fill");
+        drop(f);
+        let bytes = std::fs::read(&path).expect("read");
+        assert_eq!(bytes.len(), CHUNK_BYTES + 13);
+        let mut seen = [false; 256];
+        for b in &bytes[..4096] {
+            seen[*b as usize] = true;
+        }
+        assert!(seen.iter().filter(|x| **x).count() > 200);
+        assert_ne!(bytes[..CHUNK_BYTES / 2], bytes[CHUNK_BYTES / 2..CHUNK_BYTES]);
+    }
+
+    /// A root that cannot take the file says so, rather than going back to a
+    /// bare "nothing to measure".
+    #[test]
+    fn a_root_that_cannot_take_a_temporary_file_says_why() {
+        let dir = crate::test_tempdir().expect("tempdir");
+        let missing = dir.path().join("gone");
+        let err = TempFixture::write(&[missing.clone()], SMALL_FIXTURE)
+            .err()
+            .expect("cannot write into a directory that does not exist");
+        assert!(err.contains("could not be written"), "{err}");
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+    }
+
+    /// A fixture left by a crashed probe is swept; a fresh one, which may be
+    /// another node's probe on a shared mount, is not.
+    #[test]
+    fn only_stale_fixtures_are_swept() {
+        let dir = crate::test_tempdir().expect("tempdir");
+        let stale = dir.path().join(format!("{FIXTURE_PREFIX}1-1{FIXTURE_SUFFIX}"));
+        let fresh = dir.path().join(format!("{FIXTURE_PREFIX}2-2{FIXTURE_SUFFIX}"));
+        let other = dir.path().join("movie.tmp");
+        for p in [&stale, &fresh, &other] {
+            std::fs::write(p, b"x").expect("write");
+        }
+        let old = std::time::SystemTime::now() - FIXTURE_STALE - Duration::from_secs(60);
+        File::options()
+            .write(true)
+            .open(&stale)
+            .expect("open")
+            .set_modified(old)
+            .expect("age it");
+        sweep_stale_fixtures(dir.path());
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(other.exists());
     }
 
     #[test]
@@ -771,7 +1013,7 @@ mod tests {
         // The silent version of this is the bug it exists to prevent: an
         // unmounted share vanishing from the report reads as "no storage
         // problems found".
-        let r = probe_blocking(&[PathBuf::from("/definitely/not/here")], 0.0);
+        let r = probe_blocking(&[PathBuf::from("/definitely/not/here")], 0.0, FIXTURE_BYTES);
         assert!(r.ran);
         assert_eq!(r.mounts.len(), 1);
         assert!(r.mounts[0].read_bps.is_none());
@@ -810,7 +1052,7 @@ mod tests {
             }
             f.sync_all().expect("sync");
         }
-        let s = sample_device(&[dir.path().to_path_buf()], 0.0);
+        let s = sample_device(&[dir.path().to_path_buf()], 0.0, FIXTURE_BYTES);
         assert_eq!(s.sampled.as_deref(), Some(path.to_str().expect("utf8")));
         let bps = s.read_bps.expect("a throughput number");
         assert!(bps > 0.0, "{bps}");
@@ -910,6 +1152,7 @@ mod tests {
                     sampled: None,
                     sampled_bytes: 0,
                     cache_suspect: false,
+                    temporary_file: false,
                     sustained: Some(trace(vec![250e6; 40])),
                     verdicts: Vec::new(),
                     note: None,
@@ -921,6 +1164,7 @@ mod tests {
                     sampled: None,
                     sampled_bytes: 0,
                     cache_suspect: false,
+                    temporary_file: false,
                     sustained: None,
                     verdicts: Vec::new(),
                     note: None,
@@ -958,6 +1202,7 @@ mod tests {
             sampled: None,
             sampled_bytes: 0,
             cache_suspect: false,
+            temporary_file: false,
             sustained: None,
             verdicts: Vec::new(),
             note: None,
@@ -1159,7 +1404,7 @@ mod tests {
         let file = path.join("Dune.mkv");
         sparse_file(&file, MIN_FILE_BYTES + SAMPLE_BYTES);
 
-        let s = sample_device(&[dir.path().to_path_buf()], 0.5);
+        let s = sample_device(&[dir.path().to_path_buf()], 0.5, FIXTURE_BYTES);
         assert_eq!(
             s.sampled.as_deref(),
             Some(file.to_str().expect("utf8")),
@@ -1223,6 +1468,9 @@ mod tests {
     #[tokio::test]
     async fn the_async_probe_returns_a_report_for_every_root() {
         let dir = crate::test_tempdir().expect("tempdir");
+        // Something big enough to sample, so the probe reads rather than
+        // writing a full-size temporary file of its own.
+        sparse_file(&dir.path().join("big.mkv"), MIN_FILE_BYTES);
         let r = probe(
             vec![
                 dir.path().to_path_buf(),
@@ -1246,7 +1494,7 @@ mod tests {
         let b = dir.path().join("b");
         std::fs::create_dir_all(&a).expect("mkdir");
         std::fs::create_dir_all(&b).expect("mkdir");
-        let r = probe_blocking(&[a.clone(), b.clone()], 0.0);
+        let r = probe_blocking(&[a.clone(), b.clone()], 0.0, SMALL_FIXTURE);
         assert_eq!(r.mounts.len(), 1, "same device, one sample");
         assert_eq!(r.mounts[0].roots.len(), 2);
     }
