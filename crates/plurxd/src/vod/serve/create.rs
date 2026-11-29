@@ -767,7 +767,7 @@ impl VodServe {
                 self.shared.store.as_ref(),
                 file,
                 video,
-                req.hdr10plus_generated_digest.as_deref(),
+                crate::hdr10plus_copy_serving::wants_generated(req),
             )
             .await
         } else {
@@ -3370,7 +3370,7 @@ impl VodServe {
                 self.shared.store.as_ref(),
                 file,
                 video,
-                prepared.request.hdr10plus_generated_digest.as_deref(),
+                crate::hdr10plus_copy_serving::wants_generated(&prepared.request),
             )
             .await
         } else {
@@ -3923,7 +3923,6 @@ mod principal_demand_tests {
             dv_processing_destination: None,
             retain_output: None,
             dv_refit_digest: None,
-            hdr10plus_generated_digest: None,
         };
         let initial_cap = serve.shared.pool.global_cap();
         let settings = VodSettings {
@@ -3991,7 +3990,7 @@ mod principal_demand_tests {
     }
 }
 
-/// A stripped copy carrying the session's pinned generated HDR10+, when its
+/// A stripped copy carrying the title's current generated HDR10+, when its
 /// own index is already built on this node; otherwise the plain strip copy,
 /// so a session never waits on the carrying index (the indexer builds it in
 /// the background, `hdr10plus_copy_serving::index_digest`).
@@ -3999,10 +3998,10 @@ async fn generated_copy_video(
     store: &dyn plurx_core::store::Store,
     file: &plurx_core::domain::MediaFile,
     video: plurx_core::transcode::CopyVideoOptions,
-    pinned: Option<&str>,
+    wanted: bool,
 ) -> plurx_core::transcode::CopyVideoOptions {
     let carrying = match crate::hdr10plus_copy_serving::rendition_generated(
-        store, file, video, pinned,
+        store, file, video, wanted,
     )
     .await
     {

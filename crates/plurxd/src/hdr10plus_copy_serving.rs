@@ -1,11 +1,10 @@
 //! Generated HDR10+ in stripped Dolby Vision copies (E-3EDECE2CA6 AC-4).
 //!
-//! The same shape as the F+ refit's copy serving (`dv_refit_serving`): a
-//! session pins the current scan's digest at its start, the VOD rendition
-//! loads the pinned scan and builds the copy options that name it, and the
-//! indexer builds the carrying identity. A strip copy for a display with a
-//! known peak, or of a title without a completed scan, pins nothing and
-//! keeps today's copy (AC-6).
+//! The same shape as the F+ refit's copy serving (`dv_refit_serving`): the
+//! VOD rendition builds copy options naming the current scan's digest, its
+//! generations load that scan, and the indexer builds the carrying identity. A strip copy for a display with a
+//! known peak, or of a title without a completed scan, keeps today's copy
+//! (AC-6).
 use std::sync::Arc;
 
 use plurx_core::domain::MediaFile;
@@ -14,7 +13,7 @@ use plurx_core::store::Store;
 use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION;
 use plurx_core::transcode::CopyVideoOptions;
 
-use crate::dv_refit_serving::{digest_bytes, digest_hex};
+use crate::dv_refit_serving::digest_bytes;
 
 /// Whether a file's stripped copy is HDR10 that generated HDR10+ can join:
 /// Dolby Vision with an HDR10 base, HEVC, and no HDR10+ of its own.
@@ -26,9 +25,9 @@ pub(crate) fn eligible(file: &MediaFile) -> bool {
 }
 
 /// Whether a session's request is a stripping copy.
-fn strips(request: &crate::transcode::SessionRequest) -> bool {
+fn strips(kind: &crate::transcode::SessionKind) -> bool {
     matches!(
-        request.kind,
+        kind,
         crate::transcode::SessionKind::Copy {
             preserve_dolby_vision: false,
             convert_dolby_vision: false,
@@ -50,40 +49,37 @@ pub(crate) async fn current(
         .map(Arc::new))
 }
 
-/// Pin the current scan for a stripping copy whose display reported no
-/// peak; clear the pin for every other request.
-pub(crate) async fn pin_for_session(
-    store: &dyn Store,
-    file: &MediaFile,
-    request: &mut crate::transcode::SessionRequest,
-) -> Result<(), String> {
-    let peak_known = request
-        .candidate_context
-        .as_ref()
-        .and_then(|context| context.canonical_caps.as_ref())
-        .and_then(|caps| caps.display.as_ref())
+/// Whether a display reported a peak a session can be targeted at.
+pub(crate) fn display_peak_known(caps: Option<&plurx_core::playback::DeviceCaps>) -> bool {
+    caps.and_then(|caps| caps.display.as_ref())
         .and_then(|display| display.hdr10_target_bucket())
-        .is_some();
-    request.hdr10plus_generated_digest = None;
-    if peak_known || !strips(request) || !eligible(file) {
-        return Ok(());
-    }
-    request.hdr10plus_generated_digest = current(store, file)
-        .await?
-        .map(|generation| generation.digest.clone());
-    Ok(())
+        .is_some()
 }
 
-/// The copy options and scan a VOD rendition serves for a session that
-/// pinned `pinned`. A scan replaced since is re-pinned to the current one:
-/// this rendition is a new generation boundary and its identity says so.
+/// Whether a session's copy should carry generated HDR10+: a stripping
+/// copy for a display that reported no peak it can be targeted at. Read
+/// from the request's own caps, so nothing new crosses the media-pool wire.
+pub(crate) fn wants_generated(request: &crate::transcode::SessionRequest) -> bool {
+    strips(&request.kind)
+        && !display_peak_known(
+            request
+                .candidate_context
+                .as_ref()
+                .and_then(|context| context.canonical_caps.as_ref()),
+        )
+}
+
+/// The copy options and scan a VOD rendition serves: the current scan's,
+/// for a session that [`wants_generated`] of an eligible title. The
+/// rendition's identity names the scan's digest, so a later re-scan is a
+/// new rendition, never a change under this one.
 pub(crate) async fn rendition_generated(
     store: &dyn Store,
     file: &MediaFile,
     video: CopyVideoOptions,
-    pinned: Option<&str>,
+    wanted: bool,
 ) -> Result<(CopyVideoOptions, Option<Arc<Hdr10PlusGeneration>>), String> {
-    if pinned.and_then(digest_bytes).is_none() || !eligible(file) {
+    if !wanted || !eligible(file) {
         return Ok((video.with_hdr10plus_generated(None), None));
     }
     let Some(generation) = current(store, file).await? else {
@@ -95,14 +91,6 @@ pub(crate) async fn rendition_generated(
     let video = video.with_hdr10plus_generated(Some(digest));
     if video.hdr10plus_generated().is_none() {
         return Ok((video, None));
-    }
-    if pinned != Some(generation.digest.as_str()) {
-        tracing::info!(
-            file_id = file.id,
-            pinned = pinned.unwrap_or_default(),
-            current = %digest_hex(digest),
-            "the session's generated HDR10+ scan was replaced; re-pinning at this rendition"
-        );
     }
     Ok((video, Some(generation)))
 }
@@ -130,4 +118,71 @@ pub(crate) fn payload_at(generation: &Hdr10PlusGeneration, pts: i64) -> Option<A
         .checked_sub(1)?;
     let shot = &shots[index];
     (pts < shot.end_pts).then(|| Arc::from(shot.payload.as_slice()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcode::SessionKind;
+    use plurx_core::playback::caps::DisplayCaps;
+    use plurx_core::playback::DeviceCaps;
+    use plurx_core::transcode::hdr10plus_scan::GeneratedShot;
+
+    fn caps(max_nits: Option<i64>) -> DeviceCaps {
+        DeviceCaps {
+            display: Some(DisplayCaps {
+                hdr: true,
+                max_nits,
+                ..DisplayCaps::default()
+            }),
+            ..DeviceCaps::default()
+        }
+    }
+
+    /// Only a stripping copy for a display with no targetable peak carries
+    /// generated HDR10+; a known peak keeps today's copy (AC-6).
+    #[test]
+    fn only_a_stripped_copy_for_an_unknown_peak_wants_generated_hdr10plus() {
+        assert!(!display_peak_known(None));
+        assert!(!display_peak_known(Some(&DeviceCaps::default())));
+        assert!(!display_peak_known(Some(&caps(None))));
+        // Outside every bucket is not a peak a session can target.
+        assert!(!display_peak_known(Some(&caps(Some(250)))));
+        assert!(display_peak_known(Some(&caps(Some(1000)))));
+        let copy = |preserve, convert| SessionKind::Copy {
+            aac: false,
+            preserve_dolby_vision: preserve,
+            convert_dolby_vision: convert,
+            dual_layer_as_copied: false,
+        };
+        assert!(strips(&copy(false, false)));
+        assert!(!strips(&copy(true, false)));
+        assert!(!strips(&copy(false, true)));
+        assert!(!strips(&SessionKind::Transcode { height: 1080 }));
+    }
+
+    /// Each picture carries its own shot's message, and none past the shots.
+    #[test]
+    fn a_pictures_message_is_its_shots() {
+        let shot = |first_pts, end_pts, tag: u8| GeneratedShot {
+            first_pts,
+            end_pts,
+            payload: vec![tag],
+        };
+        let generation = Hdr10PlusGeneration {
+            file_id: 1,
+            size: 1,
+            mtime: 1,
+            version: HDR10PLUS_GENERATION_VERSION.to_owned(),
+            digest: String::new(),
+            time_base: (1, 24),
+            shots: vec![shot(0, 10, 1), shot(10, 25, 2)],
+            failure: None,
+        };
+        assert_eq!(payload_at(&generation, -1), None);
+        assert_eq!(payload_at(&generation, 0).as_deref(), Some(&[1u8][..]));
+        assert_eq!(payload_at(&generation, 9).as_deref(), Some(&[1u8][..]));
+        assert_eq!(payload_at(&generation, 10).as_deref(), Some(&[2u8][..]));
+        assert_eq!(payload_at(&generation, 25), None);
+    }
 }

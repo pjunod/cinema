@@ -4483,13 +4483,11 @@ impl TranscodeManager {
         .then(Arc::default);
         // Generated HDR10+ only where nothing is carried, and only from a
         // completed scan of this exact file.
-        let display_peak_known = req
-            .candidate_context
-            .as_ref()
-            .and_then(|context| context.canonical_caps.as_ref())
-            .and_then(|caps| caps.display.as_ref())
-            .and_then(|display| display.hdr10_target_bucket())
-            .is_some();
+        let display_peak_known = crate::hdr10plus_copy_serving::display_peak_known(
+            req.candidate_context
+                .as_ref()
+                .and_then(|context| context.canonical_caps.as_ref()),
+        );
         let hdr10plus_generated = if hdr10plus.is_none()
             && crate::vodencode::generates_hdr10plus(
                 file,

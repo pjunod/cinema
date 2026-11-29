@@ -15,7 +15,6 @@ pub(in crate::http) fn ordinary_request(playback_id: &str) -> crate::transcode::
         accepted_processed_ask: None,
         retain_output: None,
         dv_refit_digest: None,
-        hdr10plus_generated_digest: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,

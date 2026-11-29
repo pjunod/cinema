@@ -1747,7 +1747,10 @@ fn pipeline_digest_for_transform(
             "{{plurx-output-transform:{}}}",
             crate::fragindex::HDR10PLUS_GENERATED_TRANSFORM_REVISION
         ));
-        args.push(format!("{{plurx-hdr10plus-generated:{}}}", hex::encode(digest)));
+        args.push(format!(
+            "{{plurx-hdr10plus-generated:{}}}",
+            hex::encode(digest)
+        ));
     }
     cluster_fragment_index_pipeline_digest(engine_sha256, &args)
         .expect("the engine probe always returns a SHA-256 digest")

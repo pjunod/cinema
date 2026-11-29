@@ -2507,7 +2507,6 @@ async fn staging_route_with_recovery_on(
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
-        hdr10plus_generated_digest: None,
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
