@@ -83,7 +83,35 @@ async fn request(
 }
 
 pub(crate) async fn qualify_start(command: QualifyStart) -> anyhow::Result<()> {
-    let token = read_owner_only_token(command.token_file.as_deref())?;
+    let token = match (
+        command.token_file.as_deref(),
+        std::env::var("PLURX_ADMIN_TOKEN"),
+    ) {
+        (None, Ok(value)) => {
+            let token = value.trim();
+            if token.is_empty() || token.len() > 16 * 1024 || token.chars().any(char::is_whitespace)
+            {
+                return Err(cli_exit(
+                    2,
+                    "PLURX_ADMIN_TOKEN must contain one valid bearer token",
+                ));
+            }
+            token.to_owned()
+        }
+        (None, Err(std::env::VarError::NotPresent)) => {
+            return Err(cli_exit(
+                2,
+                "set PLURX_ADMIN_TOKEN or supply an owner-only token file",
+            ));
+        }
+        (None, Err(std::env::VarError::NotUnicode(_))) => {
+            return Err(cli_exit(
+                2,
+                "PLURX_ADMIN_TOKEN must contain one valid bearer token",
+            ));
+        }
+        (Some(path), _) => read_owner_only_token(Some(path))?,
+    };
     let start = serde_json::json!({
         "library_id": command.library,
         "scope": command.scope,

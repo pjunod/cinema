@@ -99,6 +99,8 @@ pub(crate) struct StartRehearsalReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) eligible_wall_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) first_window_origin_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) first_window_media_ms: Option<u64>,
     /// Media produced per wall second while the window was made.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,6 +199,7 @@ impl TranscodeManager {
             first_window_needed_ms: None,
             first_window_wall_ms: None,
             eligible_wall_ms: None,
+            first_window_origin_ms: None,
             first_window_media_ms: None,
             first_window_rate: None,
         };
@@ -230,6 +233,7 @@ impl TranscodeManager {
                     report.verdict = StartRehearsalVerdict::RigLimited;
                     report.reason = Some("browser_preparation_budget_exceeded".into());
                 }
+                report.first_window_origin_ms = Some(window.media_origin_ms);
                 report.first_window_media_ms = Some(window.produced_ms);
                 report.first_window_rate = (wall_ms != 0)
                     .then(|| (window.produced_ms as f64 / wall_ms as f64 * 100.0).round() / 100.0);
@@ -266,6 +270,9 @@ impl TranscodeManager {
             if survey.varies() {
                 report.parameter_sets = Some(survey.report());
             }
+        }
+        if stop.is_cancelled() {
+            report.verdict = StartRehearsalVerdict::Stopped;
         }
         report
     }
@@ -471,7 +478,7 @@ impl TranscodeManager {
         }
         prepared
             .validate_copy_head(head.canonical_init())
-            .map_err(|error| refuse(E::RescanRequired, copy_head_refusal_reason(&error)))?;
+            .map_err(|error| refuse(E::from(&error), error.condition()))?;
         drop(head);
         report.stage = "growing.primary_input";
         let reopened = source
@@ -512,17 +519,6 @@ impl TranscodeManager {
             return Err(refuse(E::RescanRequired, "source_height_unknown"));
         }
         Ok(window)
-    }
-}
-
-/// What the head validation said. Today it answers one reasonless refusal
-/// for every condition (`vod_source_rescan_required`); the report's `head`
-/// carries the declared facts beside it. When the validation names its
-/// failing condition (W1), that name is this function's answer.
-fn copy_head_refusal_reason(error: &crate::http::error::ApiError) -> String {
-    match error {
-        crate::http::error::ApiError::Typed { code, .. } => (*code).to_owned(),
-        _ => "vod_source_rescan_required".to_owned(),
     }
 }
 

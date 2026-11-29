@@ -28,8 +28,8 @@ not that authority and capacity will be there on the day.
 
 ## Run it
 
-Run it on the Source node that reads the library's files, with an admin
-token in an owner-only file:
+Run it on the Source node that reads the library's files. Supply the admin
+token through `PLURX_ADMIN_TOKEN` or an owner-only token file.
 
 ```bash
 plurxd sharing qualify-start --token-file ~/.plurx-admin-token --library 3 --scope hdr --file 1421 > qualify.ndjson
@@ -68,6 +68,7 @@ waits for its children to retire. The same run is `POST`/`GET
 | `parameter_sets` | Only for a title whose sampled keyframes redefine a parameter set. One entry per VPS, SPS and PPS id: `definitions` (how many distinct ones), `sample_entry` (which one the `hvcC` holds), `samples` (`[seconds, definition]` for each of the seven census keyframes) and `changes_at_s` (the samples whose definition differs from the sample before). It is a sample, not the whole film: a change lies in the gap before the sample that shows it |
 | `first_window_needed_ms` | The media this client's transport needs before Start answers (48,000 native HLS, 16,000 hls.js) |
 | `case_wall_ms`, `eligible_wall_ms` | Total case time and time from planning to eligibility, before producer cleanup |
+| `first_window_origin_ms`, `first_window_media_ms` | Film time of the range origin and how much media it produced by eligibility |
 | `first_window_wall_ms`, `first_window_rate` | How long the copy took to produce it, and media seconds per wall second |
 
 Exit status is 0 when the run finished with no refusal, 1 when it finished
@@ -124,7 +125,7 @@ until the engine changes them (2026-11-28):
 
 | File | Client | Expected |
 |---|---|---|
-| 7020 (Air, Dolby Vision Profile 5) | `safari-macos` | `refused` at `growing.copy_head_caps`: the head's `bit_depth` is 8, the scan's is 10 |
+| 7020 (Air, Dolby Vision Profile 5) | `safari-macos` | `refused` at `growing.copy_head_caps`: `bit_depth`: the head declares 8 bits and the scan recorded 10 |
 | 7018 (A Family Affair, as HDR10) | `chrome-hlsjs` | `refused` at `growing.eligible_window`, `hevc_configuration_unsupported` |
 | 1421 (Countdown, SDR) | all | `pass` |
 

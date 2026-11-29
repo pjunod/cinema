@@ -146,7 +146,9 @@ mod tests {
             .expect("the Safari client")
             .caps();
         let source = air();
-        assert!(validate_prepared_copy_head(&source, &safari, (true, false), &head(8)).is_err());
+        let refusal = validate_prepared_copy_head(&source, &safari, (true, false), &head(8))
+            .expect_err("Air's 8-bit declared head fails its 10-bit scan");
+        assert_eq!(refusal.condition(), "bit_depth");
         assert!(validate_prepared_copy_head(&source, &safari, (true, false), &head(10)).is_ok());
     }
 }
