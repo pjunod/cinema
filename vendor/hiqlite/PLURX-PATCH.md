@@ -490,10 +490,12 @@ made-up URL and prevents the fork from being declared fully tracked.
   `parking_beyond_the_per_target_cap_closes_the_extra_connection`,
   `parked_supervisor_closes_its_socket_at_the_idle_deadline`,
   `parked_connection_whose_socket_ends_exits_and_is_not_leased`.
-  Both groups' factories share the node's one pool, owned by its
-  `LocalSnapshotTransportStatus`, which reports per group and target how
-  many parked connections still hold a socket (row 25's connection ledger).
-  The same tests pin that count as parked, leased and ended.
+  Both groups' factories share the node's one pool, which they own; the
+  node's `LocalSnapshotTransportStatus` holds it weakly, so it and every
+  connection parked in it still close when Raft drops its factories, and
+  reports per group and target how many parked connections still hold a
+  socket (row 25's connection ledger). The same tests pin that count as
+  parked, leased and ended, and that dropping the factory closes them.
   Files: `src/network/raft_client.rs`, `src/store/mod.rs`.
 - `hiqlite::DbRaftMetrics` names `openraft::RaftMetrics<NodeId, Node>`, the
   type `Client::metrics_db` returns. Plurx's counted membership client

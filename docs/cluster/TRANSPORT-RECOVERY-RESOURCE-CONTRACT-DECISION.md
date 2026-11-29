@@ -187,7 +187,7 @@ sample rather than refusing it, and that a task floor rising by exactly one
 is a leak.
 
 Measured noise that must pass, and does:
-`the_per_peer_transport_drain_is_not_growth` (§2.2's exact series, both
+`raft_stream_churn_is_not_growth_but_unattributed_sockets_are`, then `the_per_peer_transport_drain_is_not_growth` (§2.2's exact series, both
 bands identical across the halves; and the same drain with the warmup on the
 high side, landing high every third cycle) ·
 `thread_jitter_inside_the_allowance_is_not_growth` ·
@@ -299,7 +299,7 @@ A rise that is not a leak is printed beside the per-node series, so it is
 never silent. The artifact's fields and schema are unchanged: both tests are
 recomputed from the recorded cycles by the same `resource_envelope_verdict`
 the run used, as `RESOURCE_ENVELOPE_WINDOW_SAMPLES` already is. Pinning:
-`run_9084_voter_campaign_is_sampling_noise_not_growth` (the run, sample for
+`pool_churn_attributed_to_raft_streams_is_not_a_leak`, then `run_9084_voter_campaign_is_sampling_noise_not_growth` (the run, sample for
 sample, passes; the same values with a socket leaked every cycle on node 4 or
 on the leader, or fifty at once on the leader at cycle 8, fail),
 `the_trend_null_distribution_counts_every_ordering_exactly` and
@@ -331,16 +331,25 @@ which owned tasks belong to Raft streams. The sample records, beside the
 raw counts, the stream sockets, the stream tasks and the streams in use
 (outbound and not parked). The check then asserts:
 
-- **Released.** A sample is taken only when no snapshot transport owns work
-  *and* every stream pairs up — a node's outbound streams to a peer equal
-  the peer's inbound streams from it, per group. A stream held open on one
-  end never pairs and runs the horizon out: a half-open leak fails exactly.
-- **Exact at every cycle.** Sockets outside Raft streams, owned tasks
-  outside them, and streams in use must not exceed the warmup baseline at
-  any cycle (allowance 0). Nothing there moves between recoveries, so one
-  socket, task or stream left behind is caught whenever it appears —
-  including the last cycle and a single connection leaked once, the cases
-  §0.7 named as its blind spots.
+- **Released.** A sample is taken only when no snapshot transport owns
+  work, every stream pairs up — a node's outbound streams to a peer equal
+  the peer's inbound streams from it, per group — and every node names the
+  same leader. Pairing and leader come from the same per-node read as the
+  counts, and each node reads its ledger before and after its `/proc` scan,
+  repeating until they agree. A stream held open on one end never pairs and
+  fails the cycle's sampling with the stream named.
+- **Exact at every cycle, in the node's own role.** Sockets outside Raft
+  streams, owned tasks outside them, Raft-stream tasks beyond the three
+  every open stream owns (a supervisor or handler left without its socket),
+  and streams in use must not rise (allowance 0). A leader holds every
+  peer's replication streams and a follower none, so each sample is read
+  against the baseline only in the role the baseline was taken in; a node
+  that changes role is read against its first sample in the new role. In a
+  role, nothing there moves between recoveries, so one socket, task or
+  stream left behind is caught whenever it appears — including the last
+  cycle and a single connection leaked once, the cases §0.7 named as its
+  blind spots. These need no window, so a short campaign fails on them
+  too.
 - **Threads** keep §0's envelope and §0.7's trend and step tests; their
   jitter (§5.3) is independent of connections.
 
@@ -349,19 +358,23 @@ closed by its own supervisor at its deadline, pinned by patch 28's tests —
 and is not asserted.
 
 **What it costs.** A schema version (artifact 3, role report 2) for three
-new per-sample fields; no lane time; a ledger in the vendored transport
+new per-sample fields and each node's leader role; no lane time; a ledger in the vendored transport
 status (patch 25) and a pool hookup (patch 28). Both are generic: upstream
 hiqlite 0.16 still dials a connection per `new_client`, so the pool and its
 accounting are an upstream candidate together, and the ledger on its own is
 plain connection observability.
 
-Pinned by `the_per_peer_transport_drain_is_not_growth`,
+Pinned by `raft_stream_churn_is_not_growth_but_unattributed_sockets_are`,
 `a_leak_that_begins_late_in_the_campaign_is_rejected` (every onset 1–20),
-`run_9084_voter_campaign_is_sampling_noise_not_growth` (run 10582's
-churn, attributed), `owned_async_task_growth_has_no_resource_slack`,
+`pool_churn_attributed_to_raft_streams_is_not_a_leak` (run 10582's churn,
+modelled), `a_leadership_change_is_read_in_the_new_role`,
+`a_stream_task_without_its_socket_is_a_leak`,
+`a_short_campaign_fails_on_an_exact_leak`,
+`inconsistent_resource_samples_are_refused`,
+`owned_async_task_growth_has_no_resource_slack`,
 `raft_streams_are_paired_across_the_sampled_nodes`, and in hiqlite
 `raft_connection_ledger_counts_a_stream_until_its_last_half_drops` and the
-pool tests' ledger assertions.
+pool tests' ledger and shutdown assertions.
 
 ---
 

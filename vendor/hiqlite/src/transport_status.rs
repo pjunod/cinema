@@ -128,6 +128,10 @@ pub enum RaftConnectionDirection {
     /// Dialed by this node's Raft client to `peer_node_id`, in use or parked
     /// for reuse.
     Outbound,
+    /// A direction this build does not know, from a newer peer. Never
+    /// produced locally; lets an older reader keep the rest of the status.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Raft WebSocket streams open on this node for one direction, group and
@@ -294,7 +298,9 @@ struct Inner {
     raft_connection_async_tasks: AtomicU64,
     raft_connections: Mutex<BTreeMap<RaftConnectionKey, u64>>,
     /// The node's one Raft client pool, shared by both groups' factories.
-    idle_raft_connections: Arc<crate::network::raft_client::IdleConnections>,
+    /// Held weakly: the factories own it, so it and every connection parked
+    /// in it are dropped when Raft stops, exactly as before it was shared.
+    idle_raft_connections: Mutex<std::sync::Weak<crate::network::raft_client::IdleConnections>>,
     state: Mutex<State>,
 }
 
@@ -368,7 +374,7 @@ impl LocalSnapshotTransportStatus {
                 owned_async_tasks: AtomicU64::new(0),
                 raft_connection_async_tasks: AtomicU64::new(0),
                 raft_connections: Mutex::new(BTreeMap::new()),
-                idle_raft_connections: Arc::default(),
+                idle_raft_connections: Mutex::new(std::sync::Weak::new()),
                 state: Mutex::new(State {
                     next_inbound_attempt: 0,
                     next_inbound_socket_epoch: 0,
@@ -510,14 +516,31 @@ impl LocalSnapshotTransportStatus {
     pub(crate) fn idle_raft_connections(
         &self,
     ) -> Arc<crate::network::raft_client::IdleConnections> {
-        Arc::clone(&self.inner.idle_raft_connections)
+        let mut pool = self
+            .inner
+            .idle_raft_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(live) = pool.upgrade() {
+            return live;
+        }
+        let created = Arc::new(crate::network::raft_client::IdleConnections::default());
+        *pool = Arc::downgrade(&created);
+        created
     }
 
     /// Open Raft streams by direction, group and peer, with how many outbound
     /// ones are parked in the pool.
     #[must_use]
     pub fn raft_connection_counts(&self) -> Vec<RaftConnectionCount> {
-        let parked = self.inner.idle_raft_connections.live_by_target();
+        let parked = self
+            .inner
+            .idle_raft_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade()
+            .map(|pool| pool.live_by_target())
+            .unwrap_or_default();
         self.inner
             .raft_connections
             .lock()
@@ -528,12 +551,16 @@ impl LocalSnapshotTransportStatus {
                 raft_group: raft_group.to_owned(),
                 peer_node_id,
                 open,
+                // The pool and the ledger are read under separate locks, so
+                // an entry the ledger already closed can still look live for
+                // a moment; never report more parked than open.
                 parked: match direction {
                     RaftConnectionDirection::Outbound => parked
                         .get(&(raft_group, peer_node_id))
                         .copied()
-                        .unwrap_or(0),
-                    RaftConnectionDirection::Inbound => 0,
+                        .unwrap_or(0)
+                        .min(open),
+                    RaftConnectionDirection::Inbound | RaftConnectionDirection::Unknown => 0,
                 },
             })
             .collect()

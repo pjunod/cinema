@@ -225,12 +225,14 @@ impl IdleConnections {
     /// removed and is not counted.
     pub(crate) fn live_by_target(&self) -> BTreeMap<(&'static str, NodeId), u64> {
         let mut live = BTreeMap::new();
-        if let Ok(by_target) = self.by_target.lock() {
-            for ((raft_group, target, _), parked) in by_target.iter() {
-                let count = parked.iter().filter(|idle| idle.is_live()).count() as u64;
-                if count > 0 {
-                    *live.entry((*raft_group, *target)).or_insert(0) += count;
-                }
+        let by_target = self
+            .by_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ((raft_group, target, _), parked) in by_target.iter() {
+            let count = parked.iter().filter(|idle| idle.is_live()).count() as u64;
+            if count > 0 {
+                *live.entry((*raft_group, *target)).or_insert(0) += count;
             }
         }
         live
@@ -3531,7 +3533,17 @@ mod tests {
         );
         assert_eq!(factory.idle_connections.parked(&idle_key(&node)), 1);
 
+        // The status holds the pool weakly: when Raft drops its factories,
+        // the pool and the connections parked in it go with them.
+        let status = factory.snapshot_transport.clone();
         drop(factory);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !status.raft_connection_counts().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a dropped factory closes its parked connections");
         server.abort();
         let _ = server.await;
     }

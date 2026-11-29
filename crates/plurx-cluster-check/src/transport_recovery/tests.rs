@@ -91,6 +91,7 @@ fn role_campaign_with_cycles(
                             raft_stream_async_tasks: 0,
                             raft_streams_in_use: 0,
                         },
+                        baseline_leader: node_id == 1,
                         post_quiescence: ProcessResourceCount {
                             threads: 12,
                             sockets: 8,
@@ -99,6 +100,7 @@ fn role_campaign_with_cycles(
                             raft_stream_async_tasks: 0,
                             raft_streams_in_use: 0,
                         },
+                        post_quiescence_leader: node_id == 1,
                     })
                     .collect(),
             }
@@ -1238,7 +1240,7 @@ fn a_leak_that_begins_late_in_the_campaign_is_rejected() {
 /// sampled raw. Attributed to Raft streams it is never a leak, wherever it
 /// lands; one socket outside them, in the last cycle, is.
 #[test]
-fn run_9084_voter_campaign_is_sampling_noise_not_growth() {
+fn pool_churn_attributed_to_raft_streams_is_not_a_leak() {
     const POOLED: [u64; 20] = [3, 0, 1, 0, 2, 0, 0, 3, 1, 0, 0, 2, 0, 1, 3, 0, 0, 1, 0, 2];
     let rest = |node: usize| if node == 0 { (19, 40, 6) } else { (9, 10, 0) };
     let sample = |node: usize, cycle: u32, leaked: u64| {
@@ -1360,7 +1362,7 @@ fn the_step_separation_bound_is_the_chance_the_largest_values_land_last() {
 /// and tasks with no stream to account for them are a leak: the check no
 /// longer has a drain to excuse anything with.
 #[test]
-fn the_per_peer_transport_drain_is_not_growth() {
+fn raft_stream_churn_is_not_growth_but_unattributed_sockets_are() {
     let drain = |cycle: u32| if cycle % 2 == 1 { 3 } else { 0 };
     let mut value = artifact();
     with_node_series(&mut value.voter, 0, |cycle| {
@@ -1803,7 +1805,7 @@ fn an_expired_resource_wait_names_every_node_still_owning_work() {
         resource_counts(1, 10, 10, 10),
         resource_counts(3, 10, 10, 10),
     ];
-    let report = describe_resource_wait(&[1, 3], &[], &current, None, 0);
+    let report = describe_resource_wait(&[1, 3], &[], false, &current, None, 0);
     assert!(
         report.contains("node(s) 1, 3 still owning transport work"),
         "{report}"
@@ -1820,6 +1822,125 @@ fn an_expired_resource_wait_names_every_node_still_owning_work() {
         rendered.contains("node(s) 1, 3 still owning transport work"),
         "{rendered}"
     );
+}
+
+/// A leader holds every peer's replication streams and a follower none, so
+/// a node that takes over the lead mid-campaign is read against its own
+/// first sample as leader, not against its follower baseline; a rise after
+/// that in the new role is still a leak.
+#[test]
+fn a_leadership_change_is_read_in_the_new_role() {
+    let leader = streams(counts(12, 14, 28), 6, 18, 6);
+    let mut value = artifact();
+    for cycle in &mut value.voter.cycles {
+        let moved = cycle.cycle >= 9;
+        for record in &mut cycle.node_resources {
+            let leads = if moved { record.node_id == 2 } else { record.node_id == 1 };
+            record.post_quiescence_leader = leads;
+            record.post_quiescence = if leads { leader.clone() } else { counts(12, 8, 10) };
+        }
+    }
+    value.voter.resource_envelopes =
+        resource_envelopes(&value.voter.cycles).expect("rewritten envelopes");
+    // Node 1's baseline is the fixture's follower-shaped one; give it the
+    // leader's counts it had when it led at warmup.
+    for cycle in &mut value.voter.cycles {
+        cycle.node_resources[0].baseline = leader.clone();
+    }
+    value.voter.resource_envelopes =
+        resource_envelopes(&value.voter.cycles).expect("rewritten envelopes");
+    validate_transport_recovery_artifact(&value).expect("a leadership change is not a leak");
+
+    let mut leaked = value.clone();
+    with_node_series(&mut leaked.voter, 1, |cycle| {
+        if cycle >= 9 {
+            let extra = u64::from(cycle >= 15);
+            streams(counts(12, 14 + extra, 28), 6, 18, 6)
+        } else {
+            counts(12, 8, 10)
+        }
+    });
+    let error = validate_transport_recovery_artifact(&leaked).expect_err("a leak as leader");
+    assert!(
+        format!("{error:#}").contains("node 2 sockets outside Raft streams rose 8 -> 9 at cycle 15"),
+        "{error:#}"
+    );
+}
+
+/// A Raft-stream task with no socket at rest — a supervisor that keeps
+/// reconnecting after its client is gone — is neither a socket nor a task
+/// outside the streams, so it is asserted on its own.
+#[test]
+fn a_stream_task_without_its_socket_is_a_leak() {
+    let mut value = artifact();
+    for cycle in &mut value.voter.cycles {
+        cycle.node_resources[0].baseline = streams(counts(12, 14, 28), 6, 18, 6);
+    }
+    with_node_series(&mut value.voter, 0, |cycle| {
+        let orphan = u64::from(cycle >= 20);
+        streams(counts(12, 14, 28 + orphan), 6, 18 + orphan, 6)
+    });
+    let error = validate_transport_recovery_artifact(&value).expect_err("an orphaned supervisor");
+    assert!(
+        format!("{error:#}")
+            .contains("node 1 Raft stream tasks beyond three per stream rose 0 -> 1 at cycle 20"),
+        "{error:#}"
+    );
+}
+
+/// The exact checks need no window, so a short campaign fails on them too;
+/// only the thread envelope waits for a full closing window.
+#[test]
+fn a_short_campaign_fails_on_an_exact_leak() {
+    let mut report = role_report(RecoveryRole::Voter, 3);
+    assert!(!report.resource_envelope_asserted);
+    with_node_series(&mut report.campaign, 0, |cycle| {
+        counts(12, 8 + u64::from(cycle == 3), 10)
+    });
+    report.resource_envelope_asserted = envelope_is_asserted(&report.campaign.resource_envelopes);
+    let error = validate_transport_recovery_role_report(&report).expect_err("an exact leak");
+    assert!(
+        format!("{error:#}").contains("sockets outside Raft streams rose 8 -> 9 at cycle 3"),
+        "{error:#}"
+    );
+}
+
+/// A sample that counts more in Raft streams than in the process, or that
+/// does not name exactly one leader, cannot be read and is refused.
+#[test]
+fn inconsistent_resource_samples_are_refused() {
+    for corrupt in [
+        (|record: &mut RecoveryNodeResourceEvidence| {
+            record.post_quiescence.raft_stream_sockets = record.post_quiescence.sockets + 1;
+        }) as fn(&mut RecoveryNodeResourceEvidence),
+        |record| record.post_quiescence.raft_stream_async_tasks = record.post_quiescence.owned_async_tasks + 1,
+        |record| {
+            record.post_quiescence.raft_stream_sockets = 2;
+            record.post_quiescence.raft_streams_in_use = 3;
+        },
+        |record| record.post_quiescence_leader = false,
+    ] {
+        let mut value = artifact();
+        corrupt(&mut value.voter.cycles[4].node_resources[0]);
+        value.voter.resource_envelopes =
+            resource_envelopes(&value.voter.cycles).expect("rewritten envelopes");
+        assert!(validate_transport_recovery_artifact(&value).is_err());
+    }
+}
+
+/// The sampler waits for every node to name the same leader.
+#[test]
+fn a_sample_needs_one_agreed_leader() {
+    let sample = |leader| NodeResourceSample {
+        counts: counts(12, 8, 10),
+        raft_connections: Vec::new(),
+        raft_leader: leader,
+    };
+    assert_eq!(agreed_leader(&[(1, sample(Some(1))), (2, sample(Some(1)))]), Some(1));
+    assert_eq!(agreed_leader(&[(1, sample(Some(1))), (2, sample(Some(2)))]), None);
+    assert_eq!(agreed_leader(&[(1, sample(None)), (2, sample(None))]), None);
+    let report = describe_resource_wait(&[], &[], true, &[resource_counts(1, 10, 10, 10)], None, 0);
+    assert_eq!(report, "the nodes to agree on one database Raft leader");
 }
 
 /// Every stream counted on one end must be counted on the other. A
@@ -1875,7 +1996,7 @@ fn raft_streams_are_paired_across_the_sampled_nodes() {
         ]
     );
     let current = vec![resource_counts(1, 10, 10, 10)];
-    let report = describe_resource_wait(&[], &unpaired_raft_streams(&half_open), &current, None, 0);
+    let report = describe_resource_wait(&[], &unpaired_raft_streams(&half_open), false, &current, None, 0);
     assert!(
         report.starts_with("Raft streams open on one end only (node 1 -> node 2 sqlite"),
         "{report}"
@@ -1895,7 +2016,7 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
         resource_counts(1, 10, 10, 10),
         resource_counts(2, 10, 10, 8),
     ];
-    let report = describe_resource_wait(&[], &[], &current, Some(&previous), 1);
+    let report = describe_resource_wait(&[], &[], false, &current, Some(&previous), 1);
     assert!(report.contains("node 1 sockets 9 -> 10"), "{report}");
     assert!(
         report.contains("node 2 owned async tasks 10 -> 8"),
@@ -1903,7 +2024,7 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
     );
     assert!(!report.contains("node 1 threads"), "{report}");
 
-    let settled = describe_resource_wait(&[], &[], &current, Some(&current), 1);
+    let settled = describe_resource_wait(&[], &[], false, &current, Some(&current), 1);
     assert!(
         settled.contains("the last two samples were identical"),
         "{settled}"
@@ -1915,7 +2036,7 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
 #[test]
 fn an_expired_resource_wait_that_is_only_unstable_says_exactly_that() {
     let current = vec![resource_counts(1, 10, 10, 10)];
-    let report = describe_resource_wait(&[], &[], &current, None, 1);
+    let report = describe_resource_wait(&[], &[], false, &current, None, 1);
     assert!(report.contains("every node idle"), "{report}");
     assert!(
         report.contains(&format!(
@@ -1948,7 +2069,7 @@ fn owned_async_task_growth_has_no_resource_slack() {
     let baseline = vec![resource_counts(1, 10, 10, 10)];
     let mut high = baseline.clone();
     high[0].1.owned_async_tasks += 1;
-    let recorded = collect_node_resource_evidence(&baseline, &high)
+    let recorded = collect_node_resource_evidence(&baseline, 1, &high, 1)
         .expect("a high sample is recorded, not refused");
     assert_eq!(recorded[0].post_quiescence.owned_async_tasks, 11);
     assert_eq!(recorded[0].baseline.owned_async_tasks, 10);

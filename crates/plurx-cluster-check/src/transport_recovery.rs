@@ -38,7 +38,10 @@ use crate::transport_recovery_diagnostics::{
 /// Version 2 replaced the per-cycle resource ceiling and its three zero
 /// margins with the campaign envelope comparison and its allowances. No version 1
 /// artifact was ever produced: the per-cycle contract never completed a
-/// campaign.
+/// campaign. Version 3 adds hiqlite's Raft stream ledger to every sample
+/// (stream sockets, stream tasks, streams in use) and each node's leader role
+/// at its baseline and sample, which the exact per-cycle checks read (role
+/// report version 2 carries the same campaign).
 pub const TRANSPORT_RECOVERY_ARTIFACT_SCHEMA_VERSION: u32 = 3;
 pub const TRANSPORT_RECOVERY_ROLE_REPORT_SCHEMA_VERSION: u32 = 2;
 pub const TRANSPORT_RECOVERY_CYCLES_PER_ROLE: u32 = 20;
@@ -90,6 +93,9 @@ const RESOURCE_BASELINE_WARMUP_CYCLES: u32 = 1;
 const THREAD_ENVELOPE_ALLOWANCE: u64 = 2;
 const SOCKET_ENVELOPE_ALLOWANCE: u64 = 0;
 const OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE: u64 = 0;
+/// Raft streams a live client holds may not rise between samples taken in
+/// the same role.
+const RAFT_STREAMS_IN_USE_ALLOWANCE: u64 = 0;
 /// The envelope is asserted only when the closing window holds at least this
 /// many samples. The statistics above are for the twenty-cycle campaign's
 /// ten-sample closing window; a shorter smoke records and prints its envelope
@@ -306,6 +312,16 @@ impl ProcessResourceCount {
         self.owned_async_tasks
             .saturating_sub(self.raft_stream_async_tasks)
     }
+
+    /// Raft-stream tasks beyond the three every open stream owns (a client's
+    /// supervisor, reader and writer; a server's handler, reader and writer).
+    /// At rest each stream task has its socket, so this is a supervisor
+    /// still reconnecting or a handler that never completed its handshake.
+    #[must_use]
+    pub fn raft_stream_tasks_beyond_three_per_stream(&self) -> u64 {
+        self.raft_stream_async_tasks
+            .saturating_sub(self.raft_stream_sockets.saturating_mul(3))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -321,7 +337,13 @@ pub struct RecoveryNodeResourceEvidence {
     pub node_id: u64,
     pub kind: RecoveryResourceNodeKind,
     pub baseline: ProcessResourceCount,
+    /// Whether this node led the database Raft when its baseline was taken.
+    pub baseline_leader: bool,
     pub post_quiescence: ProcessResourceCount,
+    /// Whether this node led the database Raft at this sample. A leader holds
+    /// every peer's replication streams and a follower none, so counts are
+    /// only comparable between samples taken in the same role.
+    pub post_quiescence_leader: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1843,7 +1865,7 @@ async fn exercise_role_campaign(
         Ok(())
     })
     .await?;
-    let mut baseline_resources: Option<Vec<(u64, ProcessResourceCount)>> = None;
+    let mut baseline_resources: Option<(Vec<(u64, ProcessResourceCount)>, u64)> = None;
     let mut cycles = Vec::with_capacity(cycles_required as usize);
 
     for cycle in 0..cycles_required.saturating_add(RESOURCE_BASELINE_WARMUP_CYCLES) {
@@ -2121,7 +2143,7 @@ async fn exercise_role_campaign(
         } else {
             Instant::now() + RECOVERY_DEADLINE
         };
-        let post_resources = observed_phase(
+        let (post_resources, post_leader) = observed_phase(
             diagnostics,
             "resource_settle",
             cycle,
@@ -2135,7 +2157,7 @@ async fn exercise_role_campaign(
             ),
         )
         .await?;
-        match baseline_resources.as_deref() {
+        match baseline_resources.as_ref().map(|(baseline, _)| baseline.as_slice()) {
             None => println!(
                 "cluster-check: {} baseline resources {}",
                 role.label(),
@@ -2149,13 +2171,18 @@ async fn exercise_role_campaign(
             ),
         }
         if cycle == 0 {
-            baseline_resources = Some(post_resources);
+            baseline_resources = Some((post_resources, post_leader));
             continue;
         }
-        let baseline_resources = baseline_resources
-            .as_deref()
+        let (baseline_resources, baseline_leader) = baseline_resources
+            .as_ref()
             .context("resource baseline warmup did not complete")?;
-        let node_resources = collect_node_resource_evidence(baseline_resources, &post_resources)?;
+        let node_resources = collect_node_resource_evidence(
+            baseline_resources,
+            *baseline_leader,
+            &post_resources,
+            post_leader,
+        )?;
         let evidence = RecoveryCycleEvidence {
             role,
             cycle,
@@ -2200,10 +2227,23 @@ async fn exercise_role_campaign(
             owned_async_tasks: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
         },
     );
-    if !verdict.leaks.is_empty() || !verdict.rises_within_noise.is_empty() {
+    if !verdict.exact_leaks.is_empty()
+        || !verdict.leaks.is_empty()
+        || !verdict.rises_within_noise.is_empty()
+    {
         for line in describe_resource_series(&cycles) {
             println!("cluster-check: {} {line}", role.label());
         }
+    }
+    for line in &verdict.role_references {
+        println!("cluster-check: {} {line}", role.label());
+    }
+    if !verdict.exact_leaks.is_empty() {
+        bail!(
+            "{} campaign leaked resources: {}",
+            role.label(),
+            verdict.exact_leaks.join("; ")
+        );
     }
     if !verdict.rises_within_noise.is_empty() {
         println!(
@@ -2613,12 +2653,28 @@ async fn request_status(
     }
 }
 
+/// One node's answer to [`Request::ProcessResources`].
+#[derive(Debug)]
+struct NodeResourceSample {
+    counts: ProcessResourceCount,
+    raft_connections: Vec<hiqlite::RaftConnectionCount>,
+    raft_leader: Option<u64>,
+}
+
 async fn request_resources(
     cluster: &mut ClusterProcesses,
     node_id: u64,
-) -> Result<ProcessResourceCount> {
+) -> Result<NodeResourceSample> {
     match cluster.request(node_id, Request::ProcessResources).await? {
-        Response::ProcessResources { resources } => Ok(resources),
+        Response::ProcessResources {
+            resources,
+            raft_connections,
+            raft_leader,
+        } => Ok(NodeResourceSample {
+            counts: resources,
+            raft_connections,
+            raft_leader,
+        }),
         response => bail!("unexpected process-resource response: {response:?}"),
     }
 }
@@ -2626,12 +2682,19 @@ async fn request_resources(
 async fn request_resources_for_nodes(
     cluster: &mut ClusterProcesses,
     node_ids: &[u64],
-) -> Result<Vec<(u64, ProcessResourceCount)>> {
+) -> Result<Vec<(u64, NodeResourceSample)>> {
     let mut samples = Vec::with_capacity(node_ids.len());
     for &node_id in node_ids {
         samples.push((node_id, request_resources(cluster, node_id).await?));
     }
     Ok(samples)
+}
+
+/// The leader every sampled node agrees on, if they all name the same one.
+fn agreed_leader(samples: &[(u64, NodeResourceSample)]) -> Option<u64> {
+    let mut leaders = samples.iter().map(|(_, sample)| sample.raft_leader);
+    let first = leaders.next().flatten()?;
+    leaders.all(|leader| leader == Some(first)).then_some(first)
 }
 
 async fn wait_for_applied_index(
@@ -2677,9 +2740,10 @@ async fn wait_for_stable_idle_resources(
     deadline: Instant,
     diagnostics: &RecoveryDiagnostics,
     cycle: u32,
-) -> Result<Vec<(u64, ProcessResourceCount)>> {
+) -> Result<(Vec<(u64, ProcessResourceCount)>, u64)> {
     const PHASE: &str = "stable idle resource sampling";
     let mut previous = None;
+    let mut previous_leader = None;
     let mut stable_samples = 0_usize;
     let mut waiting_on: Option<String> = None;
     loop {
@@ -2687,9 +2751,8 @@ async fn wait_for_stable_idle_resources(
             Ok(remaining) => remaining,
             Err(error) => return Err(annotate_resource_wait(error, waiting_on.as_deref())),
         };
-        let (busy_nodes, unpaired_streams, current) = tokio::time::timeout(remaining, async {
+        let (busy_nodes, samples) = tokio::time::timeout(remaining, async {
             let mut busy_nodes = Vec::new();
-            let mut streams = Vec::with_capacity(node_ids.len());
             for &node_id in node_ids {
                 let status = request_status(cluster, node_id).await?;
                 if status
@@ -2700,11 +2763,9 @@ async fn wait_for_stable_idle_resources(
                 {
                     busy_nodes.push(node_id);
                 }
-                streams.push((node_id, status.transport.raft_connections));
             }
             Ok::<_, anyhow::Error>((
                 busy_nodes,
-                unpaired_raft_streams(&streams),
                 request_resources_for_nodes(cluster, node_ids).await?,
             ))
         })
@@ -2715,8 +2776,20 @@ async fn wait_for_stable_idle_resources(
                 waiting_on.as_deref().unwrap_or("its first complete sample")
             )
         })??;
-        let idle = busy_nodes.is_empty() && unpaired_streams.is_empty();
-        if idle && previous.as_ref() == Some(&current) {
+        // Pairing and the leader come from the same reads as the counts.
+        let unpaired_streams = unpaired_raft_streams(
+            &samples
+                .iter()
+                .map(|(node_id, sample)| (*node_id, sample.raft_connections.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let leader = agreed_leader(&samples);
+        let current = samples
+            .into_iter()
+            .map(|(node_id, sample)| (node_id, sample.counts))
+            .collect::<Vec<_>>();
+        let idle = busy_nodes.is_empty() && unpaired_streams.is_empty() && leader.is_some();
+        if idle && previous.as_ref() == Some(&current) && previous_leader == leader {
             stable_samples = stable_samples.saturating_add(1);
         } else if idle {
             stable_samples = 1;
@@ -2730,17 +2803,19 @@ async fn wait_for_stable_idle_resources(
             stable_samples,
             RESOURCE_STABLE_SAMPLES,
         )?;
-        if stable_samples >= RESOURCE_STABLE_SAMPLES {
-            return Ok(current);
+        if let (true, Some(leader)) = (stable_samples >= RESOURCE_STABLE_SAMPLES, leader) {
+            return Ok((current, leader));
         }
         waiting_on = Some(describe_resource_wait(
             &busy_nodes,
             &unpaired_streams,
+            leader.is_none(),
             &current,
             previous.as_deref(),
             stable_samples,
         ));
         previous = Some(current);
+        previous_leader = leader;
         let remaining = match remaining_before(deadline, PHASE) {
             Ok(remaining) => remaining,
             Err(error) => return Err(annotate_resource_wait(error, waiting_on.as_deref())),
@@ -2771,7 +2846,7 @@ fn annotate_resource_wait(error: anyhow::Error, waiting_on: Option<&str>) -> any
 /// sampled nodes are compared; a stream to a node outside `streams` has no
 /// counterpart to check.
 fn unpaired_raft_streams(streams: &[(u64, Vec<hiqlite::RaftConnectionCount>)]) -> Vec<String> {
-    use hiqlite::RaftConnectionDirection::{Inbound, Outbound};
+    use hiqlite::RaftConnectionDirection::{Inbound, Outbound, Unknown};
     let sampled = streams
         .iter()
         .map(|(node_id, _)| *node_id)
@@ -2793,6 +2868,7 @@ fn unpaired_raft_streams(streams: &[(u64, Vec<hiqlite::RaftConnectionCount>)]) -
                         .or_default()
                         .1 += count.open;
                 }
+                Unknown => {}
             }
         }
     }
@@ -2809,6 +2885,7 @@ fn unpaired_raft_streams(streams: &[(u64, Vec<hiqlite::RaftConnectionCount>)]) -
 fn describe_resource_wait(
     busy_nodes: &[u64],
     unpaired_streams: &[String],
+    no_agreed_leader: bool,
     current: &[(u64, ProcessResourceCount)],
     previous: Option<&[(u64, ProcessResourceCount)]>,
     stable_samples: usize,
@@ -2831,6 +2908,11 @@ fn describe_resource_wait(
             "Raft streams open on one end only ({})",
             unpaired_streams.join("; ")
         );
+    }
+    if no_agreed_leader {
+        // A sample is read against a baseline taken in the same role, so the
+        // cluster has to agree on who leads before it is sampled.
+        return "the nodes to agree on one database Raft leader".to_owned();
     }
     let moved = previous.map(|previous| sample_movement(previous, current));
     let movement = match moved.as_deref() {
@@ -3274,13 +3356,19 @@ type ResourcePick = fn(&ProcessResourceCount) -> u64;
 /// leaks.
 #[derive(Debug, Default, Eq, PartialEq)]
 struct ResourceEnvelopeVerdict {
-    /// Any rise outside Raft streams or in the streams in use, at any cycle,
-    /// and thread envelope rises whose series also rises across the campaign
-    /// or steps up. Any entry fails an asserted campaign.
+    /// Rises outside Raft streams, in the Raft streams in use, or in stream
+    /// tasks beyond three per stream, at any cycle. Any entry fails the
+    /// campaign, however short: nothing here needs a window.
+    exact_leaks: Vec<String>,
+    /// Thread envelope rises whose series also rises across the campaign or
+    /// steps up. Any entry fails an asserted campaign.
     leaks: Vec<String>,
     /// Thread envelope rises with no significant trend or step: jitter.
     /// Printed, never failed.
     rises_within_noise: Vec<String>,
+    /// A node sampled in a role it did not have at the baseline: its first
+    /// sample in that role is the reference for the rest. Printed.
+    role_references: Vec<String>,
 }
 
 /// Every node and resource whose closing band sits above its opening band by
@@ -3309,7 +3397,7 @@ fn resource_envelope_verdict(
         // recoveries, so any rise is something a recovery left behind,
         // whenever it happened, including a single connection in the last
         // cycle.
-        let exact: [(&str, ResourcePick, u64); 3] = [
+        let exact: [(&str, ResourcePick, u64); 4] = [
             (
                 "sockets outside Raft streams",
                 ProcessResourceCount::sockets_outside_raft_streams,
@@ -3321,20 +3409,52 @@ fn resource_envelope_verdict(
                 allowances.owned_async_tasks,
             ),
             (
+                "Raft stream tasks beyond three per stream",
+                ProcessResourceCount::raft_stream_tasks_beyond_three_per_stream,
+                allowances.owned_async_tasks,
+            ),
+            (
                 "Raft streams in use",
                 |count| count.raft_streams_in_use,
-                allowances.sockets,
+                RAFT_STREAMS_IN_USE_ALLOWANCE,
             ),
         ];
+        // A leader holds every peer's replication streams and a follower none,
+        // so a sample is read against the baseline only in the role the
+        // baseline was taken in. A node first sampled in the other role makes
+        // that sample its reference in that role.
+        let first = ordered
+            .first()
+            .and_then(|cycle| cycle.node_resources.get(position));
+        let mut role_noted = false;
         for (resource, pick, allowance) in exact {
+            let mut reference: [Option<u64>; 2] = [None, None];
+            if let Some(first) = first {
+                reference[usize::from(first.baseline_leader)] = Some(pick(&first.baseline));
+            }
             for cycle in &ordered {
                 let Some(record) = cycle.node_resources.get(position) else {
                     continue;
                 };
-                let before = pick(&record.baseline);
+                let role = usize::from(record.post_quiescence_leader);
                 let after = pick(&record.post_quiescence);
+                let Some(before) = reference[role] else {
+                    reference[role] = Some(after);
+                    if !role_noted {
+                        role_noted = true;
+                        verdict.role_references.push(format!(
+                            "node {} was sampled as {} at cycle {} and as {} at the baseline; \
+                             that cycle is its reference in that role",
+                            node.node_id,
+                            if record.post_quiescence_leader { "leader" } else { "follower" },
+                            cycle.cycle,
+                            if record.baseline_leader { "leader" } else { "follower" },
+                        ));
+                    }
+                    continue;
+                };
                 if after > before.saturating_add(allowance) {
-                    verdict.leaks.push(format!(
+                    verdict.exact_leaks.push(format!(
                         "node {} {resource} rose {before} -> {after} at cycle {} (allowance {allowance})",
                         node.node_id, cycle.cycle
                     ));
@@ -3490,7 +3610,9 @@ fn describe_resource_series(cycles: &[RecoveryCycleEvidence]) -> Vec<String> {
 /// asked over all the cycles at once, by [`resource_envelope_verdict`].
 fn collect_node_resource_evidence(
     baselines: &[(u64, ProcessResourceCount)],
+    baseline_leader: u64,
     post_resources: &[(u64, ProcessResourceCount)],
+    post_leader: u64,
 ) -> Result<Vec<RecoveryNodeResourceEvidence>> {
     if baselines.len() != post_resources.len() {
         bail!("resource baseline and post-quiescence node counts differ");
@@ -3510,7 +3632,9 @@ fn collect_node_resource_evidence(
                 RecoveryResourceNodeKind::PersistentSourceVoter
             },
             baseline: baseline.clone(),
+            baseline_leader: *node_id == baseline_leader,
             post_quiescence: post_quiescence.clone(),
+            post_quiescence_leader: *node_id == post_leader,
         });
     }
     Ok(evidence)
@@ -4008,38 +4132,74 @@ pub(super) async fn recovery_runtime_status(client: &Client) -> Result<RecoveryR
     })
 }
 
-pub(super) fn process_resources(_client: &Client) -> Result<ProcessResourceCount> {
+/// One node's resource sample: the counts, the Raft stream ledger they were
+/// read with, and the leader the node saw.
+///
+/// The ledger and the owned-task counts are read before and after the
+/// `/proc` scan, and the scan is repeated until both reads agree, so the
+/// sockets and tasks taken out as Raft streams are the ones the scan saw: a
+/// stream opening or closing mid-scan would otherwise read as a socket
+/// outside the streams, or hide one.
+pub(super) async fn process_resources(
+    _client: &Client,
+) -> Result<(
+    ProcessResourceCount,
+    Vec<hiqlite::RaftConnectionCount>,
+    Option<u64>,
+)> {
     #[cfg(target_os = "linux")]
     {
-        let threads = u64::try_from(std::fs::read_dir("/proc/self/task")?.count())?;
-        let mut sockets = 0_u64;
-        for entry in std::fs::read_dir("/proc/self/fd")? {
-            let link = std::fs::read_link(entry?.path());
-            if link
-                .as_ref()
-                .is_ok_and(|path| path.to_string_lossy().starts_with("socket:["))
-            {
-                sockets = sockets.saturating_add(1);
+        const ATTEMPTS: usize = 8;
+        let raft_leader = _client.metrics_db().await?.current_leader;
+        let status = _client.local_snapshot_transport_status()?;
+        let ledger = |snapshot: &hiqlite::SnapshotTransportStatus| {
+            (
+                snapshot.raft_connections.clone(),
+                snapshot.owned_async_tasks,
+                snapshot.raft_connection_async_tasks,
+            )
+        };
+        for _ in 0..ATTEMPTS {
+            let before = ledger(&status.snapshot());
+            let threads = u64::try_from(std::fs::read_dir("/proc/self/task")?.count())?;
+            let mut sockets = 0_u64;
+            for entry in std::fs::read_dir("/proc/self/fd")? {
+                let link = std::fs::read_link(entry?.path());
+                if link
+                    .as_ref()
+                    .is_ok_and(|path| path.to_string_lossy().starts_with("socket:["))
+                {
+                    sockets = sockets.saturating_add(1);
+                }
             }
-        }
-        let transport = _client.local_snapshot_transport_status()?.snapshot();
-        let mut raft_stream_sockets = 0_u64;
-        let mut raft_streams_in_use = 0_u64;
-        for stream in &transport.raft_connections {
-            raft_stream_sockets = raft_stream_sockets.saturating_add(stream.open);
-            if stream.direction == hiqlite::RaftConnectionDirection::Outbound {
-                raft_streams_in_use =
-                    raft_streams_in_use.saturating_add(stream.open.saturating_sub(stream.parked));
+            let after = ledger(&status.snapshot());
+            if before != after {
+                continue;
             }
+            let (raft_connections, owned_async_tasks, raft_stream_async_tasks) = after;
+            let mut raft_stream_sockets = 0_u64;
+            let mut raft_streams_in_use = 0_u64;
+            for stream in &raft_connections {
+                raft_stream_sockets = raft_stream_sockets.saturating_add(stream.open);
+                if stream.direction == hiqlite::RaftConnectionDirection::Outbound {
+                    raft_streams_in_use = raft_streams_in_use
+                        .saturating_add(stream.open.saturating_sub(stream.parked));
+                }
+            }
+            return Ok((
+                ProcessResourceCount {
+                    threads,
+                    sockets,
+                    owned_async_tasks,
+                    raft_stream_sockets,
+                    raft_stream_async_tasks,
+                    raft_streams_in_use,
+                },
+                raft_connections,
+                raft_leader,
+            ));
         }
-        Ok(ProcessResourceCount {
-            threads,
-            sockets,
-            owned_async_tasks: transport.owned_async_tasks,
-            raft_stream_sockets,
-            raft_stream_async_tasks: transport.raft_connection_async_tasks,
-            raft_streams_in_use,
-        })
+        bail!("Raft stream ledger changed during each of {ATTEMPTS} process resource scans")
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -4571,7 +4731,13 @@ fn validate_role_campaign(
         let cycle_baselines = cycle
             .node_resources
             .iter()
-            .map(|sample| (sample.node_id, sample.baseline.clone()))
+            .map(|sample| {
+                (
+                    sample.node_id,
+                    sample.baseline.clone(),
+                    sample.baseline_leader,
+                )
+            })
             .collect::<Vec<_>>();
         if established_resource_baselines
             .as_ref()
@@ -4727,16 +4893,17 @@ fn validate_campaign_resource_envelopes(
             role.label()
         );
     }
+    let verdict = resource_envelope_verdict(&recomputed, &campaign.cycles, context.allowances);
+    let mut leaks = verdict.exact_leaks;
     if context.resource_envelope_asserted {
-        let leaks =
-            resource_envelope_verdict(&recomputed, &campaign.cycles, context.allowances).leaks;
-        if !leaks.is_empty() {
-            bail!(
-                "{} recovery campaign leaked resources: {}",
-                role.label(),
-                leaks.join("; ")
-            );
-        }
+        leaks.extend(verdict.leaks);
+    }
+    if !leaks.is_empty() {
+        bail!(
+            "{} recovery campaign leaked resources: {}",
+            role.label(),
+            leaks.join("; ")
+        );
     }
     Ok(())
 }
@@ -4757,6 +4924,45 @@ fn validate_cycle_resources(cycle: &RecoveryCycleEvidence) -> Result<()> {
         };
         if sample.node_id != expected_node || sample.kind != expected_kind {
             bail!("node {expected_node} resource evidence is out of order or mislabelled");
+        }
+        for (label, counts) in [
+            ("baseline", &sample.baseline),
+            ("post-quiescence", &sample.post_quiescence),
+        ] {
+            if counts.raft_stream_sockets > counts.sockets
+                || counts.raft_stream_async_tasks > counts.owned_async_tasks
+                || counts.raft_streams_in_use > counts.raft_stream_sockets
+            {
+                bail!(
+                    "node {expected_node} {label} resources count more in Raft streams than in \
+                     the process: {counts:?}"
+                );
+            }
+        }
+    }
+    for (label, leaders) in [
+        (
+            "baseline",
+            cycle
+                .node_resources
+                .iter()
+                .filter(|sample| sample.baseline_leader)
+                .count(),
+        ),
+        (
+            "post-quiescence",
+            cycle
+                .node_resources
+                .iter()
+                .filter(|sample| sample.post_quiescence_leader)
+                .count(),
+        ),
+    ] {
+        if leaders != 1 {
+            bail!(
+                "recovery cycle {} {label} resources name {leaders} leaders",
+                cycle.cycle
+            );
         }
     }
     Ok(())

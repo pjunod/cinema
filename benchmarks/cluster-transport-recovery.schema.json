@@ -108,12 +108,21 @@
     "nodeResource": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["node_id", "kind", "baseline", "post_quiescence"],
+      "required": [
+        "node_id",
+        "kind",
+        "baseline",
+        "baseline_leader",
+        "post_quiescence",
+        "post_quiescence_leader"
+      ],
       "properties": {
         "node_id": { "type": "integer", "minimum": 1, "maximum": 4 },
         "kind": { "$ref": "#/$defs/resourceNodeKind" },
         "baseline": { "$ref": "#/$defs/resources" },
-        "post_quiescence": { "$ref": "#/$defs/resources" }
+        "baseline_leader": { "type": "boolean" },
+        "post_quiescence": { "$ref": "#/$defs/resources" },
+        "post_quiescence_leader": { "type": "boolean" }
       }
     },
     "image": {
