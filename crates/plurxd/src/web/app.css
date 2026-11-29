@@ -1602,10 +1602,39 @@
   .specs .trkfold .trkmore{color:var(--muted);font-size:12px;white-space:nowrap}
   .specs .trkfold .trkrest{margin-top:6px}
   .specs .langnote{color:var(--muted);font-size:12px;margin-top:4px}
-  .specs .plays-on{list-style:none;margin:0;padding:0;display:grid;gap:2px}
-  .specs .plays-on li{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
-  .specs .plays-on li span:last-child{color:var(--good)}
-  .specs .plays-on li.plays-caution span:last-child{color:var(--warn)}
+  /* Labelled facts: a value over a small label, wrapping as a row of cells.
+     Never a dot-separated string (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md). */
+  .specs .facts{display:flex;flex-wrap:wrap;gap:6px 20px;min-width:0}
+  .specs .fact{display:flex;flex-direction:column;min-width:0}
+  .specs .fact .fv{font-weight:500;color:var(--text);white-space:nowrap}
+  .specs .fact .fl{font-size:11px;color:var(--muted)}
+  .specs .fact.dv .fv{color:#c99a2b}
+  .specs .fact.wide{flex:1 1 220px}
+  .specs .fact.wide .fv{white-space:normal;word-break:break-all;font-weight:400;color:var(--muted)}
+  /* The Picture row: what plays now, what an enhancement adds, Prepare under
+     it, and the stage timeline behind a native disclosure. Flat, hairline. */
+  .specs .pic{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0}
+  .specs details.pic>summary{list-style:none;cursor:pointer}
+  .specs details.pic>summary::-webkit-details-marker{display:none}
+  .specs details.pic>summary{display:flex;flex-direction:column;gap:2px}
+  .specs .pic-next{color:var(--muted);font-size:12.5px}
+  .specs .pic-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;vertical-align:1px}
+  .specs .pic-dot.enh{background:var(--enhance)}
+  .specs .pic-dot.wait{border:1.5px solid var(--warn)}
+  .specs .pic-dot.run{background:var(--warn)}
+  .specs .pic-dot.off{border:1.5px solid var(--muted)}
+  .specs .pic-act{background:none;border:0;padding:0 0 0 14px;min-height:32px;color:var(--accent);font:inherit;font-weight:500;cursor:pointer}
+  .specs .pic-act::after{content:" ›"}
+  .specs .pic-act:disabled{color:var(--muted);cursor:default}
+  .stages{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column}
+  .stages .stg{display:grid;grid-template-columns:16px minmax(0,1fr) auto;column-gap:10px;padding:7px 0;border-bottom:1px solid var(--line);font-size:13px;align-items:start}
+  .stages .stg:last-child{border-bottom:0}
+  .stages .stg .m{width:10px;height:10px;border-radius:50%;border:1.5px solid var(--line);margin-top:4px}
+  .stages .stg.done .m{background:var(--good);border-color:var(--good)}
+  .stages .stg.current .m{background:var(--enhance);border-color:var(--enhance);box-shadow:0 0 0 4px color-mix(in srgb,var(--enhance) 18%,transparent)}
+  .stages .stg.todo{color:var(--muted)}
+  .stages .stg .d{display:block;color:var(--muted);font-size:12px}
+  .stages .stg .r{font-size:12px;white-space:nowrap}
   /* Pre-play pickers. Deliberately inside the version block: the tracks belong
      to one file, and a multi-version item must not offer one item-wide choice
      that half its files cannot honour. */

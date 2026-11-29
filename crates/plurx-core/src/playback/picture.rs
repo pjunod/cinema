@@ -144,7 +144,9 @@ pub struct PictureOutlook {
 
 fn now_label(source: &SourcePicture<'_>, delivered: &DeliveredPicture) -> String {
     let source_hdr = source.dv_profile.is_some()
-        || source.hdr.is_some_and(|hdr| !hdr.eq_ignore_ascii_case("sdr"));
+        || source
+            .hdr
+            .is_some_and(|hdr| !hdr.eq_ignore_ascii_case("sdr"));
     match delivered.dynamic_range {
         "dolby_vision" => match (delivered.dv_profile, source.dv_profile) {
             (Some(7), _) if source.el_present == Some(true) => match source.el_kind {
