@@ -658,9 +658,10 @@ function sharingPaint(){
   if(node){
     // Status and list refreshes repaint the page; keep the field being typed in.
     const active=typeof document.activeElement!=="undefined"?/** @type {HTMLInputElement|null} */(document.activeElement):null,focus=active?.id&&node.contains?.(active)?{id:active.id,start:active.selectionStart,end:active.selectionEnd}:null;
-    const open=new Set([...(node.querySelectorAll?.("details[data-keep][open]")||[])].map(d=>d.dataset.keep));
+    const kept=()=>/** @type {HTMLDetailsElement[]} */([...(node.querySelectorAll?.("details[data-keep]")||[])]);
+    const open=new Set(kept().filter(d=>d.open).map(d=>d.dataset.keep));
     node.innerHTML=sharingManagementHTML();
-    for(const d of node.querySelectorAll?.("details[data-keep]")||[])if(open.has(d.dataset.keep))d.open=true;
+    for(const d of kept())if(open.has(d.dataset.keep))d.open=true;
     if(focus){const again=/** @type {HTMLInputElement|null} */(document.getElementById(focus.id));again?.focus?.();try{if(focus.start!=null){const end=String(again?.value??"").length;again?.setSelectionRange?.(Math.min(focus.start,end),Math.min(focus.end,end));}}catch{}}
   }
   sharingScheduleSetup();sharingScheduleConnection();sharingScheduleRefresh();sharingScheduleFreshness();}
