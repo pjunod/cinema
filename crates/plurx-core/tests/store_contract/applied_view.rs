@@ -416,6 +416,81 @@ async fn sharing_watch_wakes_on_its_own_table_only() {
         .expect("the libraries write wakes its watch");
 }
 
+#[cfg(feature = "cluster-read-cost-validation")]
+#[tokio::test]
+async fn applied_library_cancellation_advances_the_receipt_watch() {
+    use plurx_core::store::background_jobs::CancelJob;
+    use plurx_core::store::background_jobs_library::{
+        LibraryTrigger, LibraryWorkInput, LibraryWorkQuery, NewLibraryWork,
+    };
+    use plurx_core::store::LIBRARY_RECEIPT_WATCH_TABLE;
+
+    let node = EmbeddedSingleton::start().await;
+    let library = node
+        .store
+        .create_library(&NewLibrary {
+            name: "Live receipt".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![PathBuf::from("/live-receipt")],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    node.store
+        .enqueue_library_work(NewLibraryWork {
+            request_id: "live-receipt".into(),
+            library_id: library.id,
+            input: LibraryWorkInput::Full {
+                refresh: false,
+                trigger: LibraryTrigger::Manual,
+            },
+            now_ms: 1000,
+        })
+        .await
+        .expect("admit library request");
+    let query = || LibraryWorkQuery {
+        request_id: Some("live-receipt".into()),
+        limit: 1,
+        ..Default::default()
+    };
+    let queued = node
+        .store
+        .library_work_requests(query())
+        .await
+        .expect("queued receipt");
+    let view = node.view(PassiveRaftMetrics::validation_bounded_ready_applied(
+        node.applied_index(),
+    ));
+    let watch = view.watch(&[LIBRARY_RECEIPT_WATCH_TABLE]);
+    assert!(watch.unchanged());
+    node.store
+        .cancel_job(CancelJob {
+            job_id: queued[0].job_id.clone(),
+            now_ms: 1001,
+        })
+        .await
+        .expect("cancel through the replicated store");
+    assert!(
+        !watch.unchanged(),
+        "applying cancellation must invalidate the scan receipt"
+    );
+    let settled = node
+        .store
+        .library_work_requests(query())
+        .await
+        .expect("settled receipt");
+    assert_eq!(settled[0].state, "cancelled");
+    let watch = view.watch(&[LIBRARY_RECEIPT_WATCH_TABLE]);
+    node.store
+        .validation_reset_contract_state()
+        .await
+        .expect("reset receipts");
+    assert!(
+        !watch.unchanged(),
+        "reset must invalidate the receipt watch"
+    );
+}
+
 /// Reset uses real replicated deletes: clearing work must invalidate both
 /// watches even when SQLite could otherwise truncate the whole table.
 #[cfg(feature = "cluster-read-cost-validation")]

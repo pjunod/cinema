@@ -110,6 +110,9 @@ pub const WORK_WATCH_TABLES: &[&str] = &["offline_source_probes", "offline_packa
 #[cfg(feature = "hiqlite-store")]
 pub const PEER_AUTH_WATCH_TABLES: &[&str] = &["cluster_node_activity_keys"];
 
+/// A durable library receipt's terminal status changes in its waiter row.
+pub const LIBRARY_RECEIPT_WATCH_TABLE: &str = "background_job_waiters";
+
 /// Every table the applied mark registers, in slot order.
 pub fn applied_mark_tables() -> impl Iterator<Item = &'static str> {
     let tables = APPLIED_VIEW_TABLES.iter().chain(SHARING_WATCH_TABLES);
@@ -117,10 +120,11 @@ pub fn applied_mark_tables() -> impl Iterator<Item = &'static str> {
     let tables = tables.chain(crate::cluster::membership::directory::ROSTER_TABLES.iter());
     let tables = tables.chain(WORK_WATCH_TABLES);
     #[cfg(feature = "hiqlite-store")]
-    let tables = tables
-        .chain(PEER_AUTH_WATCH_TABLES)
-        .chain(&["cluster_node_capabilities"]);
-    tables.copied()
+    let tables = tables.chain(PEER_AUTH_WATCH_TABLES);
+    let tables = tables.copied().chain([LIBRARY_RECEIPT_WATCH_TABLE]);
+    #[cfg(feature = "hiqlite-store")]
+    let tables = tables.chain(["cluster_node_capabilities"]);
+    tables
 }
 
 /// A table observer's wait for its next look. Armed before the
@@ -1131,7 +1135,7 @@ impl AppliedView {
     }
 
     /// Arm a [`SharingWatch`] over `tables` (each from
-    /// [`SHARING_WATCH_TABLES`] or [`APPLIED_VIEW_TABLES`]).
+    /// [`applied_mark_tables`]).
     #[must_use]
     pub fn sharing_watch(&self, tables: &[&str]) -> SharingWatch {
         self.watch(tables)
@@ -1720,14 +1724,17 @@ mod tests {
         );
         #[cfg(feature = "hiqlite-store")]
         {
-            assert_eq!(tables.len(), 21);
+            assert_eq!(tables.len(), 22);
             assert_eq!(
                 &tables[17..19],
                 &["offline_source_probes", "offline_packages"]
             );
             assert_eq!(tables[19], "cluster_node_activity_keys");
-            assert_eq!(tables[20], "cluster_node_capabilities");
+            assert_eq!(tables[20], "background_job_waiters");
+            assert_eq!(tables[21], "cluster_node_capabilities");
         }
+        #[cfg(not(feature = "hiqlite-store"))]
+        assert_eq!(tables.last(), Some(&"background_job_waiters"));
         assert!(tables.len() <= 32, "fork applied mark slot capacity");
         assert!(
             !super::TableWatch::Interval.unchanged(),
