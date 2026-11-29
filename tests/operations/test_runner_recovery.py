@@ -52,7 +52,8 @@ class RunnerRecoveryCase(unittest.TestCase):
     def test_short_host_defers_vm_boot(self):
         result = self.run_pass(available=11)
         self.assertFalse(any(c[1] == "start" for c in self.commands))
-        self.assertIn("insufficient host memory", result["deferred"][0])
+        self.assertIn("insufficient host memory: 11.0 GiB available, 12.0 GiB required",
+                      result["deferred"][0])
 
     def test_intentional_maintenance_is_not_undone(self):
         self.instance["expanded_config"]["boot.autostart"] = "false"
@@ -124,7 +125,8 @@ class RunnerRecoveryCase(unittest.TestCase):
         result = watchdog.recover(self.config, self.state, execute=execute,
                                   memory=lambda: 13 * watchdog.GIB, host="lab6", now=10000)
         self.assertFalse(any(c[1] == "start" for c in self.commands))
-        self.assertIn("insufficient host memory", result["deferred"][0])
+        self.assertRegex(result["deferred"][0],
+                         r"insufficient host memory: -?\d+\.\d GiB available, \d+\.\d GiB required$")
 
 
 class RunnerReconcileCase(unittest.TestCase):
