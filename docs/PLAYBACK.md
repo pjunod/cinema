@@ -494,8 +494,8 @@ native HLS, clients still consult each track's `native` flag: ASS/SSA and
 `mov_text` are extractable text but require a burn rather than a native
 rendition, so this bitmap-specific field does not classify them.
 
-`subtitle_route` names which of the four routes — `native`, `overlay`,
-`sidecar`, or `burn` — will *produce* the cues, and is absent when nothing is
+`subtitle_route` names which of the routes — `native`, `overlay`,
+`sidecar`, `burn`, or `unavailable` — will *produce* the cues, and is absent when nothing is
 selected. It is additive, so a client that does not read it behaves exactly as
 before. The routes themselves are defined once, under
 [Subtitles](#subtitles--three-independent-delivery-questions).
@@ -638,15 +638,19 @@ unsupported, not a preparation state. VobSub and XSUB remain burn-only.
 
 Those flags say what a track *could* be. For the track actually selected,
 `/decision` collapses them into one answer, `selection.subtitle_route`, and
-these four values are the whole set. The server decides them in this order, so
-a track that qualifies for two takes the earlier one:
+these five values are the whole set. Each is one `SubtitleKind` from
+`plurx_core::tracks::subtitle_kind`, the single classification the track
+list, the `.vtt` route, the burn plan, translation, the Jellyfin answers and
+the ride-along store all read. A codec has a deliverable kind only when ffmpeg
+has a built-in decoder for it; an unknown name is `unavailable`, never text:
 
 | `subtitle_route` | Chosen when | Where the cues come from |
 |---|---|---|
 | `overlay` | the PGS overlay is enabled and serving this track | authenticated manifest plus immutable PNGs, composited by the client over untouched video |
 | `native` | the codec survives conversion to WebVTT | an HLS rendition the player selects itself |
 | `sidecar` | the track is text but cannot be a rendition — ASS/SSA, `mov_text` | `GET /files/{id}/subs/{i}.vtt`, and only ever as a manual pick, since these are not eligible as a default |
-| `burn` | nothing above applies | drawn into the frames by the transcode, subject to the HDR guard above |
+| `burn` | an image format with no overlay route — VobSub, XSUB, DVB, or PGS while the overlay is off | drawn into the frames by the transcode with the bitmap `overlay` graph, subject to the HDR guard above |
+| `unavailable` | no built-in decoder reads the codec — DVB teletext, ARIB, TTML, an unclassified name | nowhere: left out of the native `subtitles` list so no client offers a pick that can only fail; an explicit ask by index is refused by name on every route (`.vtt` 400, `subtitle_not_text`, `vod_subtitle_undeliverable`) |
 
 The field says how the cues are *produced*, not which transport carries them: a
 `native` rendition and a `burn` both ride the same HLS session. Clients may
