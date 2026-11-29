@@ -6586,7 +6586,7 @@ async fn actual_source_unclocked_start() {
 #[test]
 fn every_typed_source_start_refusal_is_relayable() {
     use SourceStartFailure as F;
-    fn every() -> [F; 18] {
+    fn every() -> [F; 19] {
         // Compile-time completeness: adding a variant breaks this match.
         let _ = |failure: F| match failure {
             F::Unavailable
@@ -6601,6 +6601,7 @@ fn every_typed_source_start_refusal_is_relayable() {
             | F::CopyHevcInspectionFailed
             | F::HevcConfigurationUnsupported
             | F::SourceDeclarationUnsupported(_)
+            | F::CopyRecipeDisagrees(_)
             | F::Capacity
             | F::Conflict
             | F::Unresolved
@@ -6621,6 +6622,7 @@ fn every_typed_source_start_refusal_is_relayable() {
             F::CopyHevcInspectionFailed,
             F::HevcConfigurationUnsupported,
             F::SourceDeclarationUnsupported("bit_depth"),
+            F::CopyRecipeDisagrees("transfer"),
             F::Capacity,
             F::Conflict,
             F::Unresolved,
@@ -6664,6 +6666,26 @@ fn a_source_declaration_refusal_answers_its_own_code_and_condition() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(code, "source_declaration_unsupported");
     assert!(message.contains("bit_depth"), "{message}");
+    assert!(super::SOURCE_START_REFUSAL_CODES.contains(&code));
+}
+
+/// A head that disagrees with the delivery's own copy recipe answers its own
+/// typed 422, not the file-declaration code, and names the condition.
+#[test]
+fn a_copy_recipe_disagreement_answers_its_own_code_and_condition() {
+    let producer =
+        crate::transcode::source_actor::SourceWorkerError::CopyRecipeDisagrees("transfer");
+    let ApiError::Typed {
+        status,
+        code,
+        message,
+    } = SourceStartFailure::from(producer).response()
+    else {
+        panic!("a typed refusal");
+    };
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code, "copy_recipe_disagrees");
+    assert!(message.contains("transfer"), "{message}");
     assert!(super::SOURCE_START_REFUSAL_CODES.contains(&code));
 }
 

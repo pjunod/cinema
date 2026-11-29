@@ -368,6 +368,10 @@ pub(crate) enum SourceWorkerError {
     /// ([`crate::http::hls::CopyHeadRefusal::condition`]). A rescan reads the
     /// same bytes, so this is never `RescanRequired`.
     SourceDeclarationUnsupported(&'static str),
+    /// The copy head disagrees with what this delivery's copy recipe asked
+    /// for, named by its condition: possibly the recipe's fault, not the
+    /// file's.
+    CopyRecipeDisagrees(&'static str),
     Capacity,
     Conflict,
     Deadline,
@@ -384,6 +388,7 @@ impl From<&crate::http::hls::CopyHeadRefusal> for SourceWorkerError {
             Class::ScanFactMissing => Self::RescanRequired,
             Class::SourceDeclaration => Self::SourceDeclarationUnsupported(refusal.condition()),
             Class::Client => Self::Unsupported,
+            Class::CopyRecipe => Self::CopyRecipeDisagrees(refusal.condition()),
         }
     }
 }

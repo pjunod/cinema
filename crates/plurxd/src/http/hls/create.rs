@@ -7473,6 +7473,10 @@ pub(crate) enum CopyHeadRefusalClass {
     /// The head is what the scan promised; this client's capabilities do not
     /// admit it.
     Client,
+    /// The head disagrees with what this delivery's own copy recipe asked the
+    /// muxer to write (a Dolby Vision record kept or dropped, the transfer it
+    /// signals), so the fault may be the recipe's rather than the file's.
+    CopyRecipe,
 }
 
 /// The one condition that refused a copy head, with what the head declared
@@ -7590,7 +7594,7 @@ impl CopyHeadRefusal {
     /// bytes the scan read: only a fact the scan never recorded is a rescan's
     /// to supply.
     pub(crate) fn class(&self) -> CopyHeadRefusalClass {
-        use CopyHeadRefusalClass::{Client, ScanFactMissing, SourceDeclaration};
+        use CopyHeadRefusalClass::{Client, CopyRecipe, ScanFactMissing, SourceDeclaration};
         match self {
             Self::Codec { scan: None, .. }
             | Self::Profile { scan: None, .. }
@@ -7599,6 +7603,7 @@ impl CopyHeadRefusal {
             | Self::BitDepth { scan: None, .. }
             | Self::DolbyVisionProfileMissing => ScanFactMissing,
             Self::NotACopy | Self::ClientDecoder { .. } | Self::ClientSampleEntry { .. } => Client,
+            Self::DolbyVisionConfig { .. } | Self::Transfer { .. } => CopyRecipe,
             Self::HeadUnreadable(_)
             | Self::CodecProfileUnknown { .. }
             | Self::EmptyRaster { .. }
@@ -7608,9 +7613,7 @@ impl CopyHeadRefusal {
             | Self::Height { .. }
             | Self::BitDepth { .. }
             | Self::ChromaFormat { .. }
-            | Self::DolbyVisionConfig { .. }
             | Self::DeliveredRangeUnknown { .. }
-            | Self::Transfer { .. }
             | Self::SampleEntryUnreadable { .. }
             | Self::DolbyVisionSampleEntry { .. } => SourceDeclaration,
         }
@@ -8279,6 +8282,18 @@ mod source_copy_head_tests {
         assert_eq!(
             SourceWorkerError::from(&refusal),
             SourceWorkerError::SourceDeclarationUnsupported("chroma_format")
+        );
+        // A transfer the muxer did not write as the delivery asked is the
+        // copy recipe's disagreement, not proven to be the file's.
+        let mut pq = good.clone();
+        pq.color = Some((9, 16, 9, false));
+        let refusal = validate_prepared_copy_head(&file(), &caps, (false, false), &pq)
+            .expect_err("an SDR delivery's head claims PQ");
+        assert_eq!(refusal.condition(), "transfer");
+        assert_eq!(refusal.class(), CopyHeadRefusalClass::CopyRecipe);
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::CopyRecipeDisagrees("transfer")
         );
     }
     #[test]
