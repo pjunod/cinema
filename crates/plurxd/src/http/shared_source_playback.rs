@@ -39,6 +39,7 @@ struct SourceStartInput {
 #[derive(Default)]
 pub(crate) struct SourceStartRegistry {
     forwarding: forwarding::ForwardingRegistry,
+    superseded_drains: Mutex<BTreeMap<Uuid, tokio::task::JoinHandle<()>>>,
     entries: std::sync::Mutex<Vec<std::sync::Arc<SourceStartEntry>>>,
     settled: std::sync::Mutex<std::collections::VecDeque<std::sync::Arc<SourceStartEntry>>>,
     #[cfg(test)]
@@ -1268,8 +1269,8 @@ async fn end(
                 &headers,
                 &hash,
                 &viewer,
-                &input.start,
-                input.known.as_ref(),
+                &input,
+                connection.as_ref().map(|extension| &extension.0),
                 missing,
             ))
             .await
@@ -1280,25 +1281,15 @@ async fn end(
         .validate_known(input.known.as_ref())
         .map_err(SourceStartFailure::response)?;
     let owner = entry.end(std::sync::Arc::new(state.clone()));
-    let mut drivers = Vec::with_capacity(2);
-    if let Some(ingress) = headers.forwarded_ingress() {
-        drivers.push(ingress.driver.clone());
-    }
-    if let Some(connection) = connection.as_ref() {
-        if let Ok(captured) = state
-            .sharing
-            .accepted_drivers
-            .capture(&connection.0, &state.node_id)
-        {
-            drivers.push(captured.id().clone());
-        }
-    }
-    for driver in drivers {
-        if ingress::end_uses_registered_driver(&state, &entry, &driver).await? {
-            // Either the ingress writer or a pooled internal writer may carry
-            // existing media debt. Return before waiting for that same writer.
-            return Err(SourceStartFailure::Unresolved.response());
-        }
+    let drivers = ingress::end_request_drivers(
+        &state,
+        &headers,
+        connection.as_ref().map(|extension| &extension.0),
+    );
+    if ingress::end_uses_registered_driver(&state, &entry, &drivers).await? {
+        // Either the ingress writer or a pooled internal writer may carry
+        // existing media debt. Return before waiting for that same writer.
+        return Err(SourceStartFailure::Unresolved.response());
     }
     let receipt = owner
         // A different driver may await the retained owner for a bounded reply;

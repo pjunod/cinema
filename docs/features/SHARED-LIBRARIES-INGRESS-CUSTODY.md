@@ -105,6 +105,9 @@ when writing the receipt. Transient Store errors leave the scan eligible
 for retry on the next applied event. A signed ACK can finish settlement
 after the last live ingress closes.
 Only an explicit End may request a graceful drain of an active connection.
+An End on a registered connection returns a retryable 503 so that same
+connection can complete its response. A bounded task keeps the drain and
+settlement running while the request returns.
 
 1. Check the exact media owner and writer lifetime before changing custody.
 2. Seal the ledger and record supersession for slots whose old boots are

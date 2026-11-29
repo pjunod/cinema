@@ -766,7 +766,7 @@ pub(super) async fn execute_forward_unassigned_cleanup(
         .map_err(SourceStartFailure::response)?;
     if path.ends_with("/end") {
         let owner = entry.end(Arc::new(state.clone()));
-        if end_uses_registered_driver(state, &entry, &ingress.driver).await? {
+        if end_uses_registered_driver(state, &entry, std::slice::from_ref(&ingress.driver)).await? {
             return Err(unavailable());
         }
         return owner
@@ -1105,24 +1105,58 @@ pub(super) async fn retire_custody(
     .await
 }
 
+pub(super) fn end_request_drivers(
+    state: &crate::state::AppState,
+    headers: &SourceHeaders,
+    connection: Option<&crate::SharingConnectionCancellation>,
+) -> Vec<crate::sharing_connection_custody::AcceptedDriverId> {
+    let mut drivers = Vec::with_capacity(2);
+    if let Some(ingress) = headers.forwarded_ingress() {
+        drivers.push(ingress.driver.clone());
+    }
+    if let Some(captured) = connection.and_then(|connection| {
+        state
+            .sharing
+            .accepted_drivers
+            .capture(connection, &state.node_id)
+            .ok()
+    }) {
+        drivers.push(captured.id().clone());
+    }
+    drivers
+}
+
 pub(super) async fn end_uses_registered_driver(
     state: &crate::state::AppState,
     entry: &SourceStartEntry,
-    driver: &crate::sharing_connection_custody::AcceptedDriverId,
+    drivers: &[crate::sharing_connection_custody::AcceptedDriverId],
 ) -> Result<bool, ApiError> {
     let Some(value) = actual_assignment(entry) else {
         return Ok(false);
     };
+    assignment_end_uses_registered_driver(state, &value, drivers).await
+}
+
+pub(super) async fn assignment_end_uses_registered_driver(
+    state: &crate::state::AppState,
+    value: &SourceDispatchAssignment,
+    drivers: &[crate::sharing_connection_custody::AcceptedDriverId],
+) -> Result<bool, ApiError> {
+    if drivers.is_empty() {
+        return Ok(false);
+    }
     let ledger = state
         .store
-        .source_ingress_custody(&value)
+        .source_ingress_custody(value)
         .await
         .map_err(|_| unavailable())?
         .ok_or_else(unavailable)?;
     let same_driver = ledger.state.open().any(|slot| {
-        slot.boot_id == driver.boot_id
-            && slot.connection_id == driver.connection_id
-            && slot.driver_sequence == driver.driver_sequence
+        drivers.iter().any(|driver| {
+            slot.boot_id == driver.boot_id
+                && slot.connection_id == driver.connection_id
+                && slot.driver_sequence == driver.driver_sequence
+        })
     });
     Ok(same_driver)
 }

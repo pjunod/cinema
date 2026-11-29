@@ -70,6 +70,7 @@ enum ForwardingScenario {
     Clocked,
     OwnerRestart,
     OwnerRestartNaturalAck,
+    OwnerRestartSameDriverEnd,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -133,6 +134,23 @@ async fn sharing_source_nonowner_direct_ack_finishes_after_owner_restart() {
     ))
     .await
     .expect("finite real-member direct ACK fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_direct_end_on_registered_driver_retries_without_waiting_after_owner_restart(
+) {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::OwnerRestartSameDriverEnd,
+            SourceFixtureMode::Direct,
+        ),
+    ))
+    .await
+    .expect("finite real-member same-driver restart fixture");
 }
 
 /// S6/S7 across the Source cluster (ingress is not the owner, the incident
@@ -660,7 +678,8 @@ async fn actual_nonowner_forwarding(
         recipe.as_object_mut().expect("object").remove("resource");
     }
     let natural_ack = scenario == ForwardingScenario::OwnerRestartNaturalAck;
-    if scenario == ForwardingScenario::OwnerRestart || natural_ack {
+    let same_driver_end = scenario == ForwardingScenario::OwnerRestartSameDriverEnd;
+    if scenario == ForwardingScenario::OwnerRestart || natural_ack || same_driver_end {
         let known_body = serde_json::to_vec(&recipe).expect("exact cleanup body");
         worker_server.finish().await;
         let restarted = Box::pin(worker.restarted_state()).await;
@@ -708,6 +727,28 @@ async fn actual_nonowner_forwarding(
             // Closing the actual viewer socket delivers a signed ACK. This
             // scenario never sends End or starts the recovery watcher.
             driver.0.abort();
+        } else if same_driver_end {
+            let mut end = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("{operation}/end"))
+                .body(axum::body::Body::from(known_body.clone()))
+                .expect("End on the original registered connection");
+            *end.headers_mut() = worker.headers.clone();
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let response = sender
+                    .send_request(end)
+                    .await
+                    .expect("same-driver End response");
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let bytes =
+                    axum::body::to_bytes(axum::body::Body::new(response.into_body()), 128 * 1024)
+                        .await
+                        .expect("same-driver End body");
+                let refusal: Value = serde_json::from_slice(&bytes).expect("signed End refusal");
+                assert_eq!(refusal["code"], "sharing_start_unresolved");
+            })
+            .await
+            .expect("same-driver End replies before its own drain deadline");
         } else if can_settle {
             let mut receipt = None;
             for _ in 0..2 {
@@ -775,6 +816,15 @@ async fn actual_nonowner_forwarding(
                 0,
                 "the final signed ACK releases the binding without End or a boot scan"
             );
+        }
+        if same_driver_end {
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+                while worker.held_source_bindings().await != 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the same-driver End drains and releases without another End");
         }
         let mut other = recipe.clone();
         other["control_epoch"] = json!(epoch + 1);

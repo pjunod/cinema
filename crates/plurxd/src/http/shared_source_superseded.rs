@@ -26,6 +26,7 @@ use plurx_core::store::sharing_source_ingress_custody::SourceCustodyWrite;
 use std::time::{Duration, Instant};
 
 const RECONCILE_BATCH: usize = 16;
+const MAX_RECOVERY_DRAINS: usize = 8;
 
 /// Dispatched incarnations this node routed under a superseded boot.
 pub(super) async fn lookup(
@@ -287,25 +288,33 @@ pub(super) async fn end(
     headers: &SourceHeaders,
     hash: &str,
     viewer: &str,
-    input: &SourceStartInput,
-    known: Option<&SourcePublishedLineage>,
+    input: &SourceOperationInput,
+    connection: Option<&crate::SharingConnectionCancellation>,
     missing: SourceStartFailure,
 ) -> Result<SourceEndReceipt, ApiError> {
-    let Some((found, _)) = named(state, hash, viewer, input).await else {
+    let Some((found, _)) = named(state, hash, viewer, &input.start).await else {
         return Err(missing.response());
     };
-    validate_known(&found, known)?;
+    validate_known(&found, input.known.as_ref())?;
+    let deadline = headers.deadline(Duration::from_secs(9));
+    if !found.released() {
+        let drivers = ingress::end_request_drivers(state, headers, connection);
+        if ingress::assignment_end_uses_registered_driver(state, found.assignment(), &drivers)
+            .await?
+        {
+            // That connection must send this response before it can drain.
+            // Keep one bounded settlement task for the incarnation.
+            start_drain(state, found, deadline);
+            return Err(SourceStartFailure::Unresolved.response());
+        }
+    }
     let published = found.published();
-    let confirmation_id = settle(
-        state,
-        &found,
-        Some(headers.deadline(Duration::from_secs(9))),
-    )
-    .await
-    .map_err(|_| SourceStartFailure::Unresolved.response())?;
+    let confirmation_id = settle(state, &found, Some(deadline))
+        .await
+        .map_err(|_| SourceStartFailure::Unresolved.response())?;
     Ok(SourceEndReceipt {
-        reference: input.reference.clone(),
-        request_id: input.request_id,
+        reference: input.start.reference.clone(),
+        request_id: input.start.request_id,
         incarnation_id: found.assignment().binding().incarnation_id(),
         session_id: published.map(|(session, _)| session),
         control_epoch: published.map(|(_, epoch)| epoch),
@@ -313,6 +322,34 @@ pub(super) async fn end(
         confirmation_id,
         settled: true,
     })
+}
+
+fn start_drain(
+    state: &crate::state::AppState,
+    found: SupersededSourceIncarnation,
+    deadline: Instant,
+) {
+    let incarnation = found.assignment().binding().incarnation_id();
+    let mut drains = state
+        .transcode
+        .source_http_starts
+        .superseded_drains
+        .lock()
+        .expect("superseded Source drains");
+    drains.retain(|_, task| !task.is_finished());
+    if drains.len() >= MAX_RECOVERY_DRAINS {
+        return;
+    }
+    drains.entry(incarnation).or_insert_with(|| {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                settle(&state, &found, Some(deadline)),
+            )
+            .await;
+        })
+    });
 }
 
 fn validate_known(
