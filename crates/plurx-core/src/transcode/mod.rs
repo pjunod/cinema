@@ -500,6 +500,7 @@ pub struct CopyVideoOptions {
     promote_hevc_parameter_sets: bool,
     dv_convert: bool,
     dv_refit_digest: Option<[u8; 32]>,
+    hdr10plus_generated_digest: Option<[u8; 32]>,
     retain_hevc_parameter_sets: bool,
     packet_clock_timescale: Option<u32>,
 }
@@ -512,6 +513,7 @@ impl CopyVideoOptions {
             promote_hevc_parameter_sets: false,
             dv_convert: false,
             dv_refit_digest: None,
+            hdr10plus_generated_digest: None,
             retain_hevc_parameter_sets: false,
             packet_clock_timescale: None,
         }
@@ -589,6 +591,7 @@ impl CopyVideoOptions {
         }
         if convert {
             self.preserve_dolby_vision = true;
+            self.hdr10plus_generated_digest = None;
         }
         self
     }
@@ -606,6 +609,25 @@ impl CopyVideoOptions {
 
     pub const fn dolby_vision_refit(self) -> Option<[u8; 32]> {
         self.dv_refit_digest
+    }
+
+    /// Write the per-shot HDR10+ a Dolby Vision title's scan generated
+    /// (`store::hdr10plus_generated`) into a stripped copy's samples, for a
+    /// display with no known peak. Only a stripping copy takes it: one that
+    /// keeps or converts the RPUs is Dolby Vision, not HDR10. Like the refit
+    /// digest it is an output-affecting fact, so it reaches the index
+    /// identity and gives the carrying copy its own index.
+    pub const fn with_hdr10plus_generated(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.hdr10plus_generated_digest = if self.preserve_dolby_vision || self.dv_convert {
+            None
+        } else {
+            digest
+        };
+        self
+    }
+
+    pub const fn hdr10plus_generated(self) -> Option<[u8; 32]> {
+        self.hdr10plus_generated_digest
     }
 
     pub fn from_probe(

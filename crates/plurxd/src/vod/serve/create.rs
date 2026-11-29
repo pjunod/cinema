@@ -762,6 +762,17 @@ impl VodServe {
         } else {
             (video, None)
         };
+        let video = if prepared.encoding.is_none() {
+            generated_copy_video(
+                self.shared.store.as_ref(),
+                file,
+                video,
+                crate::hdr10plus_copy_serving::wants_generated(req),
+            )
+            .await
+        } else {
+            video
+        };
         let identity = match prepared.encoding.as_ref() {
             Some(encoding) => encoding.identity(file, duration_ms as f64 / 1_000.0),
             None => crate::fragindex::identity_for(file, video),
@@ -773,21 +784,28 @@ impl VodServe {
         let issued_index = issued_video.and_then(|video| video.index_key.as_deref());
         let issued_v3 = issued_index.filter(|key| key.starts_with("copy-index-v3:"));
         let cluster_cache_enabled = prepared.encoding.is_none()
+            && video.hdr10plus_generated().is_none()
             && issued_video.map_or(settings.index_cluster_cache, |_| issued_index.is_some());
         // Fresh sessions prefer the best available index. Recovery picks the
         // index generation that owns the already-issued video and audio cuts.
-        let (copy_index, own_source) =
-            if prepared.encoding.is_none() && (issued_video.is_none() || issued_v3.is_some()) {
-                match self
-                    .try_copy_index_v3_matching(file, video, purpose, issued_v3)
-                    .await?
-                {
-                    Some(found) => (found.index, Some(found.own)),
-                    None => (None, None),
-                }
-            } else {
-                (None, None)
-            };
+        // A copy carrying generated HDR10+ is served only from its own local
+        // index (`generated_copy_video`): the shared v3 and cluster indexes
+        // are built by writers that cannot apply its rewrite.
+        let generated = video.hdr10plus_generated().is_some();
+        let (copy_index, own_source) = if !generated
+            && prepared.encoding.is_none()
+            && (issued_video.is_none() || issued_v3.is_some())
+        {
+            match self
+                .try_copy_index_v3_matching(file, video, purpose, issued_v3)
+                .await?
+            {
+                Some(found) => (found.index, Some(found.own)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         if issued_v3.is_some() && copy_index.is_none() {
             return Err(crate::transcode::vod_refusal_error(
                 "vod_family_invalid",
@@ -3347,11 +3365,23 @@ impl VodServe {
         } else {
             (video, None)
         };
+        let video = if prepared.encoding.is_none() {
+            generated_copy_video(
+                self.shared.store.as_ref(),
+                file,
+                video,
+                crate::hdr10plus_copy_serving::wants_generated(&prepared.request),
+            )
+            .await
+        } else {
+            video
+        };
         let identity = match prepared.encoding.as_ref() {
             Some(encoding) => encoding.identity(file, duration_ms as f64 / 1_000.0),
             None => crate::fragindex::identity_for(file, video),
         };
         let cluster_cache_enabled = prepared.encoding.is_none()
+            && video.hdr10plus_generated().is_none()
             && self
                 .shared
                 .store
@@ -3366,7 +3396,7 @@ impl VodServe {
                 });
         // The origin's published v3 copy index serves a Source rendition too:
         // reading it queues nothing and joins no local viewer interest.
-        let copy_index = if prepared.encoding.is_none() {
+        let copy_index = if prepared.encoding.is_none() && video.hdr10plus_generated().is_none() {
             self.try_copy_index_v3(file, video, AttachmentPurpose::Playback)
                 .await?
                 .and_then(|found| found.index)
@@ -3957,5 +3987,36 @@ mod principal_demand_tests {
             .await
             .expect("no preparation queue")
             .is_empty());
+    }
+}
+
+/// A stripped copy carrying the title's current generated HDR10+, when its
+/// own index is already built on this node; otherwise the plain strip copy,
+/// so a session never waits on the carrying index (the indexer builds it in
+/// the background, `hdr10plus_copy_serving::index_digest`).
+async fn generated_copy_video(
+    store: &dyn plurx_core::store::Store,
+    file: &plurx_core::domain::MediaFile,
+    video: plurx_core::transcode::CopyVideoOptions,
+    wanted: bool,
+) -> plurx_core::transcode::CopyVideoOptions {
+    let carrying = match crate::hdr10plus_copy_serving::rendition_generated(
+        store, file, video, wanted,
+    )
+    .await
+    {
+        Ok((carrying, Some(_))) => carrying,
+        Ok(_) => return video.with_hdr10plus_generated(None),
+        Err(error) => {
+            tracing::warn!(%error, file_id = file.id, "resolving the generated HDR10+ copy");
+            return video.with_hdr10plus_generated(None);
+        }
+    };
+    match store
+        .fragment_index(file.id, &crate::fragindex::identity_for(file, carrying))
+        .await
+    {
+        Ok(Some(_)) => carrying,
+        _ => video.with_hdr10plus_generated(None),
     }
 }

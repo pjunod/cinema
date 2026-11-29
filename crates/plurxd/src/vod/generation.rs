@@ -1645,7 +1645,29 @@ async fn run_generation(
         },
         None => None,
     };
+    let hdr10plus_copy = match rendition.recipe.video.hdr10plus_generated() {
+        Some(digest) => match crate::hdr10plus_copy_serving::current(
+            shared.store.as_ref(),
+            &rendition.recipe.file,
+        )
+        .await
+        {
+            Ok(Some(generation))
+                if crate::dv_refit_serving::digest_bytes(&generation.digest) == Some(digest) =>
+            {
+                Some(generation)
+            }
+            Ok(_) => return (Some(Outcome::Failed(Failure::Stream(
+                "the rendition's generated HDR10+ scan is no longer current; it needs a new generation identity".into()
+            ))), None),
+            Err(error) => return (Some(Outcome::Failed(Failure::Stream(
+                format!("reading the rendition's generated HDR10+ scan: {error}")
+            ))), None),
+        },
+        None => None,
+    };
     let generation = Generation {
+        hdr10plus_copy,
         hdr10plus: hdr10plus_carriage(&shared, &rendition, &retirement),
         plan: rendition.plan.clone(),
         index: rendition.index.clone(),

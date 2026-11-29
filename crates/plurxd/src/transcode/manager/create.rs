@@ -1518,6 +1518,7 @@ impl TranscodeManager {
                         transcode_audio: aac,
                         preserve_dolby_vision,
                         dual_layer_as_copied,
+                        hdr10plus_generated: crate::hdr10plus_copy_serving::wants_generated(req),
                     },
                     user_name,
                     supersession_user,
@@ -4483,13 +4484,11 @@ impl TranscodeManager {
         .then(Arc::default);
         // Generated HDR10+ only where nothing is carried, and only from a
         // completed scan of this exact file.
-        let display_peak_known = req
-            .candidate_context
-            .as_ref()
-            .and_then(|context| context.canonical_caps.as_ref())
-            .and_then(|caps| caps.display.as_ref())
-            .and_then(|display| display.hdr10_target_bucket())
-            .is_some();
+        let display_peak_known = crate::hdr10plus_copy_serving::display_peak_known(
+            req.candidate_context
+                .as_ref()
+                .and_then(|context| context.canonical_caps.as_ref()),
+        );
         let hdr10plus_generated = if hdr10plus.is_none()
             && crate::vodencode::generates_hdr10plus(
                 file,
@@ -5513,14 +5512,19 @@ impl TranscodeManager {
                 response_facts.as_ref().map(|facts| &facts.response_owner),
             );
         }
-        let hdr10plus_carried = response_facts
+        let generated_copy = response_facts
             .as_ref()
-            .and_then(|facts| facts.encoding.as_ref())
-            .is_some_and(|encoding| encoding.hdr10plus.is_some());
-        let hdr10plus_generated = response_facts
-            .as_ref()
-            .and_then(|facts| facts.encoding.as_ref())
-            .is_some_and(|encoding| encoding.hdr10plus_generated.is_some());
+            .is_some_and(|facts| facts.hdr10plus_generated_copy);
+        let hdr10plus_carried = generated_copy
+            || response_facts
+                .as_ref()
+                .and_then(|facts| facts.encoding.as_ref())
+                .is_some_and(|encoding| encoding.hdr10plus.is_some());
+        let hdr10plus_generated = generated_copy
+            || response_facts
+                .as_ref()
+                .and_then(|facts| facts.encoding.as_ref())
+                .is_some_and(|encoding| encoding.hdr10plus_generated.is_some());
         Ok(StartInfo {
             hdr10plus_carried,
             hdr10plus_generated,

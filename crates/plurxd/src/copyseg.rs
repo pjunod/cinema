@@ -798,6 +798,40 @@ impl CopyPicturePipe {
         init: &Init,
         fragment: &fmp4::Fragment,
     ) -> Result<RollingCopySourceClock, &'static str> {
+        self.observe_with(
+            init,
+            fragment,
+            fmp4::video_splice::observe_copy_picture_clock,
+        )
+        .await
+    }
+
+    /// The same binding for a writer that only times samples
+    /// ([`fmp4::video_splice::observe_copy_picture_timing`]).
+    async fn observe_timing(
+        &mut self,
+        init: &Init,
+        fragment: &fmp4::Fragment,
+    ) -> Result<fmp4::video_splice::CopiedPictureClock, &'static str> {
+        self.observe_with(
+            init,
+            fragment,
+            fmp4::video_splice::observe_copy_picture_timing,
+        )
+        .await
+        .map(|bound| bound.clock)
+    }
+
+    async fn observe_with(
+        &mut self,
+        init: &Init,
+        fragment: &fmp4::Fragment,
+        bind: fn(
+            &fmp4::Fragment,
+            &Init,
+            &[plurx_core::segplan::packet_clock::SourcePictureObservation],
+        ) -> Result<fmp4::video_splice::CopiedPictureClock, fmp4::Fmp4Error>,
+    ) -> Result<RollingCopySourceClock, &'static str> {
         let count = init
             .video()
             .and_then(|video| fragment.track(video.id))
@@ -823,8 +857,7 @@ impl CopyPicturePipe {
         })
         .await
         .map_err(|_| "resume_clock_records_late")??;
-        let clock = fmp4::video_splice::observe_copy_picture_clock(fragment, init, &observations)
-            .map_err(|error| {
+        let clock = bind(fragment, init, &observations).map_err(|error| {
             tracing::info!(target: "plurxd::copyseg", %error, samples = count,
                     "native splice copy clock did not match the copied pictures");
             "resume_clock_mismatch"
@@ -2985,6 +3018,7 @@ pub(crate) async fn run_observed<R: AsyncRead + Unpin>(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -3004,6 +3038,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     retained: Option<std::sync::Arc<crate::vodserve::retained::RollingCollection>>,
     split_inventory: Option<std::sync::Arc<NativeSplitInventory>>,
     #[cfg(target_os = "linux")] mut picture_clock: Option<CopyPicturePipe>,
+    mut hdr10plus: Option<crate::hdr10plus_rolling::RollingGeneratedHdr10Plus>,
     epoch: Option<&crate::transcode::SessionTakeoverStart>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
@@ -3046,6 +3081,8 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     let mut segmenter: Option<Segmenter> = None;
     let mut guarded_dvh1_init: Option<Init> = None;
     let mut converter: Option<crate::dvpipe::Converter> = None;
+    // The init generated HDR10+ is written against once the segmenter owns it.
+    let mut hdr10plus_init: Option<Init> = None;
     let mut buf = vec![0u8; READ_CHUNK];
     let mut warned_memory = false;
 
@@ -3277,6 +3314,33 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
                             }
                         }
                     }
+                    if let Some(writer) = hdr10plus.as_mut().filter(|writer| writer.needs_clock()) {
+                        // A resume clock, when one bound, proved these same
+                        // pictures; otherwise the pipe was started for this.
+                        #[cfg(target_os = "linux")]
+                        let bound = match out
+                            .split_inventory
+                            .as_ref()
+                            .and_then(|split| split.source_clock.get())
+                        {
+                            Some(resume) => Ok(resume.clock.clone()),
+                            None => match (picture_clock.as_mut(), pending_init.as_ref()) {
+                                (Some(pipe), Some((init, _))) => {
+                                    pipe.observe_timing(init, &fragment).await
+                                }
+                                _ => Err("hdr10plus_clock_pipe_missing"),
+                            },
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let bound: Result<
+                            fmp4::video_splice::CopiedPictureClock,
+                            &'static str,
+                        > = Err("hdr10plus_clock_unavailable_here");
+                        match bound {
+                            Ok(clock) => writer.bind(clock),
+                            Err(reason) => writer.stop(reason),
+                        }
+                    }
                     if let Some(converter) = converter.as_mut() {
                         let before = converter.report().source_profile;
                         if let Err(refused) = converter.convert(&mut fragment) {
@@ -3318,6 +3382,15 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
                                 "converting Dolby Vision to Profile 8.1: {}",
                                 report.enhancement_layer.reason()
                             );
+                        }
+                    }
+                    if let Some(writer) = hdr10plus.as_mut() {
+                        if hdr10plus_init.is_none() {
+                            hdr10plus_init = pending_init.as_ref().map(|(init, _)| init.clone());
+                        }
+                        match hdr10plus_init.as_ref() {
+                            Some(init) => writer.write(&mut fragment, init),
+                            None => writer.stop("hdr10plus_no_init"),
                         }
                     }
                     if segmenter.is_none() {
@@ -3440,7 +3513,13 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
                     };
                     match seg.push(fragment) {
                         Ok(Some(published)) => {
-                            if let Err(e) = out.write_segment(&published).await {
+                            let written = out.write_segment(&published).await;
+                            if written.is_ok() {
+                                if let Some(writer) = hdr10plus.as_mut() {
+                                    writer.published();
+                                }
+                            }
+                            if let Err(e) = written {
                                 if let PublishError::Contract(reason) = e {
                                     return Outcome::Unsupported(reason);
                                 }
@@ -3505,7 +3584,14 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
             counts: SegmentCounts::default(),
         };
     }
-    finish(segmenter, &mut out, session_id, complete).await
+    finish(
+        segmenter,
+        &mut out,
+        session_id,
+        complete,
+        hdr10plus.as_mut(),
+    )
+    .await
 }
 
 /// Remove a Dolby Vision file-type claim after ffmpeg has removed the Dolby
@@ -3535,6 +3621,7 @@ async fn finish(
     out: &mut SessionDir,
     session_id: &str,
     complete: bool,
+    mut hdr10plus: Option<&mut crate::hdr10plus_rolling::RollingGeneratedHdr10Plus>,
 ) -> Outcome {
     let Some(mut seg) = segmenter else {
         return Outcome::ReaderFailed {
@@ -3558,7 +3645,13 @@ async fn finish(
         match seg.finish() {
             Ok(published) => {
                 for segment in published {
-                    if let Err(e) = out.write_segment(&segment).await {
+                    let written = out.write_segment(&segment).await;
+                    if written.is_ok() {
+                        if let Some(writer) = hdr10plus.as_mut() {
+                            writer.published();
+                        }
+                    }
+                    if let Err(e) = written {
                         if let PublishError::Contract(reason) = e {
                             return Outcome::Unsupported(reason);
                         }

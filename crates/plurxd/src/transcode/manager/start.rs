@@ -1833,6 +1833,7 @@ impl TranscodeManager {
                     grants,
                     #[cfg(target_os = "linux")]
                     None,
+                    None,
                 );
             }
             Ok(None) => {}
@@ -2195,6 +2196,46 @@ impl TranscodeManager {
             preserve,
             options.convert_dolby_vision,
         );
+        // Generated HDR10+ for a stripped copy on a display with no known
+        // peak, from the title's current scan. Its picture clock needs a
+        // timestamped container: `-copyts` passes a transport stream's
+        // timestamp jumps through to the copy.
+        let hdr10plus_generation = if options.hdr10plus_generated
+            && segmenting
+            && !video_options.preserves_dolby_vision()
+            && crate::hdr10plus_copy_serving::eligible(&file)
+            && matches!(
+                file.container.as_deref(),
+                Some("mkv" | "mp4" | "m4v" | "mov")
+            ) {
+            match crate::hdr10plus_copy_serving::current(self.store.as_ref(), &file).await {
+                Ok(generation) => generation,
+                Err(error) => {
+                    tracing::warn!(target: "plurxd::hdr10plus", file_id, %error,
+                        "reading the generated HDR10+ scan for a rolling copy");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let hdr10plus_video_index = hdr10plus_generation
+            .as_ref()
+            .and_then(|_| probe_json.as_deref())
+            .and_then(native_copy_video_index);
+        let (hdr10plus_writer, hdr10plus_report) = match hdr10plus_generation {
+            Some(generation) => {
+                let (report, carried) = crate::hdr10plus_rolling::report();
+                (
+                    Some(crate::hdr10plus_rolling::RollingGeneratedHdr10Plus::new(
+                        generation, report,
+                    )),
+                    Some(carried),
+                )
+            }
+            None => (None, None),
+        };
         if video_options.promotes_parameter_sets() && takeover.is_some() && !segmenting {
             return Err(
                 "this HEVC source requires GOP-aware init promotion and cannot use the legacy takeover muxer"
@@ -2260,7 +2301,9 @@ impl TranscodeManager {
         }
         // Only a split with a grant needs a fresh inventory. Keep ordinary
         // retained output eligible when its extra scratch reservation fails.
-        let retained_budget = if native_split {
+        // A copy carrying generated HDR10+ is never retained: its recipe
+        // names no HDR10+, so a later known-peak viewer would replay it.
+        let retained_budget = if native_split || hdr10plus_writer.is_some() {
             None
         } else {
             Self::rolling_retained_budget_from(&settings)
@@ -2732,33 +2775,33 @@ impl TranscodeManager {
                 .spawn_and_install_prepublication_pipe_child(generation, |source_input| {
                     let source_url = source_input.map(|input| input.url());
                     #[cfg(target_os = "linux")]
-                    let clock_output =
-                        resume_video_index
-                            .filter(|_| resumed_split)
-                            .and_then(|video_index| {
-                                source_input
-                                    .and_then(|input| input.source_object_version())
-                                    .and_then(|version| {
-                                        let (write, read) =
-                                            crate::copyrange::pipes::output_pair().ok()?;
-                                        let args = transcode::copy_pipe_args_with_picture_clock(
-                                            &execution_file,
-                                            start_seconds,
-                                            audio_index,
-                                            options.transcode_audio,
-                                            pacing,
-                                            video_options,
-                                            audio_delivery,
-                                            "pipe:7",
-                                            std::num::NonZeroUsize::new(
-                                                crate::copyseg::COPY_PICTURE_LIMIT,
-                                            )
-                                            .expect("nonzero picture cap"),
+                    let clock_output = resume_video_index
+                        .filter(|_| resumed_split)
+                        .or(hdr10plus_video_index)
+                        .and_then(|video_index| {
+                            source_input
+                                .and_then(|input| input.source_object_version())
+                                .and_then(|version| {
+                                    let (write, read) =
+                                        crate::copyrange::pipes::output_pair().ok()?;
+                                    let args = transcode::copy_pipe_args_with_picture_clock(
+                                        &execution_file,
+                                        start_seconds,
+                                        audio_index,
+                                        options.transcode_audio,
+                                        pacing,
+                                        video_options,
+                                        audio_delivery,
+                                        "pipe:7",
+                                        std::num::NonZeroUsize::new(
+                                            crate::copyseg::COPY_PICTURE_LIMIT,
                                         )
-                                        .ok()?;
-                                        Some((version, video_index, write, read, args))
-                                    })
-                            });
+                                        .expect("nonzero picture cap"),
+                                    )
+                                    .ok()?;
+                                    Some((version, video_index, write, read, args))
+                                })
+                        });
                     #[cfg(target_os = "linux")]
                     let args = clock_output
                         .as_ref()
@@ -2917,6 +2960,7 @@ impl TranscodeManager {
                 grants,
                 #[cfg(target_os = "linux")]
                 picture_clock,
+                hdr10plus_writer,
             );
         }
         tracing::info!(
@@ -2971,10 +3015,23 @@ impl TranscodeManager {
             SessionEventFields::default(),
         )
         .await;
+        // Claimed only once the first fragment carries it: the start never
+        // says a stream carries what its writer could not prove.
+        let hdr10plus_generated = match hdr10plus_report {
+            Some(report) => {
+                crate::hdr10plus_rolling::carried_by(
+                    report,
+                    replacement_deadline
+                        .unwrap_or_else(|| tokio::time::Instant::now() + ROLLING_PUBLICATION_HARD),
+                )
+                .await
+            }
+            None => false,
+        };
 
         Ok(StartInfo {
-            hdr10plus_carried: false,
-            hdr10plus_generated: false,
+            hdr10plus_carried: hdr10plus_generated,
+            hdr10plus_generated,
             vod_copy_layout: None,
             rolling_hls_layout: rolling_hls_layout.clone(),
             processed_dv_profile: None,

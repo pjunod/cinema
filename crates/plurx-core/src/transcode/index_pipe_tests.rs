@@ -1486,3 +1486,68 @@ fn head_census_limits_every_output_without_changing_unbounded_measurement() {
     }
     assert_eq!(recovered, full);
 }
+
+/// A rolling copy rebases its timestamps once per process, so the source
+/// clock its first fragment proves maps every later sample of the same
+/// process back to the source picture FFmpeg copied, after a seek and with
+/// audio muxed beside it. The picture clock records every picture here, so
+/// each mapped time is checked against FFmpeg's own record.
+#[test]
+fn a_rolling_copys_first_fragment_clock_maps_every_later_sample() {
+    // An open-GOP seek opens on leading pictures; timing needs no clean opening.
+    for kind in ["closed-gop", "open-gop"] {
+        rolling_copy_clock_maps_every_later_sample(kind);
+    }
+}
+
+fn rolling_copy_clock_maps_every_later_sample(kind: &str) {
+    use crate::fmp4::{FragmentReader, Unit};
+
+    let (stream, observed) = crate::testfixtures::rolling_copy_with_picture_clock(kind, 3.0);
+    let mut reader = FragmentReader::new();
+    reader.push(&stream);
+    let mut init = None;
+    let mut fragments = Vec::new();
+    while let Some(unit) = reader.next_unit().expect("copy parses") {
+        match unit {
+            Unit::Init(parsed) => init = Some(parsed),
+            Unit::Fragment(fragment) => fragments.push(fragment),
+            Unit::Trailer => {}
+        }
+    }
+    let init = init.expect("init");
+    let video = init.video().expect("video").clone();
+    assert!(fragments.len() >= 3, "{} fragments", fragments.len());
+    let first_count = fragments[0]
+        .track(video.id)
+        .expect("first video")
+        .sample_count();
+    let clock = crate::fmp4::video_splice::observe_copy_picture_timing(
+        &fragments[0],
+        &init,
+        &observed[..first_count],
+    )
+    .expect("the first fragment binds");
+
+    let mut index = 0;
+    let mut next_decode = None;
+    for fragment in &fragments {
+        let track = fragment.track(video.id).expect("video fragment");
+        if let Some(next) = next_decode {
+            assert_eq!(track.base_decode_time, next, "fragments follow one another");
+        }
+        let mut dts = track.base_decode_time;
+        for (sample, _) in fragment.samples_with_bytes(video.id) {
+            let media_pts = u64::try_from(i128::from(dts) + i128::from(sample.cto)).unwrap();
+            assert_eq!(
+                clock.source_pts(media_pts, index == 0),
+                Some(observed[index].pts),
+                "{kind} sample {index}"
+            );
+            dts += u64::from(sample.duration);
+            index += 1;
+        }
+        next_decode = Some(dts);
+    }
+    assert_eq!(index, observed.len(), "every picture was checked");
+}

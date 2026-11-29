@@ -1102,6 +1102,11 @@ pub(super) struct CopySessionOptions {
     pub(super) convert_dolby_vision: bool,
     /// See `SessionKind::Copy::dual_layer_as_copied`.
     pub(super) dual_layer_as_copied: bool,
+    /// The stripped copy should carry the title's generated HDR10+: the
+    /// request's display reported no peak to target
+    /// (`hdr10plus_copy_serving::wants_generated`). The start still needs a
+    /// current scan and a proved clock before it carries it.
+    pub(super) hdr10plus_generated: bool,
 }
 
 #[derive(Clone, Copy)]

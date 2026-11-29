@@ -421,6 +421,7 @@ impl SourceViewerActor {
                                 preserve_dolby_vision,
                                 convert_dolby_vision,
                                 dual_layer_as_copied,
+                                hdr10plus_generated: false,
                             },
                             probe.as_deref(),
                         );

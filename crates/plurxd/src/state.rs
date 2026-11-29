@@ -3950,12 +3950,16 @@ async fn fragment_index_video_identities(
     let refit = crate::dv_refit_serving::index_digest(store, file, convert)
         .await
         .map_err(StoreError::Task)?;
-    Ok(crate::fragindex::video_identities_with_refit(
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(crate::fragindex::video_identities_with_transforms(
         file,
         probe_json.as_deref(),
         have_dovi,
         convert,
         refit,
+        hdr10plus,
     ))
 }
 
@@ -3986,12 +3990,16 @@ pub(crate) async fn fragment_index_video_identity_options(
     let refit = crate::dv_refit_serving::index_digest(store, file, convert)
         .await
         .map_err(StoreError::Task)?;
-    Ok(crate::fragindex::video_identities_with_refit(
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(crate::fragindex::video_identities_with_transforms(
         file,
         probe_json.as_deref(),
         have_dovi,
         convert,
         refit,
+        hdr10plus,
     )
     .into_iter()
     .map(|video| {

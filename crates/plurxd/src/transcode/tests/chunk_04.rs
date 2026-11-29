@@ -548,6 +548,7 @@
             preserve_dolby_vision: true,
             convert_dolby_vision: true,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         };
         let served = served_copy_options(&profile7_file(), asked);
         assert!(
@@ -589,6 +590,7 @@
             preserve_dolby_vision: true,
             convert_dolby_vision: false,
             dual_layer_as_copied: true,
+            hdr10plus_generated: false,
         };
         let served = served_copy_options(&profile7_file(), asked);
         assert!(served.preserve_dolby_vision, "the client decodes what it named");
@@ -627,6 +629,7 @@
             preserve_dolby_vision: true,
             convert_dolby_vision: false,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         };
         assert!(
             !served_copy_options(&profile7_file(), asked).preserve_dolby_vision,
@@ -692,6 +695,7 @@
         let started = mgr.start_copy(file_id, 0.0, None, CopySessionOptions {
             transcode_audio: false, preserve_dolby_vision: false, convert_dolby_vision: false,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         }, "user", "playback").await.expect("a retaining rolling copy needs no proof");
         assert!(mgr.stop_session(&started.session_id, "test cleanup").await);
         // So a VOD refusal for a missing HEVC proof is "only VOD cannot build
@@ -760,6 +764,7 @@
                 preserve_dolby_vision: true,
                 convert_dolby_vision: true,
                 dual_layer_as_copied: false,
+                hdr10plus_generated: false,
             },
             Some(probe),
         );
@@ -789,6 +794,7 @@
                 preserve_dolby_vision: true,
                 convert_dolby_vision: false,
                 dual_layer_as_copied: false,
+                hdr10plus_generated: false,
             },
             Some(probe),
         );
@@ -829,6 +835,7 @@
                     dual_layer_as_copied: false,
                     transcode_audio: false,
                     preserve_dolby_vision: true,
+                    hdr10plus_generated: false,
                 },
                 Some(
                     r#"{"streams":[{"codec_type":"video","profile":"Main 10","level":150,"side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":8,"dv_level":6,"dv_bl_signal_compatibility_id":1}]}]}"#
@@ -848,6 +855,7 @@
                     dual_layer_as_copied: false,
                     transcode_audio: true,
                     preserve_dolby_vision: false,
+                    hdr10plus_generated: false,
                 },
                 None,
             ),
@@ -865,6 +873,7 @@
                     dual_layer_as_copied: false,
                     transcode_audio: true,
                     preserve_dolby_vision: false,
+                    hdr10plus_generated: false,
                 },
                 Some(r#"{"streams":[{"codec_type":"video","profile":"High","level":50}]}"#,),
             ),
