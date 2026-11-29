@@ -3104,6 +3104,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         playlist_url
     };
     let response = StartResponse {
+        hdr10plus: None,
         processed_upgrade: None,
         enhancement,
         effective_processing: None,

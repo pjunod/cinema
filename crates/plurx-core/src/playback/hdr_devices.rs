@@ -70,8 +70,9 @@ pub struct DeviceHdr {
     pub profile5: bool,
     pub hdr10: bool,
     pub hlg: bool,
-    /// HDR10+ dynamic metadata. Capability documents do not say, so this is
-    /// `None`: a device is assumed to render the static HDR10 base.
+    /// The display applies HDR10+ dynamic metadata, as its capability
+    /// document says (`display.hdr10plus`). `None` when the client cannot
+    /// tell: such a device is assumed to render the static HDR10 base.
     pub hdr10plus: Option<bool>,
 }
 
@@ -93,7 +94,7 @@ pub fn device_hdr(caps: &DeviceCaps) -> DeviceHdr {
         profile5: dolby_vision && dv_profiles.contains(&5),
         hdr10: display.hdr && presents(Transfer::Pq),
         hlg: presents(Transfer::Hlg),
-        hdr10plus: None,
+        hdr10plus: display.hdr10plus.map(|claims| claims && display.hdr),
         dv_profiles,
     }
 }

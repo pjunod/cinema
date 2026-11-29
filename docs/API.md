@@ -571,7 +571,10 @@ false and saves regardless of readiness. Its Developer item reports helper and
 HDR10-E preference, active processed-root peak reports, title-scan eligibility
 counts and per-bucket live media versus retained-cache bytes. Display caps accept
 optional integer `display.max_nits` and optional `display.peak_source` (`platform`
-or `viewer`); no display minimum is collected. Unknown/out-of-range peaks keep
+or `viewer`); no display minimum is collected. Optional boolean
+`display.hdr10plus` says whether the display applies HDR10+ dynamic metadata
+(Android reads it from the display's HDR types; browsers and Apple cannot ask
+and omit it). It is diagnostic only and never changes the route. Unknown/out-of-range peaks keep
 the master grade. See [the targeting contract](streaming/DISPLAY-TARGETED-DV-BUILD.md#server-phase-1).
 
 The Developer readiness item `macos_hevc_output` reports
@@ -2055,6 +2058,15 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   carries its own, in its create response and in the `prepare` control action
   that announces it. The route comes from the selected processing plan, so a
   processed-HDR10 play is described as one before its first window report.
+- `hdr10plus` (omitted for a title the scan did not find HDR10+) is the
+  Playback info `HDR10+ metadata` row: `{delivered: {carried, text},
+  for_display: {carried, text}}`. `delivered` says whether the stream carries
+  the title's ST 2094-40 metadata: copied from the file, carried into a
+  re-encode (VOD encodings of the HDR10 grade), or not carried with the reason.
+  `for_display` follows the client's `display.hdr10plus`, and never claims the
+  metadata reaches a display that was not sent it. Omitted for a re-encode
+  whose owner is another node, which cannot say whether it carries it.
+  Clients render each sub-row's `text` in that order.
 
 | Status | Code | When |
 |---|---|---|

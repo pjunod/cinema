@@ -17,12 +17,12 @@ devices are not yet checked.**
 | Stage | Today | Where |
 |---|---|---|
 | Scan | **Not detected** before the fix below. HDR10+ is per-frame SEI, and FFprobe's stream read lists no record for it, so every HDR10+ title was labelled "HDR10". | `scan/probe.rs` `detect_hdr_format` |
-| Client capability | No client can say its display uses HDR10+; `DeviceHdr.hdr10plus` is always null. Android folds `HDR10_PLUS` into PQ. | `playback/hdr_devices.rs`, `CapsPolicy.kt` |
+| Client capability | No client could say its display uses HDR10+; `DeviceHdr.hdr10plus` was always null. Android now sends `display.hdr10plus`; see task 3. | `playback/hdr_devices.rs`, `CapsPolicy.kt` |
 | Route choice | HDR10+ routes exactly like HDR10. | `playback::decide` |
 | Direct play | The file's bytes reach the client unchanged. | `http/stream.rs` |
 | Copy, HLS copy, remux | **Kept, bit-exact**: 48 of 48 SEI NAL units, same hash. `filter_units=remove_types=32-34` removes parameter sets, not SEI. | `transcode/mod.rs` `hevc_copy_bsf_for_copy_retaining` |
 | Re-encode | **Dropped on every frame** by every encoder: no FFmpeg encoder wrapper (upstream or jellyfin-ffmpeg) forwards ST 2094-40 frame side data, whatever the x265 build. The client got static HDR10. VOD re-encodes now carry it; see task 2. | `transcode/encoder.rs`, `libavcodec/libx265.c` |
-| Playback info | Shows the scan label. It never says that dynamic metadata was lost. | `web/detail/dynamic-range.js`, `MediaFacts.kt`, `PlayerView.swift` |
+| Playback info | Showed only the scan label, never that dynamic metadata was lost. Now has an `HDR10+ metadata` row; see task 3. | `web/detail/dynamic-range.js`, `MediaFacts.kt`, `PlayerView.swift` |
 
 ## Built: detection (task 1)
 
@@ -82,6 +82,27 @@ Not covered yet:
 | Rolling MPEG-TS lanes, retries, pre-transcode cache parts | Not carried | plurx never parses the TS it serves. |
 | Tone-mapped, SDR or Dolby Vision processed output | Not carried, by design | The metadata describes the source picture, not the changed one. |
 
+## Built: capability and Playback info (task 3)
+
+- **Capability:** `display.hdr10plus` (optional boolean, diagnostic only).
+  Android sends it from the display's HDR types (`HdrType.HDR10_PLUS`).
+  Browsers and Apple have no API that says, so they omit it; the Linux player
+  omits it too. `DeviceHdr.hdr10plus` now reports it.
+- **Row:** `HDR10+ metadata` in NOW DECODING, server-written like the Dolby
+  Vision rows (`playback/hdr10plus_rows.rs`, contract field
+  `hdr10plus_metadata`). Two sub-rows:
+  - **Delivered:** copied from the file, carried into the re-encode, or "Not
+    carried" with the reason (a route that cannot carry it, or SDR).
+  - **For the display:** the display reports HDR10+, it does not, or the
+    player cannot ask. It never claims the metadata reaches a display that
+    was not sent it.
+- **Shown on:** web, Android and Apple. Omitted for a re-encode whose owner is
+  another node, which cannot say whether it carries the metadata; for a
+  prepared successor (its prepare action does not carry the row yet); and
+  for direct play (no session).
+- **Not measured:** no platform reports the display's actual output mode, so
+  "For the display" is the client's capability claim, not proof.
+
 ## Still to do
 
 1. Real titles: confirm detection and route survival with the deployed
@@ -89,6 +110,5 @@ Not covered yet:
    the record on its first frame.
 2. Re-encode: the routes in the table above. Where a route cannot carry
    it, Playback info must say so.
-3. A client capability for an HDR10+ display, and a Playback info line that
-   says whether HDR10+ reached the display.
+3. The row for prepared successors, direct play and remote-owner re-encodes.
 4. Device checks on a real HDR10+ display.

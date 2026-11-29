@@ -1106,6 +1106,7 @@
             },
         };
         let start = StartResponse {
+            hdr10plus: None,
             processed_upgrade: None,
             enhancement: None,
             effective_processing: None,
@@ -2046,6 +2047,7 @@
             .recipe_json
             .replace("\"user_id\":7", &format!("\"user_id\":{}", user.id));
         let start = StartResponse {
+            hdr10plus: None,
             processed_upgrade: None,
             enhancement: None,
             effective_processing: None,
@@ -2322,6 +2324,7 @@
             },
         };
         let start = StartResponse {
+            hdr10plus: None,
             processed_upgrade: None,
             enhancement: None,
             effective_processing: None,
@@ -2611,6 +2614,7 @@
                 },
             };
             let start = StartResponse {
+            hdr10plus: None,
             processed_upgrade: None,
             enhancement: None,
             effective_processing: None,

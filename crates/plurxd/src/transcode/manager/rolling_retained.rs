@@ -205,6 +205,7 @@ impl TranscodeManager {
             return None;
         }
         Some(StartInfo {
+            hdr10plus_carried: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,
             processed_dv_profile: None,

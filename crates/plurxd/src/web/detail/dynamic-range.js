@@ -269,6 +269,16 @@ function playerDvRows(p){
       dvSubRows('display_target',[target.reported_peak_text,target.mapped_for_text,target.title_peak_text])):null
   };
 }
+// The Playback info `HDR10+ metadata` row, written by the server for a title
+// the scan found HDR10+ (docs/API.md): what the delivered stream carries, and
+// what the display does with it. Same refusal rule as the Dolby Vision rows.
+function playerHdr10PlusRow(p){
+  const rows=p?.hdr10plus;
+  if(!rows||typeof rows!=='object') return null;
+  const delivered=dvRowText(rows.delivered?.text);
+  const note=dvSubRows('hdr10plus_metadata',[rows.delivered?.text,rows.for_display?.text]);
+  return delivered&&note?{value:delivered,note}:null;
+}
 function enhancementPills(enhancement){
   if(!enhancement||!enhancement.active.length) return '';
   return enhancement.active.map(badge=>{

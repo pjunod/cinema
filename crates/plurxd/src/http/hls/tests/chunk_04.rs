@@ -354,6 +354,7 @@ fn preparation_row(
         ..staged_candidate_request()
     };
     let response = StartResponse {
+            hdr10plus: None,
             processed_upgrade: None,
             enhancement: None,
             effective_processing: None,
@@ -512,6 +513,7 @@ async fn activate_superseding_route(
         request: request.clone(),
     };
     let start = StartResponse {
+            hdr10plus: None,
             processed_upgrade: None,
             enhancement: None,
             effective_processing: None,
@@ -2656,6 +2658,7 @@ async fn the_ingress_control_gate_answers_a_lost_owner_gone() {
             .replace("\"typeless_playlist\":true", "\"typeless_playlist\":false")
             .replace("\"user_id\":7", &format!("\"user_id\":{}", user.id)),
             response_json: serde_json::to_string(&StartResponse {
+            hdr10plus: None,
             processed_upgrade: None,
             enhancement: None,
             effective_processing: None,

@@ -3064,6 +3064,7 @@ async fn sharing_source_bound_invocation_projects_the_complete_start_response() 
     let incarnation_id = Uuid::new_v4();
     let incarnation = incarnation_id.to_string();
     let info = crate::transcode::StartInfo {
+        hdr10plus_carried: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
         processed_dv_profile: None,

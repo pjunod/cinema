@@ -1943,6 +1943,12 @@ pub(crate) struct RemoteStartResponse {
     /// to the owner's effective-processing report for the indicator.
     #[serde(skip)]
     pub processed_fel: Option<bool>,
+    /// Whether the encoding carries the source's HDR10+ messages. Local to
+    /// the node that holds the encoding, like `processed_fel`; `None` at an
+    /// ingress for a remote owner, which then shows no HDR10+ row for a
+    /// re-encode rather than a guessed one.
+    #[serde(skip)]
+    pub hdr10plus_carried: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_output: Option<crate::transcode::RetainedOutputFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2221,6 +2227,7 @@ impl From<StartInfo> for RemoteStartResponse {
             rolling_hls_layout: info.rolling_hls_layout,
             processed_dv_profile: info.processed_dv_profile,
             processed_fel: info.processed_fel,
+            hdr10plus_carried: Some(info.hdr10plus_carried),
             retained_output: info.retained_output,
             audio_delivery: info.audio_delivery,
             session_id: info.session_id,

@@ -2482,6 +2482,7 @@ impl ReservedSourceVodRendition {
             .ok_or_else(|| "Source attachment has already committed".to_owned())?;
         Ok(SourcePendingStartInfo {
             info: crate::transcode::StartInfo {
+                hdr10plus_carried: self.rendition.recipe.encoding.as_ref().is_some_and(|encoding| encoding.hdr10plus.is_some()),
                 vod_copy_layout: None,
                 rolling_hls_layout: None,
                 processed_dv_profile: self

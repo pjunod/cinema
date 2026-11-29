@@ -21,6 +21,7 @@ pub mod desired;
 pub mod dv_provenance;
 pub mod enhancement;
 pub mod geometry;
+pub mod hdr10plus_rows;
 pub mod hdr_devices;
 pub mod intent;
 use crate::transcode::OutputGrade;

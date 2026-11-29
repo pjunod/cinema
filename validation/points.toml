@@ -1187,6 +1187,8 @@ paths = [
   "crates/plurxd/src/ffmpeg/output_pipe.rs",
   "crates/plurx-core/src/fmp4.rs",
   "crates/plurx-core/src/fmp4/hdr10_index.rs",
+  "crates/plurx-core/src/fmp4/hdr10plus.rs",
+  "crates/plurx-core/src/fmp4/hdr10plus_tests.rs",
   "crates/plurx-core/src/fmp4/dvh1.rs",
   "crates/plurx-core/src/fmp4/dvh1_tests.rs",
   "crates/plurx-core/src/fmp4/track_projection.rs",

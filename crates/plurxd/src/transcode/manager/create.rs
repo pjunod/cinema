@@ -5463,7 +5463,12 @@ impl TranscodeManager {
                 response_facts.as_ref().map(|facts| &facts.response_owner),
             );
         }
+        let hdr10plus_carried = response_facts
+            .as_ref()
+            .and_then(|facts| facts.encoding.as_ref())
+            .is_some_and(|encoding| encoding.hdr10plus.is_some());
         Ok(StartInfo {
+            hdr10plus_carried,
             vod_copy_layout: start.vod_copy_layout,
             rolling_hls_layout: None,
             processed_dv_profile,
