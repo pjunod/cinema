@@ -377,6 +377,12 @@ pub trait SharingStore: Send + Sync {
     /// The end of a deleted import reached the Source (or was refused for
     /// good): forget the grant id so the outbox stops retrying.
     async fn settle_share_import_end(&self, id: Uuid, grant: Uuid) -> Result<(), StoreError>;
+    /// The sealed replacement credential of a rotation still in flight on a
+    /// deleted import: the Source may already hold its hash.
+    async fn sharing_import_end_rotation(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<SealedSecret>, StoreError>;
     /// Source side: the recipient holding this credential ended its import.
     async fn end_share_by_recipient(
         &self,
@@ -1045,7 +1051,6 @@ impl<T: Backend> SharingStore for T {
             lifecycle_generation=lifecycle_generation+1,assignment_generation=assignment_generation+1,
             updated_at_ms=$1 WHERE id=$2 AND state!='disabled' AND lifecycle_generation<9223372036854775807 AND assignment_generation<9223372036854775807",vec![now.into(),id.into()]),
             stmt("DELETE FROM sharing_assignments WHERE import_id=$1 AND EXISTS(SELECT 1 FROM sharing_imports WHERE id=$1 AND state='disabled')",vec![id.into()]),
-            stmt("DELETE FROM sharing_import_rotations WHERE import_id=$1 AND EXISTS(SELECT 1 FROM sharing_imports WHERE id=$1 AND state='disabled')",vec![id.into()]),
         ]).await?;
         Ok(())
     }
@@ -1069,8 +1074,20 @@ impl<T: Backend> SharingStore for T {
         })
     }
     async fn settle_share_import_end(&self, id: Uuid, grant: Uuid) -> Result<(), StoreError> {
-        self.sharing_txn(vec![stmt("UPDATE sharing_imports SET remote_grant_id=NULL WHERE id=$1 AND state='disabled' AND remote_grant_id=$2",vec![id.into(),grant.into()])]).await?;
+        self.sharing_txn(vec![
+            stmt("DELETE FROM sharing_import_rotations WHERE import_id=$1 AND EXISTS(SELECT 1 FROM sharing_imports WHERE id=$1 AND state='disabled' AND remote_grant_id=$2)",vec![id.into(),grant.into()]),
+            stmt("UPDATE sharing_imports SET remote_grant_id=NULL WHERE id=$1 AND state='disabled' AND remote_grant_id=$2",vec![id.into(),grant.into()]),
+        ]).await?;
         Ok(())
+    }
+    async fn sharing_import_end_rotation(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<SealedSecret>, StoreError> {
+        let rows = self.sharing_read("SELECT json_quote(r.credential_envelope) AS payload FROM sharing_import_rotations r JOIN sharing_imports i ON i.id=r.import_id WHERE r.import_id=$1 AND i.state='disabled' AND i.remote_grant_id IS NOT NULL", vec![id.into()]).await?;
+        rows.first()
+            .map(|row| decode::<String>(row).map(SealedSecret::from_stored))
+            .transpose()
     }
     async fn end_share_by_recipient(
         &self,
@@ -1102,10 +1119,7 @@ impl<T: Backend> SharingStore for T {
         })
     }
     async fn sharing_recipient_ended_exports(&self) -> Result<Vec<ExportSummary>, StoreError> {
-        let rows = self.sharing_read(&format!("SELECT {EXPORT_SUMMARY_JSON} AS payload FROM sharing_exports e JOIN sharing_invitations i ON i.id=e.invitation_id JOIN sharing_identity s ON s.singleton=1 WHERE e.state='disabled' ORDER BY e.updated_at_ms,e.id LIMIT 33"), vec![]).await?;
-        if rows.len() > 32 {
-            return Err(invalid());
-        }
+        let rows = self.sharing_read(&format!("SELECT {EXPORT_SUMMARY_JSON} AS payload FROM sharing_exports e JOIN sharing_invitations i ON i.id=e.invitation_id JOIN sharing_identity s ON s.singleton=1 WHERE e.state='disabled' ORDER BY e.updated_at_ms DESC,e.id LIMIT 32"), vec![]).await?;
         rows.iter().map(|row| export_summary(row)).collect()
     }
     async fn sharing_import_rotation(

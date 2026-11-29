@@ -869,8 +869,8 @@ test("delete confirms inline then sends one exact DELETE per share kind without 
 test("ended shares are dismissible notices and never rows",async()=>{
  const h=harness(async(path,options)=>options.method==="DELETE"?reply({disabled:true}):listReply(path)||reply({}));
  h.m.retire();h.m.panel({...h.data,sharingImports:{imports:[],ended:[{import:{...imported().import,state:"disabled"},pairing_code:"0123456789abcdef"}].map(r=>({id:r.import.id,source_name:"Gone Cinema"}))},sharingExports:{exports:[],next:null}});
- h.m.paint();assert.match(h.element.innerHTML,/Gone Cinema stopped sharing with you\./);assert.doesNotMatch(h.element.innerHTML,/sharingOpen\('matrix'/);
- await vm.runInContext("sharingDelete('import','"+id+"')",h.c);assert.equal(h.requests.find(r=>r.options.method==="DELETE").path,"/api/v1/sharing/imports/"+id);assert.doesNotMatch(h.element.innerHTML,/Gone Cinema stopped/);
+ h.m.paint();assert.match(h.element.innerHTML,/The share from Gone Cinema ended\./);assert.doesNotMatch(h.element.innerHTML,/sharingOpen\('matrix'/);
+ await vm.runInContext("sharingDelete('import','"+id+"')",h.c);assert.equal(h.requests.find(r=>r.options.method==="DELETE").path,"/api/v1/sharing/imports/"+id);assert.doesNotMatch(h.element.innerHTML,/The share from Gone Cinema ended/);
 });
 
 test("the page's own timer reads local names, viewers, assignments and the log once and never after retirement",async()=>{
@@ -883,3 +883,35 @@ test("the page's own timer reads local names, viewers, assignments and the log o
  const retired=harness(),pending=ownedTimers(retired.c);retired.m.panel({...retired.data,sharingStatus:readyStatus()});const late=retired.m.state().backgroundTimer;retired.m.retire();assert.equal(pending.pending.size,0);assert.equal(retired.requests.length,0);
 });
 
+
+test("the sharing switch saves both choices on change whatever the readiness, and shows a refused save",async()=>{
+ const h=harness(async()=>reply({}));const writes=[];let reject=false;
+ // Retiring the page clears secrets in its rows, so each open gets fresh rows.
+ const fresh=(extra={})=>({...h.data,sharingImports:{imports:[imported()]},sharingExports:{exports:[exported()],next:null},...extra});
+ h.c.cacheSettings=v=>v;h.c.render=()=>{h.c.rendered=(h.c.rendered||0)+1;};
+ h.c.api=async(path,request)=>{writes.push([path,request.method,request.body]);if(reject)throw new Error("Write unavailable");return request.body;};
+ // Readiness says nothing is ready; the switch never consults it.
+ h.m.panel(fresh({developerReadiness:{items:[{id:"cinema_sharing",requirements:[{id:"network",status:"unmet",evidence:"No qualified network receipt."}]}]}}));
+ for(const enabled of [false,true]){
+  if(!h.m.state())h.m.panel(fresh());
+  await h.c.sharingToggle(enabled);
+  assert.equal(JSON.stringify(writes.at(-1)),JSON.stringify(["/settings","PUT",{sharing_enabled:enabled}]));
+ }
+ assert.equal(h.c.rendered,2,"the page reloads itself after each save");
+ h.m.panel(fresh());reject=true;await h.c.sharingToggle(false);
+ assert.equal(h.m.state().switchError,"Write unavailable");assert.match(h.element.innerHTML,/Write unavailable/);assert.equal(h.m.state().switchBusy,false);
+ // Off shows the switch only.
+ h.m.retire();h.m.panel(fresh({settings:{sharing_enabled:false}}));h.m.paint();
+ assert.match(h.element.innerHTML,/role="switch" aria-checked="false"/);assert.doesNotMatch(h.element.innerHTML,/Tailscale connection|Invitations|Troubleshooting/);
+});
+
+test("a refused inline approval shows on its row and leaves no hidden editor that would stop refreshes",async()=>{
+ const h=harness(async()=>reply({}));ownedTimers(h.c);
+ const grantId=h.m.state().exports[0].grant.id;
+ h.c.sharingApproveText(grantId,"aaaa aaaa aaaa aaaa");await h.c.sharingApprove(0);
+ assert.equal(h.m.state().editor,null,"no editor is left open");
+ assert.match(h.m.state().approveErrors[grantId],/Pairing code does not match/);
+ assert.equal(h.requests.filter(r=>r.options.method==="POST").length,0,"a mismatched code is never sent");
+ h.m.paint();assert.match(h.element.innerHTML,/role="alert">Pairing code does not match/);
+ assert.match(h.element.innerHTML,new RegExp('id="sharing-approve-'+grantId+'"'),"the input is keyed by its grant, not its position");
+});

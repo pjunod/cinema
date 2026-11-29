@@ -343,7 +343,7 @@ function sharingShareLine(status,invitationId){
 }
 function sharingLocalNames(ids){const names=SHARING_MANAGEMENT?.localLibraries;return ids.map(id=>names?.get(id)||"a library that no longer exists");}
 function sharingConfirmHTML(text,yes,action){return `<div class="sx-confirm" role="alertdialog" aria-label="${esc(yes)}"><p>${text}</p><div class="sx-row-actions">${sharingButton(yes,action,SHARING_MANAGEMENT?.busy,"sx-danger sm")}${sharingButton("Keep it","sharingConfirm(null)",SHARING_MANAGEMENT?.busy)}</div></div>`;}
-function sharingConfirm(kind,id=""){const s=SHARING_MANAGEMENT;if(!s||s.busy||!sharingCurrent(s.capture))return;s.confirm=kind?{kind,id}:null;sharingPaint();}
+function sharingConfirm(kind,id=""){const s=SHARING_MANAGEMENT;if(!s||s.busy||!sharingCurrent(s.capture))return;if(kind&&s.editor&&!s.editor.busy){sharingQRStop();sharingStopConnection();s.editor=null;s.revision++;}s.confirm=kind?{kind,id}:null;s.notice=null;s.flash="";sharingPaint();}
 function sharingConfirming(kind,id){const c=SHARING_MANAGEMENT?.confirm;return !!c&&c.kind===kind&&c.id===id;}
 // An editor belongs to a row by identity, not object: a reload replaces it.
 function sharingEditorIn(modes,row){const e=SHARING_MANAGEMENT?.editor,key=r=>r?.import?.id??r?.grant?.id;return !!e&&modes.includes(e.mode)&&(row===undefined||key(e.row)===key(row));}
@@ -358,8 +358,8 @@ function sharingInvitationsHTML(s,blocked){
     if(row.grant.state!=="pending")return;
     const name=row.recipient_name||"Another Cinema",libs=sharingList(sharingLocalNames(row.library_ids)),id=row.grant.id;
     if(sharingConfirming("decline",id)){rows.push(sharingRowHTML(sharingMarkHTML(name,id),name+" wants to connect",sharingPill("Needs your approval","acc"),"","",sharingConfirmHTML(`<strong>Decline ${esc(name)}?</strong> Their Cinema gets nothing and the invitation they used stops working.`,"Decline",`sharingDelete('export','${id}')`),"sx-deleting"));return;}
-    const approving=sharingEditorIn(["approve"],row)?s.editor:null;
-    const code=`<label class="sx-inline" for="sharing-approve-${i}">Pairing code<input id="sharing-approve-${i}" type="text" placeholder="16 characters" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="19" value="${esc(s.approveText[id]||"")}" oninput="sharingApproveText('${id}',this.value)"${s.busy?" disabled":""}></label>${approving?.error?`<p role="alert">${esc(approving.error)}</p>`:""}`;
+    const approving=sharingEditorIn(["approve"],row)?s.editor:null,refused=s.approveErrors?.[id]||"";
+    const code=`<label class="sx-inline" for="sharing-approve-${id}">Pairing code<input id="sharing-approve-${id}" type="text" placeholder="16 characters" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="19" value="${esc(s.approveText[id]||"")}" oninput="sharingApproveText('${id}',this.value)"${s.busy?" disabled":""}></label>${approving?.error||refused?`<p role="alert">${esc(approving?.error||refused)}</p>`:""}`;
     rows.push(sharingRowHTML(sharingMarkHTML(name,id),name+" wants to connect",sharingPill("Needs your approval","acc"),`Used your invitation, for ${esc(libs)}. Ask ${esc(name)} for the pairing code on their screen and type it here.`,sharingButton(approving?.busy?"Approving…":"Approve",`sharingApprove(${i})`,s.busy||blocked,"primary sm")+sharingButton("Decline",`sharingConfirm('decline','${id}')`,s.busy),code));
   });
   for(const inv of s.invitations){
@@ -378,6 +378,7 @@ function sharingInvitationsHTML(s,blocked){
   if(!rows.length&&!s.invitation&&!sharingEditorIn(["invite","import","repair"]))body+='<p class="sx-empty">No pending invitations. Create one to share your libraries, or accept one that someone sent you.</p>';
   if(rows.length)body+=`<div class="sx-list">${rows.join("")}</div>`;
   if(s.copyNotice)body+=`<p role="status" class="hint">${esc(s.copyNotice)}</p>`;
+  body+=sharingNoticeHTML(s,"invitation");
   return sharingCard(sharingCardHead("Invitations","Invitations stay here until both owners have finished connecting. After that the share moves to one of the lists below.",tools)+body,"sharing-invitations");
 }
 function sharingApproveText(id,value){const s=SHARING_MANAGEMENT;if(!s||s.busy)return;s.approveText[id]=String(value).replace(/\s+/g,"").toLowerCase();}
@@ -385,8 +386,12 @@ function sharingApproveText(id,value){const s=SHARING_MANAGEMENT;if(!s||s.busy)r
 async function sharingApprove(index){
   const s=SHARING_MANAGEMENT,row=s?.exports[index];if(!row||s.busy||!sharingCurrent(s.capture))return;
   const text=s.approveText[row.grant.id]||"";
+  s.approveErrors=s.approveErrors||Object.create(null);delete s.approveErrors[row.grant.id];
   await sharingOpen("approve",index);if(SHARING_MANAGEMENT!==s||s.editor?.row!==row)return;
   sharingEdit("text",text);await sharingSave();
+  // The approve editor has no panel of its own: a refusal is shown on the
+  // row and the editor closes, so refreshes and other rows keep working.
+  if(SHARING_MANAGEMENT===s&&s.editor?.mode==="approve"&&!s.editor.busy){const e=s.editor;if(e.error)s.approveErrors[row.grant.id]=e.error;s.editor=null;s.revision++;sharingPaint();}
 }
 async function sharingCopyCode(index){
   const s=SHARING_MANAGEMENT,row=s?.imports[index];if(!row||!sharingCurrent(s.capture))return;
@@ -404,9 +409,11 @@ async function sharingDelete(kind,id){
     else if(kind==="invitation"){await sharingMutation("/sharing/invitations/"+id,"DELETE",null,c,"cancelled");if(s.invitation?.id===id){s.invitation.invitation="";s.invitation=null;}}
     else throw new Error("Unsupported Sharing delete");
     const name=kind==="import"?s.imports.find(r=>r.import.id===id)?.import.source_name:kind==="export"?s.exports.find(r=>r.grant.id===id)?.recipient_name:"";
-    s.confirm=null;s.notice=kind==="invitation"?"Invitation revoked.":name?`Deleted the share ${kind==="import"?"from":"with"} ${name}. It no longer appears anywhere; the activity log keeps the record.`:"";
+    s.confirm=null;s.notice={kind:kind==="invitation"?"invitation":kind,text:kind==="invitation"?"Invitation revoked.":name?`Deleted the share ${kind==="import"?"from":"with"} ${name}. It no longer appears anywhere; the activity log keeps the record.`:""};
     s.ended=s.ended.filter(n=>n.id!==id);
-    await sharingRefreshLists(s,c);
+    s.imports=s.imports.filter(r=>r.import.id!==id);s.exports=s.exports.filter(r=>r.grant.id!==id);s.invitations=s.invitations.filter(r=>r.id!==id);
+    // The delete is confirmed; a failed follow-up read only delays the lists.
+    try{await sharingRefreshLists(s,c);}catch(_){s.notice.text+=" The lists refresh by themselves shortly.";}
   });
 }
 async function sharingRefreshLists(s,capture){
@@ -415,12 +422,13 @@ async function sharingRefreshLists(s,capture){
   s.imports=imports.imports;s.exports=exports.exports;s.next=exports.next??null;s.invitations=invitations.invitations;s.ended=sharingEndedNotices(imports,exports);
 }
 function sharingEndedHTML(s,kind){
-  return s.ended.filter(n=>n.kind===kind).map(n=>`<div class="sx-note" role="status"><span><strong>${esc(n.name)} ${kind==="import"?"stopped sharing with you.":"stopped using the libraries you shared."}</strong> ${kind==="import"?"Its libraries were removed from this server.":"It no longer appears in this list."}</span>${sharingButton("Dismiss",`sharingDelete('${kind}','${n.id}')`,s.busy)}</div>`).join("");
+  return s.ended.filter(n=>n.kind===kind).map(n=>`<div class="sx-note" role="status"><span><strong>${kind==="import"?`The share from ${esc(n.name)} ended.`:`${esc(n.name)} ended the share.`}</strong> ${kind==="import"?"The other Cinema stopped it or declined the connection; anything it shared was removed from this server.":"Their Cinema no longer uses it, so it was removed from this list."}</span>${sharingButton("Dismiss",`sharingDelete('${kind}','${n.id}')`,s.busy)}</div>`).join("");
 }
 const SHARING_IMPORT_CONNECTION={responding:"Reachable",unavailable:"Not reachable",identity_mismatch:"Reached a different Cinema",credential_rejected:"Refused this connection's credential",protocol_unsupported:"Incompatible Cinema version",invalid_response:"Invalid sharing response"};
 function sharingImportObservation(s,id){return (Array.isArray(s.status?.imports)?s.status.imports:[]).find(o=>o&&o.import_id===id);}
+function sharingNoticeHTML(s,kind){return s.notice?.kind===kind&&s.notice.text?`<div class="sx-toast" role="status">${esc(s.notice.text)}</div>`:"";}
 function sharingImportsHTML(s,blocked){
-  const head=sharingCardHead("Libraries shared with you","From other Cinemas. Choose who on this server can watch each one.");
+  const head=sharingCardHead("Libraries shared with you","From other Cinemas. Choose who on this server can watch each one.")+sharingNoticeHTML(s,"import");
   const active=s.imports.map((row,i)=>({row,i})).filter(({row})=>row.import.state==="active");
   const notices=sharingEndedHTML(s,"import");
   if(!active.length)return sharingCard(head+notices+'<p class="sx-empty">Nothing is shared with you yet. When someone sends you an invitation, choose Accept invitation above.</p>',"sharing-imports");
@@ -435,7 +443,7 @@ function sharingImportsHTML(s,blocked){
     if(sharingConfirming("import",r.id))return sharingRowHTML(sharingMarkHTML(name,r.id),name,pill,esc(facts),"",sharingConfirmHTML(`<strong>Delete “${esc(name)}”?</strong> ${libs.length?`${libs.length===1?"Its library":"Its libraries"}, ${esc(sharingList(libs.map(l=>l.name)))}, ${libs.length===1?"disappears":"disappear"}${viewers?` for ${viewers} ${viewers===1?"viewer":"viewers"}`:""} on this server, and`:"This"} this Cinema stops connecting to theirs. To get it back you need a new invitation.`,"Delete share",`sharingDelete('import','${r.id}')`),"sx-deleting");
     const open=s.openRows?.has(r.id),sub=libs.length?`<div class="sx-sub"><div class="sx-subrow sx-subhead"><span>Library</span><span>Who can watch</span></div>${libs.map(l=>`<div class="sx-subrow"><span><strong>${esc(l.name)}</strong></span><span class="muted">${esc(l.who.length?l.who.join(", "):"Nobody yet")}</span></div>`).join("")}</div>`:"";
     const extra=(libs.length?`<button type="button" class="linkbtn sx-disclose" aria-expanded="${!!open}" onclick="sharingToggleRow('${r.id}')">${open?"Hide libraries ‹":"Show libraries ›"}</button>${open?sub:""}`:"")+(sharingEditorIn(["matrix","rotate","endpoints","code"],row)?`<div class="sx-panel">${sharingEditorHTML(s.editor)}</div>`:"");
-    const more=`<details class="sx-more"><summary class="ghost sm" aria-label="More for ${esc(name)}">⋯</summary><div class="sx-menu" role="menu">${sharingButton("Use a new invitation",`sharingOpen('repair',${i})`,s.busy||blocked)}${sharingButton("Replace credential",`sharingOpen('rotate',${i})`,s.busy||blocked)}${sharingButton("Source addresses",`sharingOpen('endpoints',${i})`,s.busy)}</div></details>`;
+    const more=`<details class="sx-more" data-keep="more-${r.id}"><summary class="ghost sm" aria-label="More for ${esc(name)}">⋯</summary><div class="sx-menu" role="menu">${sharingButton("Use a new invitation",`sharingOpen('repair',${i})`,s.busy||blocked)}${sharingButton("Replace credential",`sharingOpen('rotate',${i})`,s.busy||blocked)}${sharingButton("Source addresses",`sharingOpen('endpoints',${i})`,s.busy)}</div></details>`;
     const actions=(!blocked&&connection&&!reachable?sharingButton(check?.busy?"Checking…":"Check now",`sharingCheckImport(${i})`,!!check?.busy):"")+sharingButton("Viewers",`sharingOpen('matrix',${i})`,s.busy)+sharingButton("Rename",`sharingRenameManaged('import',${i})`,s.busy)+sharingButton("Delete",`sharingConfirm('import','${r.id}')`,s.busy,"danger sm")+more;
     return sharingRowHTML(sharingMarkHTML(name,r.id),name,pill,esc(facts)+reason,actions,extra);
   }).join("");
@@ -445,7 +453,7 @@ function sharingToggleRow(id){const s=SHARING_MANAGEMENT;if(!s)return;s.openRows
 function sharingExportsHTML(s){
   const head=sharingCardHead("Libraries you are sharing","With other Cinemas. Each one sees only the libraries you choose.");
   const active=s.exports.map((row,i)=>({row,i})).filter(({row})=>row.grant.state==="active");
-  const notices=sharingEndedHTML(s,"export"),toast=s.notice?`<div class="sx-toast" role="status">${esc(s.notice)}</div>`:"";
+  const notices=sharingEndedHTML(s,"export"),toast=sharingNoticeHTML(s,"export");
   if(!active.length)return sharingCard(head+notices+'<p class="sx-empty">You aren\'t sharing anything yet. Choose Create invitation above to share libraries with another Cinema.</p>'+toast,"sharing-exports");
   const rows=active.map(({row,i})=>{
     const name=row.recipient_name||"Recipient",id=row.grant.id,names=sharingLocalNames(row.library_ids);
@@ -571,18 +579,22 @@ function sharingAddressesHTML(s){
 }
 function sharingReadinessHTML(s){
   const r=s.readiness;if(!r||typeof devReq!=="function")return "";
-  return devReq(r,"cinema_sharing","source_activation","Source activation","Completes by itself once cluster compatibility and authority checks pass.")+devReq(r,"cinema_sharing","listener","Private sharing listener","A separate TLS listener serves only scoped peer requests.")+devReq(r,"cinema_sharing","tls","Node certificate and pin","The pin travels in each invitation.")+devReq(r,"cinema_sharing","endpoints","Private sharing addresses","Discovered automatically; saved addresses do not prove connectivity.")+devReq(r,"cinema_sharing","network","Tailscale reachability and access policy","Pairing still verifies the other Cinema and its access policy.");
+  return '<p class="hint">Advice only. These never stop you turning sharing on: your choice is saved even when setup needs attention.</p>'+devReq(r,"cinema_sharing","source_activation","Current Source activation","Source activation is pending during the rolling upgrade. It completes automatically once cluster compatibility and authority checks pass; a coordinated restart is not required. Readiness never changes your saved choice.")
+    +devReq(r,"cinema_sharing","listener","Private sharing listener","A separate TLS listener serves only scoped peer requests inside this process or container. Listening here does not prove the host private network path is configured.")
+    +devReq(r,"cinema_sharing","tls","Node certificate and pin","Keep the node key and verify the invitation pin through your trusted channel.")
+    +devReq(r,"cinema_sharing","endpoints","Configured private Sharing endpoints","Cinema discovers this host’s private addresses and certificate automatically. Review them under Advanced: this server's addresses and certificate in Settings → Sharing. Saved endpoints do not prove connectivity.")
+    +devReq(r,"cinema_sharing","network","Tailscale reachability and access policy","Native managed installations configure the private connection automatically. Docker uses its installed host component. The Tailscale card above reports sign-in, permission and setup problems. Pairing still verifies the other Cinema and its access policy.");
 }
 function sharingTroubleshootingHTML(s){
   const busy=!!s.everything?.busy;
   const rows=s.everything?.rows?.length?`<ul class="sharing-checks sx-checks">${s.everything.rows.join("")}</ul>`:"";
-  const help=(q,a)=>`<details class="setdetails"><summary>${esc(q)}</summary><div class="setdetails-body"><p>${a}</p></div></details>`;
+  const help=(q,a)=>`<details class="setdetails" data-keep="help-${esc(q.slice(0,24))}"><summary>${esc(q)}</summary><div class="setdetails-body"><p>${a}</p></div></details>`;
   return sharingCard(sharingCardHead("Troubleshooting","Start here when a share isn't working.",sharingButton(busy?"Checking…":"Check everything now","sharingCheckEverything()",busy,"primary sm")+sharingButton("Copy diagnostics","sharingCopyDiagnostics()"))+rows+(s.diagnosticsNotice?`<p role="status" class="hint">${esc(s.diagnosticsNotice)}</p>`:"")
     +help("Someone can't see the libraries I shared","Check that the share is listed under Libraries you are sharing with the libraries you expect. On their Cinema, an administrator chooses Viewers on the share and ticks who may watch each library. If their page says the share isn't reachable, both Cinemas need Tailscale connected.")
     +help("A library shared with me says “Not reachable”","Choose Check now on the row; the reason appears beside it. Usually the other Cinema is off or its Tailscale is disconnected. It comes back by itself once their Cinema reconnects.")
     +help("An invitation won't import","Invitations expire after a few days and work once. Ask for a new one. If the invitation includes a Tailscale share, accept it while signed in to the Tailscale account this server uses, then try again.")
-    +`<details class="setdetails"${s.editor?.mode==="manifest"?" open":""}><summary>Advanced: this server's addresses and certificate</summary><div class="setdetails-body">${sharingAddressesHTML(s)}</div></details>`
-    +`<details class="setdetails"><summary>Advanced: technical status and readiness checks</summary><div class="setdetails-body"><p class="hint">Advice only. These never stop you turning sharing on.</p>${sharingReadinessHTML(s)}${sharingRecoveryHTML(s.status)}</div></details>`,"sharing-troubleshooting");
+    +`<details class="setdetails" data-keep="ts-addresses"${s.editor?.mode==="manifest"?" open":""}><summary>Advanced: this server's addresses and certificate</summary><div class="setdetails-body">${sharingAddressesHTML(s)}</div></details>`
+    +`<details class="setdetails" data-keep="ts-technical"><summary>Advanced: technical status and readiness checks</summary><div class="setdetails-body">${sharingReadinessHTML(s)}${sharingRecoveryHTML(s.status)}</div></details>`,"sharing-troubleshooting");
 }
 function sharingManagementHTML(){
   const s=SHARING_MANAGEMENT;if(!s)return "";
@@ -646,8 +658,10 @@ function sharingPaint(){
   if(node){
     // Status and list refreshes repaint the page; keep the field being typed in.
     const active=typeof document.activeElement!=="undefined"?/** @type {HTMLInputElement|null} */(document.activeElement):null,focus=active?.id&&node.contains?.(active)?{id:active.id,start:active.selectionStart,end:active.selectionEnd}:null;
+    const open=new Set([...(node.querySelectorAll?.("details[data-keep][open]")||[])].map(d=>d.dataset.keep));
     node.innerHTML=sharingManagementHTML();
-    if(focus){const again=/** @type {HTMLInputElement|null} */(document.getElementById(focus.id));again?.focus?.();try{if(focus.start!=null)again?.setSelectionRange?.(focus.start,focus.end);}catch{}}
+    for(const d of node.querySelectorAll?.("details[data-keep]")||[])if(open.has(d.dataset.keep))d.open=true;
+    if(focus){const again=/** @type {HTMLInputElement|null} */(document.getElementById(focus.id));again?.focus?.();try{if(focus.start!=null){const end=String(again?.value??"").length;again?.setSelectionRange?.(Math.min(focus.start,end),Math.min(focus.end,end));}}catch{}}
   }
   sharingScheduleSetup();sharingScheduleConnection();sharingScheduleRefresh();sharingScheduleFreshness();}
 function sharingInvalidateObservations(s){

@@ -1655,7 +1655,50 @@ async fn sharing_ended_shares_leave_every_list_and_keep_their_hidden_record() {
             .expect("assign"),
             MutationOutcome::Applied
         );
+        // A rotation in flight when the share is deleted keeps its credential:
+        // the Source may already hold it, so the end outbox offers it too.
+        let lifecycle = s
+            .sharing_import(id)
+            .await
+            .expect("r")
+            .expect("i")
+            .summary
+            .lifecycle_generation;
+        assert_eq!(
+            s.begin_share_import_rotation(ImportRotation {
+                import_id: id,
+                request_id: Uuid::new_v4(),
+                credential: key
+                    .seal_sharing(
+                        SharingSecretPurpose::Rotation,
+                        local.server_id,
+                        id,
+                        "replacement"
+                    )
+                    .expect("seal rotation"),
+                lifecycle_generation: lifecycle,
+                now_ms: 1011,
+            })
+            .await
+            .expect("begin rotation"),
+            MutationOutcome::Applied,
+            "{b}"
+        );
+        assert!(
+            s.sharing_import_end_rotation(id)
+                .await
+                .expect("live")
+                .is_none(),
+            "{b}: only a deleted import offers it"
+        );
         s.disable_share_import(id, 1012).await.expect("delete");
+        assert!(
+            s.sharing_import_end_rotation(id)
+                .await
+                .expect("kept")
+                .is_some(),
+            "{b}: the pending credential survives the delete"
+        );
         let hidden = s.sharing_import(id).await.expect("record").expect("kept");
         assert_eq!(hidden.summary.state, "disabled", "{b}");
         assert_eq!(
@@ -1692,6 +1735,13 @@ async fn sharing_ended_shares_leave_every_list_and_keep_their_hidden_record() {
         s.settle_share_import_end(id, remote)
             .await
             .expect("delivered");
+        assert!(
+            s.sharing_import_end_rotation(id)
+                .await
+                .expect("settled")
+                .is_none(),
+            "{b}: settling forgets it"
+        );
         assert_eq!(
             s.sharing_import(id)
                 .await

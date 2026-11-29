@@ -1154,7 +1154,7 @@ impl SharingManager {
         import: plurx_core::sharing::StoredImport,
     ) -> Result<bool, crate::sharing_client::PeerError> {
         use crate::sharing_client::{PeerConnection, PeerError, GRANT_END_FEATURE};
-        use plurx_core::sharing::SharingIdentity;
+        use plurx_core::{secrets::SharingSecretPurpose, sharing::SharingIdentity};
         let Some(grant) = import.summary.remote_grant_id else {
             return Ok(true);
         };
@@ -1178,17 +1178,43 @@ impl SharingManager {
         if !identity.supports(GRANT_END_FEATURE) {
             return Ok(false);
         }
-        match peer.end_grant(&credentials.credential).await {
-            Ok(_) | Err(PeerError::Authentication) => {
-                state
-                    .store
-                    .settle_share_import_end(import.summary.id, grant)
-                    .await
-                    .map_err(|_| PeerError::Unavailable)?;
-                Ok(true)
-            }
-            Err(error) => Err(error),
+        // A rotation interrupted by the delete may have moved the Source to
+        // the replacement credential: offer both. Only when the pinned,
+        // identity-verified Source refuses every credential this server holds
+        // is the grant gone there.
+        let mut offered = vec![credentials.credential];
+        if let Some(sealed) = state
+            .store
+            .sharing_import_end_rotation(import.summary.id)
+            .await
+            .map_err(|_| PeerError::Unavailable)?
+        {
+            let clear = self
+                .key
+                .open_sharing(
+                    SharingSecretPurpose::Rotation,
+                    local.server_id,
+                    import.summary.id,
+                    &sealed,
+                )
+                .map_err(|_| PeerError::Unavailable)?;
+            let replacement: ImportCredential =
+                serde_json::from_str(clear.expose()).map_err(|_| PeerError::InvalidResponse)?;
+            offered.push(replacement.credential);
         }
+        for credential in &offered {
+            match peer.end_grant(credential).await {
+                Ok(_) => break,
+                Err(PeerError::Authentication) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        state
+            .store
+            .settle_share_import_end(import.summary.id, grant)
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        Ok(true)
     }
     pub(crate) async fn refresh_active_import(
         &self,
@@ -1661,7 +1687,18 @@ impl SharingManager {
                             }
                         }
                     }
-                    for id in ends {
+                    // At most four ends per pass, so unreachable Sources cannot
+                    // hold the claim loop for long; the rest wait their turn.
+                    let due_now: Vec<_> = ends
+                        .into_iter()
+                        .filter(|id| {
+                            end_due
+                                .get(id)
+                                .is_none_or(|due| *due <= tokio::time::Instant::now())
+                        })
+                        .take(4)
+                        .collect();
+                    for id in due_now {
                         let now = tokio::time::Instant::now();
                         if end_due.get(&id).is_some_and(|due| *due > now) {
                             continue;

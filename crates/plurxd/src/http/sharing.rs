@@ -1230,12 +1230,49 @@ async fn accept_into_ended(
     else {
         return Err(conflict());
     };
-    // An undelivered end of the old grant goes first, so it is not orphaned.
-    if hidden.summary.state == "disabled" && hidden.summary.remote_grant_id.is_some() {
-        let _ = state
+    // Re-accepting is a new share: it must fit the live limit like any other.
+    let live = state
+        .store
+        .sharing_imports()
+        .await
+        .map_err(authority)?
+        .iter()
+        .filter(|i| matches!(i.state.as_str(), "claiming" | "pending" | "active"))
+        .count();
+    if live >= 32 {
+        return Err(failure(StatusCode::TOO_MANY_REQUESTS, "sharing_capacity"));
+    }
+    // A share the Source ended still holds its viewers until dismissed:
+    // dismiss it first, so the new share starts with nobody assigned.
+    if hidden.summary.state == "revoked" {
+        state
+            .store
+            .disable_share_import(existing, clock_ms())
+            .await
+            .map_err(authority)?;
+    }
+    // An undelivered end of the old grant goes first. A transient failure
+    // refuses the re-accept (nothing else changed; try again), so the old
+    // grant is never orphaned. A Source too old to accept the end keeps its
+    // grant until its owner deletes it, and the log says so.
+    let hidden = state
+        .store
+        .sharing_import(existing)
+        .await
+        .map_err(authority)?
+        .ok_or_else(conflict)?;
+    if hidden.summary.remote_grant_id.is_some() {
+        match state
             .sharing
             .deliver_import_end(state, hidden.clone())
-            .await;
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(target: "plurx::sharing", "{} runs an older Cinema that cannot be told the previous share ended; it stays listed there until its owner deletes it", hidden.summary.source_name)
+            }
+            Err(error) => return Err(peer_error(error)),
+        }
     }
     let name = request
         .name
