@@ -1265,7 +1265,14 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   assert.deepEqual(translationReplacement.replaced.draft,{enabled:true,profile:"saved-model-choice",language:"de"});
   assert.equal(translation.child.focused,1,"translation focus survives the repaint");
 
-  assert.deepEqual(keep.capture("integrations").nodes,[],"unowned sections redraw everything, as before");
+  const tokenCard=make("cinema-api-tokens");
+  dom={"cinema-api-tokens":tokenCard}; active=tokenCard.child;
+  const tokenKeep=keep.capture("integrations");
+  const replacement=make("cinema-api-tokens"); dom={"cinema-api-tokens":replacement};
+  keep.restore(tokenKeep);
+  assert.equal(replacement.replaced,tokenCard,"Integrations preserves the one-time token across repaint");
+  assert.equal(tokenCard.child.focused,1);
+  assert.deepEqual(keep.capture("system").nodes,[],"unowned sections redraw everything, as before");
   const render=shippedSource("renderSettings");
   assert.ok(render.indexOf("captureSettingsMounts(tab)")<render.indexOf('innerHTML=`<div class="setlayout">'),"captured before the repaint");
   assert.ok(render.indexOf("restoreSettingsMounts(keep)")>render.indexOf('innerHTML=`<div class="setlayout">'),"restored after it");
