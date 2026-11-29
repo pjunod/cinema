@@ -1,16 +1,24 @@
 # Installing plurx on macOS
 
-One Mac, one command, a server that starts at login and restarts if it
-crashes. This page is the whole macOS path from a fresh machine; the
-reference material it rests on is the launchd section of the
-[deployment guide](README.md#run-as-a-service--launchd-macos).
+## Install from Finder
+
+Download the `Cinema-…-macos-arm64.dmg` from the
+[GitHub releases](https://github.com/pjunod/cinema/releases). Open the image,
+double-click **Install Cinema**, and click **Install**. The installer installs
+the server and menu bar app for your Apple Silicon Mac account. It uses the
+same upgrade and recovery checks as the archive installer. Open **Plurx
+Server** in your Applications folder to manage the server.
+
+The sections below cover building and installing from a source checkout. See
+the [deployment guide](README.md#run-as-a-service--launchd-macos) for the
+launchd service layout.
 
 plurx runs on macOS as a **LaunchAgent in your login session**, not a
 boot-time daemon. That is deliberate: VideoToolbox hardware transcoding needs
 a logged-in GUI session. The consequences — it starts when you log in, and
 stops when the Mac sleeps — are covered under [Keeping it up](#keeping-it-up).
 
-## 1. Prerequisites
+## 1. Prerequisites for a source build
 
 Install Apple's command line tools once. Skip this if you already have them.
 
