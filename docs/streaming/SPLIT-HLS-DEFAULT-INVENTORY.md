@@ -1,5 +1,7 @@
 # Split HLS as the default — inventory, client matrix and baseline method
 
+**Status:** live support matrix and qualification record, 2026-11-28.
+
 Compatible browser, Apple, Android, and Linux clients advertise
 `hls-split-av-v1` in ordinary playback requests. The server offers split
 HLS when the source and route qualify. An explicit `split_audio: false`
