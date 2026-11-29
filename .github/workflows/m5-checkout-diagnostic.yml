@@ -12,12 +12,12 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, mobile-release]
     timeout-minutes: 8
     steps:
-      - name: Verify runner assignment
-        env:
-          ASSIGNED_RUNNER: ${{ runner.name }}
+      - name: Verify signing host
         run: |
-          printf 'Runner %s\n' "$ASSIGNED_RUNNER"
-          test "$ASSIGNED_RUNNER" = gha-macb-mobile-signing-01
+          host="$(/bin/hostname)"
+          printf 'Signing host %s\n' "$host"
+          test "$host" = pauls.macbook.pro.lan
+          test "$(/usr/bin/id -u)" = 501
       - name: Check out the original beta revision
         uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
