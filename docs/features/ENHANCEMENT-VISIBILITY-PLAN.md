@@ -1,0 +1,114 @@
+# Enhancement visibility — the Picture row, Prepare, and playback stages
+
+**Status** · Open · effort E-4D1E1779B1 · branch `effort/enhancement-visibility` ·
+approved renderings: `enhancement-visibility-options.html` in the effort's
+external folder (`/Volumes/Untitled/agent/claude/playback-enhancement-visibility/`).
+
+A viewer cannot tell today whether a Dolby Vision or HDR enhancement applies
+to the device in their hand, whether it will be used, or that playback is
+waiting on a job. The item window lists how a version plays on every device
+on the account ("Plays on"), which answers a question nobody holding a phone
+asked. In playback the only signal is the free-text `processing_skip.reason`.
+
+## What the owner asked for
+
+- The item window answers for the **current device only**. "Plays on" goes,
+  on every client.
+- The media facts stay — Profile 7, dual layer, FEL — but as **labelled
+  values**, never dot-separated strings (Video, Dolby Vision and File rows).
+- One **Picture** row: what plays now, what an enhancement would add, and a
+  **Prepare** action under the status line when work is needed. Tapping it
+  shows the stage timeline in place.
+- Playback stays clean: one chip, only while an enhancement is pending;
+  tapping it opens the stage timeline (first frame → qualifying → preparing →
+  active) with what it waits on and **View job** when that is a job.
+- A job view uses the same timeline with the job's own stages.
+- Dolby Vision and HDR are treated alike.
+
+## Design
+
+### The outlook is a readout of the decision
+
+The Picture row is computed by the server for the device that asks, from the
+same inputs Play uses, and returned on `POST /files/{id}/decision` as
+`picture`. Every client already calls `/decision` from the item window with
+its capability document, so the answer is about this device without any new
+device registry. The per-device `plays_on[]` loop in the item route goes
+away (one decide per signed-in device per open), along with the field.
+
+`plurx_core::playback::picture` is pure: it turns facts into labels and a
+state. `plurxd` gathers the facts:
+
+| Fact | Source |
+|---|---|
+| What plays now | the `Decision` (`delivered_dynamic_range`, `delivered_dolby_vision_profile`) |
+| Source format | `MediaFile.dolby_vision`, `hdr`; FEL/MEL from the title scan in the probe |
+| Upgrade the server would attempt | the processed-upgrade gates the create path runs, reached through one shared function over the planning snapshot and catalog request (Linux only; elsewhere "none") |
+| Off in settings | `dv_processing_preflight` → `PreferenceDisabled`, naming the setting |
+| Work the upgrade needs | title scan present (`plurx_dv_title_v1`, levels); otherwise the file's `dv_title_scan` job from `dv_title_demand_for_file` |
+
+States: `enhanced` (what plays now is already the enhanced picture),
+`upgrades_in_play` (available; switches seconds after Play starts),
+`can_prepare` (needs a title scan that is not queued), `preparing` (the scan
+is queued or running), `off_in_settings`, and `none` (the row shows only the
+format).
+
+### Prepare is a one-time analysis request
+
+JOB-SERVICE.md's *one-time analysis* class, not a playback dependency: the
+item window has no session, and viewer demand (`playback_qualification`
+waiters) takes foreground priority and lapses within 90 s. Prepare publishes
+the file's `dv_title_scan` job through the same durable, de-duplicated
+publication maintenance uses, ahead of the maintenance walk and behind live
+viewers. Opening the item never starts work; only the button does. Play never
+waits for it.
+
+What Prepare cannot do: the Profile 8.1 FEL reconstruction's recipe
+measurement needs the frozen play plan, so it still runs on first play. The
+stage timeline says so ("Qualify the FEL" after the scan).
+
+### Playback stages are typed, on the existing header path
+
+`ControlResponseV1` is `deny_unknown_fields` and rolls node by node, so the
+typed status rides the same owner-header → public-decorator path that
+`processing_skip` uses today (`hls/control.rs` `with_current_processing_header`
+/ `public_control_processing`). The public response gains
+`enhancement_status {generation, stage, route, reason_code, reason,
+will_apply, blocking}`; `processing_skip` stays until every client reads the
+new key. `reason_code` is the closed `PROCESSED_UPGRADE_OUTCOMES` set plus
+`awaiting_first_frame`. `blocking` is `job` (title scan, with id) |
+`slot_trial` | `awaiting_first_frame` | none — most waits are trials, not jobs.
+
+### Job view
+
+A viewer-safe `GET /files/{id}/enhancement-work` returns the file's
+enhancement jobs as stages derived from the job row (requested, queued,
+running, recorded / failed) plus what each unlocks and the fallback. Admin
+`/cluster/jobs` gains a `file_id` filter for the "Cluster jobs" link;
+Prioritize and Cancel reuse the admin job actions.
+
+## Tasks
+
+The tasks share `http/stream.rs`, `http/dto.rs` and the web detail files, so
+they integrate on `effort/enhancement-visibility` (AGENTS.md, Large efforts).
+
+| # | Task | Owns |
+|---|---|---|
+| T1 | Core Picture model and tests | `plurx-core/src/playback/picture.rs` |
+| T2 | `picture` on `/decision`; remove `plays_on` from the item route and DTO | `http/stream.rs`, `http/browse.rs`, `http/dto.rs`, processed-gate extraction in `transcode/manager/` |
+| T3 | Prepare endpoint and viewer-safe enhancement work | `http/preparation.rs` (or new `http/enhancement_work.rs`), `store/dv_title_jobs.rs` |
+| T4 | Typed `enhancement_status` on control | `http/hls/control.rs`, `http/hls/processed_upgrade*.rs` |
+| T5 | Web: labelled facts, Picture row, Prepare, player chip and stages, job view | `web/detail/*`, `web/player/*`, `app.css` |
+| T6 | Android | `clients/android/…/ui/DetailScreen.kt`, `MediaFacts.kt`, player |
+| T7 | Apple (iOS, tvOS) | `clients/apple/Sources/DetailView.swift`, `TrackFacts.swift`, `PlayerView.swift` |
+| T8 | Linux player overlay chip | `clients/linux-player/` |
+| T9 | Admin jobs `file_id` filter | `http/background_jobs.rs`, `store/background_jobs.rs` `JobQuery` |
+
+## Acceptance
+
+The effort's criteria are the contract (effort E-4D1E1779B1): no Plays on on
+any client; labelled facts; one current-device Picture row; Prepare as an
+explicit request that Play never waits on; a playback chip only while pending,
+with stages and View job; typed control status with `processing_skip` kept;
+a job view with admin-only actions; HDR sources covered as well as Dolby
+Vision.

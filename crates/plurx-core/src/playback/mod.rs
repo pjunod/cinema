@@ -23,6 +23,7 @@ pub mod enhancement;
 pub mod geometry;
 pub mod hdr_devices;
 pub mod intent;
+pub mod picture;
 use crate::transcode::OutputGrade;
 pub use audio::{resolve_audio, AudioAction, AudioDelivery, AudioRoute, AudioSink, DownmixMatrix};
 pub use caps::{
