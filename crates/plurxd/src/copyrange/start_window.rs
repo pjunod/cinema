@@ -225,12 +225,16 @@ pub(crate) async fn rehearse_start_window(
             .map_err(|_| "copy_reap_unavailable".to_owned())?;
         let status = tokio::select! {biased;
             ()=stop.cancelled()=>return Err("copy_range_cancelled".to_owned()),
+            ()=tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))=>return Err("copy_range_start_deadline".to_owned()),
             status=running.registration.wait_child_exit()=>status,
         };
         if !status.success() {
             return Err("copy_child_failed".into());
         }
         running.join_completed_outputs().await?;
+        if Instant::now() >= deadline {
+            return Err("copy_range_start_deadline".to_owned());
+        }
         let (tail, _) = mux.finish()?;
         apply(tail)?;
         Ok::<_, String>(true)

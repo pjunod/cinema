@@ -118,6 +118,7 @@ struct TurnBudget {
     manager: Arc<TranscodeManager>,
     admission: Arc<FragmentAdmission>,
     yielded: Arc<AtomicBool>,
+    cancel: tokio_util::sync::CancellationToken,
 }
 impl crate::source_input::SourceInputByteBudget for TurnBudget {
     fn allowance(
@@ -128,6 +129,7 @@ impl crate::source_input::SourceInputByteBudget for TurnBudget {
         Box::pin(async move {
             if self.manager.fragment_must_yield(&self.admission) {
                 self.yielded.store(true, SeqCst);
+                self.cancel.cancel();
                 return Err(std::io::Error::other("start rehearsal yielded to playback"));
             }
             Ok(max)
@@ -191,29 +193,27 @@ impl TranscodeManager {
             first_window_media_ms: None,
             first_window_rate: None,
         };
+        let cancel = stop.child_token();
         let budget = Arc::new(TurnBudget {
             manager: Arc::clone(self),
             admission,
             yielded: Arc::clone(&yielded),
+            cancel: cancel.clone(),
         });
         let mut stage = report.stage;
         let outcome = self
-            .rehearse_stages(prepared, budget, stop, &mut stage, &mut report)
+            .rehearse_stages(prepared, budget, &cancel, &mut stage, &mut report)
             .await;
         report.stage = stage;
         match outcome {
+            _ if stop.is_cancelled() => report.verdict = StartRehearsalVerdict::Stopped,
+            _ if yielded.load(SeqCst) => report.verdict = StartRehearsalVerdict::Yielded,
             Ok(window) => {
                 let wall_ms = window.wall.as_millis() as u64;
                 report.first_window_wall_ms = Some(wall_ms);
                 report.first_window_media_ms = Some(window.produced_ms);
                 report.first_window_rate = (wall_ms != 0)
                     .then(|| (window.produced_ms as f64 / wall_ms as f64 * 100.0).round() / 100.0);
-            }
-            // The run's own end, not the title's: a child cut off by a stop
-            // or a yield fails with whatever it was doing.
-            Err(_) if stop.is_cancelled() => report.verdict = StartRehearsalVerdict::Stopped,
-            Err(_) if yielded.load(SeqCst) => {
-                report.verdict = StartRehearsalVerdict::Yielded;
             }
             Err(refusal) => {
                 report.verdict = StartRehearsalVerdict::Refused;
@@ -247,7 +247,7 @@ impl TranscodeManager {
             .source_start_budget_for_request(request)
             .await
             .map_err(|reason| refuse(E::Unavailable, reason))?;
-        let deadline = Instant::now() + startup_budget;
+        let mut deadline = Instant::now() + startup_budget;
         *stage = "growing.copy_kind";
         let SessionKind::Copy {
             aac,
@@ -274,12 +274,24 @@ impl TranscodeManager {
             }) {
             let mut survey = crate::hevc_parameter_set_survey::ParameterSetSurvey::default();
             let measuring = Instant::now();
-            let measured = crate::hevc_census::measure_for_index_observed(
+            let measured = crate::hevc_census::measure_for_rehearsal(
                 file,
+                Arc::clone(&budget),
+                stop.clone(),
                 &mut |at_seconds: f64, sample: &[u8]| survey.observe(at_seconds, sample),
+                !needed,
             )
             .await;
-            report.census_wall_ms = Some(measuring.elapsed().as_millis() as u64);
+            let elapsed = measuring.elapsed();
+            report.census_wall_ms = Some(elapsed.as_millis() as u64);
+            if stop.is_cancelled() {
+                return Err(refuse(E::Unavailable, "copy_range_cancelled"));
+            }
+            // An already-recorded verdict bypasses measurement during playback.
+            // Time spent surveying its known disagreement is diagnostic only.
+            if !needed {
+                deadline += elapsed;
+            }
             if survey.varies() {
                 report.parameter_sets = Some(survey.report());
             }
@@ -336,15 +348,14 @@ impl TranscodeManager {
             file.duration_ms,
             recipe.tracks(file).audio_bits_per_second,
         );
-        // Background copy memory, as an Analysis gap fill takes it: live
-        // copies are served first, and the wait holds nothing and has no
-        // deadline of its own.
+        // Background admission gives live copies priority. The rehearsal
+        // keeps the same startup deadline while waiting for memory.
         let copy_memory = self.admissions.copy_memory();
         let memory = tokio::select! {
             memory = copy_memory.acquire(
                 charge,
                 crate::admission::CopyPriority::Background,
-                tokio::time::Instant::now() + Duration::from_secs(365 * 24 * 3600),
+                tokio::time::Instant::from_std(deadline),
             ) => Arc::new(memory.map_err(|refusal| match refusal {
                 crate::admission::CopyMemoryRefusal::Busy => {
                     refuse(E::Capacity, "copy_memory_unavailable")
