@@ -15,7 +15,7 @@ function harness(fetcher=async()=>reply({updated:true})){
   esc:v=>String(v).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),setHead:()=>"",setCard:v=>v,cardHead:()=>"",document:{getElementById(id){return id==="sharing-connection"?connectionElement:element;}},fetch:async(path,options)=>{requests.push({path,options});return fetcher(path,options,c);}});
  c.window=c;c.self=c;
  vm.runInContext(encoder+"\n"+decoder+"\n"+qrSource+"\n"+catalogue+"\n"+source+"\nthis.m={rename:sharingRenameImport,friendlyName:sharingFriendlyName,parse:sharingJSON,stringify:sharingJSONString,endpoint:sharingEndpoint,endpoints:sharingEndpoints,recovery:sharingRecoveryHTML,mainReload:sharingReload,matrix:sharingMatrix,assignments:sharingAssignments,cancel:sharingCancelInvitation,copyInvitation:sharingCopyInvitation,endpointEdit:sharingEndpointEdit,endpointCount:sharingEndpointCount,request:sharingRequest,read:sharingManagementRead,panel:sharingManagementPanel,capture:sharingCapture,retire:sharingRetire,route:sharingRouteChanged,open:sharingOpen,save:sharingSave,reload:sharingEditorReload,configure:sharingConfigureAddresses,back:sharingCloseEditor,select:sharingSelect,edit:sharingEdit,matrixEdit:sharingMatrixEdit,removeOutside:sharingRemoveOutside,work:sharingWork,paint:sharingPaint,qrMatrix:sharingQRMatrix,qrBegin:sharingQRBegin,qrFinish:sharingQRFinish,qrUpload:sharingQRUpload,qrExport:sharingQRExport,qrScan:sharingQRScan,state:()=>SHARING_MANAGEMENT};",c);
- const data={sharingImports:{imports:[imported()]},sharingExports:{exports:[exported()],next:null},sharingStatus:{listener:"ready",node_id:"node-a"}};
+ const data={settings:{sharing_enabled:true},sharingImports:{imports:[imported()]},sharingExports:{exports:[exported()],next:null},sharingInvitations:{invitations:[]},sharingStatus:{listener:"ready",node_id:"node-a"}};
  c.m.panel(data);return {c,m:c.m,requests,element,connectionElement,data};
 }
 function ownedTimers(context){
@@ -23,6 +23,10 @@ function ownedTimers(context){
  context.setTimeout=(fn,delay)=>{const id=++next;pending.set(id,{fn,delay});return id;};context.clearTimeout=id=>pending.delete(id);
  return {pending,async run(id){const timer=pending.get(id);assert.ok(timer,"owned timer exists");pending.delete(id);return timer.fn();}};
 }
+function listReply(path){const rows=path==="/api/v1/sharing/imports"?{imports:[imported()]}:path==="/api/v1/sharing/exports"?{exports:[exported()],next:null}:path==="/api/v1/sharing/invitations"?{invitations:[]}:null;return rows&&reply(rows);}
+async function settle(h){await new Promise(setImmediate);for(let i=0;i<50&&h.m.state()?.busy;i++)await new Promise(setImmediate);}
+const manifestFetcher=async(path,options)=>options.method==="PUT"?reply({updated:true}):listReply(path)||reply({manifest:{revision:large,endpoints:[endpoint]}});
+const firstCards=html=>html.split('id="sharing-invitations"')[0];
 function readyStatus(now=Date.now()){return {node_id:"node-a",listener:"listening",host_setup:{state:"ready",tailscale_online:true,checked_at_ms:now},network_authorization:{configured:false,node_id:"node-a"}};}
 
 test("sharing management parses and serializes exact wire integers without rounding Local or Source identities",()=>{
@@ -35,7 +39,7 @@ test("sharing management parses and serializes exact wire integers without round
 test("sharing initial settings uses five bounded reads for connection and saved authorization while editors stay lazy",async()=>{
  const {m,requests}=harness(async(path)=>reply(path.endsWith("imports")?{imports:[imported()]}:path.endsWith("exports")?{exports:[exported()],next:null}:{}));
  await Promise.all([m.read("/sharing/status"),m.read("/sharing/imports"),m.read("/sharing/exports")]);assert.deepEqual(requests.map(r=>r.path),["/api/v1/sharing/status","/api/v1/sharing/imports","/api/v1/sharing/exports","/api/v1/sharing/endpoints","/api/v1/sharing/network-authorization"]);
- const settings=fs.readFileSync("crates/plurxd/src/web/pages/settings.js","utf8");assert.match(settings,/sharing:\{required:\["settings","sharingStatus","sharingImports","sharingExports"\],secondary:\["developerReadiness"\]/);
+ const settings=fs.readFileSync("crates/plurxd/src/web/pages/settings.js","utf8");assert.match(settings,/sharing:\{required:\["settings","sharingStatus","sharingImports","sharingExports","sharingInvitations"\],secondary:\["developerReadiness"\]/);
 });
 test("pair approval requires an explicitly entered matching code and keeps exact mutation generation with no409 retry",async()=>{
  const {m,requests}=harness(async()=>reply({message:"stale"},409));await m.open("approve",0);m.edit("text","aaaaaaaaaaaaaaaa");await m.save();assert.equal(requests.length,0);
@@ -60,7 +64,7 @@ test("current401 and403 retire secrets before oversized response bodies while ol
   const {m,c,element}=harness(async()=>new Response("x".repeat(131073),{status}));await m.open("import");m.edit("text","cinema-share-v1:secret");const editor=m.state().editor;m.state().invitation={id,invitation:"cinema-share-v1:other"};
   await assert.rejects(m.request("/sharing/status"));assert.equal(m.state(),null);assert.equal(editor.text,"");assert.equal(element.innerHTML,"");if(status===403)assert.equal(c.TOKEN,"login-a");
  }
- let release;const gate=new Promise(resolve=>release=resolve);const h=harness(async()=>{await gate;return new Response("",{status:403});});const pending=h.m.request("/sharing/status");h.c.AUTH_GENERATION=2;h.c.TOKEN="login-b";h.m.retire();h.m.panel({sharingImports:{imports:[imported()]},sharingExports:{exports:[exported()],next:null},sharingStatus:{}});await h.m.open("import");h.m.edit("text","cinema-share-v1:newsecret");release();await assert.rejects(pending);assert.equal(h.m.state().editor.text,"cinema-share-v1:newsecret");
+ let release;const gate=new Promise(resolve=>release=resolve);const h=harness(async()=>{await gate;return new Response("",{status:403});});const pending=h.m.request("/sharing/status");h.c.AUTH_GENERATION=2;h.c.TOKEN="login-b";h.m.retire();h.m.panel({settings:{sharing_enabled:true},sharingImports:{imports:[imported()]},sharingExports:{exports:[exported()],next:null},sharingInvitations:{invitations:[]},sharingStatus:{}});await h.m.open("import");h.m.edit("text","cinema-share-v1:newsecret");release();await assert.rejects(pending);assert.equal(h.m.state().editor.text,"cinema-share-v1:newsecret");
 });
 test("page leave and late edit responses cannot restore retired secrets or overwrite a newer draft",async()=>{
  let release;const gate=new Promise(resolve=>release=resolve);const h=harness(async(path)=>{if(path==="/api/v1/sharing/endpoints")return reply({manifest:{revision:1n,endpoints:[endpoint]}});await gate;return reply({id,invitation:"cinema-share-v1:returned",expires_at_ms:1n});});
@@ -76,6 +80,8 @@ test("bounded management bodies refuse oversized mutation and complete reads wit
 test("actual invitation import repair rotation cancellation and disconnect requests preserve complete authority",async()=>{
  const made="cinema-share-v1:generated",input="cinema-share-v1:input";
  const h=harness(async(path,options)=>{
+  if(options.method==="GET"&&listReply(path))return listReply(path);
+  if(path==="/api/v1/sharing/status")return reply({listener:"listening",node_id:"node-a"});
   if(path==="/api/v1/libraries")return reply([{id:large,name:"Movies",kind:"movies"}]);
   if(path==="/api/v1/sharing/endpoints")return reply({manifest:{revision:1n,endpoints:[endpoint]}});
   if(path==="/api/v1/sharing/invitations"&&options.method==="POST")return reply({id,invitation:made,expires_at_ms:large});
@@ -84,9 +90,14 @@ test("actual invitation import repair rotation cancellation and disconnect reque
   return reply({disabled:true,revoked:true});
  });
  await h.m.open("invite");h.m.select(0,true);await h.m.save();assert.equal(h.m.state().invitation.invitation,made);assert.equal(h.m.parse(h.requests.find(r=>r.options.method==="POST").options.body).library_ids[0],large.toString());await h.m.cancel();assert.equal(h.m.state().invitation,null);
- for(const mode of ["import","repair","rotate","disconnect","revoke"]){await h.m.open(mode,0);if(mode==="import"||mode==="repair")h.m.edit("text",input);await h.m.save();assert.equal(h.m.state().editor.saved,true,mode);}
+ const saved={rotate:"Credential replaced.",disconnect:"Share deleted.",revoke:"Share deleted."};
+ for(const mode of ["import","repair","rotate","disconnect","revoke"]){
+  await h.m.open(mode,0);if(mode==="import"||mode==="repair")h.m.edit("text",input);const editor=h.m.state().editor;await h.m.save();await settle(h);assert.equal(editor.saved,true,mode);
+  if(saved[mode]){assert.equal(h.m.state().editor,null,mode);assert.equal(h.m.state().flash,saved[mode],mode);}
+ }
  const repair=h.requests.find(r=>r.path.endsWith("/re-pair"));assert.equal(h.m.parse(repair.options.body).expected_lifecycle_generation,large);
  assert.equal(h.requests.find(r=>r.path.endsWith("/rotate")).options.body,"{}");assert.equal(h.requests.filter(r=>r.options.method==="DELETE").length,3);
+ assert.equal(h.requests.filter(r=>r.path==="/api/v1/sharing/status").length,3,"each closing save reloads once");
 });
 test("fresh paginated export scope retains missing libraries and uses only the newest mutation generation",async()=>{
  const fresh=exported();fresh.grant.state="active";fresh.grant.mutation_generation=large+1n;fresh.library_ids=["7",large.toString()];
@@ -108,8 +119,8 @@ test("complete4096 actual Local library DTOs with paths remain within the bounde
  const h=harness(async(path)=>reply(path==="/api/v1/sharing/endpoints"?{manifest:{revision:1n,endpoints:[endpoint]}}:libraries));await h.m.open("invite");const e=h.m.state().editor;assert.equal(e.ready,true);assert.equal(e.libraries.length,4096);assert.equal(e.libraries[4095].library_id,(large+4095n).toString());h.m.select(4095,true);assert.equal(e.selected[0],(large+4095n).toString());
 });
 test("sharing node card reports orphaned playback recovery without inventing state",()=>{
- const {m}=harness();
- const base={sharingImports:{imports:[imported()]},sharingExports:{exports:[exported()],next:null}};
+ const {m,data}=harness();
+ const base={...data};
  assert.doesNotMatch(m.panel({...base,sharingStatus:{listener:"ready"}}),/Playback recovery/);
  const html=m.panel({...base,sharingStatus:{listener:"ready",receiver_recovery:{last_scan_at_ms:null,in_flight:[id],retired_total:3n,stranded:[{incarnation_id:id,reason:"dispatch_unknown",observed_at_ms:1}]}}});
  assert.match(html,/Playback recovery: not yet scanned · 3 retired · 1 in progress · 1 stranded/);
@@ -140,8 +151,10 @@ test("missing-manifest invitation conflict offers setup without replay or losing
 test("Sharing requirements distinguish missing addresses and observed TLS from unverified host network",async()=>{
  const h=harness(async(path)=>reply(path==="/api/v1/sharing/endpoints"?{manifest:null}:{listener:"listening",certificate:{spki_sha256:endpoint.spki_sha256,expires_at_ms:large},serve:"unknown"}));
  const status=await h.m.read("/sharing/status");const html=h.m.panel({...h.data,sharingStatus:status});
- assert.match(html,/Cinema gateway addresses: Missing/);assert.match(html,/Listening on this serving node/);assert.match(html,/This node’s sharing certificate: Observed/);assert.match(html,/Not verified by this Cinema/);assert.doesNotMatch(html,/Tailscale is installed|Network ready/);assert.equal(h.requests.some(r=>r.options.method!=="GET"),false);
- const unavailable=harness(async(path)=>reply(path==="/api/v1/sharing/endpoints"?{message:"unavailable"}:{listener:"listening"},path==="/api/v1/sharing/endpoints"?503:200));const unknown=await unavailable.m.read("/sharing/status");assert.match(unavailable.m.panel({...unavailable.data,sharingStatus:unknown}),/address information could not be read/);assert.doesNotMatch(unavailable.element.innerHTML,/Cinema gateway addresses: Missing/);
+ assert.match(html,/Sharing listener on this server: listening/);assert.match(html,/Cinema gateway addresses: Missing/);assert.match(html,new RegExp("sharing certificate pin: <code>"+endpoint.spki_sha256+"</code>"));
+ assert.doesNotMatch(html,/Tailscale is installed|Network ready|Sharing is ready/);assert.equal(h.requests.some(r=>r.options.method!=="GET"),false);
+ const unavailable=harness(async(path)=>reply(path==="/api/v1/sharing/endpoints"?{message:"unavailable"}:{listener:"listening"},path==="/api/v1/sharing/endpoints"?503:200));const unknown=await unavailable.m.read("/sharing/status");const page=unavailable.m.panel({...unavailable.data,sharingStatus:unknown});
+ assert.match(page,/address information could not be read/);assert.doesNotMatch(page,/Cinema gateway addresses: Missing/);
 });
 
 test("confirmed Cinema address save refreshes requirements and failed latest read becomes unknown without replay",async()=>{
@@ -150,7 +163,7 @@ test("confirmed Cinema address save refreshes requirements and failed latest rea
    if(options.method==="PUT"){manifest={revision:1n,endpoints:[endpoint]};return reply({updated:true});}
    return failRead?reply({message:"unavailable"},503):reply({manifest});
   }
-  return reply(path.endsWith("imports")?{imports:[imported()]}:path.endsWith("exports")?{exports:[exported()],next:null}:{listener:"listening"});
+  return listReply(path)||reply({listener:"listening"});
  });
  await h.m.mainReload();assert.match(h.element.innerHTML,/Cinema gateway addresses: Missing/);
  await h.m.open("manifest");for(const [key,value] of Object.entries(endpoint))h.m.endpointEdit(0,key,typeof value==="bigint"?value.toString():value);await h.m.save();await h.m.back();assert.match(h.element.innerHTML,/Cinema gateway addresses: Configured/);
@@ -161,12 +174,15 @@ test("confirmed Cinema address save refreshes requirements and failed latest rea
 
 test("endpoint setup explains tailnet suffix and node key mistakes and saves corrected machine details",async()=>{
  for(const mode of ["manifest","endpoints"]){
-  const h=harness(async(path,options)=>reply(options.method==="PUT"?{updated:true}:path.endsWith("/imports")?{imports:[imported()]}:{manifest:{revision:large,endpoints:[endpoint]}}));
+  const h=harness(manifestFetcher);
   await h.m.open(mode,0);
-  assert.match(h.element.innerHTML,/Machine name/);
-  assert.match(h.element.innerHTML,/Cinema joins the two names automatically/);
-  assert.match(h.element.innerHTML,/Enable MagicDNS in Tailscale/);
-  assert.match(h.element.innerHTML,/Tailscale’s Node key is a different key/);
+  // The endpoints editor renders inside its row; see the editor visibility test below.
+  if(mode==="manifest"){
+   assert.match(h.element.innerHTML,/Machine name/);
+   assert.match(h.element.innerHTML,/Cinema joins the two names automatically/);
+   assert.match(h.element.innerHTML,/Enable MagicDNS in Tailscale/);
+   assert.match(h.element.innerHTML,/Tailscale’s Node key is a different key/);
+  }
   h.m.endpointEdit(0,"ts_fqdn","tail123abc.ts.net");
   h.m.endpointEdit(0,"spki_sha256","nodekey:"+"b".repeat(64));
   await h.m.save();
@@ -183,22 +199,25 @@ test("endpoint setup explains tailnet suffix and node key mistakes and saves cor
   const body=h.m.parse(writes[0].options.body);
   assert.equal(body.endpoints[0].ts_fqdn,"cinema.tail123abc.ts.net");
   assert.equal(body.endpoints[0].spki_sha256,"b".repeat(64));
-  assert.equal(h.m.state().editor.saved,true);
-  assert.doesNotMatch(h.element.innerHTML,/role="alert"/);
+  if(mode==="manifest"){assert.equal(h.m.state().editor.saved,true);assert.doesNotMatch(h.element.innerHTML,/role="alert"/);}
+  else{assert.equal(h.m.state().editor,null);assert.equal(h.m.state().flash,"Source addresses saved. Connectivity has not been tested.");}
+  await settle(h);
  }
 });
 
 
 test("separate Tailscale machine and tailnet fields compose the wire name without losing endpoint drafts",async()=>{
  for(const mode of ["manifest","endpoints"]){
-  const h=harness(async(path,options)=>reply(options.method==="PUT"?{updated:true}:path.endsWith("/imports")?{imports:[imported()]}:{manifest:{revision:large,endpoints:[endpoint]}}));
+  const h=harness(manifestFetcher);
   await h.m.open(mode,0);
-  assert.match(h.element.innerHTML,/value="source"[^>]*oninput="sharingEndpointEdit\(0,'machine_name'/);
-  assert.match(h.element.innerHTML,/value="private.ts.net"[^>]*oninput="sharingEndpointEdit\(0,'tailnet_dns_name'/);
-  assert.doesNotMatch(h.element.innerHTML,/oninput="sharingEndpointEdit\(0,'ts_fqdn'/);
+  if(mode==="manifest"){
+   assert.match(h.element.innerHTML,/value="source"[^>]*oninput="sharingEndpointEdit\(0,'machine_name'/);
+   assert.match(h.element.innerHTML,/value="private.ts.net"[^>]*oninput="sharingEndpointEdit\(0,'tailnet_dns_name'/);
+   assert.doesNotMatch(h.element.innerHTML,/oninput="sharingEndpointEdit\(0,'ts_fqdn'/);
+  }
   h.m.endpointEdit(0,"machine_name","");h.m.endpointEdit(0,"tailnet_dns_name","tail123abc.ts.net");
   await h.m.save();assert.match(h.m.state().editor.error,/Copy just the Machine name/);
-  assert.match(h.element.innerHTML,/value="tail123abc.ts.net"/);
+  if(mode==="manifest")assert.match(h.element.innerHTML,/value="tail123abc.ts.net"/);
   assert.equal(h.requests.some(r=>r.options.method==="PUT"),false);
   h.m.endpointEdit(0,"machine_name","cinema.tail123abc.ts.net");await h.m.save();
   assert.match(h.m.state().editor.error,/Copy just the Machine name/);
@@ -212,17 +231,18 @@ test("separate Tailscale machine and tailnet fields compose the wire name withou
   assert.equal(wire.ts_fqdn,"cinema.tail123abc.ts.net");
   assert.equal(wire.ipv4,endpoint.ipv4);assert.equal(wire.spki_sha256,endpoint.spki_sha256);
   assert.equal(Object.hasOwn(wire,"dns_parts"),false);
-  assert.equal(h.m.state().editor.saved,true);assert.doesNotMatch(h.element.innerHTML,/role="alert"/);
+  if(mode==="manifest"){assert.equal(h.m.state().editor.saved,true);assert.doesNotMatch(h.element.innerHTML,/role="alert"/);}
+  else assert.equal(h.m.state().editor,null);
+  await settle(h);
  }
 });
 
 
 test("Save confirms manually entered Cinema pins without a separate checkbox or mutation retry",async()=>{
  for(const mode of ["manifest","endpoints"]){
-  const h=harness(async(path,options)=>reply(options.method==="PUT"?{message:"stale"}:path.endsWith("/imports")?{imports:[imported()]}:{manifest:{revision:large,endpoints:[endpoint]}},options.method==="PUT"?409:200));
+  const h=harness(async(path,options)=>options.method==="PUT"?reply({message:"stale"},409):listReply(path)||reply({manifest:{revision:large,endpoints:[endpoint]}}));
   await h.m.open(mode,0);
-  assert.doesNotMatch(h.element.innerHTML,/<input type="checkbox"/);
-  assert.match(h.element.innerHTML,/Saving trusts the Cinema certificate pins entered above/);
+  if(mode==="manifest"){assert.doesNotMatch(h.element.innerHTML,/<input type="checkbox"/);assert.match(h.element.innerHTML,/Saving trusts the Cinema certificate pins entered above/);}
   h.m.endpointEdit(0,"spki_sha256","c".repeat(64));
   assert.equal(h.requests.some(r=>r.options.method==="PUT"),false);
   await h.m.save();
@@ -267,25 +287,38 @@ test("first local endpoint uses the observed Cinema pin automatically without re
 
 
 test("endpoint save feedback stays beside Save through pending success validation and uncertain results",async()=>{
- for(const mode of ["manifest","endpoints"]){
+ {
   let release;const gate=new Promise(resolve=>release=resolve);
   const h=harness(async(path,options)=>{
    if(options.method==="PUT"){await gate;return reply({updated:true});}
-   return reply(path.endsWith("/imports")?{imports:[imported()]}:{manifest:{revision:large,endpoints:[endpoint]}});
+   return listReply(path)||reply({manifest:{revision:large,endpoints:[endpoint]}});
   });
   let focused=0;h.element.focus=()=>focused++;
-  await h.m.open(mode,0);const pending=h.m.save();
+  await h.m.open("manifest");const pending=h.m.save();
   assert.match(h.element.innerHTML,/>Saving…<\/button>/);
   assert.ok(h.element.innerHTML.indexOf("sharing-editor-feedback")>h.element.innerHTML.indexOf("</fieldset>"));
   assert.doesNotMatch(h.element.innerHTML,/Addresses saved/);
   release();await pending;
   assert.match(h.element.innerHTML,/>Addresses saved. Connectivity has not been tested./);
-  assert.match(h.element.innerHTML,/>Saved<\/button>/);assert.match(h.element.innerHTML,/>Edit addresses<\/button>/);
+  assert.match(h.element.innerHTML,/>Saved<\/button>/);assert.match(h.element.innerHTML,/>Edit addresses<\/button>/);assert.match(h.element.innerHTML,/>Done<\/button>/);
   assert.equal(focused,1);
   await h.m.reload();assert.doesNotMatch(h.element.innerHTML,/Addresses saved/);
   h.m.endpointEdit(0,"ipv4","bad");await h.m.save();
   assert.match(h.element.innerHTML,/Addresses not saved. IPv4/);
   assert.ok(h.element.innerHTML.indexOf('role="alert"')>h.element.innerHTML.indexOf("</fieldset>"));
+ }
+ {
+  // Saved Source addresses close their editor; the page then reloads once.
+  let release;const gate=new Promise(resolve=>release=resolve);
+  const h=harness(async(path,options)=>{
+   if(options.method==="PUT"){await gate;return reply({updated:true});}
+   return listReply(path)||reply({manifest:{revision:large,endpoints:[endpoint]}});
+  });
+  await h.m.open("endpoints",0);const editor=h.m.state().editor,pending=h.m.save();
+  assert.equal(editor.busy,true);assert.equal(editor.action,"save");assert.equal(editor.saved,undefined===editor.saved?undefined:false);
+  release();await pending;await settle(h);
+  assert.equal(h.m.state().editor,null);assert.equal(editor.saved,true);assert.match(h.element.innerHTML,/Source addresses saved. Connectivity has not been tested./);
+  assert.equal(h.requests.filter(r=>r.options.method==="PUT").length,1);assert.equal(h.requests.filter(r=>r.path==="/api/v1/sharing/status").length,1);
  }
  const unknown=harness(async(path,options)=>{
   if(options.method==="PUT")throw new Error("Connection lost");
@@ -305,7 +338,7 @@ test("creating an invitation immediately displays its secret and next step witho
  assert.match(h.element.innerHTML,/Invitation created/);
  assert.match(h.element.innerHTML,new RegExp(secret));
  assert.match(h.element.innerHTML,/other Cinema/);
- assert.match(h.element.innerHTML,/Import invitation/);
+ assert.match(h.element.innerHTML,/Accept invitation/);
  assert.equal(h.m.state().editor,null);
  assert.equal(focused,1);
  assert.equal(h.requests.filter(r=>r.options.method==="POST").length,1);
@@ -394,18 +427,19 @@ test("automatic host setup reports required action without claiming peer reachab
  const h=harness();
  const status={listener:"listening",certificate:{spki_sha256:endpoint.spki_sha256},address_manifest:null,host_setup:{state:"sign_in_required",message:"Open Tailscale on this host and sign in."}};
  const html=h.m.panel({...h.data,sharingStatus:status});
- assert.match(html,/Open Tailscale on this host and sign in/);assert.match(html,/No router configuration is needed/);assert.match(html,/Advanced addresses/);assert.match(html,/Cinema is preparing this host/);assert.doesNotMatch(html,/Host setup is configured/);
- const ready=h.m.panel({...h.data,sharingStatus:{...status,address_manifest:{revision:1n,endpoints:[endpoint]},host_setup:{state:"ready",message:"Private host setup is configured."}}});
- assert.match(ready,/Pair another Cinema to verify its access and certificate/);assert.doesNotMatch(ready,/set up Tailscale and TCP Serve on each serving host first/);
+ assert.match(html,/Not connected\. Tailscale is signed out on this computer\./);assert.match(html,/Open the Tailscale app on/);assert.match(html,/Cinema finishes its setup by itself/);
+ assert.match(html,/Missing — Cinema is preparing this host’s addresses/);assert.match(html,/Edit this Cinema’s addresses/);assert.doesNotMatch(html,/Sharing is ready|Connected to Tailscale/);
+ const ready=h.m.panel({...h.data,sharingStatus:{...status,address_manifest:{revision:1n,endpoints:[endpoint]},host_setup:{state:"ready",tailscale_online:true,checked_at_ms:Date.now()}}});
+ assert.match(ready,/Connected to Tailscale\. Sharing is ready\./);assert.match(ready,/Configured — reachability has not been verified/);assert.doesNotMatch(ready,/Not connected/);
 });
 
 test("setup polling continues after readiness and observes a later disconnect without replaying writes",async()=>{
  let disconnected=false;
  const h=harness(async(path)=>reply(path.endsWith("endpoints")?{manifest:{revision:1n,endpoints:[endpoint]}}:path.endsWith("network-authorization")?{configured:true,node_id:"node-a"}:{listener:"listening",node_id:"node-a",host_setup:{state:"ready",tailscale_online:!disconnected,message:"Private host setup is configured.",checked_at_ms:Date.now()}}));
  const timers=ownedTimers(h.c);
- h.m.panel({...h.data,sharingStatus:{node_id:"node-a",listener:"listening",host_setup:{state:"pending",message:"Setting up…",checked_at_ms:Date.now()}}});
- await timers.run(h.m.state().setupTimer);assert.equal(h.m.state().status.host_setup.state,"ready");assert.match(h.element.innerHTML,/Tailscale on this node: Connected/);
- disconnected=true;await timers.run(h.m.state().setupTimer);assert.equal(h.m.state().status.host_setup.state,"ready");assert.match(h.element.innerHTML,/Tailscale on this node: Disconnected/);assert.match(h.element.innerHTML,/API key saved on this node/);assert.ok(h.requests.every(r=>r.options.method==="GET"));
+ assert.match(h.m.panel({...h.data,sharingStatus:{node_id:"node-a",listener:"listening",host_setup:{state:"pending",message:"Setting up…",checked_at_ms:Date.now()}}}),/Checking Tailscale…/);
+ await timers.run(h.m.state().setupTimer);assert.equal(h.m.state().status.host_setup.state,"ready");assert.match(h.element.innerHTML,/Connected to Tailscale\. Sharing is ready\./);
+ disconnected=true;await timers.run(h.m.state().setupTimer);assert.equal(h.m.state().status.host_setup.state,"ready");assert.match(h.element.innerHTML,/Not connected\. Tailscale is disconnected\./);assert.doesNotMatch(h.element.innerHTML,/Sharing is ready/);assert.equal(h.m.state().status.network_authorization.configured,true);assert.ok(h.requests.every(r=>r.options.method==="GET"));
  h.m.retire();assert.equal(timers.pending.size,0);assert.equal(h.m.state(),null);
 });
 
@@ -487,12 +521,10 @@ test("connected combined invitation imports directly without a second consent ac
  assert.deepEqual(requests.map(r=>r.path),["/api/v1/sharing/connection","/api/v1/sharing/imports"]);
  assert.equal(JSON.parse(requests[0].options.body).probe,true);
 });
-test("revoked recipients are hidden by default while current actions keep their original row identity",async()=>{
+test("revoked recipients are never listed while current actions keep their original row identity",async()=>{
  const h=harness(),old=exported(),current=exported();old.recipient_name="Old recipient";old.grant.state="revoked";current.recipient_name="Current recipient";current.grant.id="66666666-6666-4666-8666-666666666666";
  h.m.state().exports=[old,current];h.m.paint();
- assert.doesNotMatch(h.element.innerHTML,/Old recipient/);assert.match(h.element.innerHTML,/Current recipient/);assert.match(h.element.innerHTML,/sharingOpen\('approve',1\)/);assert.match(h.element.innerHTML,/Show revoked connections \(1\)/);
- vm.runInContext("sharingShowRevoked(true)",h.c);assert.match(h.element.innerHTML,/Old recipient/);assert.doesNotMatch(h.element.innerHTML,/sharingOpen\('revoke',0\)/);
- vm.runInContext("sharingShowRevoked(false)",h.c);assert.doesNotMatch(h.element.innerHTML,/Old recipient/);
+ assert.doesNotMatch(h.element.innerHTML,/Old recipient/);assert.match(h.element.innerHTML,/Current recipient wants to connect/);assert.match(h.element.innerHTML,/sharingApprove\(1\)/);assert.doesNotMatch(h.element.innerHTML,/Show revoked connections|Load more connections|sharingOpen\('revoke'/);
  await h.m.open("approve",1);assert.equal(h.m.state().editor.row.grant.id,current.grant.id);
 });
 test("failed combined connection is actionable, bounded, retryable, and never saves an unverified import",async()=>{
@@ -523,30 +555,31 @@ test("QR replacement of a waiting invitation clears consent and timer state befo
 });
 test("connection list observes a new pairing request automatically and stops after account retirement",async()=>{
  const fresh=exported();fresh.recipient_name="New pairing request";
- const h=harness(async path=>reply(path.endsWith("/imports")?{imports:[imported()]}:{exports:[fresh],next:null})),timers=[];
+ const h=harness(async path=>reply(path.endsWith("/imports")?{imports:[imported()]}:path.endsWith("/invitations")?{invitations:[]}:{exports:[fresh],next:null})),timers=[];
  h.m.state().exports=[];h.c.setTimeout=fn=>{timers.push(fn);return timers.length;};h.c.clearTimeout=()=>{};h.m.paint();
- await timers.shift()();assert.match(h.element.innerHTML,/New pairing request/);assert.match(h.element.innerHTML,/Approval needed/);assert.ok(h.requests.every(r=>r.options.method==="GET"));
+ await timers.shift()();assert.match(h.element.innerHTML,/New pairing request wants to connect/);assert.match(h.element.innerHTML,/Needs your approval/);assert.ok(h.requests.every(r=>r.options.method==="GET"));
  const before=h.requests.length;h.m.retire();for(const fn of timers)await fn();assert.equal(h.requests.length,before);
 });
-test("revoked history pages cannot hide a new pending recipient from initial reads or automatic refresh",async()=>{
+test("export history pages cannot hide a new pending recipient from initial reads or automatic refresh",async()=>{
  const revoked=Array.from({length:32},(_,i)=>{const row=exported();row.grant.id=(i+1).toString(16).padStart(8,"0")+"-1111-4111-8111-111111111111";row.grant.state="revoked";row.recipient_name="Old recipient "+i;return row;}),cursor=revoked.at(-1).grant.id;
  const pending=exported();pending.recipient_name="Newest request";
- const h=harness(async path=>reply(path.endsWith("/imports")?{imports:[]}:path.includes("?after=")?{exports:[pending],next:null}:{exports:revoked,next:cursor}));
- const list=await h.m.read("/sharing/exports");assert.equal(list.exports.length,33);assert.equal(list.next,null);
- h.m.state().exports=list.exports;h.m.paint();assert.match(h.element.innerHTML,/Newest request/);assert.doesNotMatch(h.element.innerHTML,/Old recipient/);
+ const h=harness(async path=>reply(path.endsWith("/imports")?{imports:[]}:path.endsWith("/invitations")?{invitations:[]}:path.includes("?after=")?{exports:[pending],next:null}:{exports:revoked,next:cursor}));
+ const list=await h.m.read("/sharing/exports");assert.equal(list.exports.length,33);assert.equal(list.next,null);assert.ok(h.requests.some(r=>r.path==="/api/v1/sharing/exports?after="+cursor));
+ h.m.state().exports=list.exports;h.m.paint();assert.match(h.element.innerHTML,/Newest request wants to connect/);assert.doesNotMatch(h.element.innerHTML,/Old recipient/);
  h.m.state().exports=[];const timers=[];h.c.setTimeout=fn=>{timers.push(fn);return timers.length;};h.c.clearTimeout=()=>{};h.m.paint();await timers.shift()();
- assert.match(h.element.innerHTML,/Newest request/);assert.match(h.element.innerHTML,/Show revoked connections \(32\)/);
+ assert.match(h.element.innerHTML,/Newest request wants to connect/);assert.doesNotMatch(h.element.innerHTML,/Old recipient|Show revoked/);
 });
 test("network authorization refreshes saved status after clearing the transient API key",async()=>{
  let configured=false;
- const {c,m,requests,element}=harness(async(path,options)=>{if(options.method==="PUT")configured=true;return reply({configured,node_id:"node-a"});});ownedTimers(c);
- await m.open("network");assert.equal(m.state().editor.networkStatus.configured,false);m.edit("text","tskey-api-fixture");await m.save();
- assert.equal(m.state().editor.text,"");assert.equal(m.state().editor.saved,true);assert.equal(m.state().editor.networkStatus.configured,true);assert.equal(m.state().status.network_authorization.configured,true);assert.equal(requests.length,3);
+ const h=harness(async(path,options)=>{if(options.method==="PUT")configured=true;return listReply(path)||reply(path.endsWith("/status")?readyStatus():path.endsWith("/endpoints")?{manifest:{revision:1n,endpoints:[endpoint]}}:{configured,node_id:"node-a"});}),{c,m,requests,element}=h;ownedTimers(c);
+ await m.open("network");assert.equal(m.state().editor.networkStatus.configured,false);m.edit("text","tskey-api-fixture");const editor=m.state().editor;await m.save();
+ assert.equal(editor.text,"");assert.equal(editor.saved,true);assert.equal(editor.networkStatus.configured,true);assert.equal(m.state().status.network_authorization.configured,true);assert.equal(requests.length>=3,true);
  assert.equal(requests[0].options.body,null);assert.equal(requests[2].options.method,"GET");
  assert.equal(requests[1].path,"/api/v1/sharing/network-authorization");
  assert.deepEqual(JSON.parse(requests[1].options.body),{token:"tskey-api-fixture"});
- assert.match(element.innerHTML,/API key saved on this node/);assert.doesNotMatch(element.innerHTML,/tskey-api-fixture|not connected|not saved on this node/);
- m.back();assert.match(element.innerHTML,/Update Tailscale account/);
+ assert.equal(m.state().editor,null);assert.equal(m.state().flash,"Tailscale account saved.");await settle(h);
+ assert.match(element.innerHTML,/Tailscale account saved\./);assert.match(element.innerHTML,/Ready · your Tailscale account is linked/);assert.match(element.innerHTML,/Update key/);assert.doesNotMatch(element.innerHTML,/tskey-api-fixture|Not set up/);
+ assert.equal(requests.filter(r=>r.options.method==="PUT").length,1);assert.equal(requests.filter(r=>r.path==="/api/v1/sharing/status").length,1);
 });
 
 test("automatic endpoint discovery refreshes an open invitation without losing library choices",async()=>{
@@ -572,48 +605,50 @@ test("automatic endpoint discovery refreshes an open invitation without losing l
 test("Tailscale setup and account action are visible before advanced details and distinguish cluster scope",()=>{
  const h=harness();h.c.SERVER={cluster_enabled:true};
  const html=h.m.panel({...h.data,sharingStatus:{listener:"listening",host_setup:{state:"ready",tailscale_online:true,checked_at_ms:Date.now()},network_authorization:{configured:false}}});
- const front=html.split('<details class="sharing-advanced">')[0];
- assert.match(front,/Connect Tailscale account/);assert.match(front,/Tailscale on this node: Connected/);assert.doesNotMatch(front,/Private forwarding:|Cinema listener:/);assert.match(front,/no API key saved on this node/);
- assert.match(front,/Cluster-wide libraries and gateways · connection checks for this node/);
- assert.doesNotMatch(front,/public-key pin|Playback recovery/);assert.match(front,/<p><button[^>]+>Connect Tailscale account<\/button><\/p>/);assert.doesNotMatch(html,/Connection setup needs attention/);
+ const front=firstCards(html);
+ assert.match(front,/Connected to Tailscale\. Sharing is ready\./);assert.match(front,/<strong>Tailscale:<\/strong> Running and signed in on this computer/);assert.doesNotMatch(front,/Private forwarding:|Cinema listener:/);assert.match(front,/Not set up\. Only needed when the other person has their own Tailscale account\./);
+ assert.match(front,/Libraries and addresses are shared by the whole cluster/);
+ assert.doesNotMatch(front,/public-key pin|Playback recovery/);assert.match(front,/<button type="button" class="linkbtn" onclick="sharingOpen\('network'\)">Link account<\/button>/);assert.doesNotMatch(html,/Connection setup needs attention/);
+ assert.match(html.split('<details class="setdetails"')[0],/Tailscale connection/);
 });
 
 test("a saved API key never substitutes for host connectivity or a live provider check",()=>{
  const h=harness();const html=h.m.panel({...h.data,sharingStatus:{listener:"not_started",host_setup:{state:"sign_in_required",checked_at_ms:Date.now()},network_authorization:{configured:true}}});
- assert.match(html,/Tailscale on this node: Not connected/);assert.match(html,/API key saved on this node/);assert.doesNotMatch(html.split('<details class="sharing-advanced">')[0],/current account authorization/);assert.doesNotMatch(html,/Tailscale on this node: Connected/);
+ assert.match(html,/Not connected\. Tailscale is signed out on this computer\./);assert.doesNotMatch(html,/Connected to Tailscale|Sharing is ready|Ready · your Tailscale account is linked/);
  const stale=h.m.panel({...h.data,sharingStatus:{listener:"listening",host_setup:{state:"ready",tailscale_online:true,checked_at_ms:Date.now()-60000},network_authorization:{configured:true}}});
- assert.match(stale,/Tailscale on this node: Status unavailable/);assert.doesNotMatch(stale,/Tailscale on this node: Connected/);
- const future=h.m.panel({...h.data,sharingStatus:{host_setup:{state:"ready",tailscale_online:true,checked_at_ms:Date.now()+60000},network_authorization:{configured:true}}});assert.match(future,/Tailscale on this node: Status unavailable/);
+ assert.match(stale,/Can't tell right now\. The last check didn't finish\./);assert.doesNotMatch(stale,/Connected to Tailscale/);
+ const future=h.m.panel({...h.data,sharingStatus:{host_setup:{state:"ready",tailscale_online:true,checked_at_ms:Date.now()+60000},network_authorization:{configured:true}}});assert.match(future,/Can't tell right now/);assert.doesNotMatch(future,/Connected to Tailscale/);
 });
 
 test("failed saved-status read after a confirmed key save preserves confirmation without repeating the write",async()=>{
  let reads=0;
- const h=harness(async(path,options)=>options.method==="PUT"?reply({configured:true}):++reads===1?reply({configured:false,node_id:"node-a"}):reply({message:"status unavailable"},503));
- ownedTimers(h.c);await h.m.open("network");h.m.edit("text","tskey-api-fixture");await h.m.save();
- assert.equal(h.m.state().editor.saved,true);assert.equal(h.m.state().editor.text,"");assert.equal(h.m.state().editor.networkStatus,null);
- assert.match(h.element.innerHTML,/API key was saved, but its saved status could not be refreshed/);assert.match(h.element.innerHTML,/saved authorization could not be checked/);assert.doesNotMatch(h.element.innerHTML,/tskey-api-fixture/);
+ const h=harness(async(path,options)=>options.method==="PUT"?reply({configured:true}):listReply(path)||(++reads===1?reply({configured:false,node_id:"node-a"}):reply({message:"status unavailable"},503)));
+ ownedTimers(h.c);await h.m.open("network");h.m.edit("text","tskey-api-fixture");const editor=h.m.state().editor;await h.m.save();await settle(h);
+ assert.equal(editor.saved,true);assert.equal(editor.text,"");assert.equal(editor.networkStatus,null);
+ assert.match(editor.error,/API key was saved, but its saved status could not be refreshed/);assert.equal(h.m.state().editor,editor,"the uncertain readback stays visible");assert.match(h.element.innerHTML,/API key was saved, but its saved status could not be refreshed/);assert.doesNotMatch(h.element.innerHTML,/tskey-api-fixture/);
  assert.equal(h.requests.filter(r=>r.options.method==="PUT").length,1);await h.m.save();assert.equal(h.requests.filter(r=>r.options.method==="PUT").length,1);
 });
 
 test("failed connection status refresh clears the connected claim and never publishes after retirement",async()=>{
  const h=harness(async()=>reply({message:"status unavailable"},503)),timers=ownedTimers(h.c);
  h.m.panel({...h.data,sharingStatus:{node_id:"node-a",listener:"listening",host_setup:{state:"ready",tailscale_online:true,checked_at_ms:Date.now()},network_authorization:{configured:true}}});h.m.paint();
- assert.match(h.element.innerHTML,/Tailscale on this node: Connected/);await timers.run(h.m.state().setupTimer);assert.match(h.element.innerHTML,/Tailscale on this node: Status unavailable/);assert.doesNotMatch(h.element.innerHTML,/Tailscale on this node: Connected/);
+ assert.match(h.element.innerHTML,/Connected to Tailscale\. Sharing is ready\./);await timers.run(h.m.state().setupTimer);assert.match(h.element.innerHTML,/Can't tell right now\. The last check didn't finish\./);assert.doesNotMatch(h.element.innerHTML,/Connected to Tailscale/);
  const count=h.requests.length;h.m.retire();assert.equal(timers.pending.size,0);assert.equal(h.requests.length,count);
 });
 
 
 test("a confirmed key save with missing readback reports this node's missing authorization",async()=>{
- const h=harness(async(path,options)=>reply({configured:options.method==="PUT",node_id:"node-a"}));
- ownedTimers(h.c);await h.m.open("network");h.m.edit("text","tskey-api-fixture");await h.m.save();
- assert.equal(h.m.state().editor.saved,true);assert.equal(h.m.state().editor.text,"");assert.equal(h.m.state().status.network_authorization.configured,false);
- assert.match(h.element.innerHTML,/no API key is available on this node/);assert.match(h.element.innerHTML,/no API key saved on this node/);assert.equal(h.requests.filter(r=>r.options.method==="PUT").length,1);
+ const h=harness(async(path,options)=>listReply(path)||reply(path.endsWith("/status")?readyStatus():path.endsWith("/endpoints")?{manifest:{revision:1n,endpoints:[endpoint]}}:{configured:options.method==="PUT",node_id:"node-a"}));
+ ownedTimers(h.c);await h.m.open("network");h.m.edit("text","tskey-api-fixture");const editor=h.m.state().editor;await h.m.save();await settle(h);
+ assert.equal(editor.saved,true);assert.equal(editor.text,"");assert.equal(h.m.state().status.network_authorization.configured,false);
+ assert.match(editor.error,/no API key is available on this node/);assert.match(h.element.innerHTML,/no API key is available on this node/);assert.doesNotMatch(h.element.innerHTML,/Ready · your Tailscale account is linked/);assert.equal(h.requests.filter(r=>r.options.method==="PUT").length,1);
 });
 
 test("a deferred status observation started before Save cannot overwrite confirmed authorization",async()=>{
  let releaseOld,reads=0,configured=false;
  const old=new Promise(resolve=>releaseOld=resolve);
  const h=harness(async(path,options)=>{
+  if(listReply(path))return listReply(path);
   if(path.endsWith("/status"))return reply(readyStatus());
   if(path.endsWith("/endpoints"))return reply({manifest:{revision:1n,endpoints:[endpoint]}});
   if(options.method==="PUT"){configured=true;return reply({configured:true});}
@@ -623,23 +658,28 @@ test("a deferred status observation started before Save cannot overwrite confirm
  h.m.panel({...h.data,sharingStatus:readyStatus()});await h.m.open("network");
  const observed=timers.run(h.m.state().setupTimer);await new Promise(setImmediate);
  const oldRequest=h.requests.filter(r=>r.path.endsWith("/network-authorization")).at(-1);assert.equal(h.m.state().setupInFlight,true);
- h.m.edit("text","tskey-api-fixture");await h.m.save();assert.equal(oldRequest.options.signal.aborted,true);
- assert.equal(h.m.state().editor.networkStatus.configured,true);assert.equal(h.m.state().status.network_authorization.configured,true);
- releaseOld(reply({configured:false,node_id:"node-a"}));await observed;await new Promise(setImmediate);
- assert.equal(h.m.state().editor.networkStatus.configured,true);assert.equal(h.m.state().status.network_authorization.configured,true);assert.match(h.element.innerHTML,/API key saved on this node/);
+ h.m.edit("text","tskey-api-fixture");const editor=h.m.state().editor;await h.m.save();assert.equal(oldRequest.options.signal.aborted,true);
+ assert.equal(editor.networkStatus.configured,true);assert.equal(h.m.state().status.network_authorization.configured,true);
+ releaseOld(reply({configured:false,node_id:"node-a"}));await observed;await settle(h);
+ assert.equal(editor.networkStatus.configured,true);assert.equal(h.m.state().status.network_authorization.configured,true);assert.match(h.element.innerHTML,/Ready · your Tailscale account is linked/);
  assert.equal(h.requests.filter(r=>r.options.method==="PUT").length,1);h.m.retire();assert.equal(timers.pending.size,0);
 });
 
 test("account observations and Save readback refuse another node's authorization",async()=>{
  const mismatch=harness(async path=>reply(path.endsWith("/status")?readyStatus():path.endsWith("/endpoints")?{manifest:{revision:1n,endpoints:[endpoint]}}:{configured:true,node_id:"node-b"}));
  const status=await mismatch.m.read("/sharing/status");assert.equal(status.network_authorization,null);assert.match(status.network_authorization_error,/different or unidentified node/);
- const html=mismatch.m.panel({...mismatch.data,sharingStatus:status});assert.match(html,/saved authorization could not be checked/);assert.doesNotMatch(html,/API key saved on this node/);
+ const html=mismatch.m.panel({...mismatch.data,sharingStatus:status});assert.match(html,/Could not be checked right now/);assert.match(html,/different or unidentified node/);assert.doesNotMatch(html,/Ready · your Tailscale account is linked/);
  ownedTimers(mismatch.c);await mismatch.m.open("network");assert.equal(mismatch.m.state().editor.ready,false);mismatch.m.edit("text","tskey-api-fixture");await mismatch.m.save();assert.equal(mismatch.requests.some(r=>r.options.method==="PUT"),false);
  let reads=0;
- const changed=harness(async(path,options)=>reply(options.method==="PUT"?{configured:true}:{configured:++reads>1,node_id:reads===1?"node-a":"node-b"}));
- ownedTimers(changed.c);await changed.m.open("network");changed.m.edit("text","tskey-api-fixture");await changed.m.save();
- assert.equal(changed.m.state().editor.saved,true);assert.equal(changed.m.state().editor.networkStatus,null);assert.equal(changed.m.state().status.network_authorization,null);
- assert.match(changed.element.innerHTML,/saved authorization could not be checked/);assert.doesNotMatch(changed.element.innerHTML,/API key saved on this node/);assert.equal(changed.requests.filter(r=>r.options.method==="PUT").length,1);
+ const changed=harness(async(path,options)=>{
+  if(listReply(path))return listReply(path);
+  if(path.endsWith("/status"))return reply(readyStatus());
+  if(path.endsWith("/endpoints"))return reply({manifest:{revision:1n,endpoints:[endpoint]}});
+  return reply(options.method==="PUT"?{configured:true}:{configured:++reads>1,node_id:reads===1?"node-a":"node-b"});
+ });
+ ownedTimers(changed.c);await changed.m.open("network");changed.m.edit("text","tskey-api-fixture");const editor=changed.m.state().editor;await changed.m.save();await settle(changed);
+ assert.equal(editor.saved,true);assert.equal(editor.networkStatus,null);assert.equal(changed.m.state().status.network_authorization,null);
+ assert.match(changed.element.innerHTML,/saved status could not be refreshed|different or unidentified node/);assert.doesNotMatch(changed.element.innerHTML,/Ready · your Tailscale account is linked/);assert.equal(changed.requests.filter(r=>r.options.method==="PUT").length,1);
 });
 
 test("a detected serving-node change prevents a key write before Save",async()=>{
@@ -656,7 +696,7 @@ test("a hung status or account refresh expires visibly, aborts once and cannot p
   const pending=timers.run(h.m.state().setupTimer);await new Promise(setImmediate);
   const request=h.requests.find(r=>r.path.endsWith(hangingPath));assert.ok(request);assert.equal(h.m.state().setupInFlight,true);
   h.m.paint();assert.equal(h.m.state().setupTimer,null);assert.equal(h.requests.filter(r=>r.path.endsWith("/status")).length,1);
-  clock+=31000;await timers.run(h.m.state().freshnessTimer);assert.match(h.element.innerHTML,/Tailscale on this node: Status unavailable/);
+  clock+=31000;await timers.run(h.m.state().freshnessTimer);assert.match(h.element.innerHTML,/Can't tell right now\. The last check didn't finish\./);
   await timers.run(h.m.state().setupDeadlineTimer);await pending;assert.equal(request.options.signal.aborted,true);assert.equal(h.m.state().setupInFlight,false);assert.equal(h.m.state().setupController,null);assert.equal(h.m.state().setupDeadlineTimer,null);assert.ok(h.m.state().setupTimer);
   const count=h.requests.length;h.m.retire();assert.equal(timers.pending.size,0);release(reply(readyStatus(clock)));await new Promise(setImmediate);assert.equal(h.m.state(),null);assert.equal(h.element.innerHTML,"");assert.equal(h.requests.length,count);
  }
@@ -673,9 +713,9 @@ test("background connection observations preserve the key editor's input and sel
  const h=harness(async(path)=>reply(path.endsWith("/status")?readyStatus():path.endsWith("/endpoints")?{manifest:{revision:1n,endpoints:[endpoint]}}:{configured:false,node_id:"node-a"})),timers=ownedTimers(h.c);
  h.m.panel({...h.data,sharingStatus:readyStatus()});await h.m.open("network");h.m.edit("text","tskey-api-draft");
  const input={value:"tskey-api-draft",selectionStart:7,selectionEnd:9};h.c.document.activeElement=input;
- const editorHTML=h.element.innerHTML,editor=h.m.state().editor;
+ const editorHTML=h.element.innerHTML,editor=h.m.state().editor,before=h.m.state().status;
  await timers.run(h.m.state().setupTimer);
- assert.equal(h.element.innerHTML,editorHTML);assert.equal(h.c.document.activeElement,input);assert.equal(input.selectionStart,7);assert.equal(input.selectionEnd,9);assert.equal(h.m.state().editor,editor);assert.equal(editor.text,"tskey-api-draft");assert.match(h.connectionElement.innerHTML,/Tailscale on this node: Connected/);h.m.retire();assert.equal(timers.pending.size,0);
+ assert.equal(h.element.innerHTML,editorHTML);assert.equal(h.c.document.activeElement,input);assert.equal(input.selectionStart,7);assert.equal(input.selectionEnd,9);assert.equal(h.m.state().editor,editor);assert.equal(editor.text,"tskey-api-draft");assert.notEqual(h.m.state().status,before);assert.equal(h.m.state().status.host_setup.state,"ready");h.m.retire();assert.equal(timers.pending.size,0);
 });
 
 test("a hung post-save authorization readback preserves confirmed Save, aborts and never repeats PUT",async()=>{
@@ -683,19 +723,23 @@ test("a hung post-save authorization readback preserves confirmed Save, aborts a
   let release,reads=0,writes=0;const hung=new Promise(resolve=>release=resolve);
   const h=harness(async(path,options)=>{
    if(options.method==="PUT"){writes++;return reply({configured:true});}
+   if(listReply(path))return listReply(path);
+   if(path.endsWith("/status"))return reply(readyStatus());
+   if(path.endsWith("/endpoints"))return reply({manifest:{revision:1n,endpoints:[endpoint]}});
    if(++reads===1)return reply({configured:false,node_id:"node-a"});
-   return hung;
+   if(reads===2)return hung;
+   return reply({configured:true,node_id:"node-a"});
   }),timers=ownedTimers(h.c);
   await h.m.open("network");h.m.edit("text","tskey-api-fixture");const saving=h.m.save();await new Promise(setImmediate);
   const editor=h.m.state().editor,request=h.requests.at(-1);assert.equal(editor.saved,true);assert.equal(editor.text,"");assert.equal(h.m.state().busy,true);assert.match(h.element.innerHTML,/Saved\./);assert.doesNotMatch(h.element.innerHTML,/Saving…/);assert.equal(request.options.signal.aborted,false);
   if(finish==="timeout"){
-   await timers.run(h.m.state().networkReadDeadlineTimer);await saving;
+   await timers.run(h.m.state().networkReadDeadlineTimer);await saving;await settle(h);
    assert.equal(h.m.state().busy,false);assert.equal(editor.busy,false);assert.equal(editor.saved,true);assert.equal(h.m.state().networkReadController,null);assert.equal(h.m.state().networkReadDeadlineTimer,null);
-   assert.match(h.element.innerHTML,/API key was saved, but its saved status could not be refreshed/);assert.match(h.element.innerHTML,/saved authorization could not be checked/);
+   assert.match(editor.error,/API key was saved, but its saved status could not be refreshed/);assert.equal(h.m.state().editor,editor,"the uncertain readback stays visible");
    await h.m.save();assert.equal(writes,1);
   }else{h.m.retire();await saving;assert.equal(h.m.state(),null);assert.equal(h.element.innerHTML,"");}
-  assert.equal(request.options.signal.aborted,true);assert.equal(writes,1);release(reply({configured:true,node_id:"node-a"}));await new Promise(setImmediate);
-  if(finish==="timeout"){assert.equal(h.m.state().status.network_authorization,null);assert.equal(editor.saved,true);h.m.retire();}
+  assert.equal(request.options.signal.aborted,true);assert.equal(writes,1);release(reply({configured:false,node_id:"node-a"}));await new Promise(setImmediate);
+  if(finish==="timeout"){assert.notEqual(h.m.state().status.network_authorization?.configured,false,"the late aborted reply cannot publish");h.m.retire();}
   else assert.equal(h.m.state(),null);
   assert.equal(timers.pending.size,0);
  }
@@ -712,28 +756,32 @@ test("a hung initial account read is bounded and cannot restore authorization af
 
 test("configured forwarding alone never claims a live Tailscale connection",()=>{
  const h=harness();
- for(const online of [false,undefined,"true"]){
+ const down=readyStatus();down.host_setup.tailscale_online=false;
+ const html=firstCards(h.m.panel({...h.data,sharingStatus:down}));
+ assert.match(html,/Not connected\. Tailscale is disconnected\./);assert.doesNotMatch(html,/Sharing is ready|Connected to Tailscale/);assert.match(html,/Open Tailscale on <strong>this computer<\/strong> and choose Connect/);
+ const attention=readyStatus();attention.host_setup.state="port_conflict";attention.host_setup.message="Resolve this host's private forwarding conflict.";
+ const conflict=firstCards(h.m.panel({...h.data,sharingStatus:attention}));
+ assert.match(conflict,/Almost ready\. Other Cinemas can't reach this server yet\./);assert.match(conflict,/port 32443 on this computer is already used by another Tailscale Serve rule/);assert.doesNotMatch(conflict,/Sharing is ready/);
+});
+test("ready host setup without a boolean or timed liveness observation never claims a Tailscale connection",()=>{
+ const h=harness();
+ for(const online of [undefined,"true"]){
   const status=readyStatus();status.host_setup.tailscale_online=online;
-  const html=h.m.panel({...h.data,sharingStatus:status}).split('<details class="sharing-advanced">')[0];
-  assert.doesNotMatch(html,/Tailscale on this node: Connected/);
-  assert.match(html,online===false?/Tailscale on this node: Disconnected/:/Running — connection not confirmed/);
+  assert.doesNotMatch(firstCards(h.m.panel({...h.data,sharingStatus:status})),/Connected to Tailscale\. Sharing is ready\./,String(online));
  }
  const untimed=readyStatus();untimed.host_setup.checked_at_ms=null;
- assert.doesNotMatch(h.m.panel({...h.data,sharingStatus:untimed}),/Tailscale on this node: Connected/);
- const attention=readyStatus();attention.host_setup.state="port_conflict";attention.host_setup.message="Resolve this host's private forwarding conflict.";
- const html=h.m.panel({...h.data,sharingStatus:attention}).split('<details class="sharing-advanced">')[0];
- assert.match(html,/Tailscale on this node: Connected/);assert.match(html,/private forwarding conflict/);
+ assert.doesNotMatch(firstCards(h.m.panel({...h.data,sharingStatus:untimed})),/Connected to Tailscale\. Sharing is ready\./,"untimed");
 });
 
 function diagnosis(over={}){return {connected:false,outcome:"not_shared",summary:"source.private.ts.net is not in this Cinema's Tailscale network, so this Cinema cannot reach it.",next_step:"Open the invitation's Tailscale link and accept it while signed in to the Tailscale account owner-b@example.com.",checked_at_ms:BigInt(Date.now()),elapsed_ms:5001n,attempts:[{ts_fqdn:"source.private.ts.net",address:"100.127.255.254:8443",result:"timed_out",elapsed_ms:5001n,visible:false}],...over};}
 test("connection status names this host's Tailscale account and the failing setup step",()=>{
  const h=harness(),status=readyStatus();status.host_setup.tailscale={login_name:"owner-b@example.com",tailnet:"owner-b@example.com",dns_name:"cinema-b.tail222.ts.net",ipv4:"100.64.2.2"};
- const html=h.m.panel({...h.data,sharingStatus:status}).split('<details class="sharing-advanced">')[0];
- assert.match(html,/Tailscale on this node: Connected · signed in as owner-b@example.com · cinema-b.tail222.ts.net \(100.64.2.2\)/);
- assert.match(html,/Other Cinemas can reach this server: Ready/);
+ const html=firstCards(h.m.panel({...h.data,sharingStatus:status}));
+ assert.match(html,/Signed in as <strong>owner-b@example.com<\/strong>/);assert.match(html,/this server is <strong>cinema-b.tail222.ts.net<\/strong> \(100.64.2.2\)/);
+ assert.match(html,/<strong>Reachable by other Cinemas:<\/strong> Private port 32443 forwards to Cinema/);
  const broken={...readyStatus(),host_setup:{state:"unavailable",message:"Private host setup could not be verified.",detail:"`tailscale status --json --peers=false` did not answer with status information. It printed: The Tailscale GUI failed to start",checked_at_ms:Date.now()}};
- const failing=h.m.panel({...h.data,sharingStatus:broken}).split('<details class="sharing-advanced">')[0];
- assert.match(failing,/Tailscale on this node: Could not be checked/);assert.match(failing,/The Tailscale GUI failed to start/);assert.match(failing,/sharing-check-bad/);
+ const failing=firstCards(h.m.panel({...h.data,sharingStatus:broken}));
+ assert.match(failing,/<h3>Not ready\.<\/h3>/);assert.match(failing,/Private host setup could not be verified\./);assert.match(failing,/The Tailscale GUI failed to start/);assert.match(failing,/class="sx-status bad"/);
 });
 test("an unreachable saved import is explained once automatically and on demand",async()=>{
  const h=harness(async(path)=>path.endsWith("/connection")?reply({import_id:id,node_id:"node-a",diagnosis:diagnosis()}):reply({}));
@@ -741,19 +789,19 @@ test("an unreachable saved import is explained once automatically and on demand"
  h.m.panel({...h.data,sharingStatus:status});
  await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));
  assert.deepEqual(h.requests.map(r=>r.path),["/api/v1/sharing/imports/"+id+"/connection"]);assert.equal(h.requests[0].options.method,"GET");
- assert.match(h.element.innerHTML,/Connection: Not reachable/);assert.match(h.element.innerHTML,/is not in this Cinema&#39;s Tailscale network|is not in this Cinema's Tailscale network/);assert.match(h.element.innerHTML,/owner-b@example.com/);assert.match(h.element.innerHTML,/not in this server&#39;s Tailscale network|not in this server's Tailscale network/);
+ assert.match(h.element.innerHTML,/<span class="pill bad">Not reachable<\/span>/);assert.match(h.element.innerHTML,/is not in this Cinema&#39;s Tailscale network|is not in this Cinema's Tailscale network/);assert.match(h.element.innerHTML,/sharingCheckImport\(0\)/);
  h.m.paint();await new Promise(resolve=>setImmediate(resolve));assert.equal(h.requests.length,1,"automatic explanation runs once per page");
  await vm.runInContext("sharingCheckImport(0)",h.c);assert.equal(h.requests.length,2);
  const healthy=harness(),html=healthy.m.panel({...healthy.data,sharingStatus:{...readyStatus(),imports:[{import_id:id,lifecycle_generation:large,endpoint_generation:large,checked_at_ms:BigInt(Date.now()),connection:"responding"}]}});
- await new Promise(resolve=>setImmediate(resolve));assert.equal(healthy.requests.length,0);assert.match(html,/Connection: Reachable/);
+ await new Promise(resolve=>setImmediate(resolve));assert.equal(healthy.requests.length,0);assert.match(html,/<span class="pill ok">Reachable<\/span>/);assert.doesNotMatch(html,/sharingCheckImport\(/);
 });
 test("recipients and unused invitations show whether their Tailscale share was accepted",()=>{
- const h=harness(),row=exported(),status=readyStatus();
- status.network_authorization={configured:true,node_id:"node-a",tailnet:"tail111.ts.net",shares:[{invitation_id:row.invitation_id,created_at_ms:1n,shares:[{device:"cinema-a.tail111.ts.net",accepted:true,accepted_by:"owner-b@example.com"}]},{invitation_id:"77777777-7777-4777-8777-777777777777",created_at_ms:1n,shares:[{device:"cinema-a.tail111.ts.net",accepted:false}]}]};
+ const h=harness(),status=readyStatus(),other="77777777-7777-4777-8777-777777777777",invite=(inviteId)=>({id:inviteId,library_ids:["7"],created_at_ms:BigInt(Date.now()),expires_at_ms:BigInt(Date.now()+2*86400000)});
+ status.network_authorization={configured:true,node_id:"node-a",tailnet:"tail111.ts.net",shares:[{invitation_id:id,created_at_ms:1n,shares:[{device:"cinema-a.tail111.ts.net",accepted:true,accepted_by:"owner-b@example.com"}]},{invitation_id:other,created_at_ms:1n,shares:[{device:"cinema-a.tail111.ts.net",accepted:false}]}]};
+ h.m.state().invitations=[invite(id),invite(other)];
  const html=h.m.panel({...h.data,sharingStatus:status});
- assert.match(html,/Tailscale account linked \(tailnet tail111.ts.net\)/);
- assert.match(html,/Tailscale share of cinema-a.tail111.ts.net accepted by owner-b@example.com/);
- assert.match(html,/Invitations not yet used/);assert.match(html,/not accepted yet/);
+ assert.match(html,/Ready · your Tailscale account is linked \(tail111.ts.net\)/);
+ assert.match(html,/Sent · not used yet/);assert.match(html,/Tailscale share accepted/);assert.match(html,/Tailscale share not accepted yet/);
 });
 test("the import form names the account that must accept the share and shows why it is waiting",async()=>{
  const timers=[],h=harness(async()=>reply({name:"Owner Cinema",network:[{ts_fqdn:"source.tail123.ts.net",invite_url:"https://login.tailscale.com/admin/invite/consent_123"}],connected:false,connection_error:"sharing_peer_unavailable",diagnosis:diagnosis()}));
@@ -772,7 +820,66 @@ test("the sharing activity log reads only its own bounded ring, newest first",as
  const h=harness(async()=>reply([{ts_ms:1000n,level:"INFO",target:"plurxd::sharing_host",message:"event-alpha"},{ts_ms:2000n,level:"WARN",target:"plurxd::sharing_diagnosis",message:"event-beta"}]));
  await vm.runInContext("sharingLoadLog()",h.c);
  assert.deepEqual(h.requests.map(r=>r.path),["/api/v1/system/logs?scope=sharing&level=info&limit=300"]);
- const html=h.element.innerHTML;assert.ok(html.indexOf("event-beta")>0&&html.indexOf("event-beta")<html.indexOf("event-alpha"));assert.match(html,/Refresh log/);
+ const html=h.element.innerHTML;assert.ok(html.indexOf("event-beta")>0&&html.indexOf("event-beta")<html.indexOf("event-alpha"));assert.match(html,/<strong>Problem<\/strong> event-beta/);assert.match(html,/Problems only/);
+ await vm.runInContext("sharingLogFilter('warn')",h.c);assert.equal(h.requests.at(-1).path,"/api/v1/system/logs?scope=sharing&level=warn&limit=300");assert.equal(h.requests.length,2);
  await assert.rejects(h.m.request("/system/logs?scope=general&level=trace&limit=2000"),/Invalid management route/);
  await assert.rejects(h.m.request("/system/logs?scope=sharing&level=info&limit=300",{method:"POST",body:{}}),/Invalid management route/);
 });
+
+test("Libraries, Viewers and Source addresses editors render inside the row they belong to",async()=>{
+ const active=exported();active.grant.state="active";
+ const h=harness(async(path,options)=>{
+  const base="/api/v1/sharing/imports/"+id;
+  if(path==="/api/v1/sharing/imports")return reply({imports:[imported()]});
+  if(path==="/api/v1/sharing/exports")return reply({exports:[active],next:null});
+  if(path==="/api/v1/libraries")return reply([{id:large,name:"Movies",kind:"movies"}]);
+  if(path==="/api/v1/users")return reply([{id:0n,username:"Current",is_admin:false}]);
+  if(path===base+"/assignments")return reply({state:"active",import_id:id,server_id:server,catalogue_epoch:epoch,lifecycle_generation:large,expected_assignment_generation:large,assignments:[]});
+  if(path===base+"/libraries")return reply({state:"active",import_id:id,server_id:server,catalogue_epoch:epoch,lifecycle_generation:large,expected_assignment_generation:large,libraries:[{library_id:"8",name:"Source Movies",kind:"movies",anime:false}]});
+  return reply({manifest:{revision:large,endpoints:[endpoint]}});
+ });
+ const hidden=[];h.m.state().exports=[active];h.m.paint();
+ for(const [mode,title] of [["matrix","Who can watch"],["endpoints","Source addresses"],["scope","Libraries to share"],["rotate","Replace credential"],["repair","Use a new invitation"]]){
+  await h.m.open(mode,0);assert.equal(h.m.state().editor.ready,true,mode);
+  if(!new RegExp("<h3>"+title+"</h3>").test(h.element.innerHTML))hidden.push(mode);
+ }
+ assert.deepEqual(hidden,[],"every opened editor is visible");
+});
+
+test("pairing approval uses the typed inline code, an exact generation and no retry",async()=>{
+ const h=harness(async(path,options)=>listReply(path)||reply({updated:true,...(options.method==="GET"?{}:{})}));
+ vm.runInContext("sharingApproveText('"+grant+"','AAAA aaaa AAAA aaaa')",h.c);await vm.runInContext("sharingApprove(0)",h.c);await settle(h);
+ assert.equal(h.requests.some(r=>r.options.method==="POST"),false,"a wrong code sends nothing");
+ vm.runInContext("sharingApproveText('"+grant+"','0123 4567 89AB cdef')",h.c);await vm.runInContext("sharingApprove(0)",h.c);await settle(h);
+ const posts=h.requests.filter(r=>r.options.method==="POST");assert.equal(posts.length,1);assert.equal(posts[0].path,"/api/v1/sharing/exports/"+grant+"/approve");assert.equal(posts[0].options.body,'{"expected_mutation_generation":9007199254740993,"pairing_code":"0123456789abcdef"}');
+ assert.equal(h.m.state().editor,null);assert.equal(h.m.state().flash,"Pairing approved. They choose who can watch on their own Cinema.");
+});
+
+test("delete confirms inline then sends one exact DELETE per share kind without retry",async()=>{
+ const active=exported();active.grant.state="active";
+ const h=harness(async(path,options)=>options.method==="DELETE"?reply(path.includes("/exports/")?{revoked:true}:{disabled:true}):path==="/api/v1/sharing/exports"?reply({exports:[active],next:null}):listReply(path)||reply({}));
+ h.m.state().exports=[active];vm.runInContext("sharingConfirm('import','"+id+"')",h.c);assert.match(h.element.innerHTML,/Delete “Source”\?/);assert.equal(h.requests.length,0);
+ await vm.runInContext("sharingDelete('import','"+id+"')",h.c);
+ vm.runInContext("sharingConfirm('export','"+grant+"')",h.c);assert.match(h.element.innerHTML,/Delete the share with Recipient\?/);await vm.runInContext("sharingDelete('export','"+grant+"')",h.c);
+ const deletes=h.requests.filter(r=>r.options.method==="DELETE");assert.deepEqual(deletes.map(r=>r.path),["/api/v1/sharing/imports/"+id,"/api/v1/sharing/exports/"+grant]);assert.ok(deletes.every(r=>r.options.body===null));
+ const failing=harness(async(path,options)=>options.method==="DELETE"?reply({message:"unavailable"},503):listReply(path)||reply({}));
+ await vm.runInContext("sharingDelete('import','"+id+"')",failing.c);assert.equal(failing.requests.filter(r=>r.options.method==="DELETE").length,1);assert.match(failing.m.state().error,/unavailable/);
+});
+
+test("ended shares are dismissible notices and never rows",async()=>{
+ const h=harness(async(path,options)=>options.method==="DELETE"?reply({disabled:true}):listReply(path)||reply({}));
+ h.m.retire();h.m.panel({...h.data,sharingImports:{imports:[],ended:[{import:{...imported().import,state:"disabled"},pairing_code:"0123456789abcdef"}].map(r=>({id:r.import.id,source_name:"Gone Cinema"}))},sharingExports:{exports:[],next:null}});
+ h.m.paint();assert.match(h.element.innerHTML,/Gone Cinema stopped sharing with you\./);assert.doesNotMatch(h.element.innerHTML,/sharingOpen\('matrix'/);
+ await vm.runInContext("sharingDelete('import','"+id+"')",h.c);assert.equal(h.requests.find(r=>r.options.method==="DELETE").path,"/api/v1/sharing/imports/"+id);assert.doesNotMatch(h.element.innerHTML,/Gone Cinema stopped/);
+});
+
+test("the page's own timer reads local names, viewers, assignments and the log once and never after retirement",async()=>{
+ const base="/api/v1/sharing/imports/"+id,snapshot={state:"active",import_id:id,server_id:server,catalogue_epoch:epoch,lifecycle_generation:large,expected_assignment_generation:large,assignments:[{library_id:"8",user_ids:[0n]}]};
+ const h=harness(async(path)=>reply(path==="/api/v1/libraries"?[{id:large,name:"Movies",kind:"movies"}]:path==="/api/v1/users"?[{id:0n,username:"Current",is_admin:false}]:path===base+"/assignments"?snapshot:path===base+"/libraries"?{...snapshot,libraries:[{library_id:"8",name:"Source Movies",kind:"movies",anime:false}]}:path.startsWith("/api/v1/system/logs")?[]:{})),timers=ownedTimers(h.c);
+ h.m.panel({...h.data,sharingStatus:readyStatus()});assert.equal(h.requests.length,0,"nothing is read until the page timer runs");
+ const timer=h.m.state().backgroundTimer;assert.ok(timer);await timers.run(timer);await settle(h);await new Promise(setImmediate);
+ assert.deepEqual(h.requests.map(r=>r.path).sort(),["/api/v1/libraries","/api/v1/system/logs?scope=sharing&level=info&limit=300","/api/v1/users",base+"/assignments",base+"/libraries"].sort());assert.ok(h.requests.every(r=>r.options.method==="GET"));
+ assert.match(h.element.innerHTML,/Source Movies/);assert.match(h.element.innerHTML,/1 viewer/);
+ const retired=harness(),pending=ownedTimers(retired.c);retired.m.panel({...retired.data,sharingStatus:readyStatus()});const late=retired.m.state().backgroundTimer;retired.m.retire();assert.equal(pending.pending.size,0);assert.equal(retired.requests.length,0);
+});
+
