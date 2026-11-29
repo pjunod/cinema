@@ -45,8 +45,14 @@
 //! almost nothing), it is synced to the device, and then the whole file is
 //! dropped from cache. The name is hidden and has no media extension, so no
 //! scan indexes it, and a copy left behind by a crashed probe is swept by the
-//! next one. A root that is read-only, or too full to spare the space, says
-//! that instead.
+//! next one, and no probe ever samples another probe's fixture. A root that
+//! is read-only, or too full to spare the space, says that instead.
+//!
+//! Dropping the cache is decisive only for a local, non-ZFS filesystem on
+//! Linux. A NAS has just received the whole file and still holds it in its
+//! own RAM; ZFS keeps it in ARC; other platforms here cannot drop a range at
+//! all. There the number is still taken, and the mount's note says it is an
+//! upper bound — the storage itself is no faster than that.
 //!
 //! ## Per mount, not per library
 //!
@@ -85,8 +91,15 @@ const FIXTURE_SUFFIX: &str = ".tmp";
 /// A fixture this old belongs to a probe that died before removing it. Old
 /// rather than any, because another node may be probing a shared mount now.
 const FIXTURE_STALE: Duration = Duration::from_secs(3600);
-/// Free space a root must keep beyond the fixture before one is written there.
-const FIXTURE_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+/// Free space a root must keep beyond the fixture before one is written there:
+/// this much, or 2% of the filesystem if that is more. Generous on purpose —
+/// several nodes booting together may each write one onto a shared volume,
+/// and a DVR recording to that volume must never be the thing that runs out.
+const FIXTURE_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const FIXTURE_HEADROOM_SHARE: u64 = 50;
+/// statfs magic for ZFS, whose ARC ignores `posix_fadvise(DONTNEED)`.
+#[cfg(target_os = "linux")]
+const ZFS_SUPER_MAGIC: u32 = 0x2FC1_2FC1;
 /// Stop hunting for a file to sample after this long...
 const FIND_BUDGET: Duration = Duration::from_secs(4);
 /// ...or after this many directory entries, whichever comes first.
@@ -357,6 +370,13 @@ pub async fn probe(roots: Vec<PathBuf>, sustained_secs: f64) -> StorageReport {
 }
 
 fn probe_blocking(roots: &[PathBuf], sustained_secs: f64, fixture_bytes: u64) -> StorageReport {
+    // One probe at a time in this process: the boot probe and an admin
+    // re-measure would otherwise read against each other, and each could
+    // write a fixture onto the same volume.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut by_device: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
     let mut unreadable: Vec<PathBuf> = Vec::new();
     for root in roots {
@@ -411,6 +431,11 @@ fn storage_device_key(root: &Path, _metadata: &std::fs::Metadata) -> u64 {
 
 fn sample_device(roots: &[PathBuf], sustained_secs: f64, fixture_bytes: u64) -> MountSample {
     let names: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    // Every probe sweeps, not only one that writes, so a leftover is removed
+    // even once this mount has a real file big enough to read.
+    for root in roots {
+        sweep_stale_fixtures(root);
+    }
     // Held for the whole measurement; dropping it removes the file, on every
     // path out of this function including a panic.
     let mut fixture: Option<TempFixture> = None;
@@ -464,6 +489,7 @@ fn sample_device(roots: &[PathBuf], sustained_secs: f64, fixture_bytes: u64) -> 
     }
 
     let cache_suspect = best.is_some_and(|b| b > CACHE_SUSPECT_BPS);
+    let caveat = fixture.as_ref().and_then(|f| f.caveat.clone());
     let temporary_file = fixture.is_some();
     drop(fixture);
     MountSample {
@@ -479,8 +505,10 @@ fn sample_device(roots: &[PathBuf], sustained_secs: f64, fixture_bytes: u64) -> 
         note: if cache_suspect {
             Some("faster than any real device — this range was already in RAM, so treat it as a floor, not a measurement".to_owned())
         } else {
-            best.is_none()
-                .then(|| err.unwrap_or_else(|| "read failed".to_owned()))
+            match best {
+                None => Some(err.unwrap_or_else(|| "read failed".to_owned())),
+                Some(_) => caveat,
+            }
         },
     }
 }
@@ -489,6 +517,8 @@ fn sample_device(roots: &[PathBuf], sustained_secs: f64, fixture_bytes: u64) -> 
 struct TempFixture {
     path: PathBuf,
     size: u64,
+    /// Why a number read from this file may be flattered, when it may be.
+    caveat: Option<String>,
 }
 
 impl TempFixture {
@@ -496,7 +526,6 @@ impl TempFixture {
     fn write(roots: &[PathBuf], bytes: u64) -> Result<Self, String> {
         let mut why = "there is no library root to write a temporary one into".to_owned();
         for root in roots {
-            sweep_stale_fixtures(root);
             match Self::write_in(root, bytes) {
                 Ok(f) => return Ok(f),
                 Err(e) => why = format!("a temporary one could not be written in {}: {e}", root.display()),
@@ -506,8 +535,9 @@ impl TempFixture {
     }
 
     fn write_in(root: &Path, bytes: u64) -> Result<Self, String> {
-        if let Some(free) = free_bytes(root) {
-            let need = bytes.saturating_add(FIXTURE_HEADROOM_BYTES);
+        if let Some((free, total)) = space(root) {
+            let headroom = FIXTURE_HEADROOM_BYTES.max(total / FIXTURE_HEADROOM_SHARE);
+            let need = bytes.saturating_add(headroom);
             if free < need {
                 return Err(format!(
                     "only {} MB free, and it needs {} MB",
@@ -530,7 +560,11 @@ impl TempFixture {
             .open(&path)
             .map_err(|e| e.to_string())?;
         // From here the guard owns the file, so a failed write removes it.
-        let fixture = Self { path, size: bytes };
+        let fixture = Self {
+            path,
+            size: bytes,
+            caveat: cache_caveat(root),
+        };
         fill_incompressible(&mut f, bytes).map_err(|e| e.to_string())?;
         // On the device, then out of the cache: otherwise the read that follows
         // times the write's own pages in RAM.
@@ -572,15 +606,18 @@ fn fill_incompressible(f: &mut File, bytes: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+fn is_fixture_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.starts_with(FIXTURE_PREFIX) && n.ends_with(FIXTURE_SUFFIX))
+}
+
 /// Remove fixtures a crashed probe left directly in `root`.
 fn sweep_stale_fixtures(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !(name.starts_with(FIXTURE_PREFIX) && name.ends_with(FIXTURE_SUFFIX)) {
+        if !is_fixture_name(&entry.file_name()) {
             continue;
         }
         let stale = entry
@@ -595,8 +632,46 @@ fn sweep_stale_fixtures(root: &Path) {
     }
 }
 
+/// Why dropping the page cache cannot make a just-written file cold on the
+/// filesystem under `root`, if it cannot.
+#[cfg(target_os = "linux")]
+fn cache_caveat(root: &Path) -> Option<String> {
+    let upper = "measured on a temporary file, which";
+    if let Err(remote) = crate::subtitle_ride_along::local_filesystem(root) {
+        return Some(format!(
+            "{upper} the server may still hold in its own memory ({remote}) — an upper bound"
+        ));
+    }
+    (fs_magic(root) == Some(ZFS_SUPER_MAGIC))
+        .then(|| format!("{upper} ZFS may still hold in ARC — an upper bound"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cache_caveat(_root: &Path) -> Option<String> {
+    Some("measured on a temporary file this platform cannot drop from cache — an upper bound".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn fs_magic(root: &Path) -> Option<u32> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // Safety: a valid NUL-terminated path and a buffer statfs fills on success.
+    if unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // Safety: statfs returned 0, so it filled the structure.
+    let st = unsafe { st.assume_init() };
+    // `f_type` is a signed word whose width varies by architecture; the
+    // magic numbers are 32-bit.
+    #[allow(clippy::unnecessary_cast)]
+    let magic = (st.f_type as i64 as u64 & 0xFFFF_FFFF) as u32;
+    Some(magic)
+}
+
+/// Free and total bytes on the filesystem under `root`.
 #[cfg(unix)]
-fn free_bytes(root: &Path) -> Option<u64> {
+fn space(root: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
     let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -604,12 +679,17 @@ fn free_bytes(root: &Path) -> Option<u64> {
     if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
         return None;
     }
+    // Safety: statvfs returned 0, so it filled the structure.
     let st = unsafe { st.assume_init() };
-    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    #[allow(clippy::unnecessary_cast)]
+    let frsize = st.f_frsize as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let (avail, blocks) = (st.f_bavail as u64, st.f_blocks as u64);
+    Some((avail.saturating_mul(frsize), blocks.saturating_mul(frsize)))
 }
 
 #[cfg(not(unix))]
-fn free_bytes(_root: &Path) -> Option<u64> {
+fn space(_root: &Path) -> Option<(u64, u64)> {
     None
 }
 
@@ -637,7 +717,9 @@ fn find_sample_file(roots: &[PathBuf]) -> Option<(PathBuf, u64)> {
                     if depth < FIND_DEPTH {
                         next.push((entry.path(), depth + 1));
                     }
-                } else if ft.is_file() {
+                } else if ft.is_file() && !is_fixture_name(&entry.file_name()) {
+                    // Never another probe's fixture: it is removed the moment
+                    // that probe finishes, mid-read for this one.
                     if let Ok(md) = entry.metadata() {
                         if md.len() >= MIN_FILE_BYTES {
                             return Some((entry.path(), md.len()));
@@ -930,7 +1012,9 @@ mod tests {
 
     /// Enough for both samples to land at distinct offsets, and small enough
     /// that a test writing one is not an event.
-    const SMALL_FIXTURE: u64 = SAMPLE_BYTES * 4;
+    const SMALL_FIXTURE: u64 = SAMPLE_BYTES + 8 * 1024 * 1024;
+    /// For tests that only count mounts: too small to sample, cheap to write.
+    const TINY_FIXTURE: u64 = 1024 * 1024;
 
     /// The answer used to be "nothing to measure", forever. A mount with only
     /// small files is measured on a temporary file, which is then gone.
@@ -950,6 +1034,15 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(left, vec![std::ffi::OsString::from("small.mkv")], "the fixture must be removed");
+    }
+
+    /// Another probe's fixture is never chosen as a library file to read.
+    #[test]
+    fn a_fixture_is_never_sampled_as_a_library_file() {
+        let dir = crate::test_tempdir().expect("tempdir");
+        let live = dir.path().join(format!("{FIXTURE_PREFIX}9-9{FIXTURE_SUFFIX}"));
+        sparse_file(&live, MIN_FILE_BYTES);
+        assert!(find_sample_file(&[dir.path().to_path_buf()]).is_none());
     }
 
     /// The fixture's contents are not a run of one byte: a compressing
@@ -1494,7 +1587,7 @@ mod tests {
         let b = dir.path().join("b");
         std::fs::create_dir_all(&a).expect("mkdir");
         std::fs::create_dir_all(&b).expect("mkdir");
-        let r = probe_blocking(&[a.clone(), b.clone()], 0.0, SMALL_FIXTURE);
+        let r = probe_blocking(&[a.clone(), b.clone()], 0.0, TINY_FIXTURE);
         assert_eq!(r.mounts.len(), 1, "same device, one sample");
         assert_eq!(r.mounts[0].roots.len(), 2);
     }
