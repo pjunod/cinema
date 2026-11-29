@@ -132,7 +132,15 @@ pub(crate) const START_BUDGET_FEATURE: &str = "start_budget_v1";
 /// until the Source upgrades, so no grant is silently left behind.
 pub(crate) const GRANT_END_FEATURE: &str = "grant_end_v1";
 /// Every additive capability this Cinema advertises as a Source.
-pub(crate) const SOURCE_FEATURES: &[&str] = &[START_BUDGET_FEATURE, GRANT_END_FEATURE];
+/// A Source that advertises this answers browse v2 page reads (`browse=2`,
+/// optional `sort`) with a `total` and per-item `resolution`. A receiver
+/// sends that form only to a Source that advertises it.
+pub(crate) const CATALOGUE_BROWSE_FEATURE: &str = "catalogue_browse_v2";
+pub(crate) const SOURCE_FEATURES: &[&str] = &[
+    START_BUDGET_FEATURE,
+    GRANT_END_FEATURE,
+    CATALOGUE_BROWSE_FEATURE,
+];
 
 /// A retryable shared Start answer as B gives it to its viewer: the codes and
 /// `Retry-After` a local create answers with (`create_503_not_yet` in the
@@ -905,6 +913,7 @@ impl PeerConnection {
         q: &str,
         cursor: Option<&str>,
         limit: usize,
+        browse: Option<plurx_core::sharing_catalogue::CatalogueSort>,
     ) -> Result<CataloguePeerPage, PeerError> {
         if q.len() > 512
             || q.chars().any(char::is_control)
@@ -918,6 +927,14 @@ impl PeerConnection {
             Some(parent) => format!("/sharing/v1/items/{}/children", parent.as_str()),
         };
         path.push_str(&format!("?limit={limit}&q={}", query_component(q)));
+        // The v2 form only to a Source that advertised it (the caller checks).
+        if let Some(sort) = browse {
+            path.push_str("&browse=2");
+            if sort != plurx_core::sharing_catalogue::CatalogueSort::Title {
+                path.push_str("&sort=");
+                path.push_str(sort.label());
+            }
+        }
         if let Some(cursor) = cursor {
             path.push_str("&cursor=");
             path.push_str(&query_component(cursor));
@@ -1453,6 +1470,7 @@ mod tests {
                 "A &雪/?",
                 Some("x+=/"),
                 60,
+                None,
             )
             .await
             .expect("synthetic catalogue fixture");
@@ -1461,6 +1479,39 @@ mod tests {
             requests.lock().expect("synthetic catalogue fixture")[0].0,
             "/sharing/v1/libraries/12/items?limit=60&q=A%20%26%E9%9B%AA%2F%3F&cursor=x%2B%3D%2F"
         );
+        {
+            // Browse v2 only when the caller chose it; title adds no sort key,
+            // so title cursors keep their v1 digest.
+            let v2 = serde_json::json!({"items":[catalogue_item("1")],"next_cursor":null,"catalogue_revision":1,"scope_generation":1,"catalogue_generation":1,"total":412});
+            for (sort, expected) in [
+                (
+                    plurx_core::sharing_catalogue::CatalogueSort::Year,
+                    "/sharing/v1/libraries/12/items?limit=60&q=&browse=2&sort=year",
+                ),
+                (
+                    plurx_core::sharing_catalogue::CatalogueSort::Title,
+                    "/sharing/v1/libraries/12/items?limit=60&q=&browse=2",
+                ),
+            ] {
+                let (mut peer, requests, server) = fixture(StatusCode::OK, v2.clone()).await;
+                let page = peer
+                    .catalogue_page(
+                        &credential,
+                        &SourceId::parse("12").expect("ID"),
+                        None,
+                        "",
+                        None,
+                        60,
+                        Some(sort),
+                    )
+                    .await
+                    .expect("browse v2 page");
+                assert_eq!(page.total, Some(412));
+                assert_eq!(requests.lock().expect("requests")[0].0, expected);
+                server.abort();
+                let _ = server.await;
+            }
+        }
         assert!(matches!(
             peer.request::<serde_json::Value>(
                 Method::GET,

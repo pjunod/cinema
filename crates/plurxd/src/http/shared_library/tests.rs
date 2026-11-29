@@ -2262,6 +2262,7 @@ async fn sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_s
                             q: String::new(),
                             cursor: None,
                             limit: 200,
+                            sort: Default::default(),
                         },
                     )
                     .await
@@ -2462,7 +2463,8 @@ async fn sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_s
                                     parent: None,
                                     q: String::new(),
                                     cursor: None,
-                                    limit: 200
+                                    limit: 200,
+                                    sort: Default::default(),
                                 }
                             )
                             .await

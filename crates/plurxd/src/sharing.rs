@@ -2031,6 +2031,10 @@ pub(crate) enum CatalogueRead {
         q: String,
         cursor: Option<String>,
         limit: usize,
+        /// Root-list order. Used only with a Source that advertises browse
+        /// v2; any other Source answers in title order, which the reply
+        /// shows by carrying no `total`.
+        sort: plurx_core::sharing_catalogue::CatalogueSort,
     },
     Batch(plurx_core::sharing_catalogue::MetadataBatch),
     Item(plurx_core::sharing::SourceId),
@@ -2654,13 +2658,14 @@ impl SharingManager {
             created_at_ms: 0,
         };
         let verify_started = std::time::Instant::now();
-        let (mut peer, _) = PeerConnection::verified(self, &import.summary.endpoints, &expected)
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(phase = "catalogue_verify", %import_id, ?error,
+        let (mut peer, identity) =
+            PeerConnection::verified(self, &import.summary.endpoints, &expected)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(phase = "catalogue_verify", %import_id, ?error,
                     elapsed_ms = verify_started.elapsed().as_millis() as u64,
                     "shared catalogue peer verification failed");
-            })?;
+                })?;
         self.ensure_current(state, &import.summary).await?;
         let request_started = std::time::Instant::now();
         let mut reply = async {
@@ -2676,6 +2681,7 @@ impl SharingManager {
                     q,
                     cursor,
                     limit,
+                    sort,
                 } => CatalogueReply::Page(
                     peer.catalogue_page(
                         &credentials.credential,
@@ -2684,6 +2690,9 @@ impl SharingManager {
                         &q,
                         cursor.as_deref(),
                         limit,
+                        (parent.is_none()
+                            && identity.supports(crate::sharing_client::CATALOGUE_BROWSE_FEATURE))
+                        .then_some(sort),
                     )
                     .await?,
                 ),
@@ -3338,6 +3347,7 @@ mod catalogue_cache_tests {
             );
         }
         let page = |q: &str, cursor: Option<String>| CatalogueRead::Page {
+            sort: Default::default(),
             library: plurx_core::sharing::SourceId::parse("1").expect("ID"),
             parent: None,
             q: q.into(),
