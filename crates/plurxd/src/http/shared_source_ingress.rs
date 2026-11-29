@@ -508,18 +508,16 @@ pub(super) async fn resolve_forward_route(
             deadline
         )
     );
-    let mut candidates = Vec::new();
-    if local?.is_some() {
-        candidates.push((
-            state.node_id.clone(),
-            state.sharing.accepted_drivers.boot_id(),
-        ));
-    }
-    if let Some(remote) = remote? {
-        candidates.push(remote);
-    }
-    candidates.sort_by(|left, right| left.0.cmp(&right.0));
-    let (node, boot) = candidates.into_iter().next().ok_or_else(unavailable)?;
+    let local = local?.map(|located| OwnerCandidate {
+        node_id: state.node_id.clone(),
+        registry_boot_id: state.sharing.accepted_drivers.boot_id(),
+        filesystem: located.filesystem,
+    });
+    let OwnerCandidate {
+        node_id: node,
+        registry_boot_id: boot,
+        ..
+    } = preferred_owner(local.into_iter().chain(remote?)).ok_or_else(unavailable)?;
     if node == state.node_id {
         return Ok(ForwardRoute::Local);
     }
@@ -1217,6 +1215,75 @@ fn placement_credit(
 }
 static PLACEMENT_IO: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(32)));
+
+/// Where a candidate owner reads the file from, by the filesystem type of
+/// the path it just stated. A Source owner reads the original once and sends
+/// it on; on a node that reaches the file over a network mount every byte
+/// crosses the network twice, so a node with the file on a local filesystem
+/// owns first. Network and userspace (FUSE) filesystems count as network, by
+/// the same `statfs` classification the subtitle ride-along uses. A platform
+/// that classification does not cover reports network.
+///
+/// The order is the ranking: `Local` sorts before `Network`.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SourceFilesystem {
+    Local,
+    Network,
+}
+
+impl SourceFilesystem {
+    /// No reads and no source lease: one `statfs` on the path the scanner
+    /// identity check has just stated, off the async runtime because a hung
+    /// network mount can block it.
+    async fn of(path: std::path::PathBuf) -> Self {
+        match tokio::task::spawn_blocking(move || {
+            crate::subtitle_ride_along::local_filesystem(&path)
+        })
+        .await
+        {
+            Ok(Ok(_)) => Self::Local,
+            Ok(Err(_)) | Err(_) => Self::Network,
+        }
+    }
+}
+
+/// A candidate's proof that it holds the exact file now, and how it reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LocatedSource {
+    pub(super) size: i64,
+    pub(super) mtime: i64,
+    pub(super) filesystem: SourceFilesystem,
+}
+
+/// A node that may own a fresh Source start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OwnerCandidate {
+    pub(super) node_id: String,
+    pub(super) registry_boot_id: Uuid,
+    pub(super) filesystem: SourceFilesystem,
+}
+
+/// The one ranking for fresh Source owners, used by the ingress and by the
+/// locate collector alike: a local filesystem first, then the lowest node ID
+/// so that equal candidates still agree on one owner.
+pub(super) fn preferred_owner(
+    candidates: impl IntoIterator<Item = OwnerCandidate>,
+) -> Option<OwnerCandidate> {
+    candidates.into_iter().min_by(|left, right| {
+        (left.filesystem, &left.node_id).cmp(&(right.filesystem, &right.node_id))
+    })
+}
+
+/// A live designation keeps the file's Source work on its node: any other
+/// node reports itself unavailable, whatever its filesystem, so ranking never
+/// moves a designated owner.
+fn designation_admits(designated_owner: Option<&str>, node_id: &str) -> bool {
+    designated_owner.is_none_or(|owner| owner == node_id)
+}
+
 /// Read-only locality observation. The actual accepted driver owns the existing
 /// scanner-identity inspection even when the request waiter disconnects.
 pub(super) async fn source_forward_locality(
@@ -1224,7 +1291,7 @@ pub(super) async fn source_forward_locality(
     wire: &FreshAuthority,
     connection: &crate::SharingConnectionCancellation,
     deadline: Instant,
-) -> Result<Option<(i64, i64)>, ApiError> {
+) -> Result<Option<LocatedSource>, ApiError> {
     if wire.candidate_node_id != state.node_id
         || wire
             .expected_registry_boot
@@ -1270,7 +1337,7 @@ pub(super) async fn source_forward_locality(
     {
         return Ok(None);
     }
-    if let Some(owner) = state
+    let designated_owner = state
         .store
         .source_copy_designated_owner(
             wire.reference.server_id,
@@ -1279,11 +1346,9 @@ pub(super) async fn source_forward_locality(
             &wire.reference.revision,
         )
         .await
-        .map_err(|_| unavailable())?
-    {
-        if owner != state.node_id {
-            return Ok(None);
-        }
+        .map_err(|_| unavailable())?;
+    if !designation_admits(designated_owner.as_deref(), &state.node_id) {
+        return Ok(None);
     }
     if !state.cluster.admitting_new_media().await {
         #[cfg(test)]
@@ -1309,20 +1374,104 @@ pub(super) async fn source_forward_locality(
     let (result, reply) = tokio::sync::oneshot::channel();
     connection
         .monitor(async move {
-            let observed = crate::fragment_index_cluster::inspect_source(&file).await;
-            let _ = result.send(observed.is_ok());
+            let filesystem = match crate::fragment_index_cluster::inspect_source(&file).await {
+                Ok(_) => Some(SourceFilesystem::of(file.path.clone()).await),
+                Err(_) => None,
+            };
+            let _ = result.send(filesystem);
             drop(permit);
         })
         .map_err(|_| unavailable())?;
-    let present = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), reply)
+    let filesystem = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), reply)
         .await
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
-    if !present {
+    let Some(filesystem) = filesystem else {
         return Ok(None);
-    }
+    };
     current_reference(state, &headers, &wire.reference).await?;
-    Ok(Some((size, mtime)))
+    Ok(Some(LocatedSource {
+        size,
+        mtime,
+        filesystem,
+    }))
+}
+
+#[cfg(test)]
+mod owner_ranking_tests {
+    use super::*;
+
+    fn candidate(node_id: &str, filesystem: SourceFilesystem) -> OwnerCandidate {
+        OwnerCandidate {
+            node_id: node_id.to_owned(),
+            registry_boot_id: Uuid::new_v4(),
+            filesystem,
+        }
+    }
+
+    /// The node holding the disk reads it once and sends it once; a node
+    /// that reaches the same file over a network mount would carry every byte
+    /// over the network twice. A lower node ID no longer outranks the disk.
+    #[test]
+    fn a_local_filesystem_outranks_a_lower_node_id_on_a_network_mount() {
+        let network = candidate("1-network", SourceFilesystem::Network);
+        let local = candidate("9-local", SourceFilesystem::Local);
+        for candidates in [
+            vec![network.clone(), local.clone()],
+            vec![local.clone(), network.clone()],
+        ] {
+            assert_eq!(preferred_owner(candidates), Some(local.clone()));
+        }
+    }
+
+    /// Candidates that read the file the same way still agree on one owner,
+    /// the lowest node ID, whatever order their replies arrived in.
+    #[test]
+    fn candidates_of_one_filesystem_class_keep_the_lowest_node_id() {
+        for filesystem in [SourceFilesystem::Local, SourceFilesystem::Network] {
+            let low = candidate("3-low", filesystem);
+            let high = candidate("7-high", filesystem);
+            assert_eq!(
+                preferred_owner([high.clone(), low.clone()]),
+                Some(low.clone())
+            );
+            assert_eq!(preferred_owner([low.clone(), high]), Some(low));
+        }
+        assert_eq!(preferred_owner(Vec::new()), None);
+    }
+
+    /// A designation the store will not retire keeps the route on its node
+    /// even when that node reads over the network: every other node, local
+    /// disk or not, reports itself unavailable before it is ranked.
+    #[test]
+    fn a_live_designation_on_a_network_node_keeps_the_route_there() {
+        let designated = candidate("7-designated-network", SourceFilesystem::Network);
+        let local = candidate("1-local", SourceFilesystem::Local);
+        let reporting = [local.clone(), designated.clone()]
+            .into_iter()
+            .filter(|node| designation_admits(Some(&designated.node_id), &node.node_id));
+        assert_eq!(preferred_owner(reporting), Some(designated.clone()));
+        // With no live designation both report, and the local disk owns.
+        let reporting = [local.clone(), designated]
+            .into_iter()
+            .filter(|node| designation_admits(None, &node.node_id));
+        assert_eq!(preferred_owner(reporting), Some(local));
+    }
+
+    /// The class is a closed wire word, and an older peer's reply without it
+    /// still parses (ranked as network by the collector).
+    #[test]
+    fn the_filesystem_class_is_a_closed_wire_word() {
+        assert_eq!(
+            serde_json::to_string(&SourceFilesystem::Local).expect("encode"),
+            "\"local\""
+        );
+        assert_eq!(
+            serde_json::from_str::<SourceFilesystem>("\"network\"").expect("decode"),
+            SourceFilesystem::Network
+        );
+        assert!(serde_json::from_str::<SourceFilesystem>("\"fast\"").is_err());
+    }
 }
 
 #[cfg(test)]
