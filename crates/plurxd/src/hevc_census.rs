@@ -10,7 +10,10 @@
 //! Index workers resolve this prerequisite only after admission. Foreground
 //! copy can still resolve it when playback races analysis. Both store the
 //! verdict against the same catalog revision. Measured on the NAS-mounted
-//! library: seven samples of a cold 2160p film cost about a second. A census
+//! library: seven concurrent samples of a cold 2160p film cost about a
+//! second. The index and Source censuses sample one after another through a
+//! held source instead; [`serial_sample_budget`] says how long each may run.
+//! A census
 //! that fails or overruns records nothing and answers with the stored probe
 //! unchanged, which is the copy path's behaviour before this existed. A run
 //! with any failed sample is incomplete and can only record a disagreement it
@@ -32,8 +35,10 @@ use plurx_core::transcode::hevc_census::{self, Census};
 /// One keyframe copy. A cold NAS seek plus one 4K keyframe is well under a
 /// second; this is the ceiling for a stalled mount.
 const SAMPLE_WALL_TIME: Duration = Duration::from_secs(5);
-/// Every sample, concurrently. The playback request waits on this at most once
-/// per source revision.
+/// How long a viewer waits for the whole census: the playback request waits
+/// on this at most once per source revision. It bounds the concurrent
+/// playback samples and a Source start's serial ones. Background index work
+/// has no viewer and is not held to it ([`serial_sample_budget`]).
 const CENSUS_BUDGET: Duration = Duration::from_secs(6);
 /// One keyframe of the largest source plus its moov.
 const SAMPLE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -359,22 +364,22 @@ async fn measure_held(
         if let Some(input) = &input {
             input.seal_read_ceiling(128 * 1024 * 1024)?;
         }
-        let deadline = Instant::now() + CENSUS_BUDGET;
+        let started = Instant::now();
         let cancel = bounded::cancellation();
         let mut observations = Vec::new();
         let mut failures = Vec::new();
         let mut timed_out = false;
         for at in hevc_census::sample_points(file.duration_ms) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || bounded::check_cancellation().is_err() {
+            let budget = serial_sample_budget(work.class, started.elapsed());
+            let Some(budget) = budget.filter(|_| bounded::check_cancellation().is_ok()) else {
                 timed_out = true;
                 break;
-            }
+            };
             match sample_for_index(
                 &source.handle,
                 input.as_ref().map(|source| source.url()),
                 at,
-                remaining.min(SAMPLE_WALL_TIME),
+                budget,
                 cancel.as_ref(),
                 work,
             )
@@ -407,6 +412,43 @@ async fn measure_held(
     result
 }
 
+/// How long the next of a held census's serial samples may run, or `None`
+/// when the run is over.
+///
+/// [`CENSUS_BUDGET`] is what a viewer waits for the whole answer, so a Source
+/// start's samples share what is left of it. An index census runs for
+/// background analysis: nobody waits on it, its reads are paced by source
+/// arbitration, and its owner cancels it when playback needs the disk. Each
+/// of its samples gets the full [`SAMPLE_WALL_TIME`], the ceiling for a
+/// stalled mount, and nothing ends the run early. Held to the viewer's
+/// budget, seven serial samples of a 2160p film at one to two seconds each
+/// never finished: the run recorded nothing, charged its analysis request an
+/// attempt and read the same keyframes again ten minutes later.
+fn serial_sample_budget(
+    class: plurx_core::process::ChildClass,
+    run_elapsed: Duration,
+) -> Option<Duration> {
+    match class {
+        plurx_core::process::ChildClass::Realtime => {
+            let remaining = CENSUS_BUDGET.saturating_sub(run_elapsed);
+            (!remaining.is_zero()).then(|| remaining.min(SAMPLE_WALL_TIME))
+        }
+        plurx_core::process::ChildClass::Background => Some(SAMPLE_WALL_TIME),
+    }
+}
+
+/// One serial sample's ffmpeg. A child that reads through the source broker
+/// needs no directory of its own and runs in the daemon's, which is where
+/// the source-access policy requires a brokered child to be.
+fn serial_sample_command(path: &Path, at_seconds: f64, brokered: bool) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
+    command.args(hevc_census::sample_args(path, at_seconds));
+    if brokered {
+        plurx_core::process::source_lifetime::configure_brokered_cwd(command.as_std_mut());
+    }
+    command
+}
+
 async fn sample_for_index(
     mut file: &std::fs::File,
     input_url: Option<&str>,
@@ -431,8 +473,7 @@ async fn sample_for_index(
         raw_path.as_path()
     };
     let path = input_url.map_or(raw_input, Path::new);
-    let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
-    command.args(hevc_census::sample_args(path, at_seconds));
+    let command = serial_sample_command(path, at_seconds, input_url.is_some());
     #[cfg(unix)]
     let descriptors = crate::producer_spawn::Descriptors::from_files(
         input_url.is_none().then_some(file),
@@ -692,9 +733,7 @@ mod tests {
             .expect("held index source")
             .expect("index census");
         let playback = measure(&file).await.expect("playback census");
-        // Recipes read the verdict for the measured revision. The sample count
-        // is how far each run got inside its wall-clock budget: the index
-        // census samples serially, so a loaded host stops it sooner.
+        // Recipes read the verdict for the measured revision.
         assert_eq!(index.verdict, hevc_census::Verdict::Varying);
         assert_eq!(index.verdict, playback.verdict);
         assert_eq!((index.size, index.mtime), (playback.size, playback.mtime));
@@ -1013,6 +1052,73 @@ mod tests {
             .map(|c| c.verdict),
             Some(hevc_census::Verdict::Varying)
         );
+    }
+
+    /// On 2026-11-28 one node recorded 6 of 140 index censuses and another
+    /// none of 69: serial samples that each succeeded in a second or two ran
+    /// out of the six seconds a viewer waits, with no viewer waiting.
+    #[test]
+    fn a_background_census_is_not_held_to_the_viewers_budget() {
+        use plurx_core::process::ChildClass::{Background, Realtime};
+        // Four samples at a second and a half each have used the viewer's
+        // budget; the fifth background sample still gets its full time.
+        for elapsed in [Duration::ZERO, CENSUS_BUDGET, CENSUS_BUDGET * 5] {
+            assert_eq!(
+                serial_sample_budget(Background, elapsed),
+                Some(SAMPLE_WALL_TIME)
+            );
+        }
+        // A viewer's census keeps the budget it always had.
+        assert_eq!(
+            serial_sample_budget(Realtime, Duration::ZERO),
+            Some(SAMPLE_WALL_TIME)
+        );
+        assert_eq!(
+            serial_sample_budget(Realtime, CENSUS_BUDGET - Duration::from_secs(2)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(serial_sample_budget(Realtime, CENSUS_BUDGET), None);
+    }
+
+    /// Every mediated census child on three nodes was launched from the
+    /// daemon's inherited directory and refused by the source-access
+    /// policy as `cwd_outside_daemon_roots`. Roots are process-wide, so this
+    /// runs in its own test process.
+    #[tokio::test]
+    async fn a_brokered_census_sample_runs_in_the_daemons_directory() {
+        const CHILD: &str = "PLURX_CENSUS_BROKERED_CWD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().expect("test image"))
+                .args([
+                    "--exact",
+                    "hevc_census::tests::a_brokered_census_sample_runs_in_the_daemons_directory",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output()
+                .await
+                .expect("isolated policy test");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = crate::test_tempdir().expect("daemon root fixture");
+        let tools = root.path().join("tools");
+        std::fs::create_dir(&tools).expect("tool root");
+        plurx_core::process::source_lifetime::set_daemon_roots(&[root.path().to_owned()], &[tools])
+            .expect("roots");
+        let owned = root.path().canonicalize().expect("canonical daemon root");
+
+        let brokered =
+            serial_sample_command(Path::new("http://127.0.0.1:32123/source"), 12.0, true);
+        assert_eq!(brokered.as_std().get_current_dir(), Some(owned.as_path()));
+        // A held descriptor is not a brokered launch and keeps its directory.
+        let held = serial_sample_command(Path::new("/dev/fd/3"), 12.0, false);
+        assert_eq!(held.as_std().get_current_dir(), None);
     }
 
     #[tokio::test]
