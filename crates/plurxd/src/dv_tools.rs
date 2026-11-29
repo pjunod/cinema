@@ -76,8 +76,14 @@ pub(crate) const REFIT_MODE_SOURCES: &str =
     "f18bb061740d61d0c704eb102e70f63b0f7d84baaeb41de08a6ba88b9b40a449";
 
 /// Advance with each new title scanner release. All eligible workers must
-/// have the store guard before the first advance.
-pub(crate) const TITLE_SCANNER_GENERATION: i64 = 1;
+/// have the store guard before the first advance. At one generation the
+/// store keeps a title on the digest that bound it, so a scanner whose
+/// sources change without an advance strands every title still bound to the
+/// old digest: no current worker may rebind it, and the scan queued for it
+/// waits for an executable no node has. [`TITLE_SCANNER_SOURCE_HISTORY`]
+/// holds one reviewed source hash per generation, so re-pinning the sources
+/// forces the advance.
+pub(crate) const TITLE_SCANNER_GENERATION: i64 = 2;
 
 /// Title scanner digests whose settled verdicts the scanner built from this
 /// tree reproduces exactly. Title demand holding a complete aggregate such a
@@ -88,8 +94,8 @@ pub(crate) const TITLE_SCANNER_GENERATION: i64 = 1;
 ///
 /// An entry holds only while every title its scanner accepted is accepted
 /// here with the same aggregate.
-/// [`TITLE_SCANNER_SOURCES`] makes any change to the scanner's sources fail
-/// a test until this list is reviewed against it.
+/// [`TITLE_SCANNER_SOURCE_HISTORY`] makes any change to the scanner's
+/// sources fail a test until this list is reviewed against it.
 pub(crate) const TITLE_SCANNER_PREDECESSORS: &[&str] = &[
     // The scanner on main through d33e7975a (scan_title.c last changed in
     // 247f43a90). Its successor adds the untagged-Matroska Segment endpoint,
@@ -97,14 +103,29 @@ pub(crate) const TITLE_SCANNER_PREDECESSORS: &[&str] = &[
     // selected-video endpoint unavailable"; with a declared endpoint it reads
     // only the selected video, exactly as before.
     "5e4c9012fec9fd3087d0cf62ac7819fda7b86f57cb4d21de9f3045c153306953",
+    // Generation 1: the scanner built from cafdfe59e's sources, on main until
+    // 5e2e5fcb8 (#2024). Its successor adds the M7 window census, which runs
+    // only under `--m7-window-census-v3`; a title scan passes no option, so
+    // every check, count and printed field it makes is unchanged.
+    "7e30d39a5c069273d3f3fd5d5b24b88ad0882297adbf575dd651779cd059be3f",
 ];
-/// sha256 of `scan_title.c`, `m7_title_census.h`, `movie_source_io.h`, `title_constants.h`,
+/// One sha256 per generation, oldest first, of the scanner's whole input:
+/// `scan_title.c` and every local header it compiles in (`m7_title_census.h`,
+/// `coded_au.h`, `m7_limits.h`, `movie_source_io.h`, `title_constants.h`),
 /// `build.sh` (its flags) and `build-dependencies.sh` (the FFmpeg and libdovi
-/// it links statically) concatenated, as [`TITLE_SCANNER_PREDECESSORS`] was
-/// last reviewed against.
+/// it links statically), concatenated in that order. The last entry is the
+/// current tree, and [`TITLE_SCANNER_PREDECESSORS`] was last reviewed against
+/// it. Append an entry and advance [`TITLE_SCANNER_GENERATION`] together;
+/// never replace one.
 #[cfg(test)]
-pub(crate) const TITLE_SCANNER_SOURCES: &str =
-    "7fe0193a7129a7f21472fba31698e99d9d2384e5d9b93a6903ae761533bf8e26";
+pub(crate) const TITLE_SCANNER_SOURCE_HISTORY: &[&str] = &[
+    // Generation 1, bound by the scanner guard (#2002), hashed over the
+    // inputs that existed then (no M7 census headers).
+    "f0ac3422c74a4ef433719d88a046c36d8a71856890afb33085684a66cd2f34fa",
+    // Generation 2: #2024's M7 window census, with the two headers it
+    // includes, which the generation-1 pin did not cover.
+    "f366da244b42babce9a9b2d6e7027c0377abc7ef6a5763848c40494d8fb5e6b5",
+];
 
 #[cfg(test)]
 impl ToolSet {
@@ -841,6 +862,8 @@ mod title_scanner_identity_tests {
         sources.update(include_bytes!(
             "../../../tools/dv_processing/m7_title_census.h"
         ));
+        sources.update(include_bytes!("../../../tools/dv_processing/coded_au.h"));
+        sources.update(include_bytes!("../../../tools/dv_processing/m7_limits.h"));
         sources.update(include_bytes!(
             "../../../tools/dv_processing/movie_source_io.h"
         ));
@@ -852,11 +875,26 @@ mod title_scanner_identity_tests {
             "../../../tools/dv_processing/build-dependencies.sh"
         ));
         assert_eq!(
-            hex::encode(sources.finalize()),
-            TITLE_SCANNER_SOURCES,
-            "the title scanner changed: advance TITLE_SCANNER_GENERATION, review which \
-             TITLE_SCANNER_PREDECESSORS results still match, then re-pin"
+            Some(hex::encode(sources.finalize()).as_str()),
+            TITLE_SCANNER_SOURCE_HISTORY.last().copied(),
+            "the title scanner changed: append its sources to \
+             TITLE_SCANNER_SOURCE_HISTORY, advance TITLE_SCANNER_GENERATION, and review \
+             which TITLE_SCANNER_PREDECESSORS results still match"
         );
+        // A re-pin that replaced the last entry instead of appending would
+        // leave the generation behind: titles bound to the old digest at
+        // the same generation could then never be rebound.
+        assert_eq!(
+            i64::try_from(TITLE_SCANNER_SOURCE_HISTORY.len()).ok(),
+            Some(TITLE_SCANNER_GENERATION),
+            "one reviewed source hash per title scanner generation"
+        );
+        for (index, entry) in TITLE_SCANNER_SOURCE_HISTORY.iter().enumerate() {
+            assert!(
+                !TITLE_SCANNER_SOURCE_HISTORY[..index].contains(entry),
+                "{entry} is reviewed for two generations"
+            );
+        }
         for predecessor in TITLE_SCANNER_PREDECESSORS {
             assert!(
                 predecessor.len() == 64
