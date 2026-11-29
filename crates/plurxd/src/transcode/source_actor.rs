@@ -2186,6 +2186,9 @@ impl TranscodeManager {
         Box::pin(crate::hevc_census::ensure_source_census(
             self.store.as_ref(),
             file,
+            // Unchanged here: this full-film preparation has no foreground
+            // request of its own before its index scan.
+            crate::hevc_census::CensusRead::Background,
         ))
         .await
         .map_err(|_| SourceWorkerError::Unresolved)?;
