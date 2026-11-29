@@ -26,10 +26,14 @@
 //!   failure was the moment's after all.
 //! - **The moment.** A sample overran its bound, a start's run budget ran
 //!   out, or the held read failed: the run says nothing about the revision,
-//!   so nothing durable is written and no index attempt is charged. Index
-//!   work measures it again on its next turn. A start remembers it in this
-//!   process ([`TRANSIENT_AT_START`]), so later starts do not wait on it
-//!   again; the next process's first start, or index work, measures it.
+//!   so nothing durable is written and no recorded attempt is charged. Index
+//!   work measures it again on a later turn, at most
+//!   [`hevc_census::INDEX_ATTEMPTS`] times in this process
+//!   ([`TRANSIENT_AT_INDEX`]) before it takes the historical recipe. A start
+//!   remembers it in this process ([`TRANSIENT_AT_START`]), so later starts
+//!   do not wait on it again; the next process's first start measures it.
+//!   A held read refused at its ceiling or failed by the storage is the
+//!   revision's, not the moment's: the same reads fail the same way.
 //!
 //! No clock decides when a revision is tried again. A replaced file is a new
 //! revision and is measured afresh. Nothing is recorded for a run cancelled
@@ -66,16 +70,45 @@ const SAMPLE_MAX_BYTES: usize = 64 * 1024 * 1024;
 static IN_FLIGHT: LazyLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// A source revision as the census record fences it: file id, size, mtime.
+type RevisionKey = (i64, i64, i64);
+
 /// Source revisions (file id, size, mtime) whose start census in this process
 /// was stopped by the moment rather than answered by the bytes. A copy start
 /// does not wait on the census for them again; index work, which nobody
 /// waits on, still measures them, and the next process starts empty. A
 /// revision is never removed: a replaced file has a new key, and a recorded
 /// verdict answers before this set is consulted.
-static TRANSIENT_AT_START: LazyLock<Mutex<HashSet<(i64, i64, i64)>>> =
+static TRANSIENT_AT_START: LazyLock<Mutex<HashSet<RevisionKey>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-fn revision_key(file: &MediaFile) -> (i64, i64, i64) {
+/// Index runs at a source revision (file id, size, mtime) that the moment
+/// stopped in this process. Past [`hevc_census::INDEX_ATTEMPTS`] the index
+/// takes the historical recipe for the revision until the process restarts:
+/// no classification of a failure is perfect, and an input that stalls every
+/// run must not hold index work for ever. No clock is read.
+static TRANSIENT_AT_INDEX: LazyLock<Mutex<HashMap<RevisionKey, u32>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn transient_index_runs(file: &MediaFile) -> u32 {
+    TRANSIENT_AT_INDEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&revision_key(file))
+        .copied()
+        .unwrap_or(0)
+}
+
+fn note_transient_index_run(file: &MediaFile) -> u32 {
+    let mut runs = TRANSIENT_AT_INDEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let count = runs.entry(revision_key(file)).or_default();
+    *count = count.saturating_add(1);
+    *count
+}
+
+fn revision_key(file: &MediaFile) -> RevisionKey {
     (file.id, file.size, file.mtime)
 }
 
@@ -107,7 +140,8 @@ enum SampleFailure {
     /// bytes.
     Revision(String),
     /// The sample never ran to an answer: it could not start, overran its
-    /// bound, was aborted with its run, or read through a failed held read.
+    /// bound, was aborted with its run, or read through a held read that was
+    /// stopped (a revoked budget, a spent pause, a lost authority).
     Moment(String),
 }
 
@@ -315,7 +349,11 @@ pub(crate) async fn ensure_index_census(
         if !hevc_census::needs_conclusive_census(file, probe.as_deref()) {
             return Ok(IndexCensus::Ready);
         }
-        let previous = hevc_census::stored(file, probe.as_deref());
+        // The moment has stopped this revision's index runs as often as the
+        // bytes may: take the historical recipe for this process's life.
+        if transient_index_runs(file) >= hevc_census::INDEX_ATTEMPTS {
+            return Ok(IndexCensus::Ready);
+        }
         let started = Instant::now();
         let census = match measure_for_index(file).await {
             Ok(run) => run,
@@ -330,28 +368,50 @@ pub(crate) async fn ensure_index_census(
         let Some(run) = census else {
             return Ok(IndexCensus::Deferred);
         };
-        // Stopped by the moment: no attempt at this revision, and nothing
-        // about it to record. The index's next turn measures it again.
-        if !run.durable() {
-            tracing::info!(
-                file_id = file.id,
-                "HEVC index census stopped by the moment; measured again on the next index turn"
-            );
-            return Ok(IndexCensus::Failed);
-        }
-        let census = run.census.counted_for_index(previous.as_ref());
-        let recorded = record_census(store, file, probe, census, started).await?;
-        Ok(
-            if hevc_census::needs_conclusive_census(file, recorded.as_deref()) {
-                IndexCensus::Failed
-            } else {
-                IndexCensus::Ready
-            },
-        )
+        settle_index_run(store, file, probe, run, started).await
     }
     .await;
     forget_census_lock(file.id, &lock);
     answer
+}
+
+/// What a finished index run leaves behind, under the file's census lock.
+///
+/// A run the bytes answered (a verdict, or a failure they would repeat) is
+/// recorded and, if inconclusive, counted in the record. A run the moment
+/// stopped records nothing about the revision; it counts in this process
+/// instead ([`TRANSIENT_AT_INDEX`]), so a revision that every run stalls on
+/// does not hold the local pass's front or the heavy lane for ever.
+async fn settle_index_run(
+    store: &dyn Store,
+    file: &MediaFile,
+    probe: Option<String>,
+    run: Run,
+    started: Instant,
+) -> Result<IndexCensus, StoreError> {
+    if !run.durable() {
+        let runs = note_transient_index_run(file);
+        tracing::info!(
+            file_id = file.id,
+            runs,
+            "HEVC index census stopped by the moment; measured again on a later index turn"
+        );
+        return Ok(if runs >= hevc_census::INDEX_ATTEMPTS {
+            IndexCensus::Ready
+        } else {
+            IndexCensus::Failed
+        });
+    }
+    let previous = hevc_census::stored(file, probe.as_deref());
+    let census = run.census.counted_for_index(previous.as_ref());
+    let recorded = record_census(store, file, probe, census, started).await?;
+    Ok(
+        if hevc_census::needs_conclusive_census(file, recorded.as_deref()) {
+            IndexCensus::Failed
+        } else {
+            IndexCensus::Ready
+        },
+    )
 }
 
 /// Record the census for a Source (shared) copy start before it decides the
@@ -500,16 +560,22 @@ async fn measure_held(
         Ok(
             if bounded::check_cancellation().is_err() || !source.unchanged().await {
                 None
-            } else if input
-                .as_ref()
-                .is_some_and(|input| input.source_read_failed())
-            {
+            } else if let Some(input) = input.as_ref().filter(|input| input.source_read_failed()) {
                 // What the children saw came through a failed read; keep none
-                // of it. The run finished, stopped by the moment.
-                failures.push(SampleFailure::Moment(
-                    "the held source read failed".to_owned(),
-                ));
-                Some(conclude(file, &[], &failures, true))
+                // of it. A spent read ceiling or a storage error is what the
+                // same reads of this file do again; a revoked budget, a spent
+                // pause or a lost authority is the moment's.
+                failures.push(
+                    if input.source_read_ceiling_exhausted() || input.source_physical_read_failed()
+                    {
+                        SampleFailure::Revision(
+                            "the held source read failed at the file".to_owned(),
+                        )
+                    } else {
+                        SampleFailure::Moment("the held source read was stopped".to_owned())
+                    },
+                );
+                Some(conclude(file, &[], &failures, false))
             } else {
                 Some(conclude(file, &observations, &failures, timed_out))
             },
@@ -1355,22 +1421,79 @@ mod tests {
             "a start does not wait on a census the moment stopped in this process"
         );
 
-        // Index work measures it, uncharged, and its verdict answers starts.
+        // Index work measures it, and its verdict answers starts.
         assert!(matches!(
             index_census(&store, &file).await,
             IndexCensus::Ready
         ));
         let probe = store.get_file_probe_json(file.id).await.expect("probe");
         let census = hevc_census::stored(&file, probe.as_deref()).expect("record");
-        assert_eq!(
-            (census.verdict, census.index_attempts),
-            (Verdict::Varying, 0)
-        );
+        assert_eq!(census.verdict, Verdict::Varying);
         let probe = probe_json_for_copy(&store, &file).await.expect("probe");
         assert!(hevc_census::in_band_parameter_sets_vary(
             &file,
             probe.as_deref()
         ));
+    }
+
+    /// An index run the moment stopped writes nothing about the revision and
+    /// charges no recorded attempt, but counts in this process: after
+    /// `INDEX_ATTEMPTS` such runs the index takes the historical recipe
+    /// rather than stall on the revision every pass. A start in the process
+    /// still measures it. No clock is read.
+    #[tokio::test]
+    async fn index_runs_the_moment_stops_record_nothing_and_are_bounded_per_process() {
+        use hevc_census::Verdict;
+        use plurx_core::store::MediaStore;
+
+        let temp = crate::test_tempdir().expect("tempdir");
+        let (_, changing) = changing_pps_fixture(temp.path());
+        // A revision no other test shares: the counts are this process's.
+        let mtime = 1_700_000_457_i64;
+        std::fs::File::options()
+            .write(true)
+            .open(&changing)
+            .expect("fixture")
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime as u64))
+            .expect("unique mtime");
+        let size = std::fs::metadata(&changing)
+            .expect("fixture metadata")
+            .len() as i64;
+        let (store, file) = census_store(&changing, size, mtime).await;
+        let stalled = || Run {
+            census: Census::from_observations(&file, &[], false),
+            transient: true,
+        };
+
+        for run in 1..=hevc_census::INDEX_ATTEMPTS {
+            let probe = store.get_file_probe_json(file.id).await.expect("probe");
+            let answer = settle_index_run(&store, &file, probe, stalled(), Instant::now())
+                .await
+                .expect("settle");
+            assert_eq!(
+                matches!(answer, IndexCensus::Failed),
+                run < hevc_census::INDEX_ATTEMPTS,
+                "run {run}: {answer:?}"
+            );
+            let probe = store.get_file_probe_json(file.id).await.expect("probe");
+            assert!(
+                hevc_census::stored(&file, probe.as_deref()).is_none(),
+                "run {run}"
+            );
+        }
+        // Past the bound the index does not measure: the readable revision
+        // would record Varying if it did.
+        assert!(matches!(
+            index_census(&store, &file).await,
+            IndexCensus::Ready
+        ));
+        let probe = store.get_file_probe_json(file.id).await.expect("probe");
+        assert!(hevc_census::stored(&file, probe.as_deref()).is_none());
+
+        // A start is not held by the index's bound, and measures it.
+        let probe = probe_json_for_copy(&store, &file).await.expect("probe");
+        let census = hevc_census::stored(&file, probe.as_deref()).expect("record");
+        assert_eq!(census.verdict, Verdict::Varying);
     }
 
     /// Index work measures an inconclusive revision on each of its turns,

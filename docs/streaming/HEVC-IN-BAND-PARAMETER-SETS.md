@@ -86,10 +86,15 @@ failure is classed by what stopped it:
   holds across nodes and across the local and cluster paths; past it, index
   work takes the historical recipe its copies use.
 - **The moment.** A sample never ran to an answer (it could not start,
-  overran its bound, or read through a failed held read), or a start's run
+  overran its bound, or read through a held read that was stopped: a
+  revoked budget, a spent pause, a lost authority), or a start's run
   budget ran out. Nothing durable is written and no index attempt is
   charged: an outage must not spend the bound. Index work measures the
-  revision again on its next turn. A start remembers the revision in its
+  revision again on a later turn, at most `INDEX_ATTEMPTS` times per process
+  (`TRANSIENT_AT_INDEX`), then takes the historical recipe until a restart,
+  so an input that stalls every run cannot hold the local pass. A held read
+  refused at the input's sealed ceiling, or failed by the storage (EIO, a
+  short object), is the revision's: the same reads fail the same way. A start remembers the revision in its
   process (`TRANSIENT_AT_START`, keyed on file, size and mtime, with no
   expiry), so later starts there keep the stored decision instead of waiting
   on the census again; the next process's first start measures it. That is

@@ -34855,6 +34855,16 @@ async fn media_contract_runs_through_dyn_store() {
             )
             .await
             .expect("inconclusive over an unknown verdict"));
+        let no_verdict = r#"{"revision":1,"size":3,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, no_verdict)
+            .await
+            .expect("a record with no verdict"));
+        let after_none = r#"{"revision":1,"verdict":"inconclusive","size":3,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, after_none)
+            .await
+            .expect("inconclusive over a record with no verdict"));
         assert!(store
             .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
             .await
