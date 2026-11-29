@@ -26,238 +26,246 @@ function sharedCatalogueHref(value,kind="item"){
   const ref=sharedCatalogueLibraryReference(value);
   return `#/shared/${kind}/${ref.import_id}/${ref.server_id}/${ref.catalogue_epoch}/${ref.library_id}`+(kind==="item"?`/${sharedCatalogueId(value.item_id)}`:"");
 }
-/** @returns {{kind:"index"}|{kind:"library",q:string,reference:ReturnType<typeof sharedCatalogueLibraryReference>}|{kind:"item",q:string,reference:ReturnType<typeof sharedCatalogueReference>}} */
+/** @returns {{kind:"index"}|{kind:"library",q:string,sort:string,show:string,reference:ReturnType<typeof sharedCatalogueLibraryReference>}|{kind:"item",q:string,sort:string,show:string,reference:ReturnType<typeof sharedCatalogueReference>}} */
 function sharedCatalogueRoute(hash){
   const parts=hash.split("?");if(parts.length>2) throw new TypeError("Invalid shared route");
   const params=new URLSearchParams(parts[1]||"");
-  if(Array.from(params.keys()).some(key=>key!=="q")||params.getAll("q").length>1) throw new TypeError("Invalid shared query");
-  const q=params.get("q")||"";
+  if(Array.from(params.keys()).some(key=>!["q","sort","show"].includes(key))||["q","sort","show"].some(k=>params.getAll(k).length>1)) throw new TypeError("Invalid shared query");
+  const q=params.get("q")||"",sort=params.get("sort")||"title",show=params.get("show")||"all";
+  if(!["title","added","year","resolution"].includes(sort)||!["all","unwatched","inprogress","watched"].includes(show)) throw new TypeError("Invalid shared query");
   if(q.length>512||/[\u0000-\u001f\u007f]/.test(q)) throw new TypeError("Invalid shared query");
   hash=parts[0];
-  if(hash==="#/shared"){if(q) throw new TypeError("Invalid shared query");return {kind:"index"};}
+  const filtered=!!q||sort!=="title"||show!=="all";
+  if(hash==="#/shared"){if(filtered) throw new TypeError("Invalid shared query");return {kind:"index"};}
   const match=/^#\/shared\/(item|library)\/([^/]+)\/([^/]+)\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/.exec(hash);
   if(!match||match[1]==="item"&&!match[6]||match[1]==="library"&&match[6]) throw new TypeError("Invalid shared route");
-  if(match[1]==="item"&&q) throw new TypeError("Invalid shared query");
+  if(match[1]==="item"&&filtered) throw new TypeError("Invalid shared query");
   const library=sharedCatalogueLibraryReference({import_id:match[2],server_id:match[3],catalogue_epoch:match[4],library_id:match[5]});
-  if(match[1]==="item") return {kind:"item",q,reference:sharedCatalogueReference({...library,item_id:match[6]})};
-  return {kind:"library",q,reference:library};
+  if(match[1]==="item") return {kind:"item",q,sort,show,reference:sharedCatalogueReference({...library,item_id:match[6]})};
+  return {kind:"library",q,sort,show,reference:library};
 }
 function sharedCatalogueCurrent(capture){
   return capture.generation===PAGE_RENDER_GENERATION&&capture.auth===AUTH_GENERATION&&capture.token===TOKEN&&capture.origin===API&&capture.route===location.hash;
 }
 async function sharedCatalogueRead(path,capture){return SHARED_ARTWORK.metadata(path,capture);}
-function sharedCatalogueItemHtml(item,expected,capture=null,sourceName=""){
+// A shared title in the local card format (core/cards.js card()): the same
+// poster, resolution badge, watched mark and progress bar, plus one source
+// label. The link is the shared route; no Source number enters the router.
+function sharedCatalogueItemHtml(item,expected,capture=null,sourceName="",history=undefined){
   if(!item||item.source!=="shared") throw new TypeError("Invalid shared item");
   const ref=sharedCatalogueReference(item.reference);
   if(sharedCatalogueGroupKey(ref)!==sharedCatalogueGroupKey(expected)
     ||expected.library_id&&ref.library_id!==expected.library_id) throw new TypeError("Shared source changed");
   if(typeof item.title!=="string"||item.title.length>16384) throw new TypeError("Invalid shared item");
   const art=SHARED_ARTWORK.markup(item,expected,capture);
-  return `<a class="poster shared-poster" href="${esc(sharedCatalogueHref(ref))}" title="${esc(item.title)}"><div class="artbox"><div class="art">${art||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div></div><div class="meta"><strong class="t">${esc(item.title)}</strong><div class="s"><span class="stxt">${esc(item.kind||"")}${item.year?` · ${esc(String(item.year))}`:""}</span></div>${sourceName?`<div class="shared-card-source" title="${esc(sourceName)}">${esc(sourceName)}</div>`:""}</div></a>`;
+  const height=Number.isSafeInteger(item.resolution)&&item.resolution>0&&item.resolution<=65535?item.resolution:0;
+  const res=height?`<span class="resbadge resgrad ${resClass(height)}">${esc(resLabel(0,height))}</span>`:"";
+  const given=history===undefined?item.watch:history,watch=given&&typeof given==="object"?given:null,pct=watch?progressPct(watch):0;
+  const watched=watch?.watched===true?'<span class="badge">✓</span>':"",prog=!watched&&pct>0&&pct<100?`<div class="prog"><i style="width:${pct}%"></i></div>`:"";
+  const ep=item.kind==="episode"?`S${item.season_number||0}E${item.episode_number||0}`:"";
+  const sub=item.kind==="episode"?ep:item.year?String(item.year):item.kind==="show"?"Series":"";
+  const kind=["movie","show","season","episode"].includes(item.kind)?item.kind:"item";
+  return `<a class="poster k-${kind}${!watched&&!prog?" unw":""}" href="${esc(sharedCatalogueHref(ref))}" title="${esc(item.title)}"><div class="artbox"><div class="art">${art||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div>${watched}</div><div class="meta"><div class="t">${esc(item.title)}</div><div class="s"><span class="stxt">${esc(sub)}</span>${res}</div>${sourceName?`<div class="shared-card-source" title="${esc(sourceName)}">${esc(sourceName)}</div>`:""}</div>${prog}</a>`;
+}
+function sharedCatalogueSourcePill(name){return `<span class="pill acc sx-src">${esc(name)}</span>`;}
+function sharedCatalogueUnreachableHtml(name,admin,library=true){
+  return `<div class="empty" role="status"><strong>${esc(name)}${/s$/i.test(name)?"’":"’s"} Cinema isn’t reachable right now.</strong><br>${library?"This library comes back by itself when their Cinema reconnects.":"This comes back by itself when their Cinema reconnects."} <button class="ghost sm" onclick="render()">Try again</button>${admin?'<br><span class="hint">Admins can check the connection in <a href="#/settings/sharing">Settings → Sharing</a>.</span>':""}</div>`;
 }
 function sharedCatalogueError(error){return `<div class="empty" role="status">Shared source unavailable. ${esc(error.message||"Try again.")} <button class="ghost sm" onclick="render()">Retry</button></div>`;}
 function sharedCatalogueSourceName(group){return typeof group.source_name==="string"&&group.source_name.trim()?group.source_name:"Shared source";}
-function sharedCatalogueInitials(name){return name.trim().split(/\s+/).slice(0,2).map(part=>Array.from(part)[0]).join("").toLocaleUpperCase();}
-function sharedCatalogueSearchText(value){return String(value||"").normalize("NFKD").replace(/[\u0300-\u036f]/g,"").toLocaleLowerCase();}
-function sharedCatalogueHistoryMoreHtml(group){const name=sharedCatalogueSourceName(group);return `<button type="button" class="ghost shared-history-more" data-shared-history-more aria-label="More titles from ${esc(name)}"><span aria-hidden="true">＋</span><strong>More titles</strong><span class="shared-card-source">${esc(name)}</span></button>`;}
-function sharedCatalogueLibraryHtml(lib,group){
-  const name=typeof lib.name==="string"&&lib.name?lib.name:"Shared library",tv=lib.kind==="shows";
-  const icon=tv?'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="m9 2 3 3 3-3M8 22h8"/>':'<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 3v18M16 3v18M4 8h4m8 0h4M4 16h4m8 0h4"/>';
-  return `<a class="shared-library-link" href="${esc(sharedCatalogueHref({...group,library_id:lib.library_id},"library"))}" title="${esc(name)}"><span class="shared-library-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">${icon}</svg></span><span>${esc(name)}</span><span class="shared-library-arrow" aria-hidden="true">›</span></a>`;
-}
-function sharedCatalogueSourceHtml(group,index,admin){
-  const name=sharedCatalogueSourceName(group),count=group.assigned.size,tone=parseInt(group.import_id.slice(0,8),16)%6;
-  return `<article class="shared-source" id="shared-source-card-${index}" aria-labelledby="shared-source-title-${index}"><header class="shared-source-head"><span class="shared-source-mark shared-tone-${tone}" aria-hidden="true">${esc(sharedCatalogueInitials(name))}</span><div class="shared-source-identity"><h3 id="shared-source-title-${index}" title="${esc(name)}">${esc(name)}</h3><p>${count} ${count===1?"library":"libraries"} shared with you</p></div>${admin?`<button type="button" class="ghost sm shared-rename" data-shared-rename="${index}" aria-label="Rename ${esc(name)}">Rename</button>`:""}</header><div id="shared-source-${index}" class="shared-library-links"><p class="shared-source-loading">Loading libraries…</p></div><footer class="shared-source-foot"><span id="shared-source-status-${index}" class="shared-source-status" role="status">Checking share…</span><p id="shared-history-status-${index}" class="shared-history-status"></p></footer></article>`;
-}
-function sharedCatalogueHubHtml(entries,admin){
-  const libraries=entries.reduce((total,group)=>total+group.assigned.size,0);
-  if(!entries.length)return `<div class="shared-hub-empty"><span aria-hidden="true">◇</span><h2>Your next great library could be a shared one.</h2><p>${admin?"Import an invitation to bring someone’s library into your Cinema.":"Libraries shared with your household will appear here once you have access."}</p>${admin?'<a class="shared-import-link" href="#/settings/sharing">Import a share <span aria-hidden="true">↗</span></a>':""}</div>`;
-  return `<div class="shared-hub"><div class="shared-hub-summary"><span><strong>${entries.length}</strong> ${entries.length===1?"share":"shares"}</span><span><strong>${libraries}</strong> ${libraries===1?"library":"libraries"}</span></div><section id="shared-continue-section" class="shared-continue-section" hidden><div class="shared-section-heading"><div><p class="shared-eyebrow">PICK UP WHERE YOU LEFT OFF</p><h2>Continue Watching</h2></div></div><div class="railbox"><button class="railarrow l" aria-label="Scroll shared titles left" onclick="railScroll(this,-1)">‹</button><div class="rowscroll shared-continue-rail" data-shelf-key="Shared Continue Watching" data-shelf-kind="shared">${entries.map((group,index)=>`<div id="shared-continue-${index}" class="shared-continue-group"></div>`).join("")}</div><button class="railarrow r" aria-label="Scroll shared titles right" onclick="railScroll(this,1)">›</button></div></section><section class="shared-directory" aria-labelledby="shared-directory-title"><div class="shared-directory-toolbar"><div><p class="shared-eyebrow">FROM THE PEOPLE YOU KNOW</p><h2 id="shared-directory-title">Your shares</h2><p id="shared-source-count" class="shared-source-count" aria-live="polite">${entries.length} ${entries.length===1?"share":"shares"}</p></div><div class="shared-directory-tools"><label class="shared-source-search"><span>Find a share or library</span><input id="shared-source-search" type="search" placeholder="Search names or libraries…" maxlength="256" autocomplete="off"></label><label class="shared-source-availability"><span>Show</span><select id="shared-source-availability"><option value="all">All shares</option><option value="ready">Available</option><option value="unavailable">Needs attention</option></select></label></div></div><p id="shared-hub-feedback" class="shared-hub-feedback" role="status"></p><div class="shared-sources-grid${entries.length===1?" shared-sources-single":""}">${entries.map((group,index)=>sharedCatalogueSourceHtml(group,index,admin)).join("")}</div><div id="shared-no-matches" class="shared-no-matches" hidden><h3>No matching shares</h3><p>Try another name or choose All shares.</p></div></section></div>`;
-}
-function sharedCatalogueHubRefresh(entries,capture){
-  if(!sharedCatalogueCurrent(capture))return;
-  const query=sharedCatalogueSearchText((/** @type {HTMLInputElement|null} */(document.getElementById("shared-source-search")))?.value),availability=(/** @type {HTMLSelectElement|null} */(document.getElementById("shared-source-availability")))?.value||"all";
-  let visible=0,recent=0;
-  for(const [index,group]of entries.entries()){
-    const search=[sharedCatalogueSourceName(group),...(group.libraries||[]).map(lib=>lib.name)].join(" ");
-    const match=sharedCatalogueSearchText(search).includes(query)&&(availability==="all"||availability===group.hubState);
-    const card=document.getElementById(`shared-source-card-${index}`),continuing=document.getElementById(`shared-continue-${index}`);
-    if(card)card.hidden=!match;if(continuing)continuing.hidden=!match;
-    if(match){visible++;recent+=group.historyCount||0;}
-  }
-  const count=document.getElementById("shared-source-count"),empty=document.getElementById("shared-no-matches"),section=document.getElementById("shared-continue-section");
-  if(count)count.textContent=visible===entries.length?`${visible} ${visible===1?"share":"shares"}`:`${visible} of ${entries.length} shares`;
-  if(empty)empty.hidden=visible!==0;if(section)section.hidden=recent===0;
-  if(typeof wireRails==="function")wireRails();
-  const box=section?.querySelector(".railbox");if(box&&typeof railSync==="function")railSync(box);
-}
-function sharedCatalogueFileHtml(file,index,launch){
+function sharedCatalogueFileHtml(file,index,many,launch){
   const video=[file.video_codec&&codecLabel(file.video_codec),file.width&&file.height?`${file.width}×${file.height}`:"",file.hdr_format||hdrLabel(file.hdr),file.bit_depth?`${file.bit_depth}-bit`:"",fmtMbps(file.bitrate)].filter(Boolean).join(" · ");
   const facts=[file.container&&file.container.toUpperCase(),fmtSize(Number(file.size)),file.duration_ms?fmtDur(file.duration_ms):""].filter(Boolean).join(" · ");
   const audio=(file.audio_streams||[]).map(a=>`<span class="trk">${esc(audioFactLabel(a))}</span>`).join("");
   const subs=(file.subtitle_streams||[]).map(s=>`<span class="trk">${esc(subFactLabel(s))}</span>`).join("");
-  return `<section class="version shared-version"><div class="vh"><h3>Version ${index+1}</h3><button data-shared-play="${index}"${launch?"":" disabled"}>Play</button></div><div class="vbadges">${specBadges(file)}</div><dl class="specs"><dt>Video</dt><dd>${esc(video||"—")}</dd><dt>Audio</dt><dd><div class="trks">${audio||"None"}</div></dd><dt>Subtitles</dt><dd><div class="trks">${subs||"None"}</div></dd><dt>File</dt><dd>${esc(facts||"—")}</dd></dl></section>`;
+  const title=[file.height?resLabel(file.width,file.height):"",file.video_codec?codecLabel(file.video_codec):"",file.hdr_format||hdrLabel(file.hdr)].filter(Boolean).join(" · ")||`Version ${index+1}`;
+  return `<section class="version shared-version"><div class="vh"><h3 class="vt" style="margin:0">${esc(title)}</h3>${many?`<button class="ghost sm" data-shared-play="${index}"${launch?"":" disabled"}>Play this version</button>`:""}</div><dl class="specs"><dt>Video</dt><dd>${esc(video||"—")}</dd><dt>Audio</dt><dd><div class="trks">${audio||"None"}</div></dd><dt>Subtitles</dt><dd><div class="trks">${subs||"None"}</div></dd><dt>File</dt><dd>${esc(facts||"—")}</dd></dl></section>`;
 }
-function sharedCatalogueDetailHtml(detail,ref,capture){
-  const item=detail.item,launch=detail.delivery_status==="available",watched=!!detail.watch?.watched;
-  const presentation=item.presentation||{},runtime=presentation.runtime_ms||detail.files.find(f=>f.duration_ms)?.duration_ms;
+// The local item page: poster, facts, one large Play or Resume, then the
+// file details. Edit, artwork refresh and file management are not offered:
+// the title belongs to the other Cinema.
+function sharedCatalogueDetailHtml(detail,ref,capture,trail=null){
+  const item=detail.item,launch=detail.delivery_status==="available",watch=detail.watch||{};
+  const presentation=item.presentation||{},first=detail.files[0],runtime=presentation.runtime_ms||detail.files.find(f=>f.duration_ms)?.duration_ms;
+  const source=trail?.source||"";
   const chips=[item.year,item.kind==="episode"&&item.season_number!=null?`Season ${item.season_number}`:"",item.episode_number!=null?`Episode ${item.episode_number}`:"",runtime?fmtDur(runtime):"",...(item.genres||[])].filter(v=>v!==null&&v!==undefined&&v!=="");
   const ratings=ratingsHtml(presentation.ratings);
   const poster=SHARED_ARTWORK.markup(item,ref,capture),backdrop=SHARED_ARTWORK.markup(item,ref,capture,true);
+  const playable=(item.kind==="movie"||item.kind==="episode")&&first;
+  const position=Number.isSafeInteger(watch.position_ms)?watch.position_ms:0,duration=first?.duration_ms||runtime||0;
+  const resume=playable&&!watch.watched&&position>3000&&(!duration||position<duration-3000);
+  const left=resume&&duration?duration-position:duration,ends=left?endsAt(left):"";
   const watchable=item.kind==="movie"||item.kind==="episode";
-  return `<article class="shared-detail"><div class="shared-detail-hero">${backdrop?`<div class="shared-backdrop" aria-hidden="true">${backdrop}</div>`:""}<div class="shared-detail-heading"><div class="poster shared-detail-poster"><div class="art">${poster||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div></div><div class="shared-detail-copy"><p class="crumbs"><a href="${esc(sharedCatalogueHref(ref,"library"))}">Library</a></p><h2>${esc(item.title||"")}</h2><div class="chips">${chips.map(v=>`<span>${esc(String(v))}</span>`).join("")}</div>${presentation.air_date?`<p class="muted">Released ${esc(presentation.air_date)}</p>`:""}${ratings?`<div class="shared-ratings" aria-label="Ratings">${ratings}</div>`:""}${item.overview?`<p class="overview">${esc(item.overview)}</p>`:""}<div class="actions">${watchable?`<button class="ghost sm" data-shared-watched="${watched?0:1}">${watched?"Mark unwatched":"Mark watched"}</button>`:""}</div>${launch?"":'<p class="muted">Playback is not available for this shared item yet.</p>'}</div></div></div>${detail.files.length?`<section class="shared-versions"><h2 class="section">Playback versions</h2>${detail.files.map((file,index)=>{
+  const acts=playable||watchable?`<div class="actions">${playable?`<button class="btnplay" data-shared-play="0"${launch?"":" disabled"}>▶ ${resume?`Resume · ${esc(fmtDur(position))}`:"Play"}</button>`:""}${playable&&resume?`<button class="ghost" data-shared-play="0" data-shared-start="1"${launch?"":" disabled"}>Start over</button>`:""}${watchable?`<button class="ghost" data-shared-watched="${watch.watched?0:1}">${watch.watched?"Mark unwatched":"Mark watched"}</button>`:""}</div>${playable&&launch&&left?`<div class="playinfo">${resume?fmtDur(left)+" left":fmtDur(left)}${ends?" · ends ~"+ends:""}</div>`:""}`:"";
+  const note=!launch&&playable?'<div class="sx-note" role="status">Playback is not available for this shared item yet.</div>':"";
+  const crumbs=trail?pageHead(trail.crumbs):`<p class="crumbs"><a href="${esc(sharedCatalogueHref(ref,"library"))}">Library</a></p>`;
+  const badges=first?specBadges(first):"";
+  return `<div class="hero shared-detail">${backdrop?`<div class="shared-backdrop" aria-hidden="true">${backdrop}</div>`:""}<div class="dwrap"><div class="poster shared-detail-poster"><div class="art">${poster||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div></div><div class="dhead">${crumbs}<h1>${esc(item.title||"")}</h1><div class="chips">${chips.map(v=>`<span>${esc(String(v))}</span>`).join("")}${source?sharedCatalogueSourcePill("Shared by "+source):""}</div>${badges?`<div class="vbadges" style="margin-top:10px">${badges}</div>`:""}${presentation.air_date?`<p class="muted">Released ${esc(presentation.air_date)}</p>`:""}${ratings?`<div class="shared-ratings" aria-label="Ratings">${ratings}</div>`:""}${item.overview?`<p class="overview">${esc(item.overview)}</p>`:""}${acts}${note}<div id="shared-play-note"></div>${detail.files.map((file,index)=>{
     sharedCatalogueId(file.file_id);
     const fileRef=sharedCatalogueReference(file.reference?.item);
     if(JSON.stringify(fileRef)!==JSON.stringify(ref)||file.reference.file_id!==file.file_id) throw new Error("Shared file changed");
-    return sharedCatalogueFileHtml(file,index,launch);
-  }).join("")}</section>`:""}${["show","season"].includes(item.kind)?`<h2 class="section">${item.kind==="show"?"Seasons":"Episodes"}</h2>`:""}<div id="shared-children" class="grid shared-grid"></div></article>`;
+    return sharedCatalogueFileHtml(file,index,detail.files.length>1,launch);
+  }).join("")}</div></div></div>${["show","season"].includes(item.kind)?`<h2 class="section">${item.kind==="show"?"Seasons":"Episodes"}</h2>`:""}<div id="shared-children" class="grid shared-grid"></div>`;
+}
+const SHARED_SORTS=Object.freeze([["title","Title (A–Z)"],["added","Recently added"],["year","Year"],["resolution","Resolution"]]);
+const SHARED_SHOWS=Object.freeze([["all","Everything"],["unwatched","Unwatched"],["inprogress","In progress"],["watched","Watched"]]);
+function sharedCatalogueLibbarHtml(parsed,sorts,watchable=true){
+  const sortSelect=sorts.length>1?`<span class="lbl">Sort</span><select id="shared-sort" aria-label="Sort">${SHARED_SORTS.filter(([v])=>sorts.includes(v)).map(([v,l])=>`<option value="${v}"${parsed.sort===v?" selected":""}>${l}</option>`).join("")}</select>`:"";
+  return `<div class="libbar"><form class="row" id="shared-search" role="search">${sortSelect}${watchable?`<span class="lbl"${sortSelect?' style="margin-left:8px"':""}>Show</span><select id="shared-show" aria-label="Watch status">${SHARED_SHOWS.map(([v,l])=>`<option value="${v}"${parsed.show===v?" selected":""}>${l}</option>`).join("")}</select>`:""}<input class="sx-libsearch" id="shared-query" name="q" type="search" maxlength="512" placeholder="Search this library…" aria-label="Search this library" value="${esc(parsed.q)}"></form><span class="muted" id="libcount" style="font-size:13px"></span></div>`;
 }
 async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
   const capture={generation,auth:AUTH_GENERATION,token:TOKEN,origin:API,route:location.hash};
   const parsed=sharedCatalogueRoute(capture.route);
   const admin=typeof ME!=="undefined"&&!!ME?.is_admin;
-  const heading=parsed.kind==="index"?`<header class="shared-page-head"><div><p class="shared-eyebrow">SHARED WITH YOU</p><h1>Shared libraries</h1><p class="shared-page-intro">Explore the libraries people have shared with your Cinema.</p></div>${admin?'<a class="shared-import-link" href="#/settings/sharing">Import a share <span aria-hidden="true">↗</span></a>':""}</header>`:'<header class="shared-page-head shared-page-head-compact"><div><a class="shared-back-link" href="#/shared">‹ All shared sources</a><h1>Shared libraries</h1></div></header>';
-  layoutChrome("shared",`${heading}<div id="shared-catalogue"><div class="empty">Loading…</div></div>`);
+  layoutChrome("shared",`<div id="shared-catalogue"><div class="empty">Loading…</div></div>`);
   setPagePhase(capture.route,generation,"shell");
   const paint=html=>{if(!sharedCatalogueCurrent(capture)) return false;const el=document.getElementById("shared-catalogue");if(!el) return false;el.innerHTML=html;SHARED_ARTWORK.hydrate(el);setPagePhase(capture.route,generation,"content");return true;};
   try{
-    if(parsed.kind==="index"){
-      const results=await Promise.allSettled([sharedCatalogueRead("/shared/libraries",capture),sharedCatalogueRead("/shared/continue-watching?limit=200",capture)]);
-      if(results[0].status!=="fulfilled") throw results[0].reason;
-      const assigned=results[0].value,history=new Map();
-      if(results[1].status==="fulfilled"){try{const groups=results[1].value.groups;
-        if(!Array.isArray(groups)||groups.length>32) throw new Error("Shared history unavailable");
-        for(const group of groups){const key=sharedCatalogueGroupKey(group);if(history.has(key)) throw new Error("Shared history changed");history.set(key,group);}
-      }catch(error){history.clear();}}
-      if(!Array.isArray(assigned.libraries)||assigned.libraries.length>2048) throw new Error("Shared assignments unavailable");
-      const groups=new Map();
-      for(const row of assigned.libraries){const key=sharedCatalogueGroupKey(row);sharedCatalogueId(row.library_id);
-        if(!groups.has(key)) groups.set(key,{...row,assigned:new Set()});groups.get(key).assigned.add(row.library_id);if(groups.get(key).assigned.size>64) throw new Error("Shared assignments unavailable");}
-      if(groups.size>32) throw new Error("Shared assignments unavailable");
-      const entries=Array.from(groups.values()).sort((a,b)=>sharedCatalogueSourceName(a).localeCompare(sharedCatalogueSourceName(b),undefined,{numeric:true,sensitivity:"base"})||a.import_id.localeCompare(b.import_id));
-      for(const group of entries){group.hubState="checking";group.libraries=[];group.historyCount=0;}
-      if(!paint(sharedCatalogueHubHtml(entries,admin)))return;
-      const refresh=()=>sharedCatalogueHubRefresh(entries,capture),search=document.getElementById("shared-source-search"),filter=document.getElementById("shared-source-availability");
-      if(search)search.oninput=refresh;if(filter)filter.onchange=refresh;
-      if(admin)for(const button of document.getElementById("shared-catalogue")?.querySelectorAll("button[data-shared-rename]")||[]){
-        if(!(button instanceof HTMLButtonElement))continue;
-        button.onclick=async()=>{
-          if(!sharedCatalogueCurrent(capture))return;
-          const index=Number(button.dataset.sharedRename),group=entries[index];if(!group)return;
-          try{
-            const name=await sharingRenameImport(group.import_id,group.source_name);
-            if(typeof name!=="string"||!sharedCatalogueCurrent(capture))return;
-            group.source_name=name;
-            const title=document.getElementById(`shared-source-title-${index}`),card=document.getElementById(`shared-source-card-${index}`),recent=document.getElementById(`shared-continue-${index}`);
-            if(title){title.textContent=name;title.setAttribute("title",name);}
-            const mark=card?.querySelector(".shared-source-mark");if(mark)mark.textContent=sharedCatalogueInitials(name);
-            button.setAttribute("aria-label",`Rename ${name}`);
-            for(const label of recent?.querySelectorAll(".shared-card-source")||[]){label.textContent=name;label.setAttribute("title",name);}
-            recent?.querySelector("[data-shared-history-more]")?.setAttribute("aria-label",`More titles from ${name}`);
-            const feedback=document.getElementById("shared-hub-feedback");if(feedback)feedback.textContent=`Share renamed to ${name}.`;
-            refresh();if(card?.hidden)search?.focus();
-          }catch(error){if(sharedCatalogueCurrent(capture)){const feedback=document.getElementById("shared-hub-feedback");if(feedback)feedback.textContent=error.message||"Could not rename this share.";}}
-        };
+    const assigned=await sharedCatalogueRead("/shared/libraries",capture);
+    if(!Array.isArray(assigned.libraries)||assigned.libraries.length>2048) throw new Error("Shared assignments unavailable");
+    const groups=new Map();
+    for(const row of assigned.libraries){const key=sharedCatalogueGroupKey(row);sharedCatalogueId(row.library_id);
+      if(!groups.has(key)) groups.set(key,{...row,assigned:new Set()});groups.get(key).assigned.add(row.library_id);if(groups.get(key).assigned.size>64) throw new Error("Shared assignments unavailable");}
+    if(groups.size>32) throw new Error("Shared assignments unavailable");
+    if(parsed.kind==="index") await sharedCatalogueIndex(groups,capture,paint,admin);
+    else{
+      const ref=parsed.reference,group=groups.get(sharedCatalogueGroupKey(ref));
+      if(!group||!group.assigned.has(ref.library_id)) throw new Error("This shared library is not assigned to you.");
+      const source=sharedCatalogueSourceName(group),base=`/shared/imports/${ref.import_id}`;
+      // Watch history is kept per episode, so Show applies to movie libraries.
+      let libraryName="Shared library",watchable=true;
+      try{const reply=await sharedCatalogueRead(`${base}/libraries`,capture);if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(ref)||!Array.isArray(reply.libraries)||reply.libraries.length>64)throw new Error("Shared source changed");const lib=reply.libraries.find(l=>l.library_id===ref.library_id);if(typeof lib?.name==="string"&&lib.name)libraryName=lib.name;watchable=lib?.kind!=="shows";}
+      catch(error){
+        // The other Cinema is away: keep the page in place with the standard empty box.
+        paint(pageHead([{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{label:"Library"}],"")+`<h2 class="phtitle">${esc(source)}${sharedCatalogueSourcePill(source)}</h2>`+sharedCatalogueUnreachableHtml(source,admin));
+        if(sharedCatalogueCurrent(capture)) setPagePhase(capture.route,generation,"settled");return;
       }
-      refresh();
-      // Each Source paints independently; one unreachable home cannot delay another.
-      let nextGroup=0;
-      const loadGroup=async(group,index)=>{
-        let html;
-        try{const reply=await sharedCatalogueRead(`/shared/imports/${group.import_id}/libraries`,capture);
-          if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(group)||!Array.isArray(reply.libraries)||reply.libraries.length>64) throw new Error("Shared source changed");
-          group.libraries=reply.libraries.filter(lib=>group.assigned.has(sharedCatalogueId(lib.library_id)));
-          html=group.libraries.map(lib=>sharedCatalogueLibraryHtml(lib,group)).join("")||'<p class="shared-source-loading">No libraries are currently available.</p>';
-          group.hubState="ready";
-        }catch(error){html=sharedCatalogueError(error);group.hubState="unavailable";}
-        if(!sharedCatalogueCurrent(capture))return;
-        const el=document.getElementById(`shared-source-${index}`),status=document.getElementById(`shared-source-status-${index}`);
-        if(el)el.innerHTML=html;
-        if(status){status.textContent=group.hubState==="ready"?"Available":"Needs attention";status.dataset.state=group.hubState;}
-        refresh();
-        if(history.has(sharedCatalogueGroupKey(group))){
-          let recent,remaining=[];
-          try{const reply=await sharedCatalogueRead(`/shared/imports/${group.import_id}/continue-watching?limit=200`,capture);
-            if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(group)||!Array.isArray(reply.items)||reply.items.length>200) throw new Error("Shared history changed");
-            if(!["online","unavailable","busy"].includes(reply.availability)||reply.availability!=="online"&&reply.items.length) throw new Error("Shared history unavailable");
-            for(const entry of reply.items){const item=entry.item,r=sharedCatalogueReference(item?.reference);if(item.source!=="shared"||typeof item.title!=="string"||item.title.length>16384||sharedCatalogueGroupKey(r)!==sharedCatalogueGroupKey(group)||!group.assigned.has(r.library_id))throw new Error("Shared history assignment changed");}
-            // The hub is a bounded overview. Give every share room without
-            // mounting thousands of posters when many people have history.
-            const shown=reply.items.slice(0,Math.max(1,Math.floor(40/Math.max(1,history.size))));
-            remaining=reply.items.slice(shown.length);
-            recent=reply.availability==="online"?shown.map(entry=>sharedCatalogueItemHtml(entry.item,{import_id:group.import_id,server_id:group.server_id,catalogue_epoch:group.catalogue_epoch},capture,sharedCatalogueSourceName(group))).join(""):"";
-            if(remaining.length)recent+=sharedCatalogueHistoryMoreHtml(group);
-            group.historyCount=shown.length;
-            if(reply.availability!=="online"){const note=document.getElementById(`shared-history-status-${index}`);if(note)note.textContent="Continue Watching unavailable.";}
-          }catch(error){recent="";group.historyCount=0;if(sharedCatalogueCurrent(capture)){const note=document.getElementById(`shared-history-status-${index}`);if(note)note.textContent="Continue Watching unavailable.";}}
-          if(sharedCatalogueCurrent(capture)){const el=document.getElementById(`shared-continue-${index}`);if(el){
-            el.innerHTML=recent;SHARED_ARTWORK.hydrate(el);
-            const wireMore=()=>{const button=el.querySelector("[data-shared-history-more]");if(!(button instanceof HTMLButtonElement))return;
-              button.onclick=()=>{if(!sharedCatalogueCurrent(capture))return;const batch=remaining.splice(0,10);button.remove();
-                el.insertAdjacentHTML("beforeend",batch.map(entry=>sharedCatalogueItemHtml(entry.item,{import_id:group.import_id,server_id:group.server_id,catalogue_epoch:group.catalogue_epoch},capture,sharedCatalogueSourceName(group))).join("")+(remaining.length?sharedCatalogueHistoryMoreHtml(group):""));
-                group.historyCount+=batch.length;SHARED_ARTWORK.hydrate(el);wireMore();refresh();
-              };};
-            wireMore();
-          }refresh();}
-        }
-      };
-      await Promise.allSettled(Array.from({length:Math.min(4,entries.length)},async()=>{
-        while(nextGroup<entries.length&&sharedCatalogueCurrent(capture)){const index=nextGroup++;await loadGroup(entries[index],index);}
-      }));
-    }else{
-      const base=`/shared/imports/${parsed.reference.import_id}`;
-      if(parsed.kind==="item"){
-        const ref=parsed.reference;
-        const detail=await sharedCatalogueRead(`${base}/items/${ref.item_id}`,capture);
-        const item=detail.item,current=sharedCatalogueReference(item?.reference);
-        if(sharedCatalogueGroupKey(current)!==sharedCatalogueGroupKey(ref)||current.library_id!==ref.library_id||current.item_id!==ref.item_id) throw new Error("Shared source changed");
-        if(!Array.isArray(detail.files)||detail.files.length>64) throw new Error("Shared details unavailable");
-        const launch=detail.delivery_status==="available";
-        paint(sharedCatalogueDetailHtml(detail,ref,capture));
-        const mount=document.getElementById("shared-catalogue");
-        const watchButton=mount?.querySelector("button[data-shared-watched]");
-        if(watchButton instanceof HTMLButtonElement)watchButton.onclick=async()=>{
-          if(!sharedCatalogueCurrent(capture))return;watchButton.disabled=true;
-          try{await sharedCatalogueSetWatched(ref,watchButton.dataset.sharedWatched==="1");if(sharedCatalogueCurrent(capture))void render();}
-          catch(error){if(sharedCatalogueCurrent(capture)){watchButton.disabled=false;watchButton.title=error.message||"Shared watch state unavailable";}}
-        };
-        if(mount)for(const button of mount.querySelectorAll("button[data-shared-play]")){
-          if(!(button instanceof HTMLButtonElement))continue;
-          const index=Number(button.dataset.sharedPlay),file=detail.files[index];
-          if(!file||!Number.isInteger(index)||index<0||index>=detail.files.length)continue;
-          button.onclick=async()=>{if(!launch||!sharedCatalogueCurrent(capture))return;button.disabled=true;
-            try{await sharedCataloguePlay(ref,file.file_id,capture);}catch(error){if(sharedCatalogueCurrent(capture))button.title=error.message||"Shared playback unavailable";}
-            finally{if(sharedCatalogueCurrent(capture))button.disabled=!launch;}
-          };
-        }
-        // Children are other items of the same library: bind the page to the
-        // library reference, not to this parent's item identity.
-        if(["show","season"].includes(item.kind))
-          await sharedCatalogueLoadPage(`${base}/items/${ref.item_id}/children`,sharedCatalogueLibraryReference(ref),capture,"shared-children");
-      }else{
-        const ref=parsed.reference;
-        paint(`<form id="shared-search" role="search"><label for="shared-query">Search this library</label><div class="shared-search-controls"><input id="shared-query" name="q" type="search" maxlength="512" value="${esc(parsed.q)}"><button class="ghost" type="submit">Search</button></div></form><div id="shared-items" class="grid shared-grid"></div>`);
-        const form=/** @type {HTMLFormElement|null} */(document.getElementById("shared-search"));
-        if(form) form.onsubmit=event=>{event.preventDefault();if(!sharedCatalogueCurrent(capture)) return;
-          const value=String(new FormData(form).get("q")||"");
-          const href=sharedCatalogueHref(ref,"library")+(value?`?q=${encodeURIComponent(value)}`:"");
-          if(location.hash===href) void render();else location.hash=href;
-        };
-        await sharedCatalogueLoadPage(`${base}/libraries/${ref.library_id}/items`,ref,capture,"shared-items",parsed.q);
+      const libHref=sharedCatalogueHref(ref,"library"),crumbs=[{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{href:libHref,label:libraryName}];
+      if(parsed.kind==="item") await sharedCatalogueItemPage(parsed,ref,base,capture,paint,{source,crumbs,admin});
+      else{
+        const head=pageHead([...crumbs.slice(0,2),{href:"",label:libraryName}],"")+`<h2 class="phtitle">${esc(libraryName)}${sharedCatalogueSourcePill(source)}</h2>`;
+        paint(`${head}<div id="shared-libbar">${sharedCatalogueLibbarHtml(parsed,["title"],watchable)}</div><div id="libbody"><div id="shared-items" class="grid shared-grid"></div></div>`);
+        sharedCatalogueWireLibbar(parsed,ref,capture);
+        await sharedCatalogueLoadPage(`${base}/libraries/${ref.library_id}/items`,ref,capture,"shared-items",{q:parsed.q,sort:parsed.sort,show:watchable?parsed.show:"all"},page=>{
+          if(Array.isArray(page.sorts)&&page.sorts.length>1){const bar=document.getElementById("shared-libbar");if(bar&&!document.getElementById("shared-sort")){bar.innerHTML=sharedCatalogueLibbarHtml(parsed,page.sorts.filter(s=>SHARED_SORTS.some(([v])=>v===s)),watchable);sharedCatalogueWireLibbar(parsed,ref,capture);}}
+          const count=document.getElementById("libcount");if(count&&Number.isSafeInteger(page.total))count.textContent=`${page.total.toLocaleString()} ${page.total===1?"item":"items"}`;
+        },()=>paint(`${head}${sharedCatalogueUnreachableHtml(source,admin)}`));
       }
     }
   }catch(error){paint(sharedCatalogueError(error));}
   if(sharedCatalogueCurrent(capture)) setPagePhase(capture.route,generation,"settled");
 }
-async function sharedCatalogueLoadPage(path,ref,capture,mount,q=""){
-  let cursor=null,loading=false,seen=new Set(),seenItems=new Set();
+function sharedCatalogueWireLibbar(parsed,ref,capture){
+  const form=/** @type {HTMLFormElement|null} */(document.getElementById("shared-search"));if(!form)return;
+  const go=()=>{if(!sharedCatalogueCurrent(capture))return;
+    const q=String((/** @type {HTMLInputElement|null} */(document.getElementById("shared-query")))?.value||""),sort=(/** @type {HTMLSelectElement|null} */(document.getElementById("shared-sort")))?.value||parsed.sort,show=(/** @type {HTMLSelectElement|null} */(document.getElementById("shared-show")))?.value||parsed.show;
+    const params=new URLSearchParams();if(q)params.set("q",q);if(sort!=="title")params.set("sort",sort);if(show!=="all")params.set("show",show);
+    const href=sharedCatalogueHref(ref,"library")+(params.toString()?"?"+params.toString():"");
+    if(location.hash===href) void render();else location.hash=href;};
+  form.onsubmit=event=>{event.preventDefault();go();};
+  for(const id of ["shared-sort","shared-show"]){const el=document.getElementById(id);if(el)el.onchange=go;}
+}
+// Shared libraries in Home's format: one section per library with its first
+// row of titles, a source label and "view all". An unreachable Cinema keeps
+// its sections with the standard empty box, so nothing silently disappears.
+async function sharedCatalogueIndex(groups,capture,paint,admin){
+  const entries=Array.from(groups.values()).sort((a,b)=>sharedCatalogueSourceName(a).localeCompare(sharedCatalogueSourceName(b),undefined,{numeric:true,sensitivity:"base"})||a.import_id.localeCompare(b.import_id));
+  const head='<div class="pagehead"><h2 class="phtitle" style="margin-top:0">Shared libraries</h2></div>';
+  if(!entries.length){paint(head+`<div class="empty" role="status">Nothing is shared with you yet.${admin?' To add a library someone shared with you, open <a href="#/settings/sharing">Settings → Sharing</a> and choose Accept invitation.':" Libraries shared with your household appear here once you have access."}</div>`);return;}
+  if(!paint(head+`<section id="shared-continue-section" hidden><h2 class="section">Continue watching</h2><div class="railbox"><button class="railarrow l" aria-label="Scroll shared titles left" onclick="railScroll(this,-1)">‹</button><div class="rowscroll" id="shared-continue" data-shelf-key="Shared Continue Watching" data-shelf-kind="shared"></div><button class="railarrow r" aria-label="Scroll shared titles right" onclick="railScroll(this,1)">›</button></div></section>${entries.map((group,index)=>`<div id="shared-source-${index}"><h2 class="section">${esc(sharedCatalogueSourceName(group))}${sharedCatalogueSourcePill(sharedCatalogueSourceName(group))}</h2><div class="empty">Loading…</div></div>`).join("")}`))return;
+  // Continue watching across every share, in the local rail format; read
+  // after the sections so it never competes with them for a Source.
+  const rail=async()=>{
+    try{
+      const reply=await sharedCatalogueRead("/shared/continue-watching?limit=200",capture);
+      if(!Array.isArray(reply.groups)||reply.groups.length>32) throw new Error("Shared history unavailable");
+      const cards=[];
+      for(const g of reply.groups){const group=groups.get(sharedCatalogueGroupKey(g));if(!group)continue;
+        try{const r=await sharedCatalogueRead(`/shared/imports/${group.import_id}/continue-watching?limit=200`,capture);
+          if(sharedCatalogueGroupKey(r)!==sharedCatalogueGroupKey(group)||!Array.isArray(r.items)||r.items.length>200||r.availability!=="online")continue;
+          // One foreign or unassigned title rejects that Source's whole history.
+          const expected={import_id:group.import_id,server_id:group.server_id,catalogue_epoch:group.catalogue_epoch};
+          // The item object itself is passed on: artwork is authorized for the exact metadata object.
+          if(r.items.some(entry=>entry?.item?.source!=="shared"||sharedCatalogueGroupKey(sharedCatalogueReference(entry.item.reference))!==sharedCatalogueGroupKey(expected)||!group.assigned.has(entry.item.reference.library_id)))continue;
+          for(const entry of r.items.slice(0,20))cards.push(sharedCatalogueItemHtml(entry.item,expected,capture,sharedCatalogueSourceName(group),entry.watch??entry.item.watch));
+        }catch(_){/* That Cinema's history waits until it is reachable. */}
+        if(!sharedCatalogueCurrent(capture))return;
+      }
+      const rail=document.getElementById("shared-continue"),section=document.getElementById("shared-continue-section");
+      if(rail&&section&&cards.length){rail.innerHTML=cards.slice(0,40).join("");section.hidden=false;SHARED_ARTWORK.hydrate(rail);if(typeof wireRails==="function")wireRails();}
+    }catch(_){/* Continue watching is optional on this page. */}
+  };
+  let next=0;
+  const sectionsDone=Promise.allSettled(Array.from({length:Math.min(4,entries.length)},async()=>{
+    while(next<entries.length&&sharedCatalogueCurrent(capture)){
+      const index=next++,group=entries[index],name=sharedCatalogueSourceName(group);
+      let html;
+      try{
+        const reply=await sharedCatalogueRead(`/shared/imports/${group.import_id}/libraries`,capture);
+        if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(group)||!Array.isArray(reply.libraries)||reply.libraries.length>64) throw new Error("Shared source changed");
+        const libraries=reply.libraries.filter(lib=>group.assigned.has(sharedCatalogueId(lib.library_id)));
+        // The receiver admits one catalogue read per import at a time.
+        const sections=[];
+        for(const lib of libraries)sections.push(await (async()=>{
+          const ref={import_id:group.import_id,server_id:group.server_id,catalogue_epoch:group.catalogue_epoch,library_id:lib.library_id};
+          let page;try{page=await sharedCatalogueRead(`/shared/imports/${group.import_id}/libraries/${lib.library_id}/items?limit=12`,capture);}catch(_){page=null;}
+          const libName=typeof lib.name==="string"&&lib.name?lib.name:"Shared library",href=sharedCatalogueHref(ref,"library");
+          const total=Number.isSafeInteger(page?.total)?page.total.toLocaleString():"";
+          const cards=Array.isArray(page?.items)?page.items.slice(0,12).map(item=>sharedCatalogueItemHtml(item,ref,capture)).join(""):"";
+          return `<h2 class="section"><a href="${esc(href)}">${esc(libName)}</a>${sharedCatalogueSourcePill(name)} <a class="muted" style="font-size:12px" href="${esc(href)}">· view all${total?` (${total})`:""}</a></h2>${page?`<div class="grid">${cards||'<div class="empty">No items.</div>'}</div>`:sharedCatalogueUnreachableHtml(name,admin)}`;
+        })());
+        html=sections.join("")||`<h2 class="section">${esc(name)}${sharedCatalogueSourcePill(name)}</h2><div class="empty">No libraries are currently available.</div>`;
+      }catch(_){html=`<h2 class="section">${esc(name)}${sharedCatalogueSourcePill(name)}</h2>${sharedCatalogueUnreachableHtml(name,admin)}`;}
+      if(!sharedCatalogueCurrent(capture))return;
+      const el=document.getElementById(`shared-source-${index}`);if(el){el.innerHTML=html;SHARED_ARTWORK.hydrate(el);}
+    }
+  }));
+  await sectionsDone;
+  if(sharedCatalogueCurrent(capture))await rail();
+}
+async function sharedCatalogueItemPage(parsed,ref,base,capture,paint,trail){
+  let detail;
+  try{detail=await sharedCatalogueRead(`${base}/items/${ref.item_id}`,capture);}
+  catch(error){paint(pageHead(trail.crumbs.concat([{label:"Title"}]),"")+(error?.status===404?'<div class="empty" role="status">This title is no longer shared with you.</div>':sharedCatalogueUnreachableHtml(trail.source,trail.admin,false)));return;}
+  const item=detail.item,current=sharedCatalogueReference(item?.reference);
+  if(sharedCatalogueGroupKey(current)!==sharedCatalogueGroupKey(ref)||current.library_id!==ref.library_id||current.item_id!==ref.item_id) throw new Error("Shared source changed");
+  if(!Array.isArray(detail.files)||detail.files.length>64) throw new Error("Shared details unavailable");
+  const launch=detail.delivery_status==="available";
+  paint(sharedCatalogueDetailHtml(detail,ref,capture,{source:trail.source,crumbs:trail.crumbs.concat([{label:item.title||"Title"}])}));
+  const mount=document.getElementById("shared-catalogue");
+  const watchButton=mount?.querySelector("button[data-shared-watched]");
+  if(watchButton instanceof HTMLButtonElement)watchButton.onclick=async()=>{
+    if(!sharedCatalogueCurrent(capture))return;watchButton.disabled=true;
+    try{await sharedCatalogueSetWatched(ref,watchButton.dataset.sharedWatched==="1");if(sharedCatalogueCurrent(capture))void render();}
+    catch(error){if(sharedCatalogueCurrent(capture)){watchButton.disabled=false;watchButton.title=error.message||"Shared watch state unavailable";}}
+  };
+  if(mount)for(const button of mount.querySelectorAll("button[data-shared-play]")){
+    if(!(button instanceof HTMLButtonElement))continue;
+    const index=Number(button.dataset.sharedPlay),file=detail.files[index],fromStart=button.dataset.sharedStart==="1";
+    if(!file||!Number.isInteger(index)||index<0||index>=detail.files.length)continue;
+    button.onclick=async()=>{if(!launch||!sharedCatalogueCurrent(capture))return;button.disabled=true;
+      const note=document.getElementById("shared-play-note");if(note)note.innerHTML="";
+      try{await sharedCataloguePlay(ref,file.file_id,capture,fromStart);}
+      catch(error){if(sharedCatalogueCurrent(capture)&&note)note.innerHTML=`<div class="sx-note bad" role="status"><strong>${esc(trail.source)}${/s$/i.test(trail.source)?"’":"’s"} Cinema isn’t reachable right now.</strong> This can’t play until it reconnects. <button class="ghost sm" onclick="render()">Try again</button><span class="hint">${esc(error.message||"")}</span></div>`;}
+      finally{if(sharedCatalogueCurrent(capture))button.disabled=!launch;}
+    };
+  }
+  // Children are other items of the same library: bind the page to the
+  // library reference, not to this parent's item identity.
+  if(["show","season"].includes(item.kind))
+    await sharedCatalogueLoadPage(`${base}/items/${ref.item_id}/children`,sharedCatalogueLibraryReference(ref),capture,"shared-children");
+}
+async function sharedCatalogueLoadPage(path,ref,capture,mount,params={},onPage=null,onUnreachable=null){
+  let cursor=null,loading=false,seen=new Set(),seenItems=new Set(),knownTotal=false;
+  const query=new Map();for(const [k,v] of Object.entries(params))if(v&&!(k==="sort"&&v==="title")&&!(k==="show"&&v==="all"))query.set(k,String(v));
+  const queryText=Array.from(query,([k,v])=>`${k}=${encodeURIComponent(v)}`).join("&");
   const load=async()=>{
     if(loading||!sharedCatalogueCurrent(capture)) return;loading=true;
     const el=document.getElementById(mount);if(!el){loading=false;return;}
     let reopen=false;
     const prior=/** @type {HTMLButtonElement|null} */(el.querySelector("button[data-shared-more]"));if(prior) prior.disabled=true;
     try{
-      const page=await sharedCatalogueRead(path+"?limit=100"+(q?`&q=${encodeURIComponent(q)}`:"")+(cursor?`&cursor=${encodeURIComponent(cursor)}`:""),capture);
+      const page=await sharedCatalogueRead(path+"?limit=100"+(queryText?"&"+queryText:"")+(cursor?`&cursor=${encodeURIComponent(cursor)}`:""),capture);
       if(!Array.isArray(page.items)||page.items.length>100) throw new Error("Shared page unavailable");
       const next=page.next_cursor;
       if(next!==null&&next!==undefined&&(typeof next!=="string"||next.length>4096||!next||seen.has(next))) throw new Error("Shared cursor unavailable");
@@ -267,14 +275,17 @@ async function sharedCatalogueLoadPage(path,ref,capture,mount,q=""){
       }
       const html=accepted.map(row=>row[1]).join("");
       if(!sharedCatalogueCurrent(capture)) return;
+      if(!cursor&&onPage)onPage(page);
       for(const row of accepted) seenItems.add(row[0]);
-      if(prior) prior.remove();el.insertAdjacentHTML("beforeend",html||(!cursor?'<div class="empty">No items.</div>':""));SHARED_ARTWORK.hydrate(el);
+      if(prior) prior.remove();el.insertAdjacentHTML("beforeend",html||(!cursor&&!next?`<div class="empty">${query.has("q")||query.has("show")?"Nothing matches.":"No items."}</div>`:""));SHARED_ARTWORK.hydrate(el);
       cursor=next||null;
+      if(Number.isSafeInteger(page.total))knownTotal=true;
+      if(!knownTotal){const count=document.getElementById("libcount");if(count&&mount==="shared-items")count.textContent=`${seenItems.size.toLocaleString()}${cursor?"+":""} ${seenItems.size===1&&!cursor?"item":"items"}`;}
       if(cursor&&seenItems.size>=5000){el.insertAdjacentHTML("beforeend",'<p class="muted">Search this library to narrow the results.</p>');}
       else if(cursor){seen.add(cursor);const button=document.createElement("button");button.className="ghost";button.dataset.sharedMore="true";button.textContent="Load more";button.onclick=load;el.appendChild(button);}
     }catch(error){if(sharedCatalogueCurrent(capture)){
       if(cursor&&SHARED_CATALOGUE_REOPEN.includes(error?.code)) reopen=true;
-      else if(prior) prior.disabled=false;else el.innerHTML=sharedCatalogueError(error);}}
+      else if(prior) prior.disabled=false;else if(onUnreachable&&!cursor)onUnreachable(error);else el.innerHTML=sharedCatalogueError(error);}}
     finally{loading=false;}
     // An expired, substituted or refused Source cursor is a typed fresh open:
     // retrying the same cursor can never succeed. One open per request, from
@@ -291,11 +302,11 @@ const SHARED_CATALOGUE_REOPEN=Object.freeze(["sharing_cursor_expired","sharing_q
 
 // Fresh B details mint the opaque context. Displayed cached file facts never
 // become a Play authority, and Source numbers never enter the Local router.
-async function sharedCataloguePlay(reference,fileId,capture){
-  return sharedCatalogueLaunch(reference,sharedCatalogueId(fileId),()=>sharedCatalogueCurrent(capture));
+async function sharedCataloguePlay(reference,fileId,capture,fromStart=false){
+  return sharedCatalogueLaunch(reference,sharedCatalogueId(fileId),()=>sharedCatalogueCurrent(capture),fromStart);
 }
 // A null file selects the first file of the fresh details (next episode).
-async function sharedCatalogueLaunch(reference,fileId,stillCurrent){
+async function sharedCatalogueLaunch(reference,fileId,stillCurrent,fromStart=false){
   const ref=sharedCatalogueReference(reference),id=fileId===null?null:sharedCatalogueId(fileId);
   if(!stillCurrent())throw new Error("Shared page changed.");
   const fresh=await SHARED_DECISION.details(ref);
@@ -305,7 +316,7 @@ async function sharedCatalogueLaunch(reference,fileId,stillCurrent){
   const watch=fresh.detail.watch;
   const position=watch?.position_ms??0,duration=selected.file.duration_ms??0;
   if(!Number.isSafeInteger(position)||position<0||!Number.isSafeInteger(duration)||duration<0)throw new Error("Shared timeline unavailable.");
-  const resume=playbackResumeMs(watch,duration);
+  const resume=fromStart?0:playbackResumeMs(watch,duration);
   return play(selected.context.source_file_id,fresh.detail.item.title||"Shared item",resume,duration,
     {...fresh.detail.item,fileContext:selected.context,sharedReference:ref});
 }
