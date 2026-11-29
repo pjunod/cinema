@@ -988,6 +988,8 @@ fn vod_status_delivering(
     delivered_bps: Option<i64>,
 ) -> HlsSessionInfo {
     HlsSessionInfo::Vod(Box::new(crate::vodserve::VodSessionInfo {
+        resource_service: None,
+        audio_resource_service: None,
         dolby_vision_refit: None,
         dv_refit_digest: None,
         dv_refit_identity_reason: None,
@@ -4832,6 +4834,9 @@ fn relay_request() -> ControlRelayRequest {
 
 fn owned_control(request: &ControlRequestV1) -> OwnedLocalControlRequest {
     OwnedLocalControlRequest {
+        #[cfg(target_os = "linux")]
+        consumer_metadata_bytes: None,
+        _allocation: None,
         generation: request.generation.clone(),
         owner_epoch: request.control_epoch,
         client_instance_id: request.client_instance_id.clone(),
@@ -5452,6 +5457,9 @@ async fn preparation_ownership_transfers_before_a_dropped_actor_reply() {
     handle
         .enqueue_command(RollingControlCommand::Control {
             request: Box::new(OwnedLocalControlRequest {
+                #[cfg(target_os = "linux")]
+                consumer_metadata_bytes: None,
+                _allocation: None,
                 generation: request.generation.clone(),
                 owner_epoch: request.control_epoch,
                 client_instance_id: request.client_instance_id.clone(),
@@ -6533,7 +6541,8 @@ fn producer_progress_batch_proves_contiguous_deadlines_and_freezes_the_first_gap
         );
     }
     let contiguous_blocks = contiguous.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(contiguous)] = contiguous_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(contiguous))] = contiguous_blocks.as_slice()
+    else {
         panic!("one contiguous progress block");
     };
     assert_eq!(
@@ -6571,7 +6580,7 @@ fn producer_progress_batch_proves_contiguous_deadlines_and_freezes_the_first_gap
         );
     }
     let gapped_blocks = gapped.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(gapped)] = gapped_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(gapped))] = gapped_blocks.as_slice() else {
         panic!("one gapped progress block");
     };
     assert_eq!(
@@ -7800,7 +7809,8 @@ fn command_envelope_splits_progress_and_preserves_global_ingress_order() {
     let (reply, _response) = tokio::sync::oneshot::channel();
     let envelope = ingress.seal_command(RollingControlCommand::Snapshot { reply });
     assert_eq!(envelope.sealed_flow_barriers, 0);
-    let [RollingProducerIngressBlock::Progress(preceding)] = envelope.preceding_producer.as_slice()
+    let [Some(RollingProducerIngressBlock::Progress(preceding))] =
+        envelope.preceding_producer.as_slice()
     else {
         panic!("command seals exactly its preceding progress batch");
     };
@@ -7825,7 +7835,8 @@ fn command_envelope_splits_progress_and_preserves_global_ingress_order() {
         started + Duration::from_secs(2),
     );
     let successor_blocks = ingress.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(successor)] = successor_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(successor))] = successor_blocks.as_slice()
+    else {
         panic!("post-command progress starts a successor batch");
     };
     assert!(successor.first_sequence() > envelope.sequence);
@@ -7899,7 +7910,7 @@ async fn command_publication_time_not_dispatch_delay_owns_lease_ordering() {
     let snapshot_envelope = RollingControlEnvelope {
         sequence: 1,
         published_at,
-        preceding_producer: Vec::new(),
+        preceding_producer: RollingProducerIngressBlocks::new(),
         sealed_flow_barriers: 0,
         command: RollingControlCommand::Snapshot {
             reply: snapshot_reply,
@@ -7909,7 +7920,7 @@ async fn command_publication_time_not_dispatch_delay_owns_lease_ordering() {
     let envelope = RollingControlEnvelope {
         sequence: 2,
         published_at: published_at + Duration::from_millis(1),
-        preceding_producer: Vec::new(),
+        preceding_producer: RollingProducerIngressBlocks::new(),
         sealed_flow_barriers: 0,
         command: RollingControlCommand::Renew {
             kind: "sequenced-before-deadline",
@@ -7942,7 +7953,7 @@ async fn command_publication_time_not_dispatch_delay_owns_lease_ordering() {
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: tied,
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::Terminal {
                 cause: RollingTerminalCause::End,
@@ -8118,7 +8129,7 @@ fn producer_progress_watermark_rejects_a_cross_drain_repeat_as_deadline_evidence
         started,
     );
     let initial_blocks = ingress.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(initial)] = initial_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(initial))] = initial_blocks.as_slice() else {
         panic!("initial progress batch");
     };
     assert_eq!(
@@ -8152,7 +8163,7 @@ fn producer_progress_watermark_rejects_a_cross_drain_repeat_as_deadline_evidence
         started + Duration::from_secs(14),
     );
     let repeated_blocks = ingress.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(repeated)] = repeated_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(repeated))] = repeated_blocks.as_slice() else {
         panic!("post-drain progress batch");
     };
     assert_eq!(
@@ -8186,7 +8197,8 @@ fn producer_progress_watermark_resets_for_successor_and_rejects_late_predecessor
         started,
     );
     let predecessor_blocks = ingress.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(predecessor)] = predecessor_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(predecessor))] = predecessor_blocks.as_slice()
+    else {
         panic!("predecessor progress batch");
     };
     assert_eq!(
@@ -8231,7 +8243,8 @@ fn producer_progress_watermark_resets_for_successor_and_rejects_late_predecessor
         started + Duration::from_secs(3),
     );
     let successor_blocks = ingress.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(successor)] = successor_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(successor))] = successor_blocks.as_slice()
+    else {
         panic!("successor progress batch");
     };
     assert_eq!(successor.producer_attempt, 2);
@@ -12862,7 +12875,7 @@ async fn exact_deadline_attempt_media_wins_then_retains_one_published_failure() 
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: deadline,
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::AuthorizeResponsePublication {
                 publication: RollingResponsePublication::attempt_media(
@@ -14099,7 +14112,7 @@ fn incomplete_exit_evidence_fails_once_without_waiting_for_the_deadline() {
     ));
     assert_eq!(
         actor.poll_producer_decision_at(0),
-        ProducerDecisionPoll::Decision(retained)
+        ProducerDecisionPoll::Decision(retained.into())
     );
 }
 
@@ -14130,7 +14143,7 @@ async fn generation_and_protocol_responses_are_due_first_at_exact_deadline() {
             .handle_command(RollingControlEnvelope {
                 sequence: 1,
                 published_at: deadline,
-                preceding_producer: Vec::new(),
+                preceding_producer: RollingProducerIngressBlocks::new(),
                 sealed_flow_barriers: 0,
                 command: RollingControlCommand::AuthorizeResponsePublication {
                     publication,
@@ -14174,7 +14187,7 @@ async fn cancelled_attempt_media_admission_cannot_mutate_or_win_the_deadline() {
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: deadline,
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::AuthorizeResponsePublication {
                 publication: RollingResponsePublication::attempt_media(
@@ -14221,7 +14234,7 @@ async fn cancelled_or_expired_response_commits_do_not_mutate_actor_delivery() {
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: started + Duration::from_millis(1),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::CommitMedia {
                 kind: "cancelled-response-eof",
@@ -14240,7 +14253,7 @@ async fn cancelled_or_expired_response_commits_do_not_mutate_actor_delivery() {
         .handle_command(RollingControlEnvelope {
             sequence: 2,
             published_at: started + Duration::from_millis(2),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::CommitMedia {
                 kind: "expired-response-eof",
@@ -14286,13 +14299,14 @@ async fn accepted_segment_eof_projects_frontier_and_flow_before_reply() {
         high_segment: Arc::clone(&high_segment),
         fetched_end_ms: Arc::clone(&fetched_end_ms),
         flow_sync: Arc::clone(&flow_sync),
+        _lifetime: ActorPayloadLifetime::default(),
     };
     let (reply, response) = tokio::sync::oneshot::channel();
     actor
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: started + Duration::from_millis(1),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::CommitMedia {
                 kind: "accepted-response-eof",
@@ -14431,7 +14445,7 @@ async fn cancelled_or_expired_http_observations_do_not_mutate_actor_delivery() {
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: started + Duration::from_millis(1),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::ObservePublication {
                 observation: publication(attempt, true, 7, 28_000, None),
@@ -14446,7 +14460,7 @@ async fn cancelled_or_expired_http_observations_do_not_mutate_actor_delivery() {
         .handle_command(RollingControlEnvelope {
             sequence: 2,
             published_at: started + Duration::from_millis(2),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::ObservePublication {
                 observation: publication(attempt, true, 8, 32_000, None),
@@ -14477,7 +14491,7 @@ async fn cancellation_after_attempt_media_mutation_keeps_the_synchronous_handoff
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: started + Duration::from_secs(1),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::AuthorizeResponsePublication {
                 publication: RollingResponsePublication::attempt_media(
@@ -14537,7 +14551,7 @@ async fn applied_failure_consumes_a_preceding_exit_and_replays_permanently() {
         .handle_command(RollingControlEnvelope {
             sequence: 2,
             published_at: exit_at,
-            preceding_producer: vec![exit],
+            preceding_producer: RollingProducerIngressBlocks::from([exit]),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::DecisionApplied {
                 decision_sequence: 1,
@@ -15052,7 +15066,7 @@ async fn successor_exit_before_retry_ack_is_retained_as_the_final_decision() {
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: exit_at,
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::DecisionApplied {
                 decision_sequence: 1,
@@ -15223,11 +15237,11 @@ fn producer_decision_slot_is_immutable_redeliverable_and_bounded() {
     ));
     assert_eq!(
         actor.poll_producer_decision_at(0),
-        ProducerDecisionPoll::Decision(Arc::new(decision.clone()))
+        ProducerDecisionPoll::Decision(Arc::new(decision.clone()).into())
     );
     assert_eq!(
         actor.poll_producer_decision_at(6),
-        ProducerDecisionPoll::Decision(Arc::new(decision))
+        ProducerDecisionPoll::Decision(Arc::new(decision).into())
     );
     assert_eq!(
         actor.poll_producer_decision_at(7),
@@ -15348,11 +15362,13 @@ async fn decision_poll_replays_without_a_fake_application_acknowledgement() {
     );
     assert_eq!(
         handle.poll_producer_decision(0).await,
-        Ok(ProducerDecisionPoll::Decision(Arc::new(decision.clone())))
+        Ok(ProducerDecisionPoll::Decision(
+            Arc::new(decision.clone()).into()
+        ))
     );
     assert_eq!(
         handle.poll_producer_decision(0).await,
-        Ok(ProducerDecisionPoll::Decision(Arc::new(decision)))
+        Ok(ProducerDecisionPoll::Decision(Arc::new(decision).into()))
     );
     assert_eq!(
         handle.poll_producer_decision(4).await,
@@ -15426,7 +15442,7 @@ async fn cancelled_decision_poll_does_not_consume_the_actor_slot() {
 
     assert_eq!(
         handle.poll_producer_decision(0).await,
-        Ok(ProducerDecisionPoll::Decision(Arc::new(decision)))
+        Ok(ProducerDecisionPoll::Decision(Arc::new(decision).into()))
     );
 }
 
@@ -15507,7 +15523,7 @@ async fn unexpected_executor_exit_is_visible_while_the_actor_remains_live() {
     );
     assert_eq!(
         handle.poll_producer_decision(0).await,
-        Ok(ProducerDecisionPoll::Decision(Arc::new(decision)))
+        Ok(ProducerDecisionPoll::Decision(Arc::new(decision).into()))
     );
     assert_eq!(handle.executor_observation_for_test().0, "lost");
     assert_eq!(
@@ -17642,6 +17658,71 @@ fn accept_step_retires_outstanding_fences_only_on_adoption() {
         !latest.still_live(),
         "the fence is still attached to the adopted state's token"
     );
+}
+
+#[test]
+fn finite_control_preflight_refusal_preserves_prior_sequence_and_observation_token() {
+    let client = "22222222-2222-4222-8222-222222222222";
+    let first = web_snapshot_request("incumbent_while_replacement_pending", "finite-control", 1);
+    let first_snapshot = PlaybackDemandSnapshot::from(&first);
+    let mut state = ControlState::default();
+    // The incumbent's packet came one full control interval before this
+    // follow-up, so the follow-up is judged on budget, not rate-limited.
+    let original = state
+        .accept_at(
+            Instant::now()
+                .checked_sub(MIN_CONTROL_INTERVAL)
+                .expect("one control interval ago"),
+            "finite-control",
+            1,
+            client,
+            1,
+            ControlAcceptance::observed(
+                first_snapshot.platform(),
+                &PreparedSuccessorObservation::NotRequested,
+                first_snapshot.acknowledgement.as_ref(),
+                first_snapshot.request_fingerprint.as_deref(),
+                &first_snapshot.selection,
+                first_snapshot.capabilities.as_ref(),
+            ),
+        )
+        .expect("first accepted control");
+    assert_eq!(original.0, ControlDisposition::Accepted);
+    state.observe(
+        &first_snapshot.selection,
+        first_snapshot.capabilities.as_ref(),
+    );
+    let published_live = Arc::clone(&state.observational_live);
+    let second = web_snapshot_request("incumbent_after_250ms_of_progress", "finite-control", 2);
+    let second_snapshot = PlaybackDemandSnapshot::from(&second);
+    let request = || ControlRequestView {
+        generation: "finite-control",
+        owner_epoch: 1,
+        client_instance_id: client,
+        sequence: 2,
+        acceptance: ControlAcceptance::observed(
+            second_snapshot.platform(),
+            &PreparedSuccessorObservation::NotRequested,
+            second_snapshot.acknowledgement.as_ref(),
+            second_snapshot.request_fingerprint.as_deref(),
+            &second_snapshot.selection,
+            second_snapshot.capabilities.as_ref(),
+        ),
+    };
+    let refused_for_budget = state.prepare_finite_control(request(), &second_snapshot);
+    assert!(refused_for_budget.accepted());
+    assert!(refused_for_budget.requested_heap_bytes().is_some());
+    drop(refused_for_budget); // reserve failure: no adoption
+    assert_eq!(state.last_sequence, 1);
+    assert!(Arc::ptr_eq(&published_live, &state.observational_live));
+    assert!(published_live.load(Ordering::Acquire));
+    let admitted = state.prepare_finite_control(request(), &second_snapshot);
+    let (outcome, _, _) = admitted.adopt(&mut state);
+    assert_eq!(
+        outcome.expect("charged acceptance").0,
+        ControlDisposition::Accepted
+    );
+    assert_eq!(state.last_sequence, 2);
 }
 
 /// plurx Player's first control exchange, as its own test suite pins it

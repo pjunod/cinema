@@ -292,7 +292,12 @@ impl Projection {
         let first = input.media_sequence;
         let last = input.newest_listed().ok_or("no live split media")?;
         let timeline = parse_playlist_bytes(&input.playlist).map_err(|error| error.to_string())?;
-        if !timeline.segments.iter().copied().eq(first..=last) {
+        if !timeline
+            .segments
+            .iter()
+            .map(|&(sequence, _)| sequence)
+            .eq(first..=last)
+        {
             return Err("live-TV split requires consecutive media sequences".into());
         }
         let (discontinuity_sequence, metadata) =
@@ -483,21 +488,24 @@ type SegmentMetadata = std::collections::BTreeMap<u64, Vec<String>>;
 
 fn segment_metadata(
     playlist: &[u8],
-    sequences: &[u64],
+    segments: &[(u64, &str)],
 ) -> Result<(Option<String>, SegmentMetadata), String> {
     let playlist = std::str::from_utf8(playlist).map_err(|error| error.to_string())?;
     let mut discontinuity_sequence = None;
     let mut pending = Vec::new();
     let mut metadata = std::collections::BTreeMap::new();
-    let mut sequences = sequences.iter();
+    let mut segments = segments.iter();
     for line in playlist
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
         if !line.starts_with('#') {
-            let index = sequences.next().ok_or("unexpected live split media URI")?;
-            metadata.insert(*index, std::mem::take(&mut pending));
+            let &(index, uri) = segments.next().ok_or("unexpected live split media URI")?;
+            if line != uri {
+                return Err("live-TV split metadata URI differs from its playlist entry".into());
+            }
+            metadata.insert(index, std::mem::take(&mut pending));
         } else if line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:") {
             discontinuity_sequence = Some(line.to_owned());
         } else if line == "#EXT-X-DISCONTINUITY" || line.starts_with("#EXT-X-PROGRAM-DATE-TIME:") {
@@ -517,7 +525,7 @@ fn segment_metadata(
             return Err("live-TV split found unsupported playlist metadata".into());
         }
     }
-    if !pending.is_empty() || sequences.next().is_some() {
+    if !pending.is_empty() || segments.next().is_some() {
         return Err("live-TV split metadata does not close its window".into());
     }
     Ok((discontinuity_sequence, metadata))

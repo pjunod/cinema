@@ -521,16 +521,21 @@ def main(argv: list[str] | None = None) -> int:
         print(message, file=sys.stderr)
         return 2
 
-    body: str | None = None
-    if args.body_file:
-        body = args.body_file.read_text(encoding="utf-8")
-    elif args.body_env:
-        from validation import pr_event  # noqa: PLC0415
-
-        body = pr_event.body() or ""
     from validation import pr_event  # noqa: PLC0415
+    from validation.regression_field import description_from_environment  # noqa: PLC0415
 
-    title = pr_event.title() or ""
+    body: str | None = None
+    title = ""
+    try:
+        if args.body_file:
+            body = args.body_file.read_text(encoding="utf-8")
+        elif args.body_env:
+            body = description_from_environment(event_fallback=True)
+        if body is not None:
+            title = pr_event.title() or ""
+    except (OSError, ValueError) as error:
+        print(f"paperwork: cannot read PR description or title: {error}", file=sys.stderr)
+        return 2
 
     from validation import paperwork_continuation
     continuation = paperwork_continuation.check(os.environ, body, base, ROOT, hook=args.hook,

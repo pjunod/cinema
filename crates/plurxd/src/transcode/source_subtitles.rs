@@ -739,7 +739,7 @@ impl crate::mkv_sparse::ReadAt for SourceCaptionReader<'_> {
             return Err(std::io::Error::other("Source caption read retired"));
         }
         let source = self.0.source().map_err(std::io::Error::other)?;
-        let count = crate::mkv_sparse::ReadAt::read_at(&source.handle, bytes, offset)?;
+        let count = crate::mkv_sparse::ReadAt::read_at(source.handle.as_ref(), bytes, offset)?;
         self.0.source().map_err(std::io::Error::other)?;
         Ok(count)
     }

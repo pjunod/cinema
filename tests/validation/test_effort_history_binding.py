@@ -8,7 +8,12 @@ import unittest
 from unittest import mock
 
 from validation.history import HistoryError, authenticated_history_baseline
-from validation.qualification import QualificationError, _ensure_task_history_tips, resolve_effort_history_binding
+from validation.qualification import (
+    QualificationError,
+    _ensure_task_history_tips,
+    _unique_merge_base,
+    resolve_effort_history_binding,
+)
 
 
 class EffortHistoryBindingCase(unittest.TestCase):
@@ -26,7 +31,7 @@ class EffortHistoryBindingCase(unittest.TestCase):
         self.base = commit("effort fork", self.main)
         self.head = commit("task", self.base)
         self.next_main = commit("independent main", self.main)
-        self.next_effort = commit("independent effort", self.base)
+        self.next_effort = commit("independent effort integrated new main", self.base, self.next_main)
         self.unrelated = commit("unrelated root")
         self.git("update-ref", "HEAD", self.head)
         self.env = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_ATTEMPT='1',
@@ -55,8 +60,18 @@ class EffortHistoryBindingCase(unittest.TestCase):
             return resolve_effort_history_binding(self.env if environment is None else environment, self.repo)
 
     def test_exact_authenticated_task_binds_live_main_through_current_effort(self):
-        self.assertEqual(self.resolve(), dict(base_sha=self.main, effort_sha=self.base,
-                                             head_sha=self.head, pull_request=931))
+        self.assertEqual(self.resolve(), dict(base_sha=self.main, main_sha=self.main,
+                                             effort_sha=self.base, head_sha=self.head,
+                                             pull_request=931))
+
+    def test_missing_ambiguous_malformed_or_unproven_common_main_refuses(self):
+        for code, output in ((0, ""), (0, f"{self.base}\n{self.main}\n"),
+                             (0, "not-an-immutable-sha"), (1, self.main)):
+            with self.subTest(code=code, output=output), \
+                 mock.patch("validation.qualification.subprocess.run",
+                            return_value=SimpleNamespace(returncode=code, stdout=output)), \
+                 self.assertRaises(QualificationError):
+                _unique_merge_base(self.repo, self.base, self.main)
 
     def test_unknown_closed_foreign_or_ambiguous_task_pr_refuses(self):
         for edit in ('closed', 'foreign', 'merged', 'missing-merged'):
@@ -74,7 +89,8 @@ class EffortHistoryBindingCase(unittest.TestCase):
     def test_unrelated_main_and_effort_advances_preserve_dispatched_history(self):
         pull = {**self.pull, "base": {**self.pull["base"], "sha": self.next_effort}}
         self.assertEqual(self.resolve(pull=pull, main=self.next_main),
-                         dict(base_sha=self.main, effort_sha=self.base, head_sha=self.head, pull_request=931))
+                         dict(base_sha=self.main, main_sha=self.next_main, effort_sha=self.base,
+                              head_sha=self.head, pull_request=931))
 
     def test_tip_missing_after_checkout_fetches_only_authenticated_object(self):
         for status in (0, 1):
@@ -124,6 +140,88 @@ class EffortHistoryBindingCase(unittest.TestCase):
         with mock.patch('validation.qualification.resolve_effort_history_binding', side_effect=QualificationError('refused')):
             with self.assertRaises(HistoryError):
                 authenticated_history_baseline({'PLURX_HISTORY_CONTEXT':'effort-task'}, Path('/source'))
+
+
+class ActualEffortHistoryAncestryCase(unittest.TestCase):
+    """Real Git topology; only authenticated API documents are fixture inputs."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="effort-history-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.git("init", "-q", "-b", "main")
+        self.included = self.commit("landed main")
+        self.git("checkout", "-q", "-b", "effort/cinema")
+        self.base = self.commit("effort work")
+        self.git("checkout", "-q", "-b", "codex/history")
+        self.head = self.commit("task work")
+        self.git("checkout", "-q", "main")
+        self.main = self.commit("unrelated new main work")
+        self.git("checkout", "-q", "codex/history")
+
+    def git(self, *args):
+        # Ephemeral test history has no project checkout or hook ownership.
+        return subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+             "-c", "user.name=History Fixture",
+             "-c", "user.email=history@example.invalid", *args], cwd=self.root,
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ).stdout.strip()
+
+    def commit(self, title):
+        self.git("commit", "--allow-empty", "-qm", title)
+        return self.git("rev-parse", "HEAD")
+
+    def resolve(self):
+        env = dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ATTEMPT="1",
+                   GITHUB_REF_NAME="codex/history", GITHUB_REF="refs/heads/codex/history",
+                   GITHUB_SHA=self.head, GITHUB_REPOSITORY="example/project",
+                   GITHUB_API_URL="https://forge.example/api/v1",
+                   GITHUB_SERVER_URL="https://forge.example", GITHUB_TOKEN="test-only")
+        pull = dict(number=931, state="open", merged=False, merge_base=self.base,
+                    head=dict(ref="codex/history", sha=self.head, repo=dict(id=7)),
+                    base=dict(ref="effort/cinema", sha=self.base, repo=dict(id=7)))
+        api = SimpleNamespace(get=lambda path: {"id": 7}, pages=lambda path, query: [pull])
+        documents = {"/pulls/931": pull,
+                     "/branches/codex%2Fhistory": {"commit": {"id": self.head}},
+                     "/branches/main": {"commit": {"id": self.main}}}
+        with mock.patch("validation.python_unit_receipts.API", return_value=api), \
+             mock.patch("validation.qualification.api_document",
+                        side_effect=lambda _env, path: documents[path]):
+            return resolve_effort_history_binding(env, self.root)
+
+    def test_task_stays_bound_to_included_main_when_live_main_advances(self):
+        binding = self.resolve()
+        self.assertEqual(binding["base_sha"], self.included)
+        self.assertEqual(binding["main_sha"], self.main)
+        self.assertEqual(binding["effort_sha"], self.base)
+        self.assertEqual(binding["head_sha"], self.head)
+        self.assertNotEqual(binding["base_sha"], binding["main_sha"])
+
+    def test_later_effort_integration_moves_baseline_to_actual_included_main(self):
+        self.git("checkout", "-q", "effort/cinema")
+        self.git("merge", "-q", "--no-edit", "main")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "codex/history")
+        self.git("merge", "-q", "--no-edit", "effort/cinema")
+        self.head = self.git("rev-parse", "HEAD")
+        binding = self.resolve()
+        self.assertEqual(binding["base_sha"], self.main)
+        self.assertEqual(binding["main_sha"], self.main)
+        self.assertEqual(binding["effort_sha"], self.base)
+
+    def test_missing_authenticated_main_object_never_falls_back_to_effort_tip(self):
+        self.main = "f" * 40
+        real_run = subprocess.run
+
+        def run(argv, **kwargs):
+            if "fetch" in argv:
+                return SimpleNamespace(returncode=1)
+            return real_run(argv, **kwargs)
+
+        with mock.patch("validation.qualification.subprocess.run", side_effect=run), \
+             self.assertRaises(QualificationError):
+            self.resolve()
 
 
 if __name__ == '__main__':
