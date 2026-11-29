@@ -84,7 +84,7 @@ function clusterPanel(d){
     ${clusterLogCard()}</div>`;
 }
 function retryCluster(){
-  SETTINGS_LOADED.delete("cluster"); CLUSTER_LOADED=false;
+  SETTINGS_LOADED.delete("cluster");
   viewSettings(++PAGE_RENDER_GENERATION,false);
 }
 // The header's Refresh is the tick's gate, on demand: the roster and the
@@ -104,7 +104,7 @@ async function refreshClusterPage(btn){
     const ops=cluster&&!cluster.unavailable?await SETTINGS_ENDPOINTS.clusterOps():null;
     if(!settingsCurrent(generation,"cluster")) return;
     if(clusterRepaintDeferred()){ patchClusterReadingAge(); return; }
-    SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster"); CLUSTER_LOADED=true;
+    SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster");
     if(ops){ SETTINGS_DATA.clusterOps=ops; SETTINGS_LOADED.add("clusterOps"); }
     repaintClusterPreserving(renderSettings);
   }catch(error){
@@ -119,7 +119,7 @@ async function setNodeMaintenance(nodeId,enter){
   try{
     const cluster=await api(`/cluster/nodes/${encodeURIComponent(nodeId)}/maintenance`,{method:enter?"POST":"DELETE",body:enter?{}:undefined});
     if(!settingsCurrent(generation,"cluster")) return;
-    SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster"); CLUSTER_LOADED=true;
+    SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster");
     SETTINGS_LOADED.delete("clusterOps"); delete SETTINGS_DATA.clusterOps; changed=true;
     toast(enter?"Maintenance requested":"Node returned to service");
   }catch(e){
@@ -143,7 +143,7 @@ async function forceClusterElection(btn){
   try{
     const cluster=await api("/cluster/election",{method:"POST",body:{}});
     if(!settingsCurrent(generation,"cluster")) return;
-    SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster"); CLUSTER_LOADED=true;
+    SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster");
     toast("Leader election completed");
   }catch(e){
     if(e&&e.status===401) return;
@@ -274,9 +274,9 @@ async function removeNode(nodeId){
   const generation=PAGE_RENDER_GENERATION;
   try{
     const cluster=await api(`/cluster/nodes/${encodeURIComponent(nodeId)}`,{method:"DELETE"});
-    SETTINGS_LOADED.delete("cluster"); CLUSTER_LOADED=false;
+    SETTINGS_LOADED.delete("cluster");
     if(!settingsCurrent(generation,"cluster")) return;
-    SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster"); CLUSTER_LOADED=true;
+    SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster");
     toast("Node removed");
   }catch(e){
     if(e&&e.status===401) return;
@@ -287,7 +287,7 @@ async function removeNode(nodeId){
     // first and then replace only that cached roster with a guarded fresh read.
     renderSettings();
     if(e.code==="cluster_node_not_found"){
-      SETTINGS_LOADED.delete("cluster"); CLUSTER_LOADED=false;
+      SETTINGS_LOADED.delete("cluster");
       loadSettingsKey("cluster",generation).then(()=>{
         if(settingsCurrent(generation,"cluster")) renderSettings();
       }).catch(()=>{});
@@ -303,7 +303,7 @@ async function promoteNode(nodeId){
   try{
     const cluster=await api(`/cluster/nodes/${encodeURIComponent(nodeId)}/promote`,{method:"POST",body:{}});
     if(!settingsCurrent(generation,"cluster")) return;
-    SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster"); CLUSTER_LOADED=true;
+    SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster");
     toast("Learner promoted to voter");
   }catch(e){
     if(e&&e.status===401) return;
@@ -483,7 +483,7 @@ async function settingsTick(generation=PAGE_RENDER_GENERATION,tab=settingsTab())
         // to be open. A roster that arrives under a dialog is dropped, not
         // stored; the next read sees the same difference and pays the repaint.
         if(clusterRepaintDeferred()) snapshot=null;
-        else{ SETTINGS_DATA.cluster=snapshot; SETTINGS_LOADED.add("cluster"); CLUSTER_LOADED=true; }
+        else{ SETTINGS_DATA.cluster=snapshot; SETTINGS_LOADED.add("cluster"); }
       }
       let repaint=rosterChanged&&Boolean(snapshot);
       if(due){

@@ -351,13 +351,9 @@ pub(super) async fn stored_marker_destinations(
 }
 
 /// The last VIDEO entry at or before `at` — the only kind a generation may be
-/// positioned on. Audio-tail entries carry no video boundary of their own
-/// ([`crate::titlestore::Manifest::is_audio_tail`]'s "a scheduler must not
-/// chase them as if they were independently seekable" — this is that caller
-/// arriving): `vodgen` categorically refuses a generation started inside the
-/// tail, so an unclamped spawn there would answer `producer_failed` on every
-/// seek to the end of an affected film. The tail entries are produced by this
-/// generation's own `finish`.
+/// positioned on. A generation finishes its own audio tail. Starting a
+/// generation inside the tail would fail because these entries carry no
+/// video boundary of their own.
 pub(super) fn video_entry_at_or_before(plan: &SegmentPlan, at: u32) -> u32 {
     // A shared soundtrack has no video prefix or muxed tail. Each AAC entry
     // is a valid restart boundary; replaying from zero on a far seek would

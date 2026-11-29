@@ -70,7 +70,6 @@ function makeLibraryChannelFromItem(itemId,kind,title){
   LIBRARY_CHANNELS.openEditorOnLoad=true;location.hash="#/library-channels";
 }
 function lcTime(value){return new Date(Number(value)).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"});}
-function lcDuration(ms){return fmtDur(Number(ms)||0);}
 function lcNowFor(channel){return channel&&channel.now||null;}
 
 async function viewLibraryChannels(generation=PAGE_RENDER_GENERATION){

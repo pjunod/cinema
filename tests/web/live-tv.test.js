@@ -2069,30 +2069,28 @@ async function main() {
   });
 
   await test("Activity attributes a tuner to a channel, a viewer, a node and what is on", () => {
-    // Anything on this server that uses a tuner and an encoder has to be
-    // attributable from inside the product. The rows have always been in
-    // /activity/detail; the page counted them in its summary and drew none of
-    // them, so "2 active Live TV sessions" was the whole answer.
-    const rows = new Function("esc",
-      `${shipped("liveTvActivityRows")} return liveTvActivityRows;`)(value => String(value));
-    assert.equal(rows(null, {}), "", "no sessions draws no section");
-    assert.equal(rows([], {}), "");
-    const html = rows([
-      { channel_number: "7.1", channel_name: "WABC", user: "paul", owner_node_id: "node-b",
-        encoder: "software", output_height: 720, age_seconds: 372, state: "active",
-        programme_title: "City Beat" },
-      { channel_number: "4.1", channel_name: "WNBC", user: "guest", owner_node_id: "node-b",
-        encoder: "vaapi", output_height: 1080, age_seconds: 30, state: "starting" },
-    ], { "node-b": "media1" });
-    assert.match(html, /Live television/);
+    const watching = new Function("esc", "activityNodeCell", `
+      let ACTIVITY_VIEWING_ID=null;
+      ${shipped("activityWatchingHtml")}
+      return activityWatchingHtml;`)(String,(names,id)=>names[id]||id);
+    assert.match(watching([],null,{}, {}, false), /No viewers reported/);
+    assert.match(watching([],[],{}, {}, false), /No viewers reported/);
+    const html = watching([],[
+      { session_id:"first", channel_number:"7.1", channel_name:"WABC", user:"paul",
+        owner_node_id:"node-b", encoder:"software", output_height:720, age_seconds:372,
+        state:"active", programme_title:"City Beat" },
+      { session_id:"second", channel_number:"4.1", channel_name:"WNBC", user:"guest",
+        owner_node_id:"node-b", encoder:"vaapi", output_height:1080, age_seconds:30, state:"starting" },
+    ], { "node-b":"media1" }, {}, false);
     assert.match(html, /City Beat/);
-    assert.match(html, /media1/, "the roster name, not the raw node id");
-    assert.doesNotMatch(html, /node-b/, "a node with a known name never shows its id");
-    assert.match(html, /6 min · active/);
-    // A row the guide cannot describe is still a row: the session is real
-    // whether or not anything knows what is on it.
-    assert.match(html, /WNBC/);
-    assert.match(html, /—/);
+    assert.match(html, /7\.1 · WABC/);
+    assert.match(html, /paul/);
+    assert.match(html, /media1/);
+    assert.doesNotMatch(html, /node-b|Stop playback|stopSession/);
+    assert.match(html, /<dt>Duration<\/dt><dd>6 minutes/);
+    assert.match(html, /<dt>State<\/dt><dd>active/);
+    assert.match(html, /software · 720p/);
+    assert.match(html, /<strong>WNBC<\/strong>/, "the channel identifies a session without guide data");
   });
 
   await test("a guide that is off, empty or erroring is a rendered state, not a failure", () => {
@@ -2263,15 +2261,15 @@ async function main() {
     assert.match(shell, /if\(!DVR_REMINDER_TIMER\) DVR_REMINDER_TIMER=setInterval\(pollDvrReminders,30000\);/);
     assert.match(shipped("pollDvrReminders"), /api\("\/dvr\/reminders\?due=1"\)/);
 
-    // Live TV viewer rows keep having no Stop, and the transcode/VOD verb is
-    // still the transcode/VOD verb.
-    assert.doesNotMatch(shipped("liveTvActivityRows"), /Stop/);
     assert.match(shipped("stopSession"), /\/activity\/sessions\//);
     assert.doesNotMatch(shipped("stopSession"), /dvr/);
-    assert.match(shipped("stopDvrRecording"), /liveTvStopRecording/);
+    assert.match(shipped("dvrCaptureCard"), /onclick="liveTvStopRecording/);
     assert.match(shipped("liveTvStopRecording"), /\/dvr\/recordings\//);
-    assert.doesNotMatch(shipped("stopDvrRecording"), /setTimeout/,
-      "Stop uses the shared Activity refresh rather than creating a second poller");
+    assert.match(shipped("liveTvStopRecording"), /liveTvDvrAct/);
+    assert.match(shipped("liveTvDvrAct"), /await liveTvDvrReload\(\)/);
+    assert.match(shipped("liveTvDvrReload"), /activity.*await renderActivityBody/);
+    assert.doesNotMatch(shipped("liveTvStopRecording")+shipped("liveTvDvrReload"), /setTimeout/,
+      "Stop uses the shared Activity refresh without creating a second poller");
   });
 
   await test("a running capture describes itself for the row that can stop it", () => {

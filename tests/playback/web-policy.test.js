@@ -247,7 +247,6 @@ test("playback info exposes and remembers the shared playback-info levels", () =
     );
   }
   assert.match(SHIPPED_UI, /function statsRunwayTone\(seconds,suspended\)/);
-  assert.match(SHIPPED_UI, /function statsRateTone\(rate,ahead,suspended,final\)/);
 });
 
 test("Activity renders explicit lease and demand-window instrumentation", () => {
@@ -291,14 +290,12 @@ test("Activity renders explicit lease and demand-window instrumentation", () => 
 });
 
 test("playback info explicitly separates playback mode from delivery method", () => {
-  const modes = new PlaybackContextFunction(
-    `${shippedSource("playbackModeName")}\n${shippedSource("playbackModeDetail")}\nreturn {playbackModeName,playbackModeDetail};`,
+  const playbackModeDetail = new PlaybackContextFunction(
+    `${shippedSource("playbackModeDetail")}\nreturn playbackModeDetail;`,
   )();
-  assert.equal(modes.playbackModeName({ vod: true }), "VOD HLS");
-  assert.equal(modes.playbackModeName({ sessionId: "live-1" }), "Live HLS");
-  assert.equal(modes.playbackModeName({}), "Progressive file");
-  assert.match(modes.playbackModeDetail({ vod: true }), /fixed, seekable timeline/);
-  assert.match(modes.playbackModeDetail({ sessionId: "live-1" }), /growing recovery timeline/);
+  assert.equal(playbackModeDetail({ vod: true }), "VOD HLS · fixed, seekable timeline");
+  assert.equal(playbackModeDetail({ sessionId: "live-1" }), "Live HLS · growing recovery timeline");
+  assert.equal(playbackModeDetail({}), "Progressive file · byte-range delivery");
   const stats = shippedSource("playbackStatsTelemetry");
   assert.match(stats, /playback_mode:playbackModeDetail/);
   assert.match(stats, /method,playback_mode/);

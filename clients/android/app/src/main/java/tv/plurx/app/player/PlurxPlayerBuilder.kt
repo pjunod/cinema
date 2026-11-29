@@ -91,11 +91,6 @@ internal object PreparedAudioFocus {
 
 internal fun interface PlaybackSilencing { fun silence() }
 
-internal fun ExoPlayer.audioFocusHandling(): AudioFocusHandling {
-    val owner = asAudioFocusOwner()
-    return AudioFocusHandling { owner.ownAudioFocus(it) }
-}
-
 internal fun ExoPlayer.playbackSilencing() = PlaybackSilencing { volume = 0f; playWhenReady = false }
 
 /**

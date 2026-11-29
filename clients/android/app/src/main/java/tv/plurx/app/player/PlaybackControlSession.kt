@@ -409,9 +409,6 @@ class PlaybackControlSession(
         }
     }
 
-    /** Test seam: what the verdict's staleness bound is measured against. */
-    internal fun verdictArmedAtMsForTest(): Long = synchronized(verdictLock) { verdictArmedAtMs }
-
     /**
      * Begin reporting for a session the server said is controllable. A
      * bootstrap this client cannot address leaves it silent, which is the

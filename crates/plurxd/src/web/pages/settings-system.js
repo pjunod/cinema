@@ -36,13 +36,6 @@ function userDrawerHtml(u){
     ? `<tr class="setdrawer" id="userdrawer-${id}"><td colspan="4">${body}</td></tr>`
     : `<div class="card setdrawer" id="userdrawer-new" style="margin-bottom:14px"><h2 class="section" style="margin:0 0 6px;padding:0;border:0">Add user</h2>${body}</div>`;
 }
-function buildTag(sys){
-  const b=sys.build;
-  if(!b || b==="unknown")
-    return ` <span class="muted" style="font-size:12px" title="Built from a context with no .git and no PLURX_BUILD_REF, so the image cannot name its commit — its source date below (the commit time when the build was given one, otherwise the compile time) is the next best thing. Deploy with 'make docker-up', which stamps it.">(unstamped · dated ${esc(sourceDateLabel(sys.built_at))})</span>`;
-  if(b==="v"+sys.version || b===sys.version) return "";
-  return ` <span class="muted" style="font-size:12px">(${esc(b)})</span>`;
-}
 // The build's source date (`built_at`: SOURCE_DATE_EPOCH, else the commit
 // time, else the compile time; crates/plurxd/build_support/source_date.rs),
 // shortened for a UI: the date distinguishes one deploy from another, the
@@ -62,68 +55,6 @@ function buildLabel(){
   const b=s.build;
   if(b && b!=="unknown" && b!=="v"+v && b!==v) return `${v} · ${b}`;
   return `${v} · dated ${sourceDateLabel(s.built_at)}`;
-}
-// What the boot probe found out about tone-mapping HDR on this machine.
-//
-// Worth a line of its own because falling back to the CPU chain is *silent*:
-// everything still plays, 4K just stays slow, and there is nothing on screen to
-// distinguish "this box has no GPU tone-map" from "the driver refused the
-// graph" — which are the difference between shrugging and installing a package.
-// Rejected candidates remain available in a collapsed disclosure, so a working
-// GPU selection is not buried under diagnostics from the other probes.
-//
-// The Metal graph is proved here like any other, but sessions reach it only
-// through Mac video processing, so node selection stays on the CPU chain when
-// it passes. The HDR line follows that context: green Metal when it is on and
-// has observed the graph; otherwise the node's own selection, with a note that
-// Metal matched the CPU picture and what it is waiting on.
-function toneMapHtml(tm, mac){
-  if(!tm) return `<span class="muted">—</span>`;
-  const verdicts=tm.verdicts||[];
-  const metal=verdicts.find(v=>v.pipeline==="vt_tonemap_metal"&&v.passed);
-  const macMetal=mac&&mac.hdr10_metal||{};
-  const macReady=!!(metal&&mac&&mac.enabled&&macMetal.availability==="available");
-  const gpu=macReady||!!(tm.selected&&tm.selected!=="cpu");
-  // Everything the probe rejected. The CPU chain is the reference the others
-  // are measured against rather than a candidate, so it never appears as one —
-  // "CPU tone-map: 1.0× — not selected" is a line that tells nobody anything.
-  // A candidate this FFmpeg build cannot express is a platform fact, listed
-  // after the rejections and never counted as a reason for falling back.
-  const rejected=verdicts.filter(v=>!v.passed && !v.unavailable && v.pipeline!==tm.selected);
-  const unavailable=verdicts.filter(v=>v.unavailable);
-  const head = gpu
-    ? `<span style="color:var(--good)">${esc(macReady?metal.label:tm.selected_label)}</span>`
-    : esc(tm.selected_label||"CPU tone-map");
-  if(!tm.ran){
-    // Not probed is not the same as everything failing, and the reason says
-    // which — usually "software encoder", where a GPU graph would have to
-    // download every frame anyway and there is nothing to gain.
-    const why=(tm.verdicts||[])[0];
-    return `${head} <span class="muted">(${esc(why&&why.rejected||"not probed")})</span>`;
-  }
-  // A CPU selection after a real probe is a *fallback*, and saying so is the
-  // whole point of this line: everything still plays, 4K just stays slow, and
-  // without this there is nothing on screen to distinguish a box with no GPU
-  // tone-map from one whose driver refused the graph.
-  let note="";
-  if(metal&&!macReady){
-    const speed=Number.isFinite(metal.speedup)?` at ${metal.speedup.toFixed(2)}× the CPU chain`:"";
-    const waiting=!(mac&&mac.enabled)
-      ? "HDR uses it once Mac video processing is on in Settings → Developer"
-      : macMetal.availability==="unavailable"
-        ? `Mac video processing reports it unavailable (${esc(macMetal.reason||"unknown")})`
-        : "Mac video processing is still checking it";
-    note=` <span class="muted">— ${esc(metal.label)} matched the CPU picture${speed}; ${waiting}</span>`;
-  } else if(!gpu && rejected.length){
-    note=` <span class="muted">— fell back</span>`;
-  }
-  const rows=rejected.concat(unavailable).map(v=>
-    `<div class="muted" style="font-size:12px">${esc(v.label)}: ${esc(v.rejected||"rejected")}</div>`
-  ).join("");
-  const details=rows
-    ? `<details class="muted" style="margin-top:4px;font-size:12px"><summary style="cursor:pointer">Probe details</summary><div style="margin-top:6px;overflow-wrap:anywhere">${rows}</div></details>`
-    : "";
-  return `${head}${note}${details}${tm.census?censusMount(tm.census):""}`;
 }
 function censusMount(census){
   return census?`<div id="tone-map-census" style="margin-top:8px">${toneMapCensusHtml(census)}</div>`:"";
@@ -264,46 +195,6 @@ async function remeasureStorage(btn){
       replaceSystemCard("system-storage-card",systemStorageCard(SETTINGS_DATA.sys));
     }
   }catch(e){ toast(e.message); btn.disabled=false; btn.textContent=was; }
-}
-function playbackSummaryCard(events){
-  const rows=Array.isArray(events)?events:[];
-  const starts={};
-  rows.filter(e=>e.event==="ttff"&&Number.isFinite(e.ms)).forEach(e=>
-    (starts[e.method||"unknown"]||(starts[e.method||"unknown"]=[])).push(Number(e.ms)));
-  const pct=(a,p)=>{ const s=a.slice().sort((x,y)=>x-y); return s.length?s[Math.min(s.length-1,Math.floor((s.length-1)*p))]:null; };
-  const ttff=Object.entries(starts).sort().map(([method,values])=>
-    `<span class="stgpath">${esc(method)}</span><span>p50 ${pct(values,.5)} ms · p95 ${pct(values,.95)} ms <span class="muted">(${values.length})</span></span>`).join("");
-  const stalls={supply:0,decode:0,other:0};
-  rows.filter(e=>e.event==="stall").forEach(e=>{ const d=e.detail||""; stalls[d.includes("supply")?"supply":d.includes("decode")?"decode":"other"]++; });
-  const suspended=rows.filter(e=>e.event==="resume"&&Number.isFinite(e.ms)).reduce((n,e)=>n+e.ms,0)/1000;
-  return `<div class="card"><h2 class="section" style="margin-top:0">Playback <span class="muted">(7 days)</span></h2>
-    ${ttff?`<div class="stgtable">${ttff}</div>`:`<span class="muted">No time-to-first-frame rows yet.</span>`}
-    <div class="hint">Stalls: ${stalls.supply} supply · ${stalls.decode} decode · ${stalls.other} other<br>
-      Encoder suspended: ${suspended.toFixed(1)} seconds · ${rows.length} stored event${rows.length===1?'':'s'} shown</div></div>`;
-}
-// A segment request that arrives before its media exists waits rather than
-// failing, under a per-viewer cap and a node-wide one. When either refuses, the
-// player gets a 503 — and this row is the only place on the node that says how
-// many are parked, what ceiling they are against, and which cap turned anything
-// away.
-//
-// The two refusal classes are named apart on purpose, because they argue for
-// opposite actions. Refusals against one viewer's cap are that cap doing its
-// job on a client asking for too much at once; raising the node setting fixes
-// nothing. Refusals against the node cap are the ones that say the ceiling is
-// sized for a smaller machine, so this is the one that points at the setting,
-// and it says so.
-function blockedGetsHtml(b){
-  if(!b) return `<span class="muted">not reported by this server</span>`;
-  const waiting=Number(b.waiting)||0, cap=Number(b.cap)||0;
-  const viewer=Number(b.refused_session_busy)||0, node=Number(b.refused_pool_full)||0;
-  const head=`${waiting} of ${cap} waiting`;
-  if(!viewer&&!node) return `${head} <span class="muted">· none refused since start-up</span>`;
-  const parts=[];
-  if(viewer) parts.push(`${viewer} refused for a single player's limit`);
-  if(node) parts.push(`<span style="color:var(--bad)">${node} refused because this server was full</span>`);
-  const advice=node?`<div class="muted" style="margin-top:2px">Raising “Waiting segment requests” under Streaming is what changes the second number. The first one it will not change.</div>`:"";
-  return `${head} <span class="muted">· since start-up:</span> ${parts.join(" · ")}${advice}`;
 }
 function ffmpegSupportWarning(sys){
   const support=sys.ffmpeg_support;

@@ -861,7 +861,6 @@ pub struct AppState {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) m7_experiment_dir: Option<PathBuf>,
     /// Bounded authenticated client for node-local activity snapshots.
-    #[allow(dead_code)] // aggregation child #326 is the first consumer
     pub peer_activity: crate::http::internal_activity::PeerActivityClient,
     /// Five-second cache for authenticated, bounded cluster-status fan-out.
     /// This is process-local diagnostics state and never writes to Store.

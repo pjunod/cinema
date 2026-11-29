@@ -56,7 +56,6 @@ enum PlayerOptionMenuPalette {
     /// would select the primary level of the player's inherited white style,
     /// leaving white labels on a light popover.
     static let foreground = UIColor.label
-    static let secondaryForeground = UIColor.secondaryLabel
 }
 
 private struct PlayerOptionMenuButtonStyle: ButtonStyle {
@@ -3214,21 +3213,6 @@ struct PlayerView: View {
         .foregroundStyle(Color(uiColor: PlayerOptionMenuPalette.foreground))
         .presentationCompactAdaptation(.popover)
     }
-
-    private func optionMenuSection<Content: View>(
-        _ title: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        Group {
-            Text(title.uppercased())
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color(uiColor: PlayerOptionMenuPalette.secondaryForeground))
-                .padding(.horizontal, 10)
-                .padding(.top, 4)
-            content()
-            Divider()
-        }
-    }
     #endif
 
     @ViewBuilder
@@ -4020,16 +4004,8 @@ struct PlaybackStatsView: View {
         }
     }
 
-    private func yesNo(_ value: Bool?) -> String {
-        value.map { $0 ? "Yes" : "No" } ?? "—"
-    }
-
     private var playbackTone: PlaybackStatTone {
         stallTone(controller.stalls)
-    }
-
-    private var bufferTone: PlaybackStatTone {
-        runwayTone(controller.bufferedRunwaySeconds())
     }
 
     private var networkTone: PlaybackStatTone {
@@ -4089,17 +4065,6 @@ struct PlaybackStatsView: View {
         guard let milliseconds else { return .muted }
         if milliseconds > 20_000 { return .critical }
         if milliseconds > 8_000 { return .warning }
-        return .neutral
-    }
-
-    private func requestIdleTone(
-        _ seconds: Int?,
-        suspended: Bool = false
-    ) -> PlaybackStatTone {
-        if suspended { return .good }
-        guard let seconds else { return .muted }
-        if seconds > 20 { return .critical }
-        if seconds > 8 { return .warning }
         return .neutral
     }
 

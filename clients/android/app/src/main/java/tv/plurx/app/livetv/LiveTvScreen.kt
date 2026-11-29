@@ -182,8 +182,7 @@ fun LiveTvScreen(
         onDispose { activity?.let(controller::unbindDisplayMode) }
     }
     val componentActivity = activity as? ComponentActivity
-    val canUsePip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-        context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    val canUsePip = context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
 
     // Key on the token as well: `Session.token` is a plain global, not Compose
     // state, so a profile switch that keeps this screen composed would leave
@@ -382,7 +381,6 @@ fun LiveTvScreen(
 
     fun enterPip() {
         val target = componentActivity ?: return
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         // Retain only if the system actually took us into PiP. Setting the flag
         // first and discarding the Boolean latched it permanently whenever PiP
         // was refused — which it is on any device where the user has turned

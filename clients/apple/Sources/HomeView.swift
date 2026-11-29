@@ -223,10 +223,6 @@ struct HomeView: View {
         "\(model.origin)|\(Session.shared.credentials.token ?? "signed-out")|\(scenePhase == .active)|\(model.phase)|\(selectedTab)"
     }
 
-    private var recordingsTabLabel: String {
-        guard let count = dvr.overview?.counts.attention, count > 0 else { return "Recordings" }
-        return "Recordings · \(count)"
-    }
 }
 
 private struct AppDestinations: ViewModifier {
@@ -967,19 +963,6 @@ struct IOSHomeHeroLayout: ViewModifier {
     }
 }
 #endif
-
-private struct EmptyLibraryCategory: View {
-    let title: String
-    var body: some View {
-        ContentUnavailableView(
-            "No \(title)",
-            systemImage: "rectangle.stack",
-            description: Text("No matching library shares are configured on this server.")
-        )
-        .background(Palette.bg.ignoresSafeArea())
-        .navigationTitle(title)
-    }
-}
 
 private func episodeSubtitleForHero(_ item: Item) -> String {
     var parts: [String] = []

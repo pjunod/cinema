@@ -58,13 +58,6 @@
 //! enough to emit frames is still producing a film with holes in it, and the
 //! frames arriving afterwards are exactly what made this invisible before.
 
-// M3a lands the grammar, the accumulator and their whole test suite as one
-// reviewable piece; M3b is what wires them into the producer. Until then
-// nothing outside these tests calls any of it, which is the point of the split
-// — the subtle logic (window boundary, repeat provenance, saturation) gets
-// reviewed on its own, before it is threaded through a 36,000-line file.
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -95,11 +88,6 @@ pub const DIAGNOSTIC_DRAIN_BUDGET: Duration = Duration::from_millis(2_000);
 /// megabytes without a newline; keeping all of it would make memory a function
 /// of the stream rather than of the parser.
 pub const MAX_DIAGNOSTIC_LINE_BYTES: usize = 16 * 1024;
-
-/// Automatic decoder actions for one recovery epoch — shared across the
-/// initial retry and any later automatic replacement, not one per attempt.
-/// One, so a failing plan is replaced once and not repeatedly.
-pub const AUTOMATIC_PRODUCER_RECOVERY_LIMIT: u32 = 1;
 
 // The message that opens a primary record used to be a constant here. It is a
 // contract field now, and the reason is not hypothetical: FFmpeg 9 does not
@@ -607,6 +595,7 @@ impl DiagnosticGrammar {
             && (self.advisory_action || self.contract.attributes_every_failure)
     }
 
+    #[cfg(test)]
     pub fn contract(&self) -> &DiagnosticContract {
         &self.contract
     }
@@ -704,6 +693,7 @@ impl DiagnosticGrammar {
     /// for, and the context addresses when it says those are load-bearing.
     /// Whether this build attributes every failed packet, and therefore
     /// whether the windowed fault rule can fire against it at all.
+    #[cfg(test)]
     pub fn attributes_every_failure(&self) -> bool {
         self.contract.attributes_every_failure
     }
@@ -890,6 +880,7 @@ impl HealthAccumulator {
     /// Whether this build's attribution frequency was qualified for the
     /// windowed rule, and therefore whether a window of five here is the
     /// evidence that rule was designed around.
+    #[cfg(test)]
     pub fn windowed_action_qualified(&self) -> bool {
         self.windowed_action_qualified
     }
@@ -998,38 +989,47 @@ impl HealthAccumulator {
         self.contract_qualified_records
     }
 
+    #[cfg(test)]
     pub fn errors_in_window(&self) -> usize {
         self.window.len()
     }
 
+    #[cfg(test)]
     pub fn selected_repeat_summaries(&self) -> u64 {
         self.selected_repeat_summaries
     }
 
+    #[cfg(test)]
     pub fn selected_repeated_messages(&self) -> u64 {
         self.selected_repeated_messages
     }
 
+    #[cfg(test)]
     pub fn unrelated_repeat_summaries(&self) -> u64 {
         self.unrelated_repeat_summaries
     }
 
+    #[cfg(test)]
     pub fn ambiguous_repeat_summaries(&self) -> u64 {
         self.ambiguous_repeat_summaries
     }
 
+    #[cfg(test)]
     pub fn malformed_lines(&self) -> u64 {
         self.malformed_lines
     }
 
+    #[cfg(test)]
     pub fn invalid_utf8_lines(&self) -> u64 {
         self.invalid_utf8_lines
     }
 
+    #[cfg(test)]
     pub fn observation_complete(&self) -> bool {
         self.observation_complete
     }
 
+    #[cfg(test)]
     pub fn oversized_lines(&self) -> u64 {
         self.oversized_lines
     }
@@ -1045,6 +1045,7 @@ impl HealthAccumulator {
     /// perfectly. What is missing is the grammar that would make any of it
     /// mean something, and an attempt whose output nobody could read cannot
     /// certify that output as clean.
+    #[cfg(test)]
     pub fn grammar_available(&self) -> bool {
         self.grammar_available
     }
@@ -1540,6 +1541,7 @@ pub fn diagnostic_policy() -> &'static DiagnosticPolicy {
 pub const QUALIFIED_STDERR_MODE: &str = "repeat+level+error";
 
 /// What every unqualified build has always used, and keeps using.
+#[cfg(test)]
 pub const LEGACY_STDERR_MODE: &str = "error";
 
 /// One attempt's diagnostic stream, owned rather than detached.
@@ -1559,8 +1561,6 @@ pub struct ObservedDiagnostics {
     /// died is a session whose telemetry silently stopped, and joining it is
     /// how that becomes visible.
     progress: Option<tokio::task::JoinHandle<()>>,
-    /// Set when there was never a reader to join.
-    unobserved: bool,
 }
 
 impl std::fmt::Debug for ObservedDiagnostics {
@@ -1584,18 +1584,9 @@ impl ObservedDiagnostics {
         Self {
             plan_digest,
             contract_id,
-            unobserved: reader.is_none(),
             reader,
             progress,
         }
-    }
-
-    pub fn plan_digest(&self) -> &str {
-        &self.plan_digest
-    }
-
-    pub fn diagnostic_contract(&self) -> Option<&str> {
-        self.contract_id.as_deref()
     }
 
     /// Wait for the diagnostic stream to reach EOF, bounded, and produce the
@@ -1662,11 +1653,6 @@ impl ObservedDiagnostics {
             exit_disposition,
         )
     }
-
-    /// Whether this attempt ever had a diagnostic stream to read.
-    pub fn is_unobserved(&self) -> bool {
-        self.unobserved
-    }
 }
 
 impl Drop for ObservedDiagnostics {
@@ -1692,6 +1678,7 @@ impl Drop for ObservedDiagnostics {
 /// rather than mutating a shared one, so the only way to obtain an attempt's
 /// health is to join its reader — which is what makes "the reader died" and
 /// "the stream was clean" different answers instead of the same silence.
+#[cfg(test)]
 pub(crate) async fn read_diagnostics<R>(
     stream: R,
     grammar: Option<DiagnosticGrammar>,
@@ -3026,11 +3013,11 @@ mod tests {
     #[tokio::test]
     async fn an_attempt_with_no_reader_is_unqualified() {
         let diagnostics = ObservedDiagnostics::new("d".to_owned(), None, None, None);
-        assert!(diagnostics.is_unobserved());
         let receipt = diagnostics
             .settle(DIAGNOSTIC_DRAIN_BUDGET, ExitDisposition::CleanEnd)
             .await;
         assert_eq!(receipt.qualification, Qualification::Unqualified);
+        assert!(!receipt.observation_complete);
     }
 
     /// A failed termination never qualifies, however clean the stream was: the

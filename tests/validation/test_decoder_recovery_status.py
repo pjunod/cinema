@@ -1799,7 +1799,6 @@ class DecoderRecoveryStatusContract(unittest.TestCase):
             ("VIDEO_DECODE_ERROR_LIMIT", "usize = 5"),
             ("DIAGNOSTIC_DRAIN_BUDGET", "Duration = Duration::from_millis(2_000)"),
             ("MAX_DIAGNOSTIC_LINE_BYTES", "usize = 16 * 1024"),
-            ("AUTOMATIC_PRODUCER_RECOVERY_LIMIT", "u32 = 1"),
         ):
             with self.subTest(constant=name):
                 self.assertIn(f"pub const {name}: {value};", health)

@@ -534,10 +534,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     //      the same NFO element. Storing the neighbouring fact a second,
     //      different way is a tax every future reader pays.
     //
-    // Revisit if a real library makes the filtered page slow. The number to
-    // beat is the *unfiltered* page on that same library, not zero: both scan
-    // the same partition and sort it in a temp B-tree, so the filter moves
-    // the constant, never the class.
+    // The filtered and unfiltered pages scan the same partition and sort
+    // in a temporary B-tree. The filter changes the constant cost.
     //
     // NOT NULL DEFAULT '[]', like `tags`: "the provider named no genres" and
     // "nobody has asked yet" are deliberately not distinguished here, because

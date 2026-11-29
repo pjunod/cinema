@@ -2,7 +2,6 @@ package tv.plurx.app.ui
 
 import android.annotation.SuppressLint
 import android.graphics.Color
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
@@ -13,7 +12,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
-import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -116,7 +114,7 @@ fun ReaderScreen(itemId: Long, fileId: Long, onExit: () -> Unit) {
                         settings.allowFileAccess = false
                         settings.allowContentAccess = false
                         settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) settings.safeBrowsingEnabled = true
+                        settings.safeBrowsingEnabled = true
 
                         addJavascriptInterface(ReaderBridge { event, message ->
                             when (event) {
@@ -161,7 +159,6 @@ fun ReaderScreen(itemId: Long, fileId: Long, onExit: () -> Unit) {
                                 return true
                             }
 
-                            @RequiresApi(Build.VERSION_CODES.O_MR1)
                             override fun onSafeBrowsingHit(
                                 view: WebView,
                                 request: WebResourceRequest,

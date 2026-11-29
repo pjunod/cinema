@@ -238,20 +238,6 @@ function statsRunwayTone(seconds,suspended){
   if(seconds<5) return "warn";
   return "good";
 }
-function statsIdleTone(milliseconds,suspended){
-  if(suspended) return "good";
-  if(milliseconds==null) return "muted";
-  if(milliseconds>20000) return "bad";
-  if(milliseconds>8000) return "warn";
-  return "";
-}
-function statsRateTone(rate,ahead,suspended,final){
-  if(suspended||final) return "good";
-  if(rate==null) return "muted";
-  if(rate<.65&&(ahead||0)<2) return "bad";
-  if(rate<1&&(ahead||0)<10) return "warn";
-  return "good";
-}
 function vodServerState(health){
   if(!health) return "VOD HLS · Waiting for demand";
   switch(health.producer_state){
@@ -277,11 +263,6 @@ function vodHealthWord(health){
     case "failed": return "Failed";
     default: return "VOD";
   }
-}
-function playbackModeName(player){
-  if(player&&player.vod) return "VOD HLS";
-  if(player&&player.sessionId) return "Live HLS";
-  return "Progressive file";
 }
 function playbackModeDetail(player){
   if(player&&player.vod) return "VOD HLS · fixed, seekable timeline";

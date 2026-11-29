@@ -837,28 +837,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- Suspend loaders used by individual screens --------------------------
 
-    /**
-     * Walk every page of one library in the server's order, handing each page
-     * over as it arrives.
-     *
-     * No screen calls this any more. The library grid pages on demand through
-     * [LibraryPager] (built by [libraryPager]): it sends the grid's own sort to
-     * the server, merges the server-sorted cursors by the DTO's `sort_title`,
-     * and a sort change builds a new pager that re-fetches. `sortMerged` no
-     * longer exists. The whole-walk path for a server without `sort_title` is
-     * `LibraryPager.loadLegacyWholeCollection`, not this function.
-     * NATIVE-LIBRARY-PAGING §6 deletes that legacy walk one release after the
-     * 5.1 server; this function should go with it.
-     */
-    suspend fun libraryPages(id: Long, sort: String = "title", onPage: (List<Item>) -> Unit) {
-        var offset = 0
-        do {
-            val page = api().libraryItems(id, limit = 200, offset = offset, sort = sort)
-            if (page.items.isNotEmpty()) onPage(page.items)
-            offset += page.items.size
-        } while (page.items.isNotEmpty() && offset < page.total)
-    }
-
     suspend fun search(query: String): List<Item> = api().search(query.trim()).results
 
     suspend fun itemDetail(id: Long): ItemDetail = api().item(id)

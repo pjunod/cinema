@@ -179,7 +179,6 @@ function loadSettingsKey(key,generation,cacheResult=true){
     if(key==="dvConversions") DV_SETTINGS_POLL_AT=Date.now()+DV_PROGRESS_POLL_MS;
     if(key==="settings") cacheSettings(value);
     if(key==="trakt") cacheTrakt(value);
-    if(key==="cluster") CLUSTER_LOADED=true;
     return value;
   },error=>{
     fenceHttps();
@@ -355,7 +354,7 @@ async function viewSettings(generation=++PAGE_RENDER_GENERATION,reset=true){
     SETTINGS=null; TRAKT=null; TRAKT_EDIT=false; SETTINGS_DATA={};
     SETTINGS_LOADED.clear(); SETTINGS_LOADS.clear();
     DV_SETTINGS_POLL_AT=0;
-    CLUSTER_LOADED=false; forgetJoinToken();
+    forgetJoinToken();
   }
   const tab=settingsTab();
   // A same-section reload (Refresh nodes) redraws through the loading shell;

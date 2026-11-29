@@ -98,7 +98,7 @@ final class DiagnosticReportModel: ObservableObject {
             guard !Task.isCancelled, draft?.id == value.id else { return }
             collected.description = draft?.description ?? ""; draft = collected
             await persist(collected); busy = false
-            message = "Frozen local report. Review its coverage before sending. Missing server evidence does not prevent saving."
+            message = "Frozen local report. Review its coverage before sharing the ZIP. You can save it with partial server evidence."
         }
     }
     func resume(_ row: DiagnosticStore.Draft) {

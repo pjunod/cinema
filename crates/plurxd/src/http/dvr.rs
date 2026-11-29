@@ -28,7 +28,6 @@ use plurx_core::dvr::{
     DVR_MIN_USEFUL_S, DVR_PAD_MAX_S, DVR_RECORDINGS_LIST_PAGE, DVR_REMINDERS_PER_USER_MAX,
     DVR_RULES_MAX, DVR_RULE_NAME_MAX, DVR_SCHEDULE_DAYS_MAX,
 };
-use plurx_core::store::keys;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -2097,13 +2096,7 @@ pub(crate) async fn ack_reminder(
 
 /// Whether a rule matches a guide programme on a channel.
 ///
-/// Not called from a route: the scheduler in the owner loop is its only
-/// caller, and it lands with the engine.
-#[allow(dead_code)]
-///
-/// Lives here rather than in the engine because the rule editor and the
-/// scheduler have to agree about it exactly: a preview that disagreed with
-/// what actually gets recorded would be worse than no preview.
+/// The rule editor and scheduler use the same matching rules.
 pub(crate) fn rule_matches(rule: &DvrRule, channel_id: &str, programme: &LiveTvProgramme) -> bool {
     if !rule.enabled {
         return false;
@@ -2129,22 +2122,6 @@ pub(crate) fn rule_matches(rule: &DvrRule, channel_id: &str, programme: &LiveTvP
         );
     }
     true
-}
-
-/// Every settings key this feature owns, in one place, so a future audit of
-/// what the DVR reads does not have to grep for `dvr.` across the tree.
-#[allow(dead_code)]
-pub(crate) fn dvr_setting_keys() -> [&'static str; 8] {
-    [
-        keys::DVR_ENABLED,
-        keys::DVR_ROOT,
-        keys::DVR_FREE_FLOOR_GB,
-        keys::DVR_TUNER_RESERVE,
-        keys::DVR_PAD_START_S,
-        keys::DVR_PAD_END_S,
-        keys::DVR_REMINDER_LEAD_S,
-        keys::DVR_WEBHOOK_URL,
-    ]
 }
 
 #[cfg(test)]

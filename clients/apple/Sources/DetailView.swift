@@ -3297,17 +3297,6 @@ struct DetailView: View {
         #endif
     }
 
-    private func metaLine(_ item: Item, durationMs: Int?) -> String {
-        var parts: [String] = []
-        if item.kind == "episode" {
-            if let show = item.showTitle { parts.append(show) }
-            if let s = item.seasonNumber, let e = item.episodeNumber { parts.append("S\(s) · E\(e)") }
-        }
-        if let y = item.year { parts.append(String(y)) }
-        if let d = durationMs, d > 0 { parts.append(formatTime(d)) }
-        return parts.joined(separator: "   ·   ")
-    }
-
     private func playbackSubtitle(_ item: Item) -> String? {
         guard item.kind == "episode" else { return nil }
         var parts: [String] = []

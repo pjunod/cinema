@@ -362,21 +362,6 @@ function paintActivityBody(d,recording=[],dvrState={loaded:true,error:null,next:
     if(summary&&summary.focus) summary.focus();
   }
 }
-function liveTvActivityRows(rows,nodeNames){
-  if(!Array.isArray(rows)||rows.length===0) return "";
-  return `<h2 class="section">Live television</h2>
-    <div class="tbl"><table><thead><tr><th>Channel</th><th>On now</th><th>Viewer</th>
-      <th>Owner</th><th>Encoder</th><th>Age</th></tr></thead><tbody>
-      ${rows.map(row=>`<tr>
-        <td><b>${esc(row.channel_number)}</b> · ${esc(row.channel_name)}</td>
-        <td>${row.programme_title?esc(row.programme_title):'<span class="muted">—</span>'}</td>
-        <td>${esc(row.user)}</td>
-        <td>${esc(nodeNames[row.owner_node_id]||row.owner_node_id)}</td>
-        <td>${esc(row.encoder)} · ${esc(row.output_height)}p</td>
-        <td>${esc(Math.round(row.age_seconds/60))} min · ${esc(row.state)}</td>
-      </tr>`).join("")}
-    </tbody></table></div>`;
-}
 // Anything holding a tuner and writing to a disk is attributable from inside
 // the product, and stoppable from it. The Stop here is `DELETE /dvr/recordings`
 // and nothing else: `stopSession` and `DELETE /activity/sessions/{id}` are the
@@ -468,15 +453,6 @@ async function loadMoreActivityDvr(){
       paintActivityBody(ACTIVITY_SNAPSHOT,ACTIVITY_DVR.rows,ACTIVITY_DVR);
   }
 }
-// 202, not 204: the capture stops when the owner's next tick closes the file,
-// and only the owner may write the terminal state. So the button asks, and
-// then watches the row until it is no longer `recording` — which is also the
-// moment the tuner it was holding is free for somebody to watch.
-function stopDvrRecording(id){
-  const row=ACTIVITY_DVR.rows.find(row=>(row.recording_id||row.id)===id);
-  return liveTvStopRecording(id,row&&row.title);
-}
-
 // Every child process this node is running (plan P-02 §3.2): what it is for,
 // why it runs at the priority it does, what the kernel reports, and a stop.
 // Anything that uses real hardware is visible here. The server sends the

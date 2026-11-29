@@ -61,10 +61,6 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         val start = intent.getLongExtra(ReminderAlarms.EXTRA_AIRING_START, 0)
         val manager = NotificationManagerCompat.from(context)
         manager.createNotificationChannel(
-            // Beside `offline-downloads`, but built through the compat API
-            // rather than `NotificationChannel` directly: that one is API 26
-            // and this app's minSdk is 23, and a reminder that silently never
-            // appears on an older phone is worse than no reminder at all.
             NotificationChannelCompat.Builder(CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
                 .setName(context.getString(R.string.reminder_channel))
                 .build(),

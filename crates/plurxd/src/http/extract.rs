@@ -717,15 +717,8 @@ impl CacheOnlyAdminClosure {
 /// Build with [`ScopedKey::require`] inside a handler rather than as an
 /// extractor generic, so the scope a route needs is written in that route's
 /// own body where it can be read.
-// Unused until the `/api/v1/scan` routes it guards land (integration plan
-// P3). It lives here now rather than arriving with them because the auth
-// matrix — key-only, scope-exact, revocation-first — is the security claim
-// keys exist to make, and it is written and tested beside the credential it
-// belongs to. `ApiKey::allows` is covered by the tests below.
-#[allow(dead_code)]
 pub struct ScopedKey(pub plurx_core::domain::ApiKey);
 
-#[allow(dead_code)]
 impl ScopedKey {
     /// Extract a key from the request and require `scope`.
     ///

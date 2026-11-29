@@ -319,9 +319,6 @@ object LiveTvGuideReducer {
 
     fun window(now: Long, slotSeconds: Long = SLOT_SECONDS, slots: Int = VISIBLE_SLOTS): LiveTvGuideWindow {
         val slot = if (slotSeconds > 0) slotSeconds else SLOT_SECONDS
-        // `Math.floorMod` is API 24 and `minSdk` is 23 with no core-library
-        // desugaring, so opening the guide would have thrown NoSuchMethodError
-        // on an API 23 device — and a JVM unit test cannot see that.
         val start = now - now.mod(slot)
         return LiveTvGuideWindow(start, start + slots * slot)
     }

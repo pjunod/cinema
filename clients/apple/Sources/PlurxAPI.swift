@@ -477,12 +477,6 @@ struct PlurxAPI {
         try await put("items/\(itemId)/reading-state", body: state)
     }
 
-    func deleteReadingState(itemId: Int, fileId: Int) async throws {
-        try await deleteNoContent("items/\(itemId)/reading-state", query: [
-            URLQueryItem(name: "file_id", value: String(fileId)),
-        ])
-    }
-
     func setWatched(itemId: Int, watched: Bool) async throws -> MutationResponse {
         try await post("items/\(itemId)/\(watched ? "scrobble" : "unscrobble")")
     }

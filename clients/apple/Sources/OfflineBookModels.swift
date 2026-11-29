@@ -50,15 +50,5 @@ struct OfflineBook: Codable, Identifiable, Equatable {
             && publication != nil && limits != nil && revision != nil
     }
 
-    func isSameEdition(
-        serverInstanceId: String,
-        userId: Int,
-        itemId: Int,
-        fileId: Int,
-        revision: ReadingRevision
-    ) -> Bool {
-        self.serverInstanceId == serverInstanceId && self.userId == userId
-            && self.itemId == itemId && self.fileId == fileId && self.revision == revision
-    }
 }
 #endif

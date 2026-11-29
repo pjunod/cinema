@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -27,7 +27,6 @@ use crate::state::AppState;
 
 pub const PATH: &str = "/_internal/v1/activity-snapshot";
 pub const SOURCE_STOP_PATH: &str = "/_internal/v1/activity-source-processed-stop";
-#[allow(dead_code)] // aggregation child #326 calls the pre-wired client
 pub const TIMEOUT: Duration = Duration::from_secs(2);
 const SOURCE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTIVITY_SNAPSHOT_REUSE: Duration = Duration::from_secs(1);
@@ -303,7 +302,6 @@ pub struct ActivityDelivery {
     pub delivered_bps: Option<i64>,
 }
 
-#[allow(dead_code)] // consumed by #326 once this dependency merges
 #[derive(Clone, Debug, PartialEq)]
 pub enum PeerActivityOutcome {
     Answered(Box<ActivitySnapshot>),
@@ -436,7 +434,6 @@ pub fn prometheus_cluster_activity() -> String {
     out
 }
 
-#[allow(dead_code)] // wired now so #326 does not need state/main territory
 #[derive(Clone)]
 pub struct PeerActivityClient {
     directory: Directory,
@@ -1423,10 +1420,10 @@ fn attach_dvr_snapshot(
     snapshot.dvr = Some(bounded);
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|duration| i64::try_from(duration.as_millis()).ok())
         .unwrap_or_default()

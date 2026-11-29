@@ -63,9 +63,6 @@ const BORROWED = [
   "activityWatchingHtml",
   "activitySourceProcessedHtml",
   "activityReceiverProcessedHtml",
-  // Live TV rows are drawn by the same painter and name their owner node
-  // through the same roster map, so they are borrowed rather than stubbed.
-  "liveTvActivityRows",
   // DVR cards/details have a full-browser regression in dvr-ui.browser.cjs.
   "liveTvNowSeconds",
   "durableDuration",

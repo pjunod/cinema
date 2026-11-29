@@ -2,7 +2,6 @@ package tv.plurx.app.ui
 
 import android.annotation.SuppressLint
 import android.graphics.Color
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
@@ -14,7 +13,6 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
-import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -142,7 +140,7 @@ fun OfflineBookReaderScreen(bookId: String, onExit: () -> Unit) {
                         settings.allowContentAccess = false
                         settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
                         settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) settings.safeBrowsingEnabled = true
+                        settings.safeBrowsingEnabled = true
 
                         addJavascriptInterface(OfflineReaderBridge { event ->
                             when (event.event) {
@@ -232,7 +230,6 @@ fun OfflineBookReaderScreen(bookId: String, onExit: () -> Unit) {
                                 return true
                             }
 
-                            @RequiresApi(Build.VERSION_CODES.O_MR1)
                             override fun onSafeBrowsingHit(
                                 view: WebView,
                                 request: WebResourceRequest,

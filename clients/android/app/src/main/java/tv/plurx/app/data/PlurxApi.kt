@@ -282,8 +282,6 @@ interface PlurxApi {
     /** Legacy signatures retain precise Local IDs. Shared admission needs its own DTO adapter. */
     suspend fun decision(id: Long, caps: Map<String, String>): Decision =
         decisionForContext(PlaybackFileContext.local(id), caps)
-    suspend fun decisionV2(id: Long, request: Map<String, String>, body: DecisionCapsReq, linkReceipt: String? = null): Decision =
-        decisionV2ForContext(PlaybackFileContext.local(id), request, body, linkReceipt)
     suspend fun pgsOverlayManifest(id: Long, track: Long): Response<ResponseBody> =
         pgsOverlayManifestForContext(PlaybackFileContext.local(id), track)
     suspend fun pgsOverlayObject(id: Long, track: Long, generation: String, hash: String): Response<ResponseBody> =

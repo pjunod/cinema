@@ -984,12 +984,6 @@ final class AppModel: ObservableObject {
             .map { $0 }
     }
 
-    func libraryName(for item: Item, in collection: LibraryCollection? = nil) -> String? {
-        let candidates = collection?.libraries ?? libraries
-        guard candidates.count > 1, let id = item.libraryId else { return nil }
-        return candidates.first(where: { $0.id == id })?.name
-    }
-
     func libraryPage(_ libraryId: Int, sort: LibrarySort, offset: Int, presence: LibraryPresence = .disk) async throws -> Page {
         do {
             return try await requireAPI().libraryItems(libraryId, sort: sort, offset: offset, limit: 200, presence: presence)

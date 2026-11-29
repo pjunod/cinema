@@ -1248,8 +1248,6 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 // The slot serializes/checks the actual current process; the
                 // manifest must remain available to its output writer.
                 drop(manifest);
-                // TODO(m3-wire): session progress clock — the manager's motion
-                // clock replaces this no-op touch when it attaches.
                 match perform_driver_step(shared, rendition, step).await {
                     Ok(_) => {}
                     Err(error) => {

@@ -24,7 +24,6 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.font.FontWeight
-import tv.plurx.app.data.AudioStream
 import tv.plurx.app.data.AudioTrack
 import tv.plurx.app.data.DynamicRange
 import tv.plurx.app.data.MediaFileDto
@@ -422,14 +421,6 @@ internal fun dynamicRangeLabel(range: String?): String = when (range) {
     DynamicRange.HLG -> "HLG"
     DynamicRange.SDR -> "SDR"
     else -> range?.replace('_', ' ')?.uppercase().orEmpty().ifBlank { "Unknown" }
-}
-
-private fun preferredAudioFact(streams: List<AudioStream>): MediaFact? {
-    val stream = streams.firstOrNull { it.title?.contains("atmos", ignoreCase = true) == true }
-        ?: streams.firstOrNull { it.default }
-        ?: streams.firstOrNull()
-        ?: return null
-    return audioFact(stream.codec, stream.channels, stream.title)
 }
 
 private fun audioFact(codec: String?, channels: Int?, title: String?): MediaFact? {

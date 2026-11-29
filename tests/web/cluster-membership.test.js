@@ -2671,7 +2671,6 @@ test("the join token is never written to browser storage or a URL", () => {
   // An absence property, so it is asserted over the source of every function
   // that touches the token rather than by running one of them.
   const handlers = [
-    "loadCluster",
     "joinPanel",
     "joinTokenHtml",
     "mintJoinToken",
@@ -2810,13 +2809,13 @@ test("the Cluster tab is registered and dispatched", () => {
 });
 
 test("late cluster work can repaint only a live Settings route", () => {
-  // loadCluster, token minting, and removal all resolve after a network await.
+  // Settings loading, token minting, and removal resolve after a network await.
   // Their shared render choke point must reject a stale completion after the
   // user has navigated elsewhere, even though the selected tab remains in
   // localStorage.
   const renderSettings = shippedSource("renderSettings");
   assert.match(renderSettings, /if\(!isSettingsRoute\(location\.hash\)\) return/);
-  for (const handler of ["loadCluster", "mintJoinToken", "removeNode"]) {
+  for (const handler of ["loadSettingsTab", "mintJoinToken", "removeNode"]) {
     assert.match(
       shippedSource(handler),
       /renderSettings\(\)|repaintClusterPreserving\(renderSettings\)/,
@@ -3720,7 +3719,7 @@ function tickHarness({ cluster, ops, now, clustered=true, manualRoster=false }) 
     "document", "location", "api", "settingsTab", "settingsCurrent", "refreshLogs",
     "refreshClusterLogs", "paintTrakt", "recordRender", "PlurxClusterPanel", "clock", "dialogs",
     `let PAGE_RENDER_GENERATION=1,AUTH_GENERATION=1,SETTINGS_TICKING=null,TRAKT_EDIT=false,
-       TRAKT=null,CLUSTER_LOADED=true,CLUSTER_OPS_FETCHED_AT=0,
+       TRAKT=null,CLUSTER_OPS_FETCHED_AT=0,
        SETTINGS_DATA=${JSON.stringify({ cluster, clusterOps: ops })},SETTINGS_LOADED=new Set(["cluster","clusterOps"]);
      const SERVER={cluster_enabled:${JSON.stringify(clustered)}};
      ${shippedSource("settingsClusterEnabled")}
@@ -4887,7 +4886,7 @@ function refreshHarness({ cluster, ops, fresh, freshOps, dialog = false }) {
   };
   const page = new Function(
     "document", "calls", "rebuild", "fresh", "freshOps", "initial",
-    `let PAGE_RENDER_GENERATION=7,CLUSTER_LOADED=true;
+    `let PAGE_RENDER_GENERATION=7;
      const SETTINGS_DATA={cluster:initial.cluster,clusterOps:initial.ops};
      const SETTINGS_LOADED=new Set(["cluster","clusterOps"]);
      const SETTINGS_ENDPOINTS={
@@ -5016,7 +5015,7 @@ test("open drawers are dropped when the operator leaves the section", async () =
   const run = async ({ shown, tab, reset }) => {
     const view = new Function(
       "shown", "tab",
-      `let SETTINGS=null,TRAKT=null,TRAKT_EDIT=false,SETTINGS_DATA={},DV_SETTINGS_POLL_AT=0,CLUSTER_LOADED=true;
+      `let SETTINGS=null,TRAKT=null,TRAKT_EDIT=false,SETTINGS_DATA={},DV_SETTINGS_POLL_AT=0;
        let SETTINGS_PENDING_KEEP=null,SETTINGS_SHOWN_TAB=shown,LIB_DRAWER=null,USER_DRAWER=null,DEVICE_DRAWER=null;
        let CLUSTER_OPEN_NODES=["node-2"],PAGE_RENDER_GENERATION=1;
        const SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map();

@@ -27,7 +27,7 @@ function clearLocalSession(expectedGeneration,notice){
   SETTINGS=null; TRAKT=null; TRAKT_EDIT=false; SETTINGS_TICKING=null; SETTINGS_DATA={};
   SETTINGS_LOADED.clear(); SETTINGS_LOADS.clear();
   LOGS_RUN=null; CLUSTER_LOGS_RUN=null;
-  CLUSTER_LOADED=false; CLUSTER_LEAVING=false; forgetJoinToken();
+  CLUSTER_LEAVING=false; forgetJoinToken();
   const protectedMain=document.getElementById("main"); if(protectedMain) protectedMain.innerHTML="";
   window.CinemaDiagnostics?.clear();
   TOKEN=null; AUTH_GENERATION++; ME=null;

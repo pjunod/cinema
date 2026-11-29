@@ -1788,7 +1788,7 @@ test("Settings executes exact required and secondary waves for every tab", async
       "location","SETTINGS_ENDPOINTS","SETTINGS_MANIFEST","settingsTab","renderSettings",
       "patchSettingsSecondary","patchSettingsSecondaryError","refreshLogs","refreshClusterLogs",
       "setPageFailure","setPagePhase","document","applySourceLaunch",
-      `let PAGE_RENDER_GENERATION=1,SETTINGS=null,TRAKT=null,CLUSTER_LOADED=false,
+      `let PAGE_RENDER_GENERATION=1,SETTINGS=null,TRAKT=null,
          SETTINGS_HTTPS_EPOCH=0,SETTINGS_SOURCE_LAUNCH_EPOCH=0,SETTINGS_DATA={},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map(),
          DV_SETTINGS_POLL_AT=0; const DV_PROGRESS_POLL_MS=10000;
        const SERVER={cluster_enabled:${expected.legacy?"undefined":expected.clustered!==false}};
@@ -1844,7 +1844,7 @@ test("Settings cannot paint an old tab after a tab switch", async () => {
     "location","SETTINGS_ENDPOINTS","SETTINGS_MANIFEST","settingsTab","renderSettings",
     "patchSettingsSecondary","patchSettingsSecondaryError","refreshLogs","refreshClusterLogs",
     "setPageFailure","setPagePhase","document",
-    `let PAGE_RENDER_GENERATION=1,SETTINGS=null,TRAKT=null,CLUSTER_LOADED=false,
+    `let PAGE_RENDER_GENERATION=1,SETTINGS=null,TRAKT=null,
        SETTINGS_HTTPS_EPOCH=0,SETTINGS_DATA={},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map();
      ${shippedSource("settingsCurrent")};${shippedSource("cacheSettings")};${shippedSource("cacheTrakt")};
      const SERVER={cluster_enabled:true};
@@ -1867,7 +1867,7 @@ test("Settings coalesces shared transports while fencing each generation's commi
   const deferred=()=>new Promise((resolve,reject)=>requests.push({resolve,reject}));
   const endpoints={settings:deferred,sys:deferred};
   const harness=new Function("SETTINGS_ENDPOINTS",
-    `let PAGE_RENDER_GENERATION=1,SETTINGS=null,TRAKT=null,CLUSTER_LOADED=false,
+    `let PAGE_RENDER_GENERATION=1,SETTINGS=null,TRAKT=null,
        SETTINGS_HTTPS_EPOCH=0,SETTINGS_DATA={},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map();
      const cacheSettings=(value)=>{SETTINGS=value;SETTINGS_DATA.settings=value;SETTINGS_LOADED.add("settings");return value;};
      const cacheTrakt=(value)=>{TRAKT=value;SETTINGS_DATA.trakt=value;SETTINGS_LOADED.add("trakt");return value;};
@@ -1929,8 +1929,8 @@ test("local sign-out clears every protected page cache before rendering auth", (
     `let READER=null,TOKEN="token",AUTH_GENERATION=4,ME={id:1},NATIVE_READER_BOOT=false,
        PAGE_RENDER_GENERATION=7,PAGE_TIMER=1,ACTIVITY_SNAPSHOT={secret:true},ACTIVITY_DETAIL_BUSY=7,
        SETTINGS={secret:true},TRAKT={secret:true},TRAKT_EDIT=true,SETTINGS_TICKING={generation:7},
-       SETTINGS_DATA={secret:true},SETTINGS_LOADED=new Set(["settings"]),SETTINGS_LOADS=new Map([["settings",{}]]),
-       LOGS_RUN={},CLUSTER_LOGS_RUN={},CLUSTER_LOADED=true,CLUSTER_LEAVING=true,
+       SETTINGS_DATA={secret:true},SETTINGS_LOADED=new Set(["settings","cluster"]),SETTINGS_LOADS=new Map([["settings",{}],["cluster",{}]]),
+       LOGS_RUN={},CLUSTER_LOGS_RUN={},CLUSTER_LEAVING=true,
        CLUSTER_TOKEN={token:"secret"},CLUSTER_REFUSAL={message:"secret"},ACT_TIMER=2,rendered=0,
        DVR_REMINDER_TIMER=3,DVR_DUE=[{id:"secret"}],AUTH_NOTICE="old",
        LIBRARY_CHANNEL_DRAFT={secret:true},LIBRARY_CHANNEL_TUNING=true;
@@ -1962,7 +1962,7 @@ test("local sign-out clears every protected page cache before rendering auth", (
      ${shippedSource("clearLocalSession")};
      return {logout:()=>clearLocalSession(AUTH_GENERATION,""),state:()=>({TOKEN,ME,REPORTER_TOKEN,DIAGNOSTIC_HISTORY,SHARING_SECRET,PAGE_RENDER_GENERATION,PAGE_TIMER,ACTIVITY_SNAPSHOT,
        SETTINGS_DATA,loaded:SETTINGS_LOADED.size,loads:SETTINGS_LOADS.size,LOGS_RUN,CLUSTER_LOGS_RUN,
-       CLUSTER_TOKEN,CLUSTER_REFUSAL,CLUSTER_LOADED,CLUSTER_LEAVING,rendered,DVR_REMINDER_TIMER,
+       CLUSTER_TOKEN,CLUSTER_REFUSAL,CLUSTER_LEAVING,rendered,DVR_REMINDER_TIMER,
        due:DVR_DUE.length,LIBRARY_CHANNEL_DRAFT,LIBRARY_CHANNEL_TUNING,
        main:document.getElementById("main").innerHTML})};`,
   )(document,localStorage);
@@ -1971,7 +1971,7 @@ test("local sign-out clears every protected page cache before rendering auth", (
   // names what somebody is about to watch, and its timer outlives every route.
   assert.deepEqual(harness.state(),{TOKEN:null,ME:null,REPORTER_TOKEN:null,DIAGNOSTIC_HISTORY:null,SHARING_SECRET:null,PAGE_RENDER_GENERATION:8,PAGE_TIMER:null,
     ACTIVITY_SNAPSHOT:null,SETTINGS_DATA:{},loaded:0,loads:0,LOGS_RUN:null,CLUSTER_LOGS_RUN:null,
-    CLUSTER_TOKEN:null,CLUSTER_REFUSAL:null,CLUSTER_LOADED:false,CLUSTER_LEAVING:false,rendered:1,
+    CLUSTER_TOKEN:null,CLUSTER_REFUSAL:null,CLUSTER_LEAVING:false,rendered:1,
     DVR_REMINDER_TIMER:null,due:0,LIBRARY_CHANNEL_DRAFT:null,LIBRARY_CHANNEL_TUNING:false,main:""});
   assert.deepEqual(removed,["plurx_token"]);
 });
@@ -2126,7 +2126,7 @@ test("a healthy Cluster tab reads the roster and the status once per 15 s gate, 
   const tick = new Function(
     "api", "PlurxClusterPanel", "clock", "SETTINGS_DATA",
     `let PAGE_RENDER_GENERATION=1,AUTH_GENERATION=1,SETTINGS_TICKING=null,TRAKT_EDIT=false,TRAKT=null,
-       CLUSTER_LOADED=true,CLUSTER_OPS_FETCHED_AT=clock.now;
+       CLUSTER_OPS_FETCHED_AT=clock.now;
      const SETTINGS_LOADED=new Set(["cluster","clusterOps"]);
      const SERVER={cluster_enabled:true};
      const Date={now:()=>clock.now};

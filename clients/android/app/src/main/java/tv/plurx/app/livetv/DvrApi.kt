@@ -140,10 +140,7 @@ data class DvrReminder(
 }
 
 @Serializable
-data class DvrSlots(val max: Int = 0, val reserve: Int = 0, val recording: Int = 0) {
-    /** What a viewer can still tune, given what recordings are allowed to hold. */
-    val freeForViewers: Int get() = (max - recording).coerceAtLeast(0)
-}
+data class DvrSlots(val max: Int = 0, val reserve: Int = 0, val recording: Int = 0)
 
 @Serializable
 data class DvrStatus(

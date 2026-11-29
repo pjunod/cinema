@@ -47,9 +47,6 @@ internal enum class SubtitleDelivery {
     Burn,
 }
 
-internal val SubtitleDelivery.usesPlanTransport: Boolean
-    get() = this == SubtitleDelivery.Plan || this == SubtitleDelivery.BitmapOverlay
-
 /** The media envelope the player should attach for one immutable recipe. */
 internal enum class PlaybackMediaTransport {
     Direct,

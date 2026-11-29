@@ -10,7 +10,6 @@ function recordingsRouteTab(hash=location.hash){
   return ({library:"saved",scheduled:"upcoming"})[raw]||
     (DVR_TABS.some(([id])=>id===raw)?raw:"upcoming");
 }
-function recordingsRoute(){return `#/recordings/${DVR_PAGE.tab}`;}
 function dvrSchedulePagePath(after){
   const cursor=after?`&after=${encodeURIComponent(after)}`:"";
   return `/dvr/schedule?from=${DVR_PAGE.scheduleFrom}&to=${DVR_PAGE.scheduleTo}&limit=50${cursor}`;

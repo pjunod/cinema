@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Build the private libplacebo and mpv for plurx-player. debian/rules calls
-# this from the unpacked source package, whose libplacebo/ and mpv/
-# components are the pinned upstream trees (packaging/fetch-sources.sh).
+# Reproduce the historical private libplacebo and mpv build with supplied
+# libplacebo/ and mpv/ source trees. Current Debian packages use system mpv.
 #
 #   JOBS=8 packaging/build-private.sh <clients/linux-player>
 #

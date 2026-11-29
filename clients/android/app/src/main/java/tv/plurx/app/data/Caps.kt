@@ -533,7 +533,6 @@ object Caps {
      */
     @Suppress("DEPRECATION") // Display.getHdrCapabilities: fine as a coarse HDR probe here.
     internal fun displayHdrTypes(context: Context): Set<Int> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return emptySet()
         return try {
             val display = currentDisplay(context)
             display?.hdrCapabilities?.supportedHdrTypes?.toSet().orEmpty()

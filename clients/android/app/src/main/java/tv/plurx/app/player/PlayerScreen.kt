@@ -461,8 +461,6 @@ private fun pictureInPictureParams(
     sourceRect: Rect?,
     autoEnter: Boolean,
 ): PictureInPictureParams? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
-
     val builder = PictureInPictureParams.Builder().setAspectRatio(aspectRatio)
     if (sourceRect != null && !sourceRect.isEmpty) builder.setSourceRectHint(sourceRect)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -477,7 +475,7 @@ private fun setPictureInPictureParams(
     activity: android.app.Activity,
     params: PictureInPictureParams?,
 ) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && params != null) {
+    if (params != null) {
         activity.setPictureInPictureParams(params)
     }
 }
@@ -486,13 +484,13 @@ private fun enterPictureInPicture(
     activity: android.app.Activity,
     params: PictureInPictureParams?,
 ) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && params != null) {
+    if (params != null) {
         activity.enterPictureInPictureMode(params)
     }
 }
 
 private fun isInPictureInPicture(activity: android.app.Activity): Boolean =
-    Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode
+    activity.isInPictureInPictureMode
 
 @Composable
 fun PlayerScreen(
@@ -835,8 +833,7 @@ private fun PlayerContent(
     val playbackLifecycleOwner = LocalLifecycleOwner.current
     val activity = androidx.activity.compose.LocalActivity.current
     val componentActivity = activity as? ComponentActivity
-    val canUsePip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-        context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    val canUsePip = context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
     val scope = rememberCoroutineScope()
     val displayModeMatcher = remember(activity) { activity?.let(::DisplayModeMatcher) }
     val preferences by vm.preferences.collectAsStateWithLifecycle()
@@ -946,10 +943,7 @@ private fun PlayerContent(
         PlayerScreenOn(view = { playerView }, player = { controller.player }, isVideo = !plan.isAudioOnly)
     }
     var isInPip by remember(activity) {
-        mutableStateOf(
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                activity?.isInPictureInPictureMode == true,
-        )
+        mutableStateOf(activity?.isInPictureInPictureMode == true)
     }
     var pipAspectRatio by remember(plan) {
         mutableStateOf(calculatePipAspectRatio(plan.videoWidth ?: 0, plan.videoHeight ?: 0))
@@ -3136,13 +3130,6 @@ private fun idleTone(milliseconds: Long?, suspended: Boolean): PlaybackStatTone 
     milliseconds == null -> PlaybackStatTone.Muted
     milliseconds > 20_000 -> PlaybackStatTone.Critical
     milliseconds > 8_000 -> PlaybackStatTone.Warning
-    else -> PlaybackStatTone.Neutral
-}
-
-private fun requestIdleTone(seconds: Long, suspended: Boolean): PlaybackStatTone = when {
-    suspended -> PlaybackStatTone.Good
-    seconds > 20 -> PlaybackStatTone.Critical
-    seconds > 8 -> PlaybackStatTone.Warning
     else -> PlaybackStatTone.Neutral
 }
 

@@ -82,14 +82,6 @@ internal class DiagnosticTransport(private val app: Context, private val namespa
     private fun enrollment(): JsonObject? = secrets.read("enrollment")?.takeIf {
         (it["expires"]?.jsonPrimitive?.longOrNull ?: 0) > System.currentTimeMillis() && hex.matches(it["secret"]?.jsonPrimitive?.content.orEmpty())
     }
-    suspend fun provision() = withContext(Dispatchers.IO) {
-        if (namespace == "anonymous" || authorization.token == null || enrollment() != null) return@withContext
-        val value = json(authorization.origin,"/api/v1/diagnostics/enrollments",body=buildJsonObject { put("installation_id",installation()) },cinema=true)
-        val origin = supportOrigin(value.getValue("origin").jsonPrimitive.content); val credential = value.getValue("authorization").jsonObject
-        val secret = credential.getValue("enrollment").jsonPrimitive.content; val expires = credential.getValue("expires_in_ms").jsonPrimitive.long
-        require(hex.matches(secret) && expires in 1..86400000); current()
-        secrets.save("enrollment",buildJsonObject { put("origin",origin); put("secret",secret); put("expires",System.currentTimeMillis()+expires) })
-    }
     suspend fun supportOrigin(): String = withContext(Dispatchers.IO) {
         enrollment()?.let { return@withContext supportOrigin(it.getValue("origin").jsonPrimitive.content) }
         val support = json(authorization.origin,"/api/v1/diagnostics/capabilities",method="GET",cinema=true).getValue("support").jsonObject

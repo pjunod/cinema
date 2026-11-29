@@ -786,7 +786,6 @@ class Controller internal constructor(
     val presentationProgressAgeMs: Long?
         get() = openStallTracker.progressAgeMs(monotonicNowMs())
     val currentSessionId: String? get() = sessionId
-    val currentSessionIsVod: Boolean get() = sessionIsVod
 
     private var currentMediaSessionTransport: Player? = null
     private val mediaSession = MediaSession.Builder(context.applicationContext,

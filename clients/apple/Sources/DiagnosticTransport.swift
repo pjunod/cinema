@@ -21,7 +21,6 @@ final class DiagnosticTransport: NSObject, URLSessionTaskDelegate, @unchecked Se
     private struct InvitationAuthority: Codable { let origin: String; let secret: String }
     struct Secrets: Codable { var upload: String?; var management: String? }
     struct Enrollment: Codable { let origin: String; let authorization: String; let expires_in_ms: UInt64; var expires: UInt64? }
-    private struct EnrollmentReply: Decodable { let origin: String; let authorization: Credential; struct Credential: Decodable { let enrollment: String; let expires_in_ms: UInt64 } }
     struct Grant: Decodable { let upload_grant: String; let expires_in_ms: UInt64 }
     struct Reservation: Decodable { let upload_id: String; let management_grant: String; let chunk_bytes: Int }
     struct Status: Decodable { let state: String; let received: [Int]?; let reference: String? }
@@ -175,14 +174,6 @@ final class DiagnosticTransport: NSObject, URLSessionTaskDelegate, @unchecked Se
         guard scope != "anonymous", let value = Self.vault("enrollment", scope: scope).read()?.data(using: .utf8), value.count <= 2048,
               let e = try? JSONDecoder().decode(Enrollment.self, from: value), (e.expires ?? 0) > UInt64(Date().timeIntervalSince1970 * 1000),
               DiagnosticWire.matches(e.authorization, "^[a-f0-9]{64}$") else { return nil }; return e
-    }
-    func provision() async throws {
-        guard scope != "anonymous", authorization.token != nil else { return }; if enrollment() != nil { return }
-        let reply = try await decoded(EnrollmentReply.self, authorization.origin, path: "/api/v1/diagnostics/enrollments", body: JSONSerialization.data(withJSONObject: ["installation_id": installation]), cinema: true)
-        var value = Enrollment(origin: reply.origin, authorization: reply.authorization.enrollment, expires_in_ms: reply.authorization.expires_in_ms)
-        _ = try Self.origin(value.origin); guard DiagnosticWire.matches(value.authorization, "^[a-f0-9]{64}$"), value.expires_in_ms <= 86_400_000 else { throw Failure.invalid }
-        value.expires = UInt64(Date().timeIntervalSince1970 * 1_000) + value.expires_in_ms
-        try current(); guard let text = String(data: try JSONEncoder().encode(value), encoding: .utf8), Self.vault("enrollment", scope: scope).write(text) else { throw Failure.storage }
     }
     func revokeEnrollment() async {
         _ = try? await request(authorization.origin, path: "/api/v1/diagnostics/enrollments", method: "DELETE", body: JSONSerialization.data(withJSONObject: ["installation_id": installation]), cinema: true)

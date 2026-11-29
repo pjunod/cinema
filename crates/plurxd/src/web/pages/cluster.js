@@ -11,10 +11,6 @@
 // screen is the surface most likely to imply otherwise, so the wording below is
 // the deliverable, not decoration around the API fields.
 //
-// Loaded only when this tab is opened. The overwhelmingly common install is one
-// SQLite box where the endpoint answers `membership_unavailable`; spending an
-// admin request on every Settings visit to learn that would be noise.
-let CLUSTER_LOADED=false;
 // When /cluster/status last left the server, so the Cluster tab can keep it
 // fresh without a timer of its own. Every path that stores a new aggregate
 // stamps this; the tick reads it. See clusterOpsInterval().
@@ -43,12 +39,6 @@ let CLUSTER_RAIL_EXPANDED=[];
 // and dropped when the operator leaves the section.
 let CLUSTER_OPEN_NODES=[];
 function forgetJoinToken(){ CLUSTER_TOKEN=null; CLUSTER_REFUSAL=null; CLUSTER_RAIL_EXPANDED=[]; }
-async function loadCluster(){
-  const generation=PAGE_RENDER_GENERATION;
-  SETTINGS_LOADED.delete("cluster"); CLUSTER_LOADED=false;
-  await loadSettingsKey("cluster",generation);
-  if(settingsCurrent(generation,"cluster")) renderSettings();
-}
 // The model in cluster-panel.js never reaches for a global: the shell's own
 // escaping and formatting helpers are passed to it. One `esc` implementation,
 // one escaping contract to review, and the module loads under Node with no

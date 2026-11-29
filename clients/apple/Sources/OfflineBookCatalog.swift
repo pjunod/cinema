@@ -42,7 +42,6 @@ actor OfflineBookCatalog {
         }.sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    func allBooks() -> [OfflineBook] { Array(books.values) }
     func book(id: String) -> OfflineBook? { books[id] }
 
     func book(serverInstanceId: String, userId: Int, fileId: Int) -> OfflineBook? {

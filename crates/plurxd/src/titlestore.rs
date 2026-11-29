@@ -28,7 +28,7 @@
 
 use std::collections::BTreeMap;
 
-use plurx_core::segplan::{PlanEntryKind, SegmentPlan};
+use plurx_core::segplan::SegmentPlan;
 
 /// What is true of one planned segment right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,11 +134,6 @@ impl Manifest {
             admitted: false,
             reserved: false,
         }
-    }
-
-    #[allow(dead_code)] // test-facing until a later milestone consumes it
-    pub fn plan(&self) -> &SegmentPlan {
-        &self.plan
     }
 
     pub fn len(&self) -> usize {
@@ -283,7 +278,6 @@ impl Manifest {
         Ok(self.planned_bytes())
     }
 
-    #[allow(dead_code)] // test-facing until a later milestone consumes it
     pub fn is_reserved(&self) -> bool {
         self.reserved
     }
@@ -365,16 +359,6 @@ impl Manifest {
             .skip(from as usize)
             .find(|(_, state)| !state.is_materialized())
             .map(|(index, _)| index as u32)
-    }
-
-    /// Audio-tail entries carry no video and are produced by the same pass
-    /// that finishes the last video segment, so a scheduler must not chase
-    /// them as if they were independently seekable.
-    #[allow(dead_code)] // test-facing until a later milestone consumes it
-    pub fn is_audio_tail(&self, index: u32) -> bool {
-        self.plan
-            .entry(index)
-            .is_some_and(|entry| entry.kind == PlanEntryKind::AudioTail)
     }
 }
 

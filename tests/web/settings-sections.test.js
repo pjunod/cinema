@@ -1993,64 +1993,25 @@ test("the version stamp dates a release by its source date, not a compile time",
   assert.equal(make({version:"0.3.0", build:"v0.3.0", built_at:at})(), "0.3.0 · dated 02 Oct 14:44Z");
   assert.equal(make({version:"0.3.0", build:"unknown", built_at:at})(), "0.3.0 · dated 02 Oct 14:44Z");
   assert.equal(make({version:"0.3.0", build:"v0.3.0-5-gabc", built_at:at})(), "0.3.0 · v0.3.0-5-gabc");
-  const tag = new Function("esc",
-    `${shippedSource("sourceDateLabel")}\n${shippedSource("buildTag")}\nreturn buildTag;`)(esc);
-  const unstamped = tag({version:"0.3.0", build:"unknown", built_at:at});
-  assert.match(unstamped, /\(unstamped · dated 02 Oct 14:44Z\)/);
-  assert.doesNotMatch(unstamped, /build time|· built/);
 });
 
-test("tone-map probe failures stay collapsed beneath the selected pipeline", () => {
-  const render = new Function("esc", `${shippedSource("toneMapHtml")}\nreturn toneMapHtml;`)(esc);
-  const rejected = {pipeline:"vaapi",label:"GPU tone-map (VA-API)",passed:false,rejected:"Driver refused <HDR> & output"};
-  for (const selected of ["libplacebo_vaapi", "cpu"]) {
-    const label = selected === "cpu" ? "CPU tone-map" : "GPU tone-map (Vulkan / VA-API)";
-    const html = render({ran:true,selected,selected_label:label,verdicts:[rejected,
-      {pipeline:selected,label,passed:true}]});
-    const disclosure = html.match(/<details\b([^>]*)>([\s\S]*?)<\/details>/);
-    assert.ok(disclosure, "rejected probes remain available for diagnosis");
-    assert.doesNotMatch(disclosure[1], /\bopen(?:\s|=|$)/, "probe details start collapsed");
-    assert.match(disclosure[2], /<summary[^>]*>Probe details<\/summary>/);
-    assert.ok(disclosure[2].includes("Driver refused &lt;HDR&gt; &amp; output"));
-    const visible = html.replace(disclosure[0], "");
-    assert.ok(visible.includes(label), "the selected pipeline stays visible");
-    assert.doesNotMatch(visible, /Driver refused|GPU tone-map \(VA-API\)/);
-    assert.equal(visible.includes("fell back"), selected === "cpu", "CPU fallback stays explicit");
-  }
-  assert.doesNotMatch(render({ran:true,selected:"libplacebo_vaapi",selected_label:"GPU tone-map (Vulkan / VA-API)",verdicts:[]}), /<details/,
-    "no empty disclosure when no probe was rejected");
-  assert.match(render({ran:false,selected:"cpu",verdicts:[{rejected:"software encoder"}]}), /software encoder/,
-    "an unprobed node keeps its short explanation");
-});
-
-test("a Mac node reports the Metal tone-map through Mac video processing and never calls a missing build feature a fallback", () => {
-  const render = new Function("esc", `${shippedSource("toneMapHtml")}\nreturn toneMapHtml;`)(esc);
-  const vulkan = {pipeline:"libplacebo",label:"GPU tone-map (Vulkan)",passed:false,unavailable:true,
-    rejected:"not available on this platform — this FFmpeg build has no vulkan support"};
-  const metal = {pipeline:"vt_tonemap_metal",label:"GPU tone-map (Metal)",passed:true,speedup:2.16};
-  // A passing Metal graph ends the race with node routing on the CPU chain.
-  const tm = {ran:true,selected:"cpu",selected_label:"CPU tone-map",
-    verdicts:[metal,vulkan,{pipeline:"cpu",label:"CPU tone-map",passed:true,speedup:1}]};
-  const visible = (html) => html.replace(/<details\b[\s\S]*?<\/details>/, "");
-
-  const off = render(tm, {enabled:false,hdr10_metal:{availability:"available",reason:"available"}});
-  assert.match(visible(off), /^CPU tone-map /);
-  assert.match(visible(off), /GPU tone-map \(Metal\) matched the CPU picture at 2\.16× the CPU chain; HDR uses it once Mac video processing is on in Settings → Developer/);
-  assert.doesNotMatch(off, /fell back|Cannot allocate/);
-  assert.match(off, /<details[\s\S]*GPU tone-map \(Vulkan\): not available on this platform — this FFmpeg build has no vulkan support/);
-  assert.match(render(tm), /HDR uses it once Mac video processing is on/, "no Mac data reads as off");
-
-  const on = render(tm, {enabled:true,hdr10_metal:{availability:"available",reason:"available"}});
-  assert.match(visible(on), /^<span style="color:var\(--good\)">GPU tone-map \(Metal\)<\/span>/);
-  assert.doesNotMatch(visible(on), /matched the CPU picture|fell back/);
-
-  const refused = render(tm, {enabled:true,hdr10_metal:{availability:"unavailable",reason:"cpu_parity_failed"}});
-  assert.match(visible(refused), /Mac video processing reports it unavailable \(cpu_parity_failed\)/);
-  const pending = render(tm, {enabled:true,hdr10_metal:{availability:"pending",reason:"probe_pending"}});
-  assert.match(visible(pending), /Mac video processing is still checking it/);
-
-  const cpu = render({ran:true,selected:"cpu",selected_label:"CPU tone-map",verdicts:[vulkan]}, null);
-  assert.doesNotMatch(cpu, /fell back/, "a candidate the build cannot express is not a fallback");
+test("System keeps processing probe outcomes in a collapsed disclosure", () => {
+  const cpu = {pipeline:"cpu",label:"CPU reference",passed:true};
+  const refused = {pipeline:"vaapi",label:"GPU tone-map (VA-API)",passed:false,rejected:"Driver refused <HDR> & output"};
+  const unavailable = {pipeline:"libplacebo",label:"GPU tone-map (Vulkan)",passed:false,unavailable:true,rejected:"No Vulkan support"};
+  const metal = {pipeline:"vt_tonemap_metal",label:"GPU tone-map (Metal)",passed:true};
+  const html = renderTranscoder({node_id:"node",transcoding_facts:[
+    {id:"tone_mapping",label:"HDR → SDR tone mapping",enabled:true,detail:"CPU tone mapping is configured."}
+  ],tone_map:{verdicts:[cpu,refused,unavailable,metal]}});
+  assert.match(html, /data-capability="tone_mapping"><summary>.*?Enabled/);
+  const disclosure = html.match(/<details\b([^>]*)><summary>Processing checks<\/summary>([\s\S]*?)<\/details>/);
+  assert.ok(disclosure);
+  assert.doesNotMatch(disclosure[1], /\bopen(?:\s|=|$)/);
+  assert.match(disclosure[2], /GPU tone-map \(VA-API\) · Not passed · Driver refused &lt;HDR&gt; &amp; output/);
+  assert.match(disclosure[2], /GPU tone-map \(Vulkan\) · Unavailable · No Vulkan support/);
+  assert.match(disclosure[2], /GPU tone-map \(Metal\) · Passed/);
+  assert.doesNotMatch(disclosure[2], /CPU reference/);
+  assert.doesNotMatch(renderTranscoder({node_id:"node",tone_map:{verdicts:[cpu]}}), /Processing checks/);
 });
 
 test("a standalone server keeps every local switch; cluster switches live only in Cluster", () => {
@@ -2129,10 +2090,10 @@ test("the census row only paints the census of the node Settings loaded", () => 
 });
 
 test("the tone-map census row is attributable and stoppable", () => {
-  const sources = ["fmtAgo", "censusMount", "toneMapCensusHtml", "toneMapCensusResultHtml", "toneMapHtml"]
+  const sources = ["fmtAgo", "censusMount", "toneMapCensusHtml", "toneMapCensusResultHtml", "systemToneMapDetails"]
     .map(shippedSource).join("\n");
-  const {toneMapHtml, toneMapCensusHtml} = new Function("esc",
-    `${sources}\nreturn {toneMapHtml, toneMapCensusHtml};`)(esc);
+  const {systemToneMapDetails, toneMapCensusHtml} = new Function("esc",
+    `${sources}\nreturn {systemToneMapDetails, toneMapCensusHtml};`)(esc);
   const key = {ffmpeg_version:"ffmpeg version 8.1.3", encoder_family:"qsv", gpu_device:"/dev/dri/renderD128"};
   // Idle: a Run control and the cost stated; no Stop.
   const idle = toneMapCensusHtml({state:"idle", key, result:null});
@@ -2169,8 +2130,8 @@ test("the tone-map census row is attributable and stoppable", () => {
   // The row carries the census beneath the probe's own line, and only when the
   // server reports one.
   const tm = {ran:true, selected:"vpp_qsv", selected_label:"GPU tone-map (QSV)", verdicts:[]};
-  assert.doesNotMatch(toneMapHtml(tm), /tone-map-census/);
-  assert.match(toneMapHtml({...tm, census:{state:"idle", key, result:null}}), /id="tone-map-census"[\s\S]*Run census/);
+  assert.doesNotMatch(systemToneMapDetails(tm), /tone-map-census/);
+  assert.match(systemToneMapDetails({...tm, census:{state:"idle", key, result:null}}), /id="tone-map-census"[\s\S]*Run census/);
 });
 
 main().then(() => {
@@ -2487,7 +2448,7 @@ test("System source launch verification retries only its own secondary read",asy
   let calls=0;const paints=[],local={node_name:"lab2",launches:{}};
   const harness=new Function("settingsCurrent","applySourceLaunch","endpoint",`
     const PAGE_RENDER_GENERATION=1,SETTINGS_HTTPS_EPOCH=0;
-    let SETTINGS_SOURCE_LAUNCH_EPOCH=0,DV_SETTINGS_POLL_AT=0,CLUSTER_LOADED=false;
+    let SETTINGS_SOURCE_LAUNCH_EPOCH=0,DV_SETTINGS_POLL_AT=0;
     const DV_PROGRESS_POLL_MS=10,SETTINGS_DATA={},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map();
     const SETTINGS_ENDPOINTS={sourceLaunch:endpoint};
     ${shippedSource("loadSettingsKey")}
