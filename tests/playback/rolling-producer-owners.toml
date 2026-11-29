@@ -4937,7 +4937,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/hls/hooks.rs" = 1
 "crates/plurxd/src/http/hls/link_receipts.rs" = 11
 "crates/plurxd/src/http/hls/playlist.rs" = 2
-"crates/plurxd/src/http/hls/preparation.rs" = 10
+# The existing preparation budget bounds the local accepted-platform read.
+"crates/plurxd/src/http/hls/preparation.rs" = 11
 "crates/plurxd/src/http/hls/prepared_link.rs" = 2
 "crates/plurxd/src/http/hls/processed_upgrade.rs" = 1
 "crates/plurxd/src/http/hls/processed_upgrade_qualification.rs" = 2
@@ -4959,7 +4960,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 16
 "crates/plurxd/src/http/hls/tests/chunk_05.rs" = 6
 "crates/plurxd/src/http/hls/tests/chunk_06.rs" = 10
-"crates/plurxd/src/http/hls/tests/processed_upgrade_runs.rs" = 12
+# The Android staging fixture waits for the control rate limit between exchanges.
+"crates/plurxd/src/http/hls/tests/processed_upgrade_runs.rs" = 13
 "crates/plurxd/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd/src/http/images.rs" = 13
 "crates/plurxd/src/http/images/tests.rs" = 5
