@@ -848,8 +848,39 @@ async fn local_copy_init_is_checked_against_its_scan_like_a_shared_start() {
         panic!("a scan disagreement is an invalid init");
     };
     assert!(reason.contains("disagrees with its scan: width"), "{reason}");
+    for (disagreeing, condition) in [
+        {
+            let mut file = agreeing.clone();
+            file.height = Some(i64::from(facts.height) + 16);
+            (file, "height")
+        },
+        {
+            let mut file = agreeing.clone();
+            file.video_codec = Some("h264".into());
+            (file, "codec")
+        },
+    ] {
+        session.frozen_presentation = Some(frozen(disagreeing, &session.kind));
+        let Err(CopyInitValidationError::Invalid(reason)) =
+            validate_copy_init_before_publication(&session, attempt, deadline()).await
+        else {
+            panic!("a {condition} disagreement is an invalid init");
+        };
+        assert!(
+            reason.contains(&format!("disagrees with its scan: {condition}")),
+            "{reason}"
+        );
+    }
+    // The profile is not the local path's: a scan naming the profile another
+    // way (ffprobe's "High 10 Intra" for a playable file, say) still plays.
+    let mut renamed = agreeing.clone();
+    renamed.video_profile = Some("Main Still Picture".into());
+    session.frozen_presentation = Some(frozen(renamed, &session.kind));
+    validate_copy_init_before_publication(&session, attempt, deadline())
+        .await
+        .expect("a profile name the table does not use is not refused locally");
 
-    session.frozen_presentation = Some(frozen(agreeing, &session.kind));
+    session.frozen_presentation = Some(frozen(agreeing.clone(), &session.kind));
     validate_copy_init_before_publication(&session, attempt, deadline())
         .await
         .expect("a head that agrees with its scan is validated");
