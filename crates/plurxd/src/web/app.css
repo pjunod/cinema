@@ -1557,6 +1557,16 @@
   .vbadge.dv{color:#c99a2b;border-color:color-mix(in srgb,#c99a2b 52%,transparent);background:color-mix(in srgb,#c99a2b 15%,transparent)}
   .vbadge.audio{color:#7f8fe0;border-color:color-mix(in srgb,#7f8fe0 46%,transparent);background:color-mix(in srgb,#7f8fe0 14%,transparent)}
   .vbadge.enh,.vbadge.tonemap{color:color-mix(in srgb,var(--enhance) 74%,var(--text));border-color:color-mix(in srgb,var(--enhance) 50%,transparent);background:color-mix(in srgb,var(--enhance) 14%,transparent)}
+  /* The one pending-enhancement chip and its stage popover (a native
+     disclosure, so it opens from the keyboard). Flat, hairline rows. */
+  .enh-stages{position:relative;display:inline-block}
+  .enh-stages>summary{list-style:none;cursor:pointer}
+  .enh-stages>summary::-webkit-details-marker{display:none}
+  .enh-stages .enh-ring{display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;vertical-align:-1px}
+  @media (prefers-reduced-motion:no-preference){.enh-stages .enh-ring{animation:enh-spin 1.2s linear infinite}}
+  @keyframes enh-spin{to{transform:rotate(360deg)}}
+  .enh-stages .enh-pop{position:absolute;right:0;top:calc(100% + 8px);z-index:5;width:300px;padding:10px 14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;text-align:left}
+  .enh-stages .enh-reason{margin:6px 0 0;font-size:12px;color:var(--muted)}
   /* Downgraded: the source grade named on the chip is NOT what is on screen.
      Keeps the coloured border so it still reads as the same badge, drops the
      tint, and dims the icon and the source half — the "→ SDR" suffix stays
