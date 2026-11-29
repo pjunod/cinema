@@ -527,6 +527,16 @@ struct PlurxAPI {
         }
     }
 
+    private struct EmptyBody: Encodable {}
+
+    /// Ask the server to run the complete-title scan this file's enhancement
+    /// needs (`POST /files/{id}/enhancements/prepare`, docs/API.md section 7.2).
+    /// A one-time analysis request, not a playback dependency: Play never waits
+    /// on it. 200 and 202 are both success; the caller asks `/decision` again.
+    func prepareEnhancements(fileId: Int) async throws {
+        try await postNoContent("files/\(fileId)/enhancements/prepare", body: EmptyBody())
+    }
+
     /// Behaviour-preserving across the `.refused` split: a server that now
     /// explains its 400/404/405 in a typed body answers `.refused` rather than
     /// `.http`, and the legacy decision fallback has to keep firing for it or

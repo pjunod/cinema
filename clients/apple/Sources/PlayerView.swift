@@ -748,6 +748,11 @@ struct PlayerView: View {
     @StateObject private var pictureInPicture = PictureInPictureController()
     @StateObject private var lifecycle = PlayerLifecycleCoordinator()
     @State private var showStats = false
+    #if os(iOS)
+    /// The pending-enhancement chip's stage popover. Closed with the session
+    /// it described.
+    @State private var enhancementStagesOpen = false
+    #endif
     @State private var statsMode = PlaybackStatsMode.persisted
     @State private var findingNext = false
     @State private var nextEpisodeTask: Task<Void, Never>?
@@ -1083,6 +1088,9 @@ struct PlayerView: View {
         .onChange(of: remoteTrackMenu) { _, _ in remoteNavigation.contextChanged() }
         .onChange(of: fileId) { _, _ in remoteNavigation.contextChanged(); attachRemotePlayback() }
         .onChange(of: controller.isPlaying) { _, _ in revealControls() }
+        #if os(iOS)
+        .onChange(of: controller.currentSessionId) { _, _ in enhancementStagesOpen = false }
+        #endif
         .onChange(of: controller.isChangingStream) { _, _ in revealControls() }
         // PiP declares its own presentation and its own failures. Neither is
         // this controller's to guess at, so the view hands both over and the
@@ -2066,11 +2074,75 @@ struct PlayerView: View {
             toneMapPeakNits: status?.toneMapPeakNits,
             toneMapPeakSource: status?.toneMapPeakSource
         )
-        return HStack(spacing: PlayerMetadataBadgeMetrics.rowSpacing) {
-            ForEach(badges) { badge in
-                PlayerMetadataBadgeView(badge: badge)
+        let pending = Self.pendingEnhancement(
+            controller.enhancementStatus,
+            effectiveProcessing: controller.effectiveProcessing,
+            activeGeneration: controller.effectiveProcessingGeneration
+        )
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: PlayerMetadataBadgeMetrics.rowSpacing) {
+                ForEach(badges) { badge in
+                    PlayerMetadataBadgeView(badge: badge)
+                }
+                if let pending { pendingEnhancementChip(pending) }
             }
+            #if os(tvOS)
+            // The tvOS remote's focus and input tables are closed, so the chip
+            // is not a control there: the stages open with the Info panel
+            // the viewer already reaches with the remote.
+            if showStats, let pending {
+                EnhancementTimelineView(status: pending, onDarkChrome: true)
+                    .frame(maxWidth: 700, alignment: .leading)
+            }
+            #endif
         }
+    }
+
+    /// The one chip shown while an optional upgrade is pending: "Enhancement ·
+    /// starting | qualifying | preparing". It is gone once the upgrade is
+    /// active (a current `effective_processing`), declined, or from another
+    /// generation; nothing about playback depends on it.
+    static func pendingEnhancement(
+        _ status: EnhancementStatus?,
+        effectiveProcessing: EffectiveProcessingReport?,
+        activeGeneration: String?
+    ) -> EnhancementStatus? {
+        guard effectiveProcessing == nil, let status, status.matches(generation: activeGeneration)
+        else { return nil }
+        return status
+    }
+
+    static func pendingEnhancementBadge(_ status: EnhancementStatus) -> PlayerMetadataBadge {
+        let word = status.chipWord ?? "pending"
+        return PlayerMetadataBadge(
+            kind: .enhancement,
+            tone: .enhancement,
+            mark: "Enhancement · \(word)",
+            accessibilityLabel: "Enhancement \(word)"
+        )
+    }
+
+    @ViewBuilder
+    private func pendingEnhancementChip(_ status: EnhancementStatus) -> some View {
+        let badge = Self.pendingEnhancementBadge(status)
+        #if os(iOS)
+        Button {
+            enhancementStagesOpen.toggle()
+            revealControls()
+        } label: {
+            PlayerMetadataBadgeView(badge: badge)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows the enhancement steps")
+        .popover(isPresented: $enhancementStagesOpen, arrowEdge: .bottom) {
+            EnhancementTimelineView(status: status)
+                .padding(16)
+                .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
+                .presentationCompactAdaptation(.popover)
+        }
+        #else
+        PlayerMetadataBadgeView(badge: badge)
+        #endif
     }
 
     private var runtimeLabel: String? {
