@@ -1,5 +1,7 @@
 # Shared-start qualification — how to rehearse shared Source starts
 
+**Status:** open · awaiting the shared-playback effort gate and real-title acceptance.
+
 Companion to [PLAYBACK-TESTING.md](../PLAYBACK-TESTING.md), which covers playback fixtures and browser replays.
 
 Shared playback has one engine and no fallback: a title the copy cannot carry

@@ -782,7 +782,7 @@ table is the platform evidence the release claim depends on.
 
 ## Shared-start qualification
 
-Use the [shared-start qualifier](streaming/SHARED-START-QUALIFICATION.md)
+Use the [shared-start qualifier](playback-control/SHARED-START-QUALIFICATION.md)
 for a real shared-library corpus. It records the first refused Source stage
 and the results required to qualify a candidate.
 
