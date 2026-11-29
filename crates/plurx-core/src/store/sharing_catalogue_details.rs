@@ -572,7 +572,8 @@ mod tests {
     /// FEL records) during a shared playback refused every later playlist and
     /// segment the receiver asked for, because each one re-checks the live
     /// revision. A key no one has written yet keys nothing either, so a future
-    /// graft is covered by construction.
+    /// graft is covered by construction, as long as the whole probe stays
+    /// within the projection's size bounds.
     #[tokio::test]
     async fn measurement_grafts_keep_the_shared_file_revision() {
         use crate::store::MediaStore;

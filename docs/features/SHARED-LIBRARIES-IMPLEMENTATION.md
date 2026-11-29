@@ -628,6 +628,10 @@ encoding, Dolby Vision levels, title and FEL records) are not part of it: the
 Source re-plans from its current stored facts inside every start, and every
 receiver Status and resource request re-checks the revision, so a measurement
 that moved it would refuse the Source's own start or a live session.
+Projection version 2 (the probe's chapters only) changed every probed
+file's revision once. While a Source cluster runs both versions, nodes compute
+different revisions for the same file, so a receiver whose requests reach
+nodes of both versions is refused until every node runs version 2.
 
 Error body: `{code, message, retry_after_ms?, request_id?}`. Peer errors are
 mapped to bounded local messages; never proxy raw upstream bodies. A's 401
@@ -2586,7 +2590,8 @@ same persisted-column projection and compare the captured witness within its
 atomic write. A wire digest or an earlier read cannot authorize that write.
 
 The projection includes exact persisted path, size/mtime, selected media
-facts, streams, probe input, scan time, audio offset, DV and luminance values.
+facts, streams, the probe's chapters, scan time, audio offset, DV and
+luminance values.
 Caption resource metadata participates; caption body bytes do not. S5 must
 revision the actual caption resources separately. Nested SQL CASE branches
 refuse oversized raw private fields and a serialized projection above 2 MiB
