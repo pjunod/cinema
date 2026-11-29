@@ -173,9 +173,32 @@ transport stream's timestamp jumps would pass through `-copyts`):
   audio, maps every sample to FFmpeg's own record, and every sample carries
   its own picture's shot message across cuts.
 
-Not yet: byte-range and live copies (they keep the plain strip copy), and
-device checks on a real HDR10+ display (AC-5), including whether a target
-luminance of 0 behaves on real TVs. A rolling copy that fails before it
+**Shared-library relays.** A peer plurx server relays a title from this
+Source (`copyrange`, `source_actor/growing.rs`). A receiver that did not
+affirm Dolby Vision gets the stripped HDR10 copy. When its viewer reported
+no peak (the shared Start carries the viewer's caps), the Source:
+- names the scan in the copy's recipe, so Analysis, gap fills and range
+  reuse never take these bytes for the plain copy's, and the range is never
+  offered to Analysis;
+- writes each sample's shot message into both twins of every pair before
+  they are verified (`ObservedCopyMux::with_hdr10plus`), timed from that
+  pair's own packet clock, the copy's exact source timeline. The same
+  message in the same sample keeps the twins size-equal, as the Dolby Vision
+  conversion does;
+- stops for good, leaving the pair untouched, if a pair cannot be timed
+  (another time base, no video track).
+
+The receiver needs no change: the message travels inside the samples. Its
+viewer's Playback info shows no HDR10+ row for such a copy, because the
+Source sends Playback info rows only to receivers that affirmed Dolby
+Vision, and those never get the stripped copy. That is an omission, never a
+wrong claim.
+
+**Live TV** needs none: its sources are broadcast transport streams with no
+title scan, and its split path refuses Dolby Vision.
+
+Not yet: device checks on a real HDR10+ display (AC-5), including whether a
+target luminance of 0 behaves on real TVs. A rolling copy that fails before it
 publishes and retries hands over to FFmpeg's own HLS muxer, which plurx
 never parses; that retry carries plain HDR10, and the start, which claims
 only a published segment, says so.

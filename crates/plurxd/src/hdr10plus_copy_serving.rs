@@ -60,13 +60,21 @@ pub(crate) fn display_peak_known(caps: Option<&plurx_core::playback::DeviceCaps>
 /// copy for a display that reported no peak it can be targeted at. Read
 /// from the request's own caps, so nothing new crosses the media-pool wire.
 pub(crate) fn wants_generated(request: &crate::transcode::SessionRequest) -> bool {
-    strips(&request.kind)
-        && !display_peak_known(
-            request
-                .candidate_context
-                .as_ref()
-                .and_then(|context| context.canonical_caps.as_ref()),
-        )
+    wants_generated_for(
+        &request.kind,
+        request
+            .candidate_context
+            .as_ref()
+            .and_then(|context| context.canonical_caps.as_ref()),
+    )
+}
+
+/// [`wants_generated`] for a copy of `kind` whose viewer reported `caps`.
+pub(crate) fn wants_generated_for(
+    kind: &crate::transcode::SessionKind,
+    caps: Option<&plurx_core::playback::DeviceCaps>,
+) -> bool {
+    strips(kind) && !display_peak_known(caps)
 }
 
 /// The copy options and scan a VOD rendition serves: the current scan's,
