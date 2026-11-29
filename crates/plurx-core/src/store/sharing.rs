@@ -261,6 +261,11 @@ pub trait SharingStore: Send + Sync {
         invitation: InvitationRecord,
     ) -> Result<MutationOutcome, StoreError>;
     async fn cancel_share_invitation(&self, id: Uuid) -> Result<(), StoreError>;
+    /// Open, unexpired invitations, oldest first; at most 32 (the open limit).
+    async fn sharing_open_invitations(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<OpenInvitation>, StoreError>;
     async fn claim_share(&self, claim: ShareClaim) -> Result<ClaimOutcome, StoreError>;
     async fn approve_share(
         &self,
@@ -275,7 +280,18 @@ pub trait SharingStore: Send + Sync {
         libraries: Vec<i64>,
         now_ms: i64,
     ) -> Result<MutationOutcome, StoreError>;
+    /// End a grant here, or dismiss a recipient-ended notice: terminal and
+    /// hidden from every list; the record keeps the credential refused.
     async fn revoke_share(&self, id: Uuid, now_ms: i64) -> Result<(), StoreError>;
+    /// Rename this Source's local label for a recipient (`recipient_name`)
+    /// without changing sharing authority. Ended grants cannot be renamed.
+    async fn rename_share_export(
+        &self,
+        id: Uuid,
+        expected_name: &str,
+        name: &str,
+        now_ms: i64,
+    ) -> Result<MutationOutcome, StoreError>;
     async fn authorize_share(
         &self,
         hash: &str,
@@ -347,7 +363,28 @@ pub trait SharingStore: Send + Sync {
         library: SourceId,
         user_id: i64,
     ) -> Result<Option<String>, StoreError>;
+    /// Delete an import here (or dismiss its ended notice): hidden from every
+    /// list, assignments cleared. The Source is told by the end outbox.
     async fn disable_share_import(&self, id: Uuid, now_ms: i64) -> Result<(), StoreError>;
+    /// The Source reported this active import's grant ended. Exactly one
+    /// caller wins the lifecycle CAS and gets `Applied`.
+    async fn end_share_import_by_source(
+        &self,
+        id: Uuid,
+        lifecycle: i64,
+        now_ms: i64,
+    ) -> Result<MutationOutcome, StoreError>;
+    /// The end of a deleted import reached the Source (or was refused for
+    /// good): forget the grant id so the outbox stops retrying.
+    async fn settle_share_import_end(&self, id: Uuid, grant: Uuid) -> Result<(), StoreError>;
+    /// Source side: the recipient holding this credential ended its import.
+    async fn end_share_by_recipient(
+        &self,
+        hash: &str,
+        now_ms: i64,
+    ) -> Result<RecipientEndOutcome, StoreError>;
+    /// Grants the recipient ended, kept until the owner dismisses the notice.
+    async fn sharing_recipient_ended_exports(&self) -> Result<Vec<ExportSummary>, StoreError>;
     async fn begin_share_import_rotation(
         &self,
         rotation: ImportRotation,
@@ -383,7 +420,7 @@ impl<T: Backend> SharingStore for T {
     }
 
     async fn sharing_exports(&self, after: Option<Uuid>) -> Result<Vec<ExportSummary>, StoreError> {
-        let rows = self.sharing_read(&format!("SELECT {EXPORT_SUMMARY_JSON} AS payload FROM sharing_exports e JOIN sharing_invitations i ON i.id=e.invitation_id JOIN sharing_identity s ON s.singleton=1 WHERE e.id>$1 ORDER BY e.id LIMIT 33"), vec![after.map(|id| id.to_string()).unwrap_or_default().into()]).await?;
+        let rows = self.sharing_read(&format!("SELECT {EXPORT_SUMMARY_JSON} AS payload FROM sharing_exports e JOIN sharing_invitations i ON i.id=e.invitation_id JOIN sharing_identity s ON s.singleton=1 WHERE e.id>$1 AND e.state IN ('pending','active') ORDER BY e.id LIMIT 33"), vec![after.map(|id| id.to_string()).unwrap_or_default().into()]).await?;
         rows.iter().map(|row| export_summary(row)).collect()
     }
     async fn sharing_grant_status(&self, hash: &str) -> Result<Option<ExportSummary>, StoreError> {
@@ -394,7 +431,7 @@ impl<T: Backend> SharingStore for T {
         rows.first().map(|row| export_summary(row)).transpose()
     }
     async fn sharing_imports(&self) -> Result<Vec<ImportSummary>, StoreError> {
-        let rows = self.sharing_read(&format!("SELECT {IMPORT_SUMMARY_JSON} AS payload FROM sharing_imports i ORDER BY i.id LIMIT 32"), vec![]).await?;
+        let rows = self.sharing_read(&format!("SELECT {IMPORT_SUMMARY_JSON} AS payload FROM sharing_imports i ORDER BY CASE WHEN i.state IN ('claiming','pending','active') THEN 0 WHEN i.state='revoked' THEN 1 ELSE 2 END,i.id LIMIT 64"), vec![]).await?;
         rows.iter().map(|row| decode(row)).collect()
     }
     async fn sharing_import_assignments(
@@ -546,6 +583,19 @@ impl<T: Backend> SharingStore for T {
         .await?;
         Ok(())
     }
+    async fn sharing_open_invitations(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<OpenInvitation>, StoreError> {
+        if now_ms < 0 {
+            return Err(invalid());
+        }
+        let rows = self.sharing_read("SELECT json_object('id',i.id,'library_ids',json((SELECT json_group_array(CAST(j.value AS TEXT)) FROM (SELECT value FROM json_each(i.library_ids_json) ORDER BY value) j)),'created_at_ms',i.created_at_ms,'expires_at_ms',i.expires_at_ms) AS payload FROM sharing_invitations i WHERE i.state='open' AND i.expires_at_ms>$1 ORDER BY i.created_at_ms,i.id LIMIT 33", vec![now_ms.into()]).await?;
+        if rows.len() > 32 {
+            return Err(invalid());
+        }
+        rows.iter().map(|row| decode(row)).collect()
+    }
     async fn claim_share(&self, c: ShareClaim) -> Result<ClaimOutcome, StoreError> {
         c.validate()?;
         let digest = c.digest();
@@ -557,7 +607,7 @@ impl<T: Backend> SharingStore for T {
                 pending_expires_at_ms,created_at_ms,updated_at_ms)
                 SELECT $1,id,$2,$3,$4,1,1,1,1,'pending',$5,$6,$6 FROM sharing_invitations
                 WHERE id=$7 AND token_hash=$8 AND state='open' AND expires_at_ms>$6
-                AND (SELECT count(*) FROM sharing_exports WHERE state!='revoked')<32
+                AND (SELECT count(*) FROM sharing_exports WHERE state IN ('pending','active'))<32
                 ON CONFLICT DO NOTHING", vec![c.grant_id.into(), c.recipient_server_id.into(), c.recipient_name.into(),
                     c.credential_hash.clone().into(), (c.now_ms + PENDING_TTL_MS).into(), c.now_ms.into(),
                     c.invitation_id.into(), c.invitation_hash.clone().into()]),
@@ -667,6 +717,37 @@ impl<T: Backend> SharingStore for T {
             mutation_generation=mutation_generation+1,updated_at_ms=$1 WHERE id=$2 AND state!='revoked'",vec![now_ms.into(),id.into()])]).await?;
         Ok(())
     }
+    async fn rename_share_export(
+        &self,
+        id: Uuid,
+        expected_name: &str,
+        name: &str,
+        now_ms: i64,
+    ) -> Result<MutationOutcome, StoreError> {
+        if name.is_empty()
+            || name.trim() != name
+            || name.len() > 128
+            || name.chars().any(char::is_control)
+            || expected_name.len() > 128
+            || expected_name.chars().any(char::is_control)
+            || now_ms < 0
+        {
+            return Err(invalid());
+        }
+        let counts = self.sharing_txn(vec![stmt(
+            "UPDATE sharing_exports SET recipient_name=$1,mutation_generation=mutation_generation+1,updated_at_ms=$2 WHERE id=$3 AND recipient_name=$4 AND state IN ('pending','active') AND mutation_generation<9223372036854775807",
+            vec![name.to_owned().into(), now_ms.into(), id.into(), expected_name.to_owned().into()],
+        )]).await?;
+        if counts[0] == 1 {
+            return Ok(MutationOutcome::Applied);
+        }
+        let live = !self.sharing_read("SELECT '{}' AS payload FROM sharing_exports WHERE id=$1 AND state IN ('pending','active')", vec![id.into()]).await?.is_empty();
+        Ok(if live {
+            MutationOutcome::Conflict
+        } else {
+            MutationOutcome::NotFound
+        })
+    }
     async fn authorize_share(
         &self,
         hash: &str,
@@ -753,7 +834,7 @@ impl<T: Backend> SharingStore for T {
         let counts=self.sharing_txn(vec![stmt("INSERT INTO sharing_imports(id,source_server_id,catalogue_epoch,source_name,claim_id,
             credential_envelope,claim_envelope,endpoints_json,assignment_generation,lifecycle_generation,endpoint_generation,
             state,created_at_ms,updated_at_ms) SELECT $1,$2,$3,$4,$5,$6,$7,$8,1,1,1,'claiming',$9,$9
-            WHERE (SELECT count(*) FROM sharing_imports)<32 ON CONFLICT(source_server_id,catalogue_epoch) DO NOTHING",
+            WHERE (SELECT count(*) FROM sharing_imports WHERE state IN ('claiming','pending','active'))<32 AND (SELECT count(*) FROM sharing_imports)<64 ON CONFLICT(source_server_id,catalogue_epoch) DO NOTHING",
             vec![i.id.into(),i.source.server_id.into(),i.source.catalogue_epoch.into(),i.source_name.into(),i.claim_id.into(),
                 credential.into(),claim.into(),json(&i.endpoints)?.into(),i.now_ms.into()])]).await?;
         if counts[0] == 1 {
@@ -955,9 +1036,77 @@ impl<T: Backend> SharingStore for T {
         }
     }
     async fn disable_share_import(&self, id: Uuid, now: i64) -> Result<(), StoreError> {
-        self.sharing_txn(vec![stmt("UPDATE sharing_imports SET state='disabled',lifecycle_generation=lifecycle_generation+1,
-            updated_at_ms=$1 WHERE id=$2 AND state NOT IN ('disabled','revoked')",vec![now.into(),id.into()])]).await?;
+        // Deleting here and dismissing an ended notice both hide the row. A
+        // row this side deleted keeps `remote_grant_id` until the Source has
+        // been told (the durable end outbox); one the Source ended needs no
+        // message. Viewer assignments go with the share.
+        self.sharing_txn(vec![
+            stmt("UPDATE sharing_imports SET state='disabled',remote_grant_id=CASE WHEN state='revoked' THEN NULL ELSE remote_grant_id END,
+            lifecycle_generation=lifecycle_generation+1,assignment_generation=assignment_generation+1,
+            updated_at_ms=$1 WHERE id=$2 AND state!='disabled' AND lifecycle_generation<9223372036854775807 AND assignment_generation<9223372036854775807",vec![now.into(),id.into()]),
+            stmt("DELETE FROM sharing_assignments WHERE import_id=$1 AND EXISTS(SELECT 1 FROM sharing_imports WHERE id=$1 AND state='disabled')",vec![id.into()]),
+            stmt("DELETE FROM sharing_import_rotations WHERE import_id=$1 AND EXISTS(SELECT 1 FROM sharing_imports WHERE id=$1 AND state='disabled')",vec![id.into()]),
+        ]).await?;
         Ok(())
+    }
+    async fn end_share_import_by_source(
+        &self,
+        id: Uuid,
+        lifecycle: i64,
+        now: i64,
+    ) -> Result<MutationOutcome, StoreError> {
+        if lifecycle < 1 || now < 0 {
+            return Err(invalid());
+        }
+        let counts = self.sharing_txn(vec![
+            stmt("UPDATE sharing_imports SET state='revoked',lifecycle_generation=lifecycle_generation+1,updated_at_ms=$1 WHERE id=$2 AND state='active' AND lifecycle_generation=$3 AND lifecycle_generation<9223372036854775807",vec![now.into(),id.into(),lifecycle.into()]),
+            stmt("DELETE FROM sharing_import_rotations WHERE import_id=$1 AND EXISTS(SELECT 1 FROM sharing_imports WHERE id=$1 AND state='revoked')",vec![id.into()]),
+        ]).await?;
+        Ok(if counts[0] == 1 {
+            MutationOutcome::Applied
+        } else {
+            MutationOutcome::Conflict
+        })
+    }
+    async fn settle_share_import_end(&self, id: Uuid, grant: Uuid) -> Result<(), StoreError> {
+        self.sharing_txn(vec![stmt("UPDATE sharing_imports SET remote_grant_id=NULL WHERE id=$1 AND state='disabled' AND remote_grant_id=$2",vec![id.into(),grant.into()])]).await?;
+        Ok(())
+    }
+    async fn end_share_by_recipient(
+        &self,
+        hash: &str,
+        now_ms: i64,
+    ) -> Result<RecipientEndOutcome, StoreError> {
+        if !is_hash(hash) || now_ms < 0 {
+            return Ok(RecipientEndOutcome::NotFound);
+        }
+        // Everything revoke does, so open streams stop on the same bound.
+        let counts = self.sharing_txn(vec![
+            stmt("UPDATE sharing_exports SET state='disabled',scope_generation=scope_generation+1,mutation_generation=mutation_generation+1,updated_at_ms=$1 WHERE token_hash=$2 AND state IN ('pending','active') AND scope_generation<9223372036854775807 AND mutation_generation<9223372036854775807",vec![now_ms.into(),hash.to_owned().into()]),
+            stmt("DELETE FROM sharing_rotations WHERE grant_id IN (SELECT id FROM sharing_exports WHERE token_hash=$1 AND state='disabled')",vec![hash.to_owned().into()]),
+        ]).await?;
+        if counts[0] == 1 {
+            return Ok(RecipientEndOutcome::Ended);
+        }
+        let known = !self
+            .sharing_read(
+                "SELECT '{}' AS payload FROM sharing_exports WHERE token_hash=$1",
+                vec![hash.to_owned().into()],
+            )
+            .await?
+            .is_empty();
+        Ok(if known {
+            RecipientEndOutcome::AlreadyEnded
+        } else {
+            RecipientEndOutcome::NotFound
+        })
+    }
+    async fn sharing_recipient_ended_exports(&self) -> Result<Vec<ExportSummary>, StoreError> {
+        let rows = self.sharing_read(&format!("SELECT {EXPORT_SUMMARY_JSON} AS payload FROM sharing_exports e JOIN sharing_invitations i ON i.id=e.invitation_id JOIN sharing_identity s ON s.singleton=1 WHERE e.state='disabled' ORDER BY e.updated_at_ms,e.id LIMIT 33"), vec![]).await?;
+        if rows.len() > 32 {
+            return Err(invalid());
+        }
+        rows.iter().map(|row| export_summary(row)).collect()
     }
     async fn sharing_import_rotation(
         &self,
