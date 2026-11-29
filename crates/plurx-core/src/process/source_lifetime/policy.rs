@@ -87,6 +87,7 @@ pub fn set_daemon_roots(owned: &[PathBuf], tools: &[PathBuf]) -> io::Result<()> 
         }
     }
 }
+
 /// Use the daemon's canonical working directory for a brokered child that
 /// needs no inherited directories or relative inputs.
 pub fn configure_brokered_cwd(command: &mut std::process::Command) {

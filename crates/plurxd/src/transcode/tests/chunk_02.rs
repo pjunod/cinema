@@ -832,6 +832,7 @@ async fn offline_identity_uses_durable_snapshot_across_hot_change() {
     supported.set_supported(Encoder::Software, true);
     let package_id = "offline-vbr-snapshot";
     let requested = NewOfflinePackage {
+        subtitle_cache_identity: None,
         audio_recipe: None,
         id: package_id.to_owned(),
         request_id: "offline-vbr-snapshot-request".to_owned(),
@@ -965,6 +966,7 @@ async fn an_offline_decode_fault_persists_one_alternate_across_restart() {
 
     let package_id = "offline-one-shot-decode-recovery";
     let requested = NewOfflinePackage {
+        subtitle_cache_identity: None,
         audio_recipe: None,
         id: package_id.to_owned(),
         request_id: "offline-one-shot-decode-recovery-request".to_owned(),
@@ -2998,6 +3000,7 @@ async fn stale_offline_source_admission_yields_without_failing_the_durable_packa
     let mgr = mgr.with_dovi_reshape(true);
     let package_id = "offline-deferred-source-proof";
     let requested = NewOfflinePackage {
+        subtitle_cache_identity: None,
         audio_recipe: None,
         id: package_id.to_owned(),
         request_id: "offline-deferred-source-proof-request".to_owned(),

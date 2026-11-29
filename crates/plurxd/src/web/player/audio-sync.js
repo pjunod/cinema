@@ -45,7 +45,13 @@ async function setSync(v){
 // browser; offset → fetch the VTT once and re-add the cues shifted back, into
 // one script-created track we keep reusing. pbTick() re-applies when the offset
 // moves, since seeking a transcode restarts the session at a new position.
-function subUrl(index){ return tok(playbackFileUrl(playbackFileContextForPlayer(PLAYER),`subs/${index}`)); }
+function subUrl(index,track=PLAYER?.subs?.find(row=>row.index===index)){
+  const context=playbackFileContextForPlayer(PLAYER);
+  const id=track?.downloaded_subtitle_id||track?.track_id;
+  return tok(id&&context.source_ref.kind==="local"
+    ? playbackFileUrl(context,"subs/stored.vtt",{track_id:id})
+    : playbackFileUrl(context,`subs/${index}`));
+}
 function subLabelFor(s, index){ return s?subLabelMenu(s):("Subtitle "+(index+1)); }
 function clearSubs(v){
   v._nativeSubtitleCleanup?.();
@@ -81,7 +87,15 @@ function vttParse(text){
 // the same thing: what this one playback is watching.
 function rememberPlaybackSelection(kind, index){
   if(!PLAYER) return;
-  PLAYER.preplay=Object.assign({audio:null,subtitle:null}, PLAYER.preplay||{}, {[kind]:index});
+  const selection=Object.assign({audio:null,subtitle:null}, PLAYER.preplay||{}, {[kind]:index});
+  if(kind==="subtitle"){
+    const track=PLAYER.subs?.find(row=>row.index===index);
+    const id=track?.downloaded_subtitle_id||track?.track_id;
+    if(selection.subtitleTiming?.trackId!==id)delete selection.subtitleTiming;
+    if(id)selection.subtitleTrackId=id;
+    else delete selection.subtitleTrackId;
+  }
+  PLAYER.preplay=selection;
 }
 async function setSub(index){
   closeMenu();
@@ -101,6 +115,7 @@ async function setSub(index){
       {title:"That subtitle requires an SDR burn-in. HDR playback was kept unchanged."});
     return false;   // nothing changed, so nothing to remember
   }
+  if(typeof aiCaptionRetirePlayback==="function")aiCaptionRetirePlayback();
   if(typeof translationSelectSource==="function") translationSelectSource(me,index);
   else me.captionIntentSerial=(me.captionIntentSerial||0)+1;
   const video=/** @type {HTMLVideoElement|null} */(document.getElementById("video"));
@@ -139,6 +154,9 @@ async function attachPlaybackSubtitle(v,me,index){
   const off=me.offset||0;
   me._subOff=off;                       // set before awaiting: stops pbTick re-firing
   const s=(me.subs||[]).find(x=>x.index===index);
+  const timing=me.preplay?.subtitleTiming;
+  const delayMs=timing&&auth!=null&&timing.auth===auth&&String(timing.fileId)===String(me.fileId)
+    &&timing.trackId===s?.downloaded_subtitle_id?timing.delayMs:0;
   const nativeOrdinal=nativeHlsSubtitleOrdinal(me,index);
   if(me.sessionId&&nativeOrdinal>=0){
     if(me.hls){
@@ -167,7 +185,7 @@ async function attachPlaybackSubtitle(v,me,index){
     }
     return;
   }
-  if(!off){
+  if(!off&&!delayMs){
     const tr=document.createElement("track");
     tr.kind="subtitles"; tr.dataset.idx=index; tr.label=subLabelFor(s,index); tr.srclang=(s&&s.language)||"und";
     tr.src=subUrl(index);
@@ -186,6 +204,11 @@ async function attachPlaybackSubtitle(v,me,index){
     return;
   }
   if(PLAYER!==me || document.getElementById("video")!==v || me.curSub!==index || me.captionIntentSerial!==captionSerial || me.mediaAttachment!==attachment || (auth!=null&&auth!==AUTH_GENERATION) || (me.offset||0)!==off) return;  // switched away mid-fetch
+  renderPlaybackVtt(v,text,off-delayMs/1000);
+}
+function renderPlaybackVtt(v,text,off){
+  const Cue=window.VTTCue||window.TextTrackCue;
+  if(!Cue)return false;
   // One script track per <video>, reused: a script-created track can't be
   // removed, so re-adding one per seek would pile them up over a session.
   if(!v._vsubs) v._vsubs=v.addTextTrack("subtitles","");
@@ -193,14 +216,18 @@ async function attachPlaybackSubtitle(v,me,index){
   // A disabled track reports `cues` as null, so the old cues would survive the
   // clear and stack up behind the new ones — wake it before emptying it.
   if(track.mode==="disabled") track.mode="hidden";
-  try{ while(track.cues && track.cues.length) track.removeCue(track.cues[0]); }catch(err){}
-  const Cue=window.VTTCue||window.TextTrackCue;
-  for(const c of vttParse(text)){
-    const en=c.end-off;
-    if(en<=0) continue;                                 // cue ends before playback began
-    try{ track.addCue(new Cue(Math.max(0,c.start-off), en, c.text)); }catch(err){}
+  try{
+    while(track.cues && track.cues.length) track.removeCue(track.cues[0]);
+    for(const c of vttParse(text)){
+      const en=c.end-off;
+      if(en>0)track.addCue(new Cue(Math.max(0,c.start-off),en,c.text));
+    }
+    track.mode="showing";
+    return true;
+  }catch(error){
+    track.mode="disabled";
+    return false;
   }
-  track.mode="showing";
 }
 // Re-open the stream as a transcode with `index` burned into the picture, or
 // with nothing burned when `index` is null.
@@ -278,9 +305,12 @@ function splitAudioSwitched(me,hls,trackId){
   const want=me&&me.requestedAudio;
   if(!want||want.hls!==hls||me.hls!==hls||want.track!==trackId) return;
   me.requestedAudio=null;
+  if(typeof aiCaptionRetirePlayback==="function")aiCaptionRetirePlayback();
   if(typeof translationRetire==="function")translationRetire("audio changed");
   me.curAudio=want.index;
   const track=me.audio[want.index];
+  const attachment=me.mediaAttachment||me.retainedCaptionAttachment;
+  if(attachment&&track)attachment.audioOrdinal=track.index;
   rememberPlaybackSelection("audio", track?track.index:want.index);
   renderPlayerInfo();
   toast("Audio: "+(langName(track&&track.language)||("Track "+(want.index+1))));
@@ -309,6 +339,7 @@ async function switchAudio(idx){
   const alternate=splitAudioTrackFor(me,idx);
   if(alternate>=0){ requestSplitAudio(me,idx,alternate); return; }
   endWait(false); // cancel a timer armed for the stream this switch replaces
+  if(typeof aiCaptionRetirePlayback==="function")aiCaptionRetirePlayback();
   if(typeof translationRetire==="function")translationRetire("audio changed");
   me.curAudio=idx;
   renderPlayerInfo();

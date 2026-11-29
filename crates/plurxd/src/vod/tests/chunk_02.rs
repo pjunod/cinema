@@ -3011,6 +3011,7 @@ async fn status_describes_vod_without_touching_its_idle_lease() {
     serve.shared.sessions.lock().await.insert(
         "sess-a".into(),
         Session {
+            original_subtitle_catalog: true,
             requested_audio_index: None,
             vod_copy_layout: None,
             encoded_projection: None,
@@ -3171,6 +3172,7 @@ async fn a_far_seek_reports_the_frontier_the_client_can_actually_fetch() {
     serve.shared.sessions.lock().await.insert(
         "sess-a".into(),
         Session {
+            original_subtitle_catalog: true,
             requested_audio_index: None,
             vod_copy_layout: None,
             encoded_projection: None,

@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.PlayerMessage
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -91,6 +92,54 @@ internal fun verifiedCaptionSegment(bytes: ByteArray, ref: CaptionSegmentRef, ma
 }
 
 internal data class ProgressiveCaptionSelection(val task: String, val spokenLanguage: String, val profileId: String? = null)
+/** A single start receipt belongs to the playback even while its player is replaced. */
+internal class AISubtitlePlayback(
+    val fileId: Long,
+    val request: AISubtitleStart,
+    private val release: (String, String) -> Unit,
+) {
+    val playbackId = requireNotNull(request.playback_id)
+    val receipt = CompletableDeferred<AISubtitleOperation>()
+    var operation: AISubtitleOperation? by mutableStateOf(null)
+        private set
+    var storedTrack: SubTrack? = null
+    private var replanRequested = false
+    private var retired = false
+
+    fun started(answer: AISubtitleOperation) {
+        observe(answer)
+        receipt.complete(answer)
+        if (retired) release(answer)
+    }
+
+    fun observe(answer: AISubtitleOperation) { operation = answer }
+
+    fun requestStoredReplan(): Boolean {
+        if (retired || replanRequested) return false
+        replanRequested = true
+        return true
+    }
+
+    fun retire() {
+        if (retired) return
+        retired = true
+        operation?.let(::release)
+    }
+
+    private fun release(answer: AISubtitleOperation) {
+        if (answer.route != "download") release(answer.id, playbackId)
+    }
+}
+
+internal fun SubTrack.matchesAITrack(id: String?, embeddedIndex: Long?): Boolean =
+    if (id != null) downloaded_subtitle_id == id else downloaded_subtitle_id == null && index == embeddedIndex
+
+internal fun terminalAIOperationError(error: Exception): Boolean = when (refusalStatusOf(error)) {
+    401, 403, 404 -> true
+    409 -> (error as? RefusalException)?.code == "source_changed"
+    else -> false
+}
+
 /** Presentation-owned intent survives quality replans; no invented subtitle stream index. */
 internal class ProgressiveCaptionIntent {
     val continuity = CaptionContinuity()
@@ -106,8 +155,10 @@ internal class ProgressiveCaptionIntent {
         continuity.bind(fileId, audio)
     }
     fun endTraversal() { traversal = null; mutations.retire(); producer.newTraversal(); continuity.endTraversal() }
-    fun prepareOwnerTransfer() { if (selection != null) producer.prepareTransfer() }
-    fun retire() { traversal = null; mutations.retire(); producer.retire(); continuity.endTraversal() }
+    fun prepareOwnerTransfer() { if (selection != null || ai != null) producer.prepareTransfer() }
+    fun retire() { traversal = null; retireAI(); mutations.retire(); producer.retire(); continuity.endTraversal() }
+    var ai: AISubtitlePlayback? by mutableStateOf(null)
+    fun retireAI() { val previous = ai; ai = null; previous?.retire() }
     var selectionRevision: Long = 0; private set
     fun captionChoiceChanged() { selectionRevision++ }
     var selection: ProgressiveCaptionSelection? by mutableStateOf(null)
@@ -250,6 +301,13 @@ internal suspend fun captionPollingLifecycle(current: () -> Boolean, read: suspe
 internal class CaptionWindow {
     var cues: List<CaptionCue> = emptyList(); private set
     fun clear() { cues = emptyList() }
+    fun replaceAI(next: List<AISubtitleCue>) {
+        require(next.size <= 1024 && next.sumOf { it.text.toByteArray().size + 128 } <= 524_288)
+        cues = next.mapIndexedNotNull { index, cue ->
+            if (cue.start_ms < 0 || cue.end_ms <= cue.start_ms || cue.end_ms > 14_400_000) null
+            else CaptionCue("${cue.start_ms}-${cue.end_ms}-${index}", cue.start_ms, cue.end_ms, cue.text)
+        }.sortedBy { it.start_ms }
+    }
     fun replace(segments: List<CaptionSegment>, positionMs: Long, durationMs: Long) {
         val low = (positionMs - 30_000).coerceAtLeast(0)
         val high = (positionMs + 90_000).coerceAtMost(durationMs)
@@ -276,7 +334,14 @@ internal class ProgressiveCaptions(
     private val playerPosition: (Long) -> Long,
     private val player: () -> ExoPlayer,
     private val authorized: () -> Boolean,
+    private val aiPosition: () -> Long = sourcePosition,
 ) {
+    var aiOptions: AISubtitleOptions? by mutableStateOf(null); private set
+    val aiSelected: Boolean get() = intent.ai != null
+    val aiRoute: String? get() = intent.ai?.operation?.route
+    fun ownsAI(choice: AISubtitlePlayback): Boolean =
+        current(generation) && !intent.producer.willTransfer(owner) && intent.ai === choice
+    private var aiTraversal = 0L
     var options: CaptionOptions? by mutableStateOf(null); private set
     var text: String by mutableStateOf(""); private set
     var status: String by mutableStateOf("Captions Off"); private set
@@ -323,6 +388,152 @@ internal class ProgressiveCaptions(
     private fun now() = serverNow + (SystemClock.elapsedRealtime() - observedAt).coerceAtLeast(0)
     private fun expires() = now() + 60_000
     private fun observe(time: Long) { serverNow = if (serverNow > 0) maxOf(now(), time) else time; observedAt = SystemClock.elapsedRealtime() }
+
+    fun loadAIOptions() {
+        if (!current(generation)) return
+        aiOptions = null
+        val g = generation
+        scope.launch {
+            try {
+                val options = captionRead<AISubtitleOptions>(api().aiSubtitleOptions(fileId, audioIndex = sourceAudio()))
+                if (current(g)) aiOptions = options
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (current(g)) status = e.message ?: "AI subtitles are unavailable." }
+        }
+    }
+
+    fun startAI(route: String, language: String?, complete: suspend (AISubtitlePlayback, String?, Long?) -> Boolean) {
+        if (!current(generation) || aiOptions?.allowed != true || aiOptions?.existing_index != null) return
+        off()
+        val playback = UUID.randomUUID().toString()
+        val transport = api()
+        val request = AISubtitleStart(UUID.randomUUID().toString(), target = "en", route = route, playback_id = playback,
+            position_ms = aiPosition().coerceIn(0, 14_399_999), audio_index = sourceAudio(), spoken_language = language)
+        val cleanup = cleanupScope
+        val allowRelease = authorized
+        val choice = AISubtitlePlayback(fileId, request) { operation, owner ->
+            cleanup.launch {
+                if (!allowRelease()) return@launch
+                try { transport.aiSubtitleRelease(operation, owner) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { /* The viewer demand also has a server TTL. */ }
+            }
+        }
+        intent.ai = choice
+        // The receipt may arrive between controllers, or after this playback retires.
+        cleanup.launch {
+            if (!allowRelease()) { choice.receipt.cancel(); return@launch }
+            try {
+                suspend fun submit() = captionRead<AISubtitleOperation>(transport.aiSubtitleStart(choice.fileId, request))
+                val answer = try { submit() } catch (e: IOException) {
+                    if (!allowRelease()) throw e
+                    delay(350)
+                    if (!allowRelease()) throw e
+                    submit()
+                }
+                choice.started(answer)
+            }
+            catch (e: CancellationException) { choice.receipt.cancel(e); throw e }
+            catch (e: Exception) { choice.receipt.completeExceptionally(e) }
+        }
+        resumeAI(complete)
+    }
+
+    fun resumeAI(complete: suspend (AISubtitlePlayback, String?, Long?) -> Boolean) {
+        val choice = intent.ai ?: return
+        if (!ownsAI(choice)) return
+        if (choice.fileId != fileId || choice.request.audio_index != sourceAudio()) {
+            off()
+            return
+        }
+        if (job?.isActive == true) return
+        status = "Preparing AI subtitles…"
+        job = scope.launch {
+            val answer = try { choice.receipt.await() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (ownsAI(choice)) { off(); status = e.message ?: "AI subtitles could not start." }
+                return@launch
+            }
+            if (!ownsAI(choice)) return@launch
+            if (answer.state == "complete" && answer.route == "download") {
+                var match = answer
+                while (ownsAI(choice)) {
+                    if (complete(choice, match.track_id, match.track_index)) return@launch
+                    delay(2_000)
+                    try {
+                        match = captionRead(api().aiSubtitleOperation(answer.id))
+                        if (!ownsAI(choice)) return@launch
+                        if (finishAIIfTerminal(match.state)) return@launch
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        if (ownsAI(choice) && terminalAIOperationError(e)) {
+                            off()
+                            return@launch
+                        }
+                    }
+                }
+            } else {
+                pollAI(api(), choice, complete)
+            }
+        }
+    }
+
+    private fun finishAIIfTerminal(state: String): Boolean {
+        if (state != "stopped" && state != "failed") return false
+        off()
+        status = if (state == "failed") "AI subtitles could not finish." else "AI subtitles stopped."
+        return true
+    }
+
+    private suspend fun pollAI(
+        transport: PlurxApi,
+        choice: AISubtitlePlayback,
+        complete: suspend (AISubtitlePlayback, String?, Long?) -> Boolean,
+    ) {
+        val id = choice.receipt.await().id
+        val playback = choice.playbackId
+        while (ownsAI(choice)) {
+            val at = aiPosition().coerceIn(0, 14_399_999)
+            val traversal = aiTraversal
+            try {
+                val began = SystemClock.elapsedRealtime()
+                if (lastHeartbeat == 0L || began - lastHeartbeat >= 10_000) {
+                    val reply = try {
+                        captionRead<AISubtitleOperation>(transport.aiSubtitleViewer(id, AISubtitleViewer(playback, at, rate())))
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        if (terminalAIOperationError(e)) throw e
+                        null // A transient renewal failure still permits reading the published cue window.
+                    }
+                    if (!ownsAI(choice)) return
+                    if (traversal != aiTraversal) continue
+                    if (reply != null) {
+                        if (finishAIIfTerminal(reply.state)) return
+                        choice.observe(reply)
+                        lastHeartbeat = began
+                    }
+                }
+                val reply = captionRead<AISubtitleWindow>(transport.aiSubtitleCues(id,
+                    (at - 10_000).coerceAtLeast(0), (at + 35_000).coerceAtMost(14_400_000)), 262_144)
+                if (!ownsAI(choice)) return
+                if (traversal == aiTraversal) {
+                    if (finishAIIfTerminal(reply.state)) return
+                    if (reply.state != "complete" || reply.cues.isNotEmpty()) window.replaceAI(reply.cues)
+                    status = if (reply.state == "complete") "Loading stored subtitles…"
+                        else if (reply.ready_to_ms > at) "Working" else "Preparing AI subtitles…"
+                    reconcile()
+                    if (reply.state == "complete" && reply.track_id != null && complete(choice, reply.track_id, null)) return
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (!ownsAI(choice)) return
+                if (terminalAIOperationError(e)) { off(); return }
+                status = "Reconnecting to AI subtitles…"
+            }
+            withTimeoutOrNull(2_000) { renewalWake.receive() }
+        }
+    }
 
     fun loadOptions() {
         if (!current(generation)) return
@@ -635,6 +846,11 @@ internal class ProgressiveCaptions(
 
     fun viewerSeek() {
         if (!current(generation)) return
+        if (aiSelected) {
+            aiTraversal++
+            lastHeartbeat = 0
+            clearCues()
+        }
         intent.continuity.viewerSeekRequested(); renewalWake.trySend(Unit)
     }
     fun executionAttached() {
@@ -662,7 +878,7 @@ internal class ProgressiveCaptions(
     /** Called by the existing player's seek, rate, pause and item events. */
     fun reconcile() {
         boundary?.cancel(); boundary = null
-        if (!current(generation) || selected == null) { text = ""; return }
+        if (!current(generation) || (selected == null && !aiSelected)) { text = ""; return }
         val g = generation
         val at = position() - intent.offsetMs
         text = window.textAt(at)
@@ -814,6 +1030,8 @@ internal class ProgressiveCaptions(
     }
     fun off() {
         if (!active || !intent.producer.owns(owner)) return
+        intent.retireAI()
+        lastHeartbeat = 0
         intent.endTraversal()
         intent.captionChoiceChanged()
         intent.selection = null; intent.operationId = null; intent.stopped = false; intent.audioOrdinal = null
@@ -840,6 +1058,7 @@ internal class ProgressiveCaptions(
         if (intent.producer.owns(owner) && !preserveRetained) intent.producer.retireDemand()
     }
     fun release() {
+        if (intent.producer.owns(owner) && !intent.producer.willTransfer(owner)) intent.retireAI()
         active = false; generation++; actions.invalidate(); job?.cancel(); job = null; clearCues()
         heartbeatAttempt.clear(); receipt = null; intent.producer.release(owner)
     }

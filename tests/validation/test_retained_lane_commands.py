@@ -96,6 +96,7 @@ def fixture(fmt):
 class NativeCommandCase(unittest.TestCase):
     def test_commands_preserve_whole_command_accounting_and_actual_node_cases(self):
         self.assertEqual(native.device_summary(DEVICE), 85)
+        self.assertEqual(native.device_summary(DEVICE.replace('/usr/bin/sh', '/bin/sh')), 85)
         self.assertEqual(native.jvm_outcomes(JVM), {'make android-test': 'pass'})
         self.assertEqual(native.web_outcomes(WEB, PRIOR, source), dict.fromkeys(native.WEB_SCRIPTS, 'pass'))
         for fmt in native.FORMATS:
@@ -107,7 +108,9 @@ class NativeCommandCase(unittest.TestCase):
         for raw in (DEVICE.replace('OK (85 tests)', ''), DEVICE.replace('OK (85 tests)', 'OK (0 tests)'),
                     DEVICE + 'OK (85 tests)\n', DEVICE.replace('🏁  Job succeeded', '🏁 Job failed'),
                     DEVICE.replace('Time:', 'FAILURES!!!\nTime:'), DEVICE + 'untrusted result\n',
-                    DEVICE.replace(native.DEVICE_COMMAND, 'echo ' + native.DEVICE_COMMAND)):
+                    DEVICE.replace(native.DEVICE_COMMAND, 'echo ' + native.DEVICE_COMMAND),
+                    DEVICE.replace('/usr/bin/sh', '/usr/local/bin/sh'),
+                    '[command]/bin/sh -c ' + native.DEVICE_COMMAND + '\n' + DEVICE):
             with self.subTest(raw=raw), self.assertRaises(ReceiptError):
                 native.device_summary(raw)
 
@@ -167,6 +170,20 @@ class NativeCommandCase(unittest.TestCase):
         raw, lane, suite, record = fixture(native.DEVICE_FORMAT)
         with patch.object(retention, 'android_device_inputs', side_effect=[{'input': 'old'}, {'input': 'new'}]), self.assertRaises(ReceiptError):
             native.record_contract(lane, suite, record, CANDIDATE, raw, source)
+
+    def test_android_whole_command_reuses_only_reviewed_makefile_digests(self):
+        before = '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e'
+        after = 'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0'
+        raw, lane, suite, record = fixture(native.DEVICE_FORMAT)
+        original = {'make-complete': before, 'make-android': 'same'}
+        reviewed = {'make-complete': after, 'make-android': 'same'}
+        with patch.object(retention, 'android_device_inputs', side_effect=[original, reviewed]):
+            native.record_contract(lane, suite, record, CANDIDATE, raw, source)
+        for changed in ({'make-complete': 'f' * 64, 'make-android': 'same'},
+                        {'make-complete': after, 'make-android': 'changed'}):
+            with patch.object(retention, 'android_device_inputs', side_effect=[original.copy(), changed]):
+                with self.assertRaisesRegex(ReceiptError, 'consumed inputs changed'):
+                    native.record_contract(lane, suite, record, CANDIDATE, raw, source)
 
     def test_authentication_requires_canonical_workflow_job_success_and_first_attempt(self):
         for fmt, name in ((native.DEVICE_FORMAT, 'Android instrumented UI tests'),
@@ -274,7 +291,8 @@ class NativeWorkflowScopeCase(unittest.TestCase):
                 # A valid Make recipe is unnecessary here: pin the returned
                 # projection while exercising the actual normalized reader.
                 def inputs(reader, commit):
-                    return native.scoped_workflow(reader(commit, '.github/workflows/ci.yml'), 'android_device')
+                    workflow = reader(commit, '.github/workflows/ci.yml')
+                    return {'workflow-device': native.scoped_workflow(workflow, 'android_device')}
                 with patch.object(retention, 'android_device_inputs', side_effect=inputs):
                     native.record_contract(lane, suite, record, CANDIDATE, raw, revised)
 
@@ -309,18 +327,21 @@ class NativeJvmSourceOnlyPlaybackCase(unittest.TestCase):
         self.assertTrue(native.same_jvm_fixture_tree(
             prior, merged, 'tests/playback', retention.git_bytes))
 
-    def test_tags_ownership_census_change_preserves_jvm_resources(self):
-        prior = '2d743ba9314a1838143fe15834e51a192c603e3d'
-        merged = 'edb0d8d8b499ce954548b421790eba430e4427e7'
+    def test_reviewed_ownership_census_changes_preserve_jvm_resources(self):
         ledger = 'tests/playback/rolling-producer-owners.toml'
-        self.assertTrue(native.same_jvm_fixture_tree(
-            prior, merged, 'tests/playback', retention.git_bytes))
+        for prior, merged in (
+            ('2d743ba9314a1838143fe15834e51a192c603e3d', 'edb0d8d8b499ce954548b421790eba430e4427e7'),
+            ('e264734d305ac1ad4a7892d7baca777264c354d3', '45996ad63b4ec1fe532cbf71c3352d61de7bba2b'),
+        ):
+            with self.subTest(merged=merged):
+                self.assertTrue(native.same_jvm_fixture_tree(
+                    prior, merged, 'tests/playback', retention.git_bytes))
 
-        def altered(commit, path):
-            raw = retention.git_bytes(commit, path)
-            return raw + b'\nother change\n' if commit == merged and path == ledger else raw
+                def altered(commit, path):
+                    raw = retention.git_bytes(commit, path)
+                    return raw + b'\nother change\n' if commit == merged and path == ledger else raw
 
-        self.assertFalse(native.same_jvm_fixture_tree(prior, merged, 'tests/playback', altered))
+                self.assertFalse(native.same_jvm_fixture_tree(prior, merged, 'tests/playback', altered))
 
     def test_unknown_resource_tree_or_modified_reviewed_file_is_refused(self):
         import subprocess

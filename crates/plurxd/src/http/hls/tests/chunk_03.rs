@@ -744,6 +744,554 @@ async fn accepted_apple_quality_handoff_pins_fitted_copy_without_reopen_fields()
     }
 }
 
+#[tokio::test]
+async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition() {
+    use plurx_core::domain::{DownloadedSubtitle, SubtitleTranscription};
+    let dir = crate::test_tempdir().expect("native subtitle preparation");
+    let (fixture, session_id, mut route) = staging_fixture(dir.path()).await;
+    let mut source = staging_source(&fixture).await;
+    let caption = DownloadedSubtitle {
+        source_size: source.size,
+        source_mtime: source.mtime,
+        provider_file_id: 0,
+        transcription: Some(SubtitleTranscription {
+            audio_index: 0,
+            artifact_key: "a".repeat(64),
+            model_sha256: "c".repeat(64),
+            pipeline_digest: "d".repeat(64),
+            adapter: "whisper.cpp".into(),
+            generated_at_ms: 1,
+            execution: None,
+            progressive_asset_id: None,
+        }),
+        text_translation: None,
+        language: "en".into(),
+        title: "Generated text".into(),
+        hearing_impaired: false,
+        forced: false,
+        vtt: "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nSelected\n".into(),
+    };
+    assert!(predecessor_has_native_master(
+        &format!("/api/v1/hls/{session_id}/index.m3u8?native=1&subtitle=2"),
+        &session_id
+    ));
+    assert!(!predecessor_has_native_master(
+        &format!("/api/v1/hls/{session_id}/index.m3u8?native=2"),
+        &session_id
+    ));
+    assert!(!predecessor_has_native_master(
+        "/api/v1/hls/other/index.m3u8?native=1",
+        &session_id
+    ));
+    let original_index = source.subtitle_streams.len();
+    fixture
+        .store
+        .upsert_file(
+            source.item_id,
+            source.path.to_str().expect("UTF-8 staging source path"),
+            source.size,
+            source.mtime,
+            &plurx_core::domain::ProbeResult {
+                duration_ms: source.duration_ms,
+                raw_json: Some("{}".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("persist the probed staging source");
+    assert!(fixture
+        .store
+        .add_downloaded_subtitle(source.id, &caption)
+        .await
+        .expect("insert the saved transcription"));
+    source = staging_source(&fixture).await;
+    install_vod_http_session(&fixture, dir.path(), &session_id).await;
+    let mut start = control_start_response(&route).expect("predecessor HLS start response");
+    start.playlist_url = format!("/api/v1/hls/{session_id}/master.m3u8?subtitle={original_index}");
+    route.response_json = serde_json::to_string(&start)
+        .expect("encode the predecessor HLS start response");
+
+    let mut candidate = staged_candidate_request();
+    candidate.file_id = source.id;
+    stage_prepared_successor(
+        &fixture.state,
+        &session_id,
+        &route,
+        &staged_predecessor_recipe(&route),
+        &candidate,
+        Some(&source),
+        AcceptedAsk {
+            platform: None,
+            prepared_proof: None,
+            planning_registration: None,
+            quality_intent: None,
+            planning_cancellation: None,
+            film_time_ms: STAGED_ACCEPTED_FILM_TIME_MS,
+            desired_digest: None,
+        },
+    )
+    .await;
+    let staged = fixture
+        .store
+        .staged_media_session_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("read the staged playback session")
+        .expect("a native successor");
+    assert_eq!(
+        fixture
+            .store
+            .media_session_route_for_playback(&route.principal, &route.playback_id)
+            .await
+            .expect("read the active playback route")
+            .expect("predecessor remains the active route")
+            .incarnation_id,
+        route.incarnation_id
+    );
+    let successor = fixture
+        .store
+        .media_session_route_by_incarnation(&staged.staged_incarnation_id)
+        .await
+        .expect("look up the staged incarnation")
+        .expect("route for the staged incarnation");
+    assert_eq!(
+        control_start_response(&successor).expect("successor HLS start response").playlist_url,
+        format!("/api/v1/hls/{}/index.m3u8?native=2&acquisition_start_ms={STAGED_ACCEPTED_FILM_TIME_MS}", successor.session_id)
+    );
+    // Only a durable recipe exists here. The fixture contains no
+    // playable video, so ordinary recovery must fail retryably.
+    let missing = prepared_video_playlist(
+        State(fixture.state.clone()),
+        AxPath(successor.session_id.clone()),
+        Query(PlaylistQuery {
+            acquisition_start_ms: Some(1_125),
+            ..Default::default()
+        }),
+        HeaderMap::new(),
+    )
+    .await;
+    assert!(matches!(
+        missing,
+        Err(ApiError::Typed {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "vod_resurrection_unavailable",
+            ..
+        })
+    ));
+    install_vod_http_session(&fixture, dir.path(), &successor.session_id).await;
+    let query = || PlaylistQuery {
+        native: Some(2),
+        acquisition_start_ms: Some(1_125),
+        ..Default::default()
+    };
+    assert!(matches!(
+        playlist(
+            State(fixture.state.clone()),
+            AxPath(session_id.clone()),
+            Query(query()),
+            HeaderMap::new()
+        )
+        .await,
+        Err(ApiError::NotFound("prepared playlist"))
+    ));
+    let master = playlist(
+        State(fixture.state.clone()),
+        AxPath(successor.session_id.clone()),
+        Query(query()),
+        HeaderMap::new(),
+    )
+    .await
+    .expect("staged subtitle master");
+    let master = axum::body::to_bytes(master.into_body(), 65_536)
+        .await
+        .expect("body of the staged subtitle master");
+    let text = std::str::from_utf8(&master).expect("UTF-8 staged subtitle master");
+    let uri = text
+        .lines()
+        .find(|line| line.contains("NAME=\"English · English\""))
+        .expect("selected native rendition")
+        .split_once("URI=\"")
+        .expect("URI attribute on the native subtitle rendition")
+        .1
+        .trim_end_matches('"');
+    let mut path = uri.split('/');
+    assert_eq!(path.next(), Some("subs"));
+    let slot = path
+        .next()
+        .expect("catalog slot in the subtitle URI")
+        .parse::<i64>()
+        .expect("numeric subtitle catalog slot");
+    let (playlist_name, identity) = path
+        .next()
+        .expect("playlist name in the subtitle URI")
+        .split_once('?')
+        .expect("track identity query on the subtitle playlist");
+    assert_eq!(playlist_name, "prepared.m3u8");
+    assert_eq!(identity, format!("track_id={}", caption.stable_id()));
+    assert!(text.contains("SUBTITLES=\"subs\""));
+    assert!(!text.contains("DEFAULT=YES"));
+    assert!(text.ends_with("prepared-video.m3u8?acquisition_start_ms=1125\n"));
+    let remote = relay_local(
+        &fixture.state,
+        RelayRequest {
+            session_id: successor.session_id.clone(),
+            resource: RelayResource::Playlist {
+                native: Some(2),
+                subtitle: None,
+                acquisition_start_ms: Some(1_125),
+            },
+            deadline_unix_ms: unix_ms().saturating_add(30_000),
+            headers: RelayHeaders::default(),
+        },
+    )
+    .await;
+    assert_eq!(remote.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(remote.into_body(), 65_536)
+            .await
+            .expect("body of the relayed subtitle master"),
+        master
+    );
+    let stripped = relay_local(
+        &fixture.state,
+        RelayRequest {
+            session_id: successor.session_id.clone(),
+            resource: RelayResource::Playlist {
+                native: Some(2),
+                subtitle: None,
+                acquisition_start_ms: Some(1_125),
+            }
+            .for_acquisition_peer(false),
+            deadline_unix_ms: unix_ms().saturating_add(30_000),
+            headers: RelayHeaders::default(),
+        },
+    )
+    .await;
+    assert_eq!(
+        stripped.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an old ingress stripped the prepared anchor"
+    );
+
+    let read_caption = |name: &str| {
+        let request = RelayRequest {
+            session_id: successor.session_id.clone(),
+            resource: RelayResource::SubtitleSegment {
+                index: slot,
+                segment: name.to_owned(),
+            },
+            deadline_unix_ms: unix_ms().saturating_add(5_000),
+            headers: RelayHeaders::default(),
+        };
+        assert!(request.is_valid());
+        relay_local(&fixture.state, request)
+    };
+    let subtitles = read_caption(playlist_name).await;
+    assert_eq!(subtitles.status(), StatusCode::OK);
+    let subtitles = axum::body::to_bytes(subtitles.into_body(), 65_536)
+        .await
+        .expect("body of the prepared subtitle playlist");
+    let segment = std::str::from_utf8(&subtitles)
+        .expect("UTF-8 prepared subtitle playlist")
+        .lines()
+        .find(|line| !line.starts_with('#') && !line.is_empty())
+        .expect("first segment URI in the prepared subtitle playlist");
+    assert_eq!(segment, "prepared-seg00000.vtt");
+
+    // Re-use the original published URI after a real Store reordering and
+    // a new VOD attachment under the same capability.
+    let revision = plurx_core::store::subtitle_translation::SourceRevision {
+        file_id: source.id,
+        source_size: source.size,
+        source_mtime: source.mtime,
+    };
+    let mut other = caption.clone();
+    other
+        .transcription
+        .as_mut()
+        .expect("transcription metadata for the replacement track")
+        .artifact_key = "f".repeat(64);
+    other.vtt = caption.vtt.replace("Selected", "Different caption");
+    fixture
+        .store
+        .delete_ai_subtitle_track(revision.clone(), &caption.stable_id())
+        .await
+        .expect("remove the saved track before reordering");
+    for track in [&other, &caption] {
+        assert!(fixture
+            .store
+            .add_downloaded_subtitle(source.id, track)
+            .await
+            .expect("insert the reordered subtitle track"));
+    }
+    let reordered = staging_source(&fixture).await;
+    assert_eq!(
+        reordered
+            .downloaded_subtitle(original_index as i64)
+            .expect("replacement track at the former ordinal")
+            .stable_id(),
+        other.stable_id()
+    );
+    assert_eq!(
+        reordered
+            .downloaded_subtitle(original_index as i64 + 1)
+            .expect("selected track at the next ordinal")
+            .stable_id(),
+        caption.stable_id()
+    );
+    install_vod_http_session(&fixture, dir.path(), &session_id).await;
+    assert!(
+        super::preparation::predecessor_subtitle_catalog(&fixture.state, &route, &reordered)
+            .await
+            .is_err(),
+        "a reconstructed ordinary predecessor cannot attest the original names"
+    );
+    // An existing ordinary rendition URL cannot fetch the newly assigned
+    // track at its former ordinal.
+    for resource in [
+        RelayResource::SubtitlePlaylist {
+            index: original_index as i64,
+        },
+        RelayResource::SubtitleSegment {
+            index: original_index as i64,
+            segment: "seg00000.vtt".into(),
+        },
+    ] {
+        let response = relay_local(
+            &fixture.state,
+            RelayRequest {
+                session_id: session_id.clone(),
+                resource,
+                deadline_unix_ms: unix_ms().saturating_add(30_000),
+                headers: RelayHeaders::default(),
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    install_vod_http_session(&fixture, dir.path(), &successor.session_id).await;
+    assert_eq!(read_caption(playlist_name).await.status(), StatusCode::OK);
+    let cue = read_caption(segment).await;
+    assert_eq!(cue.status(), StatusCode::OK);
+    let cue = axum::body::to_bytes(cue.into_body(), 65_536)
+        .await
+        .expect("body of the reordered subtitle segment");
+    let cue = std::str::from_utf8(&cue).expect("UTF-8 reordered subtitle cue");
+    assert!(
+        cue.contains("Selected") && !cue.contains("Different caption"),
+        "{cue}"
+    );
+    fixture
+        .store
+        .put_setting(
+            &format!("subtitles.timing.{}.{}", source.id, caption.stable_id()),
+            "500",
+        )
+        .await
+        .expect("save timing for the selected subtitle track");
+    let shifted = read_caption(segment).await;
+    assert_eq!(shifted.status(), StatusCode::OK);
+    let shifted = axum::body::to_bytes(shifted.into_body(), 65_536)
+        .await
+        .expect("body of the timing-adjusted segment");
+    let shifted = std::str::from_utf8(&shifted).expect("UTF-8 timing-adjusted subtitle cue");
+    assert!(shifted.contains("00:00:00.500 --> 00:00:02.500"), "{shifted}");
+    // A frozen completed asset may outlive its authoritative VTT. Its
+    // file-ordinal cache must never substitute a different saved track.
+    let mut unavailable = reordered.clone();
+    let unavailable_index = original_index as i64 + 1;
+    unavailable
+        .downloaded_subtitles
+        .last_mut()
+        .expect("selected track at the end of the reordered catalog")
+        .transcription
+        .as_mut()
+        .expect("transcription metadata for the unavailable asset")
+        .progressive_asset_id = Some("b".repeat(64));
+    let window = crate::subtitles::vtt_window_path(
+        &fixture.state.subs_dir,
+        &unavailable,
+        unavailable_index,
+        0,
+        fixture.state.subtitle_window_seconds().await,
+    );
+    tokio::fs::create_dir_all(window.parent().expect("subtitle window cache directory"))
+        .await
+        .expect("create the subtitle window cache directory");
+    tokio::fs::write(window, other.vtt.as_bytes())
+        .await
+        .expect("seed the cached window with the other track");
+    fixture
+        .state
+        .transcode
+        .vod_for_test()
+        .install_http_test_session(&successor.session_id, unavailable, dir.path())
+        .await;
+    let unavailable = read_caption(segment).await;
+    assert_eq!(unavailable.status(), StatusCode::OK);
+    assert_eq!(unavailable.headers()[header::CACHE_CONTROL], "no-store");
+    let unavailable = axum::body::to_bytes(unavailable.into_body(), 65_536)
+        .await
+        .expect("body of the unavailable-asset segment");
+    let unavailable = std::str::from_utf8(&unavailable)
+        .expect("UTF-8 segment for the unavailable asset");
+    assert!(unavailable.starts_with("WEBVTT") && !unavailable.contains("Different caption"));
+    fixture
+        .store
+        .delete_ai_subtitle_track(revision.clone(), &caption.stable_id())
+        .await
+        .expect("delete the selected subtitle track");
+    install_vod_http_session(&fixture, dir.path(), &successor.session_id).await;
+    assert_eq!(read_caption(playlist_name).await.status(), StatusCode::NOT_FOUND);
+    let deleted = read_caption(segment).await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(deleted.headers()[header::CACHE_CONTROL], "no-store");
+    let deleted = axum::body::to_bytes(deleted.into_body(), 65_536)
+        .await
+        .expect("body of the deleted-track segment");
+    let deleted = std::str::from_utf8(&deleted).expect("UTF-8 segment for the deleted track");
+    assert!(deleted.starts_with("WEBVTT") && !deleted.contains("Different caption") && !deleted.contains("Selected"));
+    fixture
+        .store
+        .delete_ai_subtitle_track(revision, &other.stable_id())
+        .await
+        .expect("delete the remaining saved subtitle track");
+    let embedded_only = staging_source(&fixture).await;
+    install_vod_http_session(&fixture, dir.path(), &session_id).await;
+    assert!(super::preparation::predecessor_subtitle_catalog(
+        &fixture.state,
+        &route,
+        &embedded_only,
+    )
+    .await
+    .expect("recovered source without downloaded tracks can prepare")
+    .is_none());
+    let video_resource = RelayResource::Segment {
+        segment: "prepared-video-1125.m3u8".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(video_resource.for_acquisition_peer(false))
+            .expect("encode the prepared video resource for a legacy peer"),
+        serde_json::json!({"resource":"segment","segment":"prepared-video-1125.m3u8"})
+    );
+    let generic_fetch = super::segment::segment(
+        State(fixture.state.clone()),
+        AxPath((
+            successor.session_id.clone(),
+            "prepared-video-1125.m3u8".into(),
+        )),
+        HeaderMap::new(),
+    )
+    .await;
+    assert!(matches!(generic_fetch, Err(ApiError::NotFound("segment"))));
+    // Old ingress sends the bare object and drops its unknown query.
+    let old_ingress = relay_local(
+        &fixture.state,
+        RelayRequest {
+            session_id: successor.session_id.clone(),
+            resource: RelayResource::Segment {
+                segment: "prepared-video.m3u8".into(),
+            },
+            deadline_unix_ms: unix_ms().saturating_add(30_000),
+            headers: RelayHeaders::default(),
+        },
+    )
+    .await;
+    assert_eq!(old_ingress.status(), StatusCode::NOT_FOUND);
+    // An old owner sends the encoded object to its ordinary media handler.
+    let old_owner = segment_local_before(
+        &fixture.state,
+        &successor.session_id,
+        "prepared-video-1125.m3u8",
+        &RelayHeaders::default(),
+        segment_request_deadline(),
+    )
+    .await;
+    assert_eq!(
+        old_owner
+            .unwrap_or_else(IntoResponse::into_response)
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let rejected = relay_local(
+        &fixture.state,
+        RelayRequest {
+            session_id: route.session_id.clone(),
+            resource: video_resource.clone(),
+            deadline_unix_ms: unix_ms().saturating_add(30_000),
+            headers: RelayHeaders::default(),
+        },
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+    let wire_request = RelayRequest {
+        session_id: successor.session_id.clone(),
+        resource: video_resource,
+        deadline_unix_ms: unix_ms().saturating_add(60_000),
+        headers: RelayHeaders::default(),
+    };
+    assert!(
+        wire_request.is_valid(),
+        "the owner accepts the full playlist deadline before dispatch"
+    );
+    let relayed = relay_local(&fixture.state, wire_request).await;
+    assert_eq!(relayed.status(), StatusCode::OK);
+    let relayed = axum::body::to_bytes(relayed.into_body(), 1_048_576)
+        .await
+        .expect("body of the relayed prepared video playlist");
+    let video = prepared_video_playlist(
+        State(fixture.state.clone()),
+        AxPath(successor.session_id.clone()),
+        Query(PlaylistQuery {
+            acquisition_start_ms: Some(1_125),
+            ..Default::default()
+        }),
+        HeaderMap::new(),
+    )
+    .await
+    .expect("scalar video child");
+    let video = axum::body::to_bytes(video.into_body(), 1_048_576)
+        .await
+        .expect("body of the local prepared video playlist");
+    assert_eq!(video, relayed);
+    assert!(std::str::from_utf8(&video)
+        .expect("UTF-8 prepared video playlist")
+        .contains("#EXT-X-START:TIME-OFFSET=1.125,PRECISE=NO"));
+    let mut different_revision = source.clone();
+    different_revision.mtime += 1;
+    fixture
+        .state
+        .transcode
+        .vod_for_test()
+        .install_http_test_session(&successor.session_id, different_revision, dir.path())
+        .await;
+    assert!(matches!(
+        prepared_video_playlist(
+            State(fixture.state.clone()),
+            AxPath(successor.session_id),
+            Query(query()),
+            HeaderMap::new()
+        )
+        .await,
+        Err(ApiError::NotFound("prepared video"))
+    ));
+}
+
+#[tokio::test]
+async fn prepared_subtitle_master_refuses_first_capture_after_rolling_takeover() {
+    let dir = crate::test_tempdir().expect("rolling takeover fixture directory");
+    let session = uuid::Uuid::new_v4().to_string();
+    let incarnation = uuid::Uuid::new_v4().to_string();
+    let fixture = HlsDeliveryFixture::publish_takeover(dir.path(), &session, &incarnation, 2).await;
+    let (_, _, owner) = session_file(
+        &fixture.state,
+        &session,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .expect("reconstruct the session owner after takeover");
+    assert!(!owner.has_original_subtitle_catalog());
+}
+
 /// The detached decision boundary stages an admitted candidate and leaves
 /// the predecessor pointer alone. The production control-to-boundary
 /// wiring is covered separately below.
