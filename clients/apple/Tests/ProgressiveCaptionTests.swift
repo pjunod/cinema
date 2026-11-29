@@ -596,26 +596,32 @@ final class ProgressiveCaptionTests: XCTestCase {
         captions.configure(api:PlurxAPI(origin:"https://captions.test",testTransport:transport),fileId:7,sourceAudioIndex:2,
                            now:{(65000,0,1,false)},current:{true})
         await fulfillment(of:[loaded],timeout:2)
-        let before=fixture.captured.filter{$0.httpMethod=="POST" && $0.url?.path.hasSuffix("/ai-subtitles")==true}.count
+        func generationPostCount() -> Int {
+            fixture.captured.count { request in
+                request.httpMethod == "POST" && request.url?.path.hasSuffix("/ai-subtitles") == true
+            }
+        }
+        let before=generationPostCount()
         holdNextChange=true
         if queued { controller.selectQuality(720);await fulfillment(of:[entered],timeout:2) }
         controller.selectAISubtitles()
         if !queued { await fulfillment(of:[entered],timeout:2) }
         XCTAssertFalse(captions.selected);XCTAssertTrue(controller.player.currentItem===incumbent)
-        XCTAssertEqual(fixture.captured.filter{$0.httpMethod=="POST" && $0.url?.path.hasSuffix("/ai-subtitles")==true}.count,before)
+        XCTAssertEqual(generationPostCount(),before)
         if outcome=="newer-off" { controller.selectSubtitle(nil) }
         if queued { try await eventually { !controller.progressiveCaptionOutputSelected } }
         let continuation=try XCTUnwrap(release);release=nil
         if outcome=="failure" || outcome=="queued-failure" { continuation.resume(throwing:URLError(.cannotConnectToHost)) }
         else { continuation.resume(returning:try session("subtitle-off")) }
         if outcome=="success" {
-            try await eventually { captions.selected && self.fixture.captured.filter { $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/ai-subtitles") == true }.count == before + 1 }
+            // Selection updates before the generation task sends its request.
+            try await eventually { captions.selected && generationPostCount() == before + 1 }
             XCTAssertFalse(controller.player.currentItem===incumbent)
-            XCTAssertEqual(fixture.captured.filter{$0.httpMethod=="POST" && $0.url?.path.hasSuffix("/ai-subtitles")==true}.count,before+1)
+            XCTAssertEqual(generationPostCount(),before+1)
         } else {
             try await eventually { !controller.isChangingStream && !controller.progressiveCaptionOutputSelected }
             XCTAssertFalse(captions.selected)
-            XCTAssertEqual(fixture.captured.filter{$0.httpMethod=="POST" && $0.url?.path.hasSuffix("/ai-subtitles")==true}.count,before)
+            XCTAssertEqual(generationPostCount(),before)
             if outcome=="failure" || outcome=="queued-failure" { XCTAssertTrue(controller.player.currentItem===incumbent) }
             if outcome=="queued" { XCTAssertGreaterThanOrEqual(calls,3,"the existing reopen owner still drains the queued removal") }
         }
