@@ -92,6 +92,15 @@ version = 1
 "selectAudio::destination.generation == seekState.generation" = 1
 "selectOriginalQuality::actionEpoch == viewerActionEpoch" = 1
 "selectQuality::actionEpoch == viewerActionEpoch" = 1
+# Saved-caption handoff compares the action that began with the live viewer
+# and the new action returned by its successful native-selection commit.
+# They are separate from the attachment epoch because the handoff reopens the
+# presentation. The same checks bind the viewer, principal and player item.
+"ownsSelection::viewerActionEpoch == action" = 1
+"ownsSelection::viewerActionEpoch == committed" = 1
+# The manual action owns both the async handoff and any failure notice. It
+# is captured alongside the operation viewer and the manual request UUID.
+"selectSubtitle::viewerActionEpoch == action" = 2
 "selectSubtitle::actionEpoch == viewerActionEpoch" = 1
 "selectSubtitle::destination.generation == seekState.generation" = 1
 "setPlaybackRequested::attempt.viewerActionEpoch == actionEpoch" = 1
