@@ -490,7 +490,6 @@ impl HlsDeliveryFixture {
                 .actor_prepublication_producer
                 .store(true, Release);
         }
-        let session = Arc::new(raw_session);
         let construct = if matches!(fixture_kind, DeliveryFixtureKind::Unhooked) {
             crate::state::AppState::new_unhooked
         } else {
@@ -512,6 +511,23 @@ impl HlsDeliveryFixture {
             Default::default(),
             Arc::new(crate::logbuf::LogBuffer::new(64)),
         );
+        // On Linux a non-cached rolling session without scratch is, by
+        // construction, a selected core copy that owns `core_copy`; publication
+        // and retirement branch on exactly that. This fixture is an ordinary
+        // rolling session, so it holds the scratch admission one always does,
+        // from its own manager's ledger.
+        #[cfg(target_os = "linux")]
+        {
+            raw_session.scratch = Some(
+                state
+                    .transcode
+                    .scratch_ledger
+                    .reserve(0, super::HLS_SCRATCH_MAX_BYTES_DEFAULT)
+                    .expect("fixture scratch admission")
+                    .bound_to(session_id, 0),
+            );
+        }
+        let session = Arc::new(raw_session);
         state
             .transcode
             .register_session_for_test(session_id, Arc::clone(&session))
@@ -832,6 +848,8 @@ fn test_session_with_optional_child(
         AttemptChild::new(0, child, control.clone(), None)
     });
     Session {
+        #[cfg(target_os = "linux")]
+        playback_lane: std::sync::Mutex::new(None),
         audio_delivery: None,
         dir,
         recovery: None,
@@ -843,6 +861,16 @@ fn test_session_with_optional_child(
         rolling_collection: None,
         rolling_artifact: None,
         copy_output_measurement: std::sync::Mutex::new(None),
+        copy_reader_task: Mutex::new(CopyReaderTask::default()),
+        #[cfg(target_os = "linux")]
+        core_copy: Mutex::new(None),
+        #[cfg(target_os = "linux")]
+        core_copy_close: Mutex::new(None),
+        #[cfg(target_os = "linux")]
+        core_copy_quota: std::sync::Mutex::new(None),
+        #[cfg(target_os = "linux")]
+        core_copy_refresh_gate: Mutex::new(()),
+        selected_core_copy: false,
         actor_managed_response_publication: false,
         actor_managed_prepublication_process: false,
         actor_prepublication_producer: Arc::new(AtomicBool::new(false)),

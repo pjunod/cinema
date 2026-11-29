@@ -197,6 +197,9 @@ pub(crate) struct SourceReadBudget {
     invalidated: std::sync::atomic::AtomicBool,
     changed: tokio::sync::Notify,
     pacing_waiters: AtomicUsize,
+    /// Entered strict native probes without an exact child/broker join.
+    #[cfg(target_os = "linux")]
+    native_probes: AtomicUsize,
     pause_controller: Mutex<Option<plurx_core::process::bounded::SourcePauseController>>,
     #[cfg(all(test, target_os = "linux"))]
     test_pause_acks: Mutex<Vec<SourcePauseAckObservation>>,
@@ -235,6 +238,8 @@ impl SourceReadBudget {
             invalidated: std::sync::atomic::AtomicBool::new(false),
             changed: tokio::sync::Notify::new(),
             pacing_waiters: AtomicUsize::new(0),
+            #[cfg(target_os = "linux")]
+            native_probes: AtomicUsize::new(0),
             pause_controller: Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             test_pause_acks: Mutex::new(Vec::new()),
@@ -398,6 +403,28 @@ impl SourceReadBudget {
                     .await
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn begin_native_probe(&self) {
+        self.native_probes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finish_native_probe(&self) {
+        self.native_probes
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn native_probes_joined(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self
+            .native_probes
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0;
+        #[cfg(not(target_os = "linux"))]
+        true
     }
 
     pub(crate) fn cancellation(&self) -> CancellationToken {
@@ -611,10 +638,12 @@ mod tests {
             EncoderCaps::default(),
             Pipeline::Cpu,
         );
-        let admission = manager
-            .admit_fragment()
-            .await
-            .expect("admit quota-pacing probe");
+        let admission = Arc::new(
+            manager
+                .admit_fragment()
+                .await
+                .expect("admit quota-pacing probe"),
+        );
         let cancel = CancellationToken::new();
         let shutdown = CancellationToken::new();
         let started = tokio::time::Instant::now();

@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "attempt_child/settlement_tests.rs"]
+mod settlement_tests;
+
 /// Immutable publication identity for the cache location behind a session.
 ///
 /// Integrity failures remove the row with all five fields as a compare-and-
@@ -45,6 +49,27 @@ pub(super) struct FrozenHlsPresentation {
     /// generation metadata; HEVC/Dolby Vision masters remain attempt media
     /// because their exact tier/profile may be normalized from `init.mp4`.
     pub(super) sealed_stable_master_contract: Option<String>,
+}
+
+impl FrozenHlsPresentation {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(in crate::transcode) fn requested_heap_bytes(&self) -> Option<usize> {
+        self.file
+            .requested_heap_bytes()?
+            .checked_add(self.context.requested_heap_bytes()?)?
+            .checked_add(self.contract_fingerprint.capacity())?
+            .checked_add(
+                self.sealed_stable_master_contract
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )
+    }
 }
 
 impl FrozenHlsPresentation {
@@ -428,6 +453,20 @@ pub(super) struct AttemptChildPauses {
 
 #[cfg(test)]
 impl AttemptChildPauses {
+    pub(super) fn pause_signal_after_authorization(&self, pause: Arc<SupervisorPause>) {
+        Self::install(&self.signal_after_authorization, pause);
+    }
+
+    pub(super) fn pause_signal_after_flow_reservation(&self, pause: Arc<SupervisorPause>) {
+        Self::install(&self.signal_after_flow_reservation, pause);
+    }
+
+    /// Pause the supervisor after exact-attempt termination has been
+    /// requested but before it can observe and publish the terminal wait.
+    pub(super) fn pause_terminate_before_reap(&self, pause: Arc<LifecycleTestPause>) {
+        Self::install(&self.terminate_before_reap, pause);
+    }
+
     fn take<T>(slot: &std::sync::Mutex<Option<T>>) -> Option<T> {
         slot.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -475,12 +514,36 @@ pub(super) struct AttemptChild {
     /// scoped to one attempt: a successor gets its own counters, and a
     /// predecessor's fault must not follow the attempt that replaced it.
     terminal: Arc<std::sync::Mutex<Option<AttemptChildTerminal>>>,
-    terminal_notify: Arc<tokio::sync::Notify>,
+    /// Actual supervisor ownership is separate from its early process latch.
+    /// Cleanup must join this task, including its diagnostic drain and job
+    /// lifetime, before dropping the slot or returning legacy admission.
+    supervisor: tokio::sync::Mutex<AttemptSupervisorJoin>,
+    join_runtime: tokio::runtime::Handle,
     commands: tokio::sync::mpsc::UnboundedSender<AttemptChildCommand>,
-    /// The supervisor's pause points; see [`AttemptChildHooks`]. The supervisor
-    /// task runs through a clone of this one.
-    hooks: Arc<dyn AttemptChildHooks>,
     pub(super) source_observer: Option<crate::source_custody::SourceObserver>,
+}
+
+enum AttemptSupervisorJoin {
+    Running(tokio::task::JoinHandle<()>),
+    Joined(Result<(), String>),
+}
+
+impl AttemptSupervisorJoin {
+    async fn settle(&mut self) -> std::io::Result<()> {
+        if let Self::Running(task) = self {
+            // Borrow, never take, across the await. A cancelled or timed-out
+            // cleanup leaves the same actual task available for the next try.
+            let result = task.await.map_err(|error| error.to_string());
+            *self = Self::Joined(result);
+        }
+        match self {
+            Self::Joined(Ok(())) => Ok(()),
+            Self::Joined(Err(error)) => Err(std::io::Error::other(format!(
+                "producer supervisor failed before task settlement: {error}"
+            ))),
+            Self::Running(_) => unreachable!("supervisor join has completed"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -520,10 +583,22 @@ impl AttemptChild {
     #[cfg(test)]
     pub(super) fn new(
         producer_attempt: u64,
-        mut child: Child,
+        child: Child,
         control: crate::playback_control::RollingControlHandle,
         diagnostics: Option<crate::decoder_health::ObservedDiagnostics>,
     ) -> Self {
+        Self::new_with_pauses(producer_attempt, child, control, diagnostics).0
+    }
+
+    /// [`Self::new`], returning the pause points its supervisor runs through.
+    /// A race test keeps this handle; the child stores no test-only copy.
+    #[cfg(test)]
+    pub(super) fn new_with_pauses(
+        producer_attempt: u64,
+        mut child: Child,
+        control: crate::playback_control::RollingControlHandle,
+        diagnostics: Option<crate::decoder_health::ObservedDiagnostics>,
+    ) -> (Self, Arc<AttemptChildPauses>) {
         let child_job = match crate::process_control::ChildJob::attach(&child) {
             Ok(job) => Some(job),
             Err(error) => {
@@ -535,15 +610,17 @@ impl AttemptChild {
                 None
             }
         };
-        Self::new_with_hooks(
+        let pauses = Arc::new(AttemptChildPauses::default());
+        let child = Self::new_with_hooks(
             producer_attempt,
             child,
             child_job,
             control,
             diagnostics,
-            Arc::new(AttemptChildPauses::default()),
+            Arc::clone(&pauses) as Arc<dyn AttemptChildHooks>,
             None,
-        )
+        );
+        (child, pauses)
     }
 
     #[cfg(test)]
@@ -600,21 +677,11 @@ impl AttemptChild {
         let supervisor_diagnostics = std::sync::Mutex::new(diagnostics);
         let supervisor_control = control.clone();
         let terminal = Arc::new(std::sync::Mutex::new(None));
-        let terminal_notify = Arc::new(tokio::sync::Notify::new());
         let (commands, mut command_receiver) = tokio::sync::mpsc::unbounded_channel();
         let supervisor_terminal = Arc::clone(&terminal);
-        let supervisor_terminal_notify = Arc::clone(&terminal_notify);
-        let this = Self {
-            producer_attempt,
-            pid,
-            terminal,
-            terminal_notify,
-            commands,
-            hooks,
-            source_observer: custody.as_ref().map(|custody| custody.observer()),
-        };
-        let supervisor_hooks = Arc::clone(&this.hooks);
-        tokio::spawn(async move {
+        let source_observer = custody.as_ref().map(|custody| custody.observer());
+        let supervisor_hooks = Arc::clone(&hooks);
+        let supervisor = tokio::spawn(async move {
             let _child_job = child_job;
             let mut source_custody = custody;
             let mut command_open = true;
@@ -748,8 +815,6 @@ impl AttemptChild {
             *supervisor_terminal
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(terminal.clone());
-            supervisor_terminal_notify.notify_waiters();
-            supervisor_terminal_notify.notify_one();
             for reply in terminate_replies {
                 let _ = reply.send(terminal.wait_result());
             }
@@ -774,7 +839,15 @@ impl AttemptChild {
                 supervisor_control.observe_producer_diagnostics_complete(producer_attempt, receipt);
             }
         });
-        this
+        Self {
+            producer_attempt,
+            pid,
+            terminal,
+            supervisor: tokio::sync::Mutex::new(AttemptSupervisorJoin::Running(supervisor)),
+            join_runtime: tokio::runtime::Handle::current(),
+            commands,
+            source_observer,
+        }
     }
 
     /// How this attempt's process ended, in the receipt's vocabulary.
@@ -864,32 +937,6 @@ impl AttemptChild {
             .flatten()
     }
 
-    /// The pauses [`AttemptChild::new`] installed on this child.
-    #[cfg(test)]
-    fn pauses(&self) -> &AttemptChildPauses {
-        let hooks: &dyn std::any::Any = &*self.hooks;
-        hooks
-            .downcast_ref()
-            .expect("AttemptChild::new installs AttemptChildPauses")
-    }
-
-    #[cfg(test)]
-    pub(super) fn pause_signal_after_authorization(&self, pause: Arc<SupervisorPause>) {
-        AttemptChildPauses::install(&self.pauses().signal_after_authorization, pause);
-    }
-
-    #[cfg(test)]
-    pub(super) fn pause_signal_after_flow_reservation(&self, pause: Arc<SupervisorPause>) {
-        AttemptChildPauses::install(&self.pauses().signal_after_flow_reservation, pause);
-    }
-
-    /// Pause the supervisor after exact-attempt termination has been
-    /// requested but before it can observe and publish the terminal wait.
-    #[cfg(test)]
-    pub(super) fn pause_terminate_before_reap(&self, pause: Arc<LifecycleTestPause>) {
-        AttemptChildPauses::install(&self.pauses().terminate_before_reap, pause);
-    }
-
     pub(super) async fn signal(
         &self,
         signal: crate::process_control::ProcessSignal,
@@ -966,19 +1013,12 @@ impl AttemptChild {
         Ok(())
     }
 
-    pub(super) async fn wait_for_terminal(&self) -> std::io::Result<()> {
-        loop {
-            let notified = self.terminal_notify.notified();
-            if let Some(terminal) = self
-                .terminal
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-            {
-                return terminal.wait_result();
-            }
-            notified.await;
-        }
+    /// Join the actual supervisor, not just its earlier process-exit notice.
+    /// This proves only task/drain settlement and the root's observed wait;
+    /// it is not a descendant-containment or physical-ledger close receipt.
+    pub(super) async fn wait_for_settlement(&self) -> std::io::Result<()> {
+        self.supervisor.lock().await.settle().await?;
+        self.terminal_result_or_broken_pipe("producer supervisor joined without a terminal result")
     }
 
     fn terminal_result_or_broken_pipe(&self, message: &'static str) -> std::io::Result<()> {
@@ -1037,6 +1077,19 @@ impl Drop for AttemptChild {
         let _ = self
             .commands
             .send(AttemptChildCommand::Terminate { reply: None });
+        // Abandonment transfers the actual join to a cancellation-independent
+        // owner; it never mints a settlement result or returns admission.
+        let supervisor = std::mem::replace(
+            self.supervisor.get_mut(),
+            AttemptSupervisorJoin::Joined(Err("producer owner dropped".to_owned())),
+        );
+        if let AttemptSupervisorJoin::Running(supervisor) = supervisor {
+            self.join_runtime.spawn(async move {
+                if let Err(error) = supervisor.await {
+                    tracing::error!(target: "plurxd::transcode", %error, "abandoned producer supervisor failed during join");
+                }
+            });
+        }
     }
 }
 
