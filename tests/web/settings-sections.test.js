@@ -48,6 +48,31 @@ const QUEUE = [];
 function test(name, run) { QUEUE.push({ name, run }); }
 const TEST_FILTER = process.env.SETTINGS_TEST_FILTER;
 
+test("Cinema generates a named token with only the selected permissions and clears its secret on Done", async () => {
+  const requests=[], input={focus(){},select(){}}, first={focus(){}};
+  const result={hidden:true,querySelector:()=>input};
+  const button={disabled:false}, status={};
+  const form={isConnected:true,parentElement:{querySelector:()=>result},reset(){},
+    querySelector:selector=>selector==="input"?first:selector.startsWith("button")?button:status};
+  result.parentElement={querySelector:()=>form};
+  const scopes=[];
+  class Data {get(){return "  Curator  ";} getAll(){return [...scopes];}}
+  const {generateApiToken,dismissApiToken}=new Function("api","FormData",
+    shippedSource("generateApiToken")+shippedSource("dismissApiToken")+";return {generateApiToken,dismissApiToken};")(
+    async (path,options)=>{requests.push([path,options]);return {key_secret:"test-secret"};},Data);
+  await generateApiToken(form);
+  assert.match(status.textContent,/permission/);
+  assert.equal(requests.length,0);
+  scopes.push("playback:read");
+  await generateApiToken(form);
+  assert.deepEqual(requests,[["/keys",{method:"POST",body:{name:"Curator",scopes:["playback:read"]}}]]);
+  assert.equal(result.hidden,false);
+  assert.equal(input.value,"test-secret");
+  dismissApiToken({closest:()=>result});
+  assert.equal(input.value,"");
+  assert.equal(form.hidden,false);
+});
+
 test("media support warning remains prominent for a working encoder with missing required Metal", () => {
   const render = new Function("esc", `${shippedSource("ffmpegSupportWarning")}\nreturn ffmpegSupportWarning;`)(esc);
   const html=render({encoders:{videotoolbox:true},ffmpeg_support:{executable:'/operator/ffmpeg<wrong>',package_problems:[],rows:[
@@ -747,7 +772,7 @@ function developerPanels(){
       // portable backup and fenced restore and reached `developerPanel`
       // without being composed here, so this whole gate died on its name.
       shippedSource("clusterBackupCard"),
-      shippedSource("cinemaSharingCard"), shippedSource("cinemaRemoteCard"), shippedSource("cinemaRemoteInvitationsCard"), "const cinemaRemoteLocalCards=()=>'LOCALCARDS';", shippedSource("remotesPanel"), shippedSource("integrationsPanel"), shippedSource("systemPanel"),
+      shippedSource("cinemaSharingCard"), shippedSource("cinemaRemoteCard"), shippedSource("cinemaRemoteInvitationsCard"), "const cinemaRemoteLocalCards=()=>'LOCALCARDS';", shippedSource("remotesPanel"), shippedSource("apiTokenCard"), shippedSource("integrationsPanel"), shippedSource("systemPanel"),
 
       shippedSource("preparedQualityCard"), shippedSource("dvrCard"),
       // 2026-10-10: the graduated cards are drawn by their own sections.
