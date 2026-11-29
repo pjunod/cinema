@@ -2397,7 +2397,7 @@ class Controller internal constructor(
     var confirmedSplitAudio by mutableStateOf<Long?>(null)
         private set
 
-    private fun splitAudioOptions(tracks: Tracks = player.currentTracks): List<SplitHlsAudio.Option> {
+    private fun splitAudioOptions(tracks: Tracks = player.currentTracks): List<SplitHlsAudio.Option>? {
         val session = sessionId ?: return emptyList()
         val master = (player.currentManifest as? HlsManifest)?.multivariantPlaylist ?: return emptyList()
         val origin = Session.playbackAuthorization().origin
@@ -2407,7 +2407,7 @@ class Controller internal constructor(
     }
 
     private fun confirmSplitAudio(tracks: Tracks) {
-        val observed = splitAudioOptions(tracks).singleOrNull { it.selected }
+        val observed = splitAudioOptions(tracks)?.singleOrNull { it.selected }
         confirmedSplitAudio = observed?.sourceIndex
         val pending = pendingSplitAudio ?: return
         if (player !== pending.player || sessionId != pending.session || mediaMutationEpoch != pending.epoch ||
@@ -2452,7 +2452,7 @@ class Controller internal constructor(
             val sameMedia = attached?.recipe?.copy(audioIndex = index)?.hasSameMedia(recipe.recipe) == true
             val alternate = if (!inheritedSeek && sameMedia && attachedSession != null &&
                 sessionId == attachedSession && player === incumbent && recipeOwnership.attached == attached
-            ) splitAudioOptions().singleOrNull { it.sourceIndex == index } else null
+            ) splitAudioOptions()?.singleOrNull { it.sourceIndex == index } else null
             if (alternate == null || attachedSession == null) {
                 restartAt(position, "audio")
                 return@launch
@@ -3244,7 +3244,7 @@ class Controller internal constructor(
             ordinal?.let { trackAt(C.TRACK_TYPE_AUDIO, it) } ?: return
         } else {
             if (player.currentManifest == null && player.currentTracks.isEmpty) return
-            val options = splitAudioOptions()
+            val options = splitAudioOptions() ?: return
             val option = options.singleOrNull { it.sourceIndex == index }
                 ?: options.singleOrNull { it.default }
             if (option == null) {

@@ -22,29 +22,32 @@ internal object SplitHlsAudio {
         val default: Boolean,
     )
 
+    /** Null means the owned split master arrived before its audio tracks. */
     fun options(
         master: HlsMultivariantPlaylist,
         tracks: Tracks,
         owns: (String) -> Boolean,
-    ): List<Option> {
+    ): List<Option>? {
         if (master.muxedAudioFormat != null || master.variants.isEmpty() ||
             master.variants.any { !owns(it.url.toString()) || !videoPath.containsMatchIn(it.url.path.orEmpty()) }
         ) return emptyList()
         val groupId = master.variants.map { it.audioGroupId }.toSet().singleOrNull()
             ?: return emptyList()
         val renditions = master.audios.filter { it.groupId == groupId }
-        if (renditions.any {
+        if (renditions.isEmpty() || renditions.any {
                 val uri = it.url
                 uri == null || !owns(uri.toString()) || !audioPath.containsMatchIn(uri.path.orEmpty())
             } || renditions.map { it.stableRenditionId }.distinct().size != renditions.size ||
             renditions.map { it.name }.distinct().size != renditions.size
         ) return emptyList()
 
+        val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        if (audioGroups.isEmpty()) return null
         return renditions.mapNotNull { rendition ->
             val id = rendition.stableRenditionId ?: return@mapNotNull null
             val source = stableId.matchEntire(id)?.groupValues?.get(1)?.toLongOrNull()
                 ?: return@mapNotNull null
-            tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.flatMap { group ->
+            audioGroups.flatMap { group ->
                 (0 until group.length).mapNotNull { index ->
                     if (!group.isTrackSupported(index) ||
                         !matches(group.getTrackFormat(index), groupId, rendition.name)

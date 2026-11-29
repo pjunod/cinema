@@ -2,12 +2,14 @@ package tv.plurx.app.player
 
 import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -36,9 +38,16 @@ class SplitHlsAudioTest {
                 intArrayOf(C.FORMAT_HANDLED), booleanArrayOf(selected))
         }
         val tracks = Tracks(groups)
-        val options = SplitHlsAudio.options(manifest, tracks) { it.startsWith(root) }
+        assertNull(SplitHlsAudio.options(manifest, Tracks.EMPTY) { it.startsWith(root) })
+        val videoOnly = Tracks(listOf(Tracks.Group(
+            TrackGroup("video", Format.Builder().setSampleMimeType("video/avc").build()),
+            false, intArrayOf(C.FORMAT_HANDLED), booleanArrayOf(true),
+        )))
+        assertNull(SplitHlsAudio.options(manifest, videoOnly) { it.startsWith(root) })
+        val options = requireNotNull(SplitHlsAudio.options(manifest, tracks) { it.startsWith(root) })
         assertEquals(listOf(2L, 9L), options.map { it.sourceIndex })
         assertEquals(9L, options.single { it.selected }.sourceIndex)
+        assertEquals(2L, options.single { it.default }.sourceIndex)
         assertEquals(emptyList<SplitHlsAudio.Option>(),
             SplitHlsAudio.options(manifest, tracks) { !it.contains(second) })
     }
