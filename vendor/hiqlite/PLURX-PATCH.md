@@ -390,7 +390,16 @@ made-up URL and prevents the fork from being declared fully tracked.
   accessors expose observations, not a quorum or durability certificate.
   `src/config.rs` validates chunk, overall-transfer and install budgets; chunk
   and transfer defaults are 30 and 1200 seconds, also carried by the
-  `src/config_toml.rs` construction path. Completing a chunk does not renew the
+  `src/config_toml.rs` construction path. A connection ledger counts every
+  authenticated Raft WebSocket stream by direction, group and peer from its
+  handshake until both socket halves drop (`RaftConnectionCount`, with the
+  outbound streams parked in row 28's pool), and the owned-task count says
+  which of its tasks belong to Raft streams
+  (`raft_connection_async_tasks`). A node's outbound streams to a peer then
+  equal that peer's inbound streams from it, and sockets and tasks outside
+  the streams are separable from the pool's churn; the transport-recovery
+  check asserts both. Both fields are `serde(default)`, so a peer on an
+  older build reads as reporting none. Completing a chunk does not renew the
   overall transfer deadline. The soft-TTL timeout in
   `NetworkConnectionStreaming::send` now returns `Unreachable` wrapping a
   `TimedOut` error that names the target node, request kind, append entry
@@ -481,14 +490,11 @@ made-up URL and prevents the fork from being declared fully tracked.
   `parking_beyond_the_per_target_cap_closes_the_extra_connection`,
   `parked_supervisor_closes_its_socket_at_the_idle_deadline`,
   `parked_connection_whose_socket_ends_exits_and_is_not_leased`.
-  Both groups' factories share one pool per node, held in `AppState`, and
-  `Client::local_idle_raft_connections` reports how many parked connections
-  still hold a socket (alive and inside their idle deadline). A count of the
-  process's sockets and tasks includes the pool until that is zero; the
-  transport-recovery check waits for it before sampling. The same tests pin
-  the count as parked, leased, expired and ended.
-  Files: `src/network/raft_client.rs`, `src/store/mod.rs`, `src/start.rs`,
-  `src/app_state.rs`, `src/client/mgmt.rs`.
+  Both groups' factories share the node's one pool, owned by its
+  `LocalSnapshotTransportStatus`, which reports per group and target how
+  many parked connections still hold a socket (row 25's connection ledger).
+  The same tests pin that count as parked, leased and ended.
+  Files: `src/network/raft_client.rs`, `src/store/mod.rs`.
 - `hiqlite::DbRaftMetrics` names `openraft::RaftMetrics<NodeId, Node>`, the
   type `Client::metrics_db` returns. Plurx's counted membership client
   (`plurx_core::store::CountedClient`) forwards that call by name, and this

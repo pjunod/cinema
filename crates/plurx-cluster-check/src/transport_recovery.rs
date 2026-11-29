@@ -70,27 +70,23 @@ const RESOURCE_STABLE_SAMPLES: usize = 2;
 // them. Preserve causal ordering while allowing only that quantization edge.
 const CROSS_PROCESS_TIMESTAMP_TOLERANCE_MILLIS: i64 = 2;
 const RESOURCE_BASELINE_WARMUP_CYCLES: u32 = 1;
-/// How far a node's resource *envelope* may rise between the opening and the
-/// closing half of a campaign before it is a leak.
+/// How far a resource may rise before it is a leak.
 ///
-/// The campaign does not assert that any single cycle stays under a ceiling:
-/// sockets and owned async tasks alternate between two states one recovery
-/// apart (one connection and one owned task per peer, still open when
-/// `operation_owns_work` clears), and thread counts jitter on their own with
-/// no recovery in flight. What it asserts is that the band a resource moved
-/// in over the closing half of the campaign — its lowest and its highest
-/// sample — does not sit above the band it moved in over the opening half by
-/// more than this, at either edge. A leak that starts early adds every cycle
-/// and lifts the closing floor by ten or more; a leak that starts late lifts
-/// the closing ceiling past anything the opening half showed. The drain
-/// cannot do either: it visits both of its states within a few cycles, so a
-/// window of ten or eleven samples holds both. Sockets and owned tasks get no
-/// allowance — one per-peer transport that stops being released is exactly
-/// the leak this exists to catch. Threads get two, the widest swing measured
-/// with nothing in flight (`docs/cluster/TRANSPORT-RECOVERY-RESOURCE-BASELINE.md`
-/// §3); a thread that leaks every recovery still shows as +10 at the floor,
-/// and one that leaks every third recovery as +3. One every fourth or slower
-/// hides inside the allowance.
+/// Sockets and owned async tasks outside Raft streams, and the Raft streams
+/// a live client holds, are asserted at every cycle against the warmup
+/// baseline. hiqlite's connection ledger takes the Raft client's idle pool
+/// out of the sample — it parks a socket and three tasks for up to 30 s and
+/// churns on an idle cluster (fleet measurement run 10582) — and what is left
+/// does not move between recoveries, so these get no allowance: one socket,
+/// one task or one stream left behind is the leak, at any cycle.
+///
+/// Threads jitter with no recovery in flight, so they keep the campaign
+/// envelope: the band they moved in over the closing half does not sit above
+/// the opening half's by more than two, the widest swing measured with
+/// nothing in flight (`docs/cluster/TRANSPORT-RECOVERY-RESOURCE-BASELINE.md`
+/// §3), and a rise is a leak only with the significance below. A thread
+/// leaked every recovery shows as +10 at the floor and one every third as +3;
+/// one every fourth or slower hides inside the allowance.
 const THREAD_ENVELOPE_ALLOWANCE: u64 = 2;
 const SOCKET_ENVELOPE_ALLOWANCE: u64 = 0;
 const OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE: u64 = 0;
@@ -116,18 +112,13 @@ const RESOURCE_CEILING_SUSTAINED_SAMPLES: usize = 4;
 /// tests below rejects "the cycles are exchangeable" at a significance below
 /// one in this many, each test spending half.
 ///
-/// The envelope edges are extremes — a single sample sets the opening floor —
-/// and on the series CI now samples they are not the two-state drain §2.3 of
-/// `docs/cluster/TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md` measured.
-/// Each hiqlite websocket transport is one socket and three owned tasks, and
-/// the number open at the sample moves by several connections: run 9084's
-/// voter campaign sampled node 1 between 23 and 44 sockets and node 4 (a
-/// fresh process every cycle) between 12 and 16, with no trend on any node
-/// (every upward-trend p above 0.38). Its only failure was node 4's one
-/// opening sample of 12 against a closing floor of 13. Shuffling that run's
-/// own cycles — the same values with any change removed by construction —
-/// fails the envelope alone in 78% of orderings, and no order statistic for
-/// the floor brings that near zero (the fourth-lowest still fails 9%).
+/// It now applies to threads only. It was built for sockets and tasks
+/// sampled raw, whose envelope edges moved with the Raft client pool: run
+/// 9084's voter campaign sampled node 1 between 23 and 44 sockets, and
+/// shuffling that run's own cycles failed the envelope alone in 78% of
+/// orderings. The connection ledger removed that noise at its source, and
+/// with it the blind spots described below for sockets and tasks; they
+/// remain the reach of this test on threads.
 ///
 /// Both tests take their null from the recorded values themselves — every
 /// ordering of them equally likely — so their false-positive rate is the
@@ -2781,7 +2772,10 @@ fn annotate_resource_wait(error: anyhow::Error, waiting_on: Option<&str>) -> any
 /// counterpart to check.
 fn unpaired_raft_streams(streams: &[(u64, Vec<hiqlite::RaftConnectionCount>)]) -> Vec<String> {
     use hiqlite::RaftConnectionDirection::{Inbound, Outbound};
-    let sampled = streams.iter().map(|(node_id, _)| *node_id).collect::<BTreeSet<_>>();
+    let sampled = streams
+        .iter()
+        .map(|(node_id, _)| *node_id)
+        .collect::<BTreeSet<_>>();
     let mut ends: BTreeMap<(u64, u64, String), (u64, u64)> = BTreeMap::new();
     for (node_id, counts) in streams {
         for count in counts {
@@ -2978,8 +2972,9 @@ impl ResourceBand {
             floor.sockets = floor.sockets.min(sample.sockets);
             floor.owned_async_tasks = floor.owned_async_tasks.min(sample.owned_async_tasks);
             floor.raft_stream_sockets = floor.raft_stream_sockets.min(sample.raft_stream_sockets);
-            floor.raft_stream_async_tasks =
-                floor.raft_stream_async_tasks.min(sample.raft_stream_async_tasks);
+            floor.raft_stream_async_tasks = floor
+                .raft_stream_async_tasks
+                .min(sample.raft_stream_async_tasks);
             floor.raft_streams_in_use = floor.raft_streams_in_use.min(sample.raft_streams_in_use);
         }
         let kth_highest = |pick: fn(&ProcessResourceCount) -> u64| {
@@ -3279,12 +3274,12 @@ type ResourcePick = fn(&ProcessResourceCount) -> u64;
 /// leaks.
 #[derive(Debug, Default, Eq, PartialEq)]
 struct ResourceEnvelopeVerdict {
-    /// Envelope rises past the allowance whose series also rises across the
-    /// campaign or steps up. Any entry fails an asserted campaign.
+    /// Any rise outside Raft streams or in the streams in use, at any cycle,
+    /// and thread envelope rises whose series also rises across the campaign
+    /// or steps up. Any entry fails an asserted campaign.
     leaks: Vec<String>,
-    /// Envelope rises past the allowance on a series with no significant
-    /// trend or step: an extreme sample against the rest, which is the
-    /// sampling noise of the transports in flight. Printed, never failed.
+    /// Thread envelope rises with no significant trend or step: jitter.
+    /// Printed, never failed.
     rises_within_noise: Vec<String>,
 }
 
@@ -3491,9 +3486,8 @@ fn describe_resource_series(cycles: &[RecoveryCycleEvidence]) -> Vec<String> {
 }
 
 /// Record every node's sample beside the warmup baseline it will be read
-/// against. Nothing here fails a cycle: a sample above the baseline is one
-/// side of the per-peer transport drain as often as it is anything else, and
-/// the campaign's leak question is asked over all the cycles at once.
+/// against. Nothing here fails a cycle: the campaign's leak question is
+/// asked over all the cycles at once, by [`resource_envelope_verdict`].
 fn collect_node_resource_evidence(
     baselines: &[(u64, ProcessResourceCount)],
     post_resources: &[(u64, ProcessResourceCount)],

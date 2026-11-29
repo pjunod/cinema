@@ -1,7 +1,9 @@
 # Transport-recovery resource contract — the decision
 
-**Status:** decided and built — Option A, as a campaign *envelope* (§0), a
-leak only when it also trends or steps (§0.7, 2026-11-23) ·
+**Status:** decided and built — Option C as a connection ledger (§0.8,
+2026-11-29): sockets, tasks and Raft streams in use are exact at every
+cycle; threads keep Option A's envelope with the trend and step tests
+(§0, §0.7) ·
 **Decides:** what the campaign's resource check asserts · **Companion to:**
 [TRANSPORT-RECOVERY-RESOURCE-BASELINE.md](TRANSPORT-RECOVERY-RESOURCE-BASELINE.md)
 (the measurement) · **Written:** 2026-09-08 · **Decided:** 2026-09-08
@@ -302,6 +304,64 @@ sample, passes; the same values with a socket leaked every cycle on node 4 or
 on the leader, or fifty at once on the leader at cycle 8, fail),
 `the_trend_null_distribution_counts_every_ordering_exactly` and
 `the_step_separation_bound_is_the_chance_the_largest_values_land_last`.
+
+
+### 0.8 Amendment, 2026-11-29 — Option C, as a connection ledger
+
+**What the drain was.** Not the recovery's transports draining. A fleet
+measurement (compile run 10582, a 10-cycle voter campaign on Linux,
+sampled every 3 s for 25 minutes on an idle cluster after the warmup
+recovery) shows the rest state flat — leader 19 sockets / 40 owned tasks,
+followers 9 / 10 — and, every 30 to 150 s with no recovery in flight, one
+to three extra connections on the leader and the follower each targets,
+one socket and three tasks per end, gone exactly 30 s later. That is the
+Raft client's idle pool (`vendor/hiqlite` patch 28): a dropped client parks
+its socket for 30 s (`IDLE_CONNECTION_TTL`) for the next client to reuse,
+and a recovery's reads park more. §2.3's "drain" and §0.7's 23–44 swing are
+that pool, sampled raw. The pool never empties — about four connections
+stay parked at rest — so the readiness predicate §5.1 proposed, "wait until
+the transports are released", never comes true on a healthy node; the
+first build of it timed out every cycle.
+
+**What was built instead.** The fact §5.2 asked for, on the status route
+patch 25 already carries: a ledger of every authenticated Raft stream by
+direction, group and peer, counted from its handshake until both socket
+halves drop, with how many outbound streams are parked in the pool, and
+which owned tasks belong to Raft streams. The sample records, beside the
+raw counts, the stream sockets, the stream tasks and the streams in use
+(outbound and not parked). The check then asserts:
+
+- **Released.** A sample is taken only when no snapshot transport owns work
+  *and* every stream pairs up — a node's outbound streams to a peer equal
+  the peer's inbound streams from it, per group. A stream held open on one
+  end never pairs and runs the horizon out: a half-open leak fails exactly.
+- **Exact at every cycle.** Sockets outside Raft streams, owned tasks
+  outside them, and streams in use must not exceed the warmup baseline at
+  any cycle (allowance 0). Nothing there moves between recoveries, so one
+  socket, task or stream left behind is caught whenever it appears —
+  including the last cycle and a single connection leaked once, the cases
+  §0.7 named as its blind spots.
+- **Threads** keep §0's envelope and §0.7's trend and step tests; their
+  jitter (§5.3) is independent of connections.
+
+The pool itself is a bounded cache — at most 64 parked per target, each
+closed by its own supervisor at its deadline, pinned by patch 28's tests —
+and is not asserted.
+
+**What it costs.** A schema version (artifact 3, role report 2) for three
+new per-sample fields; no lane time; a ledger in the vendored transport
+status (patch 25) and a pool hookup (patch 28). Both are generic: upstream
+hiqlite 0.16 still dials a connection per `new_client`, so the pool and its
+accounting are an upstream candidate together, and the ledger on its own is
+plain connection observability.
+
+Pinned by `the_per_peer_transport_drain_is_not_growth`,
+`a_leak_that_begins_late_in_the_campaign_is_rejected` (every onset 1–20),
+`run_9084_voter_campaign_is_sampling_noise_not_growth` (run 10582's
+churn, attributed), `owned_async_task_growth_has_no_resource_slack`,
+`raft_streams_are_paired_across_the_sampled_nodes`, and in hiqlite
+`raft_connection_ledger_counts_a_stream_until_its_last_half_drops` and the
+pool tests' ledger assertions.
 
 ---
 
