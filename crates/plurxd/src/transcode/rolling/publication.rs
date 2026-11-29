@@ -151,6 +151,17 @@ pub(super) enum RollingStartupPolicy {
     WebFixedHlsV1,
 }
 
+/// The copy-range startup window at the accepted playback rate. The
+/// local and shared copy ranges use the audited hls.js reload window for
+/// exact hls.js. Rolling MPV has its own producer-speed-dependent policy.
+pub(crate) fn copy_range_startup_window_ms(transport: Option<&str>, rate: f64) -> u64 {
+    let policy = match transport {
+        Some("hlsjs") => RollingStartupPolicy::FirstReloadWindow,
+        _ => RollingStartupPolicy::NativePresentationWindow,
+    };
+    policy.bootstrap_ms(rate).max(1) as u64
+}
+
 impl RollingStartupPolicy {
     pub(super) fn uses_small_bootstrap(self) -> bool {
         match self {

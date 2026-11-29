@@ -459,6 +459,7 @@ use attempt_child::*;
 // split: begin publication
 #[path = "transcode/rolling/publication.rs"]
 mod publication;
+pub(crate) use publication::copy_range_startup_window_ms;
 use publication::*;
 // split: end publication
 
