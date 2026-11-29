@@ -154,6 +154,45 @@ fn incumbent_unavailable(
     }
 }
 
+/// An accepted mutation stays accepted even when peer observation times out.
+/// A later heartbeat or scheduling pass can retry the same fenced recovery.
+pub(crate) async fn reconcile_after_demand(state: &AppState, operation_id: &str, user_id: i64) {
+    if !matches!(
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            reconcile_producer(state, operation_id, user_id)
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
+        tracing::debug!("caption producer reconciliation deferred");
+    }
+    state.subtitle_models.translation.wake.notify_one();
+}
+
+/// A finish can outlive both its viewers and its original producer. Probe the
+/// bounded active set on the library scheduler, outside the viewer claim loop.
+pub(super) async fn reconcile_peer_finishes(state: &AppState) -> Result<(), StoreError> {
+    use futures_util::{stream, StreamExt};
+    let peers = read(
+        state,
+        TranslationQuery::PeerFinishes {
+            local_node_id: state.node_id.clone(),
+        },
+    )
+    .await?;
+    stream::iter(peers)
+        .for_each_concurrent(4, |op| async move {
+            if let (Some(id), Some(user)) =
+                (op["operation_id"].as_str(), number(&op["requested_by"]))
+            {
+                reconcile_after_demand(state, id, user).await;
+            }
+        })
+        .await;
+    Ok(())
+}
+
 /// A fresh accepted Create/Demand may recover only its own operation on this
 /// qualified receiver. Root Stop epochs, viewer demands and cached bytes stay intact.
 pub(crate) async fn reconcile_producer(
@@ -470,22 +509,18 @@ async fn schedule(state: &AppState) -> Result<bool, StoreError> {
             }
         }
         if finish.is_none() {
-            let rows = read(
-                state,
-                TranslationQuery::FinishCore {
-                    operation_id: operation_id.clone(),
-                    operation_epoch: epoch,
-                },
+            let next = tokio::time::timeout(
+                Duration::from_secs(2),
+                state.store.next_translation_finish_core(
+                    &operation_id,
+                    epoch,
+                    crate::state::clock_ms(),
+                ),
             )
-            .await?;
-            if let Some(row) = rows.first() {
-                let index = number(&row["core_index"])
-                    .ok_or_else(|| StoreError::Task("translation core identity".into()))?;
-                finish = Some((
-                    make_recipe(index)?,
-                    preparation_job.to_owned(),
-                    number(&row["range_revision"]).unwrap_or(0),
-                ));
+            .await
+            .map_err(|_| StoreError::Task("worker_observation_unavailable".into()))??;
+            if let Some((index, revision)) = next {
+                finish = Some((make_recipe(index)?, preparation_job.to_owned(), revision));
             }
         }
     }

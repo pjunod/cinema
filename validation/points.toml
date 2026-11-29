@@ -1985,6 +1985,7 @@ paths = [
   "crates/plurx-core/src/store/subtitle_translation_authority.sql",
   "crates/plurx-core/src/store/subtitle_translation_finish.sql",
   "crates/plurx-core/src/store/ai_subtitles.rs",
+  "crates/plurx-core/src/store/ai_subtitle_compat.rs",
   "crates/plurxd/src/ai_subtitles/**",
   "crates/plurx-core/src/store/shared_caption_read.rs",
   "crates/plurx-core/src/store/shared_caption_schema.rs",

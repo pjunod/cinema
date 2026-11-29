@@ -20,7 +20,8 @@ const AUTO: &str = AUTOMATIC_KEY;
 pub(crate) const AUTOMATIC_KEY: &str = "subtitles.automatic";
 const LANGUAGES: &str = "subtitles.languages";
 const CURSOR: &str = "subtitles.auto_cursor";
-const NEXT_RUN: &str = "subtitles.auto_next_run";
+pub(crate) const AUTOMATIC_LEASE: &str = "subtitles:automatic";
+pub(crate) const NEXT_RUN: &str = "subtitles.auto_next_run";
 
 async fn setting(state: &AppState, key: &str) -> Result<String, ApiError> {
     Ok(state.store.get_setting(key).await?.unwrap_or_default())
@@ -155,7 +156,7 @@ pub(crate) async fn automatic_loop(state: AppState, shutdown: tokio_util::sync::
         if !scheduled(&state).await {
             continue;
         }
-        let Ok(Some(lease)) = state.jobs.acquire_job("subtitles:automatic".into()).await else {
+        let Ok(Some(lease)) = state.jobs.acquire_job(AUTOMATIC_LEASE.into()).await else {
             continue;
         };
         let lost = lease.loss_token();
@@ -203,7 +204,7 @@ async fn automatic_page(
     // Persist the cooldown before making requests so a restart cannot cause
     // an immediate repeat against the provider.
     publisher
-        .put_setting(NEXT_RUN, &(now + 180).to_string())
+        .put_setting(NEXT_RUN, &next_provider_attempt(now, None).to_string())
         .await?;
     if files.is_empty() {
         publisher.put_setting(CURSOR, "0").await?;
@@ -230,21 +231,29 @@ async fn automatic_page(
         };
         file_lease.release().await?;
         if let Err(error) = result {
-            let retry = match &error {
-                ApiError::TypedRetry {
-                    retry_after_seconds,
-                    ..
-                } => *retry_after_seconds,
-                _ => 3600,
-            };
             publisher
-                .put_setting(NEXT_RUN, &(now + retry.max(180) as i64).to_string())
+                .put_setting(
+                    NEXT_RUN,
+                    &next_provider_attempt(now, Some(&error)).to_string(),
+                )
                 .await?;
             return Err(error);
         }
         publisher.put_setting(CURSOR, &id.to_string()).await?;
     }
     Ok(())
+}
+
+pub(crate) fn next_provider_attempt(now: i64, failure: Option<&ApiError>) -> i64 {
+    let seconds = match failure {
+        Some(ApiError::TypedRetry {
+            retry_after_seconds,
+            ..
+        }) => (*retry_after_seconds).max(180),
+        Some(_) => 3600,
+        None => 180,
+    };
+    now.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX))
 }
 
 fn missing_language(tracks: &[plurx_core::domain::SubtitleStream], language: &str) -> bool {
@@ -266,16 +275,18 @@ pub(crate) async fn try_english_match(state: &AppState, id: i64) -> Result<(), A
         .acquire_job(format!("subtitles:file:{id}"))
         .await?
     else {
-        return Ok(());
+        return Err(ApiError::ServiceUnavailable(
+            "Subtitle search is in use".into(),
+        ));
     };
     let lost = lease.loss_token();
     let provider = provider(state);
     let result = tokio::select! {
-        _ = lost.cancelled() => Ok(()),
+        _ = lost.cancelled() => Err(ApiError::ServiceUnavailable("Subtitle search ownership changed".into())),
         result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
             let provider = provider.await?;
             automatic_file(state, id, &["en".to_owned()], &provider, &lease).await
-        }) => result.unwrap_or(Ok(())),
+        }) => result.unwrap_or_else(|_|Err(ApiError::ServiceUnavailable("Subtitle search timed out".into()))),
     };
     lease.release().await?;
     result

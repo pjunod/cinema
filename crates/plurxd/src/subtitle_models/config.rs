@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-const MANAGED_KEY: &str = "subtitles.transcription.managed.v1";
+pub(crate) const MANAGED_KEY: &str = "subtitles.transcription.managed.v1";
 const LEGACY_KEY: &str = "subtitles.transcription.config";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -82,6 +82,37 @@ struct Saved {
     model_id: String,
     advanced: Advanced,
     legacy_snapshot: Settings,
+}
+
+/// Keep an existing managed installation usable by a previous-release voter.
+/// An explicitly configured Advanced installation retains its separate settings.
+pub(crate) fn mirror_ai_policy(
+    raw: &str,
+    from_audio: bool,
+    ahead: bool,
+) -> Result<Option<String>, serde_json::Error> {
+    let Ok(mut saved) = serde_json::from_str::<Saved>(raw) else {
+        return Ok(None);
+    };
+    if saved.version != 1 || saved.mode != Mode::Managed {
+        return Ok(None);
+    }
+    let interval = if !from_audio {
+        saved.interval_mins
+    } else if !ahead {
+        0
+    } else if saved.interval_mins > 0 {
+        saved.interval_mins
+    } else {
+        24 * 60
+    };
+    if saved.enabled == from_audio && saved.interval_mins == interval {
+        return Ok(None);
+    }
+    saved.enabled = from_audio;
+    saved.interval_mins = interval;
+    saved.revision = uuid::Uuid::new_v4().to_string();
+    serde_json::to_string(&saved).map(Some)
 }
 
 #[cfg(test)]

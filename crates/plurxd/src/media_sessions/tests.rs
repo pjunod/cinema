@@ -788,7 +788,10 @@ fn relay_resource_deadlines_are_bounded_by_the_public_request_class() {
         ("prepared-seg00000.vtt", RELAY_SHORT_MAX_LIFETIME),
     ] {
         let request = relay_request(
-            RelayResource::SubtitleSegment { index: 0, segment: name.into() },
+            RelayResource::SubtitleSegment {
+                index: 0,
+                segment: name.into(),
+            },
             now + 60_000,
         );
         assert_eq!(request.transport_budget_at(now), Some(budget));

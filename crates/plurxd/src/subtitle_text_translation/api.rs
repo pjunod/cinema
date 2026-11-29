@@ -212,7 +212,26 @@ async fn submit(
             "The selected subtitle track changed",
         ));
     }
-    let payload = JobPayload::SubtitleTextTranslateArtifact {
+    let payload =
+        translation_payload(state, file, index, language, input_sha256, request.actor).await?;
+    enqueue(
+        state,
+        request.actor,
+        request.request_id,
+        request.digest,
+        payload,
+    )
+    .await
+}
+pub(crate) async fn translation_payload(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    index: i64,
+    language: String,
+    input_sha256: String,
+    actor: i64,
+) -> Result<JobPayload, ApiError> {
+    Ok(JobPayload::SubtitleTextTranslateArtifact {
         file_id: file.id,
         source_size: file.size,
         source_mtime: file.mtime,
@@ -228,17 +247,10 @@ async fn submit(
         model_sha256: artifacts::expected_bundle_digest(),
         adapter_contract: ADAPTER_CONTRACT.into(),
         target_node_id: state.node_id.clone(),
-        admin_user_id: request.actor,
-    };
-    enqueue(
-        state,
-        request.actor,
-        request.request_id,
-        request.digest,
-        payload,
-    )
-    .await
+        admin_user_id: actor,
+    })
 }
+
 pub(crate) async fn retry(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,

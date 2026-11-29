@@ -136,7 +136,54 @@ impl Default for ExtractionLimits {
 
 /// The stable path for one source fingerprint and subtitle stream.
 pub fn vtt_path(dir: &Path, file: &MediaFile, index: i64) -> PathBuf {
-    vtt_path_for_identity(dir, file.id, index, file.size, file.mtime)
+    dir.join(vtt_filename(file, index))
+}
+
+fn vtt_filename(file: &MediaFile, index: i64) -> String {
+    if let Some(track) = file.downloaded_subtitle(index) {
+        return stored_vtt_name(
+            file.id,
+            file.size,
+            file.mtime,
+            &stored_subtitle_digest(track),
+        );
+    }
+    vtt_name(file.id, index, file.size, file.mtime)
+}
+
+pub(crate) fn stored_subtitle_digest(track: &plurx_core::domain::DownloadedSubtitle) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    hash.update(track.stable_id().as_bytes());
+    hash.update([0]);
+    if let Some((asset, generated_at_ms)) = track.transcription.as_ref().and_then(|origin| {
+        Some((
+            origin.progressive_asset_id.as_deref()?,
+            origin.generated_at_ms,
+        ))
+    }) {
+        hash.update(asset.as_bytes());
+        hash.update(generated_at_ms.to_be_bytes());
+    }
+    hash.update([0]);
+    hash.update(track.vtt.as_bytes());
+    hex::encode(hash.finalize())
+}
+
+pub(crate) fn stored_vtt_path(
+    dir: &Path,
+    file_id: i64,
+    size: i64,
+    mtime: i64,
+    digest: &str,
+) -> Option<PathBuf> {
+    plurx_core::store::subtitle_translation::valid_digest(digest)
+        .then(|| dir.join(stored_vtt_name(file_id, size, mtime, digest)))
+}
+
+fn stored_vtt_name(file_id: i64, size: i64, mtime: i64, digest: &str) -> String {
+    format!("f{file_id}-stored-{size}-{mtime}-{digest}.vtt")
 }
 
 /// Resolve a published sidecar after the source file row has been replaced by
@@ -162,14 +209,13 @@ pub(crate) struct SidecarSweep {
 }
 
 /// The file id a sidecar in the subtitle cache belongs to, from its name:
-/// every sidecar this module writes is `f<id>-s<track>-…` (the VTT, its
-/// windows and the burn source).
+/// embedded sidecars carry a stream ordinal, while stored VTTs carry a digest.
 fn sidecar_file_id(name: &str) -> Option<i64> {
     let (id, rest) = name.strip_prefix('f')?.split_once('-')?;
-    let track = rest.strip_prefix('s')?;
+    let track = rest.strip_prefix('s')?.bytes().next()?;
     if id.is_empty()
         || !id.bytes().all(|byte| byte.is_ascii_digit())
-        || !track.bytes().next()?.is_ascii_digit()
+        || !(track.is_ascii_digit() || rest.starts_with("stored-"))
     {
         return None;
     }
@@ -991,11 +1037,11 @@ pub(crate) async fn ensure_vtt_with_store(
     stored: &crate::subtitle_source::StoreAccess,
     work: crate::process_control::ChildWork,
 ) -> Result<PathBuf, String> {
-    if let Some((asset, generated_at_ms)) = completed_asset(file, index) {
+    if let Some((asset, _)) = completed_asset(file, index) {
         if !plurx_core::store::subtitle_translation::valid_digest(asset) {
             return Err("invalid completed subtitle identity".into());
         }
-        let cached = dir.join(format!("ai-{}-{asset}-{generated_at_ms}.vtt", file.id));
+        let cached = vtt_path(dir, file, index);
         let stored = stored.clone();
         return ensure_vtt_at(
             cached,
@@ -1290,6 +1336,11 @@ async fn try_store_vtt(
     index: i64,
     stored: &crate::subtitle_source::StoreAccess,
 ) -> Result<Option<PathBuf>, String> {
+    // The shared source catalog describes embedded tracks by stream ordinal.
+    // A stored track is owned by the supplied file snapshot and has its own key.
+    if file.downloaded_subtitle(index).is_some() {
+        return Ok(None);
+    }
     let cached = vtt_path(dir, file, index);
     if valid_sidecar(&cached, MAX_SIDECAR_BYTES).await {
         return Ok(Some(cached));
@@ -1504,10 +1555,7 @@ pub(crate) async fn readiness_revision_with_store(
     stored: &crate::subtitle_source::StoreAccess,
 ) -> (SidecarState, Option<String>) {
     if sidecar_state_with_store(dir, file, index, stored).await == SidecarState::Ready {
-        return (
-            SidecarState::Ready,
-            Some(vtt_name(file.id, index, file.size, file.mtime)),
-        );
+        return (SidecarState::Ready, Some(vtt_filename(file, index)));
     }
     let state = sidecar_state_for_demand(dir, file, index, demand_seconds, window_seconds).await;
     let revision = (state == SidecarState::Ready).then(|| {
@@ -1607,7 +1655,7 @@ pub(crate) async fn read_cached_revision(
     revision: &str,
     stored: Option<&crate::subtitle_source::StoreAccess>,
 ) -> Result<Option<(Vec<u8>, bool)>, String> {
-    let whole = vtt_name(file.id, index, file.size, file.mtime);
+    let whole = vtt_filename(file, index);
     if revision == whole {
         if let Some(stored) = stored {
             if let Some(bytes) = read_completed_vtt(file, index, stored).await? {
@@ -1617,6 +1665,9 @@ pub(crate) async fn read_cached_revision(
         return read_cached_vtt(dir, file, index)
             .await
             .map(|bytes| bytes.map(|bytes| (bytes, true)));
+    }
+    if file.downloaded_subtitle(index).is_some() {
+        return Ok(None);
     }
     let prefix = whole.trim_end_matches(".vtt").to_owned() + "-w";
     let Some(window) = revision

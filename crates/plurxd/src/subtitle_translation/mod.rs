@@ -4,7 +4,7 @@ pub(crate) mod config;
 mod installer;
 mod manager;
 pub(crate) mod profile;
-pub(crate) use manager::worker_pass;
+pub(crate) use manager::{reconcile_after_demand, worker_pass};
 mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
 pub(crate) mod runtime;
@@ -137,7 +137,16 @@ fn profile_capability(
         json!({"task":selected.task.name(),"model_id":spec.id,"profile_id":profile_id,"status":status,"reason":reason,"verified_at_ms":if status=="verified"{verified}else{None},"model_sha256":spec.sha256,"engine_sha256":engine.as_ref().ok().map(|e|e.binary_sha256.to_owned())}),
     )
 }
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_WORKER_OBSERVATIONS: Vec<Value>;
+}
+
 pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiError> {
+    #[cfg(test)]
+    if let Ok(observations) = TEST_WORKER_OBSERVATIONS.try_with(Clone::clone) {
+        return Ok(observations);
+    }
     let now = crate::state::clock_ms();
     let engine = artifacts::inspect_engine().await;
     let mut models = std::collections::BTreeMap::new();

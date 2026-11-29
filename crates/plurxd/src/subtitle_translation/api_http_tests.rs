@@ -1597,6 +1597,285 @@ async fn non_admin_create_needs_who_everyone_and_is_bounded_to_two_active_operat
 }
 
 #[tokio::test]
+async fn ai_audio_start_and_heartbeat_recover_a_removed_producer() {
+    use crate::{
+        ai_subtitles::routes,
+        subtitle_translation::{profile, TEST_WORKER_OBSERVATIONS},
+    };
+    enum Recovery {
+        Start,
+        Heartbeat,
+        Unattended,
+    }
+    for recovery in [Recovery::Start, Recovery::Heartbeat, Recovery::Unattended] {
+        let f = fixture().await;
+        let requester = if matches!(recovery, Recovery::Unattended) {
+            let settings = crate::ai_subtitles::settings::TEST_ADMINS_ALL_ON
+                .replace(r#""ahead_of_time":false"#, r#""ahead_of_time":true"#);
+            f.state
+                .store
+                .put_setting("subtitles.ai.v1", &settings)
+                .await
+                .expect("enable library generation");
+            0
+        } else {
+            f.admin.id
+        };
+        let playback = uuid::Uuid::new_v4().to_string();
+        let profile = profile::default_profile();
+        let verified = vec![
+            json!({"eligible":true,"capabilities":[{"status":"verified","profile_id":profile.id().expect("registered profile")}]}),
+        ];
+        let now = crate::state::clock_ms();
+        let old = f
+            .state
+            .store
+            .mutate_subtitle_translation(TranslationMutation {
+                user_id: requester,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "a".repeat(64),
+                now_ms: now,
+                intent_expires_at_ms: now + 60_000,
+                action: TranslationAction::Create {
+                    source: SourceRevision {
+                        file_id: f.file.id,
+                        source_size: f.file.size,
+                        source_mtime: f.file.mtime,
+                    },
+                    profile,
+                    audio_index: 0,
+                    spoken_language: "de".into(),
+                    duration_ms: 61_000,
+                    target_node_id: "removed-node".into(),
+                    playback_id: String::new(),
+                    position_ms: 0,
+                    playback_rate: 1.0,
+                    paused: false,
+                    finish: true,
+                    continuity_id: None,
+                },
+            })
+            .await
+            .expect("create a finish on the removed producer");
+        assert_eq!(old["outcome"], "accepted");
+        if matches!(recovery, Recovery::Unattended) {
+            TEST_WORKER_OBSERVATIONS
+                .scope(
+                    verified,
+                    crate::subtitle_translation::manager::reconcile_peer_finishes(&f.state),
+                )
+                .await
+                .expect("recover scheduled finish with no viewer or heartbeat");
+        } else {
+            let start = routes::start(
+                AuthUser(f.admin.clone()),
+                State(f.state.clone()),
+                ApiPath(f.file.id),
+                Json(input(
+                    json!({"request_id":uuid::Uuid::new_v4().to_string(),"target":"en",
+                "route":"audio","audio_index":0,"spoken_language":"de","playback_id":playback}),
+                )),
+            );
+            // Only the local model observation is synthetic; both routes use the
+            // real peer directory, source-access check, Store CAS and job queue.
+            let started = TEST_WORKER_OBSERVATIONS
+                .scope(
+                    if matches!(recovery, Recovery::Start) {
+                        verified.clone()
+                    } else {
+                        vec![]
+                    },
+                    start,
+                )
+                .await
+                .expect("join existing audio operation")
+                .0;
+            if matches!(recovery, Recovery::Heartbeat) {
+                assert_eq!(
+                    f.state
+                        .store
+                        .background_job(old["job_id"].as_str().expect("original preparation ID"))
+                        .await
+                        .expect("read original preparation")
+                        .expect("original preparation exists")
+                        .state,
+                    plurx_core::store::background_jobs::JobState::Queued
+                );
+                let _ = TEST_WORKER_OBSERVATIONS
+                .scope(
+                    verified,
+                    routes::update_viewer(
+                        AuthUser(f.admin.clone()),
+                        State(f.state.clone()),
+                        ApiPath(started["id"].as_str().expect("joined intent ID").into()),
+                        Json(input(
+                            json!({"playback_id":playback,"position_ms":500,"playback_rate":1.0}),
+                        )),
+                    ),
+                )
+                .await
+                .expect("heartbeat from the newly qualified receiver");
+            }
+        }
+        let op = f
+            .state
+            .store
+            .read_subtitle_translation(TranslationRead {
+                user_id: f.admin.id,
+                now_ms: crate::state::clock_ms(),
+                query: TranslationQuery::Operation {
+                    operation_id: old["operation_id"]
+                        .as_str()
+                        .expect("original operation ID")
+                        .into(),
+                },
+            })
+            .await
+            .expect("read current producer")
+            .pop()
+            .expect("current producer exists");
+        assert_eq!(op["target_node_id"], f.state.node_id);
+        assert_eq!(op["operation_epoch"], old["operation_epoch"]);
+        assert_ne!(op["preparation_job_id"], old["job_id"]);
+        assert_eq!(op["preparation_state"], "queued");
+        assert_eq!(
+            f.state
+                .store
+                .background_job(old["job_id"].as_str().expect("original preparation ID"))
+                .await
+                .expect("read original preparation")
+                .expect("original preparation exists")
+                .state,
+            plurx_core::store::background_jobs::JobState::Cancelled
+        );
+    }
+}
+
+#[tokio::test]
+async fn scheduled_provider_search_and_cursor_respect_backoff_and_service_receipt_quota() {
+    use crate::subtitle_translation::{profile, schedule, TEST_WORKER_OBSERVATIONS};
+    use std::cell::Cell;
+    for rate_limited in [false, true] {
+        let f = fixture().await;
+        let settings = crate::ai_subtitles::settings::Settings {
+            ahead_of_time: true,
+            translate_text: false,
+            ..serde_json::from_str(crate::ai_subtitles::settings::TEST_ADMINS_ALL_ON)
+                .expect("initial settings")
+        };
+        f.state
+            .store
+            .put_setting(
+                "subtitles.ai.v1",
+                &serde_json::to_string(&settings).expect("settings"),
+            )
+            .await
+            .expect("enable scheduler");
+        f.state
+            .store
+            .put_setting("subtitles.opensubtitles.api_key", "unused-test-provider")
+            .await
+            .expect("configure test provider");
+        let db =
+            rusqlite::Connection::open(f._root.path().join("store.db")).expect("fixture store");
+        let start_ms = crate::state::clock_ms();
+        db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1016)
+          INSERT INTO subtitle_translation_requests SELECT 0,'scheduled-test-'||i,printf('%064d',0),'{}',?1-120000,?1+604800000 FROM n",[start_ms]).expect("fill scheduled receipt allowance");
+        let lease = f
+            .state
+            .jobs
+            .acquire_job(crate::http::subtitle_downloads::AUTOMATIC_LEASE.into())
+            .await
+            .expect("lease request")
+            .expect("scheduler lease");
+        let verified = vec![
+            json!({"eligible":true,"capabilities":[{"status":"verified","profile_id":profile::default_profile().id().expect("registered profile")}]}),
+        ];
+        let calls = Cell::new(0);
+        let search = |_: i64| {
+            calls.set(calls.get() + 1);
+            std::future::ready(if rate_limited {
+                Err(ApiError::TypedRetry {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    code: "subtitle_provider_quota",
+                    message: "try later".into(),
+                    retry_after_seconds: 7200,
+                })
+            } else {
+                Ok(())
+            })
+        };
+        let pass = || {
+            TEST_WORKER_OBSERVATIONS.scope(
+                verified.clone(),
+                schedule::sweep_with_lease(&f.state, &lease, &f.state.shutdown, &settings, search),
+            )
+        };
+        for _ in 0..3 {
+            pass().await.expect("run scheduled page");
+            assert!(f
+                .state
+                .store
+                .get_setting("subtitles.ai.schedule_cursor.v1")
+                .await
+                .expect("cursor")
+                .is_none());
+            if !rate_limited {
+                f.state
+                    .store
+                    .put_setting(crate::http::subtitle_downloads::NEXT_RUN, "0")
+                    .await
+                    .expect("force a fresh page to exercise the negative cache");
+            }
+        }
+        assert_eq!(calls.get(), 1);
+        if rate_limited {
+            let after = f
+                .state
+                .store
+                .get_setting(crate::http::subtitle_downloads::NEXT_RUN)
+                .await
+                .expect("provider state")
+                .expect("backoff")
+                .parse::<i64>()
+                .expect("Unix time");
+            assert!(after >= start_ms / 1000 + 7200);
+        } else {
+            // The next admission reaps expired private service intents even
+            // when they were saved with the old seven-day retention.
+            db.execute(
+                "UPDATE subtitle_translation_requests SET created_at_ms=?1-360001 WHERE user_id=0",
+                [start_ms],
+            )
+            .expect("age internal replay windows");
+            pass().await.expect("resume the blocked file");
+            assert_eq!(
+                f.state
+                    .store
+                    .get_setting("subtitles.ai.schedule_cursor.v1")
+                    .await
+                    .expect("cursor")
+                    .as_deref(),
+                Some(f.file.id.to_string().as_str())
+            );
+            let accepted = || {
+                db.query_row("SELECT count(*) FROM subtitle_translation_requests WHERE user_id=0 AND json_extract(outcome_json,'$.outcome')='accepted'", [], |row|row.get::<_,i64>(0)).expect("count accepted scheduler receipts")
+            };
+            assert_eq!(accepted(), 1);
+            pass().await.expect("wrap catalog cursor");
+            pass().await.expect("revisit the pending finish");
+            assert_eq!(
+                accepted(),
+                1,
+                "an existing scheduled finish needs no new receipt"
+            );
+            assert_eq!(calls.get(), 1);
+        }
+        lease.release().await.expect("release scheduler lease");
+    }
+}
+
+#[tokio::test]
 async fn ai_download_match_replays_the_exact_receipt_and_stable_track() {
     use crate::ai_subtitles::routes;
     use plurx_core::domain::DownloadedSubtitle;
@@ -1667,4 +1946,215 @@ async fn ai_download_match_replays_the_exact_receipt_and_stable_track() {
     .await
     .is_err());
     assert_eq!(start().await.expect("exact replay").0["id"], id);
+}
+
+#[tokio::test]
+async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quota_joins() {
+    use crate::{ai_subtitles::routes, subtitle_text_translation::TEST_WORKER_OBSERVATIONS};
+    use plurx_core::{domain::DownloadedSubtitle, store::ai_subtitles::IntentAccess};
+    let f = fixture().await;
+    f.state
+        .store
+        .put_setting(
+            "subtitles.ai.v1",
+            &crate::ai_subtitles::settings::TEST_ADMINS_ALL_ON
+                .replace("admins", "everyone")
+                .replace(r#""download_match":true"#, r#""download_match":false"#),
+        )
+        .await
+        .expect("allow text starts");
+    let mut files = Vec::new();
+    for number in 1..=3 {
+        let path = f._root.path().join(format!("subtitles-{number}.mkv"));
+        let file = f
+            .state
+            .store
+            .upsert_file(
+                f.file.item_id,
+                &path.to_string_lossy(),
+                100,
+                20,
+                &ProbeResult {
+                    duration_ms: Some(61_000),
+                    raw_json: Some("{}".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("text file");
+        assert!(f
+            .state
+            .store
+            .add_downloaded_subtitle(
+                file,
+                &DownloadedSubtitle {
+                    source_size: 100,
+                    source_mtime: 20,
+                    provider_file_id: number,
+                    language: "de".into(),
+                    title: "German".into(),
+                    hearing_impaired: false,
+                    forced: false,
+                    transcription: None,
+                    text_translation: None,
+                    vtt: format!("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nTitel {number}\n"),
+                }
+            )
+            .await
+            .expect("German caption"));
+        files.push(file);
+    }
+    let uuid = || uuid::Uuid::new_v4().to_string();
+    let request = || json!({"request_id":uuid(),"route":"auto","target":"en","playback_id":uuid()});
+    let start = |user: &User, file, request: &Value| {
+        routes::start(
+            AuthUser(user.clone()),
+            State(f.state.clone()),
+            ApiPath(file),
+            Json(input(request.clone())),
+        )
+    };
+    let describe = |file| {
+        routes::describe(
+            AuthUser(f.viewer.clone()),
+            State(f.state.clone()),
+            ApiPath(file),
+            Query(input(json!({}))),
+        )
+    };
+    let stop = |user: &User, id: &str, playback: &Value| {
+        routes::release_viewer(
+            AuthUser(user.clone()),
+            State(f.state.clone()),
+            ApiPath(id.to_owned()),
+            Query(input(json!({"playback_id":playback}))),
+        )
+    };
+    TEST_WORKER_OBSERVATIONS
+        .scope(vec![json!({"status":"verified"})], async {
+            let first_request = request();
+            let first = start(&f.viewer, files[0], &first_request)
+                .await
+                .expect("first text job")
+                .0;
+            let id = first["id"].as_str().expect("first operation");
+            let _ = start(&f.viewer, files[1], &request())
+                .await
+                .expect("second text job");
+            let fresh = describe(files[2])
+                .await
+                .expect("describe a fresh request")
+                .0;
+            assert_eq!(fresh["blocked"]["code"], "quota");
+            assert_eq!(fresh["allowed"], false);
+            refused(
+                start(&f.viewer, files[2], &request()).await,
+                StatusCode::TOO_MANY_REQUESTS,
+                "ai_subtitles_busy",
+            )
+            .await;
+            assert_eq!(
+                describe(files[0]).await.expect("describe exact join").0["allowed"],
+                true
+            );
+            assert_eq!(
+                start(&f.viewer, files[0], &first_request)
+                    .await
+                    .expect("exact replay at capacity")
+                    .0,
+                first
+            );
+
+            let second_playback = request();
+            let joined = start(&f.viewer, files[0], &second_playback)
+                .await
+                .expect("second playback can join at capacity")
+                .0;
+            let other_playback = request();
+            let other = start(&f.other, files[0], &other_playback)
+                .await
+                .expect("other viewer joins")
+                .0;
+            let active = |user: i64| {
+                f.state
+                    .store
+                    .ai_subtitle_active_work(user, None, crate::state::clock_ms())
+            };
+            stop(&f.viewer, id, &second_playback["playback_id"])
+                .await
+                .expect("wrong playback is a no-op");
+            assert_eq!(active(f.viewer.id).await.expect("two jobs"), 2);
+            for _ in 0..2 {
+                stop(&f.viewer, id, &first_request["playback_id"])
+                    .await
+                    .expect("idempotent first release");
+            }
+            assert_eq!(
+                active(f.viewer.id)
+                    .await
+                    .expect("same account still watches"),
+                2
+            );
+            stop(
+                &f.viewer,
+                joined["id"].as_str().expect("second operation"),
+                &second_playback["playback_id"],
+            )
+            .await
+            .expect("release second playback");
+            assert_eq!(active(f.viewer.id).await.expect("one slot freed"), 1);
+            assert_eq!(
+                active(f.other.id).await.expect("other account unaffected"),
+                1
+            );
+            assert_eq!(
+                describe(files[2])
+                    .await
+                    .expect("fresh work after release")
+                    .0["allowed"],
+                true
+            );
+            let _ = start(&f.viewer, files[2], &request())
+                .await
+                .expect("fill the released slot");
+            assert_eq!(
+                start(&f.viewer, files[0], &first_request)
+                    .await
+                    .expect("released receipt still replays")
+                    .0,
+                first
+            );
+            assert_eq!(
+                describe(files[0])
+                    .await
+                    .expect("finish-only producer needs a fresh viewer slot")
+                    .0["blocked"]["code"],
+                "quota"
+            );
+            stop(
+                &f.other,
+                other["id"].as_str().expect("other operation"),
+                &other_playback["playback_id"],
+            )
+            .await
+            .expect("release other viewer");
+            let intent = f
+                .state
+                .store
+                .ai_subtitle_intent(
+                    f.viewer.id,
+                    crate::state::clock_ms(),
+                    IntentAccess::Operation { id: id.into() },
+                )
+                .await
+                .expect("read existing receipt")
+                .expect("linked text operation");
+            claim(
+                &f,
+                &intent.producer_id.expect("finish producer"),
+                JobKind::SubtitleTextTranslateArtifact,
+            )
+            .await;
+        })
+        .await;
 }

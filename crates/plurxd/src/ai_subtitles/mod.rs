@@ -62,7 +62,11 @@ pub(crate) async fn may_start_new(
     }
     let active = state
         .store
-        .ai_subtitle_active_work(user.id, joining, crate::state::clock_ms())
+        .ai_subtitle_active_work(
+            user.id,
+            joining.map(plurx_core::store::ai_subtitles::JoiningWork::Audio),
+            crate::state::clock_ms(),
+        )
         .await?;
     if active >= MAX_ACTIVE_PER_USER {
         return Err(ApiError::typed(

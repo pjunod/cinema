@@ -1,7 +1,7 @@
 //! AI subtitles: the per-user count of active work that bounds what one
 //! non-admin may start. Admission authority itself lives in the queue SQL,
 //! which reads `subtitles.ai.v1` (`who`, `translate_text`, `from_audio`).
-use super::background_jobs::{decode, encode, QueueSql};
+use super::background_jobs::{decode, encode, JobPayload, QueueSql};
 use super::subtitle_translation::SourceRevision;
 use crate::error::StoreError;
 use serde::{Deserialize, Serialize};
@@ -57,12 +57,31 @@ pub enum IntentAccess {
         request_id: String,
         intent: Intent,
     },
+    ReleaseTextViewer {
+        id: String,
+        playback_id: String,
+    },
     Link {
         request_id: String,
         id: String,
         producer_id: String,
     },
 }
+
+// A finish survives the viewer lease, while its owner's permission to run
+// still follows the current settings. User zero is the library scheduler.
+macro_rules! finish_owner_authorized {
+    () => {
+        r#"EXISTS(SELECT 1 FROM settings finish_config WHERE finish_config.key='subtitles.ai.v1'
+ AND CASE WHEN json_valid(finish_config.value) THEN json_extract(finish_config.value,'$.version')=1
+ AND json_type(finish_config.value,'$.from_audio')='true'
+ AND ((finish.requested_by=0 AND json_type(finish_config.value,'$.ahead_of_time')='true')
+   OR EXISTS(SELECT 1 FROM users finish_user WHERE finish_user.id=finish.requested_by
+     AND (finish_user.is_admin=1 OR json_extract(finish_config.value,'$.who')='everyone'))) ELSE 0 END)"#
+    };
+}
+pub(super) use finish_owner_authorized;
+pub(super) const FINISH_OWNER_AUTHORIZED: &str = finish_owner_authorized!();
 
 macro_rules! active_ai_work {
     ($user:literal, $now:literal, $except_audio:literal, $except_text:literal) => {
@@ -77,7 +96,7 @@ macro_rules! active_ai_work {
         WHERE finish.operation_id=ai_operation.id AND finish.requested_by="#,$user,r#")))
   +(SELECT count(DISTINCT j.id) FROM background_job_waiters w JOIN background_jobs j ON j.id=w.job_id
     WHERE w.request_scope='subtitle-text-user:' || "#,$user,r#"
-      AND w.state='pending' AND (w.deadline_ms IS NULL OR w.deadline_ms>"#,$now,r#")
+      AND w.consumer_kind='subtitle_text_translation' AND w.state='pending' AND (w.deadline_ms IS NULL OR w.deadline_ms>"#,$now,r#")
       AND j.kind IN ('subtitle_text_translate','subtitle_text_translate_artifact')
       AND j.state IN ('queued','running','cancelling') AND j.id IS NOT "#,$except_text,r#"))"#)
     };
@@ -304,6 +323,27 @@ pub(super) async fn intent<T: QueueSql>(
             ).await?;
             "request_id=json_extract($1,'$.request_id')"
         }
+        IntentAccess::ReleaseTextViewer { id, playback_id } if uuid(&id) && uuid(&playback_id) => {
+            body["id"] = id.into();
+            body["playback"] = playback_id.into();
+            // Keep the pending worker interest, its original owner and deadline. The
+            // same receipt still replays the producer, but no longer holds a viewer slot.
+            store.queue_sql(format!(
+                "UPDATE background_job_waiters AS w SET consumer_kind='subtitle_text_finish',
+                   updated_at_ms=json_extract($1,'$.now_ms')
+                 WHERE w.request_scope='subtitle-text-user:' || json_extract($1,'$.user_id')
+                   AND w.request_id=json_extract($1,'$.id')
+                   AND w.consumer_kind='subtitle_text_translation' AND w.state='pending'
+                   AND EXISTS(SELECT 1 FROM subtitle_translation_requests
+                     WHERE {INTENT_RECEIPT} AND user_id=json_extract($1,'$.user_id')
+                     AND expires_at_ms>json_extract($1,'$.now_ms')
+                     AND json_extract(outcome_json,'$.intent.route')='text'
+                     AND json_extract(outcome_json,'$.intent.id')=w.request_id
+                     AND json_extract(outcome_json,'$.intent.producer_id')=w.job_id
+                     AND COALESCE(json_extract(outcome_json,'$.intent.playback_id'),w.request_id)=json_extract($1,'$.playback'))"
+            ), encode(&body)?, true, false).await?;
+            "json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')"
+        }
         IntentAccess::Link {
             request_id,
             id,
@@ -336,38 +376,58 @@ pub(super) async fn intent<T: QueueSql>(
     rows.first().map(|row| decode(row)).transpose()
 }
 
-/// Non-terminal AI subtitle work this user is waiting on: progressive
-/// operations they hold a live demand on, plus text translation jobs they
-/// requested. `exclude_operation_id` leaves out an operation the caller is
-/// about to join, since joining shared work starts nothing new.
+pub enum JoiningWork<'a> {
+    Audio(&'a str),
+    Text(&'a JobPayload),
+}
+
+/// Non-terminal AI work this user is waiting on. Exclude only the producer
+/// that the proposed start would actually join.
 pub(super) async fn active_work<T: QueueSql>(
     store: &T,
     user_id: i64,
-    exclude_operation_id: Option<&str>,
+    joining: Option<JoiningWork<'_>>,
     now_ms: i64,
 ) -> Result<i64, StoreError> {
-    if user_id <= 0 || now_ms < 0 || exclude_operation_id.is_some_and(|id| id.len() > 128) {
-        return Err(StoreError::Task("invalid AI subtitle work query".into()));
+    let invalid = || StoreError::Task("invalid AI subtitle work query".into());
+    if user_id <= 0 || now_ms < 0 {
+        return Err(invalid());
     }
-    let body = encode(&json!({
-        "user_id": user_id,
-        "exclude": exclude_operation_id,
-        "now_ms": now_ms,
-    }))?;
+    let mut body = json!({"user_id":user_id,"now_ms":now_ms});
+    let text_job = match joining {
+        Some(JoiningWork::Audio(id)) if id.len() <= 128 => {
+            body["audio"] = id.into();
+            "NULL"
+        }
+        Some(JoiningWork::Text(payload @ JobPayload::SubtitleTextTranslateArtifact { .. })) => {
+            payload.validate()?;
+            body["payload"] = json!(payload);
+            body["key"] = format!(
+                "subtitle-text:{}",
+                super::subtitle_translation::digest(payload)?
+            )
+            .into();
+            concat!("COALESCE(", super::background_jobs::text_join_job!(),
+                ",(SELECT id FROM background_jobs WHERE dedupe_key=json_extract(body,'$.key')
+                 AND state IN ('queued','running') AND payload_json=json_extract(body,'$.payload') LIMIT 1))")
+        }
+        None => "NULL",
+        _ => return Err(invalid()),
+    };
+    let count = active_ai_work!(
+        "json_extract(body,'$.user_id')",
+        "json_extract(body,'$.now_ms')",
+        "json_extract(body,'$.audio')",
+        "text_job"
+    );
     let rows = store
         .queue_sql(
-            concat!(
-                "SELECT json_object('count',",
-                active_ai_work!(
-                    "json_extract($1,'$.user_id')",
-                    "json_extract($1,'$.now_ms')",
-                    "json_extract($1,'$.exclude')",
-                    "NULL"
-                ),
-                ") AS result_json",
-            )
-            .into(),
-            body,
+            format!(
+                "WITH request(body) AS (VALUES($1)), candidate AS MATERIALIZED
+                 (SELECT body,{text_job} AS text_job FROM request)
+                 SELECT json_object('count',{count}) AS result_json FROM candidate"
+            ),
+            encode(&body)?,
             false,
             true,
         )

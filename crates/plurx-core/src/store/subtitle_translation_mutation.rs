@@ -2,7 +2,7 @@
 use super::background_jobs::{
     decode, encode, enqueue_body, EnqueueJob, JobPayload, JobRequest, QueueSql, ENQUEUE_SQL,
 };
-use super::subtitle_translation::{digest, SourceRevision, TranslationProfile};
+use super::subtitle_translation::{SourceRevision, TranslationProfile};
 use crate::error::StoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -274,6 +274,15 @@ impl TranslationMutation {
         Ok(())
     }
 }
+/// Service creates and retargets carry a bounded internal intent. Their
+/// request IDs never reach a client. Preserve the full replay window even
+/// for receipts retained by an older binary, then use the same capped reap.
+pub(super) const REAP_RECEIPTS: &str = "DELETE FROM subtitle_translation_requests WHERE rowid IN (
+ SELECT rowid FROM subtitle_translation_requests
+ WHERE expires_at_ms<json_extract($1,'$.now_ms')
+ OR (user_id=0 AND created_at_ms<json_extract($1,'$.now_ms')-360000)
+ ORDER BY expires_at_ms LIMIT 128)";
+
 const MUTATE: &str = concat!(
     r#"WITH input AS MATERIALIZED(SELECT json($1) body), prior AS MATERIALIZED(
  SELECT body,(SELECT outcome_json FROM subtitle_translation_requests WHERE user_id=json_extract(body,'$.user_id') AND request_id=json_extract(body,'$.request_id')) previous,
@@ -284,7 +293,9 @@ const MUTATE: &str = concat!(
  WHEN json_extract(body,'$.user_id')=0 AND json_extract(body,'$.action.action')='create'
  AND NOT EXISTS(SELECT 1 FROM settings cfg WHERE cfg.key='subtitles.ai.v1' AND CASE WHEN json_valid(cfg.value) THEN json_extract(cfg.value,'$.version')=1 AND json_type(cfg.value,'$.ahead_of_time')='true' ELSE 0 END) THEN 'disabled'
  WHEN json_extract(body,'$.user_id')=0 AND json_extract(body,'$.action.action')='retarget'
- AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op_id AND finish.requested_by=0)
+ AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op_id AND finish.requested_by=0 AND "#,
+    super::ai_subtitles::finish_owner_authorized!(),
+    r#")
  THEN 'forbidden'
  WHEN previous IS NOT NULL AND previous_digest!=json_extract(body,'$.body_digest') THEN 'request_conflict'
  WHEN previous IS NOT NULL THEN 'replay'
@@ -333,7 +344,9 @@ const MUTATE: &str = concat!(
  WHEN json_extract(body,'$.action.action')='stop' AND EXISTS(SELECT 1 FROM subtitle_translation_operations WHERE id=op_id AND stopped=1) THEN 'already_stopped'
  WHEN json_extract(body,'$.action.action') IN ('create','demand') AND EXISTS(SELECT 1 FROM subtitle_translation_operations WHERE id=op_id AND (stopped=1 OR state='failed')) THEN 'stopped'
  WHEN json_extract(body,'$.action.action') IN ('demand','release') AND NOT EXISTS(SELECT 1 FROM subtitle_translation_demands WHERE id=json_extract(body,'$.action.demand_id') AND operation_id=op_id AND operation_epoch=json_extract(body,'$.action.expected_operation_epoch') AND generation=json_extract(body,'$.action.expected_generation') AND generation<9223372036854775807 AND user_id=json_extract(body,'$.user_id') AND playback_id=json_extract(body,'$.action.playback_id') AND released=0) THEN 'demand_conflict'
- WHEN json_extract(body,'$.action.action')='retarget' AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations op JOIN files f ON f.id=op.file_id WHERE op.id=op_id AND op.operation_epoch=json_extract(body,'$.action.expected_operation_epoch') AND op.view_revision=json_extract(body,'$.action.expected_view_revision') AND op.preparation_job_id=json_extract(body,'$.action.expected_preparation_job_id') AND op.target_node_id=json_extract(body,'$.action.expected_target_node_id') AND op.stopped=0 AND op.state NOT IN ('failed','stopped','complete') AND f.size=json_extract(op.source_json,'$.source_size') AND f.mtime=json_extract(op.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL AND (EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND finish.requested_by=json_extract(body,'$.user_id')) OR EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.user_id=json_extract(body,'$.user_id') AND d.released=0 AND d.expires_at_ms>json_extract(body,'$.now_ms') AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))) AND NOT __READABLE_OPERATION__) THEN 'state_conflict'
+ WHEN json_extract(body,'$.action.action')='retarget' AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations op JOIN files f ON f.id=op.file_id WHERE op.id=op_id AND op.operation_epoch=json_extract(body,'$.action.expected_operation_epoch') AND op.view_revision=json_extract(body,'$.action.expected_view_revision') AND op.preparation_job_id=json_extract(body,'$.action.expected_preparation_job_id') AND op.target_node_id=json_extract(body,'$.action.expected_target_node_id') AND op.stopped=0 AND op.state NOT IN ('failed','stopped','complete') AND f.size=json_extract(op.source_json,'$.source_size') AND f.mtime=json_extract(op.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL AND (EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND finish.requested_by=json_extract(body,'$.user_id') AND "#,
+    super::ai_subtitles::finish_owner_authorized!(),
+    r#") OR EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.user_id=json_extract(body,'$.user_id') AND d.released=0 AND d.expires_at_ms>json_extract(body,'$.now_ms') AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))) AND NOT __READABLE_OPERATION__) THEN 'state_conflict'
  WHEN json_extract(body,'$.action.action')='retry_operation' AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations WHERE id=op_id AND view_revision=json_extract(body,'$.action.expected_view_revision') AND state=json_extract(body,'$.action.expected_state') AND (stopped=1 OR (state='failed' AND retryable=1))) THEN 'state_conflict'
  WHEN json_extract(body,'$.action.action')='retry_operation' AND json_extract(body,'$.action.playback_id')=''
   AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands WHERE operation_id=op_id) THEN 'state_conflict'
@@ -375,7 +388,7 @@ pub(super) async fn mutate<T: QueueSql>(
     let mut statements = vec![];
     // At most128 rows, wholly expired beyond the maximum replayable intent. Root
     // Stop tombstones are independent and never removed by receipt retirement.
-    statements.push(("DELETE FROM subtitle_translation_requests WHERE rowid IN (SELECT rowid FROM subtitle_translation_requests WHERE expires_at_ms<json_extract($1,'$.now_ms') ORDER BY expires_at_ms LIMIT 128)".into(),encode(&body)?));
+    statements.push((REAP_RECEIPTS.into(), encode(&body)?));
     statements.push(("DELETE FROM subtitle_translation_commands WHERE id IN (SELECT id FROM subtitle_translation_commands WHERE json_extract(request_json,'$.now_ms')<json_extract($1,'$.now_ms')-300000 LIMIT 128)".into(),encode(&body)?));
     statements.push((
         MUTATE.replace(
@@ -389,13 +402,17 @@ pub(super) async fn mutate<T: QueueSql>(
         TranslationAction::Create { finish: true, .. }
     ) {
         statements.push((
-            r#"INSERT INTO subtitle_translation_finish_demands(operation_id,requested_by)
+            r#"INSERT INTO subtitle_translation_finish_demands AS finish(operation_id,requested_by)
  SELECT op.id,json_extract($1,'$.user_id')
  FROM subtitle_translation_commands c
  JOIN subtitle_translation_operations op ON op.id=json_extract(c.result_json,'$.operation_id')
  WHERE c.id=json_extract($1,'$.command_id') AND json_extract(c.result_json,'$.outcome')='accepted'
   AND op.stopped=0 AND op.state NOT IN ('failed','complete')
- ON CONFLICT(operation_id) DO NOTHING"#
+ ON CONFLICT(operation_id) DO UPDATE SET requested_by=excluded.requested_by
+ WHERE excluded.requested_by>0 AND (finish.requested_by=0
+ OR (EXISTS(SELECT 1 FROM users u WHERE u.id=excluded.requested_by AND u.is_admin=1)
+  AND NOT EXISTS(SELECT 1 FROM users u WHERE u.id=finish.requested_by AND u.is_admin=1))
+ OR NOT EXISTS(SELECT 1 FROM users u WHERE u.id=finish.requested_by))"#
                 .into(),
             encode(&body)?,
         ));
@@ -457,8 +474,12 @@ pub(super) async fn mutate<T: QueueSql>(
             .as_str()
             .expect("owned operation UUID")
             .to_owned();
-        let recipe_key = digest(
-            &json!({"source":source,"profile":profile,"audio_index":audio_index,"spoken_language":spoken_language,"duration_ms":duration_ms}),
+        let recipe_key = super::subtitle_translation::recipe_key(
+            &source,
+            &profile,
+            audio_index,
+            &spoken_language,
+            duration_ms,
         )?;
         body["recipe_key"] = recipe_key.into();
         // Replace the just-queued mutation with its complete immutable recipe input.

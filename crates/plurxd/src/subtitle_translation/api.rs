@@ -18,7 +18,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 #[cfg(test)]
-use plurx_core::store::subtitle_translation::{digest, SourceRevision};
+use plurx_core::store::subtitle_translation::SourceRevision;
 use plurx_core::{
     domain::MediaFile,
     store::{
@@ -680,20 +680,14 @@ async fn mutate(
     }
     // Exact receipt replay returned above. Producer recovery is best effort and
     // must never turn an accepted demand renewal into an ambiguous failure.
-    if reconcile_producer {
-        if let Some(operation_id) = value["operation_id"].as_str() {
-            let recovery = tokio::time::timeout(
-                std::time::Duration::from_secs(4),
-                super::manager::reconcile_producer(state, operation_id, user_id),
-            )
-            .await;
-            if !matches!(recovery, Ok(Ok(()))) {
-                tracing::debug!("caption producer reconciliation deferred");
-            }
-        }
+    if let Some(operation_id) = value["operation_id"]
+        .as_str()
+        .filter(|_| reconcile_producer)
+    {
+        super::reconcile_after_demand(state, operation_id, user_id).await;
+    } else {
+        state.subtitle_models.translation.wake.notify_one();
     }
-    // Create, demand, Stop and Retry change what the worker should do now.
-    state.subtitle_models.translation.wake.notify_one();
     response(mutation_receipt(&value, wire_outcome)?)
 }
 fn nullable_digest(value: &Value, key: &str) -> Result<Value, ApiError> {
@@ -834,9 +828,16 @@ pub async fn create(
     let duration = super::selected_file_capability(&state, &file, input.audio_index)
         .await
         .map_err(|code| config::failure(StatusCode::CONFLICT, code, crate::state::clock_ms()))?;
-    let recipe_key = digest(
-        &json!({"source":SourceRevision { file_id:file.id,source_size:file.size,source_mtime:file.mtime },
-        "profile":profile,"audio_index":input.audio_index,"spoken_language":input.spoken_language,"duration_ms":duration.duration_ms}),
+    let recipe_key = plurx_core::store::subtitle_translation::recipe_key(
+        &SourceRevision {
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+        },
+        &profile,
+        input.audio_index,
+        &input.spoken_language,
+        duration.duration_ms,
     )?;
     let existing = read_rows(
         &state,
@@ -2151,7 +2152,7 @@ mod tests {
         let path = dir.path().join("store.db");
         let store = SqliteStore::open(&path).expect("real schema");
         let conn = rusqlite::Connection::open(path).expect("fixture connection");
-        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]'); INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}'); INSERT INTO settings(key,value) VALUES('subtitles.translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR IGNORE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("real catalog setup");
+        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]'); INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}'); INSERT INTO settings(key,value) VALUES('subtitles.translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR REPLACE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("real catalog setup");
         let input = create_input();
         let digest = config::request_digest("POST", "/files/1/subtitle-translation", &input)
             .expect("original wire digest");

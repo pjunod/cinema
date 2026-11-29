@@ -2535,6 +2535,7 @@ async fn offline_preempts_speculation_and_resumes_its_published_part() {
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".to_owned(),
         estimated_bytes: 1_000_000,
         reserved_bytes: 1_100_000,

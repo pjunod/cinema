@@ -1331,6 +1331,7 @@ mod tests {
              DROP TABLE IF EXISTS candidate_link_priors;
              ALTER TABLE network_priors DROP COLUMN link_starved_at_ms;
              ALTER TABLE network_priors DROP COLUMN link_worst_rung_height;
+             ALTER TABLE offline_packages DROP COLUMN subtitle_cache_identity;
              ALTER TABLE offline_packages DROP COLUMN audio_recipe;
              DROP TRIGGER IF EXISTS live_tv_capture_revision_update;
              DROP TRIGGER IF EXISTS live_tv_capture_revision_delete;
@@ -1806,6 +1807,10 @@ mod tests {
             "CREATE TABLE subtitle_translation_finish_demands(",
             // v148 replaces two lease definitions removed by the lease rewind.
             "DROP TRIGGER IF EXISTS source_lease_resume_admission;",
+            // v149 adds the offline subtitle receipt column stripped above.
+            "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity",
+            // v150 repairs rolling AI settings. The shared rewind removes its bridge.
+            "The checked legacy settings bridge is installed by apply_migration_step",
         ];
 
         assert!(

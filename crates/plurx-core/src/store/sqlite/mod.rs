@@ -68,6 +68,11 @@ use crate::store::telemetry::{NETWORK_PRIORS_V2_SCHEMA, PLAYBACK_EVENTS_SCHEMA};
 pub(crate) const OFFLINE_AUDIO_RECIPE_COLUMN: &str =
     "ALTER TABLE offline_packages ADD COLUMN audio_recipe TEXT;";
 pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
+pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
+const _: () = assert!(migration_is(
+    OFFLINE_STORED_SUBTITLE_SCHEMA,
+    super::OFFLINE_STORED_SUBTITLE_COLUMN,
+));
 
 /// Whether migration `version` (1-based, as stored in `user_version`) is
 /// exactly `sql`. Used by the compile-time assertions below so a schema
@@ -1401,6 +1406,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::subtitle_translation_schema::FINISH_MIGRATION,
     // v148: source lease arbitration uses the AI subtitle viewer authority.
     super::source_leases::AI_AUTHORITY_MIGRATION,
+    // v149: freeze the selected saved subtitle in offline package receipts.
+    super::OFFLINE_STORED_SUBTITLE_COLUMN,
+    // v150: repair installations that activated AI authority before folding old settings.
+    "-- The checked legacy settings bridge is installed by apply_migration_step.",
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -1931,6 +1940,9 @@ impl SqliteStore {
             if version == 138 {
                 super::analysis_source_scope::verify_predecessor(&tx)?;
             }
+            if version == 145 || version == 150 {
+                super::ai_subtitle_compat::install_sqlite(&tx)?;
+            }
             if version == 145 {
                 super::background_job_turns::verify_catalog(
                     &tx,
@@ -2061,6 +2073,7 @@ impl SqliteStore {
                 "source lease AI authority schema is incomplete".into(),
             ));
         }
+        super::ai_subtitle_compat::verify_sqlite(conn)?;
         super::subtitle_managed_schema::verify_sqlite(conn)?;
         super::subtitle_translation_schema::verify_sqlite(conn)?;
         super::library_annotations_schema::verify_sqlite(conn)?;
@@ -2761,6 +2774,10 @@ impl SettingsStore for SqliteStore {
             if current != expected_generation {
                 return Ok(false);
             }
+            let ai = generation_key == super::ai_subtitles::SETTINGS_GENERATION_KEY;
+            if ai {
+                tx.execute(super::ai_subtitle_compat::BEGIN_MIRROR, [])?;
+            }
             for (key, value) in values {
                 tx.execute(
                     "INSERT INTO settings (key, value, updated_at)
@@ -2769,6 +2786,9 @@ impl SettingsStore for SqliteStore {
                         SET value = excluded.value, updated_at = unixepoch()",
                     params![key, value],
                 )?;
+            }
+            if ai {
+                tx.execute(super::ai_subtitle_compat::END_MIRROR, [])?;
             }
             tx.commit()?;
             Ok(true)
@@ -2811,8 +2831,14 @@ impl SqliteStore {
                 through_version.to_string(),
             ));
         }
-        for sql in MIGRATIONS.iter().take(through_version) {
-            conn.execute_batch(&format!("BEGIN;\n{sql}\nCOMMIT;"))?;
+        for (index, sql) in MIGRATIONS.iter().take(through_version).enumerate() {
+            let tx = conn.unchecked_transaction()?;
+            if index + 1 == 145 || index + 1 == 150 {
+                super::ai_subtitle_compat::install_sqlite(&tx)
+                    .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+            }
+            tx.execute_batch(sql)?;
+            tx.commit()?;
         }
         conn.pragma_update(None, "user_version", through_version as i64)
     }

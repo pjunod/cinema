@@ -1713,6 +1713,7 @@ const TABLES: &[TablePlan] = &[
             "last_access_at",
             "expires_at",
             "audio_recipe",
+            "subtitle_cache_identity",
         ],
         order_by: "id",
         minimum_schema: 14,
@@ -2969,7 +2970,27 @@ impl HiqliteAuthStore {
                     )
                     .await?;
             }
+            if table.name == "settings" {
+                // Import targets are exclusively owned and discarded after any failure.
+                // Keep raw settings rows identical to the backup until parity is proven.
+                self.client()
+                    .execute(
+                        "import_sqlite_backup_inner",
+                        super::ai_subtitle_compat::BEGIN_MIRROR,
+                        params!(),
+                    )
+                    .await?;
+            }
             self.import_table(&source, schema_version, *table).await?;
+            if table.name == "settings" {
+                self.client()
+                    .execute(
+                        "import_sqlite_backup_inner",
+                        super::ai_subtitle_compat::END_MIRROR,
+                        params!(),
+                    )
+                    .await?;
+            }
         }
 
         // This CAS counter is derived coordination state, not application
@@ -3031,6 +3052,14 @@ impl HiqliteAuthStore {
                 sha256: source_digest.sha256,
             });
         }
+
+        self.client()
+            .execute(
+                "import_sqlite_backup_inner",
+                super::ai_subtitle_compat::seed(),
+                params!(),
+            )
+            .await?;
 
         if schema_version < super::background_jobs::SQLITE_INTRODUCED_SCHEMA {
             // Triggers were installed at bootstrap; now capture the imported
@@ -4033,6 +4062,9 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
                 || (table.name == "offline_packages"
                     && *column == "audio_recipe"
                     && schema_version < super::sqlite::OFFLINE_AUDIO_RECIPE_SCHEMA)
+                || (table.name == "offline_packages"
+                    && *column == "subtitle_cache_identity"
+                    && schema_version < super::sqlite::OFFLINE_STORED_SUBTITLE_SCHEMA)
             {
                 "NULL".to_owned()
             } else if table.name == "offline_packages"

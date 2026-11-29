@@ -10,6 +10,18 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+pub fn recipe_key(
+    source: &SourceRevision,
+    profile: &TranslationProfile,
+    audio_index: i64,
+    spoken_language: &str,
+    duration_ms: i64,
+) -> Result<String, StoreError> {
+    digest(
+        &json!({"source":source,"profile":profile,"audio_index":audio_index,"spoken_language":spoken_language,"duration_ms":duration_ms}),
+    )
+}
+
 pub const TRANSLATION_VERSION: u8 = 1;
 pub const MAX_TRANSLATION_DURATION_MS: i64 = 14_400_000;
 pub const MAX_TRANSLATION_SEGMENT_BYTES: usize = 16 * 1024;

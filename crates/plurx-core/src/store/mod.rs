@@ -79,6 +79,7 @@ pub use field_order_backfill::{
 mod file_grants;
 pub mod invitations;
 pub use invitations::InvitationStore;
+mod ai_subtitle_compat;
 pub mod ai_subtitles;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_invitations;
@@ -814,6 +815,9 @@ pub(crate) const MEDIA_SESSION_RECOVERY_EPOCH_SCHEMA: &str = "ALTER TABLE media_
 /// `recovery_pending`, then the current owner freezes its alternate. Re-homing
 /// either consumed state moves to `rehome_pending` and clears both node-local
 /// recipe references, but can never return the budget to `primary`.
+pub(crate) const OFFLINE_STORED_SUBTITLE_COLUMN: &str =
+    "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity TEXT;";
+
 pub(crate) const OFFLINE_CLAIM_GENERATION_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0
         CHECK (claim_generation >= 0)";

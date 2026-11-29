@@ -24,7 +24,7 @@ fn fixture() -> (tempfile::TempDir, SqliteStore, rusqlite::Connection) {
     let path = dir.path().join("store.db");
     let store = SqliteStore::open(&path).expect("real migration");
     let conn = rusqlite::Connection::open(path).expect("fixture connection");
-    conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1),(2,'viewer','hash',0); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]');INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}');INSERT INTO settings(key,value) VALUES('subtitles.translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR IGNORE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("catalog fixture");
+    conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1),(2,'viewer','hash',0); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]');INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}');INSERT INTO settings(key,value) VALUES('subtitles.translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR REPLACE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("catalog fixture");
     (dir, store, conn)
 }
 fn create(now: i64) -> TranslationMutation {
@@ -766,17 +766,15 @@ async fn finish_demand_publishes_each_core_after_the_viewer_leaves() {
             .expect("count background work before completion"),
         1
     );
-    let finish_core = TranslationQuery::FinishCore {
-        operation_id: recipe.operation_id.clone(),
-        operation_epoch: recipe.operation_epoch,
-    };
     for core_index in 0..recipe.core_count() {
         let now = first_background_pass + core_index * 10;
-        let next = store
-            .read_subtitle_translation(query(now, finish_core.clone()))
-            .await
-            .expect("next finish core");
-        assert_eq!(next[0]["core_index"], core_index);
+        assert_eq!(
+            store
+                .next_translation_finish_core(&recipe.operation_id, recipe.operation_epoch, now)
+                .await
+                .expect("next finish core"),
+            Some((core_index, 0))
+        );
         recipe.core_index = core_index;
         let job = range_for_consumer(
             &store,
@@ -939,6 +937,121 @@ async fn finish_demand_publishes_each_core_after_the_viewer_leaves() {
         .expect("stored track survives cache retirement");
     assert_eq!(metadata[0]["state"], "complete");
     assert_eq!(metadata[0]["asset_id"], track_id);
+}
+
+#[tokio::test]
+async fn failed_finish_core_retries_within_budget_then_releases_the_viewer_slot() {
+    use plurx_core::store::{
+        background_jobs::{JobSettlement, SettleJob},
+        subtitle_translation_publication::PublishTranslationSegment,
+        subtitle_translation_read::{TranslationQuery, TranslationRead},
+    };
+    for (reason, attempts) in [("decode_failed", 1), ("inference_timeout", 3)] {
+        let (_dir, store, conn) = fixture();
+        set_ai_who(&conn, "everyone");
+        let mut request = create(1000);
+        request.user_id = 2;
+        let TranslationAction::Create { finish, .. } = &mut request.action else {
+            unreachable!()
+        };
+        *finish = true;
+        let mut recipe = prepared_from(&store, request).await;
+        let last = recipe.core_count() - 1;
+        let mut now = 20_000;
+        for core in 0..last {
+            recipe.core_index = core;
+            let job = range(&store, &recipe, &format!("finished-{core}"), now).await;
+            assert!(store
+                .publish_translation_segment(PublishTranslationSegment {
+                    source: job.supported_payload().expect("range"),
+                    token: job.token.expect("current claim"),
+                    segment: draft(&recipe, job.fence, "Available caption"),
+                    now_ms: now + 2,
+                })
+                .await
+                .expect("publish every other core"));
+            now += 10;
+        }
+        recipe.core_index = last;
+        for attempt in 1..=attempts {
+            let (index, _) = store
+                .next_translation_finish_core(&recipe.operation_id, recipe.operation_epoch, now)
+                .await
+                .expect("finish scheduling")
+                .expect("missing gap");
+            assert_eq!(index, last);
+            let job = range(&store, &recipe, &format!("failed-{attempt}"), now).await;
+            assert!(store
+                .settle_job(SettleJob {
+                    token: job.token.expect("current claim"),
+                    settlement: JobSettlement::Fail {
+                        error_code: reason.into()
+                    },
+                    now_ms: now + 2,
+                })
+                .await
+                .expect("record the range failure"));
+            assert_eq!(
+                store
+                    .next_translation_finish_core(
+                        &recipe.operation_id,
+                        recipe.operation_epoch,
+                        now + 3
+                    )
+                    .await
+                    .expect("reconcile the failed gap"),
+                None
+            );
+            now += 10;
+        }
+        assert_eq!(
+            store
+                .next_translation_finish_core(&recipe.operation_id, recipe.operation_epoch, now)
+                .await
+                .expect("finish scheduling after terminal failure"),
+            None
+        );
+        let operation = store
+            .read_subtitle_translation(TranslationRead {
+                user_id: 2,
+                now_ms: now,
+                query: TranslationQuery::Operation {
+                    operation_id: recipe.operation_id.clone(),
+                },
+            })
+            .await
+            .expect("terminal outcome");
+        assert_eq!(operation[0]["state"], "failed");
+        assert_eq!(operation[0]["reason"], reason);
+        assert_eq!(
+            store
+                .ai_subtitle_active_work(2, None, now)
+                .await
+                .expect("quota released"),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM subtitle_translation_segments",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .expect("count retained caption segments"),
+            last
+        );
+        // Reclaiming expired partial bytes must never resurrect a terminal finish.
+        store
+            .maintain_translation_cache(now + 86_400_001)
+            .await
+            .expect("retire old partial");
+        assert_eq!(
+            store
+                .ai_subtitle_active_work(2, None, now + 86_400_001)
+                .await
+                .expect("quota stays released"),
+            0
+        );
+    }
 }
 
 #[tokio::test]
@@ -1120,6 +1233,23 @@ async fn scheduled_finish_needs_no_viewer_and_respects_the_saved_choice() {
         .expect("read scheduled preparation job")
         .expect("scheduled preparation job exists");
     assert_eq!(job.priority, 0);
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('false')) WHERE key='subtitles.ai.v1'", []).expect("change scheduled-work policy");
+    let refused = store
+        .claim_artifact_job(ClaimJob {
+            job_id: id.into(),
+            expected_revision: job.revision,
+            node_id: "worker".into(),
+            boot_id: "00000000-0000-4000-8000-000000000002".into(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::SubtitleTranslationPrepare,
+            payload_version: 1,
+            now_ms: 1099,
+            dispatched_at_ms: 1099,
+        })
+        .await
+        .expect("scheduled claim after disabling ahead of time");
+    assert!(!matches!(refused, ClaimOutcome::Claimed { .. }));
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('true')) WHERE key='subtitles.ai.v1'", []).expect("change scheduled-work policy");
     assert_eq!(
         claim(&store, id, JobKind::SubtitleTranslationPrepare, 1100)
             .await
@@ -1127,6 +1257,57 @@ async fn scheduled_finish_needs_no_viewer_and_respects_the_saved_choice() {
         0
     );
 }
+#[tokio::test]
+async fn disabling_scheduled_work_fences_held_publish_until_an_explicit_finish_joins() {
+    use plurx_core::store::subtitle_translation_publication::PublishTranslationSegment;
+    let (_dir, store, conn) = fixture();
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('true')) WHERE key='subtitles.ai.v1'", []).expect("change scheduled-work policy");
+    let mut request = create(1000);
+    request.user_id = 0;
+    let TranslationAction::Create {
+        finish,
+        playback_id,
+        ..
+    } = &mut request.action
+    else {
+        unreachable!()
+    };
+    *finish = true;
+    playback_id.clear();
+    let recipe = prepared_from(&store, request.clone()).await;
+    let job = range(&store, &recipe, "scheduled-core", 1300).await;
+    let publication = PublishTranslationSegment {
+        token: job.token.clone().expect("held scheduled range"),
+        source: job.supported_payload().expect("scheduled range payload"),
+        segment: draft(&recipe, job.fence, "Explicit subtitle request"),
+        now_ms: 1400,
+    };
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('false')) WHERE key='subtitles.ai.v1'", []).expect("change scheduled-work policy");
+    assert!(!range_interested(&store, &job.id, 1400).await);
+    assert!(!store
+        .publish_translation_segment(publication.clone())
+        .await
+        .expect("fenced scheduled publication"));
+    request.user_id = 1;
+    request.request_id = uuid::Uuid::new_v4().to_string();
+    request.now_ms = 1401;
+    assert_eq!(
+        store
+            .mutate_subtitle_translation(request)
+            .await
+            .expect("explicit finish joins")["outcome"],
+        "accepted"
+    );
+    assert!(range_interested(&store, &job.id, 1402).await);
+    assert!(store
+        .publish_translation_segment(PublishTranslationSegment {
+            now_ms: 1402,
+            ..publication
+        })
+        .await
+        .expect("authorized finish publication"));
+}
+
 async fn prepared_from(
     store: &SqliteStore,
     initial: TranslationMutation,
@@ -3142,11 +3323,21 @@ fn set_ai_who(conn: &rusqlite::Connection, who: &str) {
 /// claimable and a new start is forbidden.
 #[tokio::test]
 async fn non_admin_translation_range_is_claimable_only_when_ai_subtitles_who_is_everyone() {
+    for finish in [false, true] {
+        check_non_admin_range_authority(finish).await;
+    }
+}
+
+async fn check_non_admin_range_authority(finish_requested: bool) {
     use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
     let (_dir, store, conn) = fixture();
     let viewer = |now| {
         let mut input = create(now);
         input.user_id = 2;
+        let TranslationAction::Create { finish, .. } = &mut input.action else {
+            unreachable!()
+        };
+        *finish = finish_requested;
         input
     };
     let refused = store
@@ -3270,6 +3461,18 @@ async fn non_admin_translation_range_is_claimable_only_when_ai_subtitles_who_is_
         now_ms: 1401,
         dispatched_at_ms: 1401,
     };
+    assert!(!range_interested(&store, &claimed.id, 1401).await);
+    let publication =
+        plurx_core::store::subtitle_translation_publication::PublishTranslationSegment {
+            token: claimed.token.clone().expect("held range"),
+            source: claimed.supported_payload().expect("held range payload"),
+            segment: draft(&recipe, claimed.fence, "No unauthorized captions"),
+            now_ms: 1401,
+        };
+    assert!(!store
+        .publish_translation_segment(publication)
+        .await
+        .expect("policy changed before publish"));
     let refused = store
         .claim_artifact_job(attempt(queued.revision))
         .await

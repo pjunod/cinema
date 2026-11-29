@@ -127,6 +127,7 @@ macro_rules! subtitle_managed_admission { () => { r#"EXISTS (SELECT 1 FROM setti
  AND NOT EXISTS (SELECT key,value,type FROM json_each(json_patch('{"enabled":false,"interval_mins":0,"command":"whisper-cli","model_path":"","language":"en"}',json_extract(managed.value,'$.legacy_snapshot')))
   EXCEPT SELECT key,value,type FROM json_each(json_patch('{"enabled":false,"interval_mins":0,"command":"whisper-cli","model_path":"","language":"en"}',legacy.value)))
  ELSE 0 END)"# }; }
+pub(super) use subtitle_managed_admission;
 macro_rules! subtitle_advanced_admission { () => { r#"EXISTS (SELECT 1 FROM settings legacy WHERE legacy.key='subtitles.transcription.config'
  AND CASE WHEN json_valid(legacy.value) THEN json_type(legacy.value)='object' AND json_type(legacy.value,'$.enabled')='true' ELSE 0 END)
  AND NOT EXISTS (SELECT 1 FROM settings managed WHERE managed.key='subtitles.transcription.managed.v1'
@@ -162,7 +163,7 @@ macro_rules! text_worker_admission {
     AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.ai.v1' AND CASE WHEN json_valid(value)
       THEN json_extract(value,'$.version')=1 AND json_type(value,'$.translate_text')='true' ELSE 0 END)
     AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id="#,$job,r#"
-      AND w.consumer_kind='subtitle_text_translation' AND w.state='pending'
+      AND w.consumer_kind IN ('subtitle_text_translation','subtitle_text_finish') AND w.state='pending'
       AND (w.deadline_ms IS NULL OR w.deadline_ms>"#,$now,r#")
       AND ((w.request_scope='subtitle-text-user:0' AND EXISTS(SELECT 1 FROM settings ai_schedule
         WHERE ai_schedule.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_schedule.value)
@@ -191,13 +192,33 @@ macro_rules! text_recipe {
     };
 }
 
+// The advisory quota read and authoritative enqueue must choose the same producer.
+macro_rules! text_join_job {
+    () => { concat!(r#"(SELECT id FROM background_jobs
+      WHERE json_extract(body, '$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+        AND kind IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+        AND state IN ('queued','running')
+        AND NOT EXISTS (SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.' || background_jobs.target_node_id)
+        AND (target_node_id=json_extract(body,'$.payload.target_node_id')
+          OR (state='running' AND lease_expires_ms>json_extract(body,'$.now_ms'))
+          OR (state='queued' AND updated_at_ms>json_extract(body,'$.now_ms')-30000))
+        AND "#,
+    $crate::store::background_jobs::text_recipe!("payload_json"),
+    "=",
+    $crate::store::background_jobs::text_recipe!("json_extract(body,'$.payload')"),
+    r#"
+      ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, created_at_ms, id LIMIT 1)"#) };
+}
+pub(super) use {text_join_job, text_recipe};
+
 macro_rules! translation_admission {
     ($payload:literal,$now:literal,$job:literal) => { translation_admission!($payload,$now,$job,"0") };
     ($payload:literal,$now:literal,$job:literal,$fence:literal) => {
         translation_admission!(@current,$payload,$now,$job,$fence,
-            "(EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id) OR ",")")
+            concat!("(EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND ",
+                super::ai_subtitles::finish_owner_authorized!(), ") OR "),")")
     };
-    (@current,$payload:literal,$now:literal,$job:literal,$fence:literal,$finish:literal,$finish_close:literal) => { concat!(r#"EXISTS (SELECT 1 FROM subtitle_translation_operations op JOIN files f ON f.id=op.file_id
+    (@current,$payload:literal,$now:literal,$job:literal,$fence:literal,$finish:expr,$finish_close:literal) => { concat!(r#"EXISTS (SELECT 1 FROM subtitle_translation_operations op JOIN files f ON f.id=op.file_id
       JOIN settings config ON config.key='subtitles.ai.v1'
       WHERE op.id=COALESCE(json_extract("#,$payload,r#",'$.operation_id'),json_extract("#,$payload,r#",'$.recipe.operation_id'))
       AND op.operation_epoch=COALESCE(json_extract("#,$payload,r#",'$.operation_epoch'),json_extract("#,$payload,r#",'$.recipe.operation_epoch'))
@@ -495,20 +516,9 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
             WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
               AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
       ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS keyed_job,
-    (SELECT id FROM background_jobs
-      WHERE json_extract(body, '$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact')
-        AND kind IN ('subtitle_text_translate','subtitle_text_translate_artifact')
-        AND state IN ('queued','running')
-        AND NOT EXISTS (SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.' || background_jobs.target_node_id)
-        AND (target_node_id=json_extract(body,'$.payload.target_node_id')
-          OR (state='running' AND lease_expires_ms>json_extract(body,'$.now_ms'))
-          OR (state='queued' AND updated_at_ms>json_extract(body,'$.now_ms')-30000))
-        AND "#,
-    text_recipe!("payload_json"),
-    "=",
-    text_recipe!("json_extract(body,'$.payload')"),
-    r#"
-      ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, created_at_ms, id LIMIT 1) AS text_job
+    "#,
+    text_join_job!(),
+    r#" AS text_job
   FROM request
 ), active AS MATERIALIZED (
   SELECT *, COALESCE(text_job, keyed_job) AS active_job FROM snapshot
@@ -3095,13 +3105,20 @@ RETURNING result_json
 /// Domain producers authorize the request before attaching a waiter.
 #[async_trait]
 pub trait BackgroundJobStore: Send + Sync {
+    /// Select a missing finish core or reconcile a failed one before the next pass.
+    async fn next_translation_finish_core(
+        &self,
+        operation_id: &str,
+        epoch: i64,
+        now_ms: i64,
+    ) -> Result<Option<(i64, i64)>, StoreError>;
     async fn maintain_translation_cache(&self, now_ms: i64) -> Result<(), StoreError>;
     /// Non-terminal AI subtitle work one user is waiting on, across
     /// progressive operations and text translation jobs.
     async fn ai_subtitle_active_work(
         &self,
         user_id: i64,
-        exclude_operation_id: Option<&str>,
+        joining: Option<super::ai_subtitles::JoiningWork<'_>>,
         now_ms: i64,
     ) -> Result<i64, StoreError>;
     async fn ai_subtitle_intent(
@@ -4115,10 +4132,10 @@ impl<T: QueueSql> BackgroundJobStore for T {
     async fn ai_subtitle_active_work(
         &self,
         user_id: i64,
-        exclude_operation_id: Option<&str>,
+        joining: Option<super::ai_subtitles::JoiningWork<'_>>,
         now_ms: i64,
     ) -> Result<i64, StoreError> {
-        super::ai_subtitles::active_work(self, user_id, exclude_operation_id, now_ms).await
+        super::ai_subtitles::active_work(self, user_id, joining, now_ms).await
     }
     async fn ai_subtitle_intent(
         &self,
@@ -4169,6 +4186,14 @@ impl<T: QueueSql> BackgroundJobStore for T {
         super::subtitle_text_translation::read(self, &source).await
     }
 
+    async fn next_translation_finish_core(
+        &self,
+        operation_id: &str,
+        epoch: i64,
+        now_ms: i64,
+    ) -> Result<Option<(i64, i64)>, StoreError> {
+        super::subtitle_translation_read::next_finish_core(self, operation_id, epoch, now_ms).await
+    }
     async fn maintain_translation_cache(&self, now_ms: i64) -> Result<(), StoreError> {
         super::subtitle_translation_read::maintain(self, now_ms).await
     }

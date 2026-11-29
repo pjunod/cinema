@@ -101,6 +101,7 @@ async fn current(store: &dyn Store) -> Result<(Settings, i64, BTreeMap<String, S
             TEXT_GENERATION,
             SPEECH_KEY,
             DOWNLOAD_KEY,
+            crate::subtitle_models::config::MANAGED_KEY,
         ])
         .await?;
     let generation =
@@ -113,34 +114,19 @@ async fn current(store: &dyn Store) -> Result<(Settings, i64, BTreeMap<String, S
             }
             saved
         }
-        None => derived(store, &rows).await,
+        // The Store folds all previous-release inputs before exposing the first
+        // AI-authorized worker. No policy row is the pristine installation.
+        None => Settings {
+            version: 1,
+            download_match: true,
+            translate_text: false,
+            from_audio: false,
+            ahead_of_time: false,
+            who: Who::Everyone,
+            quality: Quality::Balanced,
+        },
     };
     Ok((settings, generation, rows))
-}
-
-/// Defaults from the previous release's switches. An unreadable old value
-/// counts as off: the derivation never turns on work nobody enabled.
-async fn derived(store: &dyn Store, rows: &BTreeMap<String, String>) -> Settings {
-    let enabled = |key: &str| {
-        rows.get(key)
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .is_some_and(|value| value["enabled"] == serde_json::Value::Bool(true))
-    };
-    let managed = crate::subtitle_models::config::read(store)
-        .await
-        .ok()
-        .filter(|managed| {
-            managed.mode == crate::subtitle_models::config::Mode::Managed && managed.enabled
-        });
-    Settings {
-        version: 1,
-        download_match: rows.get(DOWNLOAD_KEY).is_none_or(|value| value == "true"),
-        translate_text: enabled(TEXT_KEY),
-        from_audio: enabled(SPEECH_KEY) || managed.is_some(),
-        ahead_of_time: managed.is_some_and(|managed| managed.interval_mins > 0),
-        who: Who::Everyone,
-        quality: Quality::Balanced,
-    }
 }
 
 pub(crate) async fn read(state: &AppState) -> Result<Snapshot, ApiError> {
@@ -155,9 +141,8 @@ pub(crate) async fn read_store(store: &dyn Store) -> Result<Snapshot, ApiError> 
     })
 }
 
-/// Write the derived document once per cluster if it has never been saved.
-/// Admission reads only `subtitles.ai.v1`, so this runs at boot before any
-/// worker claims; a concurrent save or another node's seed wins unchanged.
+/// Materialize a pristine installation’s defaults. The Store has already folded
+/// upgraded installations at their first admission-policy switch.
 pub(crate) async fn seed(store: &dyn Store) -> Result<(), ApiError> {
     let (settings, _, rows) = current(store).await?;
     if rows.contains_key(KEY) {
@@ -200,18 +185,39 @@ pub(crate) async fn save_store(
         .map_err(|_| ApiError::Internal("AI subtitle settings encoding failed".into()))?;
     let (speech_raw, text_raw, text_generation) = mirror(&settings, &rows)?;
     let next_generation = next.to_string();
+    let managed_key = crate::subtitle_models::config::MANAGED_KEY;
+    let managed = rows
+        .get(managed_key)
+        .map(|raw| {
+            crate::subtitle_models::config::mirror_ai_policy(
+                raw,
+                settings.from_audio,
+                settings.ahead_of_time,
+            )
+        })
+        .transpose()
+        .map_err(|_| invalid())?
+        .flatten();
+    let mut mirrors = vec![
+        (GENERATION, next_generation.as_str()),
+        (KEY, raw.as_str()),
+        (
+            DOWNLOAD_KEY,
+            if settings.download_match {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+        (SPEECH_KEY, speech_raw.as_str()),
+        (TEXT_KEY, text_raw.as_str()),
+        (TEXT_GENERATION, text_generation.as_str()),
+    ];
+    if let Some(value) = &managed {
+        mirrors.push((managed_key, value.as_str()));
+    }
     if !store
-        .put_settings_if_generation(
-            GENERATION,
-            expected,
-            &[
-                (GENERATION, &next_generation),
-                (KEY, &raw),
-                (SPEECH_KEY, &speech_raw),
-                (TEXT_KEY, &text_raw),
-                (TEXT_GENERATION, &text_generation),
-            ],
-        )
+        .put_settings_if_generation(GENERATION, expected, &mirrors)
         .await?
     {
         return Err(ApiError::typed(
@@ -385,6 +391,66 @@ mod tests {
             .await
             .expect("text mirror bumped");
         assert_eq!(generation.as_deref(), Some("2"));
+
+        let mut legacy_speech = mirrored;
+        legacy_speech.enabled = false;
+        store
+            .put_setting(SPEECH_KEY, &serde_json::to_string(&legacy_speech).unwrap())
+            .await
+            .expect("an older voter switches off speech");
+        let changed = read_store(&store).await.expect("rolling change");
+        assert_eq!(changed.revision, "3");
+        assert!(!changed.settings.from_audio);
+        assert_eq!(changed.settings.quality, Quality::Best);
+        assert!(
+            save_store(&store, update("2", true, true, Who::Everyone))
+                .await
+                .is_err(),
+            "the old voter fenced the stale settings page"
+        );
+        assert_eq!(
+            store.get_setting(DOWNLOAD_KEY).await.unwrap().as_deref(),
+            Some("false")
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_settings_mirror_preserves_managed_setup_and_its_existing_schedule() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let managed_key = crate::subtitle_models::config::MANAGED_KEY;
+        let legacy =
+            serde_json::to_value(crate::subtitle_transcription::Settings::default()).unwrap();
+        let initial = serde_json::json!({"version":1,"revision":uuid::Uuid::new_v4().to_string(),"mode":"managed","enabled":true,"interval_mins":45,"language":"en","model_id":"base.en","advanced":{"command":"whisper-cli","model_path":""},"legacy_snapshot":legacy});
+        store
+            .put_settings(&[
+                ("subtitles.transcription.config", &legacy.to_string()),
+                (managed_key, &initial.to_string()),
+            ])
+            .await
+            .unwrap();
+        let first = read_store(&store).await.unwrap();
+        assert!(first.settings.from_audio && first.settings.ahead_of_time);
+        let saved = save_store(&store, update(&first.revision, false, false, Who::Admins))
+            .await
+            .unwrap();
+        let read_managed = || async {
+            serde_json::from_str::<serde_json::Value>(
+                &store.get_setting(managed_key).await.unwrap().unwrap(),
+            )
+            .unwrap()
+        };
+        let mirrored = read_managed().await;
+        assert_eq!(mirrored["enabled"], false);
+        assert_eq!(mirrored["interval_mins"], 45);
+        assert_eq!(mirrored["legacy_snapshot"], legacy);
+        assert_eq!(mirrored["model_id"], initial["model_id"]);
+        assert_ne!(mirrored["revision"], initial["revision"]);
+        let mut resume = update(&saved.revision, false, true, Who::Admins);
+        resume.ahead_of_time = true;
+        save_store(&store, resume).await.unwrap();
+        let resumed = read_managed().await;
+        assert_eq!(resumed["enabled"], true);
+        assert_eq!(resumed["interval_mins"], 45);
     }
 
     /// The boot seed writes the derivation once and never replaces a save.
@@ -409,9 +475,20 @@ mod tests {
         .expect("seeded shape");
         assert!(seeded.translate_text && !seeded.from_audio && !seeded.download_match);
         assert_eq!(seeded.who, Who::Everyone);
-        save_store(&store, update("0", false, false, Who::Admins))
-            .await
-            .expect("save over seed");
+        save_store(
+            &store,
+            update(
+                &read_store(&store)
+                    .await
+                    .expect("current generation")
+                    .revision,
+                false,
+                false,
+                Who::Admins,
+            ),
+        )
+        .await
+        .expect("save over seed");
         seed(&store).await.expect("second seed");
         let after = read_store(&store).await.expect("saved");
         assert_eq!(after.settings.who, Who::Admins);

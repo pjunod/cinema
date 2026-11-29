@@ -176,7 +176,7 @@ mod tests {
         let path = dir.path().join("store.db");
         let store = SqliteStore::open(&path).expect("production migrations");
         let conn = rusqlite::Connection::open(path).expect("fixture connection");
-        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1);INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]');INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie');INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}');INSERT INTO settings(key,value) VALUES('subtitles.text_translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR IGNORE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("catalog fixture");
+        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1);INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]');INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie');INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}');INSERT INTO settings(key,value) VALUES('subtitles.text_translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR REPLACE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("catalog fixture");
         let id = uuid::Uuid::new_v4().to_string();
         store
             .enqueue_job(EnqueueJob {
@@ -229,6 +229,37 @@ mod tests {
         };
         (dir, store, conn, input)
     }
+    #[tokio::test]
+    async fn ai_text_quota_excludes_only_the_exact_joinable_input_and_profile() {
+        use crate::store::ai_subtitles::JoiningWork;
+        let (_dir, store, _conn, _) = fixture().await;
+        let mut recipe = json!(source());
+        // The running legacy producer can also serve the current artifact
+        // submission from another node with a different executable.
+        recipe["kind"] = json!("subtitle_text_translate_artifact");
+        recipe["target_node_id"] = json!("other-node");
+        recipe["engine_sha256"] = json!("9".repeat(64));
+        for (field, replacement, count) in [
+            ("input_sha256", json!("a".repeat(64)), 0),
+            ("input_sha256", json!("d".repeat(64)), 1),
+            ("source_mtime", json!(21), 1),
+            ("subtitle_index", json!(1), 1),
+            ("model_sha256", json!("d".repeat(64)), 1),
+        ] {
+            let mut candidate = recipe.clone();
+            candidate[field] = replacement;
+            let payload = serde_json::from_value(candidate).expect("valid candidate");
+            assert_eq!(
+                store
+                    .ai_subtitle_active_work(1, Some(JoiningWork::Text(&payload)), 1200)
+                    .await
+                    .expect("read quota for exact proposed recipe"),
+                count,
+                "{field}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn text_slices_preserve_full_caption_identifier_byte_limit() {
         let (_dir, store, _conn, mut input) = fixture().await;

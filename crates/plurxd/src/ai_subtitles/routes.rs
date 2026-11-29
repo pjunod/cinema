@@ -11,7 +11,7 @@ use axum::{
 use plurx_core::{
     domain::{MediaFile, User},
     store::{
-        ai_subtitles::{Intent, IntentAccess, IntentRoute},
+        ai_subtitles::{Intent, IntentAccess, IntentRoute, JoiningWork},
         subtitle_translation::{digest, SourceRevision, SpeechTask},
         subtitle_translation_mutation::{TranslationAction, TranslationMutation},
         subtitle_translation_read::{TranslationQuery, TranslationRead},
@@ -344,10 +344,13 @@ async fn start_audio(
     let clock = selected_file_capability(state, file, intent.track_index)
         .await
         .map_err(|reason| conflict("source_clock_unsupported", reason))?;
-    let recipe_key = digest(&json!({
-        "source":intent.source,"profile":profile,"audio_index":intent.track_index,
-        "spoken_language":language,"duration_ms":clock.duration_ms,
-    }))?;
+    let recipe_key = plurx_core::store::subtitle_translation::recipe_key(
+        &intent.source,
+        &profile,
+        intent.track_index,
+        language,
+        clock.duration_ms,
+    )?;
     let rows = state
         .store
         .read_subtitle_translation(TranslationRead {
@@ -435,7 +438,7 @@ async fn start_audio(
         })
         .await?;
     let id = operation_id(&receipt)?;
-    state.subtitle_models.translation.wake.notify_one();
+    crate::subtitle_translation::reconcile_after_demand(state, &id, user.id).await;
     Ok(id)
 }
 
@@ -838,7 +841,7 @@ pub(crate) async fn update_viewer(
         let updated = state
             .store
             .ai_subtitle_viewer(plurx_core::store::ai_subtitles::Viewer {
-                operation_id,
+                operation_id: operation_id.clone(),
                 playback_id,
                 user_id: user.id,
                 now_ms: now(),
@@ -846,7 +849,8 @@ pub(crate) async fn update_viewer(
             })
             .await?;
         if updated {
-            state.subtitle_models.translation.wake.notify_one();
+            crate::subtitle_translation::reconcile_after_demand(&state, &operation_id, user.id)
+                .await;
         }
     }
     Ok(Json(operation(&state, &user, &file, &intent).await?))
@@ -874,6 +878,19 @@ pub(crate) async fn release_viewer(
                 now_ms: now(),
                 window: None,
             })
+            .await?;
+    } else if intent.route == IntentRoute::Text {
+        let playback_id = playback(&intent, input.playback_id)?;
+        state
+            .store
+            .ai_subtitle_intent(
+                user.id,
+                now(),
+                IntentAccess::ReleaseTextViewer {
+                    id: intent.id,
+                    playback_id,
+                },
+            )
             .await?;
     }
     Ok(StatusCode::NO_CONTENT)
@@ -924,6 +941,90 @@ async fn file(state: &AppState, id: i64) -> Result<MediaFile, ApiError> {
 
 fn block(code: &str, message: &str) -> Value {
     json!({ "code": code, "message": message })
+}
+
+// Read quota for the selected route only. A cached input is sufficient to
+// identify an existing text producer; opening the menu must never start extraction.
+async fn quota_blocks(
+    state: &AppState,
+    user: &User,
+    file: &MediaFile,
+    selected: &selection::Source<'_>,
+    quality: settings::Quality,
+) -> Result<bool, ApiError> {
+    let now = now();
+    if user.is_admin
+        || state
+            .store
+            .ai_subtitle_active_work(user.id, None, now)
+            .await?
+            < super::MAX_ACTIVE_PER_USER
+    {
+        return Ok(false);
+    }
+    let count = match selected {
+        selection::Source::Text(track, language) => {
+            let Some(bytes) = crate::subtitles::read_cached_vtt_with_store(
+                &state.subs_dir,
+                file,
+                track.index,
+                &state.subtitle_source_access(),
+            )
+            .await
+            .ok()
+            .flatten() else {
+                return Ok(true);
+            };
+            let payload = crate::subtitle_text_translation::api::translation_payload(
+                state,
+                file,
+                track.index,
+                language.clone(),
+                hex::encode(Sha256::digest(bytes)),
+                user.id,
+            )
+            .await?;
+            state
+                .store
+                .ai_subtitle_active_work(user.id, Some(JoiningWork::Text(&payload)), now)
+                .await?
+        }
+        selection::Source::Audio(track, _) => {
+            let Ok(clock) =
+                crate::subtitle_translation::selected_file_capability(state, file, track.index)
+                    .await
+            else {
+                return Ok(true);
+            };
+            let profile = crate::subtitle_translation::profile::for_quality(
+                SpeechTask::TranslateToEnglish,
+                quality,
+            );
+            let recipe_key = plurx_core::store::subtitle_translation::recipe_key(
+                &source(file),
+                &profile,
+                track.index,
+                "auto",
+                clock.duration_ms,
+            )?;
+            let rows = state
+                .store
+                .read_subtitle_translation(TranslationRead {
+                    user_id: user.id,
+                    now_ms: now,
+                    query: TranslationQuery::RecipeOperation { recipe_key },
+                })
+                .await?;
+            let Some(id) = rows.first().and_then(|row| row["operation_id"].as_str()) else {
+                return Ok(true);
+            };
+            state
+                .store
+                .ai_subtitle_active_work(user.id, Some(JoiningWork::Audio(id)), now)
+                .await?
+        }
+    };
+    Ok(count >= super::MAX_ACTIVE_PER_USER)
 }
 
 pub(crate) async fn describe(
@@ -1016,7 +1117,7 @@ pub(crate) async fn describe(
             "admins_only",
             "An administrator has limited AI subtitles to admins",
         )
-    } else if auto_download {
+    } else if auto_download && selected.is_none() {
         Value::Null
     } else if !current.from_audio && !current.translate_text {
         block("disabled", "AI subtitle creation is off")
@@ -1025,13 +1126,25 @@ pub(crate) async fn describe(
             "no_audio",
             "This title has no compatible audio or subtitle track",
         )
-    } else if selected.is_none() {
+    } else if let Some(selected) = selected {
+        if quota_blocks(
+            &state,
+            &user,
+            &file,
+            selected,
+            audio_quality(current.quality, true),
+        )
+        .await?
+        {
+            block("quota", "You already have two AI subtitle jobs in progress")
+        } else {
+            Value::Null
+        }
+    } else {
         block(
             "no_capable_node",
             "No worker is ready to create these subtitles",
         )
-    } else {
-        Value::Null
     };
     let source_descriptor = selected.map(|source| match source {
         selection::Source::Text(track, language) => {

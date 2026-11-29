@@ -795,6 +795,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "set_scan_request_files",
     // Progressive translation's actual source-bind/publication/Stop/read-lease
     // contract below exercises these on every backend, including three voters.
+    "next_translation_finish_core",
     "maintain_translation_cache",
     "write_translation_settings",
     "read_subtitle_translation",
@@ -22870,7 +22871,9 @@ fn contract_inventory_matches_every_store_method() {
     // 648 -> 654: AI subtitle admission, exact intent and viewer checks,
     // source-revision deletion and schedule exclusion, and fenced retirement
     // of whole-file work. Named in BACKGROUND_JOB_METHODS.
-    assert_eq!(declared.len(), 654, "review the Store method count");
+    // 654 -> 655: progressive subtitle finishing selects a missing core or
+    // reconciles a failed core under the current operation epoch.
+    assert_eq!(declared.len(), 655, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -39411,11 +39414,55 @@ fn offline_request(id: &str, request_id: &str, user_id: i64, file_id: i64) -> Ne
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".into(),
         estimated_bytes: 5_000,
         reserved_bytes: 5_000,
         expires_at: 10_000,
     }
+}
+
+#[tokio::test]
+async fn offline_saved_subtitle_identity_is_preserved_and_fences_a_different_retry() {
+    for_each_backend(|store, backend| async move {
+        let (user_id, file_id) = seed_file(&store, "offline-subtitle-identity").await;
+        let mut request = offline_request("subtitle-package", "subtitle-request", user_id, file_id);
+        request.subtitle_cache_identity = Some("a".repeat(64));
+        let OfflineCreateOutcome::Created(created) = store
+            .create_offline_package(&request, 10, 100_000, 100_000)
+            .await
+            .expect("create saved-subtitle package")
+        else {
+            panic!("{backend}: failed to create package");
+        };
+        assert_eq!(
+            created.subtitle_cache_identity,
+            request.subtitle_cache_identity
+        );
+        assert_eq!(
+            (created.subtitle_mode.as_str(), created.subtitle_index),
+            ("none", None)
+        );
+        let mut different = request.clone();
+        different.subtitle_cache_identity = Some("b".repeat(64));
+        assert!(matches!(
+            store
+                .create_offline_package(&different, 10, 100_000, 100_000)
+                .await
+                .unwrap(),
+            OfflineCreateOutcome::RequestConflict
+        ));
+        let claimed = store
+            .claim_next_offline_package("offline-node")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            claimed.subtitle_cache_identity,
+            request.subtitle_cache_identity
+        );
+    })
+    .await;
 }
 
 #[tokio::test]

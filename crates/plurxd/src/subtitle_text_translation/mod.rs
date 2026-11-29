@@ -190,7 +190,16 @@ fn validate_artifact_input(bytes: Vec<u8>, expected_sha256: &str) -> Result<Vec<
     Ok(bytes)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_WORKER_OBSERVATIONS: Vec<Value>;
+}
+
 pub(crate) async fn workers(state: &AppState) -> Result<Vec<Value>, ApiError> {
+    #[cfg(test)]
+    if let Ok(observations) = TEST_WORKER_OBSERVATIONS.try_with(Clone::clone) {
+        return Ok(observations);
+    }
     let cancel = CancellationToken::new();
     let bundle = artifacts::inspect(&state.subtitle_models.root, &cancel).await;
     let engine = engine_identity().await;

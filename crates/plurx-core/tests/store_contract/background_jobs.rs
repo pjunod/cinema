@@ -6196,6 +6196,8 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
             .as_str()
             .expect("operation")
             .to_owned();
+        assert!(store.next_translation_finish_core(&op, 1, 1100).await
+            .expect("viewer-only operation has no finish authority").is_none());
         let prep = store
             .background_job(accepted["job_id"].as_str().expect("prep"))
             .await

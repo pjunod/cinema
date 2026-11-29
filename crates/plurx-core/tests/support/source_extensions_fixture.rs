@@ -1407,6 +1407,45 @@ fn rewind_empty_translation_finish_to_v146(conn: &rusqlite::Connection) {
 
 /// Restore the continuity trigger and dispatch view from before AI authority.
 fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .expect("offline subtitle receipt ordinal");
+    let has_bridge = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_subtitle_compat_state')",[],|r|r.get::<_,bool>(0)).expect("legacy bridge shape");
+    if version == 150 || ((145..=149).contains(&version) && has_bridge) {
+        // Only the derived singleton is discarded; real settings stay with the fixture.
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM ai_subtitle_compat_state WHERE singleton=1 AND mirroring=0",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        conn.execute_batch(
+            "DROP TRIGGER ai_subtitle_compat_insert; DROP TRIGGER ai_subtitle_compat_update;
+            DROP TRIGGER ai_subtitle_compat_delete; DROP TRIGGER ai_subtitle_compat_publish;
+            DROP VIEW ai_subtitle_compat_document; DROP VIEW ai_subtitle_compat_inputs;
+            DROP TABLE ai_subtitle_compat_state;",
+        )
+        .expect("rewind rolling AI settings bridge");
+        if version == 150 {
+            conn.pragma_update(None, "user_version", 149)
+                .expect("restore offline subtitle ordinal");
+        }
+    }
+    if (149..=150).contains(&version) {
+        let captured: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM offline_packages WHERE subtitle_cache_identity IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("offline subtitle receipt count");
+        assert_eq!(captured, 0, "offline subtitle receipts cannot be discarded");
+        conn.execute_batch("ALTER TABLE offline_packages DROP COLUMN subtitle_cache_identity; PRAGMA user_version=148;")
+            .expect("rewind offline subtitle receipt schema");
+    }
     rewind_empty_translation_finish_to_v146(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))

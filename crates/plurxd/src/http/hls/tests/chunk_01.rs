@@ -834,6 +834,16 @@
         session_id: &str,
         playback_id: &str,
     ) {
+        activate_fixture_route_with_response(fixture, session_id, playback_id, "{}".to_owned())
+            .await;
+    }
+
+    async fn activate_fixture_route_with_response(
+        fixture: &HlsDeliveryFixture,
+        session_id: &str,
+        playback_id: &str,
+        response_json: String,
+    ) {
         let user = fixture
             .store
             .create_user(playback_id, "hash", false)
@@ -856,7 +866,7 @@
                 owner_node_id: fixture.state.node_id.clone(),
                 lease_expires_at_ms: now_ms.saturating_add(60_000),
                 recipe_json: "{}".to_owned(),
-                response_json: "{}".to_owned(),
+                response_json,
                 publication_ready_at_ms: 0,
                 media_origin_ms: 0,
                 now_ms,
@@ -1820,16 +1830,8 @@
         assert!(matches!(pending, crate::transcode::SegmentPublication::Pending(_)));
     }
 
-    #[tokio::test]
-    async fn writer_native_fel_split_master_uses_its_in_band_video_init() {
-        let dir = crate::test_tempdir().expect("split session directory");
-        let session = uuid::Uuid::new_v4().to_string();
-        let (fixture, ids) =
-            HlsDeliveryFixture::publish_writer_native_split_actor_managed(dir.path(), &session)
-                .await;
-        activate_fixture_route(&fixture, &session, "native-fel-split").await;
-
-        let init_bytes = tokio::fs::read(dir.path().join("init.mp4"))
+    async fn assert_writer_in_band_video_init(dir: &std::path::Path) {
+        let init_bytes = tokio::fs::read(dir.join("init.mp4"))
             .await
             .expect("primary video init");
         let mut reader = plurx_core::fmp4::FragmentReader::new();
@@ -1839,7 +1841,22 @@
             panic!("expected the projected video init");
         };
         assert!(!plurx_core::fmp4::hevc_parameter_sets_complete(&init).expect("sample entry"));
-        assert!(!dir.path().join("split-video.mp4").exists());
+        assert!(!dir.join("split-video.mp4").exists());
+    }
+
+    #[tokio::test]
+    async fn writer_native_fel_split_master_uses_its_in_band_video_init() {
+        let dir = crate::test_tempdir().expect("split session directory");
+        let session = uuid::Uuid::new_v4().to_string();
+        let (fixture, ids) = HlsDeliveryFixture::publish_writer_native_split_actor_managed(
+            dir.path(),
+            &session,
+            Vec::new(),
+        )
+        .await;
+        activate_fixture_route(&fixture, &session, "native-fel-split").await;
+
+        assert_writer_in_band_video_init(dir.path()).await;
 
         let master = master_playlist_response(
             State(fixture.state.clone()),
@@ -1859,6 +1876,224 @@
         assert!(master.contains("VIDEO-RANGE=PQ,AUDIO=\"audio\""), "{master}");
         assert!(master.contains(&format!("video/{}/index.m3u8", ids.video)));
         assert!(master.contains(&format!("audio/{}/index.m3u8", ids.audio)));
+    }
+
+    #[tokio::test]
+    async fn prepared_writer_fel_split_keeps_saved_subtitle_identity_on_local_and_relay_reads() {
+        fn wire_request(session: &str, resource: RelayResource) -> RelayRequest {
+            let sent = RelayRequest {
+                session_id: session.to_owned(),
+                resource,
+                deadline_unix_ms: unix_ms().saturating_add(5_000),
+                headers: RelayHeaders::default(),
+            };
+            let bytes = serde_json::to_vec(&sent).expect("serialize ingress request");
+            let received: RelayRequest =
+                serde_json::from_slice(&bytes).expect("decode owner request");
+            assert!(received.is_valid());
+            received
+        }
+
+        async fn read_child(
+            fixture: &HlsDeliveryFixture,
+            session: &str,
+            slot: i64,
+            name: &str,
+        ) -> axum::body::Bytes {
+            let local = subtitle_vtt(
+                State(fixture.state.clone()),
+                AxPath((session.to_owned(), slot, name.to_owned())),
+                HeaderMap::new(),
+            )
+            .await
+            .expect("prepared subtitle child");
+            let relay = relay_local(
+                &fixture.state,
+                wire_request(
+                    session,
+                    RelayResource::SubtitleSegment {
+                        index: slot,
+                        segment: name.to_owned(),
+                    },
+                ),
+            )
+            .await;
+            assert_eq!(local.status(), StatusCode::OK, "{name}");
+            assert_eq!(relay.status(), StatusCode::OK, "{name}");
+            let bytes = axum::body::to_bytes(local.into_body(), 16_384)
+                .await
+                .unwrap();
+            assert_eq!(
+                axum::body::to_bytes(relay.into_body(), 16_384)
+                    .await
+                    .unwrap(),
+                bytes,
+                "{name}"
+            );
+            bytes
+        }
+
+        let mut saved = file_with_stored_ai_rendition()
+            .downloaded_subtitles
+            .remove(0);
+        saved.vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nSelected translation\n".into();
+        let mut other = saved.clone();
+        other.text_translation = None;
+        other.provider_file_id = 729;
+        other.vtt = saved
+            .vtt
+            .replace("Selected translation", "Different provider caption");
+        other.hearing_impaired = true;
+
+        for missing in [false, true] {
+            let dir = crate::test_tempdir().expect("split session directory");
+            let session = uuid::Uuid::new_v4().to_string();
+            let (fixture, ids) = HlsDeliveryFixture::publish_writer_native_split_actor_managed(
+                dir.path(),
+                &session,
+                vec![other.clone(), saved.clone()],
+            )
+            .await;
+
+            assert_writer_in_band_video_init(dir.path()).await;
+            // Only the saved translation was advertised before the same-language
+            // provider track took its old slot on the writer's new attachment.
+            let mut predecessor = staging_source(&fixture).await;
+            assert_eq!(
+                predecessor.downloaded_subtitles.remove(0).stable_id(),
+                other.stable_id()
+            );
+            predecessor.subtitle_streams.remove(0);
+            predecessor.subtitle_streams[0].index = 0;
+            let selected = &mut predecessor.downloaded_subtitles[0];
+            assert_eq!(selected.stable_id(), saved.stable_id());
+            if missing {
+                selected.text_translation.as_mut().unwrap().artifact_key = "f".repeat(64);
+            }
+            let catalog = PreparedSubtitleCatalog::capture(&predecessor).expect("captured track");
+            let response = serde_json::json!({
+                (PREPARED_PLAYLIST_SHAPE_FIELD): PREPARED_SUBTITLE_SHAPE,
+                (PREPARED_SUBTITLE_CATALOG_FIELD): catalog,
+            });
+            activate_fixture_route_with_response(
+                &fixture,
+                &session,
+                "prepared-native-fel-split",
+                response.to_string(),
+            )
+            .await;
+
+            let (_, _, owner) = session_file(
+                &fixture.state,
+                &session,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("writer presentation");
+            assert!(!owner.allows_rolling_scalar());
+            let native = Some(crate::media_sessions::PREPARED_VOD_NATIVE_MODE);
+            let acquisition_start_ms = Some(1_125);
+            let local = playlist(
+                State(fixture.state.clone()),
+                AxPath(session.clone()),
+                Query(PlaylistQuery {
+                    native,
+                    acquisition_start_ms,
+                    ..Default::default()
+                }),
+                HeaderMap::new(),
+            )
+            .await;
+            let relay = relay_local(
+                &fixture.state,
+                wire_request(
+                    &session,
+                    RelayResource::Playlist {
+                        native,
+                        subtitle: None,
+                        acquisition_start_ms,
+                    }
+                    .for_acquisition_peer(true),
+                ),
+            )
+            .await;
+            let (relay_head, relay_body) = relay.into_parts();
+            if missing {
+                assert!(
+                    matches!(local, Err(ApiError::Internal(reason)) if reason == "prepared subtitle catalog changed")
+                );
+                assert_eq!(relay_head.status, StatusCode::INTERNAL_SERVER_ERROR);
+                continue;
+            }
+
+            let (local_head, local_body) = local.expect("prepared split master").into_parts();
+            assert_eq!(local_head.status, StatusCode::OK);
+            assert_eq!(relay_head.status, StatusCode::OK);
+            let bytes = axum::body::to_bytes(local_body, 16_384).await.unwrap();
+            assert_eq!(
+                axum::body::to_bytes(relay_body, 16_384).await.unwrap(),
+                bytes
+            );
+            let master = std::str::from_utf8(&bytes).unwrap();
+            let facts = ids
+                .video_facts
+                .as_ref()
+                .expect("writer-attested video sample entry");
+            assert!(facts.codec.starts_with("hev1."), "{facts:?}");
+            let variant = format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH=25000000,AVERAGE-BANDWIDTH=25000000,RESOLUTION={}x{},\
+                 CODECS=\"{},{}\",SUPPLEMENTAL-CODECS=\"dvhe.08.06/db1p\",VIDEO-RANGE=PQ,AUDIO=\"audio\",SUBTITLES=\"subs\"",
+                facts.width, facts.height, facts.codec, ids.audio_codec
+            );
+            let mut lines = master
+                .lines()
+                .filter(|line| line.starts_with("#EXT-X-STREAM-INF:"));
+            assert_eq!(lines.next(), Some(variant.as_str()), "{master}");
+            assert!(lines.next().is_none(), "{master}");
+            assert!(master.contains(&format!("{variant}\nvideo/{}/index.m3u8\n", ids.video)));
+            assert!(master.contains(&format!("URI=\"audio/{}/index.m3u8\"", ids.audio)));
+
+            let expected = format!(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English · English\",LANGUAGE=\"en\",\
+                 DEFAULT=NO,AUTOSELECT=YES,FORCED=NO,URI=\"subs/0/prepared.m3u8?track_id={}\"",
+                saved.stable_id()
+            );
+            let mut subtitles = master
+                .lines()
+                .filter(|line| line.starts_with("#EXT-X-MEDIA:TYPE=SUBTITLES,"));
+            let rendition = subtitles.next().expect("frozen saved subtitle rendition");
+            assert_eq!(rendition, expected);
+            assert!(
+                subtitles.next().is_none(),
+                "the same-language provider track was never selected"
+            );
+            let uri = rendition
+                .split_once("URI=\"")
+                .unwrap()
+                .1
+                .trim_end_matches('"');
+            let path = uri
+                .split_once('?')
+                .unwrap()
+                .0
+                .strip_prefix("subs/")
+                .unwrap();
+            let (slot, playlist_name) = path.split_once('/').unwrap();
+            let slot = slot.parse::<i64>().unwrap();
+            let playlist = read_child(&fixture, &session, slot, playlist_name).await;
+            let segment = std::str::from_utf8(&playlist)
+                .unwrap()
+                .lines()
+                .find(|line| !line.is_empty() && !line.starts_with('#'))
+                .expect("the writer's first prepared subtitle segment");
+            assert_eq!(segment, "prepared-seg00000.vtt");
+            let vtt = read_child(&fixture, &session, slot, segment).await;
+            assert_eq!(
+                vtt.as_ref(),
+                b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n\
+                                      00:00:00.000 --> 00:00:01.000\nSelected translation\n\n"
+            );
+        }
     }
 
     #[tokio::test]

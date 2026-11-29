@@ -415,6 +415,43 @@ async fn downloaded_captions_rebuild_cache_without_embedded_streams_or_provider(
         vtt.as_bytes(),
         "absolute cues are never shifted to a later seek window"
     );
+
+    // Keep the old sidecar on disk while a different saved track reuses its
+    // ordinal. The path API is what burn-in and offline production consume.
+    let previous_path = vtt_path(dir.path(), &file, 0);
+    let previous_revision = vtt_filename(&file, 0);
+    let new_vtt = vtt.replace("First", "Replacement");
+    file.downloaded_subtitles[0].provider_file_id = 2;
+    file.downloaded_subtitles[0].vtt.clone_from(&new_vtt);
+    let mut current = ensure_vtt_file_with_store(
+        dir.path(),
+        &file,
+        0,
+        &crate::subtitle_source::StoreAccess::off(),
+        TEST_TRACK,
+    )
+    .await
+    .expect("selected stored subtitle");
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut current, &mut bytes).unwrap();
+    assert_eq!(bytes, new_vtt.as_bytes());
+    assert_eq!(
+        tokio::fs::read(previous_path).await.unwrap(),
+        vtt.as_bytes()
+    );
+    assert!(
+        read_cached_revision(dir.path(), &file, 0, &previous_revision, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let revision = vtt_filename(&file, 0);
+    assert_eq!(
+        read_cached_revision(dir.path(), &file, 0, &revision, None)
+            .await
+            .unwrap(),
+        Some((new_vtt.into_bytes(), true)),
+    );
 }
 
 fn media_file(path: PathBuf) -> MediaFile {

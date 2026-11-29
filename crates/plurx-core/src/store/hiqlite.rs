@@ -2411,6 +2411,7 @@ impl HiqliteAuthStore {
         store.install_subtitle_managed_schema(None).await?;
         store.install_subtitle_translation_schema(None).await?;
         store.install_subtitle_text_translation_schema(None).await?;
+        store.install_offline_stored_subtitle_column(None).await?;
         store.install_shared_caption_schema(None).await?;
         store.install_library_annotations_schema(None).await?;
         store.install_library_curation_schema(None).await?;
@@ -2634,6 +2635,8 @@ impl HiqliteAuthStore {
                     self.install_subtitle_managed_schema(admission).await?;
                     self.install_subtitle_translation_schema(admission).await?;
                     self.install_subtitle_text_translation_schema(admission)
+                        .await?;
+                    self.install_offline_stored_subtitle_column(admission)
                         .await?;
                     self.install_shared_caption_schema(admission).await?;
                     self.install_library_annotations_schema(admission).await?;
@@ -4303,6 +4306,44 @@ impl HiqliteAuthStore {
         }
     }
 
+    async fn has_offline_stored_subtitle_column(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed column shape fences the offline receipt migration.
+            .query_consistent_map::<CountRow, _>(
+                "has_offline_stored_subtitle_column",
+                "SELECT count(*) AS count FROM pragma_table_info('offline_packages') \
+             WHERE name = 'subtitle_cache_identity' AND upper(type) = 'TEXT' AND \"notnull\" = 0",
+                params!(),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == 1))
+    }
+
+    async fn install_offline_stored_subtitle_column(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_offline_stored_subtitle_column().await? {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let result = self
+            .schema_migration_transaction(vec![(
+                super::OFFLINE_STORED_SUBTITLE_COLUMN.to_owned(),
+                params!(),
+            )])
+            .await;
+        if self.has_offline_stored_subtitle_column().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "offline stored subtitle column is missing".to_owned(),
+        ))
+    }
+
     /// Remote has an adjunct version because81/82 are frozen Source lifecycle
     /// ordinals. Install only at bootstrap/daemon migration, never maintenance.
     async fn remote_schema_current(&self) -> Result<bool, StoreError> {
@@ -4851,17 +4892,41 @@ impl HiqliteAuthStore {
         }
         Ok(version)
     }
+    async fn ai_subtitle_compat_installed(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed bridge shape fences the first policy switch.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "ai_subtitle_compat_installed",
+                super::ai_subtitle_compat::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        super::ai_subtitle_compat::installed(
+            &rows
+                .into_iter()
+                .map(|r| (r.name, r.sql))
+                .collect::<Vec<_>>(),
+        )
+    }
+
     async fn install_subtitle_translation_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
+        let bridge = self.ai_subtitle_compat_installed().await?;
         let current = self.subtitle_translation_schema_version().await?;
-        if current == Some(4) {
+        if current == Some(4) && bridge {
             return Ok(());
         }
         let finish = super::subtitle_translation_schema::finish_statements;
-        let statements = match current {
+        let mut statements = if bridge {
+            Vec::new()
+        } else {
+            super::ai_subtitle_compat::install_statements()
+        };
+        let migration = match current {
             Some(0) => super::subtitle_translation_schema::retarget_statements()
                 .into_iter()
                 .chain(super::subtitle_translation_schema::continuity_statements())
@@ -4878,17 +4943,20 @@ impl HiqliteAuthStore {
                 .chain(finish())
                 .collect(),
             Some(3) => finish().collect(),
+            Some(4) => Vec::new(),
             _ => super::subtitle_translation_schema::statements(),
+        };
+        if !migration.is_empty() {
+            statements.extend(migration);
+            statements.push(super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS.to_owned());
         }
-        .into_iter()
-        .chain(std::iter::once(
-            super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS.to_owned(),
-        ))
-        .map(|sql| (sql, params!()))
-        .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
-        let result = self.schema_migration_transaction(statements).await;
-        if self.subtitle_translation_schema_version().await? == Some(4) {
+        let result = self
+            .schema_migration_transaction(statements.into_iter().map(|sql| (sql, params!())))
+            .await;
+        if self.subtitle_translation_schema_version().await? == Some(4)
+            && self.ai_subtitle_compat_installed().await?
+        {
             return Ok(());
         }
         result?;
@@ -7957,17 +8025,26 @@ impl SettingsStore for HiqliteAuthStore {
                 .filter(|(key, _)| *key == generation_key)
                 .copied(),
         );
+        let ai = generation_key == super::ai_subtitles::SETTINGS_GENERATION_KEY;
+        let mut statements = Vec::with_capacity(ordered.len() + 2);
+        if ai {
+            statements.push((
+                super::ai_subtitle_compat::BEGIN_MIRROR.to_owned(),
+                params!(),
+            ));
+        }
+        statements.extend(ordered.iter().map(|(key, value)| {
+            (
+                sql.clone(),
+                params!(*key, *value, now, generation_key, expected_generation),
+            )
+        }));
+        if ai {
+            statements.push((super::ai_subtitle_compat::END_MIRROR.to_owned(), params!()));
+        }
         let results = self
             .client()
-            .txn(
-                "put_settings_if_generation",
-                ordered.iter().map(|(key, value)| {
-                    (
-                        sql.clone(),
-                        params!(*key, *value, now, generation_key, expected_generation),
-                    )
-                }),
-            )
+            .txn("put_settings_if_generation", statements)
             .await
             .map_err(database_error)?
             .into_iter()
