@@ -58,7 +58,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -112,7 +112,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -151,7 +151,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -585,7 +585,7 @@
         "anchor": "                Selected::Work(result) => {",
         "scope": "arm",
         "item": "impl<'a> TokioEnvironment<'a> > fn poll_work > arm",
-        "item_sha256": "668a03686d453f223391a1e633a7e0316f11b62ae4d631622e46c1907db1c619"
+        "item_sha256": "3905927f8b4de8e2f4be7d96a16d1359cffd9f3cc9bb7ca1f9069d76ee27c15d"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -603,7 +603,7 @@
         "anchor": "                Selected::QueueLoss => {",
         "scope": "arm",
         "item": "impl<'a> TokioEnvironment<'a> > fn poll_work > arm",
-        "item_sha256": "6a98b57783e03fea12a08093bbf51eba63683e82567ae96eb2994e1d8a66c192"
+        "item_sha256": "cf632b8b5a9b9fce6d8af55de8be77283c01e7cb743ca2fda2e6de9cc78d4ad0"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -767,7 +767,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -785,7 +785,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -803,7 +803,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -821,7 +821,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -839,7 +839,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -857,7 +857,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -875,7 +875,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -979,19 +979,23 @@
       "action": "FinishJoin",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
-        "symbol": "ActiveBackgroundJob::finish",
-        "anchor": "pub(crate) async fn finish(mut self) {",
+        "file": "crates/plurx-core/src/adaptive_resources/runtime/application.rs",
+        "symbol": "OriginalUnitTaskWaiter::poll",
+        "anchor": "fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {",
         "scope": "item",
-        "item": "impl ActiveBackgroundJob > fn finish",
-        "item_sha256": "1765a3c8fa9b43d623146c25aad8ddf6d3d04201612142a06ec6fbaea9898141"
+        "item": "impl Future for OriginalUnitTaskWaiter > fn poll",
+        "item_sha256": "9f58f039eb98a0d45c5ff720f5ecb046dde20b1c7f583c00b894273a30969461"
       },
-      "held_across_await": [],
+      "held_across_await": [
+        {
+          "lock": "original_heartbeat_handle_mutex",
+          "holder_task": "worker task"
+        }
+      ],
       "completed_by": "worker task",
-      "trust": "code-fact",
-      "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
-      ]
+      "trust": "abstraction",
+      "schedules": "unchecked",
+      "gap": "The caller JobFence::finish_original_controller serializes the OriginalUnitTask selector under the original heartbeat owner mutex across waiting; heartbeat.queue.stop_join separately maps that caller and its stop/retire ordering. Core retains and polls the same original JoinHandle under its short synchronous group mutex, which is released before Poll::Pending returns and is not held across an await. A cancelled waiter preserves the handle; failed join remains sticky and skips caller retirement. Existing driver event schedules do not directly observe positive heartbeat join. The caller selector mutex releases before retirement acquires the token mutex. Guard fields disclose selected source lifetimes only: no lock-order theorem, deadlock freedom, fairness, successful join/settlement, unconditional progress, last-alias release or native closure is established."
     },
     {
       "kind": "action",
@@ -1000,18 +1004,23 @@
       "source": {
         "file": "crates/plurxd/src/background_jobs.rs",
         "symbol": "JobFence::retire",
-        "anchor": "        let Some(token) = state.token.take() else {",
+        "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
         "item": "impl JobFence > fn retire",
-        "item_sha256": "c71fa748ca155265e2d90706dcabf3ff03ad3ea2e3e338eda7e623fd944f1145"
+        "item_sha256": "c4dbd6406f054112c620436417b0b318b3896b0a77dbddafb7953745cffe9847"
       },
-      "held_across_await": [],
+      "held_across_await": [
+        {
+          "lock": "queue_token_mutex",
+          "holder_task": "worker task"
+        }
+      ],
       "completed_by": "worker task",
-      "trust": "code-fact",
+      "trust": "abstraction",
       "schedules": [
         "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ],
-      "gap": "This legacy row identifies local claim/token retirement only. JobFence::retire also performs durable settle/resolve/optional-settle calls; their internal asynchronous substages are outside this legacy model, not certified by this source anchor or the listed schedule. Joined physical-source settlement and Store-scoped recovery-journal cleanup after retirement remain outside this action mapping. Verified-host-reboot identity, filesystem durability, fallback-Store isolation and eventual clearing of physical custody are not established by this schedule or the model's progress properties; see CORRESPONDENCE.md scoped recovery audit on 2026-11-04."
+      "gap": "The token-state guard spans initial settle, resolve and possible final settle awaits. Only acknowledged settlement or authoritative Settled clears the original token; ambiguous/error outcomes retain it, and failed controller joins do not call this method. Model FinishRetire is a bounded known-outcome abstraction, not an unconditional source postcondition. Named schedules are bounded driver observations, not coverage of these uncertain outcomes. This lock boundary inventories the selected retirement guard, not every token-mutex user. Guard fields disclose selected source lifetimes only: no lock-order theorem, deadlock freedom, fairness, successful join/settlement, unconditional progress, last-alias release or native closure is established. Joined physical-source settlement and Store-scoped recovery-journal cleanup after retirement remain outside this action mapping. Verified-host-reboot identity, filesystem durability, fallback-Store isolation and eventual clearing of physical custody are outside these schedules and model progress properties."
     },
     {
       "kind": "action",
@@ -1031,7 +1040,7 @@
       "schedules": [
         "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ],
-      "gap": "The production controller emits ordered DropAdmission; the daemon executes the real guard drop. Controller local safety does not prove complete driver trace refinement or asynchronous progress."
+      "gap": "The production controller emits ordered DropAdmission; the daemon executes the real guard drop. Controller local safety does not prove complete driver trace refinement or asynchronous progress. The controller/local driver Arc drop does not establish last-alias release: original queued/native/FS work and unclaimed results may retain the same admission. It proves neither native closure nor absence of persistent Unknown; full driver-trace refinement and asynchronous progress remain unproved."
     },
     {
       "kind": "action",
@@ -1043,7 +1052,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1191,17 +1200,22 @@
       "worker": "both",
       "source": {
         "file": "crates/plurxd/src/background_jobs.rs",
-        "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "symbol": "JobFence::retire",
+        "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
-        "item": "fn claim_library",
-        "item_sha256": "8f95591678075c2a10cd7016470ce3a2012538370d7c845168b3e83d25fd014d"
+        "item": "impl JobFence > fn retire",
+        "item_sha256": "c4dbd6406f054112c620436417b0b318b3896b0a77dbddafb7953745cffe9847"
       },
-      "held_across_await": [],
+      "held_across_await": [
+        {
+          "lock": "queue_token_mutex",
+          "holder_task": "worker task"
+        }
+      ],
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": "unchecked",
-      "gap": "Boundary is inventoried from source but not controlled or asserted by current schedules."
+      "gap": "The token-state guard spans initial settle, resolve and possible final settle awaits. Only acknowledged settlement or authoritative Settled clears the original token; ambiguous/error outcomes retain it, and failed controller joins do not call this method. Model FinishRetire is a bounded known-outcome abstraction, not an unconditional source postcondition. Named schedules are bounded driver observations, not coverage of these uncertain outcomes. This lock boundary inventories the selected retirement guard, not every token-mutex user. Guard fields disclose selected source lifetimes only: no lock-order theorem, deadlock freedom, fairness, successful join/settlement, unconditional progress, last-alias release or native closure is established."
     },
     {
       "kind": "boundary",
@@ -1209,17 +1223,22 @@
       "worker": "both",
       "source": {
         "file": "crates/plurxd/src/background_jobs.rs",
-        "symbol": "ActiveBackgroundJob::finish",
-        "anchor": "pub(crate) async fn finish(",
+        "symbol": "JobFence::retire",
+        "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
-        "item": "impl ActiveBackgroundJob > fn finish",
-        "item_sha256": "1765a3c8fa9b43d623146c25aad8ddf6d3d04201612142a06ec6fbaea9898141"
+        "item": "impl JobFence > fn retire",
+        "item_sha256": "c4dbd6406f054112c620436417b0b318b3896b0a77dbddafb7953745cffe9847"
       },
-      "held_across_await": [],
+      "held_across_await": [
+        {
+          "lock": "queue_token_mutex",
+          "holder_task": "worker task"
+        }
+      ],
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": "unchecked",
-      "gap": "Boundary is inventoried from source but not controlled or asserted by current schedules."
+      "gap": "The token-state guard spans initial settle, resolve and possible final settle awaits. Only acknowledged settlement or authoritative Settled clears the original token; ambiguous/error outcomes retain it, and failed controller joins do not call this method. Model FinishRetire is a bounded known-outcome abstraction, not an unconditional source postcondition. Named schedules are bounded driver observations, not coverage of these uncertain outcomes. This lock boundary inventories the selected retirement guard, not every token-mutex user. Guard fields disclose selected source lifetimes only: no lock-order theorem, deadlock freedom, fairness, successful join/settlement, unconditional progress, last-alias release or native closure is established."
     },
     {
       "kind": "boundary",
@@ -1266,16 +1285,16 @@
       "source": {
         "file": "crates/plurxd/src/background_jobs.rs",
         "symbol": "ActiveBackgroundJob::start",
-        "anchor": "let heartbeat = tokio::spawn(async move {",
+        "anchor": "let heartbeat_future = async move {",
         "scope": "item",
         "item": "impl ActiveBackgroundJob > fn start",
-        "item_sha256": "e471094454a190bb5c3761fecaf3bdb2524569632311332b53b6993f90f7c31c"
+        "item_sha256": "678801acdfa94626e9f113e00c814b11313b2f97db8073dfa69615e31e38783d"
       },
       "held_across_await": [],
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": "unchecked",
-      "gap": "Spawned heartbeat timing/stop/join are outside task-local control; the path is inventoried only."
+      "gap": "The actual heartbeat future starts after its original handle is registered. Timing, renewal drain, stop and positive join are outside task-local control; this is a source inventory, not a controlled conformance schedule."
     },
     {
       "kind": "boundary",
@@ -1301,17 +1320,22 @@
       "worker": "both",
       "source": {
         "file": "crates/plurxd/src/background_jobs.rs",
-        "symbol": "ActiveBackgroundJob::finish",
-        "anchor": "pub(crate) async fn finish(",
+        "symbol": "JobFence::finish_original_controller",
+        "anchor": "pub(crate) async fn finish_original_controller(&self) -> BackgroundControllerClosed {",
         "scope": "item",
-        "item": "impl ActiveBackgroundJob > fn finish",
-        "item_sha256": "1765a3c8fa9b43d623146c25aad8ddf6d3d04201612142a06ec6fbaea9898141"
+        "item": "impl JobFence > fn finish_original_controller",
+        "item_sha256": "7d44504246cf549a5b19f4eb1bfe0c479a9e340e18f38f445802c71782223259"
       },
-      "held_across_await": [],
+      "held_across_await": [
+        {
+          "lock": "original_heartbeat_handle_mutex",
+          "holder_task": "worker task"
+        }
+      ],
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": "unchecked",
-      "gap": "Spawned heartbeat timing/stop/join are outside task-local control; the path is inventoried only."
+      "gap": "The daemon heartbeat owner mutex serializes the retained OriginalUnitTask selector across waiting, not the actual JoinHandle. The actual handle remains in core ApplicationState; its synchronous group mutex is held only during each OriginalUnitTaskWaiter poll and is released before Poll::Pending returns, never across an await. A cancelled waiter preserves the same original handle; a failed join stays sticky and skips retirement. Existing driver event schedules do not directly observe positive heartbeat join. The daemon selector mutex releases before retirement acquires the token mutex. Guard fields disclose selected source lifetimes only: no lock-order theorem, deadlock freedom, fairness, successful join/settlement, unconditional progress, last-alias release or native closure is established."
     },
     {
       "kind": "boundary",
@@ -1392,18 +1416,24 @@
       "worker": "both",
       "source": {
         "file": "crates/plurxd/src/background_jobs.rs",
-        "symbol": "ActiveBackgroundJob::finish",
-        "anchor": "pub(crate) async fn finish(",
+        "symbol": "JobFence::retire",
+        "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
-        "item": "impl ActiveBackgroundJob > fn finish",
-        "item_sha256": "1765a3c8fa9b43d623146c25aad8ddf6d3d04201612142a06ec6fbaea9898141"
+        "item": "impl JobFence > fn retire",
+        "item_sha256": "c4dbd6406f054112c620436417b0b318b3896b0a77dbddafb7953745cffe9847"
       },
-      "held_across_await": [],
+      "held_across_await": [
+        {
+          "lock": "queue_token_mutex",
+          "holder_task": "worker task"
+        }
+      ],
       "completed_by": "worker task",
-      "trust": "code-fact",
+      "trust": "abstraction",
       "schedules": [
         "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
-      ]
+      ],
+      "gap": "The token-state guard spans initial settle, resolve and possible final settle awaits. Only acknowledged settlement or authoritative Settled clears the original token; ambiguous/error outcomes retain it, and failed controller joins do not call this method. Model FinishRetire is a bounded known-outcome abstraction, not an unconditional source postcondition. Named schedules are bounded driver observations, not coverage of these uncertain outcomes. This lock boundary inventories the selected retirement guard, not every token-mutex user. Guard fields disclose selected source lifetimes only: no lock-order theorem, deadlock freedom, fairness, successful join/settlement, unconditional progress, last-alias release or native closure is established."
     },
     {
       "kind": "boundary",
@@ -1422,7 +1452,8 @@
       "trust": "code-fact",
       "schedules": [
         "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
-      ]
+      ],
+      "gap": "The controller/local driver Arc drop does not establish last-alias release: original queued/native/FS work and unclaimed results may retain the same admission. It proves neither native closure nor absence of persistent Unknown; full driver-trace refinement and asynchronous progress remain unproved."
     },
     {
       "kind": "boundary",
@@ -1503,11 +1534,11 @@
     },
     {
       "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) fn fence(&self) -> JobFence {",
+      "anchor": "impl ActiveBackgroundJob {",
       "used_by": "finish, retire, start",
       "scope": "item",
-      "item": "impl ActiveBackgroundJob > fn fence",
-      "item_sha256": "e978373bb88ea18e4043d841b51cf44fe41c087b94f62ef2b1ce5dcfea7866d3"
+      "item": "impl ActiveBackgroundJob",
+      "item_sha256": "124ed4b71396f7ac20a0622a6e75c6971965e0ec11545270a97ab57e78dd9120"
     },
     {
       "file": "crates/plurxd/src/background_jobs.rs",
@@ -1523,7 +1554,7 @@
       "used_by": "finish, start",
       "scope": "item",
       "item": "impl JobFence > fn settle",
-      "item_sha256": "b04714f8a20991a6139b19ec9bbfcc55b743d533d4899d781eb62d91e1fd3283"
+      "item_sha256": "5734b272048ded03d3081099cf677ae24e3062d34dfa1e20719ee62515f0e2a6"
     },
     {
       "file": "crates/plurxd/src/background_jobs.rs",
@@ -1571,7 +1602,7 @@
       "used_by": "start",
       "scope": "item",
       "item": "impl JobFence > fn renew",
-      "item_sha256": "7eb5f0d7e6b2ef8fb62ff028231fffd0769e59a8061101e1338e4e5384696584"
+      "item_sha256": "151ca75f8854dae3dee3fd1cb679f2d08661d12d56411d699854237e46691f9c"
     },
     {
       "file": "crates/plurx-core/tests/store_contract/formal_publication.rs",
@@ -1804,6 +1835,38 @@
       "scope": "item",
       "item": "trait ClusterJobAuthority",
       "item_sha256": "f179a4e5c5d0532128ddddbcc4cb674f793fafd642fd1809c1811ab284cd101f"
+    },
+    {
+      "file": "crates/plurxd/src/background_jobs.rs",
+      "anchor": "async fn finish_original_worker(&self) -> BackgroundControllerClosed {",
+      "used_by": "finish: separate physical source settlement from logical heartbeat retirement",
+      "scope": "item",
+      "item": "impl JobFence > fn finish_original_worker",
+      "item_sha256": "9e5f674ff4063e52f3adae2f9526f8e23679aa0f40e48fb5e6ced05ee6d5a0fb"
+    },
+    {
+      "file": "crates/plurxd/src/background_jobs.rs",
+      "anchor": "fn original_claim_binding(token: &JobToken) -> [u8; 32] {",
+      "used_by": "renew, retire, settle: compare original logical claim identity",
+      "scope": "item",
+      "item": "fn original_claim_binding",
+      "item_sha256": "9d62f59477e42d6514636fa786fd858c23d123b840f1c5d683a6a4088f5a3798"
+    },
+    {
+      "file": "crates/plurx-core/src/adaptive_resources/runtime/application.rs",
+      "anchor": "pub fn spawn_original<F>(&self, future: F) -> Result<OriginalUnitTask, ApplicationError>",
+      "used_by": "start: register the retained heartbeat before polling starts",
+      "scope": "item",
+      "item": "impl PendingApplicationGroup > fn spawn_original",
+      "item_sha256": "03483dbbb51289b7849fc2bf44df2306175b420058abacbb9fe58a91cb18b544"
+    },
+    {
+      "file": "crates/plurx-core/src/adaptive_resources/runtime/application.rs",
+      "anchor": "pub fn wait(&self) -> OriginalUnitTaskWaiter {",
+      "used_by": "finish_original_controller: borrow the retained task through its waiter",
+      "scope": "item",
+      "item": "impl OriginalUnitTask > fn wait",
+      "item_sha256": "6179880661e7ff4c73a1188bc4937446e0e38a8d54a8208733ea4406503856cd"
     },
     {
       "file": "crates/plurx-core/src/cluster/timing.rs",

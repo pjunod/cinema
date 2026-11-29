@@ -541,7 +541,7 @@ impl ToolSet {
     // Keep the manifest-validation boundary identical for production discovery
     // and fixture bundles without mutating process-global configuration.
     async fn capture_at(root: PathBuf) -> Result<Option<Arc<Self>>, String> {
-        tokio::task::spawn_blocking(move || {
+        crate::subtitle_models::admitted_work::spawn_blocking(move || {
             let manifest_path = root.join("build-identity.json");
             let bytes = match std::fs::read(&manifest_path) {
                 Ok(bytes) => bytes,
@@ -680,7 +680,7 @@ impl ToolSet {
     }
     pub(crate) async fn is_current(&self) -> bool {
         let artifacts = self.artifacts.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::subtitle_models::admitted_work::spawn_blocking(move || {
             artifacts
                 .iter()
                 .all(|(path, expected)| hash_file(path).is_ok_and(|actual| actual == *expected))

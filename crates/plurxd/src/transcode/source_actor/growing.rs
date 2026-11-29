@@ -331,6 +331,7 @@ impl SourceViewerActor {
                                     ready,
                                     directory,
                                     custody.clone(),
+                                    deadline,
                                 )
                                 .await
                                 .map_err(|_| pending)?;

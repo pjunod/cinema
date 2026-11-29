@@ -378,6 +378,82 @@ function transcoderCard(sys){
     <p class="system-pref-status muted" id="node-hwaccel-status" aria-live="polite">${!available?"The saved backend is unavailable. Choose and save an available option. ":""}${pending?"Saved choice is waiting for this node to restart.":"Changes take effect after restarting Cinema."}</p>
     ${systemGraphicsHtml(sys)}${rows}</section>`;
 }
+function systemCopyCleanupHtml(holds){
+  if(holds===undefined)return ""; // Older servers do not report this inventory.
+  if(!Array.isArray(holds))return "<p>Copy cleanup details are unavailable; no empty inventory is implied.</p>";
+  if(!holds.length)return "<p>No copy cleanup holds were observed.</p>";
+  const count=value=>Number.isSafeInteger(value)&&value>=0?String(value):"Unknown";
+  // Exact reserved units, without rounding away small nonzero charges.
+  const rows=holds.map(hold=>{
+    const charge=hold.held_resources||{};
+    return `<li><p>Copy preparation <code>${esc(hold.preparation_id||"Unknown")}</code>${hold.graph_id?` · graph <code>${esc(hold.graph_id)}</code>`:" · graph identity unavailable"}: held for reconciliation — ${esc(hold.reason||"Cleanup outcome is unknown")}.</p><dl><dt>Reserved CPU (ns per second)</dt><dd>${count(charge.cpu_ns_per_second)}</dd><dt>Reserved memory (bytes)</dt><dd>${count(charge.peak_memory_bytes)}</dd><dt>Reserved handles</dt><dd>${count(charge.handles)}</dd><dt>Reserved processes</dt><dd>${count(charge.processes)}</dd><dt>Reserved hardware slots</dt><dd>${count(charge.hardware_slots)}</dd><dt>Reserved tuner slots</dt><dd>${count(charge.tuner_slots)}</dd><dt>Reserved storage (bytes)</dt><dd>${count(charge.scratch_bytes)}</dd></dl></li>`;
+  }).join("");
+  return `<div class="system-copy-cleanup"><h3>Copy cleanup</h3><p>These allocations remain reserved until their owners and custody can be reconciled. A restart alone does not release this charge.</p><ul>${rows}</ul></div>`;
+}
+// Snapshot of the actual node owner. Unknown observations and missing owners
+// stay visible; this card neither starts work nor changes saved settings.
+function systemResourceOwnershipCard(sys){
+  const owner=sys&&sys.resource_ownership;
+  if(!owner)return ""; // Compatible with an older server response.
+  const metric=value=>value&&value.state==="known"?esc(value.value):`Unknown (${esc(value&&value.value||"insufficient_evidence")})`;
+  const ledger=owner.accounting;
+  const detail=ledger?`<dl><dt>Reservations held</dt><dd>${esc(ledger.held)}</dd><dt>Uncertain reservations held</dt><dd>${esc(ledger.unknown_held)}</dd><dt>Known reserved memory (bytes)</dt><dd>${esc(ledger.used.peak_memory_bytes)}</dd><dt>Managed memory peak (bytes)</dt><dd>${metric(ledger.managed_memory_peak_bytes)}</dd><dt>Managed kernel-task peak</dt><dd>${metric(ledger.managed_kernel_task_peak)}</dd><dt>Kernel-task headroom at admission sample</dt><dd>${metric(ledger.capacity.kernel_tasks)}</dd><dt>Admission sample age (ms)</dt><dd>${metric(ledger.capacity_observation_age_ms)}</dd></dl>`:`<p>Accounting is unknown (${esc(owner.state)}).</p>`;
+  const planning=ledger&&Number.isSafeInteger(ledger.planning_metadata_held)?`<p>Planning metadata: ${esc(ledger.planning_metadata_held)} held roles, ${metric(ledger.planning_metadata_reserved_bytes)} reserved bytes (included above). Reports and cleanup records stay charged until their last owner is gone.</p>`:"";
+  const planningOwners=owner.planning;
+  const planningDetail=planningOwners?`<p>Planning work: ${esc(planningOwners.metadata_owners)} retained metadata owners; ${esc(planningOwners.native_roles_held)} native roles held; ${esc(planningOwners.original_tasks_pending)} original tasks pending; ${esc(planningOwners.cleanup_requested)} cleanup requests; ${esc(planningOwners.uncertain_native_owners)} uncertain native owners.</p>`:owner.planning===null?"<p>Planning owner details are unavailable; no empty inventory is implied.</p>":"";
+  const overage=ledger&&ledger.native_overage_fenced===true?'<p>New native work is paused because an owned operation exceeded its reserved resources. Its custody and extra charge remain held; check storage and the resource accounting before retrying.</p>':"";
+  const history=owner.history;
+  const latest=history&&history.latest;
+  const observations=history?`<p>Service history: ${esc(history.classes)} classes, ${esc(history.recent_classes)} recent (${esc(history.storage)}).</p>${latest?`<p>Latest ${esc(latest.phase)} observation: ${esc(latest.summary.max_cpu_ns_per_unit)} CPU ns per segment; observed root RSS ${esc(latest.summary.max_observed_resident_bytes)} bytes; sample age ${metric(latest.age_ms)} ms.</p>`:"<p>No service sample has been recorded.</p>"}`:"<p>Service history is unknown.</p>";
+  const unresolved=owner.unreconciled_custody===true?"Unreconciled custody remains held and prevents competing startup work.":owner.unreconciled_custody===false?"No unreconciled startup custody.":"Startup custody status is unknown.";
+  return `<section class="card system-card" id="system-resource-ownership-card"><h2>Resource ownership</h2><p class="muted">This node’s selected Linux producers and counted direct reads. Other playback paths are outside this accounting scope.</p>${detail}${planning}${planningDetail}${systemCopyCleanupHtml(owner.copy_cleanup)}${overage}${observations}<p>${esc(unresolved)}</p><p class="muted">Reserved allocations are not measured RSS. Unknown producer peaks serialize producers; an unknown peak has no proven hard bound.</p></section>`;
+}
+function systemCapacityCard(settings){
+  const report=settings?.transcode_capacity_settings;
+  if(!report)return "";
+  const rows=[["hardware_sessions","Hardware encoder sessions"],["software_pool_threads","Software service budget"]].map(([key,label])=>{
+    const limit=report[key]||{}, mode=["explicit","legacy_ambiguous"].includes(limit.state)?limit.state:"automatic";
+    const value=limit.stored_value==null?"":String(limit.stored_value);
+    const note=limit.state==="legacy_ambiguous"?"Legacy value: confirm this limit or switch to Automatic.":limit.state==="absent"?"Automatic; no node-local default has been saved as a cluster limit.":limit.state==="automatic"?"Automatic; any saved number is retained only for older readers.":"Saved explicit limit; learning cannot override it.";
+    return `<div class="system-preference" data-capacity-row="${key}" data-initial-mode="${mode}" data-initial-value="${esc(value)}"><label>${esc(label)}<select data-capacity-mode aria-label="${esc(label)} mode" onchange="capacityChoiceChanged()">${mode==="legacy_ambiguous"?'<option value="legacy_ambiguous" selected>Legacy value · confirm choice</option>':""}<option value="automatic"${mode==="automatic"?" selected":""}>Automatic</option><option value="explicit"${mode==="explicit"?" selected":""}>Explicit limit</option></select></label><label>Limit<input data-capacity-value type="number" min="0" step="1" value="${esc(value)}" aria-label="${esc(label)} limit" oninput="capacityChoiceChanged()"></label><p class="muted">${esc(note)} ${key==="hardware_sessions"?"Zero disables hardware sessions.":"Zero serializes one saturating idle-pool job; it does not ban software playback. Thread width is not measured CPU demand."}</p></div>`;
+  }).join("");
+  return `<section class="card system-card" id="system-capacity-card" data-revision="${esc(settings.transcode_capacity_revision??"")}"><h2>Resource limits</h2>${rows}<p class="muted">Physical safety limits always apply. These choices do not qualify a processing backend or move an existing viewer.</p><button onclick="saveResourceCapacity(this)">Save resource choices</button><p id="system-capacity-status" role="status" aria-live="polite">${settings.transcode_capacity_revision==null?"Provenance schema unavailable; saved legacy limits remain enforced. Reload after the store is upgraded.":"Only changed choices are sent."}</p></section>`;
+}
+function resourceCapacityChanges(rows){
+  const changes={};
+  for(const row of rows){
+    const mode=row.querySelector("[data-capacity-mode]").value;
+    const text=row.querySelector("[data-capacity-value]").value;
+    if(mode===row.dataset.initialMode&&(mode!=="explicit"||text===row.dataset.initialValue))continue;
+    if(mode==="automatic"){changes[row.dataset.capacityRow]={mode};continue;}
+    if(mode!=="explicit")continue;
+    const value=Number(text);
+    if(text.trim()===""||!Number.isSafeInteger(value)||value<0)throw new Error("Choose a nonnegative whole-number limit.");
+    changes[row.dataset.capacityRow]={mode,value};
+  }
+  return changes;
+}
+function capacityChoiceChanged(){
+  const status=document.getElementById("system-capacity-status");
+  if(status)status.textContent="Unsaved resource choice. Automatic never saves this node’s resolved core count.";
+}
+async function saveResourceCapacity(button){
+  const card=document.getElementById("system-capacity-card"), generation=PAGE_RENDER_GENERATION;
+  if(!card)return;
+  button.disabled=true;
+  try{
+    const changes=resourceCapacityChanges(card.querySelectorAll("[data-capacity-row]"));
+    if(!Object.keys(changes).length){toast("No resource choices changed");return;}
+    const revision=Number(card.dataset.revision);
+    if(card.dataset.revision===""||!Number.isSafeInteger(revision))throw new Error("Reload after the provenance schema is available; legacy limits remain enforced.");
+    const result=await api("/settings/transcode-capacity",{method:"PUT",body:{expected_revision:revision,...changes}});
+    if(!settingsCurrent(generation,"system"))return;
+    cacheSettings(result);
+    replaceSystemCard("system-capacity-card",systemCapacityCard(result));
+    toast("Resource choices saved");
+  }catch(error){if(settingsCurrent(generation,"system"))toast(error.message||"Could not save resource choices; reload before retrying.");}
+  finally{button.disabled=false;}
+}
 function systemToneMapDetails(tm){
   if(!tm)return "";
   const verdicts=(tm.verdicts||[]).filter(row=>row.pipeline!=="cpu");
@@ -497,7 +573,7 @@ function systemLogsToggled(details){
 }
 function systemPanel(sys,httpsCard="",sourceLaunchHtml=""){
   const platform=sys.platform==="macos"?"macOS":sys.platform==="linux"?"Linux":sys.platform||"";
-  return `<div class="system-settings"><div class="system-title"><h1>System</h1><span class="muted system-small">${esc(platform)}</span></div>${ffmpegSupportWarning(sys)}${systemAttentionHtml(sys)}${systemVersionsCard(sys)}${transcoderCard(sys)}${systemAdditionalSupportCard(sys)}${systemPerformanceCard(sys)}${systemStorageCard(sys)}${httpsCard}${sourceLaunchHtml}${systemLogsCard()}</div>`;
+  return `<div class="system-settings"><div class="system-title"><h1>System</h1><span class="muted system-small">${esc(platform)}</span></div>${ffmpegSupportWarning(sys)}${systemAttentionHtml(sys)}${systemVersionsCard(sys)}${transcoderCard(sys)}<div id="system-capacity-settings">${systemCapacityCard(typeof SETTINGS_DATA==="undefined"?null:SETTINGS_DATA.settings)}</div>${systemResourceOwnershipCard(sys)}${systemAdditionalSupportCard(sys)}${systemPerformanceCard(sys)}${systemStorageCard(sys)}${httpsCard}${sourceLaunchHtml}${systemLogsCard()}</div>`;
 }
 // Node-local HTTPS and playback restart recovery, moved from Developer on 2026-11-18.
 // Addressed-node HTTPS controls are independent of replicated /settings.

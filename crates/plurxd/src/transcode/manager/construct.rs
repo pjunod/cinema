@@ -26,6 +26,8 @@ impl TranscodeManager {
         RollingRetirementContext {
             sessions: Arc::downgrade(&self.sessions),
             retired_presentations: Arc::downgrade(&self.retired_presentations),
+            #[cfg(target_os = "linux")]
+            retired_copy_tickets: Arc::downgrade(&self.retired_copy_tickets),
             active_session_count: Arc::clone(&self.active_session_count),
             store: Arc::clone(&self.store),
             recent_marker_ambiguities: Arc::clone(&self.recent_marker_ambiguities),
@@ -60,10 +62,18 @@ impl TranscodeManager {
             runtime_cache.clone(),
         ));
         TranscodeManager {
+            #[cfg(target_os = "linux")]
+            adaptive_attempts: adaptive_attempts::AdaptiveAttemptRegistry::default(),
+            #[cfg(target_os = "linux")]
+            static_artifact_runs: background_static::StaticArtifactRuns::default(),
             source_identity: None,
             source_workers: source_actor::SourceWorkerRegistry::default(),
+            #[cfg(target_os = "linux")]
+            local_direct_owners: local_direct::LocalDirectOwners::default(),
             source_http_starts: crate::http::shared_source_playback::SourceStartRegistry::default(),
             vod: crate::vodserve::VodServe::new(work_dir.join("renditions"), Arc::clone(&store)),
+            #[cfg(target_os = "linux")]
+            resource_runtime: None,
             store,
             work_dir,
             #[cfg(target_os = "linux")]
@@ -138,7 +148,13 @@ impl TranscodeManager {
             cache_offer_verdicts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cache_offer_verifier: Arc::new(tokio::sync::Semaphore::new(1)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            retired_presentations: Arc::new(Mutex::new(HashMap::new())),
+            retired_presentations: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            #[cfg(target_os = "linux")]
+            retired_copy_tickets: Arc::new(
+                std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            ),
+            #[cfg(target_os = "linux")]
+            retired_copy_cursor: std::sync::Mutex::new(None),
             recent_marker_ambiguities: Arc::new(std::sync::Mutex::new(
                 RecentMarkerAmbiguityLedger::default(),
             )),
@@ -364,6 +380,7 @@ impl TranscodeManager {
             node_id,
             None,
             None,
+            None,
         )
     }
 
@@ -382,6 +399,7 @@ impl TranscodeManager {
         node_id: String,
         cluster_calls: Option<crate::cluster::calls::PeerTransport>,
         cluster_directory: Option<crate::cluster::Directory>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     ) -> Self {
         self.runtime_cache = runtime_cache;
         self.macos_video_probe =
@@ -389,6 +407,10 @@ impl TranscodeManager {
         self.subtitle_cache = subtitle_cache;
         self.subtitle_calls = cluster_calls.clone();
         self.subtitle_directory = cluster_directory.clone();
+        #[cfg(target_os = "linux")]
+        {
+            self.resource_runtime = resource_runtime.clone();
+        }
         // Renditions are durable state — admitted ones are the copy cache the
         // plan promises — so they live beside the persistent caches rather
         // than in scratch. Replaced before serving starts, like the caches.
@@ -400,6 +422,7 @@ impl TranscodeManager {
             crate::fragment_index_cluster::cache_root(&self.runtime_cache),
             cluster_calls,
             cluster_directory,
+            resource_runtime,
         );
         if let Err(err) = std::fs::create_dir_all(&self.runtime_cache) {
             tracing::warn!(
@@ -810,9 +833,6 @@ impl TranscodeManager {
         let software_threads_max = self.software_budget().await;
         let software_threads_used = self.admissions.software_in_use();
         let (copy_memory_used, copy_memory_max) = self.admissions.copy_memory().usage();
-        let session_pressure_limit = hardware_slots_max
-            .saturating_add((software_threads_max / 2).max(1))
-            .max(1);
         let mut tone_map_pipelines = if capabilities.tone_map {
             vec![self.pipeline.name().to_owned()]
         } else {
@@ -894,8 +914,6 @@ impl TranscodeManager {
         MediaNodeRuntime {
             scratch_bytes_free: u64::try_from(capabilities.scratch_bytes.max(0)).unwrap_or(0),
             scratch_target_bytes: SCRATCH_TARGET_BYTES,
-            active_sessions: self.active_session_count.load(Relaxed),
-            session_pressure_limit,
             encoder_families: capabilities.encoder_families,
             max_target_height: capabilities.max_target_height,
             decoders: capabilities.decoders,
@@ -1002,14 +1020,8 @@ impl TranscodeManager {
         let (hardware_used, hardware_max) = self.hardware_slots().await;
         let software_max = self.software_budget().await;
         let software_used = self.admissions.software_in_use();
-        let active_sessions = self.active_session_count.load(Relaxed);
-        let session_pressure_limit = hardware_max
-            .saturating_add((software_max / 2).max(1))
-            .max(1);
         let workload = Workload::of(file, target_height);
         Ok(MediaOfferProbe {
-            active_sessions,
-            session_pressure_limit,
             scratch_bytes_free: u64::try_from(capabilities.scratch_bytes.max(0)).unwrap_or(0),
             decoder_supported,
             target_supported,
@@ -1238,6 +1250,9 @@ impl TranscodeManager {
         file: &plurx_core::domain::MediaFile,
         target_height: i64,
     ) -> Result<Option<PretranscodeAdmission>, String> {
+        let Some(restart_admission) = self.serving_authority.try_restart_admission().await else {
+            return Ok(None);
+        };
         if !self.pretranscode_worker_idle() {
             return Ok(None);
         }
@@ -1278,6 +1293,7 @@ impl TranscodeManager {
                 encoder,
                 threads,
                 _permit: permit,
+                _restart_admission: restart_admission,
             }))
     }
 
@@ -1334,6 +1350,9 @@ impl TranscodeManager {
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission> {
+        // Retain the original restart admission through the capacity wait and
+        // the admitted native work, as ordinary speech admission does.
+        let restart_admission = self.serving_authority.try_restart_admission().await?;
         // Resolve the same configured budget as ordinary speech admission
         // before starting the bounded resource wait.
         let budget = self.software_budget().await;
@@ -1364,6 +1383,7 @@ impl TranscodeManager {
                         Priority::Live,
                     ) {
                         let admission = FragmentAdmission {
+                            _restart_admission: restart_admission,
                             coexist: false,
                             playback_qualification: false,
                             maintenance: false,
@@ -1413,6 +1433,7 @@ impl TranscodeManager {
         &self,
         heavy: tokio::sync::OwnedSemaphorePermit,
     ) -> Option<FragmentAdmission> {
+        let restart_admission = self.serving_authority.try_restart_admission().await?;
         let threads = 2;
         let budget = self.software_budget().await;
         // This work may never use the pool's lone-job oversized exception.
@@ -1436,6 +1457,7 @@ impl TranscodeManager {
                 Priority::Speculative,
             )
             .map(|permit| FragmentAdmission {
+                _restart_admission: restart_admission,
                 coexist: false,
                 playback_qualification: false,
                 maintenance: false,
@@ -1469,6 +1491,26 @@ impl TranscodeManager {
     pub(crate) async fn admit_fragment(&self) -> Option<FragmentAdmission> {
         self.admit_source_work(self.software_budget().await.max(1))
             .await
+    }
+
+    /// The queued leaf probe runs one reporter or one single-threaded
+    /// media inspection at a time, under the idle-only source-work lane.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn admit_leaf_media_probe(&self) -> Option<FragmentAdmission> {
+        self.admit_source_work(1).await
+    }
+
+    /// The standalone subtitle pass probes and decodes with one configured
+    /// codec thread. The same heavy lane and idle policy still cover its
+    /// wider source, parser, and native costs.
+    pub(crate) async fn admit_subtitle_source(&self) -> Option<FragmentAdmission> {
+        self.admit_source_work(1).await
+    }
+
+    pub(crate) async fn admit_targeted_probe(&self) -> Option<FragmentAdmission> {
+        Some(FragmentAdmission::probe_only(
+            self.serving_authority.try_restart_admission().await?,
+        ))
     }
 
     /// Queue for the next safe heavy turn after the Store verifies interactive
@@ -1573,6 +1615,7 @@ impl TranscodeManager {
         {
             return None;
         }
+        let restart_admission = self.serving_authority.try_restart_admission().await?;
         let budget = self.software_budget().await;
         if self.admissions.software_in_use().checked_add(1)? > budget {
             return None;
@@ -1589,6 +1632,7 @@ impl TranscodeManager {
                 Priority::Companion,
             )
             .map(|permit| FragmentAdmission {
+                _restart_admission: restart_admission,
                 playback_qualification: true,
                 maintenance: false,
                 coexist: false,
@@ -1608,6 +1652,7 @@ impl TranscodeManager {
     /// needs the lane; an existing playing session alone does not preempt it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) async fn admit_dv_refit(&self, threads: usize) -> Option<FragmentAdmission> {
+        let restart_admission = self.serving_authority.try_restart_admission().await?;
         if *self.playback_qualification_waiters.borrow() > 0
             || self.admissions.live_is_waiting()
             || self
@@ -1631,6 +1676,7 @@ impl TranscodeManager {
                 Priority::Background,
             )
             .map(|permit| FragmentAdmission {
+                _restart_admission: restart_admission,
                 coexist: true,
                 playback_qualification: false,
                 maintenance: true,
@@ -1669,6 +1715,9 @@ impl TranscodeManager {
         threads: usize,
         heavy: tokio::sync::OwnedSemaphorePermit,
     ) -> Option<FragmentAdmission> {
+        // All direct, title and FIFO source paths converge here before native
+        // work; a heavy permit alone cannot cross the restart barrier.
+        let restart_admission = self.serving_authority.try_restart_admission().await?;
         if !self.pretranscode_worker_idle() {
             return None;
         }
@@ -1696,6 +1745,7 @@ impl TranscodeManager {
                 threads,
                 extension: std::sync::Mutex::new(None),
                 _permit: Some(permit),
+                _restart_admission: restart_admission,
             })
     }
 
@@ -1736,11 +1786,56 @@ impl TranscodeManager {
 
     /// Own the existing heavy-worker lane, not an encoder estimate invented
     /// before exact resolution. The rendition driver admits the real bundle.
-    pub(crate) fn admit_encoded_preparation(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    pub(crate) fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
+        let restart_admission = self.serving_authority.try_restart_admission_now()?;
         if !self.pretranscode_worker_idle() {
             return None;
         }
-        Arc::clone(&self.background_heavy).try_acquire_owned().ok()
+        let heavy = Arc::clone(&self.background_heavy)
+            .try_acquire_owned()
+            .ok()?;
+        Some(EncodedPreparationAdmission {
+            _heavy: heavy,
+            _restart_admission: restart_admission,
+        })
+    }
+
+    pub(crate) async fn initialize_ordinary_finalizer(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.vod.initialize_ordinary_finalizer(deadline).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = deadline;
+            Ok(())
+        }
+    }
+
+    pub(crate) async fn shutdown_ordinary_finalizer(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.vod.shutdown_ordinary_finalizer(deadline).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = deadline;
+            Ok(())
+        }
+    }
+
+    /// Read the actual legacy permit books and heavy lane, not sampled load.
+    pub(crate) fn original_legacy_drain_counts(&self) -> (crate::admission::PoolSnapshot, bool) {
+        (
+            self.admissions.snapshot(),
+            self.background_heavy.available_permits() == 0,
+        )
     }
 
     pub(crate) fn encoded_preparation_still_idle(&self, observation: u64) -> bool {

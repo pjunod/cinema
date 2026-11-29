@@ -997,10 +997,99 @@ async fn run_owner(
 
 /// One direct-range descriptor. A blocking read owns an Arc independently of
 /// its waiter, so disconnect cannot return source credit before the read join.
+#[cfg(not(target_os = "linux"))]
 struct DirectReader {
     source: std::sync::Mutex<crate::fragment_index_cluster::SourceFence>,
     _custody: SourceCustody,
 }
+/// The existing transfer lease for an already-admitted direct reader.
+#[cfg(target_os = "linux")]
+pub(crate) struct DirectTransfer {
+    custody: Arc<SourceCustody>,
+    observer: SourceObserver,
+    grant: SourceServiceGrant,
+    used: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct DirectTransferRead {
+    _activity: SourceReadActivity,
+    _custody: Arc<SourceCustody>,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectTransfer {
+    pub(crate) async fn start(
+        request: SourceRequest,
+        version: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Self, String> {
+        let custody = Arc::new(
+            request
+                .object_version(version)
+                .register(format!("range-{offset}-{length}"))
+                .await?,
+        );
+        let observer = custody.observer();
+        observer.mediate_reads();
+        let grant = observer.transfer_epoch().await?;
+        Ok(Self {
+            custody,
+            observer,
+            grant,
+            used: 0,
+        })
+    }
+
+    pub(crate) async fn reserve_read(
+        &mut self,
+        max: usize,
+    ) -> std::io::Result<(usize, DirectTransferRead)> {
+        let now = crate::fragment_index_cluster::unix_ms();
+        if self.used >= self.grant.foreground_bytes && now < self.grant.expires_at_ms {
+            self.observer.idle().await.map_err(std::io::Error::other)?;
+            tokio::time::sleep(std::time::Duration::from_millis(
+                (self.grant.expires_at_ms - now) as u64,
+            ))
+            .await;
+        }
+        if self.used >= self.grant.foreground_bytes
+            || crate::fragment_index_cluster::unix_ms() >= self.grant.expires_at_ms
+        {
+            self.observer
+                .refill()
+                .await
+                .map_err(std::io::Error::other)?;
+            self.grant = self
+                .observer
+                .transfer_epoch()
+                .await
+                .map_err(std::io::Error::other)?;
+            self.used = 0;
+        }
+        self.observer
+            .reads_allowed()
+            .await
+            .map_err(std::io::Error::other)?;
+        let activity = self
+            .observer
+            .begin_read()
+            .await
+            .map_err(std::io::Error::other)?;
+        let count = (max as u64).min(self.grant.foreground_bytes.saturating_sub(self.used));
+        self.used = self.used.saturating_add(count);
+        Ok((
+            count as usize,
+            DirectTransferRead {
+                _activity: activity,
+                _custody: Arc::clone(&self.custody),
+            },
+        ))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(crate) async fn file_body(
     source: crate::fragment_index_cluster::SourceFence,
     start: u64,
