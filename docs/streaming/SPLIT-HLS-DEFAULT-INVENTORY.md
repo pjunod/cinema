@@ -75,7 +75,9 @@ at the tested load on this lab profile.
 The [isolated three-voter rollout](../performance/evidence/split-hls-mixed-protocol-20261128.json)
 reported remote placement ineligible with protocol 12 and 16 peers. The
 directory reported ready after all three voters ran protocol 16. The
-test kept remote placement disabled.
+test kept remote placement disabled. Install the native FEL muxed-retry
+fix on every eligible media owner before enabling the split advertisements
+in a deployed fleet. Both older and fixed owners report protocol 16.
 
 Roll back the four ordinary advertisements if the qualifying scope shows a
 repeatable startup, continuity, fallback, or sustained capacity regression.
