@@ -456,7 +456,7 @@ impl RenditionDir {
     ///   stop claiming it.
     ///
     /// While adopting an inactive directory, reclaim ordinary staging files
-    /// left by a crash. Other unplanned names are left alone.
+    /// and legacy temporaries for planned segments left by a crash.
     pub async fn reconcile(&self, manifest: &mut Manifest, at_ms: i64) -> io::Result<Reconciled> {
         // A rendition with no init is unplayable whatever else survived: every
         // segment under it decodes with parameter sets that are not there.
@@ -478,7 +478,13 @@ impl RenditionDir {
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if is_staged_segment_name(&name) {
+            let legacy_stage = name
+                .strip_suffix(STAGED_SEGMENT_SUFFIX)
+                .is_some_and(|name| {
+                    parse_segment_name(name)
+                        .is_some_and(|index| index < planned && segment_name(index) == name)
+                });
+            if is_staged_segment_name(&name) || legacy_stage {
                 if entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
                     let path = entry.path();
                     if let Err(error) = tokio::fs::remove_file(&path).await {
@@ -972,11 +978,20 @@ mod tests {
         tokio::fs::write(&unrelated, b"other")
             .await
             .expect("unrelated file");
+        let legacy = rendition.path().join(format!("{}.tmp", segment_name(1)));
+        let outside_plan = rendition.path().join(format!("{}.tmp", segment_name(6)));
+        for temporary in [&legacy, &outside_plan] {
+            tokio::fs::write(temporary, b"unpublished")
+                .await
+                .expect("legacy temporary");
+        }
 
         let report = rendition.reconcile(&mut manifest, 99).await.expect("adopt");
 
         assert!(!orphan.exists());
+        assert!(!legacy.exists());
         assert!(unrelated.exists());
+        assert!(outside_plan.exists());
         assert!(report.adopted.is_empty());
         assert_eq!(manifest.state(0), Some(SegState::Planned));
     }

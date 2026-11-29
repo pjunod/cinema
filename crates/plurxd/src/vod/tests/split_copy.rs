@@ -178,8 +178,8 @@ async fn split_copy_video_converges_after_a_crash_before_rename_without_touching
             "a temporary is never adopted"
         );
     }
+    assert!(!crashed.exists(), "recovery cleared the legacy crash residue");
     sink.materialize(1, vec![2; 4096]).await.expect("retry after the crash");
-    assert!(!crashed.exists(), "the retry's rename consumed the crash residue");
     assert_eq!(std::fs::read(rendition.dir.path().join(segment_name(1))).expect("seg 1"), vec![2; 4096]);
     assert_eq!(std::fs::read(rendition.dir.path().join(segment_name(0))).expect("seg 0"), vec![1; 4096]);
     rendition.detach_media_reader(&serve.shared.pool, "english").await;
