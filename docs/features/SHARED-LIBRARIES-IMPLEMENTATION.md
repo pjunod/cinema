@@ -529,7 +529,14 @@ start at 1, use checked increment, and reject overflow. Invitation
 library IDs are snapshotted choices; recheck existence/type on approval.
 
 Keep an import after disconnect as `disabled`/`revoked`; it cannot expose
-cached content. Re-pairing the same source/epoch updates that import by explicit
+cached content. `disabled` means deleted here (hidden; its viewer assignments
+are cleared); `revoked` means the Source ended it (a claim refusal, or an
+authenticated grant status of `revoked`/`disabled`) and is shown once as a
+dismissible notice. A `disabled` import that still holds `remote_grant_id`
+has not yet told the Source; the claim loop offers `POST /sharing/v1/grant/end`
+until it is delivered. On the Source, export `disabled` means the recipient
+ended the grant (a notice until dismissed) and `revoked` means ended here;
+neither is a list row. A future "pause a share" would need a new state. Re-pairing the same source/epoch updates that import by explicit
 admin action. Preserve watch history so a legitimate re-grant resumes, but
 never surface it in Home without current authorization. A new catalogue epoch
 starts a distinct identity; no automatic provider-ID watch migration.
@@ -621,7 +628,17 @@ case strings. Do not serialize remote IDs as JavaScript numbers. Positions
 are finite integers in milliseconds within the JS safe integer range.
 Remote media revision is `{size_bytes: "<decimal>", mtime_ms: "<decimal>",
 revision: "<opaque source revision>"}`; the source revision changes whenever
-media/track facts used by a recipe change, including same-size replacement.
+the source object (path, size, mtime, scan) or a fact the receiver reads
+changes, including same-size replacement. Measurements the Source later
+records about those same bytes (HEVC census and scan verdict, content
+encoding, Dolby Vision levels, title and FEL records) are not part of it: the
+Source re-plans from its current stored facts inside every start, and every
+receiver Status and resource request re-checks the revision, so a measurement
+that moved it would refuse the Source's own start or a live session.
+Projection version 2 (the probe's chapters only) changed every probed
+file's revision once. While a Source cluster runs both versions, nodes compute
+different revisions for the same file, so a receiver whose requests reach
+nodes of both versions is refused until every node runs version 2.
 
 Error body: `{code, message, retry_after_ms?, request_id?}`. Peer errors are
 mapped to bounded local messages; never proxy raw upstream bodies. A's 401
@@ -724,6 +741,7 @@ to the requirement for an active grant.
 | GET `/grant` | Own pending/active/disabled/revoked state, named generation counters and supported media |
 | GET `/endpoints` | Active grant only; approved source endpoint manifest, revision and both source IDs |
 | POST `/grant/rotation`, GET `/grant/rotation/{id}` | §3.3; old credential status-only after swap |
+| POST `/grant/end` | The credential holder ends its own grant (pending or active → `disabled`); idempotent. Advertised as identity feature `grant_end_v1`; a receiver sends it only to a Source that advertises it |
 | GET `/libraries` | This grant's local movie/show libraries |
 | GET `/libraries/{id}/items` | §6 paginated browse/search |
 | GET `/items/{id}`, GET `/items/{id}/children` | Grant-checked metadata and hierarchy |
@@ -2580,7 +2598,8 @@ same persisted-column projection and compare the captured witness within its
 atomic write. A wire digest or an earlier read cannot authorize that write.
 
 The projection includes exact persisted path, size/mtime, selected media
-facts, streams, probe input, scan time, audio offset, DV and luminance values.
+facts, streams, the probe's chapters, scan time, audio offset, DV and
+luminance values.
 Caption resource metadata participates; caption body bytes do not. S5 must
 revision the actual caption resources separately. Nested SQL CASE branches
 refuse oversized raw private fields and a serialized projection above 2 MiB

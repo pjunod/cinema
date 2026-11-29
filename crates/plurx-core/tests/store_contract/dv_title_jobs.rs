@@ -3645,3 +3645,88 @@ async fn title_verdicts_carry_forward_only_where_the_successor_reproduces_them()
     })
     .await;
 }
+
+/// A scanner whose sources change without a generation advance leaves its
+/// predecessor's titles stranded: at the same generation no worker may rebind
+/// them and no viewer may attach, so the scan queued for the old digest waits
+/// for an executable no node runs (one title in production, 2026-11-29). Advancing
+/// the generation lets the installed scanner take the title and the viewer
+/// attach to fresh work under it.
+#[tokio::test]
+async fn a_title_stranded_on_a_same_generation_digest_returns_after_an_advance() {
+    for_each_backend(|store, backend| async move {
+        let previous = "a".repeat(64);
+        let installed = "c".repeat(64);
+        let file = seed_playback(&store, "title-stranded-digest").await;
+        let stranded = bound(&store, file.id, &previous).await;
+        let EnqueueOutcome::Accepted {
+            job_id: old_job, ..
+        } = enqueue(&store, &stranded, &previous, 1_000).await
+        else {
+            panic!("the previous scanner's work must enqueue");
+        };
+        let recipe = playback_recipe(&stranded);
+        assert!(store
+            .request_dv_fel_variant(file.id, &recipe)
+            .await
+            .expect("register the viewer's recipe"));
+        let viewer = |generation, now| TitleViewerRequest {
+            file_id: file.id,
+            viewer: "viewer".into(),
+            request: recipe.clone(),
+            scanner_digest: installed.clone(),
+            scanner_generation: generation,
+            deadline_ms: now + 60_000,
+            now_ms: now,
+        };
+        assert!(
+            !store
+                .attach_dv_title_viewer(viewer(1, 1_001))
+                .await
+                .expect("same-generation viewer"),
+            "{backend}: a viewer never rotates another scanner's binding"
+        );
+        assert_eq!(
+            store
+                .bind_dv_title_demand(stranded.probe_revision, &installed, 1, 1_002)
+                .await
+                .expect("same-generation worker"),
+            None,
+            "{backend}: the same generation keeps the previous scanner's binding"
+        );
+        let rotated = store
+            .bind_dv_title_demand(stranded.probe_revision, &installed, 2, 1_003)
+            .await
+            .expect("advanced worker")
+            .expect("an advance rebinds the stranded title");
+        assert_ne!(
+            rotated, stranded.probe_revision,
+            "{backend}: a new scanner reads again"
+        );
+        assert!(
+            store
+                .attach_dv_title_viewer(viewer(2, 1_004))
+                .await
+                .expect("advanced viewer"),
+            "{backend}: the viewer attaches once the title is bound to its scanner"
+        );
+        let live = store
+            .dv_title_playback_demands(0, 1_005, None)
+            .await
+            .expect("live viewer demand");
+        let title = live
+            .iter()
+            .find(|demand| demand.file_id == file.id)
+            .expect("the viewer's title is live work");
+        let job = title
+            .queued_job_id
+            .as_deref()
+            .expect("fresh work for the installed scanner");
+        assert_ne!(
+            job, old_job,
+            "{backend}: the previous scanner's job is not reused"
+        );
+        assert_eq!(title.scanner_digest.as_deref(), Some(installed.as_str()));
+    })
+    .await;
+}

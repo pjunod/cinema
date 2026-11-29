@@ -13193,6 +13193,97 @@ async fn sharing_http_claim_approval_rotation_and_pending_catalogue_denial() {
     assert_eq!(active.1["state"], "active");
     assert_eq!(active.1["credential_generation"], 2);
     assert_eq!(active.1["scope_generation"], 1);
+    // The identity advertises the end route a receiver may use.
+    let identity = call(&peer, get("/sharing/v1/identity", None)).await;
+    assert!(identity.1["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .any(|f| f == "grant_end_v1"));
+    // The used invitation is no longer pending.
+    let open = call(&app, get("/api/v1/sharing/invitations", Some(&admin))).await;
+    assert_eq!(open.0, StatusCode::OK);
+    assert_eq!(open.1["invitations"], json!([]));
+    // Rename the recipient's local label with the expected current name.
+    let name_path = format!("/api/v1/sharing/exports/{grant_id}/name");
+    let renamed = call(
+        &app,
+        put(
+            &name_path,
+            Some(&admin),
+            json!({"expected_name":"Unverified fixture","name":"  Riley  "}),
+        ),
+    )
+    .await;
+    assert_eq!(renamed.0, StatusCode::OK);
+    let stale = call(
+        &app,
+        put(
+            &name_path,
+            Some(&admin),
+            json!({"expected_name":"Unverified fixture","name":"Other"}),
+        ),
+    )
+    .await;
+    assert_eq!(stale.0, StatusCode::CONFLICT);
+    let listed = call(&app, get("/api/v1/sharing/exports", Some(&admin))).await;
+    assert_eq!(listed.1["exports"][0]["recipient_name"], "Riley");
+    assert_eq!(listed.1["ended"], json!([]));
+    // The recipient ends its own grant: no longer a row, shown once as a
+    // notice, and the credential stops authorizing anything.
+    let end = |credential: &Secret| {
+        Request::builder()
+            .method("POST")
+            .uri("/sharing/v1/grant/end")
+            .header(
+                "authorization",
+                format!("CinemaShare {}", credential.expose()),
+            )
+            .body(Body::empty())
+            .expect("end request")
+    };
+    assert_eq!(
+        call(&peer, end(&replacement)).await.1,
+        json!({"ended":true})
+    );
+    assert_eq!(
+        call(&peer, end(&replacement)).await.0,
+        StatusCode::OK,
+        "idempotent"
+    );
+    assert_eq!(
+        call(
+            &peer,
+            end(&plurx_core::sharing::new_secret().expect("stranger"))
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&peer, peer_get("/sharing/v1/endpoints", &replacement))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let listed = call(&app, get("/api/v1/sharing/exports", Some(&admin))).await;
+    assert_eq!(listed.1["exports"], json!([]));
+    assert_eq!(listed.1["ended"][0]["recipient_name"], "Riley");
+    // Dismissing the notice (DELETE) removes it from every list.
+    let path = format!("/api/v1/sharing/exports/{grant_id}");
+    assert_eq!(
+        call(&app, delete(&path, Some(&admin))).await.0,
+        StatusCode::OK
+    );
+    let listed = call(&app, get("/api/v1/sharing/exports", Some(&admin))).await;
+    assert_eq!(listed.1["exports"], json!([]));
+    assert_eq!(listed.1["ended"], json!([]));
+    assert_eq!(
+        call(&peer, peer_get("/sharing/v1/grant", &replacement))
+            .await
+            .1["state"],
+        "revoked"
+    );
 }
 
 // ---- seeded integration surface -----------------------------------------

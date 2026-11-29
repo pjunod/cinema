@@ -3377,8 +3377,11 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
             .expect("demand")
     };
     let unbound = revision(store.dv_title_demands(&scanner, 0, crate::media_sessions::unix_ms()).await.expect("demand"));
+    // The requalification below rebinds at the current generation, so this
+    // test binds at it too: a lower literal would be refused afterwards.
+    let generation = crate::dv_tools::TITLE_SCANNER_GENERATION;
     let bound = store
-        .bind_dv_title_demand(unbound, &scanner, 1, 1_000)
+        .bind_dv_title_demand(unbound, &scanner, generation, 1_000)
         .await
         .expect("bind")
         .expect("bound");
@@ -3397,7 +3400,7 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
     let requested = revision(store.dv_title_demands(&scanner, 0, crate::media_sessions::unix_ms()).await.expect("demand"));
     assert!(requested > bound, "{bound} -> {requested}");
     let rebound = store
-        .bind_dv_title_demand(requested, &scanner, 1, 1_000)
+        .bind_dv_title_demand(requested, &scanner, generation, 1_000)
         .await
         .expect("bind")
         .expect("bound");

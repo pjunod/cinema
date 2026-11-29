@@ -938,7 +938,8 @@ test("Settings loads only the active tab manifest", () => {
     // Resource limits (saved capacity choices) come only from /settings.
     system: { required: ["sys"], secondary: ["https", "sourceLaunch", "settings"] },
     cluster: { required: ["cluster"], secondary: ["clusterOps", "developerReadiness", "settings"] },
-    sharing: { required: ["settings", "sharingStatus", "sharingImports", "sharingExports"], secondary: ["developerReadiness"] },
+    // Settings → Sharing lists pending invitations (approved redesign, 2026-11-28).
+    sharing: { required: ["settings", "sharingStatus", "sharingImports", "sharingExports", "sharingInvitations"], secondary: ["developerReadiness"] },
     integrations: { required: ["settings", "trakt"], secondary: ["developerReadiness"] },
     remotes: { required: ["settings"], secondary: ["developerReadiness"] },
     developer: { required: ["settings"], secondary: ["developerReadiness"] },
