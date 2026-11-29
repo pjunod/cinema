@@ -1,0 +1,28 @@
+name: M5 signer checkout diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checkout:
+    name: Verify Forgejo checkout on the M5 signer
+    runs-on: [self-hosted, macOS, ARM64, mobile-release]
+    timeout-minutes: 8
+    steps:
+      - name: Verify runner assignment
+        env:
+          ASSIGNED_RUNNER: ${{ runner.name }}
+        run: |
+          printf 'Runner %s\n' "$ASSIGNED_RUNNER"
+          test "$ASSIGNED_RUNNER" = gha-macb-mobile-signing-01
+      - name: Check out the original beta revision
+        uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: fecdc20c30aeb0a3dca4f9c1a5ac611045c74a1c
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the checked-out commit
+        run: test "$(git rev-parse HEAD)" = fecdc20c30aeb0a3dca4f9c1a5ac611045c74a1c
