@@ -149,7 +149,8 @@ private final class CaptionFixtureProtocol: URLProtocol {
             ?? (request.httpMethod == "DELETE" ? 204 : 200)
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: body)
+        let payload = status == 409 ? Data(#"{"code":"source_changed"}"#.utf8) : body
+        client?.urlProtocol(self, didLoad: payload)
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() { cancelled = true }
@@ -427,19 +428,19 @@ final class ProgressiveCaptionTests: XCTestCase {
         fixture.offeredRoute = "text"
         fixture.completeOperation = true
         await configure()
+        owner.waitForAIPoll = { try await Task.sleep(for: .milliseconds(10)) }
         var attempts = 0
         XCTAssertTrue(owner.requestAI { id, index in
             XCTAssertEqual(id, self.fixture.asset)
             XCTAssertNil(index)
             attempts += 1
-            return attempts == 2
+            return false
         })
-        try await eventually { attempts == 1 }
+        try await eventually { self.fixture.captured.filter { $0.url?.path.hasSuffix("/cues") == true }.count >= 6 }
+        XCTAssertEqual(attempts, 1)
         XCTAssertTrue(owner.selected)
         XCTAssertEqual(owner.window?.cues.first?.text, "A literal <caption> & source clock")
-        try await eventually { !self.owner.selected }
-        XCTAssertEqual(attempts, 2)
-        XCTAssertTrue(fixture.captured.contains { $0.url?.path.hasSuffix("/cues") == true })
+        XCTAssertFalse(fixture.captured.contains { $0.httpMethod == "DELETE" })
     }
 
     func testStoredHandoffRefusesDifferentEnglishRendition() {
@@ -727,6 +728,156 @@ final class ProgressiveCaptionTests: XCTestCase {
 
     func testSupportedNativeSubtitleReplacesGeneratedCaptionsInPlace() async throws {
         try await switchFromGeneratedCaptions(to: 2)
+    }
+
+    private enum SavedTrackOutcome { case missingOption, seekDuringSelection, seekDuringCreate, rejectedCreate }
+
+    private func exerciseSavedTrackHandoff(_ outcome: SavedTrackOutcome) async throws {
+        fixture.completeOperation = true
+        let decoder = JSONDecoder()
+        let initial = try decoder.decode(Decision.self, from: Data("""
+        {"fileId":7,"method":"remux","playUrl":"/fixture","source":{"height":1080,"durationMs":120000},
+         "audio":[{"index":2,"codec":"aac","default":true}],"subtitles":[],"ladder":[]}
+        """.utf8))
+        let saved = SubtitleTrack(index: 3, codec: "webvtt", language: "en", title: "English",
+            default: false, forced: false, text: true, native: true, downloadedSubtitleId: fixture.asset)
+        var refreshed = initial
+        refreshed.subtitles = [saved]
+        let caps = Caps.snapshot().document, player = CaptionHandoffPlayer()
+        player.allowsExternalPlayback = true
+        var decisions = 0, starts = 0, exactPreparations = 0, nativeCommits = 0
+        var allowSaved = false
+        weak var previousItem: AVPlayerItem?
+        var held: CheckedContinuation<Void, Never>?
+        let seekItem: @MainActor (AVPlayer, Int) async -> Bool = { player, ms in
+            (player.currentItem as? CaptionHandoffItem)?.time = CMTime(value: Int64(ms), timescale: 1000)
+            return true
+        }
+        let controller = PlayerController(player: player,
+            makePlayerItem: { _ in CaptionHandoffItem(asset: AVMutableComposition()) },
+            requestPlaybackDecision: { _, _, _, _ in
+                decisions += 1
+                return (decisions == 1 ? initial : refreshed, caps)
+            },
+            mediaSelectionPreparation: .init(native: { index, _, _ in
+                .init(hasSubtitleOptions: false, apply: { XCTAssertNil(index); return true })
+            }, audio: { _, _ in nil }, exactNative: { index, tracks, item in
+                XCTAssertFalse(item === previousItem, "The old master can advertise the same option name for another stored ID")
+                XCTAssertEqual(tracks.first { $0.index == index }?.downloadedSubtitleId, saved.downloadedSubtitleId)
+                exactPreparations += 1
+                if outcome == .seekDuringSelection, exactPreparations == 1 {
+                    await withCheckedContinuation { held = $0 }
+                }
+                return .init(hasSubtitleOptions: allowSaved, apply: {
+                    if allowSaved { nativeCommits += 1 }
+                    return allowSaved
+                })
+            }),
+            itemPreparation: .init(ready: { _, _ in }, seek: seekItem), nativeSeek: seekItem,
+            releaseHlsSession: { _, _ in }, prepareGrowingPlaylist: { _ in },
+            requestHlsSession: { _, _, body in
+                starts += 1
+                XCTAssertNil(body.subtitle)
+                XCTAssertNil(body.subtitleBurn)
+                if starts == 2, outcome == .seekDuringCreate {
+                    await withCheckedContinuation { held = $0 }
+                }
+                if starts == 2, outcome == .rejectedCreate { throw URLError(.cannotCreateFile) }
+                return try decoder.decode(HlsStart.self, from: Data("""
+                {"sessionId":"s\(starts)","playlistUrl":"/hls/s\(starts)/index.m3u8",
+                 "mediaOriginMs":0,"durationMs":120000,"vod":true}
+                """.utf8))
+            }, requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) })
+        let captions = controller.progressiveCaptions
+        captions.waitForAIPoll = { try await Task.sleep(for: .milliseconds(10)) }
+        captionOwners.append(captions)
+        defer {
+            held?.resume()
+            (player.currentItem as? CaptionHandoffItem)?.time = .zero
+            controller.stop()
+        }
+        let injected = try XCTUnwrap(transport)
+        let model = AppModel(startServices: false, makeAPI: { _ in
+            PlurxAPI(origin: "https://captions.test", testTransport: injected)
+        })
+        controller.start(model: model, itemId: 7, fileId: 7, startMs: 0, durationMs: 120000, title: "Saved track",
+            selection: PrePlaySelection(audioIndex: 2, subtitleIndex: PrePlaySelection.subtitleOff))
+        try await eventually { player.currentItem != nil && !controller.isChangingStream && captions.aiOptions != nil }
+        let incumbent = try XCTUnwrap(player.currentItem)
+        previousItem = incumbent
+        controller.selectAISubtitles()
+        if outcome == .seekDuringSelection || outcome == .seekDuringCreate {
+            try await eventually { held != nil }
+            controller.seek(toMs: 65_000)
+            allowSaved = true
+            held?.resume()
+            held = nil
+            try await eventually { abs(player.currentTime().seconds - 65) < 0.1 }
+        }
+        try await eventually { starts >= 2 && captions.status == "Select the saved subtitle track to try again." }
+        let reads = fixture.captured.filter { $0.url?.path.hasSuffix("/cues") == true }.count
+        try await eventually { self.fixture.captured.filter { $0.url?.path.hasSuffix("/cues") == true }.count >= reads + 6 }
+        XCTAssertEqual(starts, 2)
+        XCTAssertEqual(decisions, 2)
+        XCTAssertEqual(nativeCommits, 0)
+        XCTAssertNil(controller.selectedSubtitle)
+        XCTAssertTrue(captions.selected)
+        XCTAssertFalse(player.allowsExternalPlayback)
+        XCTAssertEqual(captions.window?.cues.first?.text, "A literal <caption> & source clock")
+        XCTAssertFalse(fixture.captured.contains { $0.httpMethod == "DELETE" })
+
+        if outcome == .rejectedCreate {
+            XCTAssertTrue(player.currentItem === incumbent)
+            XCTAssertFalse(controller.isPlaybackBlocked)
+            CaptionFixtureProtocol.statusOverrides = ["/cues":404]
+        } else {
+            previousItem = player.currentItem
+            allowSaved = true
+            controller.selectSubtitle(saved.index)
+        }
+        try await eventually { !captions.selected && self.fixture.captured.contains { $0.httpMethod == "DELETE" } }
+        XCTAssertNil(captions.window)
+        XCTAssertTrue(player.allowsExternalPlayback)
+        XCTAssertEqual(starts, outcome == .rejectedCreate ? 2 : 3)
+        XCTAssertEqual(nativeCommits, outcome == .rejectedCreate ? 0 : 1)
+        XCTAssertEqual(controller.selectedSubtitle, outcome == .rejectedCreate ? nil : saved.index)
+        XCTAssertEqual(fixture.captured.filter { $0.httpMethod == "DELETE" }.count, 1)
+    }
+
+    func testCompletedCaptionReopensOnceAndManualSavedSelectionKeepsLiveCuesUntilCommit() async throws {
+        try await exerciseSavedTrackHandoff(.missingOption)
+    }
+
+    func testViewerSeekFencesSavedNativeSelectionAfterMasterRefresh() async throws {
+        try await exerciseSavedTrackHandoff(.seekDuringSelection)
+    }
+
+    func testSeekDuringSavedMasterCreateRetainsDestinationAndLiveSubtitleOwner() async throws {
+        try await exerciseSavedTrackHandoff(.seekDuringCreate)
+    }
+
+    func testRejectedSavedMasterKeepsIncumbentAndTerminalViewerRestoresAirPlay() async throws {
+        try await exerciseSavedTrackHandoff(.rejectedCreate)
+    }
+
+    func testSourceChangedHeartbeatRetiresViewerAndReleasesOnce() async throws {
+        await configure()
+        CaptionFixtureProtocol.statusOverrides = ["/viewer":409]
+        XCTAssertTrue(owner.requestAI { _, _ in XCTFail("A revoked viewer cannot adopt a saved track"); return false })
+        try await eventually { !self.owner.selected && self.fixture.captured.contains { $0.httpMethod == "DELETE" } }
+        XCTAssertNil(owner.window)
+        XCTAssertFalse(fixture.captured.contains { $0.url?.path.hasSuffix("/cues") == true })
+        XCTAssertEqual(fixture.captured.filter { $0.httpMethod == "DELETE" }.count, 1)
+    }
+
+    func testTransientHeartbeatFailureStillReadsPublishedCues() async throws {
+        await configure()
+        CaptionFixtureProtocol.statusOverrides = ["/viewer":503]
+        XCTAssertTrue(owner.requestAI { _, _ in false })
+        try await eventually { self.owner.window?.cues.count == 1 }
+        XCTAssertTrue(owner.selected)
+        XCTAssertTrue(fixture.captured.contains { $0.httpMethod == "PUT" })
+        XCTAssertFalse(fixture.captured.contains { $0.httpMethod == "DELETE" })
     }
 
     func testViewerAccessLossClearsPresentation() async throws {

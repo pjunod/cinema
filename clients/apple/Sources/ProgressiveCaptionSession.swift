@@ -42,6 +42,8 @@ final class ProgressiveCaptionSession: ObservableObject {
     @Published private(set) var options: CaptionOptions?
     @Published private(set) var aiOptions: AISubtitleOptions?
     private var aiOperation: AISubtitleOperation?
+    private var offeredStoredAI = false
+    var waitForAIPoll: () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
     var aiRoute: String? { aiOperation?.route }
     private(set) var aiPlaybackId: String?
     @Published private(set) var status = "Choose a spoken language and caption action."
@@ -144,7 +146,8 @@ final class ProgressiveCaptionSession: ObservableObject {
         }
     }
 
-    func requestAI(route: String = "auto", language: String? = nil, complete: @escaping (String?, Int?) async -> Bool) -> Bool {
+    func requestAI(route: String = "auto", language: String? = nil, canOfferStored: @escaping () -> Bool = { true },
+                   complete: @escaping (String?, Int?) async -> Bool) -> Bool {
         guard let api, let sample = now?(), aiOptions?.allowed == true,
               aiOptions?.existingIndex == nil else { return false }
         deselect()
@@ -176,11 +179,12 @@ final class ProgressiveCaptionSession: ObservableObject {
                     self.loop = self.networkTasks.run { [weak self] in
                         var match = reply.value
                         while let self, self.current(captured), self.aiPlaybackId == playback {
-                            if await complete(match.trackId, match.trackIndex) {
-                                if self.current(captured), self.aiPlaybackId == playback { self.deselect() }
+                            if (match.trackId != nil || match.trackIndex != nil), canOfferStored() {
+                                self.offerStoredAI(id: match.trackId, index: match.trackIndex,
+                                                   captured: captured, playback: playback, complete: complete)
                                 return
                             }
-                            try? await Task.sleep(for: .seconds(2))
+                            try? await self.waitForAIPoll()
                             guard self.current(captured), self.aiPlaybackId == playback else { return }
                             do {
                                 let update: CaptionHTTPReply<AISubtitleOperation> = try await api.caption(
@@ -192,7 +196,7 @@ final class ProgressiveCaptionSession: ObservableObject {
                                     return
                                 }
                             } catch let error as CaptionServiceError {
-                                if [401, 403, 404].contains(error.status),
+                                if Self.endsAIViewer(error),
                                    self.current(captured), self.aiPlaybackId == playback {
                                     self.deselect()
                                     return
@@ -203,13 +207,32 @@ final class ProgressiveCaptionSession: ObservableObject {
                     return
                 }
                 self.loop = self.networkTasks.run { [weak self] in
-                    await self?.pollAI(api: api, captured: captured, playback: playback, complete: complete)
+                    await self?.pollAI(api: api, captured: captured, playback: playback, canOfferStored: canOfferStored, complete: complete)
                 }
             } catch {
                 if self.aiPlaybackId == playback { self.fail(error, captured); self.deselect() }
             }
         }
         return true
+    }
+
+    // One automatic attempt belongs to the viewer, including across seeks and
+    // reattachments. The cue reader keeps advancing while a master is loading.
+    private func offerStoredAI(id: String?, index: Int?, captured: Int, playback: String,
+                               complete: @escaping (String?, Int?) async -> Bool) {
+        guard !offeredStoredAI else { return }
+        offeredStoredAI = true
+        networkTasks.run { [weak self] in
+            guard let self, self.current(captured), self.aiPlaybackId == playback else { return }
+            let attached = await complete(id, index)
+            guard self.current(captured), self.aiPlaybackId == playback else { return }
+            if attached { self.deselect() }
+            else { self.status = "Select the saved subtitle track to try again." }
+        }
+    }
+
+    private static func endsAIViewer(_ error: CaptionServiceError) -> Bool {
+        [401, 403, 404].contains(error.status) || (error.status == 409 && error.code == "source_changed")
     }
 
     private func releaseAI(api: PlurxAPI, id: String, playback: String) {
@@ -219,7 +242,8 @@ final class ProgressiveCaptionSession: ObservableObject {
         }
     }
 
-    private func pollAI(api: PlurxAPI, captured: Int, playback: String, complete: @escaping (String?, Int?) async -> Bool) async {
+    private func pollAI(api: PlurxAPI, captured: Int, playback: String, canOfferStored: () -> Bool,
+                        complete: @escaping (String?, Int?) async -> Bool) async {
         guard let operation = aiOperation else { return }
         let path = "ai-subtitles/operations/\(operation.id)"
         while current(captured), selected, aiPlaybackId == playback, let sample = now?() {
@@ -228,11 +252,20 @@ final class ProgressiveCaptionSession: ObservableObject {
             let began = ProcessInfo.processInfo.systemUptime
             do {
                 if aiOperation?.active == true, began - lastHeartbeat >= 10 {
-                    let reply: CaptionHTTPReply<AISubtitleOperation> = try await api.caption(path + "/viewer", method: "PUT",
-                        body: ["playback_id": .string(playback), "position_ms": .integer(position),
-                               "playback_rate": .number(max(0.25, min(4, sample.rate)))])
-                    guard current(captured), aiPlaybackId == playback else { return }
-                    if traversal == windowGeneration { aiOperation = reply.value; lastHeartbeat = began }
+                    do {
+                        let reply: CaptionHTTPReply<AISubtitleOperation> = try await api.caption(path + "/viewer", method: "PUT",
+                            body: ["playback_id": .string(playback), "position_ms": .integer(position),
+                                   "playback_rate": .number(max(0.25, min(4, sample.rate)))])
+                        guard current(captured), aiPlaybackId == playback else { return }
+                        if traversal == windowGeneration { aiOperation = reply.value; lastHeartbeat = began }
+                    } catch {
+                        guard current(captured), aiPlaybackId == playback else { return }
+                        if let error = error as? CaptionServiceError, Self.endsAIViewer(error) {
+                            deselect()
+                            return
+                        }
+                        // Already published cues remain readable while demand reconnects.
+                    }
                 }
                 let reply: CaptionHTTPReply<AISubtitleWindow> = try await api.caption(path + "/cues", query: [
                     URLQueryItem(name: "from_ms", value: String(max(0, position - 10_000))),
@@ -254,20 +287,19 @@ final class ProgressiveCaptionSession: ObservableObject {
                     }
                     ranges = result.readyFromMs.map { [CaptionRange(startMs: $0, endMs: result.readyToMs)] } ?? []
                     publishWindow()
-                    if result.state == "complete", let track = result.trackId, await complete(track, nil) {
-                        if current(captured), aiPlaybackId == playback { deselect() }
-                        return
+                    if result.state == "complete", let track = result.trackId, canOfferStored() {
+                        offerStoredAI(id: track, index: nil, captured: captured, playback: playback, complete: complete)
                     }
                 }
             } catch {
                 guard current(captured), aiPlaybackId == playback else { return }
-                if let error = error as? CaptionServiceError, error.status == 401 || error.status == 403 {
+                if let error = error as? CaptionServiceError, Self.endsAIViewer(error) {
                     deselect()
                     return
                 }
                 status = "Reconnecting to AI subtitles…"
             }
-            try? await Task.sleep(for: .seconds(2))
+            try? await waitForAIPoll()
         }
     }
 
@@ -421,7 +453,7 @@ final class ProgressiveCaptionSession: ObservableObject {
         if let api, let id = aiOperation?.id, let playback = aiPlaybackId, aiOperation?.route != "download" {
             releaseAI(api: api, id: id, playback: playback)
         }
-        aiOperation = nil; aiPlaybackId = nil; lastHeartbeat = 0
+        aiOperation = nil; aiPlaybackId = nil; offeredStoredAI = false; lastHeartbeat = 0
         networkTasks.cancelWork()
         discontinueTraversal()
         selected = false; window = nil; seekDemandPosition = nil

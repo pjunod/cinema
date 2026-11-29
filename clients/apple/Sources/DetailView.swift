@@ -800,6 +800,7 @@ struct DetailView: View {
     /// choice made for one file is never spent on another's stream indices.
     @State private var pendingTrackSelection = PrePlaySelection.none
     @State private var pendingTrackSelectionFileId: Int?
+    @State private var trackChoiceRevision = 0
     @State private var selectedMediaFileID: Int?
     @State private var remoteChoiceTitle: String?
     @State private var remoteChoices: [RemoteChoice] = []
@@ -1059,6 +1060,7 @@ struct DetailView: View {
         Binding(
             get: { trackSelection(for: file) },
             set: { chosen in
+                trackChoiceRevision &+= 1
                 pendingTrackSelection = chosen
                 pendingTrackSelectionFileId = file.id
             }
@@ -1229,22 +1231,21 @@ struct DetailView: View {
                     let language = Locale.current.localizedString(forLanguageCode: code) ?? code
                     NavigationLink((file.subtitleStreams ?? []).contains(where: { $0.ai == true })
                                    ? "Manage AI subtitles" : "Add \(language) subtitles") {
-                        AISubtitleItemView(file: file, audioIndex: trackSelection(for: file).audioIndex) { trackId, index in
+                        AISubtitleItemView(file: file, audioIndex: trackSelection(for: file).audioIndex) { change in
+                            let prior = detail?.files?.first { $0.id == file.id } ?? file
+                            let before = prior.subtitleStreams ?? []
+                            let binding = trackSelectionBinding(for: prior)
+                            let chosen = binding.wrappedValue.subtitleIndex
+                            let provisional = change.selectedIndex(chosen, before: before, after: nil)
+                            if provisional != chosen { binding.wrappedValue.subtitleIndex = provisional }
+                            let revision = trackChoiceRevision
                             guard let refreshed = try? await model.itemDetail(itemId),
                                   let current = refreshed.files?.first(where: { $0.id == file.id }) else { return }
                             detail = refreshed
-                            let binding = trackSelectionBinding(for: file)
-                            var selection = binding.wrappedValue
-                            if index != nil {
-                                selection.subtitleIndex = current.subtitleStreams?.first { track in
-                                    trackId.map { stable in track.trackId == stable } ?? (track.index == index)
-                                }?.index ?? selection.subtitleIndex
-                            } else if let chosen = selection.subtitleIndex,
-                                      let old = file.subtitleStreams?.first(where: { $0.index == chosen })?.trackId {
-                                selection.subtitleIndex = current.subtitleStreams?.first(where: { $0.trackId == old })?.index
-                                    ?? PrePlaySelection.subtitleOff
-                            }
-                            binding.wrappedValue = selection
+                            guard revision == trackChoiceRevision else { return }
+                            binding.wrappedValue.subtitleIndex = change.selectedIndex(
+                                chosen, before: before, after: current.subtitleStreams ?? []
+                            )
                         }
                     }
                 }

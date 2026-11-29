@@ -189,11 +189,38 @@ struct AISubtitleSettingsView: View {
     }
 }
 
+enum ItemSubtitleChange {
+    case use(trackId: String?, index: Int?)
+    case removed(trackId: String, index: Int)
+
+    func selectedIndex(_ chosen: Int?, before: [SubtitleStream], after: [SubtitleStream]?) -> Int? {
+        switch self {
+        case let .use(trackId, index):
+            guard let after else { return chosen }
+            if let trackId { return after.first { $0.trackId == trackId }?.index ?? PrePlaySelection.subtitleOff }
+            return index.flatMap { pick in after.first { $0.index == pick }?.index } ?? chosen
+        case let .removed(removedId, removedIndex):
+            guard let chosen, chosen != PrePlaySelection.subtitleOff else { return chosen }
+            guard let old = before.first(where: { $0.index == chosen }), old.trackId != removedId else {
+                return PrePlaySelection.subtitleOff
+            }
+            if let id = old.trackId, let after {
+                return after.first { $0.trackId == id }?.index ?? PrePlaySelection.subtitleOff
+            }
+            // Older servers omitted the identity of provider subtitles. Once a
+            // deletion reaches an unidentified slot, its old ordinal is ambiguous.
+            let removed = before.first { $0.trackId == removedId }?.index ?? removedIndex
+            guard chosen < removed, after?.contains(old) != false else { return PrePlaySelection.subtitleOff }
+            return chosen
+        }
+    }
+}
+
 struct AISubtitleItemView: View {
     @EnvironmentObject private var model: AppModel
     let file: MediaFile
     let audioIndex: Int?
-    let changed: (_ trackId: String?, _ index: Int?) async -> Void
+    let changed: (ItemSubtitleChange) async -> Void
     @State private var options: AISubtitleOptions?
     @State private var operation: AISubtitleOperation?
     @State private var status = ""
@@ -266,7 +293,7 @@ struct AISubtitleItemView: View {
             operation = reply.value
             if reply.value.state == "complete" {
                 status = "English AI subtitles are ready."
-                await changed(reply.value.trackId, reply.value.trackIndex)
+                await changed(.use(trackId: reply.value.trackId, index: reply.value.trackIndex))
             } else if !reply.value.active {
                 status = "AI subtitles could not finish."
             }
@@ -295,7 +322,7 @@ struct AISubtitleItemView: View {
         do {
             let reply: CaptionHTTPReply<AISubtitleOperation> = try await api.caption(path, method: "POST", body: body)
             operation = reply.value
-            if reply.value.state == "complete" { await changed(reply.value.trackId, reply.value.trackIndex) }
+            if reply.value.state == "complete" { await changed(.use(trackId: reply.value.trackId, index: reply.value.trackIndex)) }
         } catch { status = error.localizedDescription }
     }
 
@@ -317,7 +344,7 @@ struct AISubtitleItemView: View {
             let reply: CaptionHTTPReply<Download> = try await api.caption("files/\(file.id)/subtitles/download", method: "POST",
                 body: ["provider_file_id": .integer(match.id), "language": .string(match.language)])
             status = "Subtitle downloaded."
-            await changed(nil, reply.value.subtitleIndex)
+            await changed(.use(trackId: nil, index: reply.value.subtitleIndex))
         } catch { status = error.localizedDescription }
     }
 
@@ -344,7 +371,7 @@ struct AISubtitleItemView: View {
             _ = try await api.captionBytes("files/\(file.id)/subtitles/\(track.index)", method: "DELETE",
                 query: [URLQueryItem(name: "track_id", value: id)])
             status = "AI subtitle deleted."
-            await changed(id, nil)
+            await changed(.removed(trackId: id, index: track.index))
         } catch { status = error.localizedDescription }
     }
 }
