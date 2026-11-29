@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 
+mod census_order;
+
 /// The Source actor emits this worker result only for a validated pending
 /// title qualification. Its public reply has a closed retry contract.
 #[tokio::test]
