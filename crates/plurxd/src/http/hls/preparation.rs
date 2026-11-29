@@ -2432,7 +2432,7 @@ pub(super) async fn process_preparation_candidate(
         successor_owner
     };
     if let Some(successor_owner) = successor_owner {
-        if let Err(reason) = crate::dv_refit_serving::pin_for_session(
+        if let Err(reason) = match crate::dv_refit_serving::pin_for_session(
             state.store.as_ref(),
             source,
             &mut candidate,
@@ -2440,6 +2440,14 @@ pub(super) async fn process_preparation_candidate(
         )
         .await
         {
+            Ok(()) => crate::hdr10plus_copy_serving::pin_for_session(
+                state.store.as_ref(),
+                source,
+                &mut candidate,
+            )
+            .await,
+            failed => failed,
+        } {
             tracing::warn!(target: "plurxd::http::hls", %reason, "prepared successor could not resolve its F+ fit");
             PreparationStageOutcome::refused(
                 &session_id,
@@ -2962,6 +2970,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             } => candidate.dv_refit_digest.clone(),
             _ => None,
         },
+        hdr10plus_generated_digest: candidate.hdr10plus_generated_digest.clone(),
         continuous_media: None,
         candidate_context: candidate.candidate_context.clone(),
         request_id: Some(staged_incarnation_id.clone()),

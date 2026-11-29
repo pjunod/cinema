@@ -745,6 +745,11 @@ pub struct SessionRequest {
     /// old durable recipe bytes. A newer fit does not mutate this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) dv_refit_digest: Option<String>,
+    /// The generated-HDR10+ scan a stripping copy for a display with no
+    /// known peak pinned at its start (`hdr10plus_copy_serving`). Absent
+    /// keeps today's copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hdr10plus_generated_digest: Option<String>,
     /// Trusted service policy, retained by durable and worker envelopes. Native
     /// HTTP create never takes this from the client. A VOD-only request may
     /// not allocate the rolling recovery engine, even when globally enabled.

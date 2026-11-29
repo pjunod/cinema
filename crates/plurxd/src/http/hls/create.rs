@@ -752,6 +752,7 @@ impl CreateSession {
             // serializes it.
             retain_output: self.overrides.as_ref().and_then(|o| o.retain_output),
             dv_refit_digest: None,
+            hdr10plus_generated_digest: None,
             continuous_media: None,
             quality_catalog: None,
             candidate_context: None,
@@ -2846,6 +2847,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
         )
         .await
         .map_err(ApiError::Internal)?;
+        crate::hdr10plus_copy_serving::pin_for_session(state.store.as_ref(), file, &mut request)
+            .await
+            .map_err(ApiError::Internal)?;
     }
     if !passive_compatibility
         && matches!(
