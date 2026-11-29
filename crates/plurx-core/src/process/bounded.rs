@@ -190,6 +190,25 @@ pub async fn output_command(
     .await
 }
 
+/// `output_command` for a child that inherits no descriptor beyond the
+/// launcher's captured stdio, launched under that empty manifest so a
+/// declared (brokered or no-source) launch can be verified. The manifest is
+/// bound after the launcher's final environment rewrite. A command without a
+/// working directory runs in the daemon-owned one rather than inheriting the
+/// daemon's.
+pub async fn output_command_captured(
+    command: &mut Command,
+    wall_time: Duration,
+    max_output_bytes: usize,
+    work: super::ChildWork,
+) -> io::Result<Output> {
+    if command.as_std().get_current_dir().is_none() {
+        super::source_lifetime::configure_brokered_cwd(command.as_std_mut());
+    }
+    let manifest = super::source_lifetime::captured_stdio_manifest()?;
+    output_command_with_descriptors(command, wall_time, max_output_bytes, work, manifest).await
+}
+
 /// A bounded service child with a descriptor manifest bound at launch.
 pub async fn output_command_with_descriptors(
     command: &mut Command,
