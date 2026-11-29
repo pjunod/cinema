@@ -1331,7 +1331,6 @@ mod tests {
              DROP TABLE IF EXISTS candidate_link_priors;
              ALTER TABLE network_priors DROP COLUMN link_starved_at_ms;
              ALTER TABLE network_priors DROP COLUMN link_worst_rung_height;
-             ALTER TABLE offline_packages DROP COLUMN subtitle_cache_identity;
              ALTER TABLE offline_packages DROP COLUMN audio_recipe;
              DROP TRIGGER IF EXISTS live_tv_capture_revision_update;
              DROP TRIGGER IF EXISTS live_tv_capture_revision_delete;

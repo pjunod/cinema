@@ -185,7 +185,9 @@ fn pre_v18_offline_projection_supplies_legacy_vbr_snapshot() {
 
 #[test]
 fn pre_audio_recipe_offline_projection_preserves_legacy_audio_and_current_snapshot() {
-    use crate::store::sqlite::{MIGRATIONS, OFFLINE_AUDIO_RECIPE_SCHEMA};
+    use crate::store::sqlite::{
+        MIGRATIONS, OFFLINE_AUDIO_RECIPE_SCHEMA, OFFLINE_STORED_SUBTITLE_SCHEMA,
+    };
     let table = TABLES
         .iter()
         .find(|table| table.name == "offline_packages")
@@ -198,16 +200,19 @@ fn pre_audio_recipe_offline_projection_preserves_legacy_audio_and_current_snapsh
         MIGRATIONS[OFFLINE_AUDIO_RECIPE_SCHEMA as usize - 1],
         "ALTER TABLE offline_packages ADD COLUMN audio_recipe TEXT;"
     );
-    assert!(value_projection(table, 88, false).ends_with("expires_at, NULL"));
-    assert!(
-        value_projection(table, OFFLINE_AUDIO_RECIPE_SCHEMA - 1, false)
-            .ends_with("expires_at, NULL")
-    );
-    assert!(value_projection(table, OFFLINE_AUDIO_RECIPE_SCHEMA, false)
-        .ends_with("expires_at, audio_recipe"));
-    assert!(
-        value_projection(table, SQLITE_SCHEMA_VERSION, false).ends_with("expires_at, audio_recipe")
-    );
+    for version in [88, OFFLINE_AUDIO_RECIPE_SCHEMA - 1] {
+        assert!(value_projection(table, version, false).ends_with("expires_at, NULL, NULL"));
+    }
+    for version in [
+        OFFLINE_AUDIO_RECIPE_SCHEMA,
+        OFFLINE_STORED_SUBTITLE_SCHEMA - 1,
+    ] {
+        assert!(value_projection(table, version, false).ends_with("expires_at, audio_recipe, NULL"));
+    }
+    for version in [OFFLINE_STORED_SUBTITLE_SCHEMA, SQLITE_SCHEMA_VERSION] {
+        assert!(value_projection(table, version, false)
+            .ends_with("expires_at, audio_recipe, subtitle_cache_identity"));
+    }
 }
 
 #[test]

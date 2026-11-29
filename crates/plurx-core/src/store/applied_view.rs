@@ -532,6 +532,8 @@ impl TableFloors {
 /// trigger's `WHEN` requires of the firing statement (`None`: any write
 /// arms). A census over every trigger definition keeps this list true.
 pub(crate) const SETTINGS_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
+    // The compatibility state trigger mirrors legacy subtitle settings.
+    ("ai_subtitle_compat_state", None),
     // `subtitle_translation_settings_saved` (subtitle_translation.sql).
     ("subtitle_translation_commands", None),
     // `subtitle_managed_config_write` (subtitle_managed_schema.sql):

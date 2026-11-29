@@ -110,7 +110,8 @@ mod tests {
     #[test]
     fn dispatch_turn_ai_upgrade_accepts_the_lease_overlay_before_and_after() {
         let db = rusqlite::Connection::open_in_memory().expect("database");
-        SqliteStore::apply_migrations_for_test(&db, 141).expect("contracted leases");
+        SqliteStore::apply_migrations_for_test(&db, 144)
+            .expect("lease overlay before AI authority");
         let installed = || crate::store::background_job_turns::catalog(&db).expect("objects");
         assert_eq!(
             installed_generation(&installed()).expect("predecessor"),
