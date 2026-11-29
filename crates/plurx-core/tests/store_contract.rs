@@ -34838,6 +34838,27 @@ async fn media_contract_runs_through_dyn_store() {
             .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
             .await
             .expect("a verdict over an inconclusive record"));
+        // A record this build cannot read (a later build's verdict) answers
+        // nothing here, so it does not hold back an inconclusive record.
+        let unknown = r#"{"revision":1,"verdict":"later","size":2,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, unknown)
+            .await
+            .expect("an unknown verdict"));
+        let after_unknown = r#"{"revision":1,"verdict":"inconclusive","size":2,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                after_unknown
+            )
+            .await
+            .expect("inconclusive over an unknown verdict"));
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
+            .await
+            .expect("the verdict again"));
         assert!(!store
             .merge_file_probe_hevc_parameter_sets(empty_file, 2_000, 20, census)
             .await

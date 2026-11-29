@@ -2060,9 +2060,10 @@ impl MediaStore for SqliteStore {
                         AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.revision') IS json_extract(?1, '$.revision')
                         AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.size') IS json_extract(?1, '$.size')
                         AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.mtime') IS json_extract(?1, '$.mtime')
-                        AND (json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict') IS NOT 'inconclusive'
-                             OR COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.index_attempts'), 0)
-                                >= COALESCE(json_extract(?1, '$.index_attempts'), 0)))",
+                        AND (json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict') IN ('constant', 'varying')
+                             OR (json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict') = 'inconclusive'
+                                 AND COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.index_attempts'), 0)
+                                    >= COALESCE(json_extract(?1, '$.index_attempts'), 0))))",
                 params![census, file_id, size, mtime],
             )? == 1)
         })

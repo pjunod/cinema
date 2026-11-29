@@ -70,30 +70,41 @@ inconclusive run recorded nothing and an in-memory map suppressed the next
 attempt for 600 s per node and per path, so every start after that window
 paid the census again and a node restart forgot it. A run is inconclusive
 only when a sample failed or the budget ran out: a complete run always
-concludes, because every sample point is either observed or a failure. The
-causes are of two kinds. A property of the revision (ffmpeg cannot copy that
-keyframe, its output exceeds the 64 MiB sample ceiling, the fragment it
-writes cannot be compared) fails the same way on every attempt. A fault of
-the moment (a stalled or dropped mount, a host loaded past the per-sample
-bound, a failed held read) may not. Neither is a reason for a copy start to
-measure again: the start waits on the census at most once per revision. So
-any run that finished is recorded, and `needs_census` (copy starts:
-playback, HLS create, Source) is false for an inconclusive record, while
-`needs_conclusive_census` (index discovery, the local index pass, the
-cluster analysis claim) is true for it until `INDEX_ATTEMPTS` (5) index runs
-have ended inconclusive. Each such run happens on an index turn and counts
-itself in the record (`index_attempts`), so the bound holds across nodes and
-across the local and cluster paths, and no clock decides when the next one
-comes; past it, index work takes the historical recipe its copies use. A
-conclusive index run replaces the record for every copy path, and the store
-never lets an inconclusive record replace a verdict, or a record with more
-index attempts, for the same revision (two nodes' runs are not serialised).
-A replaced file is a new revision and is measured afresh. Nothing is
-recorded for a run cancelled with its start or claim, one whose source
-changed under a held read, or a start whose source is not there as the
-scanned revision: an absent mount says nothing about the revision, and the
-copy it decides cannot read it either. Older builds read an `inconclusive`
-record as absent and measure, as they did before.
+concludes, because every sample point is either observed or a failure. Each
+failure is classed by what stopped it:
+
+- **The revision.** The sample ran to an exit and its bytes gave no
+  comparable keyframe: ffmpeg failed on them, its output was cut at the
+  64 MiB ceiling, or the fragment cannot be compared. The run is recorded as
+  `inconclusive` against the revision. `needs_census` (copy starts:
+  playback, HLS create, Source) is false for that record, so a start waits on
+  the census at most once per revision. `needs_conclusive_census` (index
+  discovery, the local index pass, the cluster analysis claim) stays true
+  until `INDEX_ATTEMPTS` (5) such index runs have ended inconclusive, in case
+  a failure was the moment's after all (a read error ffmpeg reports as an
+  exit). Each counts itself in the record (`index_attempts`), so the bound
+  holds across nodes and across the local and cluster paths; past it, index
+  work takes the historical recipe its copies use.
+- **The moment.** A sample never ran to an answer (it could not start,
+  overran its bound, or read through a failed held read), or a start's run
+  budget ran out. Nothing durable is written and no index attempt is
+  charged: an outage must not spend the bound. Index work measures the
+  revision again on its next turn. A start remembers the revision in its
+  process (`TRANSIENT_AT_START`, keyed on file, size and mtime, with no
+  expiry), so later starts there keep the stored decision instead of waiting
+  on the census again; the next process's first start measures it. That is
+  the path that measures again when index work is paused
+  (`vod_index_mins = 0`).
+
+A conclusive run replaces the record for every copy path. The store never
+lets an inconclusive record replace a verdict (`constant` or `varying`), or a
+record with at least as many index attempts, for the same revision (two
+nodes' runs are not serialised). A replaced file is a new revision and is
+measured afresh. Nothing is recorded for a run cancelled with its start or
+claim, one whose source changed under a held read, or a start whose source
+is not there as the scanned revision: an absent mount says nothing about the
+revision, and the copy it decides cannot read it either. Older builds read
+an `inconclusive` record as absent and measure, as they did before.
 
 `CENSUS_BUDGET` (6 s for the run) and `SAMPLE_WALL_TIME` (5 s per ffmpeg
 child) came with the census in `47dd3a4ed`, sized from the measured cost of
