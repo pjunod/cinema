@@ -552,6 +552,17 @@ impl Client {
         Ok(state.snapshot_transport.clone())
     }
 
+    /// How many idle Raft client connections this embedded node is keeping
+    /// for reuse (Plurx patch 28). Each holds one socket and its tasks until
+    /// it is leased again or its idle deadline passes, so a count of the
+    /// process's sockets is only free of the pool when this is zero.
+    pub fn local_idle_raft_connections(&self) -> Result<usize, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Connect("local idle Raft connections require a local node client".into())
+        })?;
+        Ok(state.idle_raft_connections.live())
+    }
+
     /// Read one node from this embedded node's current committed Raft membership.
     /// A 404 is expected during rolling upgrades and means unavailable.
     #[cfg(feature = "sqlite")]

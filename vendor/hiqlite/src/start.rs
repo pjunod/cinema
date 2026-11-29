@@ -228,6 +228,11 @@ where
             .collect::<BTreeSet<_>>(),
     );
 
+    // One pool for both Raft groups (its key carries the group), shared with
+    // `AppState` so the node can report what the pool still holds.
+    let idle_raft_connections =
+        Arc::new(crate::network::raft_client::IdleConnections::default());
+
     let _do_reset_metadata = init::check_execute_reset(&node_config.data_dir).await?;
     #[cfg(feature = "sqlite")]
     let raft_db = store::start_raft_db(
@@ -235,6 +240,7 @@ where
         raft_config.clone(),
         _do_reset_metadata,
         snapshot_transport.clone(),
+        Arc::clone(&idle_raft_connections),
         owned_startup,
         keepalive.clone(),
     )
@@ -248,6 +254,7 @@ where
         &node_config,
         raft_config.clone(),
         snapshot_transport.clone(),
+        Arc::clone(&idle_raft_connections),
         owned_startup,
         keepalive.clone(),
     )
@@ -292,6 +299,7 @@ where
         nodes: node_config.nodes.clone(),
         addr_api: api_addr.clone(),
         snapshot_transport,
+        idle_raft_connections,
         #[cfg(feature = "sqlite")]
         raft_db,
         #[cfg(feature = "cache")]

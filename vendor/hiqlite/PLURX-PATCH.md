@@ -481,7 +481,14 @@ made-up URL and prevents the fork from being declared fully tracked.
   `parking_beyond_the_per_target_cap_closes_the_extra_connection`,
   `parked_supervisor_closes_its_socket_at_the_idle_deadline`,
   `parked_connection_whose_socket_ends_exits_and_is_not_leased`.
-  Files: `src/network/raft_client.rs`, `src/store/mod.rs`.
+  Both groups' factories share one pool per node, held in `AppState`, and
+  `Client::local_idle_raft_connections` reports how many parked connections
+  still hold a socket (alive and inside their idle deadline). A count of the
+  process's sockets and tasks includes the pool until that is zero; the
+  transport-recovery check waits for it before sampling. The same tests pin
+  the count as parked, leased, expired and ended.
+  Files: `src/network/raft_client.rs`, `src/store/mod.rs`, `src/start.rs`,
+  `src/app_state.rs`, `src/client/mgmt.rs`.
 - `hiqlite::DbRaftMetrics` names `openraft::RaftMetrics<NodeId, Node>`, the
   type `Client::metrics_db` returns. Plurx's counted membership client
   (`plurx_core::store::CountedClient`) forwards that call by name, and this

@@ -343,6 +343,7 @@ fn pending_snapshot_status(snapshot_index: Option<u64>) -> RecoveryRuntimeStatus
             local_request_started_at: None,
             local_receipt_at: None,
         },
+        idle_raft_connections: 0,
     }
 }
 
@@ -1839,7 +1840,7 @@ fn an_expired_resource_wait_names_every_node_still_owning_work() {
         resource_counts(1, 10, 10, 10),
         resource_counts(3, 10, 10, 10),
     ];
-    let report = describe_resource_wait(&[1, 3], &current, None, 0);
+    let report = describe_resource_wait(&[1, 3], &[], &current, None, 0);
     assert!(
         report.contains("node(s) 1, 3 still owning transport work"),
         "{report}"
@@ -1858,6 +1859,27 @@ fn an_expired_resource_wait_names_every_node_still_owning_work() {
     );
 }
 
+/// A node whose recovery finished but whose Raft client pool still holds
+/// connections is not released: the sample would count the pool. Past the
+/// horizon that is a parked connection outliving its idle deadline, and the
+/// report has to say so rather than call the cluster idle.
+#[test]
+fn an_expired_resource_wait_names_nodes_still_holding_parked_connections() {
+    let current = vec![
+        resource_counts(1, 10, 10, 10),
+        resource_counts(2, 10, 10, 10),
+    ];
+    let report = describe_resource_wait(&[], &[(1, 7), (2, 1)], &current, None, 0);
+    assert!(
+        report.contains("idle Raft connections still parked past their release on node(s) 1 (7), 2 (1)"),
+        "{report}"
+    );
+    assert!(!report.contains("every node idle"), "{report}");
+    // Owning work outranks a parked pool: it is the recovery that never ended.
+    let report = describe_resource_wait(&[3], &[(1, 7)], &current, None, 0);
+    assert!(report.contains("node(s) 3 still owning transport work"), "{report}");
+}
+
 /// Whether a longer horizon would help is decided by what moved, so the
 /// report has to carry the deltas and has to say when there were none.
 #[test]
@@ -1870,7 +1892,7 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
         resource_counts(1, 10, 10, 10),
         resource_counts(2, 10, 10, 8),
     ];
-    let report = describe_resource_wait(&[], &current, Some(&previous), 1);
+    let report = describe_resource_wait(&[], &[], &current, Some(&previous), 1);
     assert!(report.contains("node 1 sockets 9 -> 10"), "{report}");
     assert!(
         report.contains("node 2 owned async tasks 10 -> 8"),
@@ -1878,7 +1900,7 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
     );
     assert!(!report.contains("node 1 threads"), "{report}");
 
-    let settled = describe_resource_wait(&[], &current, Some(&current), 1);
+    let settled = describe_resource_wait(&[], &[], &current, Some(&current), 1);
     assert!(
         settled.contains("the last two samples were identical"),
         "{settled}"
@@ -1890,7 +1912,7 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
 #[test]
 fn an_expired_resource_wait_that_is_only_unstable_says_exactly_that() {
     let current = vec![resource_counts(1, 10, 10, 10)];
-    let report = describe_resource_wait(&[], &current, None, 1);
+    let report = describe_resource_wait(&[], &[], &current, None, 1);
     assert!(report.contains("every node idle"), "{report}");
     assert!(
         report.contains(&format!(

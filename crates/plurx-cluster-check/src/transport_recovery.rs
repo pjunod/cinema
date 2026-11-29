@@ -521,6 +521,11 @@ pub struct RecoveryRuntimeStatus {
     pub last_install_observed_at_unix_ms: Option<u64>,
     pub last_install_elapsed_nanos: Option<u64>,
     pub transport: hiqlite::SnapshotTransportStatus,
+    /// Idle Raft client connections the node still keeps for reuse. Each is a
+    /// socket and its tasks held until it is leased again or its 30 s idle
+    /// deadline passes, so resources sampled while this is above zero
+    /// include the pool rather than only what the recovery left behind.
+    pub idle_raft_connections: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2640,17 +2645,25 @@ async fn wait_for_applied_index(
     }
 }
 
-/// Sample every node once it reports no transport work and its counts have
-/// held still for [`RESOURCE_STABLE_SAMPLES`] consecutive samples.
+/// Sample every node once the recovery's transports are released on all of
+/// them, and their counts have held still for [`RESOURCE_STABLE_SAMPLES`]
+/// consecutive samples.
 ///
-/// This is a *sample*, not a verdict. It deliberately does not wait for the
-/// counts to come under any ceiling: the per-peer transports a recovery used
-/// are still open when `operation_owns_work` clears and drain tens of seconds
-/// later, so a sample lands on one side or the other of that drain, and
-/// holding the horizon open for the low side turned every high-side cycle
-/// into a sixty-second expiry. The leak question is asked once per campaign,
-/// by [`resource_envelope_verdict`], where a drain cannot be mistaken
-/// for growth.
+/// Released means two facts hiqlite reports, on every node at once: no
+/// snapshot transport observation owns work, and no idle Raft client
+/// connection is parked for reuse. The second is what used to be sampled as
+/// noise. A dropped Raft client parks its socket for up to 30 s
+/// (`vendor/hiqlite` patch 28), so the counts taken when
+/// `operation_owns_work` cleared included however many connections the
+/// recovery's reads had parked: one per peer, or tens on the leader after a
+/// burst. A follower's inbound side of those connections closes when the
+/// leader's pool does, which is why the wait is for every node together.
+///
+/// This is still a *sample*, not a verdict: it does not wait for the counts
+/// to come under any ceiling. The leak question is asked once per campaign,
+/// by [`resource_envelope_verdict`]. A pool that never empties — a parked
+/// connection that outlives its idle deadline — runs the horizon out and
+/// fails the cycle, which is the leak it would be.
 async fn wait_for_stable_idle_resources(
     cluster: &mut ClusterProcesses,
     node_ids: &[u64],
@@ -2667,8 +2680,9 @@ async fn wait_for_stable_idle_resources(
             Ok(remaining) => remaining,
             Err(error) => return Err(annotate_resource_wait(error, waiting_on.as_deref())),
         };
-        let (busy_nodes, current) = tokio::time::timeout(remaining, async {
+        let (busy_nodes, pooled_nodes, current) = tokio::time::timeout(remaining, async {
             let mut busy_nodes = Vec::new();
+            let mut pooled_nodes = Vec::new();
             for &node_id in node_ids {
                 let status = request_status(cluster, node_id).await?;
                 if status
@@ -2678,10 +2692,13 @@ async fn wait_for_stable_idle_resources(
                     .any(|observation| observation.operation_owns_work)
                 {
                     busy_nodes.push(node_id);
+                } else if status.idle_raft_connections > 0 {
+                    pooled_nodes.push((node_id, status.idle_raft_connections));
                 }
             }
             Ok::<_, anyhow::Error>((
                 busy_nodes,
+                pooled_nodes,
                 request_resources_for_nodes(cluster, node_ids).await?,
             ))
         })
@@ -2692,7 +2709,12 @@ async fn wait_for_stable_idle_resources(
                 waiting_on.as_deref().unwrap_or("its first complete sample")
             )
         })??;
-        let idle = busy_nodes.is_empty();
+        let idle = busy_nodes.is_empty() && pooled_nodes.is_empty();
+        let unreleased_nodes = busy_nodes
+            .iter()
+            .copied()
+            .chain(pooled_nodes.iter().map(|&(node_id, _)| node_id))
+            .collect::<Vec<_>>();
         if idle && previous.as_ref() == Some(&current) {
             stable_samples = stable_samples.saturating_add(1);
         } else if idle {
@@ -2702,7 +2724,7 @@ async fn wait_for_stable_idle_resources(
         }
         diagnostics.record_resource_sample(
             cycle,
-            &busy_nodes,
+            &unreleased_nodes,
             &current,
             stable_samples,
             RESOURCE_STABLE_SAMPLES,
@@ -2712,6 +2734,7 @@ async fn wait_for_stable_idle_resources(
         }
         waiting_on = Some(describe_resource_wait(
             &busy_nodes,
+            &pooled_nodes,
             &current,
             previous.as_deref(),
             stable_samples,
@@ -2744,6 +2767,7 @@ fn annotate_resource_wait(error: anyhow::Error, waiting_on: Option<&str>) -> any
 
 fn describe_resource_wait(
     busy_nodes: &[u64],
+    pooled_nodes: &[(u64, u64)],
     current: &[(u64, ProcessResourceCount)],
     previous: Option<&[(u64, ProcessResourceCount)]>,
     stable_samples: usize,
@@ -2754,6 +2778,19 @@ fn describe_resource_wait(
             busy_nodes
                 .iter()
                 .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !pooled_nodes.is_empty() {
+        // Parked connections close at their 30 s idle deadline whether or not
+        // anything touches the pool again; one still parked when the horizon
+        // ends has outlived it.
+        return format!(
+            "idle Raft connections still parked past their release on node(s) {}",
+            pooled_nodes
+                .iter()
+                .map(|(node_id, parked)| format!("{node_id} ({parked})"))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -3882,6 +3919,7 @@ pub(super) async fn recovery_runtime_status(client: &Client) -> Result<RecoveryR
             .map(|last| last.observed_at_unix_ms),
         last_install_elapsed_nanos: snapshot_metrics.last_install.map(|last| last.elapsed_nanos),
         transport: client.local_snapshot_transport_status()?.snapshot(),
+        idle_raft_connections: u64::try_from(client.local_idle_raft_connections()?)?,
     })
 }
 

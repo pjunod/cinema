@@ -219,6 +219,24 @@ impl IdleConnections {
         drop(rejected);
     }
 
+    /// Connections parked here that still hold their socket: alive, not
+    /// reset or shut down, and inside their idle deadline. Each one is a
+    /// socket and its supervisor's tasks, held on purpose until it is leased
+    /// again or its `IDLE_CONNECTION_TTL` passes. A caller measuring the
+    /// process's sockets and tasks reads this to know whether a count still
+    /// includes the pool.
+    pub(crate) fn live(&self) -> usize {
+        self.by_target
+            .lock()
+            .map(|by_target| {
+                by_target
+                    .values()
+                    .map(|parked| parked.iter().filter(|idle| idle.is_live()).count())
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
     #[cfg(test)]
     fn parked(&self, key: &IdleKey) -> usize {
         self.by_target
@@ -3417,6 +3435,7 @@ mod tests {
         let shutdown = Arc::clone(&first.shutdown);
         drop(first);
         assert!(shutdown.is_parked());
+        assert_eq!(factory.idle_connections.live(), 1, "a parked socket is held");
         shutdown.park(time::Instant::now() + Duration::from_millis(100));
         tokio::time::timeout(Duration::from_secs(2), async {
             while reset.is_connected() {
@@ -3425,6 +3444,10 @@ mod tests {
         })
         .await
         .expect("expired parked socket must close without a pool access");
+        // The entry waits for the next pool access to be removed, but it no
+        // longer holds a socket, so the pool reports nothing held.
+        assert_eq!(factory.idle_connections.parked(&idle_key(&node)), 1);
+        assert_eq!(factory.idle_connections.live(), 0);
         assert!(
             tokio::time::timeout(Duration::from_millis(300), accepted_rx.recv_async())
                 .await
@@ -3454,6 +3477,7 @@ mod tests {
         let first_id = first.transport_connection_id;
         drop(first);
         assert_eq!(factory.idle_connections.parked(&idle_key(&node)), 1);
+        assert_eq!(factory.idle_connections.live(), 1);
 
         for _ in 0..3 {
             let leased = <NetworkStreaming as RaftNetworkFactory<TypeConfigSqlite>>::new_client(
@@ -3466,6 +3490,7 @@ mod tests {
             assert_eq!(leased.transport_connection_id, first_id);
             assert!(leased.task.is_some(), "lease must own the supervisor");
             assert_eq!(factory.idle_connections.parked(&idle_key(&node)), 0);
+            assert_eq!(factory.idle_connections.live(), 0, "a leased socket is not idle");
             drop(leased);
         }
         assert!(
@@ -3528,6 +3553,7 @@ mod tests {
         })
         .await
         .expect("server close must reach the parked supervisor");
+        assert_eq!(factory.idle_connections.live(), 0, "an ended socket is not held");
         assert!(
             tokio::time::timeout(Duration::from_millis(500), accepted_rx.recv_async())
                 .await

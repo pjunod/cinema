@@ -43,6 +43,7 @@ pub(crate) async fn start_raft_db(
     raft_config: Arc<RaftConfig>,
     do_reset_metadata: bool,
     snapshot_transport: crate::LocalSnapshotTransportStatus,
+    idle_connections: Arc<crate::network::raft_client::IdleConnections>,
     staged_startup: bool,
     keepalive: crate::startup_cleanup::Keepalive,
 ) -> Result<StateRaftDB, Error> {
@@ -144,7 +145,7 @@ pub(crate) async fn start_raft_db(
             node_config,
         ),
         snapshot_transport: snapshot_transport.clone(),
-        idle_connections: Default::default(),
+        idle_connections,
     };
 
     let shutdown_handle = log_store.shutdown_handle();
@@ -220,6 +221,7 @@ pub(crate) async fn start_raft_cache<C>(
     node_config: &NodeConfig,
     raft_config: Arc<RaftConfig>,
     snapshot_transport: crate::LocalSnapshotTransportStatus,
+    idle_connections: Arc<crate::network::raft_client::IdleConnections>,
     staged_startup: bool,
     keepalive: crate::startup_cleanup::Keepalive,
 ) -> Result<StateRaftCache, Error>
@@ -260,7 +262,7 @@ where
             node_config,
         ),
         snapshot_transport: snapshot_transport.clone(),
-        idle_connections: Default::default(),
+        idle_connections,
     };
 
     let tx_caches = state_machine_store.tx_caches.clone();
