@@ -208,7 +208,11 @@ async fn sharing_source_a_resumed_copy_measures_its_range_from_its_landing() {
     if resumed.tail.is_err() {
         wrong.push("a request for the last half second is not eligible");
     }
-    assert!(wrong.is_empty(), "{wrong:?}: {resumed:?}");
+    assert!(
+        wrong.is_empty(),
+        "{wrong:?}: {resumed:?}; the first served fragment decodes from {} ms",
+        resumed.first_decode_ms
+    );
 }
 
 /// A resume past the middle of the title: less media follows the landing
