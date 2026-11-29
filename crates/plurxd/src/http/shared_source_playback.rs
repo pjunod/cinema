@@ -228,19 +228,7 @@ impl SourceStartEntry {
                 ),
             };
             if let Err(error) = &result {
-                let stage = match &*entry.task.stage.lock().expect("Source start stage") {
-                    SourceStartTaskStage::Registered => "registered",
-                    SourceStartTaskStage::ReadingIntent { .. } => "reading_intent",
-                    SourceStartTaskStage::IntentReady { .. } => "intent_ready",
-                    SourceStartTaskStage::Claiming { .. } => "claiming",
-                    SourceStartTaskStage::Unclaimed { .. } => "claim_refused",
-                    SourceStartTaskStage::Acquired(_) => "preparing",
-                    SourceStartTaskStage::Assigning(_) => "assigning",
-                    SourceStartTaskStage::Assigned(_) => "ingress_admission",
-                    SourceStartTaskStage::Activating(_) => "activation_authority",
-                    SourceStartTaskStage::InvokingFactory(_) => "factory_invocation",
-                    SourceStartTaskStage::FactoryRefused(_) => "factory_refused",
-                };
+                let stage = entry.task.stage.lock().expect("Source start stage").name();
                 tracing::warn!(target: "plurx::sharing", stage, error_class = ?error, "Source initial Start failed");
             }
             if let Ok(owned) = &result {
@@ -330,6 +318,85 @@ pub(crate) const SOURCE_START_REFUSAL_CODES: &[&str] = &[
     "source_declaration_unsupported",
     "copy_recipe_disagrees",
     "sharing_start_unsupported",
+];
+/// The closed set of stages a typed Start refusal may name (AC-7): every
+/// `startup_stage` of the Source owners (`run_source_owner`,
+/// `run_source_growing_owner`) and every [`SourceStartTaskStage`] name. Wire
+/// code only looks a stage up here, so a new stage is added in one place; a
+/// unit test fails if an owner assigns a stage missing from this list.
+pub(crate) const SOURCE_START_STAGES: &[&str] = &[
+    "activation_authority",
+    "activation_members",
+    "activation_write",
+    "assigning",
+    "claim_refused",
+    "claiming",
+    "deadline",
+    "delivery_policy",
+    "factory_invocation",
+    "factory_refused",
+    "growing.activation_authority",
+    "growing.activation_write",
+    "growing.catalog_namespace",
+    "growing.census",
+    "growing.copy_admission",
+    "growing.copy_args",
+    "growing.copy_head_begin",
+    "growing.copy_head_caps",
+    "growing.copy_head_census",
+    "growing.copy_head_clock",
+    "growing.copy_kind",
+    "growing.copy_memory",
+    "growing.copy_mux",
+    "growing.deadline",
+    "growing.deadline_or_retirement",
+    "growing.delivery_refusal",
+    "growing.eligible_window",
+    "growing.existing_route",
+    "growing.head_dispatch",
+    "growing.head_input",
+    "growing.native_tracks",
+    "growing.normalization_contract",
+    "growing.object_version",
+    "growing.observation_root",
+    "growing.observation_source",
+    "growing.physical_fence",
+    "growing.playback_fence",
+    "growing.preparation_authority",
+    "growing.primary_dispatch",
+    "growing.primary_input",
+    "growing.primary_spawn",
+    "growing.probe_bound",
+    "growing.probe_evidence",
+    "growing.publication_authority",
+    "growing.publication_write",
+    "growing.published_physical_fence",
+    "growing.range_files",
+    "growing.rendition_owner",
+    "growing.retirement_requested",
+    "growing.source_height",
+    "growing.source_observer",
+    "growing.source_request",
+    "growing.start_budget",
+    "growing.start_response",
+    "ingress_admission",
+    "intent_ready",
+    "physical_readiness",
+    "preparation_custody",
+    "preparing",
+    "publication_authority",
+    "publication_write",
+    "reading_intent",
+    "recipe_preparation",
+    "registered",
+    "response_projection",
+    "route_absence",
+    "start_facts",
+    "startup_budget",
+    "vod_admission",
+    "vod_commit",
+    "vod_reservation",
+    "vod_settings",
 ];
 pub(crate) const SHARING_START_DOLBY_VISION_UNSUPPORTED: &str =
     "sharing_start_dolby_vision_unsupported";
@@ -472,6 +539,24 @@ impl SourceEndOwner {
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), changed)
                 .await
                 .map_err(|_| SourceStartFailure::Deadline)?;
+        }
+    }
+}
+impl SourceStartTaskStage {
+    /// This stage's name, one of [`SOURCE_START_STAGES`].
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::ReadingIntent { .. } => "reading_intent",
+            Self::IntentReady { .. } => "intent_ready",
+            Self::Claiming { .. } => "claiming",
+            Self::Unclaimed { .. } => "claim_refused",
+            Self::Acquired(_) => "preparing",
+            Self::Assigning(_) => "assigning",
+            Self::Assigned(_) => "ingress_admission",
+            Self::Activating(_) => "activation_authority",
+            Self::InvokingFactory(_) => "factory_invocation",
+            Self::FactoryRefused(_) => "factory_refused",
         }
     }
 }
@@ -1339,6 +1424,32 @@ impl From<crate::transcode::source_actor::SourceWorkerError> for SourceStartFail
     }
 }
 impl SourceStartFailure {
+    /// [`Self::response`], naming the failing `stage` for a receiver that
+    /// affirmed it reads one (AC-7). Only a typed refusal and only a stage of
+    /// [`SOURCE_START_STAGES`] gains the field; every other answer is as is.
+    fn response_at(self, stage: Option<&'static str>) -> ApiError {
+        let response = self.response();
+        let Some(stage) = stage.filter(|stage| SOURCE_START_STAGES.contains(stage)) else {
+            return response;
+        };
+        match response {
+            ApiError::Typed {
+                status,
+                code,
+                message,
+            } => {
+                let mut detail = serde_json::Map::new();
+                detail.insert("stage".to_owned(), serde_json::Value::from(stage));
+                ApiError::TypedDetail {
+                    status,
+                    code,
+                    message,
+                    detail,
+                }
+            }
+            other => other,
+        }
+    }
     fn response(self) -> ApiError {
         let (status, code) = match self {
             Self::Conflict => (StatusCode::CONFLICT, "sharing_start_conflict"),
@@ -2087,11 +2198,20 @@ async fn start(
     ingress::register_local(&state, &connection.0, &entry, &assignment, deadline)
         .await
         .map_err(refusal("ingress"))?;
+    // A receiver that affirmed it is told the stage its refusal failed at.
+    // This node serialises these refusals itself; a forwarded owner's reply
+    // never names one, because the forward wire carries no affirmation yet.
+    let stage_affirmed =
+        receiver_presentation::authenticated_receiver_start_refusal_stage(&headers);
     let owned = clock
         .answer(entry.wait(deadline))
         .await
         .map_err(refusal("prepare"))?
-        .map_err(SourceStartFailure::response)
+        .map_err(|failure| {
+            let stage =
+                stage_affirmed.then(|| entry.task.stage.lock().expect("Source start stage").name());
+            failure.response_at(stage)
+        })
         .map_err(refusal("prepare"))?;
     if owned.actor.is_direct() {
         return direct::published_reply(&state, &headers, &entry, &owned, &target, grant, deadline)
@@ -2107,7 +2227,8 @@ async fn start(
         .await.map_err(refusal("wait_ready"))?
         .map_err(|e| {
             tracing::warn!(target: "plurx::sharing", stage = "source_start.wait_ready", error_class = ?e, "Source start refused");
-            SourceStartFailure::from(e).response()
+            let stage = stage_affirmed.then(|| owned.actor.startup_failure_stage()).flatten();
+            SourceStartFailure::from(e).response_at(stage)
         }).map_err(refusal("wait_ready"))?;
     let (response, guard) = owned
         .actor
@@ -2118,7 +2239,8 @@ async fn start(
             if refusal.is_transient() {
                 live_refusal_retry()
             } else {
-                SourceStartFailure::from(refusal.error).response()
+                let stage = stage_affirmed.then(|| owned.actor.startup_failure_stage()).flatten();
+                SourceStartFailure::from(refusal.error).response_at(stage)
             }
         }).map_err(refusal("open_response"))?;
     let (_, current_grant) = current_reference(&state, &headers, &target)

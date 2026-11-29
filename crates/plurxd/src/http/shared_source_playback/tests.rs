@@ -6780,3 +6780,97 @@ fn a_copy_input_limit_reaches_the_receiver_as_its_own_code() {
         "{answer:?}"
     );
 }
+
+/// AC-7: every stage a Source owner or the Start task can fail at is in the
+/// closed set a refusal may name, so a new stage cannot reach the wire
+/// unlisted, and the receiver's decoder (which drops unlisted stages) agrees.
+#[test]
+fn every_start_stage_an_owner_assigns_is_in_the_closed_stage_set() {
+    let sources = [
+        include_str!("../../transcode/source_actor.rs"),
+        include_str!("../../transcode/source_actor/growing.rs"),
+    ];
+    let mut assigned = Vec::new();
+    for source in sources {
+        for marker in ["startup_stage = \"", "*stage = \""] {
+            for (at, _) in source.match_indices(marker) {
+                let rest = &source[at + marker.len()..];
+                assigned.push(&rest[..rest.find('"').expect("closed literal")]);
+            }
+        }
+    }
+    assert!(
+        assigned.len() > 40,
+        "found {} stage literals",
+        assigned.len()
+    );
+    let this = include_str!("../shared_source_playback.rs");
+    let names = &this[this
+        .find("    fn name(&self) -> &'static str {")
+        .expect("name()")..];
+    let names = &names[..names.find("\n    }\n").expect("end of name()")];
+    for (at, _) in names.match_indices("=> \"") {
+        let rest = &names[at + 4..];
+        assigned.push(&rest[..rest.find('"').expect("closed literal")]);
+    }
+    for stage in assigned {
+        assert!(
+            super::SOURCE_START_STAGES.contains(&stage),
+            "stage {stage:?} is assigned but missing from SOURCE_START_STAGES"
+        );
+    }
+}
+
+/// A refusal names its stage only when asked to, only as a typed refusal's
+/// extra field, and only for a stage of the closed set.
+#[test]
+fn a_refusal_names_its_stage_only_for_an_affirmed_listed_stage() {
+    let staged = SourceStartFailure::SourceDeclarationUnsupported("bit_depth")
+        .response_at(Some("growing.copy_head_caps"));
+    let ApiError::TypedDetail {
+        status,
+        code,
+        detail,
+        ..
+    } = staged
+    else {
+        panic!("a staged typed refusal");
+    };
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code, "source_declaration_unsupported");
+    assert_eq!(
+        detail.get("stage"),
+        Some(&Value::from("growing.copy_head_caps"))
+    );
+    assert!(matches!(
+        SourceStartFailure::Unresolved.response_at(None),
+        ApiError::Typed { .. }
+    ));
+    assert!(matches!(
+        SourceStartFailure::Unresolved.response_at(Some("not_a_stage")),
+        ApiError::Typed { .. }
+    ));
+
+    use super::receiver_presentation::{
+        authenticated_receiver_start_refusal_stage as affirmed, START_REFUSAL_RECEIVER_HEADER,
+        START_REFUSAL_RECEIVER_HEADER_VALUE,
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    assert!(!affirmed(&headers));
+    headers.insert(
+        START_REFUSAL_RECEIVER_HEADER,
+        START_REFUSAL_RECEIVER_HEADER_VALUE.parse().expect("header"),
+    );
+    assert!(affirmed(&headers));
+    headers.append(
+        START_REFUSAL_RECEIVER_HEADER,
+        START_REFUSAL_RECEIVER_HEADER_VALUE.parse().expect("header"),
+    );
+    assert!(!affirmed(&headers), "a duplicated affirmation is absent");
+    let mut wrong = axum::http::HeaderMap::new();
+    wrong.insert(
+        START_REFUSAL_RECEIVER_HEADER,
+        "stage-v2".parse().expect("header"),
+    );
+    assert!(!affirmed(&wrong));
+}

@@ -690,6 +690,10 @@ struct SourceViewerState {
     finished: bool,
     bodies: usize,
     planned_session: Option<String>,
+    /// The stage a start that did not publish failed at, one of
+    /// [`crate::http::shared_source_playback::SOURCE_START_STAGES`]: recorded
+    /// once, beside the one "Source producer startup failed" line.
+    startup_failure_stage: Option<&'static str>,
     /// A direct owner's published session, in place of `start`.
     direct_start:
         Option<Result<crate::http::sharing_direct_wire::SourceDirectStart, SourceWorkerError>>,
@@ -825,6 +829,14 @@ impl TranscodeManager {
     }
 }
 impl SourceViewerActor {
+    /// The stage this owner's start failed at, if it failed before publishing.
+    pub(crate) fn startup_failure_stage(&self) -> Option<&'static str> {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .startup_failure_stage
+    }
     /// Transport bookkeeping only. This observes the real physical/body/SQL
     /// result; a missing actor, lease expiry or acknowledgement cannot mint it.
     pub(crate) fn settlement_status(&self) -> Option<Result<(), SourceWorkerError>> {
@@ -2023,6 +2035,7 @@ impl TranscodeManager {
                 finished: false,
                 bodies: 0,
                 planned_session: None,
+                startup_failure_stage: None,
                 native: None,
                 presentation_probe: None,
                 direct_start: None,
@@ -2524,6 +2537,7 @@ impl TranscodeManager {
                 Err(_) => {
                     tracing::warn!(target: "plurxd::transcode", stage = "preparation_custody", error_class = ?SourceWorkerError::Unavailable, "Source producer startup failed");
                     let mut current = owner.state.lock().expect("Source worker state");
+                    current.startup_failure_stage = Some("preparation_custody");
                     current.start = Some(Err(SourceWorkerError::Unavailable));
                     current.settled = Some(Err(SourceWorkerError::Unavailable));
                     current.finished = true;
@@ -2907,6 +2921,11 @@ impl TranscodeManager {
         // Every start that does not publish ends here with its stage, once.
         if let Err(error) = &start {
             tracing::warn!(target: "plurxd::transcode", stage = startup_stage, error_class = ?error, reason = startup_reason.as_deref(), retirement_requested = owner.state.lock().expect("Source worker state").retirement_requested, "Source producer startup failed");
+            owner
+                .state
+                .lock()
+                .expect("Source worker state")
+                .startup_failure_stage = Some(startup_stage);
         }
         if start.is_ok() {
             // Readiness helpers have returned; join their independent owners
