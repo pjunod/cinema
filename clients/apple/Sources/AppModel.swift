@@ -75,6 +75,7 @@ final class AppModel: ObservableObject {
     private var transientAuthentication = false
     #if DEBUG
     var testAcceptanceLaunch: PlaybackAcceptanceLaunch?
+    var testAcceptanceEnvironment: [String: String]?
     #endif
     private var api: PlurxAPI?
     private var homeLoadTask: Task<Void, Never>?
@@ -173,13 +174,24 @@ final class AppModel: ObservableObject {
         let acceptance = testAcceptanceLaunch ?? PlaybackAcceptanceLaunch.current()
         transientAuthentication = acceptance != nil
         let savedOrigin = acceptance?.requestedOrigin ?? settings.origin
+        let savedToken: String?
+        let expectedInstance: String?
+        if acceptance != nil {
+            guard let credentials = settings.acceptanceBootstrapCredentials(
+                environment: testAcceptanceEnvironment ?? ProcessInfo.processInfo.environment
+            ) else {
+                authError = "Acceptance launch requires both the lab bearer and server identity."
+                phase = .reconnectFailed
+                return
+            }
+            savedToken = credentials.token
+            expectedInstance = credentials.instanceId
+        } else {
+            savedToken = settings.token
+            expectedInstance = settings.instanceId
+        }
         #else
         let savedOrigin = settings.origin
-        #endif
-        #if DEBUG
-        let savedToken = settings.acceptanceBootstrapToken(active: acceptance != nil)
-        let expectedInstance = acceptance == nil ? settings.instanceId : settings.acceptanceExpectedInstanceId
-        #else
         let savedToken = settings.token
         let expectedInstance = settings.instanceId
         #endif
