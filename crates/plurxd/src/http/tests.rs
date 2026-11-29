@@ -10520,10 +10520,14 @@ async fn storage_is_reported_and_remeasurable() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // With a library, the probe runs and the mount appears — here with no
-    // file big enough to sample, which is the honest answer for the path
-    // and still tells the operator the path resolved.
+    // With a library, the probe runs and the mount appears with a number.
+    // A sparse file big enough to sample keeps the probe from writing its own
+    // 512 MB temporary file into the test's directory.
     let dir = crate::test_tempdir().expect("tempdir");
+    std::fs::File::create(dir.path().join("big.mkv"))
+        .expect("create")
+        .set_len(512 * 1024 * 1024)
+        .expect("size");
     let (status, _) = call(
         &app,
         post(
@@ -10543,7 +10547,8 @@ async fn storage_is_reported_and_remeasurable() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(st["ran"], true);
     assert_eq!(st["mounts"].as_array().expect("mounts").len(), 1);
-    assert!(st["mounts"][0]["note"].is_string());
+    assert!(st["mounts"][0]["read_bps"].is_number(), "{st}");
+    assert_eq!(st["mounts"][0]["temporary_file"], false);
 
     // And it is the same report GET /system serves, not a second one.
     let (_, body) = call(&app, get("/api/v1/system", Some(&admin))).await;
