@@ -42,6 +42,7 @@ pub struct VerifiedCopyPictureClock {
 /// A copy reader has proved the first retained pictures and their exact
 /// source-to-copy translation. The renderer supplies its own held-source
 /// origin and cadence when it needs to turn these timestamps into frames.
+#[derive(Debug, Clone)]
 pub struct CopiedPictureClock {
     source_pts: Vec<i64>,
     ticks: (u32, u32),
