@@ -264,6 +264,63 @@ fn settlement_event(settlement: &JobSettlement) -> Event {
 struct ClaimState {
     token: Option<JobToken>,
     cancelling: bool,
+    // Set only by a positive same-original-claim Store result.
+    logical_closed: bool,
+}
+
+struct OriginalHeartbeat {
+    task: Option<plurx_core::adaptive_resources::runtime::application::OriginalUnitTask>,
+    registered: bool,
+    failed: bool,
+    frame_bytes: usize,
+}
+
+fn original_claim_binding(token: &JobToken) -> [u8; 32] {
+    use sha2::Digest as _;
+    let JobToken {
+        job_id,
+        node_id,
+        boot_id,
+        claim_id,
+        fence,
+        revision: _,
+        lease_expires_ms: _,
+    } = token;
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"plurx:live-background-original-claim:v1");
+    for value in [job_id, node_id, boot_id, claim_id] {
+        digest.update(value.len().to_le_bytes());
+        digest.update(value.as_bytes());
+    }
+    digest.update(fence.to_le_bytes());
+    digest.finalize().into()
+}
+
+/// Application-task and logical Store facts only; never a native close or
+/// accounting capability. The constructor stays inside the original owner.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "Current finite/adaptive production callers are Linux-only; preserve this portable metadata/owner interface for unsupported-platform behavior and fixtures."
+    )
+)]
+pub(crate) struct BackgroundControllerClosed {
+    binding: [u8; 32],
+    joined: bool,
+    logical_closed: bool,
+}
+impl BackgroundControllerClosed {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive production callers are Linux-only; preserve this portable metadata/owner interface for unsupported-platform behavior and fixtures."
+        )
+    )]
+    pub(crate) fn closes_original(&self, token: &JobToken) -> bool {
+        self.binding == original_claim_binding(token) && self.joined && self.logical_closed
+    }
 }
 
 struct Inner {
@@ -272,6 +329,13 @@ struct Inner {
     store: Arc<dyn Store>,
     authority: Arc<dyn ClusterJobAuthority>,
     state: Mutex<ClaimState>,
+    claim_binding: [u8; 32],
+    stop: CancellationToken,
+    heartbeat: Mutex<OriginalHeartbeat>,
+    // Actual outer payload destruction, distinct from either joined task or
+    // logical claim closure. Only the owning carrier's Drop sets this flag.
+    payloads_dropped: AtomicBool,
+    application: plurx_core::adaptive_resources::runtime::application::PendingApplicationGroup,
     deadline: watch::Sender<Instant>,
     lost: CancellationToken,
     /// Historical acknowledged completion only; never artifact authority.
@@ -299,12 +363,77 @@ pub(crate) enum RefitPublication {
 }
 
 #[derive(Clone)]
-pub(crate) struct JobFence(Arc<Inner>);
+pub(crate) struct JobFence(
+    Arc<plurx_core::adaptive_resources::runtime::application::ApplicationPayload<Inner>>,
+);
 
 pub(crate) struct ActiveBackgroundJob {
     fence: JobFence,
-    stop: CancellationToken,
-    heartbeat: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Own the encoded pass's actual rich job and its original controller. A
+/// cancelled pass drops these values before publishing only that payload
+/// destruction; the SAME original heartbeat handle remains in JobFence.
+pub(crate) struct BackgroundJobController {
+    payload: plurx_core::adaptive_resources::runtime::application::ApplicationPayload<
+        BackgroundControllerPayload,
+    >,
+    fence: JobFence,
+}
+struct BackgroundControllerPayload {
+    job: Option<BackgroundJob>,
+    active: Option<ActiveBackgroundJob>,
+    fence: JobFence,
+}
+impl BackgroundJobController {
+    pub(crate) fn new(job: BackgroundJob, active: ActiveBackgroundJob) -> Self {
+        let fence = active.fence();
+        let payload = fence
+            .0
+            .application
+            .wrap(BackgroundControllerPayload {
+                job: Some(job),
+                active: Some(active),
+                fence: fence.clone(),
+            })
+            .expect("private original controller registration precedes M sealing");
+        Self { payload, fence }
+    }
+    pub(crate) fn job(&self) -> &BackgroundJob {
+        self.payload.job.as_ref().expect("owned original job")
+    }
+    pub(crate) fn fence(&self) -> JobFence {
+        self.fence.clone()
+    }
+    /// The exact owned outer finish future, measured without constructing or
+    /// polling a job/controller. Private Tokio task headers stay separate.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive production callers are Linux-only; preserve this portable metadata/owner interface for unsupported-platform behavior and fixtures."
+        )
+    )]
+    pub(crate) fn frame_bytes() -> usize {
+        fn size<A, F: std::future::Future>(_: impl Fn(A) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        size(Self::finish)
+    }
+    pub(crate) async fn finish(self) -> BackgroundControllerClosed {
+        let receipt = self.fence.finish_original_worker().await;
+        metrics::execution(self.fence.0.kind, self.fence.0.started.elapsed());
+        // self's Drop destroys job/active before the payload marker is set.
+        receipt
+    }
+}
+impl Drop for BackgroundControllerPayload {
+    fn drop(&mut self) {
+        let Self { job, active, fence } = self;
+        drop(job.take());
+        drop(active.take());
+        fence.0.payloads_dropped.store(true, Ordering::Release);
+    }
 }
 
 /// A failed RPC is not a failed claim. Resolve the same identity while the
@@ -610,25 +739,47 @@ impl ActiveBackgroundJob {
             lost.clone(),
         );
         let (deadline, _) = watch::channel(deadline);
-        let fence = JobFence(Arc::new(Inner {
-            kind,
-            started: Instant::now(),
-            store,
-            authority,
-            state: Mutex::new(ClaimState {
-                token: Some(token),
-                cancelling: false,
-            }),
-            deadline,
-            lost,
-            copy_output_completed: AtomicBool::new(false),
-            source_custody,
-            source_budget,
-        }));
-        let stop = CancellationToken::new();
-        let heartbeat_stop = stop.clone();
+        let application =
+            plurx_core::adaptive_resources::runtime::application::PendingApplicationGroup::new();
+        let fence = JobFence(Arc::new(
+            application
+                .wrap(Inner {
+                    kind,
+                    started: Instant::now(),
+                    store,
+                    authority,
+                    claim_binding: original_claim_binding(&token),
+                    state: Mutex::new(ClaimState {
+                        token: Some(token),
+                        cancelling: false,
+                        logical_closed: false,
+                    }),
+                    stop: CancellationToken::new(),
+                    heartbeat: Mutex::new(OriginalHeartbeat {
+                        task: None,
+                        registered: false,
+                        failed: false,
+                        frame_bytes: 0,
+                    }),
+                    payloads_dropped: AtomicBool::new(false),
+                    application: application.clone(),
+                    deadline,
+                    lost,
+                    copy_output_completed: AtomicBool::new(false),
+                    source_custody,
+                    source_budget,
+                })
+                .map_err(|_| {
+                    StoreError::Task("original controller state registration failed".to_owned())
+                })?,
+        ));
+        let heartbeat_stop = fence.0.stop.clone();
         let heartbeat_fence = fence.clone();
-        let heartbeat = tokio::spawn(async move {
+        let (start, registered) = tokio::sync::oneshot::channel();
+        let heartbeat_future = async move {
+            if registered.await.is_err() {
+                return;
+            }
             let mut tick =
                 tokio::time::interval(Duration::from_millis(JOB_RENEW_INTERVAL_MS as u64));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -669,12 +820,25 @@ impl ActiveBackgroundJob {
                     break;
                 }
             }
-        });
-        Ok(Self {
-            fence,
-            stop,
-            heartbeat: Some(heartbeat),
-        })
+        };
+        let frame_bytes = std::mem::size_of_val(&heartbeat_future);
+        let heartbeat = fence
+            .0
+            .application
+            .spawn_original(heartbeat_future)
+            .map_err(|_| StoreError::Task("original heartbeat registration failed".to_owned()))?;
+        {
+            let mut original = fence
+                .0
+                .heartbeat
+                .try_lock()
+                .expect("controller not yet published");
+            original.task = Some(heartbeat);
+            original.registered = true;
+            original.frame_bytes = frame_bytes;
+        }
+        let _ = start.send(());
+        Ok(Self { fence })
     }
 
     pub(crate) fn fence(&self) -> JobFence {
@@ -682,23 +846,8 @@ impl ActiveBackgroundJob {
     }
 
     /// Call only after the handler's child and output work have joined.
-    pub(crate) async fn finish(mut self) {
-        self.fence.0.lost.cancel();
-        self.stop.cancel();
-        if let Some(heartbeat) = self.heartbeat.take() {
-            if let Err(error) = heartbeat.await {
-                tracing::warn!(%error, "joining background heartbeat");
-            }
-        }
-        if let Err(error) = self.fence.retire().await {
-            tracing::warn!(%error, "background retirement remains ambiguous");
-        }
-        if let Some(custody) = self.fence.0.source_custody.clone() {
-            // Finish releases directly. A read that outlives this call (a
-            // planning error can return while a blocking read still runs)
-            // costs one extra concurrent reader, never correctness.
-            settle_joined_source_custody(&self.fence.0.store, custody).await;
-        }
+    pub(crate) async fn finish(self) {
+        let _ = self.fence.finish_original_worker().await;
         metrics::execution(self.fence.0.kind, self.fence.0.started.elapsed());
     }
 }
@@ -706,14 +855,170 @@ impl ActiveBackgroundJob {
 impl Drop for ActiveBackgroundJob {
     fn drop(&mut self) {
         self.fence.0.lost.cancel();
-        self.stop.cancel();
-        // A dropped job does not release its source custody here; the store
-        // sweep releases it once its authority lapses. Dropping JoinHandle
-        // does not abort writes.
+        self.fence.0.stop.cancel();
+        // Dropping the caller does not establish that the child exited. Keep
+        // the exact heartbeat owner and let the source lease lapse on its
+        // own if the worker never supplies a joined completion.
     }
 }
 
 impl JobFence {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive production callers are Linux-only; preserve this portable metadata/owner interface for unsupported-platform behavior and fixtures."
+        )
+    )]
+    pub(crate) fn same_controller_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive production callers are Linux-only; preserve this portable metadata/owner interface for unsupported-platform behavior and fixtures."
+        )
+    )]
+    #[cfg(test)]
+    pub(crate) fn outer_payloads_dropped(&self) -> bool {
+        self.0.payloads_dropped.load(Ordering::Acquire)
+    }
+
+    /// Known requested owner/frame capacity only. Private Tokio task/channel
+    /// and cancellation-token allocations remain an explicit wider unknown.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive production callers are Linux-only; preserve this portable metadata/owner interface for unsupported-platform behavior and fixtures."
+        )
+    )]
+    pub(crate) async fn controller_requested_heap_bytes(&self) -> Option<usize> {
+        let Inner {
+            kind: _,
+            started: _,
+            store: _,
+            authority: _,
+            state,
+            claim_binding: _,
+            stop: _,
+            heartbeat,
+            payloads_dropped: _,
+            application: _,
+            deadline: _,
+            lost: _,
+            copy_output_completed: _,
+            source_custody: _,
+            source_budget: _,
+        } = &**self.0;
+        let frame_bytes = {
+            let original = heartbeat.lock().await;
+            let OriginalHeartbeat {
+                task: _,
+                registered,
+                failed: _,
+                frame_bytes,
+            } = &*original;
+            if !registered {
+                return None;
+            }
+            *frame_bytes
+        };
+        let state = state.lock().await;
+        let ClaimState {
+            token,
+            cancelling: _,
+            logical_closed: _,
+        } = &*state;
+        let mut bytes = std::mem::size_of::<
+            plurx_core::adaptive_resources::runtime::application::ApplicationPayload<Inner>,
+        >()
+        .checked_add(2 * std::mem::size_of::<usize>())?
+        .checked_add(frame_bytes)?
+        .checked_add(std::mem::size_of_val(&self.finish_original_controller()))?;
+        if let Some(token) = token {
+            let JobToken {
+                job_id,
+                node_id,
+                boot_id,
+                claim_id,
+                fence: _,
+                revision: _,
+                lease_expires_ms: _,
+            } = token;
+            let payload = [job_id, node_id, boot_id, claim_id]
+                .into_iter()
+                .try_fold(0usize, |sum, value| sum.checked_add(value.capacity()))?;
+            // State token, original renewal local and its one Store request.
+            bytes = bytes
+                .checked_add(payload.checked_mul(3)?)?
+                .checked_add(std::mem::size_of::<JobToken>())?;
+        }
+        Some(bytes)
+    }
+
+    /// Join by borrowing the handle inside its original retained owner. A
+    /// cancelled/deadline waiter drops the mutex guard, never the JoinHandle.
+    pub(crate) async fn finish_original_controller(&self) -> BackgroundControllerClosed {
+        self.0.lost.cancel();
+        self.0.stop.cancel();
+        let joined = {
+            let mut original = self.0.heartbeat.lock().await;
+            if !original.registered || original.failed {
+                false
+            } else {
+                if let Some(task) = original.task.as_mut() {
+                    match task.wait().await {
+                        Ok(()) => {
+                            original.task.take();
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                ?error,
+                                "joining original background heartbeat remains uncertain"
+                            );
+                            original.failed = true;
+                            original.task.take();
+                        }
+                    }
+                }
+                !original.failed && original.task.is_none()
+            }
+        };
+        if joined {
+            if let Err(error) = self.retire().await {
+                tracing::warn!(%error, "background original-claim retirement remains ambiguous");
+            }
+        }
+        BackgroundControllerClosed {
+            binding: self.0.claim_binding,
+            joined,
+            logical_closed: self.0.state.lock().await.logical_closed,
+        }
+    }
+
+    /// This caller has joined its handler before releasing source custody.
+    /// A logical-controller-only waiter cannot supply that physical fact.
+    async fn finish_original_worker(&self) -> BackgroundControllerClosed {
+        let receipt = self.finish_original_controller().await;
+        if let Some(custody) = self.0.source_custody.clone() {
+            if self.0.source_budget.native_probes_joined() {
+                settle_joined_source_custody(&self.0.store, custody).await;
+            } else {
+                tracing::warn!(lease_id = %custody.custody_id,
+                    "strict probe still owes a positive join; leaving source lease to expire");
+            }
+        }
+        receipt
+    }
+
+    pub(crate) fn application_group(
+        &self,
+    ) -> &plurx_core::adaptive_resources::runtime::application::PendingApplicationGroup {
+        &self.0.application
+    }
+
     pub(crate) fn copy_output_completed(&self) -> bool {
         self.0.copy_output_completed.load(Ordering::Acquire)
     }
@@ -734,6 +1039,28 @@ impl JobFence {
             return None;
         }
         state.token.clone()
+    }
+
+    /// Check the same durable claim supplied by the worker before it opens a
+    /// source. Renewal may change revision/expiry, so those are deliberately
+    /// not identity fields. This is a liveness/identity preflight only; a
+    /// later native action still needs its own physical resource owner.
+    pub(crate) async fn snapshot_for_claim(&self, original: &JobToken) -> Option<JobToken> {
+        if self.0.lost.is_cancelled() || Instant::now() >= *self.0.deadline.borrow() {
+            return None;
+        }
+        let state = self.0.state.lock().await;
+        if state.cancelling
+            || self.0.lost.is_cancelled()
+            || Instant::now() >= *self.0.deadline.borrow()
+        {
+            return None;
+        }
+        state
+            .token
+            .as_ref()
+            .filter(|current| current.same_claim_as(original))
+            .cloned()
     }
 
     /// The source controller can be driving the same future that holds
@@ -837,6 +1164,7 @@ impl JobFence {
         let Some(current) = state.token.clone() else {
             return Ok(false);
         };
+        let binding = original_claim_binding(&current);
         let issued = Instant::now();
         let now_ms = unix_ms()?;
         metrics::event(self.0.kind, Event::RenewWrite);
@@ -879,6 +1207,11 @@ impl JobFence {
                     state.cancelling = true;
                     return Ok(false);
                 }
+                ClaimResolution::Settled { .. } => {
+                    state.logical_closed |= binding == self.0.claim_binding;
+                    state.token = None;
+                    return Ok(false);
+                }
                 _ => {
                     state.token = None;
                     return Ok(false);
@@ -906,6 +1239,7 @@ impl JobFence {
         let Some(token) = state.token.clone() else {
             return Ok(false);
         };
+        let binding = original_claim_binding(&token);
         let event = settlement_event(&settlement);
         let result = self
             .0
@@ -915,9 +1249,13 @@ impl JobFence {
                 settlement,
                 now_ms: unix_ms()?,
             })
-            .await?;
+            .await;
+        #[cfg(test)]
+        let result = faults::after_commit(faults::SETTLE, result);
+        let result = result?;
         if result {
             metrics::event(self.0.kind, event);
+            state.logical_closed |= binding == self.0.claim_binding;
             state.token = None;
         }
         Ok(result)
@@ -1097,6 +1435,7 @@ impl JobFence {
         let Some(token) = state.token.clone() else {
             return Ok(false);
         };
+        let binding = original_claim_binding(&token);
         let mut request = PublishEncodedOutputJob {
             token,
             intent,
@@ -1124,6 +1463,7 @@ impl JobFence {
         );
         if published {
             self.0.copy_output_completed.store(true, Ordering::Release);
+            state.logical_closed |= binding == self.0.claim_binding;
             state.token = None;
         }
         metrics::event(
@@ -2078,9 +2418,10 @@ impl JobFence {
 
     async fn retire(&self) -> Result<(), StoreError> {
         let mut state = self.0.state.lock().await;
-        let Some(token) = state.token.take() else {
+        let Some(token) = state.token.clone() else {
             return Ok(());
         };
+        let binding = original_claim_binding(&token);
         let now_ms = unix_ms()?;
         let settlement = if state.cancelling {
             JobSettlement::Cancel
@@ -2104,6 +2445,8 @@ impl JobFence {
             Ok(true)
         ) {
             metrics::event(self.0.kind, event);
+            state.logical_closed |= binding == self.0.claim_binding;
+            state.token = None;
             return Ok(());
         }
         // Cancellation or an unacknowledged renewal may have advanced only
@@ -2137,12 +2480,22 @@ impl JobFence {
                 settlement: JobSettlement::Cancel,
                 now_ms,
             }),
+            ClaimResolution::Settled { .. } => {
+                state.logical_closed |= binding == self.0.claim_binding;
+                state.token = None;
+                None
+            }
             _ => None,
         };
         if let Some(request) = request {
             let event = settlement_event(&request.settlement);
+            let binding = original_claim_binding(&request.token);
+            // Keep the exact original token available across unknown writes.
+            state.token = Some(request.token.clone());
             if self.0.store.settle_job(request).await? {
                 metrics::event(self.0.kind, event);
+                state.logical_closed |= binding == self.0.claim_binding;
+                state.token = None;
             }
         }
         Ok(())
@@ -2156,7 +2509,7 @@ pub(crate) enum PreparationClaim {
     Encoded(
         plurx_core::store::background_jobs::BackgroundJob,
         ActiveBackgroundJob,
-        tokio::sync::OwnedSemaphorePermit,
+        crate::transcode::EncodedPreparationAdmission,
     ),
     Transcode(
         plurx_core::domain::PretranscodeJob,
@@ -2440,11 +2793,14 @@ pub(crate) async fn claim_pretranscode(
                 continue;
             };
             let projection = plurx_core::store::background_jobs_pretranscode::projection(&job)?;
+            let original_claim = job
+                .token
+                .clone()
+                .ok_or_else(|| StoreError::Task("claimed job has no ownership token".into()))?;
             let active = ActiveBackgroundJob::start(
                 Arc::clone(&store),
                 Arc::clone(&authority),
-                job.token
-                    .ok_or_else(|| StoreError::Task("claimed job has no ownership token".into()))?,
+                original_claim.clone(),
                 deadline,
                 JobKind::TranscodePrepare,
             )
@@ -2453,6 +2809,7 @@ pub(crate) async fn claim_pretranscode(
                 projection.clone(),
                 active.fence(),
                 admission,
+                original_claim,
             );
             return Ok(Some(PreparationClaim::Transcode(projection, active, fence)));
         }
@@ -3161,7 +3518,7 @@ pub(crate) async fn claim_library(
             // A targeted request runs under a probe admission: it is never
             // refused because the heavy lane is busy (contract v2 §5.1).
             let admission = if targeted {
-                Some(crate::transcode::FragmentAdmission::probe_only())
+                transcode.admit_targeted_probe().await
             } else if interactive {
                 readiness.interactive_waiting.store(true, Ordering::Relaxed);
                 tokio::time::timeout(
@@ -4318,12 +4675,14 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn lost_claim_acknowledgement_resolves_the_original_attempt() {
-        let (store, id, mut active) = active().await;
-        // Model an abandoned claim after its physical producer has joined.
-        // Lease expiry alone cannot reclaim the source from a live owner.
-        active.stop.cancel();
-        if let Some(heartbeat) = active.heartbeat.take() {
-            heartbeat.await.expect("join fixture heartbeat");
+        let (store, id, active) = active().await;
+        // Model process loss after physical join without retiring the claim.
+        active.fence.0.stop.cancel();
+        {
+            let mut heartbeat = active.fence.0.heartbeat.lock().await;
+            let original = heartbeat.task.as_mut().expect("original fixture heartbeat");
+            original.wait().await.expect("join fixture heartbeat");
+            heartbeat.task.take();
         }
         let custody = active
             .fence
@@ -4546,5 +4905,13 @@ pub(crate) mod tests {
         );
         assert_eq!(store.job_attempts(&id).await.expect("attempts").len(), 1);
         active.finish().await;
+    }
+    #[allow(
+        clippy::unwrap_used,
+        reason = "Fixture setup and expected-refusal assertions deliberately fail the test on the opposite result; production is checked separately."
+    )]
+    mod controller_lifetime {
+        use super::*;
+        include!("background_job_controller_tests.rs");
     }
 }

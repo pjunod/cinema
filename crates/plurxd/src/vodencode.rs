@@ -468,6 +468,15 @@ fn source_audio_copy_requires_contiguous_full_packets_on_the_held_clock() {
 /// Resolved once before attachment. A restart cannot silently change encoder,
 /// grade, cadence, rate control, tracks, or burn pixels under an immutable URI.
 pub(crate) struct Encoding {
+    /// The original planning metadata owner follows every immutable Encoding
+    /// alias. Last-alias Drop only signals core; known journal closure is the
+    /// sole authority to release its separate M reservation.
+    #[cfg(target_os = "linux")]
+    pub planning_metadata:
+        Option<plurx_core::adaptive_resources::runtime::planning_probe::FixedProbeMetadataLease>,
+    /// Advisory placement identity of this original ordinary finite ask.
+    #[cfg(target_os = "linux")]
+    pub(crate) placement_request_digest: Option<[u8; 32]>,
     pub source_object_version: String,
     pub source_clock: plurx_core::transcode::VodSourceClock,
     pub plan: ResolvedTranscode,
@@ -516,6 +525,42 @@ pub(crate) struct Encoding {
     /// The admission point a race test can pause at; production installs
     /// [`NoopEncodingHooks`] (TRANSCODE-DECOMPOSITION-PLAN §3.9, M8).
     pub hooks: Box<dyn EncodingHooks>,
+}
+
+impl Encoding {
+    /// Requested dynamic heap capacity retained by this immutable recipe.
+    /// Mutable admission maps, production windows, and shared service pools
+    /// are owned separately and are not covered by this metadata estimate.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        // The fixed finite software profile has no runtime DV shader state.
+        // Such state has independently growing ownership and is not counted
+        // by the selected metadata lease.
+        #[cfg(target_os = "linux")]
+        if self.dv_runtime.is_some() {
+            return None;
+        }
+
+        let mut bytes = std::mem::size_of::<Self>()
+            .checked_add(self.source_object_version.capacity())?
+            .checked_add(self.plan.requested_heap_bytes()?)?
+            .checked_add(self.dv_processing.requested_heap_bytes()?)?
+            .checked_add(self.options.requested_heap_bytes()?)?
+            .checked_add(self.subtitle_digest.as_ref().map_or(0, String::capacity))?
+            .checked_add(self.ffmpeg_build.capacity())?
+            .checked_add(self.executable.requested_heap_bytes()?)?
+            .checked_add(self.engine.requested_heap_bytes()?)?;
+        if let Some(audio) = &self.shared_audio {
+            bytes = bytes.checked_add(audio.requested_heap_bytes())?;
+        }
+        Some(bytes)
+    }
 }
 
 /// Recent exact-recipe observations on this worker; this never grants a permit.
@@ -590,6 +635,10 @@ pub(crate) struct ActiveProductionWindow {
     processed_reservation: std::sync::Weak<EncodeReservation>,
     points: VecDeque<(Instant, u32, i64)>,
     evidence: Option<ActiveProductionEvidence>,
+    /// Instrumentation-only, dimensioned useful-output observations. Existing
+    /// recipe proof and admission policy do not consume these diagnostics.
+    service: plurx_core::resource_observation::ServiceWindow,
+    service_entry: Option<u32>,
 }
 
 impl ActiveProductionWindow {
@@ -619,6 +668,96 @@ impl ActiveProductionWindow {
             };
         }
         contiguous
+    }
+
+    fn observe_service_phase(
+        &mut self,
+        at: Instant,
+        generation: u64,
+        phase: plurx_core::resource_observation::WorkPhase,
+    ) {
+        use plurx_core::process::observation::{Metric, UnknownReason};
+        use plurx_core::resource_observation::{ServiceUnit, WorkSample};
+        let completed = self
+            .service
+            .snapshot_with_sample(at)
+            .filter(|(event, _)| event.generation == generation)
+            .map_or(0, |(event, _)| event.completed);
+        self.service.observe(WorkSample {
+            generation,
+            phase,
+            unit: ServiceUnit::MediaMilliseconds,
+            completed,
+            deadline_slack_ms: Metric::Unknown(UnknownReason::InsufficientEvidence),
+            queued_bytes: Metric::Unknown(UnknownReason::InsufficientEvidence),
+            at,
+        });
+    }
+
+    fn reset_with_service_phase(
+        &mut self,
+        at: Instant,
+        generation: u64,
+        active: bool,
+        phase: plurx_core::resource_observation::WorkPhase,
+    ) {
+        // Reset the recipe-proof interval, retaining the accepted diagnostic
+        // history until the actual phase event is observed. This preserves
+        // the same-generation frontier and does not freshen repeated phases
+        // which the service cadence correctly refuses to accept again.
+        self.reset_retaining_service(generation, active);
+        self.observe_service_phase(at, generation, phase);
+    }
+
+    fn reset_retaining_service(&mut self, generation: u64, active: bool) {
+        let service = std::mem::take(&mut self.service);
+        let service_entry = (self.generation == generation)
+            .then_some(self.service_entry)
+            .flatten();
+        *self = Self {
+            generation,
+            active,
+            service,
+            service_entry,
+            ..Self::default()
+        };
+    }
+
+    fn observe_service(&mut self, now: Instant, generation: u64, entry: u32, end_ms: i64) {
+        if !self.active || self.generation != generation {
+            return;
+        }
+        if self
+            .service_entry
+            .is_some_and(|previous| previous.checked_add(1) != Some(entry))
+        {
+            self.service = Default::default();
+        }
+        self.service_entry = Some(entry);
+        let Ok(completed) = u64::try_from(end_ms) else {
+            self.service = Default::default();
+            self.service_entry = None;
+            return;
+        };
+        {
+            use plurx_core::process::observation::{Metric, UnknownReason};
+            use plurx_core::resource_observation::{ServiceUnit, WorkPhase, WorkSample};
+            if let Some(observation) = self.service.observe(WorkSample {
+                generation,
+                phase: WorkPhase::Producing,
+                unit: ServiceUnit::MediaMilliseconds,
+                completed,
+                deadline_slack_ms: Metric::Unknown(UnknownReason::InsufficientEvidence),
+                queued_bytes: Metric::Unknown(UnknownReason::InsufficientEvidence),
+                at: now,
+            }) {
+                tracing::trace!(target: "plurxd::resources", generation,
+                    phase = ?observation.phase, unit = ?observation.unit,
+                    rate = ?observation.units_per_second,
+                    interval_ms = observation.interval_ms,
+                    "verified VOD output resource observation");
+            }
+        }
     }
 
     fn observe(
@@ -734,6 +873,12 @@ impl std::fmt::Debug for Encoding {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitialHardwareRefusal {
+    Busy,
+    Unavailable,
+}
+
 /// One refused encoder admission, with the pool state that refused it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PermitRefusal {
@@ -782,11 +927,38 @@ pub(crate) struct EncodePermit {
     _reservation: Arc<EncodeReservation>,
 }
 
+#[cfg(target_os = "linux")]
+impl EncodePermit {
+    pub(crate) fn bind_processed_owner(
+        &self,
+        original: &Arc<crate::vodserve::OriginalProcessedRoot>,
+    ) -> Result<(), String> {
+        original.bind_owner(
+            &self._reservation.processed_release,
+            crate::vodserve::ProcessedOwner::Admission,
+        )
+    }
+
+    /// Whether this exact reservation is a software-only claim of at least
+    /// `threads`, the entitlement a finite build must hold.
+    fn covers_software_threads(&self, threads: usize) -> bool {
+        self._reservation._hardware.is_none()
+            && self
+                ._reservation
+                ._software
+                .as_ref()
+                .is_some_and(|software| software.threads() >= threads)
+    }
+}
+
 #[derive(Debug)]
 struct EncodeReservation {
     _hardware: Option<HwSlot>,
     _software: Option<SwPermit>,
     worker_claimed: std::sync::atomic::AtomicBool,
+    // Last field. Software and hardware permits return before this receipt.
+    #[cfg(target_os = "linux")]
+    processed_release: std::sync::OnceLock<crate::vodserve::ProcessedOwnerRelease>,
 }
 
 /// Weak link from one immutable rendition to its exact retained capacity.
@@ -913,7 +1085,261 @@ impl From<crate::admission::TranscodePermit> for EncodePermit {
                 _hardware: hardware,
                 _software: software,
                 worker_claimed: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(target_os = "linux")]
+                processed_release: std::sync::OnceLock::new(),
             }),
+        }
+    }
+}
+
+/// Compatibility alias of one selected finite production request. Its CPU
+/// service is already charged once by core; never add this pool entitlement
+/// as another NodeResourceRuntime role. This retains the existing exclusive
+/// worker claim, so family aliases cannot start a second worker with it.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct FiniteSoftwareCompatibility {
+    original: Option<EncodeWorkerPermit>,
+    possible_entry: bool,
+    trial_lane: Option<crate::admission::PlaybackTrialLane>,
+}
+#[cfg(target_os = "linux")]
+impl FiniteSoftwareCompatibility {
+    pub(crate) fn idle_trial_qualification_window(
+        &self,
+    ) -> Option<plurx_core::adaptive_resources::runtime::finite_vod::FiniteQualificationWindow>
+    {
+        let reservation = self.original.as_ref()?.reservation();
+        reservation
+            ._reservation
+            ._software
+            .as_ref()?
+            .idle_qualification_window()
+    }
+
+    pub(crate) fn try_acquire_trial_lane(
+        &mut self,
+        capture: crate::admission::CaptureTrialProof,
+    ) -> Option<crate::admission::PlaybackTrialStop> {
+        let reservation = self.original.as_ref()?.reservation();
+        let lane = reservation
+            ._reservation
+            ._software
+            .as_ref()?
+            .try_acquire_playback_trial_lane(capture)?;
+        let stop = lane.stop_token();
+        self.trial_lane = Some(lane);
+        Some(stop)
+    }
+
+    pub(crate) fn begin_trial_adoption(&self, claim: impl FnOnce() -> bool) -> bool {
+        self.trial_lane
+            .as_ref()
+            .is_some_and(|lane| lane.begin_adoption(claim))
+    }
+
+    pub(crate) fn promote_trial_lane(&mut self) {
+        if let Some(lane) = self.trial_lane.take() {
+            lane.known_finished();
+        }
+    }
+
+    pub(crate) fn enter(mut self) -> Self {
+        self.possible_entry = true;
+        if let Some(lane) = self.trial_lane.as_mut() {
+            lane.arm_native();
+        }
+        self
+    }
+    pub(crate) fn reservation(&self) -> EncodePermit {
+        self.original
+            .as_ref()
+            .expect("original finite worker claim")
+            .reservation()
+    }
+    /// Only exact pre-R provenance, known original R-to-S, or successful
+    /// original close with its driver/application barriers authorizes this.
+    pub(crate) fn known_retired(mut self) {
+        self.promote_trial_lane();
+        drop(self.original.take());
+    }
+    /// The wrapper itself is included in each owner's size_of projection.
+    /// Shared pool/BTree/allocator peaks remain Unknown, not this Arc size.
+    pub(crate) fn requested_heap_bytes() -> Option<usize> {
+        std::mem::size_of::<EncodeReservation>()
+            .checked_add(2 * std::mem::size_of::<usize>())?
+            .checked_add(crate::admission::PlaybackTrialLane::requested_heap_bytes()?)
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for FiniteSoftwareCompatibility {
+    fn drop(&mut self) {
+        if self.possible_entry {
+            if let Some(original) = self.original.take() {
+                // A lost selector is not evidence that native work stopped.
+                // Retain THIS claim/reservation, never an invented replacement.
+                std::mem::forget(original);
+            }
+        }
+    }
+}
+
+/// What one attachment brings to the finite build it may cause: the
+/// admission priority of that attachment's own demand, and the prepared root
+/// credit it transfers, if any.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct FiniteAdmissionRequest {
+    pub(crate) priority: Priority,
+    /// A prepared root's exact reservation, admitted for this same recipe
+    /// before the attachment. The build claims its one worker instead of
+    /// asking the pool for a second bundle.
+    pub(crate) prepared: Option<EncodePermit>,
+    /// Where the request's first demand points. A fresh finite producer
+    /// starts at the video entry containing it, not at the title's start.
+    pub(crate) start_seconds: f64,
+    /// A successor generation's handover from its predecessor's close.
+    #[cfg(target_os = "linux")]
+    pub(crate) successor: Option<std::sync::Arc<crate::vodserve::succession::SuccessorBuild>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) enum FiniteCompatibilityRefusal {
+    Capacity,
+    Deadline,
+    BackgroundYieldDeadline,
+    BackgroundCleanupUnknown,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for FiniteCompatibilityRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self {
+            Self::Capacity => "finite software compatibility pool is occupied",
+            Self::Deadline => "the original finite software prepare deadline elapsed",
+            Self::BackgroundYieldDeadline => {
+                "the original fragment index still owns capacity at the prepare deadline"
+            }
+            Self::BackgroundCleanupUnknown => {
+                "the original fragment index has unresolved cleanup and still owns capacity"
+            }
+        };
+        formatter.write_str(reason)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Encoding {
+    /// Call only after the finite command is finalized under this same saved
+    /// software policy. Unlike the legacy frozen-command floor, the selected
+    /// compiler caps encoder creation itself; zero/undersized policies retain
+    /// the pool's original one-saturating-job exception. The pipeline estimate
+    /// remains whole, independently of the encoder's thread creation cap.
+    ///
+    /// `admission` is the demand of the attachment whose build this is: its
+    /// own priority decides whether it may wait for background work to
+    /// yield. The recipe's trial and speculative markers describe possible
+    /// Auto trials of this recipe, not the purpose of this attachment.
+    pub(crate) async fn admit_finite_compatibility(
+        &self,
+        software_pool_threads: u64,
+        finalized_encoder_threads: u32,
+        admission: &FiniteAdmissionRequest,
+        deadline: Instant,
+        continuous: Option<&plurx_core::cluster::clock::ContinuousDeadline>,
+    ) -> Result<FiniteSoftwareCompatibility, FiniteCompatibilityRefusal> {
+        use crate::admission::BackgroundYield;
+        use FiniteCompatibilityRefusal as Refusal;
+
+        let software_budget =
+            usize::try_from(software_pool_threads).map_err(|_| Refusal::Capacity)?;
+        let mut resources = self.resources();
+        if finalized_encoder_threads == 0
+            || resources.hardware_slot
+            || self.plan.encoder() != plurx_core::transcode::Encoder::Software
+        {
+            return Err(Refusal::Capacity);
+        }
+        // The actual finite compiler can choose more encoder threads than
+        // the old whole-pipeline estimate (e.g. inherited None on a large
+        // node). Never adopt a smaller entitlement. This max is compatibility
+        // arithmetic, not a measured sumless decoder/filter/native peak.
+        resources.cpu_threads = resources
+            .cpu_threads
+            .max(usize::try_from(finalized_encoder_threads).map_err(|_| Refusal::Capacity)?);
+        let priority = admission.priority;
+        let expired = || {
+            Instant::now() >= deadline || continuous.is_some_and(|d| d.entry_remaining().is_err())
+        };
+        if let Some(prepared) = &admission.prepared {
+            // The transferred credit is this build's whole entitlement. It
+            // must already cover the finalized command; it is never topped up
+            // from the pool, and a claimed worker is never shared.
+            if expired() {
+                return Err(Refusal::Deadline);
+            }
+            if !prepared.covers_software_threads(resources.cpu_threads) {
+                return Err(Refusal::Capacity);
+            }
+            let original = prepared
+                .clone()
+                .try_claim_worker()
+                .ok_or(Refusal::Capacity)?;
+            return Ok(FiniteSoftwareCompatibility {
+                original: Some(original),
+                possible_entry: false,
+                trial_lane: None,
+            });
+        }
+        let mut waiting = (priority == Priority::Live).then(|| self.admissions.queue_for_slot());
+        let mut requested_yield = false;
+        loop {
+            if expired() {
+                return Err(if requested_yield {
+                    Refusal::BackgroundYieldDeadline
+                } else {
+                    Refusal::Deadline
+                });
+            }
+            let background_before_attempt =
+                waiting.is_some() && self.admissions.background_is_active();
+            if let Some(bundle) =
+                self.admissions
+                    .try_admit_bundle(0, software_budget, &resources, priority)
+            {
+                if expired() {
+                    return Err(Refusal::Deadline);
+                }
+                let original = EncodePermit::from(bundle)
+                    .try_claim_worker()
+                    .ok_or(Refusal::Capacity)?;
+                return Ok(FiniteSoftwareCompatibility {
+                    original: Some(original),
+                    possible_entry: false,
+                    trial_lane: None,
+                });
+            }
+            let Some(waiting) = waiting.as_mut().filter(|_| background_before_attempt) else {
+                return Err(Refusal::Capacity);
+            };
+            waiting.mark_capacity_blocked();
+            match waiting.request_disposable_background_yield() {
+                BackgroundYield::Requested => requested_yield = true,
+                BackgroundYield::CleanupUnknown => return Err(Refusal::BackgroundCleanupUnknown),
+                BackgroundYield::None => {}
+            }
+            // A release between the failed admission and this observation
+            // still merits one real reservation attempt under the same cap.
+            if !self.admissions.background_is_active() {
+                continue;
+            }
+            tokio::time::sleep_until(
+                deadline
+                    .min(Instant::now() + crate::transcode::ADMISSION_POLL)
+                    .into(),
+            )
+            .await;
         }
     }
 }
@@ -1020,10 +1446,7 @@ impl EncodePermit {
 async fn source_copy_policy(store: &dyn plurx_core::store::Store) -> Option<(usize, usize)> {
     let Ok(Ok((hardware, software))) = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        store.get_setting_pair(
-            plurx_core::store::keys::MAX_HW_SESSIONS,
-            plurx_core::store::keys::SW_POOL_THREADS,
-        ),
+        plurx_core::resource_settings::admission_pair(store),
     )
     .await
     else {
@@ -1045,6 +1468,10 @@ impl Encoding {
         admissions: Admissions,
     ) -> Arc<Encoding> {
         Arc::new(Encoding {
+            #[cfg(target_os = "linux")]
+            planning_metadata: self.planning_metadata.clone(),
+            #[cfg(target_os = "linux")]
+            placement_request_digest: self.placement_request_digest,
             source_object_version: self.source_object_version.clone(),
             source_clock: self.source_clock,
             plan: self.plan.clone(),
@@ -1100,6 +1527,122 @@ impl Encoding {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// The physical executor records state changes independently of encoder
+    /// speed. This diagnostic does not alter recipe proofs or admission.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn note_resource_phase(
+        &self,
+        generation: u64,
+        phase: plurx_core::resource_observation::WorkPhase,
+    ) {
+        let mut window = self.active_production.lock().expect("active production");
+        // This timestamp belongs to an actual executor phase event, never a
+        // diagnostic poll or a reconstructed output-frontier observation.
+        window.observe_service_phase(Instant::now(), generation, phase);
+        tracing::trace!(target: "plurxd::resources", generation, ?phase,
+            "VOD producer resource phase");
+    }
+
+    /// Record one actually performed driver transition and its legacy proof
+    /// reset under the same lock. The diagnostic event survives that reset.
+    /// Processed Start/Restart pass None because their original entitlement
+    /// window remains with begin_processed_window, as before. The effect comes
+    /// from the actual slot-locked outcome; no-signal replay retains event.at.
+    pub(crate) fn note_performed_resource_phase(
+        &self,
+        generation: u64,
+        phase: plurx_core::resource_observation::WorkPhase,
+        reset_active: Option<bool>,
+        effect: crate::prodrun::StepEffect,
+    ) {
+        let mut window = self.active_production.lock().expect("active production");
+        let event_at = match effect {
+            crate::prodrun::StepEffect::Performed => Some(Instant::now()),
+            crate::prodrun::StepEffect::Unchanged => None,
+        };
+        match (reset_active, event_at) {
+            (Some(active), Some(at)) => {
+                window.reset_with_service_phase(at, generation, active, phase)
+            }
+            (Some(active), None) => window.reset_retaining_service(generation, active),
+            (None, Some(at)) => window.observe_service_phase(at, generation, phase),
+            (None, None) => {}
+        }
+        // Replayed Done acknowledgments preserve the original diagnostic
+        // sample, while retaining the same legacy reset/proof behavior.
+        if reset_active.is_some() && self.shared_audio.is_none() {
+            self.production_proofs.remove(self.candidate_recipe);
+        }
+        tracing::trace!(target: "plurxd::resources", generation, ?phase, ?event_at,
+            "VOD producer resource phase");
+    }
+
+    /// Durable finite output updates service diagnostics independently of the
+    /// legacy recipe-proof window. It cannot mint compatibility or admission.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Durable finite publication currently reports service progress only from Linux workers; retain the same diagnostic window update without minting admission or compatibility evidence."
+        )
+    )]
+    pub(crate) fn note_finite_resource_segment(
+        &self,
+        generation: u64,
+        entry: u32,
+        end_ms: i64,
+        phase: plurx_core::resource_observation::WorkPhase,
+    ) {
+        use plurx_core::process::observation::{Metric, UnknownReason};
+        use plurx_core::resource_observation::{ServiceUnit, WorkSample};
+        let mut window = self.active_production.lock().expect("active production");
+        if window
+            .service_entry
+            .is_some_and(|previous| previous.checked_add(1) != Some(entry))
+        {
+            window.service = Default::default();
+        }
+        window.service_entry = Some(entry);
+        let Ok(completed) = u64::try_from(end_ms) else {
+            window.service = Default::default();
+            window.service_entry = None;
+            return;
+        };
+        window.service.observe(WorkSample {
+            generation,
+            phase,
+            unit: ServiceUnit::MediaMilliseconds,
+            completed,
+            deadline_slack_ms: Metric::Unknown(UnknownReason::InsufficientEvidence),
+            queued_bytes: Metric::Unknown(UnknownReason::InsufficientEvidence),
+            at: Instant::now(),
+        });
+    }
+
+    pub(crate) fn resource_service_observation(
+        &self,
+    ) -> Option<plurx_core::resource_observation::ServiceObservation> {
+        self.resource_service_sample(Instant::now())
+            .map(|(_, observation)| observation)
+    }
+
+    /// Retain the original accepted generation/phase/frontier event time for
+    /// future policy consumers. The existing serving metric projects only the
+    /// observation, so this does not change its serialized wire shape.
+    pub(crate) fn resource_service_sample(
+        &self,
+        now: Instant,
+    ) -> Option<(
+        plurx_core::resource_observation::WorkSample,
+        plurx_core::resource_observation::ServiceObservation,
+    )> {
+        self.active_production
+            .lock()
+            .ok()?
+            .service
+            .snapshot_with_sample(now)
+    }
+
     pub(crate) fn reset_active_production(&self, generation: u64, active: bool) {
         let mut window = self.active_production.lock().expect("active production");
         *window = ActiveProductionWindow {
@@ -1127,11 +1670,15 @@ impl Encoding {
     }
 
     pub(crate) fn note_active_segment(&self, generation: u64, entry: u32, end_ms: i64) {
+        let mut window = self.active_production.lock().expect("active production");
+        let now = Instant::now();
+        window.observe_service(now, generation, entry, end_ms);
         if self.shared_audio.is_some() {
+            // Audio's useful service belongs in resource diagnostics, never
+            // in video recipe/compatibility proof or an enhancement badge.
             return;
         }
-        let mut window = self.active_production.lock().expect("active production");
-        let proof = window.observe(Instant::now(), generation, entry, end_ms);
+        let proof = window.observe(now, generation, entry, end_ms);
 
         if let (Some(recipe), Some(proof)) = (self.candidate_recipe, proof) {
             self.production_proofs.record(recipe, proof);
@@ -1168,11 +1715,64 @@ impl Encoding {
         }
     }
 
+    /// One real frozen admission before a cold rendition has any reader or
+    /// producer. Return this call's decision without consulting shared
+    /// last-refusal diagnostics that a different consumer can overwrite.
+    pub(crate) async fn try_initial_hardware_permit(
+        &self,
+        start: &crate::vodserve::InitialHardwareStart,
+    ) -> Result<EncodePermit, InitialHardwareRefusal> {
+        if !start.entry_is_live() {
+            return Err(InitialHardwareRefusal::Unavailable);
+        }
+        self.hooks.before_admission().await;
+        let (hardware, software) = tokio::time::timeout(
+            Duration::from_secs(1),
+            plurx_core::resource_settings::admission_pair(self.store.as_ref()),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(InitialHardwareRefusal::Unavailable)?;
+        let (hardware_limit, software_budget) = Self::admission_limits(hardware, software);
+        if !start.entry_is_live() {
+            return Err(InitialHardwareRefusal::Unavailable);
+        }
+        let _wait = self.admissions.queue_for_slot();
+        try_admit_frozen_bundle(
+            &self.admissions,
+            hardware_limit,
+            software_budget,
+            &self.resources(),
+            self.admission_software_threads(),
+            Priority::Live,
+            None,
+        )
+        .map(EncodePermit::from)
+        .map_err(|over_budget| {
+            if over_budget {
+                InitialHardwareRefusal::Unavailable
+            } else {
+                InitialHardwareRefusal::Busy
+            }
+        })
+    }
+
+    fn admission_limits(hardware: Option<String>, software: Option<String>) -> (usize, usize) {
+        (
+            hardware
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(crate::admission::DEFAULT_MAX_HW_SESSIONS),
+            software
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or_else(crate::admission::software_budget),
+        )
+    }
+
     pub async fn try_permit(&self) -> Option<EncodePermit> {
         self.hooks.before_admission().await;
-        self.try_permit_after(self.store.get_setting_pair(
-            plurx_core::store::keys::MAX_HW_SESSIONS,
-            plurx_core::store::keys::SW_POOL_THREADS,
+        self.try_permit_after(plurx_core::resource_settings::admission_pair(
+            self.store.as_ref(),
         ))
         .await
     }
@@ -1185,10 +1785,7 @@ impl Encoding {
     ) -> Option<EncodePermit> {
         self.hooks.before_admission().await;
         self.try_permit_with_priority(
-            self.store.get_setting_pair(
-                plurx_core::store::keys::MAX_HW_SESSIONS,
-                plurx_core::store::keys::SW_POOL_THREADS,
-            ),
+            plurx_core::resource_settings::admission_pair(self.store.as_ref()),
             None,
             async {
                 demand
@@ -1215,10 +1812,7 @@ impl Encoding {
     /// it never registers foreground demand or borrows a handoff claim.
     pub(crate) async fn try_background_permit(&self) -> Option<EncodePermit> {
         self.try_permit_with_priority(
-            self.store.get_setting_pair(
-                plurx_core::store::keys::MAX_HW_SESSIONS,
-                plurx_core::store::keys::SW_POOL_THREADS,
-            ),
+            plurx_core::resource_settings::admission_pair(self.store.as_ref()),
             Some(Priority::Background),
             async { Some((None, ())) },
         )
@@ -1258,12 +1852,7 @@ impl Encoding {
         };
         self.policy_retry
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        let hardware_limit = hardware
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(crate::admission::DEFAULT_MAX_HW_SESSIONS);
-        let software_budget = software
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or_else(crate::admission::software_budget);
+        let (hardware_limit, software_budget) = Self::admission_limits(hardware, software);
         let mut queued = self.queued.lock().expect("VOD encoder admission");
         // Preserve ordinary promotion's post-policy-read observation.
         let priority = demand_priority
@@ -1814,18 +2403,49 @@ impl Encoding {
     }
 
     pub fn identity(&self, file: &MediaFile, duration_seconds: f64) -> SourceIdentity {
-        let mut hash = Sha256::new();
-        hash.update(if self.shared_audio.is_some() {
+        let domain = if self.shared_audio.is_some() {
             b"immutable-vod-shared-aac-v1\0".as_slice()
         } else {
             b"immutable-vod-encoded-v1\0".as_slice()
-        });
+        };
+        self.identity_with_engine(file, duration_seconds, domain, &self.engine.digest)
+    }
+
+    /// The fixed Linux software finite profile binds a same-boot attested
+    /// engine. Its namespace cannot collide with old process-scoped outputs.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finite_software_identity(
+        &self,
+        file: &MediaFile,
+        duration_seconds: f64,
+    ) -> Result<SourceIdentity, String> {
+        let engine = self
+            .engine
+            .stable_software_digest()
+            .ok_or("same-boot finite software engine identity unavailable")?;
+        Ok(self.identity_with_engine(
+            file,
+            duration_seconds,
+            b"immutable-vod-finite-software-v1\0",
+            engine,
+        ))
+    }
+
+    fn identity_with_engine(
+        &self,
+        file: &MediaFile,
+        duration_seconds: f64,
+        domain: &[u8],
+        engine_digest: &str,
+    ) -> SourceIdentity {
+        let mut hash = Sha256::new();
+        hash.update(domain);
         hash.update((self.source_object_version.len() as u64).to_le_bytes());
         hash.update(self.source_object_version.as_bytes());
         hash.update(self.source_clock.identity());
         hash.update(self.ffmpeg_build.as_bytes());
         hash.update(self.executable.digest.as_bytes());
-        hash.update(self.engine.digest.as_bytes());
+        hash.update(engine_digest.as_bytes());
         if let plurx_core::transcode::dv_processing::DvSelection::Selected(plan) =
             &self.dv_processing
         {
@@ -1914,6 +2534,121 @@ pub(crate) fn frame_grid(probe: Option<&str>) -> Option<VodFrameGrid> {
             VodFrameGrid::new(numerator.parse().ok()?, denominator.parse().ok()?)
         })
     })
+}
+
+#[cfg(test)]
+mod resource_service_tests {
+    use super::*;
+    use plurx_core::process::observation::{Metric, UnknownReason};
+
+    #[test]
+    fn service_phase_polling_keeps_event_time_and_generation_frontier_boundary() {
+        use plurx_core::resource_observation::WorkPhase;
+        let now = Instant::now();
+        let mut window = ActiveProductionWindow {
+            generation: 7,
+            active: true,
+            ..Default::default()
+        };
+        for (seconds, entry, frontier) in [(0, 0, 4_000), (1, 1, 8_000), (2, 2, 12_000)] {
+            window.observe_service(now + Duration::from_secs(seconds), 7, entry, frontier);
+        }
+        let phase_at = now + Duration::from_secs(3);
+        window.reset_with_service_phase(phase_at, 7, false, WorkPhase::Paused);
+        window.reset_with_service_phase(
+            phase_at + Duration::from_millis(100),
+            7,
+            false,
+            WorkPhase::Paused,
+        );
+        for second in [4, 10, 20] {
+            let (event, _) = window
+                .service
+                .snapshot_with_sample(now + Duration::from_secs(second))
+                .expect("accepted paused service sample remains available while polling");
+            assert_eq!(
+                (event.at, event.generation, event.phase, event.completed),
+                (phase_at, 7, WorkPhase::Paused, 12_000)
+            );
+        }
+        let successor_at = now + Duration::from_secs(21);
+        window.reset_with_service_phase(successor_at, 8, true, WorkPhase::Preparing);
+        let (event, observation) = window
+            .service
+            .snapshot_with_sample(successor_at)
+            .expect("accepted successor generation service sample is available");
+        assert_eq!(
+            (event.at, event.generation, event.phase, event.completed),
+            (successor_at, 8, WorkPhase::Preparing, 0)
+        );
+        assert_eq!(observation.interval_ms, 0);
+        assert_eq!(observation.advancing_samples, 0);
+        assert_eq!(
+            observation.units_per_second,
+            Metric::Unknown(UnknownReason::InsufficientEvidence)
+        );
+        assert!(window.evidence.is_none());
+        assert!(
+            window.points.is_empty(),
+            "service diagnostics create no recipe/capacity proof"
+        );
+    }
+
+    #[test]
+    fn audio_service_observation_cannot_mint_video_recipe_proof() {
+        let now = Instant::now();
+        let mut window = ActiveProductionWindow {
+            generation: 7,
+            active: true,
+            ..Default::default()
+        };
+        for (seconds, entry, frontier) in [(0, 0, 4_000), (1, 1, 8_000), (2, 2, 12_000)] {
+            window.observe_service(now + Duration::from_secs(seconds), 7, entry, frontier);
+        }
+        assert_eq!(
+            window
+                .service
+                .snapshot(now + Duration::from_secs(2))
+                .expect("audio service")
+                .units_per_second,
+            Metric::Known(4_000)
+        );
+        assert!(window.evidence.is_none());
+        assert!(window.points.is_empty());
+    }
+
+    #[test]
+    fn service_window_rejects_wrong_generation_and_resets_at_missing_segments() {
+        let now = Instant::now();
+        let mut window = ActiveProductionWindow {
+            generation: 7,
+            active: true,
+            ..Default::default()
+        };
+        window.observe_service(now, 8, 0, 4_000);
+        assert!(window.service.snapshot(now).is_none());
+        window.observe_service(now, 7, 0, 4_000);
+        window.observe_service(now + Duration::from_secs(1), 7, 2, 12_000);
+        let observation = window
+            .service
+            .snapshot(now + Duration::from_secs(1))
+            .expect("reset");
+        assert_eq!(observation.interval_ms, 0);
+        assert_eq!(
+            observation.units_per_second,
+            Metric::Unknown(UnknownReason::InsufficientEvidence)
+        );
+        window.active = false;
+        window.observe_service(now + Duration::from_secs(2), 7, 3, 16_000);
+        assert_eq!(
+            window
+                .service
+                .snapshot(now + Duration::from_secs(2))
+                .expect("held")
+                .completed,
+            12_000
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2302,6 +3037,53 @@ mod source_copy_admission_tests {
         assert_eq!(admissions.software_in_use(), SOURCE_COPY_CPU_THREADS);
         drop(admitted);
         assert_eq!(admissions.software_in_use(), 0);
+    }
+
+    #[tokio::test]
+    async fn source_copy_policy_consumes_modes_without_treating_rollback_cache_as_intent() {
+        use plurx_core::resource_settings::{CapacityUpdate, LimitChoice};
+        use plurx_core::store::keys;
+        let store = plurx_core::store::SqliteStore::open_in_memory().expect("policy store");
+        store
+            .put_settings(&[(keys::MAX_HW_SESSIONS, "0"), (keys::SW_POOL_THREADS, "0")])
+            .await
+            .expect("legacy conservative zeros");
+        assert_eq!(source_copy_policy(&store).await, Some((0, 0)));
+        let snapshot = store
+            .resource_capacity_snapshot()
+            .await
+            .expect("snapshot")
+            .expect("schema");
+        assert!(store
+            .put_resource_capacity(&CapacityUpdate {
+                expected_revision: snapshot.revision,
+                hardware_sessions: Some(LimitChoice::Automatic),
+                software_pool_threads: Some(LimitChoice::Automatic),
+            })
+            .await
+            .expect("explicit Automatic choice"));
+        assert_eq!(
+            source_copy_policy(&store).await,
+            Some((
+                crate::admission::DEFAULT_MAX_HW_SESSIONS,
+                crate::admission::software_budget()
+            ))
+        );
+        assert_eq!(
+            store
+                .get_setting(keys::SW_POOL_THREADS)
+                .await
+                .expect("rollback cache"),
+            Some("0".into())
+        );
+        store
+            .put_setting(keys::SW_POOL_THREADS, "0")
+            .await
+            .expect("old same-value writer");
+        assert_eq!(
+            source_copy_policy(&store).await,
+            Some((crate::admission::DEFAULT_MAX_HW_SESSIONS, 0))
+        );
     }
 
     /// A budget below the copy's own estimate cannot change during one wait,

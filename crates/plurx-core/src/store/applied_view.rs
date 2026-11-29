@@ -97,6 +97,10 @@ pub const SHARING_WATCH_TABLES: &[&str] = &[
     "sharing_assignments",
 ];
 
+/// Tables that invalidate the finite trial's capture census once applied.
+#[cfg(target_os = "linux")]
+pub(super) const DVR_TRIAL_WATCH_TABLES: [&str; 2] = ["dvr_recordings", "dvr_rules"];
+
 /// Registered tables whose revision moves on a deleted row only: every
 /// active device rewrites its token each minute, and only a removed token
 /// ends a recipient's authority (its idle expiry is a time term).
@@ -124,6 +128,9 @@ pub fn applied_mark_tables() -> impl Iterator<Item = &'static str> {
     let tables = tables.copied().chain([LIBRARY_RECEIPT_WATCH_TABLE]);
     #[cfg(feature = "hiqlite-store")]
     let tables = tables.chain(["cluster_node_capabilities"]);
+    // Linux DVR trial watches follow every shared slot.
+    #[cfg(target_os = "linux")]
+    let tables = tables.chain(DVR_TRIAL_WATCH_TABLES);
     tables
 }
 
@@ -1724,7 +1731,10 @@ mod tests {
         );
         #[cfg(feature = "hiqlite-store")]
         {
-            assert_eq!(tables.len(), 22);
+            // 22 shared slots; on Linux the finite DVR trial's two capture
+            // census watches (34eecfab4) follow every one of them.
+            let linux_trial_slots = if cfg!(target_os = "linux") { 2 } else { 0 };
+            assert_eq!(tables.len(), 22 + linux_trial_slots);
             assert_eq!(
                 &tables[17..19],
                 &["offline_source_probes", "offline_packages"]
@@ -1733,8 +1743,17 @@ mod tests {
             assert_eq!(tables[20], "background_job_waiters");
             assert_eq!(tables[21], "cluster_node_capabilities");
         }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            &tables[tables.len() - 2..],
+            &super::DVR_TRIAL_WATCH_TABLES,
+            "the DVR trial watches follow every shared slot"
+        );
         #[cfg(not(feature = "hiqlite-store"))]
-        assert_eq!(tables.last(), Some(&"background_job_waiters"));
+        assert_eq!(
+            tables[tables.len() - if cfg!(target_os = "linux") { 3 } else { 1 }],
+            "background_job_waiters"
+        );
         assert!(tables.len() <= 32, "fork applied mark slot capacity");
         assert!(
             !super::TableWatch::Interval.unchanged(),

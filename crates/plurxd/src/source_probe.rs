@@ -88,7 +88,8 @@ use plurx_core::{
     error::{ProbeError, StoreError},
     scan::probe,
     store::background_jobs::{
-        CandidateCursor, CandidateQuery, ClaimJob, JobKind, JobPayload, JobSettlement,
+        CandidateCursor, CandidatePage, CandidateQuery, ClaimJob, JobKind, JobPayload,
+        JobSettlement,
     },
 };
 use std::{path::Path, sync::Arc, time::Duration};
@@ -411,11 +412,53 @@ async fn pass(
         *cursor = page.next;
         return Ok(false);
     }
-    let Some(admission) = state.transcode.admit_fragment().await else {
+    #[cfg(target_os = "linux")]
+    let admission = state.transcode.admit_leaf_media_probe().await;
+    #[cfg(not(target_os = "linux"))]
+    let admission = state.transcode.admit_fragment().await;
+    let Some(admission) = admission.map(Arc::new) else {
         return Ok(false); // Keep the incoming cursor on physical contention.
     };
-    let admission = Arc::new(admission);
-    // Reporter discovery may spawn a child, so it remains physically admitted.
+
+    #[cfg(target_os = "linux")]
+    {
+        let Some(original) =
+            crate::state::OriginalDisposableSourceRead::register(Arc::clone(&admission))
+        else {
+            return Ok(false);
+        };
+        let cancel = original.cancellation();
+        let pass = original.run(plurx_core::process::bounded::cancellable(
+            cancel.clone(),
+            run_admitted_probe_pass(state, boot, cursor, &cancel, authority, page, admission),
+        ));
+        tokio::pin!(pass);
+        tokio::select! {
+            biased;
+            _ = shutdown.run_until_cancelled(state.transcode.playback_qualification_requested()) => {
+                cancel.cancel();
+                pass.await
+            }
+            result = &mut pass => result,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    run_admitted_probe_pass(state, boot, cursor, shutdown, authority, page, admission).await
+}
+
+async fn run_admitted_probe_pass(
+    state: &AppState,
+    boot: &str,
+    cursor: &mut Option<CandidateCursor>,
+    shutdown: &CancellationToken,
+    authority: Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
+    page: CandidatePage,
+    admission: Arc<crate::transcode::FragmentAdmission>,
+) -> Result<bool, StoreError> {
+    if shutdown.is_cancelled() || !state.transcode.fragment_worker_idle(&admission) {
+        return Ok(false);
+    }
+    // Reporter discovery may spawn a child, so it stays in the original read scope.
     let Some(pipeline) = probe::pipeline_digest().await else {
         return Ok(false);
     };
@@ -423,6 +466,10 @@ async fn pass(
     let mut work = Vec::with_capacity(limit);
     let mut interrupted = false;
     for candidate in page.jobs {
+        if shutdown.is_cancelled() {
+            interrupted = true;
+            break;
+        }
         let Ok(payload @ JobPayload::MediaProbe { .. }) = candidate.supported_payload() else {
             continue;
         };
@@ -448,6 +495,10 @@ async fn pass(
                 break;
             }
         };
+        if shutdown.is_cancelled() {
+            interrupted = true;
+            break;
+        }
         if file.size != source_size
             || file.mtime != source_mtime
             || snapshot(&file.path).await != Some((source_size, source_mtime))
@@ -457,6 +508,7 @@ async fn pass(
         if shutdown.is_cancelled()
             || !state.transcode.fragment_worker_idle(&admission)
             || !authority.may_execute_job(JobKind::MediaProbe).await
+            || shutdown.is_cancelled()
         {
             interrupted = true;
             break;
@@ -557,14 +609,18 @@ async fn execute(
             .jobs
             .start_probe_progress(token, file.id, file.size.max(0) as u64)
     });
-    let source_version = crate::fragment_index_cluster::inspect_source(&file)
-        .await
-        .ok();
+    let source_version = if shutdown.is_cancelled() {
+        None
+    } else {
+        crate::fragment_index_cluster::inspect_source(&file)
+            .await
+            .ok()
+    };
     let probe_digest = match &payload {
         JobPayload::MediaProbe { probe_digest, .. } => probe_digest,
         _ => unreachable!(),
     };
-    let result = run_source_admitted_probe(
+    let work = run_source_admitted_probe(
         &state.transcode,
         &admission,
         &cancel,
@@ -580,6 +636,12 @@ async fn execute(
                 && probe::pipeline_digest().await.as_ref() == Some(probe_digest)
         },
         async {
+            plurx_core::process::bounded::check_cancellation().map_err(|error| {
+                ProbeError::Transient {
+                    path: file.path.display().to_string(),
+                    reason: error.to_string(),
+                }
+            })?;
             let input =
                 crate::source_input::SourceInput::open_background(&file, fence.source_budget())
                     .await
@@ -644,17 +706,29 @@ async fn execute(
                 .map(str::to_lowercase);
             Ok(result)
         },
-    )
-    .await;
-    // Bounded process cancellation kills and reaps before returning above.
+    );
+    #[cfg(target_os = "linux")]
+    let result = {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                cancel.cancel();
+                work.await
+            }
+            result = &mut work => result,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = work.await;
+    // The original child and source bridge have settled before publication or yield.
+    let source_current = !cancel.is_cancelled()
+        && !shutdown.is_cancelled()
+        && snapshot(&file.path).await == Some((source_size, source_mtime));
     let mut published = false;
     let settlement = if cancel.is_cancelled() || shutdown.is_cancelled() {
-        Some(JobSettlement::Yield {
-            error_code: Some("worker_interrupted".into()),
-            not_before_ms: now_ms().saturating_add(5000),
-            checkpoint: None,
-        })
-    } else if snapshot(&file.path).await != Some((source_size, source_mtime)) {
+        None
+    } else if !source_current {
         Some(JobSettlement::Stop {
             error_code: "probe_source_changed".into(),
         })
@@ -716,6 +790,15 @@ async fn execute(
             }
         }
     };
+    let settlement = if !published && (cancel.is_cancelled() || shutdown.is_cancelled()) {
+        Some(JobSettlement::Yield {
+            error_code: Some("worker_interrupted".into()),
+            not_before_ms: now_ms().saturating_add(5000),
+            checkpoint: None,
+        })
+    } else {
+        settlement
+    };
     if let Some(settlement) = settlement {
         if let Err(error) = fence.settle(settlement).await {
             tracing::warn!(%error,"probe settlement unavailable");
@@ -726,11 +809,14 @@ async fn execute(
 }
 
 /// Cancellation is observed while awaiting the child, never by dropping its
-/// collector. bounded::cancellable returns only after the process is reaped.
-#[cfg(any(not(target_os = "linux"), test))]
+/// collector. Cooperative completion joins the original child and pipes.
+/// Abrupt Drop retains the original admission in their actual cleanup tasks
+/// and persistently fences readiness as Unknown; it proves no native absence.
+/// This is the runner for admitted work with no job row (and so no source
+/// fence); `run_source_admitted_probe` adds the fence for job-owned scans.
 async fn run_admitted_probe<F, T, E>(
     transcode: &crate::transcode::TranscodeManager,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     progress: Option<&crate::state::AnalysisProgressGuard>,
@@ -742,7 +828,12 @@ where
     if shutdown.is_cancelled() || !transcode.fragment_worker_idle(admission) {
         cancel.cancel();
     }
-    let work = plurx_core::process::bounded::cancellable(cancel.clone(), work);
+    // Coercion shares the SAME admitted Arc; it creates no replacement owner.
+    let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> = admission.clone();
+    let work = plurx_core::process::bounded::with_original_work_keeper(
+        keeper,
+        plurx_core::process::bounded::cancellable(cancel.clone(), work),
+    );
     tokio::pin!(work);
     loop {
         tokio::select! {
@@ -764,7 +855,7 @@ where
 )]
 pub(crate) async fn run_source_admitted_probe<F, T, E, V, VF>(
     transcode: &crate::transcode::TranscodeManager,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     progress: Option<&crate::state::AnalysisProgressGuard>,
@@ -795,9 +886,14 @@ where
             fence.source_budget().invalidate_grant();
             control.request_pause();
         }
-        let work = plurx_core::process::bounded::pausable(
-            control.clone(),
-            plurx_core::process::bounded::cancellable(cancel.clone(), work),
+        let keeper =
+            plurx_core::process::bounded::original_keeper().unwrap_or_else(|| admission.clone());
+        let work = plurx_core::process::bounded::with_original_work_keeper(
+            keeper,
+            plurx_core::process::bounded::pausable(
+                control.clone(),
+                plurx_core::process::bounded::cancellable(cancel.clone(), work),
+            ),
         );
         tokio::pin!(work);
         let mut source_paused = false;
@@ -1057,6 +1153,140 @@ mod tests {
     use plurx_core::store::{SqliteStore, Store};
     use plurx_core::transcode::{EncoderCaps, Pipeline};
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abruptly_dropped_probe_keeps_original_admission_then_stays_unknown() {
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        store
+            .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "2")
+            .await
+            .expect("budget");
+        let dir = crate::test_tempdir().expect("scratch");
+        let monitor = plurx_core::cluster::migration::status::ReplicationMonitor::sqlite();
+        let serving = crate::serving_fence::ServingFence::new(monitor.metrics_handle());
+        let manager = Arc::new(
+            crate::transcode::TranscodeManager::new(
+                store,
+                dir.path().into(),
+                EncoderCaps::default(),
+                Pipeline::Cpu,
+            )
+            .with_serving_authority(serving.authority()),
+        );
+        let admission = Arc::new(manager.admit_fragment().await.expect("original admission"));
+        let weak = Arc::downgrade(&admission);
+        let marker = dir.path().join("original-probe.pid");
+        let original = {
+            let manager = Arc::clone(&manager);
+            let admission = Arc::clone(&admission);
+            let marker = marker.clone();
+            tokio::spawn(async move {
+                run_admitted_probe(
+                    &manager,
+                    &admission,
+                    &CancellationToken::new(),
+                    &CancellationToken::new(),
+                    None,
+                    async {
+                        plurx_core::process::bounded::output(
+                            "/bin/sh",
+                            &[
+                                "-c".into(),
+                                "echo $$ > \"$1\"; exec sleep 60".into(),
+                                "probe".into(),
+                                marker.into_os_string(),
+                            ],
+                            Duration::from_secs(65),
+                            1024,
+                            plurx_core::process::ChildWork::background(
+                                "original probe keeper regression",
+                            ),
+                        )
+                        .await
+                        .map_err(|error| plurx_core::error::ProbeError::Spawn(error.to_string()))?;
+                        Ok::<plurx_core::domain::ProbeResult, plurx_core::error::ProbeError>(
+                            Default::default(),
+                        )
+                    },
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("actual original child entered");
+        // Original caller + task caller + task-local scope + collector + child
+        // and both pipes share this exact allocation. No replacement admission.
+        assert!(Arc::strong_count(&admission) >= 7);
+        drop(admission);
+        original.abort();
+        assert!(original
+            .await
+            .expect_err("original collector cancelled")
+            .is_cancelled());
+        // The last native/pipe keeper may disappear only after its original
+        // task closes its descriptor or completes its original reaper wait.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while weak.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all original keeper tasks completed");
+        assert!(
+            !manager.original_legacy_drain_counts().1,
+            "actual heavy permit released"
+        );
+        let (_, inventory, status) = serving
+            .restart_drain_status_with_owned_work(0, || async {
+                panic!("abrupt cleanup uncertainty cannot be cleared by an empty inventory")
+            })
+            .await;
+        assert!(matches!(
+            inventory,
+            crate::serving_fence::OwnedWorkInventory::Unknown {
+                reason: crate::serving_fence::OwnedWorkUnknown::NativeCleanupUncertain {
+                    collector_dropped: true,
+                    ..
+                }
+            }
+        ));
+        assert!(!status.drained);
+        // Uncertain native cleanup holds restart drain and shutdown, not open
+        // intake (49ca20583): new work enters through its own resource checks,
+        // and admitting and releasing it never clears the uncertainty.
+        assert!(!status.new_admissions_blocked);
+        let replacement = manager
+            .admit_fragment()
+            .await
+            .expect("open intake admits through its own resource checks");
+        drop(replacement);
+        let (_, inventory, status) = serving
+            .restart_drain_status_with_owned_work(0, || async {
+                panic!("abrupt cleanup uncertainty cannot be cleared by an empty inventory")
+            })
+            .await;
+        assert!(matches!(
+            inventory,
+            crate::serving_fence::OwnedWorkInventory::Unknown {
+                reason: crate::serving_fence::OwnedWorkUnknown::NativeCleanupUncertain {
+                    collector_dropped: true,
+                    ..
+                }
+            }
+        ));
+        assert!(
+            !status.drained,
+            "unrelated work cannot drain the uncertainty"
+        );
+        // No assertion here treats leader reap, Arc count, or the public DTO
+        // as a complete native-group absence or finite-accounting proof.
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn unrelated_pressure_signal_rechecks_finite_hold_and_charges_rpc_time() {
@@ -1269,7 +1499,39 @@ mod tests {
             .expect("second page");
         assert!(expected.next.is_some(), "tested page is nonfinal");
         let before = serde_json::to_value(&cursor).expect("cursor");
+        #[cfg(not(target_os = "linux"))]
         let admission = state.transcode.admit_fragment().await.expect("busy slot");
+        #[cfg(target_os = "linux")]
+        let admission = {
+            state
+                .store
+                .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "8")
+                .await
+                .expect("larger software pool");
+            let admission = Arc::new(
+                state
+                    .transcode
+                    .admit_leaf_media_probe()
+                    .await
+                    .expect("idle leaf probe"),
+            );
+            let original = crate::state::OriginalDisposableSourceRead::register(admission)
+                .expect("original leaf");
+            let (pool, heavy) = state.transcode.original_legacy_drain_counts();
+            assert_eq!(pool.software_used, 1);
+            assert!(heavy);
+            let permits = state.transcode.admissions();
+            let mut live = permits.software_pool().queue_for_capacity();
+            live.mark_capacity_blocked();
+            assert!(matches!(
+                live.request_disposable_background_yield(),
+                crate::admission::BackgroundYield::Requested
+            ));
+            assert!(original.cancellation().is_cancelled());
+            drop(live);
+            assert!(state.transcode.original_legacy_drain_counts().1);
+            original
+        };
         assert!(
             !pass(&state, "boot", &mut cursor, &CancellationToken::new())
                 .await
@@ -1292,7 +1554,23 @@ mod tests {
             .await
             .expect("resume");
         assert_eq!(resumed.jobs[0].id, expected.jobs[0].id);
+        #[cfg(not(target_os = "linux"))]
         assert!(state.transcode.admit_fragment().await.is_some());
+        #[cfg(target_os = "linux")]
+        {
+            state
+                .store
+                .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "0")
+                .await
+                .expect("administrator zero software pool");
+            assert_eq!(state.transcode.software_budget().await, 0);
+            let fallback = state
+                .transcode
+                .admit_leaf_media_probe()
+                .await
+                .expect("idle single-job fallback preserved");
+            assert_eq!(fallback.claimed(), (0, 1));
+        }
     }
 
     #[tokio::test]

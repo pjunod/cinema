@@ -31,6 +31,7 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1077,11 +1078,33 @@ def require_test_disk(directory=None, statvfs=os.statvfs):
     print(f"test disk: {free / 2**30:.1f} GiB free at {directory} (need {needed / 2**30:.1f} GiB)")
 
 
+def use_checkout_test_tmp():
+    """Create this shard's private scratch on the checkout filesystem.
+
+    The runner's /tmp is an overlay. Custody fixtures need the local
+    disk behind the checkout.
+    """
+    state = STATE.resolve()
+    state.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="shard-tmp-", dir=state))
+    os.environ["TMPDIR"] = str(directory)
+    tempfile.tempdir = None
+    return directory
+
+
 def run_shard(plan_path, archive, index, threads):
     plan = read_json(plan_path)
     count = plan["shards"]
     require(1 <= index <= count, f"shard {index} is outside 1..{count}")
-    require_test_disk()
+    test_tmp = use_checkout_test_tmp()
+    try:
+        return run_shard_tests(plan, archive, index, count, threads, test_tmp)
+    finally:
+        shutil.rmtree(test_tmp, ignore_errors=True)
+
+
+def run_shard_tests(plan, archive, index, count, threads, test_tmp):
+    require_test_disk(test_tmp)
     bound_cpus()
     outcomes = {}
     runs = []

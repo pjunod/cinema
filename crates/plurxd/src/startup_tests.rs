@@ -2643,6 +2643,7 @@ fn booted_state(dir: &std::path::Path) -> AppState {
             cluster: Arc::new(logbuf::LogBuffer::new(64)),
             sharing: Arc::new(logbuf::LogBuffer::new(64)),
         },
+        None,
     )
 }
 
@@ -2670,6 +2671,7 @@ async fn https_prepared_socket_is_released_when_later_http_boot_binding_fails() 
         config,
         Boot {
             source_activation_at_boot: None,
+            resource_runtime: None,
             store: handle.store,
             catalogue,
             applied,
@@ -3554,6 +3556,7 @@ async fn boot_serve_and_drain_in_runtime(
         config.clone(),
         Boot {
             source_activation_at_boot: None,
+            resource_runtime: None,
             store: handle.store,
             catalogue,
             applied,
