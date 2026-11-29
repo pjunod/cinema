@@ -909,8 +909,9 @@
         let mut path = uri.split('/');
         assert_eq!(path.next(), Some("subs"));
         let slot = path.next().unwrap().parse::<i64>().unwrap();
-        let playlist_name = path.next().unwrap();
+        let (playlist_name, identity) = path.next().unwrap().split_once('?').unwrap();
         assert_eq!(playlist_name, "prepared.m3u8");
+        assert_eq!(identity, format!("track_id={}", caption.stable_id()));
         assert!(text.contains("SUBTITLES=\"subs\""));
         assert!(!text.contains("DEFAULT=YES"));
         assert!(text.ends_with("prepared-video.m3u8?acquisition_start_ms=1125\n"));
@@ -1025,6 +1026,29 @@
                 .is_err(),
             "a reconstructed ordinary predecessor cannot attest the original names"
         );
+        // An existing ordinary rendition URL cannot fetch the newly assigned
+        // track at its former ordinal.
+        for resource in [
+            RelayResource::SubtitlePlaylist {
+                index: original_index as i64,
+            },
+            RelayResource::SubtitleSegment {
+                index: original_index as i64,
+                segment: "seg00000.vtt".into(),
+            },
+        ] {
+            let response = relay_local(
+                &fixture.state,
+                RelayRequest {
+                    session_id: session_id.clone(),
+                    resource,
+                    deadline_unix_ms: unix_ms().saturating_add(30_000),
+                    headers: RelayHeaders::default(),
+                },
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
         install_vod_http_session(&fixture, dir.path(), &successor.session_id).await;
         assert_eq!(read_caption(playlist_name).await.status(), StatusCode::OK);
         let cue = read_caption(segment).await;
@@ -1035,6 +1059,19 @@
             cue.contains("Selected") && !cue.contains("Different caption"),
             "{cue}"
         );
+        fixture
+            .store
+            .put_setting(
+                &format!("subtitles.timing.{}.{}", source.id, caption.stable_id()),
+                "500",
+            )
+            .await
+            .unwrap();
+        let shifted = read_caption(segment).await;
+        assert_eq!(shifted.status(), StatusCode::OK);
+        let shifted = axum::body::to_bytes(shifted.into_body(), 65_536).await.unwrap();
+        let shifted = std::str::from_utf8(&shifted).unwrap();
+        assert!(shifted.contains("00:00:00.500 --> 00:00:02.500"), "{shifted}");
         // A frozen completed asset may outlive its authoritative VTT. Its
         // file-ordinal cache must never substitute a different saved track.
         let mut unavailable = reordered.clone();
@@ -1066,23 +1103,40 @@
             .vod_for_test()
             .install_http_test_session(&successor.session_id, unavailable, dir.path())
             .await;
-        assert_eq!(
-            read_caption(segment).await.status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        let unavailable = read_caption(segment).await;
+        assert_eq!(unavailable.status(), StatusCode::OK);
+        assert_eq!(unavailable.headers()[header::CACHE_CONTROL], "no-store");
+        let unavailable = axum::body::to_bytes(unavailable.into_body(), 65_536).await.unwrap();
+        let unavailable = std::str::from_utf8(&unavailable).unwrap();
+        assert!(unavailable.starts_with("WEBVTT") && !unavailable.contains("Different caption"));
         fixture
             .store
-            .delete_ai_subtitle_track(revision, &caption.stable_id())
+            .delete_ai_subtitle_track(revision.clone(), &caption.stable_id())
             .await
             .unwrap();
         install_vod_http_session(&fixture, dir.path(), &successor.session_id).await;
-        for name in [playlist_name, segment] {
-            assert_eq!(
-                read_caption(name).await.status(),
-                StatusCode::NOT_FOUND,
-                "{name}"
-            );
-        }
+        assert_eq!(read_caption(playlist_name).await.status(), StatusCode::NOT_FOUND);
+        let deleted = read_caption(segment).await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(deleted.headers()[header::CACHE_CONTROL], "no-store");
+        let deleted = axum::body::to_bytes(deleted.into_body(), 65_536).await.unwrap();
+        let deleted = std::str::from_utf8(&deleted).unwrap();
+        assert!(deleted.starts_with("WEBVTT") && !deleted.contains("Different caption") && !deleted.contains("Selected"));
+        fixture
+            .store
+            .delete_ai_subtitle_track(revision, &other.stable_id())
+            .await
+            .unwrap();
+        let embedded_only = staging_source(&fixture).await;
+        install_vod_http_session(&fixture, dir.path(), &session_id).await;
+        assert!(super::preparation::predecessor_subtitle_catalog(
+            &fixture.state,
+            &route,
+            &embedded_only,
+        )
+        .await
+        .expect("recovered source without downloaded tracks can prepare")
+        .is_none());
         let video_resource = RelayResource::Segment {
             segment: "prepared-video-1125.m3u8".into(),
         };

@@ -2592,6 +2592,9 @@ impl RelayResource {
             | Self::ContinuousFamily
             | Self::SubtitlePlaylist { .. }
             | Self::ChildPlaylist { .. } => RELAY_PLAYLIST_MAX_LIFETIME,
+            Self::SubtitleSegment { segment, .. } if segment == "prepared.m3u8" => {
+                RELAY_PLAYLIST_MAX_LIFETIME
+            }
             Self::Segment { segment } if prepared_video_relay_anchor(segment).is_some() => {
                 RELAY_PLAYLIST_MAX_LIFETIME
             }
@@ -7732,6 +7735,16 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         // correct behaviour, so it is a skip and not a failure.
         metric.outcome = TAKEOVER_SKIPPED;
         return Err("takeover source revision changed".to_owned());
+    }
+    if envelope.request.subtitle_burn.is_some_and(|index| {
+        file.downloaded_subtitle(index).is_some()
+            || !file
+                .subtitle_streams
+                .iter()
+                .any(|track| track.index == index)
+    }) {
+        metric.outcome = TAKEOVER_SKIPPED;
+        return Err("takeover cannot verify the original subtitle burn track".to_owned());
     }
     let (frontier_offset_ms, restart_ms) = takeover_resume(&route, &envelope.request.kind);
     envelope.request.start_seconds = restart_ms as f64 / 1_000.0;

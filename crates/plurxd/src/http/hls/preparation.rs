@@ -2572,11 +2572,13 @@ pub(super) async fn predecessor_subtitle_catalog(
     else {
         return Err(());
     };
-    if !owner.has_original_subtitle_catalog()
-        || (file.id, file.size, file.mtime) != (source.id, source.size, source.mtime)
+    if (file.id, file.size, file.mtime) != (source.id, source.size, source.mtime)
+        || (!owner.has_original_subtitle_catalog() && !file.downloaded_subtitles.is_empty())
     {
         return Err(());
     }
+    // For the same source revision, an embedded-only catalog cannot select a
+    // different downloaded track under an old ordinal.
     Ok(PreparedSubtitleCatalog::capture(&file))
 }
 
@@ -3166,6 +3168,15 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             }
         }
     };
+    if subtitle_catalog
+        .as_ref()
+        .is_some_and(|catalog| catalog.media(source).is_none())
+    {
+        return PreparationStageOutcome::refused(
+            session_id,
+            PreparationStageRefusal::SourceUnavailable,
+        );
+    }
     let playlist_url = format!("/api/v1/hls/{staged_session_id}/index.m3u8");
     let playlist_url = if subtitle_catalog.is_some() {
         let mode = crate::media_sessions::PREPARED_VOD_NATIVE_MODE;

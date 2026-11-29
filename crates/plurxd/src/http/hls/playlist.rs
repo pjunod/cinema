@@ -228,10 +228,13 @@ async fn native_master_local_before(
             .await?;
             return Err(vod_resurrection_unavailable());
         };
-        let file = state
+        let mut file = state
             .transcode
             .vod_file_for_owner(&owner)
             .ok_or_else(vod_resurrection_unavailable)?;
+        if prepared.is_none() && !owner.has_original_subtitle_catalog() {
+            omit_unbound_downloaded_subtitles(&mut file);
+        }
         let bytes = split_master(bytes, &file).map_err(ApiError::Internal)?;
         return complete_buffered_response_before(
             state,
@@ -247,7 +250,10 @@ async fn native_master_local_before(
         )
         .await;
     }
-    let (context, file, owner) = session_file(state, session, playlist_deadline).await?;
+    let (context, mut file, owner) = session_file(state, session, playlist_deadline).await?;
+    if prepared.is_none() && !owner.has_original_subtitle_catalog() {
+        omit_unbound_downloaded_subtitles(&mut file);
+    }
     let native_split = if query.diagnostic.is_none() || !owner.allows_rolling_scalar() {
         state
             .transcode
@@ -342,6 +348,17 @@ async fn native_master_local_before(
         deadline,
     )
     .await
+}
+
+fn omit_unbound_downloaded_subtitles(file: &mut MediaFile) {
+    // A recovered ordinary master has no witness for its predecessor's
+    // downloaded ordinals. Embedded streams still belong to the exact source.
+    file.subtitle_streams.truncate(
+        file.subtitle_streams
+            .len()
+            .saturating_sub(file.downloaded_subtitles.len()),
+    );
+    file.downloaded_subtitles.clear();
 }
 
 async fn prepared_master_playlist_response_local_before(

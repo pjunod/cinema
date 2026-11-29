@@ -658,10 +658,9 @@ impl FileDto {
             .iter()
             .cloned()
             .map(|mut stream| {
-                let ai_track = f
-                    .downloaded_subtitle(stream.index)
-                    .filter(|caption| caption.is_ai());
-                if ai_track.is_some() {
+                let saved = f.downloaded_subtitle(stream.index);
+                let ai = saved.is_some_and(|caption| caption.is_ai());
+                if ai {
                     stream.title = Some(
                         super::hls::subtitle_names::language_name(stream.language.as_deref())
                             .to_owned(),
@@ -669,8 +668,8 @@ impl FileDto {
                 }
                 FileSubtitleDto {
                     stream,
-                    ai: ai_track.is_some(),
-                    track_id: ai_track.map(|caption| caption.stable_id()),
+                    ai,
+                    track_id: saved.map(|caption| caption.stable_id()),
                 }
             })
             .collect();

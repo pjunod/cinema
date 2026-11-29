@@ -4074,7 +4074,7 @@ fn stored_ai_rendition_uses_the_playback_catalog_title() {
     let master = master_playlist_with(&file, Some(2), &sdr_context(), MasterRungs::default());
     let stored = master
         .lines()
-        .find(|line| line.contains("URI=\"subs/2/index.m3u8\""))
+        .find(|line| line.contains("URI=\"subs/2/index.m3u8?track_id="))
         .expect("stored AI rendition");
     assert!(
         stored.contains("NAME=\"English · English (3)\""),
@@ -4101,10 +4101,13 @@ fn prepared_subtitle_master_resolves_reordered_ids_and_refuses_missing_tracks() 
         .lines()
         .find(|line| line.contains("English · English (3)"))
         .unwrap();
-    assert!(selected.contains("URI=\"subs/2/prepared.m3u8\""));
+    assert!(selected.contains(&format!(
+        "URI=\"subs/2/prepared.m3u8?track_id={}\"",
+        "a".repeat(64)
+    )));
     assert_eq!(captured.file_index(&successor, 2), Some(3));
     assert!(
-        !media.contains("URI=\"subs/3/prepared.m3u8\""),
+        !media.contains("URI=\"subs/3/prepared.m3u8"),
         "unselected duplicate title"
     );
     assert!(selected.contains("DEFAULT=NO"));

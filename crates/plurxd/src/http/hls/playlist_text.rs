@@ -145,6 +145,18 @@ fn native_subtitle_media(
         .filter(|((index, _), _)| {
             admitted.is_none_or(|set| u16::try_from(*index).is_ok_and(|index| set.contains(&index)))
         })
+        .map(|((slot, track), name)| SubtitleRendition {
+            slot,
+            track,
+            name,
+            // Sharing masters use their own allowlisted URI format.
+            stored_id: if admitted.is_none() {
+                file.downloaded_subtitle(slot as i64)
+                    .map(|saved| saved.stable_id())
+            } else {
+                None
+            },
+        })
         .collect();
     subtitle_media_lines(&admitted_tracks, selected, rungs, "index.m3u8")
 }
@@ -250,6 +262,16 @@ impl PreparedSubtitleCatalog {
         i64::try_from(index).ok()
     }
 
+    pub(super) fn stored_slot_for_source(&self, file: &MediaFile, slot: i64) -> bool {
+        self.matches_file(file)
+            && usize::try_from(slot).ok().is_some_and(|index| {
+                matches!(
+                    self.tracks.get(index),
+                    Some((PreparedSubtitleTrack::Stored(_), _))
+                )
+            })
+    }
+
     pub(super) fn media(&self, file: &MediaFile) -> Option<String> {
         // The public URI carries the immutable catalog slot. Only the exact
         // attachment reading the playlist or segment may resolve its file index.
@@ -258,7 +280,15 @@ impl PreparedSubtitleCatalog {
             .into_iter()
             .zip(&self.tracks)
             .enumerate()
-            .map(|(slot, (index, (_, name)))| ((slot, &file.subtitle_streams[index]), name.clone()))
+            .map(|(slot, (index, (identity, name)))| SubtitleRendition {
+                slot,
+                track: &file.subtitle_streams[index],
+                name: name.clone(),
+                stored_id: match identity {
+                    PreparedSubtitleTrack::Stored(id) => Some(id.clone()),
+                    PreparedSubtitleTrack::Embedded(_) => None,
+                },
+            })
             .collect::<Vec<_>>();
         Some(subtitle_media_lines(
             &resolved,
@@ -269,14 +299,27 @@ impl PreparedSubtitleCatalog {
     }
 }
 
+struct SubtitleRendition<'a> {
+    slot: usize,
+    track: &'a SubtitleStream,
+    name: String,
+    stored_id: Option<String>,
+}
+
 fn subtitle_media_lines(
-    admitted_tracks: &[((usize, &SubtitleStream), String)],
+    admitted_tracks: &[SubtitleRendition<'_>],
     selected: Option<i64>,
     rungs: MasterRungs,
     playlist_name: &str,
 ) -> String {
     let mut out = String::new();
-    for ((index, track), name) in admitted_tracks {
+    for rendition in admitted_tracks {
+        let SubtitleRendition {
+            slot,
+            track,
+            name,
+            stored_id,
+        } = rendition;
         // The query describes this player's selection. No selected index is
         // an explicit Off, not permission to resurrect a foreign-language
         // container default behind the client's back.
@@ -288,7 +331,7 @@ fn subtitle_media_lines(
         // the same thing as FORCED=YES and makes AVPlayer reject or repeatedly
         // reload some subtitle groups. The Apple client explicitly selects
         // its preferred media option once the item exposes the legible group.
-        let default = !forced && selected.is_some_and(|pick| pick == *index as i64);
+        let default = !forced && selected.is_some_and(|pick| pick == *slot as i64);
         let characteristics = subtitle_characteristics(track);
         // RFC 8216 requires every AUTOSELECT=YES member of a rendition group
         // to have a unique LANGUAGE/ASSOC-LANGUAGE/FORCED/CHARACTERISTICS
@@ -297,7 +340,8 @@ fn subtitle_media_lines(
         // selectable. DEFAULT=YES itself requires AUTOSELECT=YES.
         let tuple_copies = admitted_tracks
             .iter()
-            .filter(|((_, other), _)| {
+            .filter(|other| {
+                let other = other.track;
                 language_tag(other.language.as_deref()) == language_tag(track.language.as_deref())
                     && track_is_forced(other) == forced
                     && subtitle_characteristics(other) == characteristics
@@ -315,8 +359,15 @@ fn subtitle_media_lines(
         let characteristics = characteristics
             .map(|value| format!(",CHARACTERISTICS=\"{value}\""))
             .unwrap_or_default();
+        let mut uri = format!("subs/{slot}/{playlist_name}");
+        if let Some(stored_id) = stored_id {
+            let query = serde_urlencoded::to_string([("track_id", stored_id.as_str())])
+                .expect("a stored subtitle ID is a string");
+            uri.push('?');
+            uri.push_str(&query);
+        }
         out.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{}\",LANGUAGE=\"{}\",DEFAULT={},AUTOSELECT={},FORCED={}{},URI=\"subs/{index}/{playlist_name}\"\n",
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{}\",LANGUAGE=\"{}\",DEFAULT={},AUTOSELECT={},FORCED={}{},URI=\"{uri}\"\n",
             quoted(name),
             quoted(language_tag(track.language.as_deref())),
             if default { "YES" } else { "NO" },

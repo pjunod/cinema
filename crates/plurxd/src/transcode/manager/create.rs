@@ -6570,6 +6570,23 @@ impl TranscodeManager {
                 };
                 file
             };
+            if (file.size, file.mtime) != (remote.source_size, remote.source_mtime) {
+                return false;
+            }
+            // Recovery only has an ordinal in legacy burn recipes. An embedded
+            // stream belongs to the source revision; a downloaded ordinal can
+            // change independently of that revision.
+            if !first_capture
+                && req.subtitle_burn.is_some_and(|index| {
+                    file.downloaded_subtitle(index).is_some()
+                        || !file
+                            .subtitle_streams
+                            .iter()
+                            .any(|track| track.index == index)
+                })
+            {
+                return false;
+            }
             if req.vod_copy_layout.is_none()
                 && split_copy_eligible(&req, &file)
                 && legacy_playlist.is_some_and(|playlist| {
