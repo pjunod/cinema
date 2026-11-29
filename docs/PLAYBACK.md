@@ -646,7 +646,7 @@ has a built-in decoder for it; an unknown name is `unavailable`, never text:
 | `native` | the codec survives conversion to WebVTT | an HLS rendition the player selects itself |
 | `sidecar` | the track is text but cannot be a rendition — ASS/SSA, `mov_text` | `GET /files/{id}/subs/{i}.vtt`, and only ever as a manual pick, since these are not eligible as a default |
 | `burn` | an image format with no overlay route — VobSub, XSUB, DVB, or PGS while the overlay is off | drawn into the frames by the transcode with the bitmap `overlay` graph, subject to the HDR guard above |
-| `unavailable` | no built-in decoder reads the codec — DVB teletext, ARIB, TTML, an unclassified name | nowhere: listed so the viewer can see it, refused by name on every route (`.vtt` 400, `subtitle_not_text`, `vod_subtitle_undeliverable`) |
+| `unavailable` | no built-in decoder reads the codec — DVB teletext, ARIB, TTML, an unclassified name | nowhere: left out of the native `subtitles` list so no client offers a pick that can only fail; an explicit ask by index is refused by name on every route (`.vtt` 400, `subtitle_not_text`, `vod_subtitle_undeliverable`) |
 
 The field says how the cues are *produced*, not which transport carries them: a
 `native` rendition and a `burn` both ride the same HLS session. Clients may

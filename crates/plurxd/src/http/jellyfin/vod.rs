@@ -105,7 +105,8 @@ pub(super) struct RuleSubtitles {
 }
 
 /// `None` when this output cannot deliver the selected track: a text track
-/// that would have to be burned, which the facade does not offer.
+/// that would have to be burned, which the facade does not offer, or a track
+/// no decoder here can read.
 pub(super) fn rule_subtitles(
     rules: &[SubtitleRule],
     tracks: &[TrackFacts<'_>],
@@ -140,11 +141,15 @@ pub(super) fn rule_subtitles(
                 subtitle: None,
                 burn: None,
             },
-            DeliveryMethod::Encode if !track.text => RuleSubtitles {
-                manifest,
-                subtitle: None,
-                burn: Some(index),
-            },
+            // Only a picture can be burned. A track no decoder here can read
+            // has no burn either, so this output cannot deliver it.
+            DeliveryMethod::Encode if plurx_core::tracks::is_bitmap_subtitle(track.codec) => {
+                RuleSubtitles {
+                    manifest,
+                    subtitle: None,
+                    burn: Some(index),
+                }
+            }
             DeliveryMethod::Encode => return None,
         },
     )
@@ -516,6 +521,35 @@ mod tests {
         language: None,
         text: false,
     };
+    /// A DVB image subtitle burns like PGS; a teletext track no decoder here
+    /// can read is not text either, but it has no burn, so the output refuses
+    /// instead of starting a transcode that create would refuse.
+    #[test]
+    fn a_dvb_subtitle_burns_and_an_undeliverable_one_refuses_the_output() {
+        let dvb = TrackFacts {
+            codec: "dvb_subtitle",
+            language: Some("deu"),
+            text: false,
+        };
+        let teletext = TrackFacts {
+            codec: "dvb_teletext",
+            ..dvb
+        };
+        let tracks = [dvb, teletext];
+        let android = rules(
+            json!([{"Format":"vtt","Method":"Embed"},{"Format":"vtt","Method":"External"},{"Format":"vtt","Method":"Hls"}]),
+        );
+        assert_eq!(
+            rule_subtitles(&android, &tracks, Some(0), true),
+            Some(RuleSubtitles {
+                manifest: false,
+                subtitle: None,
+                burn: Some(0)
+            })
+        );
+        assert_eq!(rule_subtitles(&android, &tracks, Some(1), true), None);
+    }
+
     #[test]
     fn hls_subtitles_follow_the_profile_and_never_report_a_track_twice() {
         let tracks = [SRT, ASS, PGS];

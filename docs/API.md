@@ -1620,10 +1620,14 @@ the codec can be an HLS WebVTT rendition, `"sidecar"` for text that cannot be a
 rendition (ASS/SSA, `mov_text` — a manual pick only), `"burn"` for an image
 format with no overlay route (VobSub, XSUB, DVB, PGS without the overlay), and
 `"unavailable"` for a codec no decoder on this server can read (teletext,
-ARIB, TTML, or any unclassified name). An `unavailable` track is still listed,
-with `text: false` and `native: false`; `GET /files/{id}/subs/{i}.vtt` answers
-400 for it, the translation route answers `subtitle_not_text`, and a session
-that selects it is refused with `vod_subtitle_undeliverable` (422). Every
+ARIB, TTML, or any unclassified name). Such a track is left out of
+`subtitles`, whose `index` values may therefore skip it, because every client
+reads `text: false` as a burn and a burn of it can only be refused. Asked for
+by index anyway, `GET /files/{id}/subs/{i}.vtt` answers 400, the translation
+route answers `subtitle_not_text`, and a session that selects it is refused
+with `vod_subtitle_undeliverable` (422). The Jellyfin facade still lists it
+(its stream indexes are global) as a non-text track, and no transcode output
+offers to deliver it. Every
 route reads one classification, `plurx_core::tracks::SubtitleKind`. It is
 absent when no subtitle is selected, and it says nothing about which
 transport carries the result. Older clients ignore it.

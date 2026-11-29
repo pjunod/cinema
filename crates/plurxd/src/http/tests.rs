@@ -21311,7 +21311,8 @@ async fn an_hdr_burn_of_a_track_stored_as_empty_is_the_copy_it_asked_for() {
 /// classification. Before the shared `SubtitleKind` it was reported as text
 /// (`text: true`, `subtitle_route: "sidecar"`), its `.vtt` request reached
 /// ffmpeg and came back 500, and it was offered for translation. Beside it, a
-/// teletext track no decoder here can read is listed but refused plainly.
+/// teletext track no decoder here can read is not offered, and an explicit
+/// ask for it is refused plainly.
 #[tokio::test]
 async fn a_dvb_subtitle_is_an_image_track_on_every_native_route() {
     let (app, state) = test_state();
@@ -21377,7 +21378,17 @@ async fn a_dvb_subtitle_is_an_image_track_on_every_native_route() {
 
     let (status, teletext) = call(&app, decision(1)).await;
     assert_eq!(status, StatusCode::OK, "{teletext}");
-    assert_eq!(teletext["subtitles"][1]["text"], false, "{teletext}");
+    let listed = teletext["subtitles"]
+        .as_array()
+        .expect("subtitles")
+        .iter()
+        .map(|track| track["index"].as_i64().expect("index"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        vec![0],
+        "a track no client can be given is never offered: {teletext}"
+    );
     assert_eq!(
         teletext["selection"]["subtitle_route"], "unavailable",
         "{teletext}"

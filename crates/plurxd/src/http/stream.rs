@@ -1155,10 +1155,18 @@ fn overlay_for_caller(served: bool, caps: Option<&plurx_core::playback::DeviceCa
     served && caps.is_none_or(|caps| caps.renders_subtitle_overlay(crate::pgs_overlay::PROTOCOL))
 }
 
+/// The subtitle tracks a client may offer. A track no decoder here can read
+/// (`SubtitleKind::Undeliverable`, e.g. DVB teletext) is left out: every
+/// client reads `text: false` as "burn it", and a burn of such a track can
+/// only be refused, so listing it would turn a pick into a failed start.
+/// `index` stays the track's position among the probe's subtitle streams, so
+/// the list may be sparse; an explicit `subtitle=N` for a left-out track still
+/// answers `subtitle_route: "unavailable"`.
 fn sub_tracks(file: &MediaFile, overlay_enabled: bool) -> Vec<SubTrackDto> {
     file.subtitle_streams
         .iter()
         .enumerate()
+        .filter(|(_, s)| subtitle_kind(&s.codec) != SubtitleKind::Undeliverable)
         .map(|(i, s)| SubTrackDto {
             source: if file.downloaded_subtitle(i as i64).is_some() {
                 "downloaded"

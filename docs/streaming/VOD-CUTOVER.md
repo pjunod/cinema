@@ -74,6 +74,7 @@ status explicit:
 | The selected FFmpeg executable, loaded dependency closure, font inputs, or encoder graph cannot be attested | 503 `vod_engine_unattested` |
 | Missing or unusable frame cadence | 422 `vod_frame_cadence_unknown` |
 | Selected audio or subtitle track absent from the exact probe | 422 `vod_audio_track_missing` or `vod_subtitle_track_missing` |
+| Selected subtitle has no decoder on this server (teletext, ARIB, TTML, an unknown codec) | 422 `vod_subtitle_undeliverable` |
 | Missing duration, varying parameter sets, or empty plan | 422 `vod_source_unsupported` |
 | Owner takeover that needs a new immutable handle | 409 `vod_reopen_required` |
 | The owning node is gone and a successor may still claim the session | 503 `media_owner_transition`, carrying `film_position_ms` |

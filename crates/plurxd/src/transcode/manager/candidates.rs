@@ -1347,7 +1347,7 @@ impl TranscodeManager {
             }
             // A selected subtitle no graph can draw has no candidate at all;
             // looking one up without the burn would offer the picture without
-            // the subtitle the viewer chose.
+            // the subtitle the viewer chose, so the selection says why instead.
             let subtitle_burn = match subtitle {
                 Some(subtitle_index) => match file
                     .subtitle_streams
@@ -1355,7 +1355,19 @@ impl TranscodeManager {
                     .map(|stream| transcode::SubtitleBurn::for_codec(subtitle_index, &stream.codec))
                 {
                     Some(Ok(burn)) => Some(burn),
-                    _ => continue,
+                    Some(Err(refusal)) => {
+                        if selected.is_some() {
+                            selected_unavailable = Some(refusal.to_string());
+                        }
+                        continue;
+                    }
+                    None => {
+                        if selected.is_some() {
+                            selected_unavailable =
+                                Some(format!("subtitle stream {subtitle_index} is missing"));
+                        }
+                        continue;
+                    }
                 },
                 None => None,
             };
