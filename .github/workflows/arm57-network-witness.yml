@@ -1,0 +1,111 @@
+name: ARM package network witness
+
+on: workflow_dispatch
+
+jobs:
+  witness:
+    name: ARM57 BuildKit DNS and Clippy transfer
+    if: github.server_url != 'https://github.com' && (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/arm57-network-witness')
+    runs-on: [self-hosted, Linux, ARM64, lab, ci-arm64]
+    concurrency:
+      group: plurx-apple-silicon-heavy
+      cancel-in-progress: false
+    timeout-minutes: 2
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify a complete Clippy transfer in a bounded native BuildKit driver
+        run: |
+          set -euo pipefail
+          test "$(uname -s)/$(uname -m)" = Linux/aarch64
+          case "$(realpath -e "$GITHUB_WORKSPACE")" in
+            /opt/forgejo-package-runner/_work/*/hostexecutor) ;;
+            *) exit 1 ;;
+          esac
+
+          export DOCKER_HOST=unix:///var/run/docker.sock
+          unset DOCKER_CONTEXT BUILDX_CONFIG BUILDKIT_HOST HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          test "$(timeout 8s docker info --format '{{.Name}}/{{.OSType}}/{{.Architecture}}')" = lima-plurx-package-arm/linux/aarch64
+          running="$(timeout 5s docker ps -q)"
+          test -z "$running"
+          digest=sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+          expected="moby/buildkit@$digest"
+          test "$(docker image inspect "$expected" --format '{{.Id}}')" = "$digest"
+
+          scratch="$(mktemp -d "$RUNNER_TEMP/arm57-net.XXXXXXXX")"
+          name="arm57-net-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="127.0.0.1:1/$name:local"
+          node="buildx_buildkit_${name}0"
+          tagged=0
+          created=0
+          cleanup() {
+            result=$?
+            trap - EXIT
+            if (( created )); then
+              timeout 12s docker buildx rm "$name" || result=1
+              if docker container inspect "$node" >/dev/null 2>&1 ||
+                docker volume inspect "${node}_state" >/dev/null 2>&1; then
+                echo "Residual witness resources for $name" >&2
+                result=1
+              fi
+            fi
+            if (( tagged )); then
+              docker image rm "$tag" >/dev/null || result=1
+            fi
+            rm -rf -- "$scratch"
+            exit "$result"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT TERM
+          [[ "$name" =~ ^arm57-net-[0-9]+-[0-9]+$ ]]
+          mkdir -p "$scratch/docker" "$scratch/context/root/etc"
+          export DOCKER_CONFIG="$scratch/docker"
+          cd "$scratch/context"
+
+          # Use the guest's installed client, libraries and public CA bundle.
+          # The BuildKit worker supplies its own resolver configuration.
+          for tool in /usr/bin/{curl,dash,getent,sha256sum,sleep,timeout}; do
+            cp -L --parents "$tool" root
+            dependencies="$(ldd "$tool")"
+            [[ "$dependencies" != *'not found'* ]]
+            while read -r lib; do
+              cp -L --parents "$lib" root
+            done < <(awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' <<<"$dependencies")
+          done
+          cp -L --parents /lib/ld-linux-aarch64.so.1 /etc/ssl/certs/ca-certificates.crt root
+          printf '%s\n' 'hosts: files dns' > root/etc/nsswitch.conf
+          cat > root/probe <<'PROBE'
+          set -eu
+          url=https://static.rust-lang.org/dist/2026-07-16/clippy-1.97.1-aarch64-unknown-linux-gnu.tar.xz
+          for round in 1 2 3; do
+            printf 'BuildKit DNS sample %s\n' "$round"
+            /usr/bin/timeout 4s /usr/bin/getent ahostsv4 static.rust-lang.org
+            /usr/bin/sleep 1
+          done
+          /usr/bin/curl -q --noproxy '*' --proto '=https' \
+            --cacert /etc/ssl/certs/ca-certificates.crt --fail --silent --show-error \
+            --connect-timeout 5 --max-time 30 --max-filesize 8388608 --output /component "$url"
+          printf '%s\n' 'd8bac7b0ba5ca9bb868ccb9e367a1d52f4837f3ebf4892eaf64cda37ce362bb5  /component' |
+            /usr/bin/sha256sum --check --strict
+          PROBE
+          cat > Dockerfile <<'DOCKERFILE'
+          FROM scratch
+          COPY root/ /
+          RUN ["/usr/bin/dash", "/probe"]
+          DOCKERFILE
+
+          # A local alias keeps Buildx from making a public builder-image pull.
+          running="$(timeout 5s docker ps -q)"
+          test -z "$running"
+          docker image tag "$expected" "$tag"
+          tagged=1
+          timeout 10s docker buildx create --name "$name" --driver docker-container \
+            --driver-opt "image=$tag,memory=384m,memory-swap=384m,cpu-period=100000,cpu-quota=50000" >/dev/null
+          created=1
+          timeout 18s docker buildx inspect --bootstrap "$name"
+          limits="$(docker inspect --format '{{.HostConfig.Memory}}/{{.HostConfig.MemorySwap}}/{{.HostConfig.CpuPeriod}}/{{.HostConfig.CpuQuota}}' "$node")"
+          test "$limits" = 402653184/402653184/100000/50000
+          test "$(docker inspect --format '{{.Image}}' "$node")" = "$digest"
+          timeout --kill-after=3s 55s docker buildx build --builder "$name" --network default \
+            --platform linux/arm64 --no-cache --progress plain --output type=cacheonly .
