@@ -7135,13 +7135,28 @@ impl HiqliteAuthStore {
         let mut statements = Vec::new();
         #[cfg(feature = "hiqlite-contract-tests")]
         {
-            use super::adaptive_resource_attempts::{transactions::Backend, validation};
-            let layout = self.attempt_layout().await?;
-            statements.extend(
-                validation::reset_statements_for(layout, self.attempt_outage_fence())
-                    .into_iter()
-                    .map(|sql| (sql, params!())),
-            );
+            use super::adaptive_resource_attempts::{schema, transactions::Backend, validation};
+            let absent = schema::absent_guard();
+            let state = self
+                .attempt_read(format!("SELECT json_quote({absent}) AS payload"))
+                .await?;
+            let reset = match state.as_slice() {
+                // The membership harness can bootstrap without this optional schema.
+                // Recheck absence in the same transaction as the ordinary reset.
+                [value] if value == "1" => vec![format!(
+                    "INSERT INTO sharing_source_dispatch_guard SELECT 1,0 WHERE NOT({absent})"
+                )],
+                [value] if value == "0" => validation::reset_statements_for(
+                    self.attempt_layout().await?,
+                    self.attempt_outage_fence(),
+                ),
+                _ => {
+                    return Err(StoreError::Migration(
+                        "ambiguous adaptive reset schema".into(),
+                    ))
+                }
+            };
+            statements.extend(reset.into_iter().map(|sql| (sql, params!())));
         }
         statements.extend(vec![
             ("DELETE FROM delegation_grants".to_owned(), params!()),
