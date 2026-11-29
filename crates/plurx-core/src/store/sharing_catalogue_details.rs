@@ -625,7 +625,7 @@ mod tests {
             ("a FEL recipe verdict", "UPDATE files SET probe_json=json_set(json_remove(probe_json,'$.plurx_dv_fel_requests_v3.r'),'$.plurx_dv_fel_variants_v3',json('{\"r\":{\"verdict\":{\"measured_at_ms\":1}}}'))"),
             ("a FEL verdict", "UPDATE files SET probe_json=json_set(probe_json,'$.plurx_dv_fel_v1',json('{\"verdict\":\"qualified\"}'))"),
             ("the title's removal", "UPDATE files SET probe_json=json_remove(probe_json,'$.plurx_dv_title_v1')"),
-            ("an unnamed future graft", "UPDATE files SET probe_json=json_set(probe_json,'$.some_later_measurement',json('[1,2,3]'))"),
+            ("an unnamed future graft", "UPDATE files SET probe_json=json_set(probe_json,'$.plurx_some_later_measurement_v1',json('[1,2,3]'))"),
         ] {
             store
                 .sharing_txn(vec![(sql.into(), vec![])])
