@@ -949,6 +949,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (listed) api().addToList(itemId, list) else api().removeFromList(itemId, list)
     }
 
+    /**
+     * Ask the server to prepare this file's enhancements (a one-time title
+     * scan request). 200 and 202 are both acceptance; the Picture row is then
+     * re-asked rather than guessed.
+     */
+    suspend fun prepareEnhancements(fileId: Long): Boolean = api().prepareEnhancements(fileId).isSuccessful
+
     suspend fun setWatched(itemId: Long, watched: Boolean): Int = if (watched) {
         api().markWatched(itemId).updated
     } else {

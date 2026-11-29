@@ -2,6 +2,7 @@ package tv.plurx.app.data
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -113,8 +114,53 @@ class ModelContractTest {
         val file = fixture.item_detail.files.single()
         assertEquals(7, file.dv_profile)
         assertEquals("Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base", file.dv_facts)
-        assertEquals("EL dropped · plays as 8.1", file.plays_on.single().label)
-        assertTrue(file.plays_on.single().el_dropped)
+
+        // The Picture row for the asking device, and the player's pending stage.
+        val picture = checkNotNull(fixture.decision.picture)
+        assertEquals("Dolby Vision 8.1", picture.now)
+        assertEquals("Full FEL after a title scan", picture.next)
+        assertEquals("can_prepare", picture.state)
+        assertEquals("prepare", picture.action)
+        assertEquals(listOf("title_scan", "qualify_fel", "ready"), picture.stages.map { it.id })
+        assertEquals("Not queued", picture.stages.first().detail)
+        assertEquals(listOf("todo", "todo", "todo"), picture.stages.map { it.state })
+
+        val status = json.parseToJsonElement(wire).jsonObject.getValue("control_enhancement_status")
+        val generation = "00000000-0000-0000-0000-000000000004"
+        val parsed = checkNotNull(EnhancementStatus.fromJson(status, generation))
+        assertEquals("qualifying", parsed.stage)
+        assertEquals("qualifying", parsed.chipWord)
+        assertEquals("qualification_pending", parsed.reasonCode)
+        assertEquals("job", parsed.blocking!!.type)
+        assertEquals("dv_title_scan", parsed.blocking!!.kind)
+        assertEquals("0b7b2c5e-1f1a-4c3e-9a8f-6f1d2e3c4b5a", parsed.blocking!!.jobId)
+        // Only the current generation counts.
+        assertNull(EnhancementStatus.fromJson(status, "00000000-0000-0000-0000-000000000005"))
+        assertNull(EnhancementStatus.fromJson(status, null))
+        // The item route no longer lists the account's devices.
+        assertFalse(wire.contains("plays_on"))
+    }
+
+    @Test
+    fun enhancementStatusDropsWhatItCannotRender() {
+        val generation = "g-1"
+        fun parse(text: String) = EnhancementStatus.fromJson(json.parseToJsonElement(text), generation)
+        assertEquals("starting", parse("""{"generation":"g-1","stage":"first_frame"}""")!!.chipWord)
+        assertEquals("preparing", parse("""{"generation":"g-1","stage":"preparing",
+            "blocking":{"type":"slot_trial"}}""")!!.chipWord)
+        // Declined is a stage but not a pending one: no chip word.
+        assertNull(parse("""{"generation":"g-1","stage":"declined","reason":"no"}""")!!.chipWord)
+        assertNull(parse("""{"generation":"g-1","stage":"active"}"""))
+        assertNull(parse("""{"generation":"g-1","stage":"qualifying","reason":"  "}"""))
+        assertNull(parse("""{"stage":"qualifying"}"""))
+        // An unknown blocking type is dropped, not guessed.
+        assertNull(parse("""{"generation":"g-1","stage":"qualifying","blocking":{"type":"x"}}""")!!.blocking)
+    }
+
+    @Test
+    fun aDecisionWithoutAPictureLeavesTheRowHidden() {
+        val old = json.decodeFromString<Decision>("""{"file_id":1,"method":"direct","play_url":"/x"}""")
+        assertNull(old.picture)
     }
 
     @Test
@@ -214,12 +260,7 @@ class ModelContractTest {
                 "id": 90, "filename": "uhd-fel.mkv",
                 "dv_profile": 7, "dv_level": 6, "dv_bl_compat_id": 6,
                 "dv_el_present": true, "dv_el_kind": "fel",
-                "dv_facts": "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base",
-                "plays_on": [
-                  {"id": "abc", "device": "Phone", "client": "plurx-android",
-                   "label": "EL dropped · plays as 8.1", "method": "remux",
-                   "el_dropped": true, "full_quality": false}
-                ]
+                "dv_facts": "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base"
               }, {"id": 91, "filename": "1080p.mkv"}]
             }""".trimIndent(),
         )
@@ -228,14 +269,9 @@ class ModelContractTest {
         assertEquals(6, fel.dv_bl_compat_id)
         assertEquals("fel", fel.dv_el_kind)
         assertEquals("Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base", fel.dv_facts)
-        val phone = fel.plays_on.single()
-        assertEquals("Phone", phone.device)
-        assertTrue(phone.el_dropped)
-        assertFalse(phone.full_quality)
         val sdr = detail.files.last()
         assertNull(sdr.dv_profile)
         assertNull(sdr.dv_facts)
-        assertEquals(emptyList<PlaysOnDto>(), sdr.plays_on)
     }
 
     /**
