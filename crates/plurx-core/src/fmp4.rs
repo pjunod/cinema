@@ -2381,8 +2381,8 @@ pub use dvh1::validate_rolling_dvh1_fragment;
 #[path = "fmp4/hdr10plus.rs"]
 mod hdr10plus;
 pub use hdr10plus::{
-    annexb_nals, annexb_st2094_40, av1_st2094_40, is_st2094_40, sample_st2094_40, write_st2094_40_fragment,
-    Hdr10PlusFrames, Hdr10PlusTimeline, Hdr10PlusWritten,
+    annexb_nals, annexb_st2094_40, av1_st2094_40, is_st2094_40, sample_st2094_40,
+    write_st2094_40_fragment, Hdr10PlusFrames, Hdr10PlusTimeline, Hdr10PlusWritten,
 };
 
 #[path = "fmp4/hdr10_index.rs"]

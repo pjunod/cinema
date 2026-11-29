@@ -24,6 +24,7 @@ pub mod dv_refit_title;
 pub mod dvconvert;
 mod encoder;
 mod enhancement_rate;
+pub mod hdr10plus_scan;
 pub mod health;
 pub mod hevc_census;
 mod hevc_scan;
@@ -35,7 +36,6 @@ mod recipe;
 pub mod split_master;
 mod vod;
 mod vod_copy_layout;
-pub mod hdr10plus_scan;
 pub mod vod_hdr10plus;
 
 pub use avc_qualification::QualifiedSdrAvc;

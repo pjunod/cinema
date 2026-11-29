@@ -26,11 +26,11 @@ pub mod domain;
 pub mod dvr;
 pub mod error;
 pub mod fmp4;
-pub mod hdr10plus_gen;
 #[cfg(unix)]
 pub mod fs_secure;
 #[cfg(windows)]
 pub mod fs_secure_windows;
+pub mod hdr10plus_gen;
 #[cfg(windows)]
 pub use fs_secure_windows as fs_secure;
 pub mod channel_subjects;
