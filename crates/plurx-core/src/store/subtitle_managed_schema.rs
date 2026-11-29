@@ -428,6 +428,14 @@ mod tests {
             ("artifact", "subtitle_text_translate_artifact"),
         ] {
             queued(&conn, id, kind, &serde_json::json!({"kind":kind,"file_id":1,"source_size":100,"source_mtime":20,"target_node_id":"node-a","admin_user_id":1}).to_string());
+            // Current workers require a live waiter for the requesting account.
+            conn.execute(
+                "UPDATE background_job_waiters
+                 SET request_scope='subtitle-text-user:1', consumer_kind='subtitle_text_translation'
+                 WHERE job_id=?1",
+                [id],
+            )
+            .expect("live subtitle waiter for the fixture");
             assert!(!claim_raw(&conn, id, kind), "v2 fences every text reader");
         }
         let before: String = conn.query_row("SELECT json_group_array(json_object('resource',resource_key,'slot',slot,'job',job_id,'fence',fence,'expiry',expires_at_ms)) FROM background_job_reservations", [], |row|row.get(0)).expect("active reservation");
