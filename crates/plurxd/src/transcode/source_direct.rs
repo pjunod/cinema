@@ -914,6 +914,7 @@ impl TranscodeManager {
                 finished: false,
                 bodies: 0,
                 planned_session: None,
+                startup_failure_stage: None,
                 native: None,
                 presentation_probe: None,
                 direct_start: None,
