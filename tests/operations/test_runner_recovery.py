@@ -53,6 +53,7 @@ class RunnerRecoveryCase(unittest.TestCase):
         result = self.run_pass(available=11)
         self.assertFalse(any(c[1] == "start" for c in self.commands))
         self.assertIn("insufficient host memory", result["deferred"][0])
+        self.assertIn("insufficient host memory: 11.0 GiB free, 12.0 GiB required", result["deferred"][0])
 
     def test_intentional_maintenance_is_not_undone(self):
         self.instance["expanded_config"]["boot.autostart"] = "false"

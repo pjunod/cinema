@@ -347,8 +347,10 @@ def recover(config, state, *, execute=command, memory=available_memory, now=None
                     defer(f"{name}: restart backoff")
                     continue
                 # Boot only when the full configured allocation leaves host headroom.
-                if boot_headroom() < (managed["memory_gib"] * GIB + reserve):
-                    defer(f"{name}: insufficient host memory")
+                headroom = boot_headroom()
+                required = managed["memory_gib"] * GIB + reserve
+                if headroom < required:
+                    defer(f"{name}: insufficient host memory: {headroom / GIB:.1f} GiB free, {required / GIB:.1f} GiB required")
                     continue
                 if Path(maintenance).exists() or paused_reason(paused_dir,name):
                     defer(f"{name}: maintenance intent observed before admission")
