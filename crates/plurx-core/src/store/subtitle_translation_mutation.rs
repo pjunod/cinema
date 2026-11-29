@@ -288,14 +288,14 @@ const MUTATE: &str = concat!(
  SELECT body,(SELECT outcome_json FROM subtitle_translation_requests WHERE user_id=json_extract(body,'$.user_id') AND request_id=json_extract(body,'$.request_id')) previous,
  (SELECT body_digest FROM subtitle_translation_requests WHERE user_id=json_extract(body,'$.user_id') AND request_id=json_extract(body,'$.request_id')) previous_digest FROM input),
  selected AS MATERIALIZED(SELECT *,COALESCE(json_extract(body,'$.action.operation_id'),(SELECT id FROM subtitle_translation_operations WHERE recipe_key=json_extract(body,'$.recipe_key')),json_extract(body,'$.allocated_operation_id')) op_id FROM prior),
- classified AS MATERIALIZED(SELECT *,CASE
+ active_finishes AS MATERIALIZED("#,
+    super::subtitle_translation_read::finish_slots!(),
+    r#"), classified AS MATERIALIZED(SELECT *,CASE
  WHEN json_extract(body,'$.user_id')!=0 AND NOT EXISTS(SELECT 1 FROM users WHERE id=json_extract(body,'$.user_id') AND (is_admin=1 OR json_extract(body,'$.action.action') IN ('release','release_viewer') OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END))) THEN 'forbidden'
  WHEN json_extract(body,'$.user_id')=0 AND json_extract(body,'$.action.action')='create'
  AND NOT EXISTS(SELECT 1 FROM settings cfg WHERE cfg.key='subtitles.ai.v1' AND CASE WHEN json_valid(cfg.value) THEN json_extract(cfg.value,'$.version')=1 AND json_type(cfg.value,'$.ahead_of_time')='true' ELSE 0 END) THEN 'disabled'
  WHEN json_extract(body,'$.user_id')=0 AND json_extract(body,'$.action.action')='retarget'
- AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op_id AND finish.requested_by=0 AND "#,
-    super::ai_subtitles::finish_owner_authorized!(),
-    r#")
+ AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op_id AND finish.requested_by=0 AND finish.operation_id IN (SELECT operation_id FROM active_finishes))
  THEN 'forbidden'
  WHEN previous IS NOT NULL AND previous_digest!=json_extract(body,'$.body_digest') THEN 'request_conflict'
  WHEN previous IS NOT NULL THEN 'replay'
@@ -323,14 +323,11 @@ const MUTATE: &str = concat!(
  WHEN json_extract(body,'$.action.action')='create' AND json_type(body,'$.action.finish')='true'
  AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands WHERE operation_id=op_id)
  AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations WHERE id=op_id AND state='complete')
- AND ((SELECT count(*) FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
-       WHERE op.stopped=0 AND op.state NOT IN ('failed','complete'))>=16
+ AND ((SELECT count(*) FROM active_finishes)>=16
    OR (json_extract(body,'$.user_id')=0 AND
-       (SELECT count(*) FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
-        WHERE finish.requested_by=0 AND op.stopped=0 AND op.state NOT IN ('failed','complete'))>=12)
+       (SELECT count(*) FROM active_finishes WHERE requested_by=0)>=12)
    OR (json_extract(body,'$.user_id')>0 AND NOT EXISTS(SELECT 1 FROM users WHERE id=json_extract(body,'$.user_id') AND is_admin=1)
-       AND (SELECT count(*) FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
-       WHERE finish.requested_by=json_extract(body,'$.user_id') AND op.stopped=0 AND op.state NOT IN ('failed','complete'))>=2))
+       AND (SELECT count(*) FROM active_finishes WHERE requested_by=json_extract(body,'$.user_id'))>=2))
  THEN 'demand_quota'
  WHEN json_extract(body,'$.action.action')='create' AND NOT EXISTS(SELECT 1 FROM files WHERE id=json_extract(body,'$.action.source.file_id') AND size=json_extract(body,'$.action.source.source_size') AND mtime=json_extract(body,'$.action.source.source_mtime') AND probe_json IS NOT NULL) THEN 'source_changed'
  WHEN json_extract(body,'$.action.action') IN ('create','retry_operation','retry_range') AND json_extract(body,'$.action.playback_id')!='' AND NOT EXISTS(SELECT 1 FROM subtitle_translation_demands WHERE operation_id=op_id AND operation_epoch=(SELECT operation_epoch FROM subtitle_translation_operations WHERE id=op_id) AND user_id=json_extract(body,'$.user_id') AND playback_id=json_extract(body,'$.action.playback_id') AND released=0 AND expires_at_ms>json_extract(body,'$.now_ms')) AND (
@@ -344,19 +341,15 @@ const MUTATE: &str = concat!(
  WHEN json_extract(body,'$.action.action')='stop' AND EXISTS(SELECT 1 FROM subtitle_translation_operations WHERE id=op_id AND stopped=1) THEN 'already_stopped'
  WHEN json_extract(body,'$.action.action') IN ('create','demand') AND EXISTS(SELECT 1 FROM subtitle_translation_operations WHERE id=op_id AND (stopped=1 OR state='failed')) THEN 'stopped'
  WHEN json_extract(body,'$.action.action') IN ('demand','release') AND NOT EXISTS(SELECT 1 FROM subtitle_translation_demands WHERE id=json_extract(body,'$.action.demand_id') AND operation_id=op_id AND operation_epoch=json_extract(body,'$.action.expected_operation_epoch') AND generation=json_extract(body,'$.action.expected_generation') AND generation<9223372036854775807 AND user_id=json_extract(body,'$.user_id') AND playback_id=json_extract(body,'$.action.playback_id') AND released=0) THEN 'demand_conflict'
- WHEN json_extract(body,'$.action.action')='retarget' AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations op JOIN files f ON f.id=op.file_id WHERE op.id=op_id AND op.operation_epoch=json_extract(body,'$.action.expected_operation_epoch') AND op.view_revision=json_extract(body,'$.action.expected_view_revision') AND op.preparation_job_id=json_extract(body,'$.action.expected_preparation_job_id') AND op.target_node_id=json_extract(body,'$.action.expected_target_node_id') AND op.stopped=0 AND op.state NOT IN ('failed','stopped','complete') AND f.size=json_extract(op.source_json,'$.source_size') AND f.mtime=json_extract(op.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL AND (EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND finish.requested_by=json_extract(body,'$.user_id') AND "#,
-    super::ai_subtitles::finish_owner_authorized!(),
-    r#") OR EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.user_id=json_extract(body,'$.user_id') AND d.released=0 AND d.expires_at_ms>json_extract(body,'$.now_ms') AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))) AND NOT __READABLE_OPERATION__) THEN 'state_conflict'
+ WHEN json_extract(body,'$.action.action')='retarget' AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations op JOIN files f ON f.id=op.file_id WHERE op.id=op_id AND op.operation_epoch=json_extract(body,'$.action.expected_operation_epoch') AND op.view_revision=json_extract(body,'$.action.expected_view_revision') AND op.preparation_job_id=json_extract(body,'$.action.expected_preparation_job_id') AND op.target_node_id=json_extract(body,'$.action.expected_target_node_id') AND op.stopped=0 AND op.state NOT IN ('failed','stopped','complete') AND f.size=json_extract(op.source_json,'$.source_size') AND f.mtime=json_extract(op.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL AND (EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND finish.requested_by=json_extract(body,'$.user_id') AND finish.operation_id IN (SELECT operation_id FROM active_finishes)) OR EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.user_id=json_extract(body,'$.user_id') AND d.released=0 AND d.expires_at_ms>json_extract(body,'$.now_ms') AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))) AND NOT __READABLE_OPERATION__) THEN 'state_conflict'
  WHEN json_extract(body,'$.action.action')='retry_operation' AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations WHERE id=op_id AND view_revision=json_extract(body,'$.action.expected_view_revision') AND state=json_extract(body,'$.action.expected_state') AND (stopped=1 OR (state='failed' AND retryable=1))) THEN 'state_conflict'
  WHEN json_extract(body,'$.action.action')='retry_operation' AND json_extract(body,'$.action.playback_id')=''
   AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands WHERE operation_id=op_id) THEN 'state_conflict'
  WHEN json_extract(body,'$.action.action')='retry_operation'
   AND EXISTS(SELECT 1 FROM subtitle_translation_finish_demands WHERE operation_id=op_id)
-  AND ((SELECT count(*) FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
-       WHERE op.stopped=0 AND op.state NOT IN ('failed','complete'))>=16
+  AND ((SELECT count(*) FROM active_finishes)>=16
    OR (NOT EXISTS(SELECT 1 FROM users WHERE id=json_extract(body,'$.user_id') AND is_admin=1)
-       AND (SELECT count(*) FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
-       WHERE finish.requested_by=json_extract(body,'$.user_id') AND op.stopped=0 AND op.state NOT IN ('failed','complete'))>=2))
+       AND (SELECT count(*) FROM active_finishes WHERE requested_by=json_extract(body,'$.user_id'))>=2))
  THEN 'demand_quota'
  WHEN json_extract(body,'$.action.action')='retry_range' AND NOT EXISTS(SELECT 1 FROM subtitle_translation_operations op JOIN subtitle_translation_ranges r ON r.operation_id=op.id AND r.operation_epoch=op.operation_epoch WHERE op.id=op_id AND op.state='partial' AND op.stopped=0 AND r.core_index=json_extract(body,'$.action.core_index') AND r.range_revision=json_extract(body,'$.action.expected_range_revision') AND r.state='failed' AND r.retryable=1 AND r.attempts<3 AND r.range_revision<9223372036854775807) THEN 'range_conflict'
  ELSE 'accepted' END outcome FROM selected)

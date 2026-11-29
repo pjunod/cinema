@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import tv.plurx.app.data.Session
 import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemDetail
@@ -948,15 +949,19 @@ private fun TrackFactsCard(
             }
         }
     }
+    val aiSelection = remember(file.id, Session.playbackAuthorization().generation) { ItemSubtitleSelection() }
     TrackFactsSection(
         file = file,
         enabled = enabled,
         tracks = tracks,
         subtitleNotice = preplaySubtitleNotice(cost),
-        onTracks = onTracks,
+        onTracks = { picked ->
+            aiSelection.cancel()
+            onTracks(picked)
+        },
     )
     if (file.video_codec != null) {
-        AISubtitleItemSection(vm, file, enabled, tracks, onSubtitlesChanged) { choice ->
+        AISubtitleItemSection(vm, file, enabled, tracks, aiSelection, onSubtitlesChanged) { choice ->
             onTracks(tracks.copy(subtitle = choice))
         }
     }

@@ -1146,6 +1146,12 @@ pub(crate) async fn describe(
             "No worker is ready to create these subtitles",
         )
     };
+    // An exact online match can satisfy Auto without creating another AI job.
+    let (blocked, selected) = if auto_download && blocked["code"] == "quota" {
+        (Value::Null, None)
+    } else {
+        (blocked, selected)
+    };
     let source_descriptor = selected.map(|source| match source {
         selection::Source::Text(track, language) => {
             json!({"kind":"subtitle","index":track.index,"language":language,"detected":false})
@@ -1154,7 +1160,7 @@ pub(crate) async fn describe(
             json!({"kind":"audio","index":track.index,"language":language,"detected":false})
         }
     });
-    let alternatives = if text_ready && audio_ready {
+    let alternatives = if selected.is_some() && text_ready && audio_ready {
         vec![json!({"route":"audio","label":"Use the audio instead"})]
     } else {
         Vec::new()

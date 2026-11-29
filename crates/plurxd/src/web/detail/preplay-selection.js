@@ -88,10 +88,14 @@ async function askDecision(fileId, force, sel, signal=null, incumbent=null){
 // `audio=` keeps its previous verdict byte-for-byte (docs/PLAYBACK.md), and
 // that is what stops an untouched picker from turning a direct play into a
 // remux for no reason.
-function setPrePlay(fileId, kind, raw){
+function setPrePlay(fileId, kind, raw, subtitleTrackId=null){
   const cur=PREPLAY[playbackFileKey(fileId)]||{audio:null,subtitle:null};
   const next=Object.assign({},cur);
   next[kind] = raw===""||raw==null ? null : Number(raw);
+  if(kind==="subtitle"){
+    if(subtitleTrackId&&next.subtitle!=null&&next.subtitle>=0)next.subtitleTrackId=subtitleTrackId;
+    else delete next.subtitleTrackId;
+  }
   PREPLAY[playbackFileKey(fileId)] = (next.audio==null&&next.subtitle==null) ? null : next;
   prePlayPreview(fileId);
 }
@@ -111,7 +115,7 @@ function prePlayPickers(f){
   const sel=prePlaySelection(context)||{audio:null,subtitle:null};
   const defAudio=auds.find(a=>a.index===ad.selected_index);
   const defSub=subs.find(s=>s.index===sd.selected_index);
-  const opt=(value,label,on)=>`<option value="${esc(String(value))}"${on?" selected":""}>${esc(label)}</option>`;
+  const opt=(value,label,on,trackId=null)=>`<option value="${esc(String(value))}"${trackId?` data-track-id="${esc(trackId)}"`:""}${on?" selected":""}>${esc(label)}</option>`;
   const audioField=auds.length>1?`<div class="ppfield">
       <label for="pp-a-${id}">Audio</label>
       <select id="pp-a-${id}" onchange="setPrePlay(${idArg},'audio',this.value)">
@@ -120,10 +124,10 @@ function prePlayPickers(f){
       </select></div>`:"";
   const subField=`<div id="pp-sub-field-${id}">${subs.length?`<div class="ppfield">
       <label for="pp-s-${id}">Subtitles</label>
-      <select id="pp-s-${id}" onchange="setPrePlay(${idArg},'subtitle',this.value)">
+      <select id="pp-s-${id}" onchange="setPrePlay(${idArg},'subtitle',this.value,this.selectedOptions[0]?.dataset.trackId)">
         ${opt("",defSub?`Default · ${subFactLabel(defSub)}`:"Default · Off",sel.subtitle==null)}
         ${opt(-1,"Off",sel.subtitle===-1)}
-        ${subs.map(s=>opt(s.index,subFactLabel(s),sel.subtitle===s.index)).join("")}
+        ${subs.map(s=>opt(s.index,subFactLabel(s),sel.subtitle===s.index,s.track_id)).join("")}
       </select></div>`:""}</div>`;
   return wrap(`<div class="preplay">
     <div class="pprow">${audioField}${subField}</div>${find}${generate}${ai}

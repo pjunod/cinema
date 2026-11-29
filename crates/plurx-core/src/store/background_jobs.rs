@@ -153,6 +153,30 @@ macro_rules! text_admission {
     AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.ai.v1' AND CASE WHEN json_valid(value) THEN json_extract(value,'$.version')=1 AND json_type(value,'$.translate_text')='true' ELSE 0 END)))"#) };
 }
 
+// A detached finish keeps its receipt. Live requests get the user's slots
+// first, then the oldest distinct pending finishes can spend any spare slots.
+macro_rules! text_finish_fits_user_budget {
+    ($now:literal) => {
+        concat!(
+            "(",
+            $crate::store::ai_subtitles::active_ai_work!("u.id", $now, "NULL", "admitted_waiter.job_id"),
+            r#"+(SELECT count(DISTINCT earlier.job_id)
+      FROM background_job_waiters earlier JOIN background_jobs earlier_job ON earlier_job.id=earlier.job_id
+      WHERE earlier.request_scope=admitted_waiter.request_scope
+        AND earlier.consumer_kind='subtitle_text_finish' AND earlier.state='pending'
+        AND (earlier.deadline_ms IS NULL OR earlier.deadline_ms>"#, $now, r#")
+        AND earlier.job_id!=admitted_waiter.job_id
+        AND earlier_job.state IN ('queued','running','cancelling')
+        AND (earlier.created_at_ms,earlier.job_id)<(admitted_waiter.created_at_ms,admitted_waiter.job_id)
+        AND NOT EXISTS(SELECT 1 FROM background_job_waiters live
+          WHERE live.request_scope=earlier.request_scope AND live.job_id=earlier.job_id
+            AND live.consumer_kind='subtitle_text_translation' AND live.state='pending'
+            AND (live.deadline_ms IS NULL OR live.deadline_ms>"#, $now, r#")))<2)"#
+        )
+    };
+}
+pub(super) use text_finish_fits_user_budget;
+
 // Claims and publications authorize the waiter still asking for this work.
 // The producer payload continues to identify its exact local input and engine.
 macro_rules! text_worker_admission {
@@ -162,21 +186,23 @@ macro_rules! text_worker_admission {
       AND probe_json IS NOT NULL)
     AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.ai.v1' AND CASE WHEN json_valid(value)
       THEN json_extract(value,'$.version')=1 AND json_type(value,'$.translate_text')='true' ELSE 0 END)
-    AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id="#,$job,r#"
-      AND w.consumer_kind IN ('subtitle_text_translation','subtitle_text_finish') AND w.state='pending'
-      AND (w.deadline_ms IS NULL OR w.deadline_ms>"#,$now,r#")
-      AND ((w.request_scope='subtitle-text-user:0' AND EXISTS(SELECT 1 FROM settings ai_schedule
+    AND EXISTS(SELECT 1 FROM background_job_waiters admitted_waiter WHERE admitted_waiter.job_id="#,$job,r#"
+      AND admitted_waiter.consumer_kind IN ('subtitle_text_translation','subtitle_text_finish') AND admitted_waiter.state='pending'
+      AND (admitted_waiter.deadline_ms IS NULL OR admitted_waiter.deadline_ms>"#,$now,r#")
+      AND ((admitted_waiter.request_scope='subtitle-text-user:0' AND EXISTS(SELECT 1 FROM settings ai_schedule
         WHERE ai_schedule.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_schedule.value)
           THEN json_extract(ai_schedule.value,'$.version')=1 AND json_type(ai_schedule.value,'$.ahead_of_time')='true' ELSE 0 END)
         AND NOT EXISTS(SELECT 1 FROM subtitle_translation_schedule_exclusions skip
           WHERE skip.file_id=json_extract("#,$payload,r#",'$.file_id')
             AND skip.source_size=json_extract("#,$payload,r#",'$.source_size')
             AND skip.source_mtime=json_extract("#,$payload,r#",'$.source_mtime')))
-        OR EXISTS(SELECT 1 FROM users u WHERE u.id=CAST(substr(w.request_scope,20) AS INTEGER)
-          AND w.request_scope='subtitle-text-user:' || u.id
+        OR EXISTS(SELECT 1 FROM users u WHERE u.id=CAST(substr(admitted_waiter.request_scope,20) AS INTEGER)
+          AND admitted_waiter.request_scope='subtitle-text-user:' || u.id
           AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1'
             AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1
-              AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))))"#) };
+              AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END))
+          AND (u.is_admin=1 OR admitted_waiter.consumer_kind='subtitle_text_translation' OR "#,
+            $crate::store::background_jobs::text_finish_fits_user_budget!($now), r#"))))"#) };
 }
 pub(super) use text_worker_admission;
 
@@ -216,7 +242,7 @@ macro_rules! translation_admission {
     ($payload:literal,$now:literal,$job:literal,$fence:literal) => {
         translation_admission!(@current,$payload,$now,$job,$fence,
             concat!("(EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND ",
-                super::ai_subtitles::finish_owner_authorized!(), ") OR "),")")
+                super::subtitle_translation_read::finish_has_slot!(), ") OR "),")")
     };
     (@current,$payload:literal,$now:literal,$job:literal,$fence:literal,$finish:expr,$finish_close:literal) => { concat!(r#"EXISTS (SELECT 1 FROM subtitle_translation_operations op JOIN files f ON f.id=op.file_id
       JOIN settings config ON config.key='subtitles.ai.v1'

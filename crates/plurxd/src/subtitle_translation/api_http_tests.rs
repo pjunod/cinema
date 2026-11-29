@@ -2065,6 +2065,33 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
                 first
             );
 
+            let download_key = "subtitles.opensubtitles.api_key";
+            f.state
+                .store
+                .put_setting(download_key, "fixture-online-provider")
+                .await
+                .expect("configure online matches");
+            let with_matching =
+                crate::ai_subtitles::settings::TEST_ADMINS_ALL_ON.replace("admins", "everyone");
+            f.state
+                .store
+                .put_setting("subtitles.ai.v1", &with_matching)
+                .await
+                .expect("allow exact downloads");
+            let download = describe(files[2])
+                .await
+                .expect("describe download at quota")
+                .0;
+            assert_eq!(download["allowed"], true);
+            assert_eq!(download["route"], "download");
+            assert!(download["blocked"].is_null());
+            assert_eq!(download["alternatives"], json!([]));
+            f.state
+                .store
+                .put_setting(download_key, "")
+                .await
+                .expect("disable fixture provider");
+
             let second_playback = request();
             let joined = start(&f.viewer, files[0], &second_playback)
                 .await

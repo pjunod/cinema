@@ -24,9 +24,38 @@ import tv.plurx.app.data.Session
 import tv.plurx.app.player.PreplayTracks
 import tv.plurx.app.player.SubtitleChoice
 import tv.plurx.app.player.captionRead
+import tv.plurx.app.player.matchesAITrack
+import tv.plurx.app.player.terminalAIOperationError
 import tv.plurx.app.ui.components.TvTextButton
 import tv.plurx.app.ui.theme.Muted
 import java.util.UUID
+
+/** Only the item action that the viewer started may change their choice on completion. */
+internal class ItemSubtitleSelection {
+    class Request { var operationId: String? = null }
+    private var pending: Request? = null
+    private var retiredId: String? = null
+    fun observable(operation: AISubtitleOperation?) = operation?.takeUnless { it.id == retiredId }
+    fun retireFailedRead(id: String, displayed: String?, error: Exception): Boolean {
+        if (displayed != id || !terminalAIOperationError(error)) return false
+        retiredId = id
+        if (forOperation(id) != null) cancel()
+        return true
+    }
+
+    fun begin() = Request().also { pending = it }
+    fun startGeneration(existing: SubtitleChoice?): Request? {
+        cancel()
+        return if (existing == null) begin() else null
+    }
+    fun cancel() { pending = null }
+    fun forOperation(id: String) = pending?.takeIf { it.operationId == id }
+    fun consume(request: Request): Boolean {
+        if (pending !== request) return false
+        cancel()
+        return true
+    }
+}
 
 @Composable
 internal fun AISubtitleItemSection(
@@ -34,11 +63,13 @@ internal fun AISubtitleItemSection(
     file: MediaFileDto,
     enabled: Boolean,
     tracks: PreplayTracks,
+    selection: ItemSubtitleSelection,
     refresh: () -> Unit,
     choose: (SubtitleChoice) -> Unit,
 ) {
     val auth = Session.playbackAuthorization().generation
     val scope = rememberCoroutineScope()
+    val currentFile by rememberUpdatedState(file.id)
     val currentTracks by rememberUpdatedState(tracks)
     val currentChoose by rememberUpdatedState(choose)
     var opened by remember(file.id, auth) { mutableStateOf(false) }
@@ -48,7 +79,7 @@ internal fun AISubtitleItemSection(
     var matches by remember(file.id, auth) { mutableStateOf(emptyList<AISubtitleMatch>()) }
     var status by remember(file.id, auth) { mutableStateOf("") }
     var busy by remember(file.id, auth) { mutableStateOf(false) }
-    fun current() = auth == Session.playbackAuthorization().generation
+    fun current() = file.id == currentFile && auth == Session.playbackAuthorization().generation
     val stored = file.subtitle_streams.filter { it.ai && it.track_id != null && it.track_id !in removed }
     val language = file.playback_defaults?.subtitle?.preferred_language?.ifBlank { "en" } ?: "en"
     val languageName = java.util.Locale.forLanguageTag(language).displayLanguage
@@ -58,6 +89,7 @@ internal fun AISubtitleItemSection(
     }
     suspend fun fetch(): AISubtitleOptions = captionRead(vm.api().aiSubtitleOptions(file.id, target = language, audioIndex = tracks.audio))
     fun start(route: String, quality: String? = null) {
+        val pick = selection.startGeneration(currentTracks.subtitle)
         busy = true
         scope.launch {
             try {
@@ -65,7 +97,10 @@ internal fun AISubtitleItemSection(
                     UUID.randomUUID().toString(), target = "en", route = route, quality = quality, audio_index = tracks.audio,
                 )
                 val result = captionRead<AISubtitleOperation>(vm.api().aiSubtitleStart(file.id, request))
-                if (current()) operation = result
+                if (current()) {
+                    pick?.operationId = result.id
+                    operation = result
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { if (current()) status = e.message ?: "AI subtitles could not start." }
             finally { busy = false }
@@ -77,28 +112,45 @@ internal fun AISubtitleItemSection(
             val options = fetch()
             if (!current()) return@LaunchedEffect
             settings = options
-            if (operation == null) operation = options.operation
+            if (operation == null) operation = selection.observable(options.operation)
             while (current() && operation?.active == true) {
                 delay(3_000)
                 val id = operation?.id ?: break
-                val result = captionRead<AISubtitleOperation>(vm.api().aiSubtitleOperation(id))
-                if (current() && operation?.id == id && result.id == id) operation = result
+                val result = try {
+                    captionRead<AISubtitleOperation>(vm.api().aiSubtitleOperation(id))
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    if (!current() || !opened || operation?.id != id) return@LaunchedEffect
+                    status = e.message ?: "Subtitle status unavailable."
+                    if (selection.retireFailedRead(id, operation?.id, e)) {
+                        operation = null
+                        return@LaunchedEffect
+                    }
+                    continue
+                }
+                if (current() && opened && operation?.id == id && result.id == id) operation = result
             }
             val done = operation
             if (current() && done?.state == "complete") {
-                val track = vm.decision(file.id).subtitles.singleOrNull { track ->
-                    done.track_id?.let { track.downloaded_subtitle_id == it } ?: (track.index == done.track_index)
+                val pick = selection.forOperation(done.id)
+                if (pick != null) {
+                    val track = vm.decision(file.id).subtitles.singleOrNull {
+                        it.matchesAITrack(done.track_id, done.track_index.takeIf { done.route == "download" })
+                    }
+                    if (current() && track != null && selection.consume(pick)) {
+                        currentChoose(SubtitleChoice(track.index, track.downloaded_subtitle_id))
+                    }
                 }
-                if (current() && track != null) {
-                    currentChoose(SubtitleChoice(track.index, track.downloaded_subtitle_id))
-                    refresh()
-                }
+                if (current() && done.track_id != null && file.subtitle_streams.none { it.track_id == done.track_id }) refresh()
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { if (current()) status = e.message ?: "Subtitle status unavailable." }
     }
     if (!hasPreferred || stored.isNotEmpty() || operation?.active == true) {
-        TvTextButton(enabled = enabled, onClick = { opened = !opened }) {
+        TvTextButton(enabled = enabled, onClick = {
+            if (opened) selection.cancel()
+            opened = !opened
+        }) {
             Text(if (stored.isNotEmpty()) "Manage English AI subtitles" else "+ ${languageName}")
         }
     }
@@ -127,12 +179,15 @@ internal fun AISubtitleItemSection(
             }) { Text("Search online") }
             matches.forEach { match ->
                 TvTextButton(enabled = !busy, onClick = {
+                    val pick = selection.begin()
                     busy = true
                     scope.launch {
                         try {
                             val downloaded = vm.api().aiSubtitleDownload(file.id, AISubtitleDownload(match.file_id, match.language))
                             if (current()) {
-                                currentChoose(SubtitleChoice(downloaded.subtitle_index, "provider:${match.file_id}"))
+                                if (selection.consume(pick)) {
+                                    currentChoose(SubtitleChoice(downloaded.subtitle_index, "provider:${match.file_id}"))
+                                }
                                 refresh()
                                 status = "Subtitle downloaded."
                             }
@@ -169,6 +224,7 @@ internal fun AISubtitleItemSection(
                     }) { Text(label) }
                 }
                 TvTextButton(enabled = !busy, onClick = {
+                    val deletion = selection.begin()
                     busy = true
                     scope.launch {
                         try {
@@ -179,8 +235,9 @@ internal fun AISubtitleItemSection(
                                 val pick = currentTracks.subtitle
                                 // A server predating provider IDs cannot prove
                                 // which later ordinal survived the deletion.
-                                if (pick?.downloadedId == stable || pick?.downloadedId == null &&
-                                    pick?.index?.let { it >= index } == true) currentChoose(SubtitleChoice(null))
+                                val removedSelection = pick?.downloadedId == stable || pick?.downloadedId == null &&
+                                    pick?.index?.let { it >= index } == true
+                                if (selection.consume(deletion) && removedSelection) currentChoose(SubtitleChoice(null))
                                 refresh()
                                 status = "AI subtitle deleted."
                             }

@@ -58,7 +58,7 @@ const CURRENT: &str = concat!(
  AND EXISTS(SELECT 1 FROM files f WHERE f.id=op.file_id AND f.size=json_extract($1,'$.recipe.source.source_size')
   AND f.mtime=json_extract($1,'$.recipe.source.source_mtime') AND f.probe_json IS NOT NULL)
  AND (EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND "#,
-    super::ai_subtitles::finish_owner_authorized!(),
+    super::subtitle_translation_read::finish_has_slot!(settlement),
     r#")
  OR EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id
   WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.released=0

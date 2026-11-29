@@ -6,11 +6,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tv.plurx.app.data.AISubtitleOperation
+import tv.plurx.app.data.RefusalException
 import tv.plurx.app.data.AudioTrack
 import tv.plurx.app.data.Decision
 import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.SubTrack
 import tv.plurx.app.data.SubtitleStream
+import tv.plurx.app.ui.ItemSubtitleSelection
 
 /**
  * The pre-play half of the track contract: what travels on the route, what the
@@ -18,6 +21,47 @@ import tv.plurx.app.data.SubtitleStream
  * before a single frame is decoded.
  */
 class TrackSelectionTest {
+    @Test fun onlyAnExplicitUnchangedItemRequestCanSelectCompletedCaptions() {
+        val selection = ItemSubtitleSelection()
+        assertNull(selection.forOperation("historical"))
+        assertNull(selection.startGeneration(SubtitleChoice(null)))
+        assertNull(selection.startGeneration(SubtitleChoice(4, "provider:42")))
+
+        val beforeManualOff = requireNotNull(selection.startGeneration(null))
+        selection.cancel() // The picker was used while the POST was in flight.
+        beforeManualOff.operationId = "first"
+        assertNull(selection.forOperation("first"))
+        val read = requireNotNull(selection.startGeneration(null))
+        read.operationId = "next"
+        assertEquals(read, selection.forOperation("next"))
+        selection.cancel() // The picker was used after the stored decision began.
+        assertFalse(selection.consume(read))
+
+        val current = requireNotNull(selection.startGeneration(null))
+        current.operationId = "current"
+        assertNull(selection.forOperation("next"))
+        assertTrue(selection.consume(requireNotNull(selection.forOperation("current"))))
+        assertNull(selection.forOperation("current"))
+    }
+
+    @Test fun itemTerminalReadsRetireOnlyTheExactOperationWithoutRevivingItFromDescribe() {
+        fun refused(status: Int, code: String?) = RefusalException(status, code, "request failed", null)
+        val selection = ItemSubtitleSelection()
+        val old = AISubtitleOperation("old", "working", 0.2)
+        val next = AISubtitleOperation("new", "queued", 0.0)
+        val chosen = selection.begin().also { it.operationId = next.id }
+        assertFalse(selection.retireFailedRead(old.id, next.id, refused(404, null)))
+        assertEquals(old, selection.observable(old))
+        assertFalse(selection.retireFailedRead(next.id, next.id, refused(409, "lease_conflict")))
+        assertFalse(selection.retireFailedRead(next.id, next.id, refused(503, "busy")))
+        assertTrue(selection.retireFailedRead(old.id, old.id, refused(404, null)))
+        assertNull(selection.observable(old))
+        assertEquals(chosen, selection.forOperation(next.id))
+        assertTrue(selection.retireFailedRead(next.id, next.id, refused(409, "source_changed")))
+        assertNull(selection.observable(next))
+        assertFalse(selection.consume(chosen))
+    }
+
     @Test fun deletedAITrackDoesNotShiftTheSelectedProviderOntoAnotherSubtitle() {
         val provider = SubtitleStream(index = 4, track_id = "provider:7")
         val ai = SubtitleStream(index = 3, track_id = "a".repeat(64), ai = true)

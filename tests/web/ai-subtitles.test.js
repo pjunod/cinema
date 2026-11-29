@@ -77,6 +77,50 @@ test("item refresh preserves a provider selection across an unrelated AI deletio
   assert.equal(player.captionIntentSerial, 5);
 });
 
+test("preplay Delete resolves a retained provider and leaves the latest manual Off alone", async () => {
+  const first={index:3,track_id:"ai"}, spanish={index:4,track_id:"provider:9"}, french={index:5,track_id:"provider:10"};
+  const before=[first,spanish,french], after=[{...spanish,index:3},{...french,index:4}];
+  const file={id:3,subtitle_streams:before}, page={id:5,files:[file]};
+  const actions={}, panel={replaceChildren(){},appendChild(button){actions[button.textContent]=button.invoke;}};
+  const control={dataset:{aiCaptionTrack:"3"},addEventListener(_,fn){actions.manage=fn;}};
+  const mount={isConnected:true,querySelector:selector=>({"[data-ai-caption-actions]":panel,
+    "[data-ai-caption-status]":{isConnected:true}})[selector],querySelectorAll:()=>[control]};
+  let itemRead;
+  const c=vm.createContext({
+    PREPLAY:{},PLAYER:null,WATCH:{},WATCH_ITEM_PAGE:page,location:{hash:"#/item/5"},AUTH_GENERATION:1,
+    AI_CAPTION_ITEM:new WeakMap(),AI_CAPTION_OPTIONS:new WeakMap(),aiCaptionLocal:()=>true,aiCaptionActive:()=>false,
+    playbackFileKey:String,playbackFileContextForFile:f=>f.id,prePlayPreview(){},
+    playbackFileApiPath:(_,path)=>path,document:{createElement:()=>({addEventListener(_,fn){this.invoke=fn;}})},
+    api:async(path,options)=>{if(options){assert.equal(path,"subtitles/3");return;} return new Promise(resolve=>{itemRead=()=>resolve({files:[{id:3,subtitle_streams:after}]});});},
+  });
+  for(const fn of ["setPrePlay","aiCaptionRefreshPreplay","aiCaptionRefreshPlayerTracks","aiCaptionBindItem"])
+    vm.runInContext(source(fn),c);
+  c.aiCaptionBindItem({querySelector:()=>mount},file,page);
+  const remove=async manualOff=>{
+    actions.manage();
+    const done=actions.Delete();
+    await new Promise(resolve=>setImmediate(resolve));
+    if(manualOff)c.setPrePlay(3,"subtitle","-1");
+    itemRead();
+    await done;
+  };
+  c.setPrePlay(3,"audio","1");
+  c.setPrePlay(3,"subtitle","4","provider:9");
+  await remove(false);
+  assert.deepEqual({...c.PREPLAY["3"]},{audio:1,subtitle:3,subtitleTrackId:"provider:9"});
+  file.subtitle_streams=before;
+  c.setPrePlay(3,"subtitle","4","provider:9");
+  await remove(true);
+  assert.deepEqual({...c.PREPLAY["3"]},{audio:1,subtitle:-1});
+
+  c.setPrePlay(3,"subtitle","3","ai");
+  c.aiCaptionRefreshPreplay(file,before,after,3);
+  assert.deepEqual({...c.PREPLAY["3"]},{audio:1,subtitle:-1});
+  c.setPrePlay(3,"subtitle","4");
+  c.aiCaptionRefreshPreplay(file,[first,{index:4}],after,3);
+  assert.deepEqual({...c.PREPLAY["3"]},{audio:1,subtitle:-1});
+});
+
 test("an AI track reorder carries the current stable choice into a quality reopen", async () => {
   const provider = { index: 2, downloaded_subtitle_id: "provider:42" };
   const ai = { index: 3, downloaded_subtitle_id: "generated" };

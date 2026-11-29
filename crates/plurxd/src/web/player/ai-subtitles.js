@@ -461,6 +461,23 @@ async function aiCaptionRefreshPlayerTracks(player,file,current){
     await attachPlaybackSubtitle(video,player,moved.index);
 }
 
+function aiCaptionRefreshPreplay(file,before,after,removedIndex){
+  const key=playbackFileKey(playbackFileContextForFile(file)),selection=PREPLAY[key];
+  if(selection?.subtitle==null||selection.subtitle<0)return;
+  const previous=before.find(track=>track.index===selection.subtitle);
+  const id=selection.subtitleTrackId||previous?.track_id;
+  // Older catalogs omitted provider IDs. A deletion shifts every later
+  // stored ordinal, so an unidentified choice there can no longer be proved.
+  if(!id&&(!Number.isInteger(removedIndex)||selection.subtitle<removedIndex))return;
+  const matches=id?after.filter(track=>track.track_id===id):[];
+  const index=matches.length===1?matches[0].index:-1;
+  if(index===selection.subtitle&&selection.subtitleTrackId===id)return;
+  const next={...selection,subtitle:index};
+  if(index>=0)next.subtitleTrackId=id;
+  else delete next.subtitleTrackId;
+  PREPLAY[key]=next;
+}
+
 function aiCaptionBindItem(node,file,preplay=null){
   if(!aiCaptionLocal(file))return;
   const mount=node.querySelector("[data-ai-caption-file]");
@@ -476,7 +493,7 @@ function aiCaptionBindItem(node,file,preplay=null){
     ??file.playback_defaults?.audio?.selected_index??null;
   const itemState=AI_CAPTION_ITEM.get(file)||{};
   AI_CAPTION_ITEM.set(file,itemState);
-  const refreshTracks=async()=>{
+  const refreshTracks=async(removedIndex=null)=>{
     const refresh=itemState.refresh={},operation=itemState.operation?.id;
     const fresh=()=>itemState.refresh===refresh&&itemState.operation?.id===operation&&ownsFile();
     const player=PLAYER,attachment=player?.mediaAttachment;
@@ -485,6 +502,7 @@ function aiCaptionBindItem(node,file,preplay=null){
     const updated=item.files?.find(row=>String(row.id)===String(file.id));
     if(!updated||updated.size!==file.size||updated.mtime!==file.mtime)return;
     const tracks=updated.subtitle_streams||[];
+    if(preplay)aiCaptionRefreshPreplay(file,file.subtitle_streams||[],tracks,removedIndex);
     file.subtitle_streams=tracks;
     AI_CAPTION_OPTIONS.delete(file);
     try{
@@ -603,7 +621,7 @@ function aiCaptionBindItem(node,file,preplay=null){
     button("Delete",async()=>{
       try{
         await api(playbackFileApiPath(context,`subtitles/${track.index}`,query),{method:"DELETE"});
-        if(ownsFile())await refreshTracks();
+        if(ownsFile())await refreshTracks(track.index);
       }catch(error){if(current())status.textContent=error.message;}
     });
   }));

@@ -1718,12 +1718,36 @@
         "item_sha256": "a666cd2c3f8aca2cac2b9b268a8c7d05de956b4af605d05529e05afd399419ce"
       },
       {
+        "anchor": "macro_rules! text_finish_fits_user_budget {",
+        "source": "crates/plurx-core/src/store/background_jobs.rs",
+        "table": "subtitle text detached finish admission",
+        "scope": "item",
+        "item": "macro_rules! text_finish_fits_user_budget",
+        "item_sha256": "06debbc04f3cfc1729b9aa77618109cd4d191eb56fec251881c8ddbea0c2116b"
+      },
+      {
+        "anchor": "macro_rules! finish_slots {",
+        "source": "crates/plurx-core/src/store/subtitle_translation_read.rs",
+        "table": "subtitle audio finish capacity ranking",
+        "scope": "item",
+        "item": "macro_rules! finish_slots",
+        "item_sha256": "7045f1b52296ef19cfcb186654e835d45399345d08d98ba4842b4f2485dd0a4b"
+      },
+      {
+        "anchor": "macro_rules! finish_has_slot {",
+        "source": "crates/plurx-core/src/store/subtitle_translation_read.rs",
+        "table": "subtitle audio finish slot proof and settlement",
+        "scope": "item",
+        "item": "macro_rules! finish_has_slot",
+        "item_sha256": "997edc700d5caf2710c081c45313463a2f246b6939e5f8ba8f145b0d480a4c12"
+      },
+      {
         "anchor": "pub(super) async fn next_finish_core<T: QueueSql>(",
         "source": "crates/plurx-core/src/store/subtitle_translation_read.rs",
         "table": "subtitle durable finish range reconciliation",
         "scope": "item",
         "item": "fn next_finish_core",
-        "item_sha256": "d0771f6ef09368fdcf65dc65cb2d4e7d10e8bd4e1075a87cd189d19afe4f2942"
+        "item_sha256": "61ffb7555d7f6af59941d9a4132c9d24b3099be229cda9b59246585a9ad1139c"
       },
       {
         "anchor": "macro_rules! finish_owner_authorized",

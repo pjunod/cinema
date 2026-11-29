@@ -230,6 +230,70 @@ mod tests {
         (dir, store, conn, input)
     }
     #[tokio::test]
+    async fn detached_text_finishes_only_use_spare_non_admin_slots() {
+        let (_dir, store, conn, _) = fixture().await;
+        conn.execute_batch(
+            "INSERT INTO users(id,username,password_hash,is_admin) VALUES(2,'viewer','hash',0);
+             UPDATE settings SET value=json_set(value,'$.who','everyone') WHERE key='subtitles.ai.v1';",
+        ).unwrap();
+        let mut jobs = Vec::new();
+        for index in 1..=4 {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut payload = json!(source());
+            payload["subtitle_index"] = json!(index);
+            payload["admin_user_id"] = json!(2);
+            let input = EnqueueJob {
+                id: id.clone(),
+                payload: serde_json::from_value(payload).unwrap(),
+                dedupe_key: format!("text-finish-slot-{index}"),
+                priority: 1,
+                not_before_ms: 1_200,
+                now_ms: 1_200 + index,
+                request: JobRequest {
+                    scope: "subtitle-text-user:2".into(),
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    request_digest: "d".repeat(64),
+                    consumer_kind: "subtitle_text_translation".into(),
+                    consumer_ref: "fixture".into(),
+                    target_node_id: Some("worker".into()),
+                    deadline_ms: Some(86_400_000),
+                    retain_identity: false,
+                },
+            };
+            store.enqueue_job(input).await.unwrap();
+            if index < 4 {
+                assert_eq!(conn.execute(
+                    "UPDATE background_job_waiters SET consumer_kind='subtitle_text_finish' WHERE job_id=?1",
+                    [&id],
+                ).unwrap(), 1);
+            }
+            jobs.push(id);
+        }
+        let predicate = crate::store::background_jobs::text_worker_admission!(
+            "background_jobs.payload_json",
+            "2000",
+            "background_jobs.id"
+        );
+        let check = |index: usize| {
+            conn.query_row(
+                &format!("SELECT {predicate} FROM background_jobs WHERE id=?1"),
+                [&jobs[index]],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("runtime admission for pending job")
+        };
+        assert!(check(0) && check(3));
+        assert!(!check(1) && !check(2));
+        conn.execute(
+            "UPDATE background_job_waiters SET state='cancelled' WHERE job_id=?1",
+            [&jobs[3]],
+        )
+        .unwrap();
+        assert!(check(0) && check(1));
+        assert!(!check(2));
+    }
+
+    #[tokio::test]
     async fn ai_text_quota_excludes_only_the_exact_joinable_input_and_profile() {
         use crate::store::ai_subtitles::JoiningWork;
         let (_dir, store, _conn, _) = fixture().await;

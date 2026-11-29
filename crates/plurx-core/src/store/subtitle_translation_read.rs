@@ -4,6 +4,52 @@ use super::background_jobs::{decode, encode, QueueSql};
 use crate::error::StoreError;
 use serde_json::{json, Value};
 
+// Recompute the same slots after every policy or role change. A durable
+// finish outside the set waits for capacity and retains its accepted cores.
+// Creation time and the operation ID give every reader and replica the same
+// order. Explicit requests precede unattended service requests.
+macro_rules! finish_slots {
+    () => {
+        concat!(
+            r#"SELECT operation_id,requested_by FROM (
+ SELECT finish.operation_id,finish.requested_by,slot_op.created_at_ms,slot_user.is_admin,
+        row_number() OVER (PARTITION BY finish.requested_by ORDER BY slot_op.created_at_ms,finish.operation_id) AS owner_rank
+ FROM subtitle_translation_finish_demands finish
+ JOIN subtitle_translation_operations slot_op ON slot_op.id=finish.operation_id
+ LEFT JOIN users slot_user ON slot_user.id=finish.requested_by
+ WHERE slot_op.stopped=0 AND slot_op.state NOT IN ('failed','complete') AND "#,
+            $crate::store::ai_subtitles::finish_owner_authorized!(),
+            r#")
+ WHERE (requested_by=0 AND owner_rank<=12)
+    OR (requested_by>0 AND (is_admin=1 OR owner_rank<=2))
+ ORDER BY requested_by=0,created_at_ms,operation_id LIMIT 16"#
+        )
+    };
+}
+pub(super) use finish_slots;
+
+macro_rules! finish_has_slot {
+    () => {
+        concat!(
+            "finish.operation_id IN (SELECT operation_id FROM (",
+            $crate::store::subtitle_translation_read::finish_slots!(),
+            "))"
+        )
+    };
+    // Publication marks an operation complete before settling its last job
+    // in the same transaction. That finished operation already freed its slot.
+    (settlement) => {
+        concat!(
+            "(", $crate::store::subtitle_translation_read::finish_has_slot!(),
+            " OR (EXISTS(SELECT 1 FROM subtitle_translation_operations done WHERE done.id=finish.operation_id AND done.state='complete') AND ",
+            $crate::store::ai_subtitles::finish_owner_authorized!(), "))"
+        )
+    };
+}
+pub(super) use finish_has_slot;
+const FINISH_HAS_SLOT: &str = finish_has_slot!();
+const FINISH_MAY_SETTLE: &str = finish_has_slot!(settlement);
+
 #[derive(Debug, Clone)]
 pub enum TranslationQuery {
     RequestReceipt {
@@ -101,7 +147,7 @@ pub struct AcquireTranslationLease {
 pub(super) fn range_interest(payload: &str, job: &str, fence: &str, now: &str) -> String {
     format!(
         r#"(EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish
- WHERE finish.operation_id=json_extract({payload},'$.recipe.operation_id') AND {FINISH_OWNER_AUTHORIZED})
+ WHERE finish.operation_id=json_extract({payload},'$.recipe.operation_id') AND {FINISH_MAY_SETTLE})
  OR EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id
  WHERE d.operation_id=json_extract({payload},'$.recipe.operation_id')
  AND d.operation_epoch=json_extract({payload},'$.recipe.operation_epoch')
@@ -163,8 +209,8 @@ pub(super) async fn read<T: QueueSql>(
             body["operation_id"] = operation_id.into();
             format!(
                 r#"SELECT json_object('version',1,'operation_id',op.id,'operation_epoch',CAST(op.operation_epoch AS TEXT),'view_revision',CAST(op.view_revision AS TEXT),
- 'finish_requested',json(CASE WHEN EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND {FINISH_OWNER_AUTHORIZED}) THEN 'true' ELSE 'false' END),
- 'state',CASE WHEN op.stopped=0 AND op.state NOT IN ('failed','complete') AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND {FINISH_OWNER_AUTHORIZED}) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms') AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END))) THEN 'suspended' ELSE op.state END,
+ 'finish_requested',json(CASE WHEN EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND {FINISH_OWNER_AUTHORIZED} AND (op.stopped=1 OR op.state IN ('failed','complete') OR {FINISH_HAS_SLOT})) THEN 'true' ELSE 'false' END),
+ 'state',CASE WHEN op.stopped=0 AND op.state NOT IN ('failed','complete') AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND {FINISH_HAS_SLOT}) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms') AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END))) THEN 'suspended' ELSE op.state END,
  'reason',op.reason,'retryable',json(CASE WHEN op.retryable=1 THEN 'true' ELSE 'false' END),'asset_id',op.asset_id,'manifest_revision',(SELECT CAST(manifest_revision AS TEXT) FROM subtitle_translation_assets WHERE id=op.asset_id),
  'file_id',CAST(op.file_id AS TEXT),'source_size',CAST(json_extract(op.source_json,'$.source_size') AS TEXT),'source_mtime',CAST(json_extract(op.source_json,'$.source_mtime') AS TEXT),'content_revision',(SELECT source_sha256 FROM subtitle_translation_assets WHERE id=op.asset_id),'audio_index',op.audio_index,'spoken_language',op.spoken_language,'output_language',CASE WHEN json_extract(op.profile_json,'$.task')='transcribe' THEN op.spoken_language ELSE 'en' END,'task',COALESCE(json_extract(op.profile_json,'$.task'),'translate'),
  'model_id',json_extract(op.profile_json,'$.model_id'),'model_sha256',json_extract(op.profile_json,'$.model_sha256'),'profile',json(op.profile_json),'timeline_contract',json_extract(op.profile_json,'$.timeline_contract'),
@@ -377,7 +423,7 @@ pub(super) async fn read<T: QueueSql>(
                 r#"SELECT json_object('operation_id',op.id,'requested_by',finish.requested_by) AS result_json
  FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
  WHERE op.target_node_id!=json_extract($1,'$.node_id') AND op.stopped=0 AND op.state NOT IN ('failed','complete')
- AND {FINISH_OWNER_AUTHORIZED} ORDER BY op.id LIMIT 16"#
+ AND {FINISH_HAS_SLOT} ORDER BY op.id LIMIT 16"#
             )
         }
         TranslationQuery::WorkerOperations { node_id, after } => {
@@ -390,8 +436,8 @@ pub(super) async fn read<T: QueueSql>(
             }
             body["node_id"] = node_id.into();
             body["after"] = json!(after);
-            format!("SELECT json_object('operation_id',id,'operation_epoch',operation_epoch,'preparation_job_id',preparation_job_id,'asset_id',asset_id,'state',state,'finish_requested_by',(SELECT requested_by FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=o.id AND {FINISH_OWNER_AUTHORIZED}),'source',json(source_json),'profile',json(profile_json),'audio_index',audio_index,'spoken_language',spoken_language,'duration_ms',duration_ms) AS result_json FROM subtitle_translation_operations o WHERE o.target_node_id=json_extract($1,'$.node_id') AND o.stopped=0 AND o.state NOT IN ('failed','complete') AND EXISTS(SELECT 1 FROM settings cfg WHERE cfg.key='subtitles.ai.v1'
- AND CASE WHEN json_valid(cfg.value) THEN json_extract(cfg.value,'$.version')=1 AND json_type(cfg.value,'$.from_audio')='true' ELSE 0 END) AND (EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=o.id AND {FINISH_OWNER_AUTHORIZED}) OR EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id WHERE d.operation_id=o.id AND d.operation_epoch=o.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms') AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))) AND (json_extract($1,'$.after') IS NULL OR o.id>json_extract($1,'$.after')) ORDER BY o.id LIMIT 33")
+            format!("SELECT json_object('operation_id',id,'operation_epoch',operation_epoch,'preparation_job_id',preparation_job_id,'asset_id',asset_id,'state',state,'finish_requested_by',(SELECT requested_by FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=o.id AND {FINISH_HAS_SLOT}),'source',json(source_json),'profile',json(profile_json),'audio_index',audio_index,'spoken_language',spoken_language,'duration_ms',duration_ms) AS result_json FROM subtitle_translation_operations o WHERE o.target_node_id=json_extract($1,'$.node_id') AND o.stopped=0 AND o.state NOT IN ('failed','complete') AND EXISTS(SELECT 1 FROM settings cfg WHERE cfg.key='subtitles.ai.v1'
+ AND CASE WHEN json_valid(cfg.value) THEN json_extract(cfg.value,'$.version')=1 AND json_type(cfg.value,'$.from_audio')='true' ELSE 0 END) AND (EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=o.id AND {FINISH_HAS_SLOT}) OR EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id WHERE d.operation_id=o.id AND d.operation_epoch=o.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms') AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))) AND (json_extract($1,'$.after') IS NULL OR o.id>json_extract($1,'$.after')) ORDER BY o.id LIMIT 33")
         }
     };
     let rows = store.queue_sql(sql, encode(&body)?, false, true).await?;
@@ -411,10 +457,11 @@ pub(super) async fn next_finish_core<T: QueueSql>(
     let mut body = json!({"operation_id":operation_id, "epoch":epoch, "now_ms":now_ms});
     let rows = store
         .queue_sql(
-            format!(r#"WITH RECURSIVE current AS (
+            format!(
+                r#"WITH RECURSIVE current AS (
  SELECT op.id,op.operation_epoch,op.preparation_job_id,a.id AS asset_id,a.core_count
  FROM subtitle_translation_operations op
- JOIN subtitle_translation_finish_demands finish ON finish.operation_id=op.id AND {FINISH_OWNER_AUTHORIZED}
+ JOIN subtitle_translation_finish_demands finish ON finish.operation_id=op.id AND {FINISH_HAS_SLOT}
  JOIN subtitle_translation_assets a ON a.id=op.asset_id AND a.retired_at_ms IS NULL
  WHERE op.id=json_extract($1,'$.operation_id') AND op.operation_epoch=json_extract($1,'$.epoch')
  AND op.stopped=0 AND op.state NOT IN ('failed','complete')
@@ -433,7 +480,8 @@ LEFT JOIN subtitle_translation_ranges r ON r.operation_id=current.id
 WHERE (r.state IS NULL OR r.state IN ('cancelled','failed'))
  AND NOT EXISTS(SELECT 1 FROM subtitle_translation_segments s
    WHERE s.asset_id=current.asset_id AND s.core_index=cores.core_index)
-ORDER BY cores.core_index LIMIT 1"#),
+ORDER BY cores.core_index LIMIT 1"#
+            ),
             encode(&body)?,
             false,
             true,
@@ -460,7 +508,7 @@ ORDER BY cores.core_index LIMIT 1"#),
     let current = format!(
         r#"op.id=json_extract($1,'$.operation_id') AND op.operation_epoch=json_extract($1,'$.epoch')
  AND op.preparation_job_id=json_extract($1,'$.producer') AND op.stopped=0 AND op.state NOT IN ('failed','complete')
- AND EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND {FINISH_OWNER_AUTHORIZED})
+ AND EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND {FINISH_HAS_SLOT})
  AND NOT EXISTS(SELECT 1 FROM subtitle_translation_segments s WHERE s.asset_id=op.asset_id AND s.core_index=json_extract($1,'$.core'))"#
     );
     let failure = r#"r.operation_id=json_extract($1,'$.operation_id') AND r.operation_epoch=json_extract($1,'$.epoch')

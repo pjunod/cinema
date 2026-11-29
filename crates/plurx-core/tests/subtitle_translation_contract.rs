@@ -3589,37 +3589,131 @@ async fn audio_and_text_starts_share_the_same_atomic_viewer_limit() {
     assert_eq!(joined["operation_id"], first["operation_id"]);
 }
 
+fn finish_request(user_id: i64, audio_index: i64) -> TranslationMutation {
+    let mut request = create(1_000 + audio_index);
+    request.user_id = user_id;
+    let TranslationAction::Create {
+        finish,
+        audio_index: index,
+        playback_id,
+        ..
+    } = &mut request.action
+    else {
+        unreachable!();
+    };
+    *finish = true;
+    *index = audio_index;
+    playback_id.clear();
+    request
+}
+
+async fn worker_operations_at(store: &SqliteStore, now_ms: i64) -> Vec<serde_json::Value> {
+    use plurx_core::store::subtitle_translation_read::{TranslationQuery, TranslationRead};
+    store
+        .read_subtitle_translation(TranslationRead {
+            user_id: 0,
+            now_ms,
+            query: TranslationQuery::WorkerOperations {
+                node_id: "worker".into(),
+                after: None,
+            },
+        })
+        .await
+        .expect("worker operations")
+}
+
+#[tokio::test]
+async fn revoked_audio_finishes_free_slots_and_resume_within_the_global_bound() {
+    let (_dir, store, conn) = fixture();
+    set_ai_who(&conn, "everyone");
+    for user_id in 3..=9 {
+        conn.execute(
+            "INSERT INTO users(id,username,password_hash,is_admin) VALUES(?1,'viewer-'||?1,'hash',0)",
+            [user_id],
+        )
+        .expect("viewer");
+    }
+    let mut original = Vec::new();
+    for index in 0..16 {
+        let receipt = store
+            .mutate_subtitle_translation(finish_request(2 + index / 2, index))
+            .await
+            .expect("viewer finish");
+        assert_eq!(receipt["outcome"], "accepted", "{receipt}");
+        original.push(receipt["operation_id"].as_str().unwrap().to_owned());
+    }
+    let full = store
+        .mutate_subtitle_translation(finish_request(1, 16))
+        .await
+        .expect("global quota");
+    assert_eq!(full["outcome"], "demand_quota");
+
+    set_ai_who(&conn, "admins");
+    let mut explicit = finish_request(1, 16);
+    let TranslationAction::Create { playback_id, .. } = &mut explicit.action else {
+        unreachable!();
+    };
+    *playback_id = uuid::Uuid::new_v4().to_string();
+    let admin = store
+        .mutate_subtitle_translation(explicit)
+        .await
+        .expect("admin starts a distinct finish while all previous owners are suspended");
+    assert_eq!(admin["outcome"], "accepted", "{admin}");
+    let active = worker_operations_at(&store, 1_100).await;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["operation_id"], admin["operation_id"]);
+    assert_eq!(active[0]["finish_requested_by"], 1);
+
+    set_ai_who(&conn, "everyone");
+    let active = worker_operations_at(&store, 1_101).await;
+    assert_eq!(
+        active.len(),
+        17,
+        "the live viewer keeps independent authority"
+    );
+    assert!(active.iter().any(
+        |op| op["operation_id"] == admin["operation_id"] && op["finish_requested_by"].is_null()
+    ));
+    let detached = worker_operations_at(&store, 20_000).await;
+    assert_eq!(detached.len(), 16);
+    for op in &detached {
+        assert!(original
+            .iter()
+            .any(|id| op["operation_id"].as_str() == Some(id.as_str())));
+    }
+
+    let stop = store
+        .mutate_subtitle_translation(mutate(
+            TranslationAction::Stop {
+                operation_id: original[0].clone(),
+                expected_operation_epoch: 1,
+            },
+            20_001,
+        ))
+        .await
+        .expect("free the oldest slot");
+    assert_eq!(stop["outcome"], "accepted", "{stop}");
+    let resumed = worker_operations_at(&store, 20_002).await;
+    assert_eq!(resumed.len(), 16);
+    assert!(resumed
+        .iter()
+        .any(|op| op["operation_id"] == admin["operation_id"] && op["finish_requested_by"] == 1));
+}
+
 #[tokio::test]
 async fn ahead_of_time_admission_reserves_four_finish_slots_for_playback() {
     let (_dir, store, conn) = fixture();
     conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('true')) WHERE key='subtitles.ai.v1'", [])
         .expect("enable ahead of time");
-    let scheduled = |number: i64| {
-        let mut request = create(1_000);
-        request.user_id = 0;
-        let TranslationAction::Create {
-            finish,
-            audio_index,
-            playback_id,
-            ..
-        } = &mut request.action
-        else {
-            unreachable!();
-        };
-        *finish = true;
-        *audio_index = number;
-        playback_id.clear();
-        request
-    };
     for index in 0..12 {
         let accepted = store
-            .mutate_subtitle_translation(scheduled(index))
+            .mutate_subtitle_translation(finish_request(0, index))
             .await
             .expect("schedule");
         assert_eq!(accepted["outcome"], "accepted", "{accepted}");
     }
     let scheduled_full = store
-        .mutate_subtitle_translation(scheduled(12))
+        .mutate_subtitle_translation(finish_request(0, 12))
         .await
         .expect("scheduled quota");
     assert_eq!(
@@ -3628,8 +3722,7 @@ async fn ahead_of_time_admission_reserves_four_finish_slots_for_playback() {
     );
 
     for index in 12..16 {
-        let mut viewer = scheduled(index);
-        viewer.user_id = 1;
+        let mut viewer = finish_request(1, index);
         let TranslationAction::Create { playback_id, .. } = &mut viewer.action else {
             unreachable!();
         };
@@ -3640,4 +3733,43 @@ async fn ahead_of_time_admission_reserves_four_finish_slots_for_playback() {
             .expect("reserved finish slot");
         assert_eq!(accepted["outcome"], "accepted", "{accepted}");
     }
+
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('false')) WHERE key='subtitles.ai.v1'", [])
+        .expect("pause the scheduler");
+    let explicit = store
+        .mutate_subtitle_translation(finish_request(1, 16))
+        .await
+        .expect("replace a paused scheduler slot");
+    assert_eq!(explicit["outcome"], "accepted", "{explicit}");
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('true')) WHERE key='subtitles.ai.v1'", [])
+        .expect("resume the scheduler");
+    let active = worker_operations_at(&store, 20_000).await;
+    assert_eq!(active.len(), 16);
+    assert_eq!(
+        active
+            .iter()
+            .filter(|op| op["finish_requested_by"] == 0)
+            .count(),
+        11
+    );
+
+    set_ai_who(&conn, "everyone");
+    conn.execute("UPDATE users SET is_admin=0 WHERE id=1", [])
+        .expect("demote the owner of five explicit finishes");
+    let active = worker_operations_at(&store, 20_001).await;
+    assert_eq!(active.len(), 14);
+    assert_eq!(
+        active
+            .iter()
+            .filter(|op| op["finish_requested_by"] == 1)
+            .count(),
+        2
+    );
+    assert_eq!(
+        active
+            .iter()
+            .filter(|op| op["finish_requested_by"] == 0)
+            .count(),
+        12
+    );
 }

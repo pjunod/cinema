@@ -389,7 +389,7 @@ mod tests {
         // The historical resource view and triggers are under test. The
         // current claim also parses these two AI subtitle admission tables.
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS subtitle_translation_finish_demands(operation_id TEXT PRIMARY KEY);
+            "CREATE TABLE IF NOT EXISTS subtitle_translation_finish_demands(operation_id TEXT PRIMARY KEY,requested_by INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS subtitle_translation_schedule_exclusions(
                  file_id INTEGER PRIMARY KEY, source_size INTEGER, source_mtime INTEGER);",
         )
