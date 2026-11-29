@@ -5,25 +5,38 @@ const source=fs.readFileSync("crates/plurxd/src/web/pages/shared-libraries.js","
 const preplaySource=fs.readFileSync("crates/plurxd/src/web/detail/preplay-selection.js","utf8");
 const resumeStart=preplaySource.indexOf("function playbackResumeMs(");
 const resumeSource=preplaySource.slice(resumeStart,preplaySource.indexOf("\n}",resumeStart)+2);
-const detailSources=["detail/helpers.js","detail/dynamic-range.js","detail/track-facts.js","detail/edit.js"].map(path=>fs.readFileSync("crates/plurxd/src/web/"+path,"utf8"));
+const detailSources=["detail/helpers.js","detail/dynamic-range.js","detail/track-facts.js","detail/edit.js","core/cards.js","layouts/header.js"].map(path=>fs.readFileSync("crates/plurxd/src/web/"+path,"utf8"));
 const hdrLabelSource=fs.readFileSync("crates/plurxd/src/web/player/stats.js","utf8").match(/^function hdrLabel\(.*$/m)[0];
 const ref={import_id:"11111111-1111-4111-8111-111111111111",server_id:"22222222-2222-4222-8222-222222222222",catalogue_epoch:"33333333-3333-4333-8333-333333333333",library_id:"9007199254740993",item_id:"9223372036854775807"};
-function harness(read){
+function harness(read,absent=[]){
  const elements=new Map(),requests=[];
  const context=vm.createContext({TextDecoder,Uint8Array,URLSearchParams,URL,AbortController,AUTH_GENERATION:1,PAGE_RENDER_GENERATION:1,TOKEN:"login-a",API:"/api/v1",location:{hash:"#/shared",href:"https://b.test/#/shared"},
   PLAYBACK_FILE_UUID:/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,HTMLButtonElement:class{},
   esc:v=>String(v).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),fmtDur:String,fmtSize:String,langName:String,
   api:async(path)=>{requests.push(path);const response=await read(path);Object.defineProperty(response,"url",{value:new URL("/api/v1"+path,"https://b.test").href});return response;},layoutChrome(){},setPagePhase(){},
-  document:{getElementById(id){if(!elements.has(id))elements.set(id,{innerHTML:"",dataset:{},value:"",textContent:"",hidden:false,more:null,querySelector(){return this.more;},querySelectorAll(){return [];},insertAdjacentHTML(where,html){this.innerHTML+=html;},appendChild(button){this.more=button;button.remove=()=>{this.more=null;};}});return elements.get(id);},createElement(){return {dataset:{}};}}
+  document:{getElementById(id){if(absent.includes(id))return null;if(!elements.has(id))elements.set(id,{innerHTML:"",dataset:{},value:"",textContent:"",hidden:false,more:null,querySelector(){return this.more;},querySelectorAll(){return [];},insertAdjacentHTML(where,html){this.innerHTML+=html;},appendChild(button){this.more=button;button.remove=()=>{this.more=null;};}});return elements.get(id);},createElement(){return {dataset:{}};}}
  });
  vm.runInContext(artworkSource,context);
  for(const detailSource of detailSources)vm.runInContext(detailSource,context);
  vm.runInContext(hdrLabelSource,context);
  vm.runInContext(resumeSource,context);
- vm.runInContext(source+"\nthis.shared={id:sharedCatalogueId,key:sharedCatalogueGroupKey,href:sharedCatalogueHref,route:sharedCatalogueRoute,item:sharedCatalogueItemHtml,detail:sharedCatalogueDetailHtml,read:sharedCatalogueRead,view:viewSharedCatalogue,page:sharedCatalogueLoadPage};",context);
+ vm.runInContext(source+"\nthis.shared={id:sharedCatalogueId,key:sharedCatalogueGroupKey,href:sharedCatalogueHref,route:sharedCatalogueRoute,item:sharedCatalogueItemHtml,unreachable:sharedCatalogueUnreachableHtml,detail:sharedCatalogueDetailHtml,libbar:sharedCatalogueLibbarHtml,read:sharedCatalogueRead,view:viewSharedCatalogue,page:sharedCatalogueLoadPage};",context);
  return {context,h:context.shared,elements,requests,capture(){return {generation:1,auth:1,token:"login-a",origin:"/api/v1",route:"#/shared"};}};
 }
 function reply(value){return new Response(JSON.stringify(value),{headers:{"content-type":"application/json"}});}
+
+const other={...ref,import_id:"44444444-4444-4444-8444-444444444444",server_id:"55555555-5555-4555-8555-555555555555"};
+const settle=async()=>{for(let n=0;n<20;n++)await new Promise(resolve=>setImmediate(resolve));};
+const movie=(reference,title,extra={})=>({source:"shared",reference,title,kind:"movie",...extra});
+// A Source that answers the assignment and library-name reads the pages make first.
+function shareSource(handler,groups=[ref]){
+ return async path=>{
+  if(path==="/shared/libraries")return reply({libraries:groups.map(g=>({...g,source_name:g.source_name||"Anna"}))});
+  const names=/^\/shared\/imports\/([^/]+)\/libraries$/.exec(path);
+  if(names){const rows=groups.filter(g=>g.import_id===names[1]);return reply({...rows[0],libraries:rows.map(g=>({library_id:g.library_id,name:g.name||"Movies"}))});}
+  return handler(path);
+ };
+}
 test("shared browse carries lossless compound references and never emits a local numeric route",()=>{
  const {h}=harness();const href=h.href(ref);assert.equal(h.route(href).reference.item_id,ref.item_id);
  assert.equal(h.route(h.href(ref,"library")).reference.item_id,undefined);
@@ -54,26 +67,28 @@ test("catalogue body enforces the actual4MiB limit without publishing a partial 
  await assert.rejects(h.read("/shared/libraries",capture()));assert.equal(cancelled,true);
  const valid=harness(async()=>reply({title:"x".repeat(1024*1024+1)}));assert.ok((await valid.h.read("/shared/libraries",valid.capture())).title.length>1024*1024);
 });
-test("an unavailable Source cannot erase an independently loaded assigned group",async()=>{
- const other={...ref,import_id:"44444444-4444-4444-8444-444444444444",server_id:"55555555-5555-4555-8555-555555555555"};
+test("an unreachable Source keeps its place on the index without erasing another Source's sections",async()=>{
  const fixture=harness(async path=>{
   if(path==="/shared/continue-watching?limit=200")return reply({groups:[]});
   if(path==="/shared/libraries")return reply({libraries:[{...ref,source_name:"Offline"},{...other,source_name:"Online"}]});
   if(path.includes(ref.import_id))throw new Error("source offline");
+  if(path.includes("/items?"))return reply({...other,items:[movie(other,"Good title")],next_cursor:null,total:1});
   return reply({...other,libraries:[{library_id:other.library_id,name:"Good library"}]});
  });
- await fixture.h.view(1);
- assert.match(fixture.elements.get("shared-source-0").innerHTML,/source offline/);
- assert.match(fixture.elements.get("shared-source-1").innerHTML,/Good library/);
+ await fixture.h.view(1);await settle();
+ assert.match(fixture.elements.get("shared-source-0").innerHTML,/Offline’s Cinema isn’t reachable right now/);
+ assert.match(fixture.elements.get("shared-source-0").innerHTML,/Try again/);
+ const online=fixture.elements.get("shared-source-1").innerHTML;
+ assert.match(online,/Good library/);assert.match(online,/Good title/);assert.match(online,/sx-src">Online/);assert.match(online,/view all \(1\)/);
  assert.ok(fixture.requests.every(path=>path.startsWith("/shared/")));
 });
 test("shared pagination encodes opaque cursors, keeps full-reference deduplication and refuses repeated cursors",async()=>{
  const item={source:"shared",reference:ref,title:"One",kind:"movie"},cursor="opaque+/=cursor";
  let calls=0;const fixture=harness(async path=>{calls++;return reply({items:[item,item],next_cursor:calls<3?cursor:null});});
- await fixture.h.page("/shared/imports/"+ref.import_id+"/libraries/"+ref.library_id+"/items",ref,fixture.capture(),"rows","title+space");
- const rows=fixture.elements.get("rows");assert.equal((rows.innerHTML.match(/<strong class="t">One/g)||[]).length,1);
+ await fixture.h.page("/shared/imports/"+ref.import_id+"/libraries/"+ref.library_id+"/items",ref,fixture.capture(),"rows",{q:"title+space",sort:"title",show:"all"});
+ const rows=fixture.elements.get("rows");assert.equal((rows.innerHTML.match(/<div class="t">One/g)||[]).length,1);
  await rows.more.onclick();assert.equal(calls,2);assert.ok(fixture.requests[1].includes("cursor=opaque%2B%2F%3Dcursor"));
- assert.ok(fixture.requests[0].includes("q=title%2Bspace"));assert.equal((rows.innerHTML.match(/<strong class="t">One/g)||[]).length,1);
+ assert.ok(fixture.requests[0].includes("q=title%2Bspace"));assert.equal((rows.innerHTML.match(/<div class="t">One/g)||[]).length,1);
  fixture.context.AUTH_GENERATION++;await rows.more.onclick();assert.equal(calls,2,"old-account continuation cannot make another request");
 });
 test("Source metadata loads use at most four concurrent groups",async()=>{
@@ -86,42 +101,68 @@ test("Source metadata loads use at most four concurrent groups",async()=>{
  });
  await fixture.h.view(1);assert.equal(maximum,4);assert.equal(active,0);
 });
-test("Continue Watching unavailable groups never publish stale items or erase another Source",async()=>{
- const other={...ref,import_id:"44444444-4444-4444-8444-444444444444",server_id:"55555555-5555-4555-8555-555555555555"};
+test("Continue watching never publishes an unavailable Source's items or erases another Source",async()=>{
  const fixture=harness(async path=>{
   if(path==="/shared/libraries")return reply({libraries:[ref,other]});
   if(path==="/shared/continue-watching?limit=200")return reply({groups:[ref,other]});
   const group=path.includes(ref.import_id)?ref:other;
-  if(path.includes("continue-watching"))return reply({...group,availability:group===ref?"unavailable":"online",items:group===ref?[]:[{item:{source:"shared",reference:other,title:"Current title",kind:"movie"}}]});
+  if(path.includes("continue-watching"))return reply({...group,availability:group===ref?"unavailable":"online",items:[{item:movie(group,group===ref?"Stale title":"Current title")}]});
+  if(path.includes("/items?"))return reply({...group,items:[],next_cursor:null,total:0});
   return reply({...group,libraries:[{library_id:group.library_id,name:"Library"}]});
  });
- await fixture.h.view(1);assert.match(fixture.elements.get("shared-history-status-0").textContent,/unavailable/);
- assert.match(fixture.elements.get("shared-continue-1").innerHTML,/Current title/);
+ await fixture.h.view(1);await settle();
+ const rail=fixture.elements.get("shared-continue").innerHTML;
+ assert.match(rail,/Current title/);assert.ok(!rail.includes("Stale title"));
+ assert.equal(fixture.elements.get("shared-continue-section").hidden,false);
+ assert.match(fixture.elements.get("shared-source-0").innerHTML,/Library/);assert.match(fixture.elements.get("shared-source-1").innerHTML,/Library/);
 });
-test("the bounded hub rejects foreign history even beyond its poster budget",async()=>{
+test("Continue watching never shows foreign or unassigned history and keeps the assigned library",async()=>{
  const fixture=harness(async path=>{
   if(path==="/shared/libraries")return reply({libraries:[ref]});
   if(path==="/shared/continue-watching?limit=200")return reply({groups:[ref]});
   if(path.endsWith("/libraries"))return reply({...ref,libraries:[{library_id:ref.library_id,name:"Movies"}]});
-  const items=Array.from({length:41},(_,index)=>({item:{source:"shared",reference:{...ref,item_id:String(index+1)},title:`Title ${index+1}`,kind:"movie"}}));
-  items[40].item.reference.server_id="44444444-4444-4444-8444-444444444444";
+  if(path.includes("/items?"))return reply({...ref,items:[],next_cursor:null,total:0});
+  const items=Array.from({length:41},(_,index)=>({item:movie({...ref,item_id:String(index+1)},`Title ${index+1}`)}));
+  items[5].item.reference.server_id="44444444-4444-4444-8444-444444444444";items[5].item.title="Foreign title";
+  items[2].item.reference.library_id="7";items[2].item.title="Unassigned title";
   return reply({...ref,availability:"online",items});
  });
- await fixture.h.view(1);
- assert.equal(fixture.elements.get("shared-continue-0").innerHTML,"");
- assert.match(fixture.elements.get("shared-history-status-0").textContent,/unavailable/);
+ await fixture.h.view(1);await settle();
+ const rail=fixture.elements.get("shared-continue").innerHTML;
+ assert.ok(!rail.includes("Foreign title"));assert.ok(!rail.includes("Unassigned title"));
+ assert.ok(!rail.includes("Title 21"),"history is bounded to 20 titles per Source");
  assert.match(fixture.elements.get("shared-source-0").innerHTML,/Movies/,"invalid history does not erase the assigned library");
 });
-test("Continue Watching preserves two assigned libraries from the same Source",async()=>{
- const second={...ref,library_id:"7",item_id:"9"};
- const fixture=harness(async path=>{
-  if(path==="/shared/libraries")return reply({libraries:[ref,second]});
+test("the index shows two assigned libraries from one Source, bounded to a row each, with view-all totals",async()=>{
+ const second={...ref,library_id:"7",item_id:"9",name:"Second"};
+ const fixture=harness(shareSource(async path=>{
   if(path==="/shared/continue-watching?limit=200")return reply({groups:[ref]});
-  if(path.includes("continue-watching"))return reply({...ref,availability:"online",items:[ref,second].map((reference,n)=>({item:{source:"shared",reference,title:"Library title "+n,kind:"movie"}}))});
-  return reply({...ref,libraries:[{library_id:ref.library_id,name:"First"},{library_id:"7",name:"Second"}]});
+  if(path.includes("continue-watching"))return reply({...ref,availability:"online",items:[ref,second].map((reference,n)=>({item:movie(reference,"Library title "+n)}))});
+  const lib=/libraries\/([0-9]+)\/items\?limit=12$/.exec(path);
+  assert.ok(lib,path);
+  const items=Array.from({length:20},(_,n)=>movie({...ref,library_id:lib[1],item_id:String(n+1)},`L${lib[1]}-${n}`));
+  return reply({...ref,items,next_cursor:"more",total:lib[1]==="7"?412:20});
+ },[ref,second]));
+ await fixture.h.view(1);await settle();
+ const html=fixture.elements.get("shared-source-0").innerHTML;
+ assert.match(html,/Movies/);assert.match(html,/Second/);
+ assert.equal((html.match(/class="poster /g)||[]).length,24,"12 cards per library at most");
+ assert.match(html,/view all \(412\)/);assert.match(html,/view all \(20\)/);
+ assert.ok(html.includes(`#/shared/library/${ref.import_id}/${ref.server_id}/${ref.catalogue_epoch}/7`));
+ assert.ok(fixture.requests.includes(`/shared/imports/${ref.import_id}/libraries/7/items?limit=12`));
+ const rail=fixture.elements.get("shared-continue").innerHTML;
+ assert.match(rail,/Library title 0/);assert.match(rail,/Library title 1/);assert.ok(!rail.includes("Local"));
+});
+test("the index never lists a library the viewer is not assigned",async()=>{
+ const fixture=harness(async path=>{
+  if(path==="/shared/continue-watching?limit=200")return reply({groups:[]});
+  if(path==="/shared/libraries")return reply({libraries:[{...ref,source_name:"Anna"}]});
+  if(path.includes("/items?"))return reply({...ref,items:[],next_cursor:null,total:0});
+  return reply({...ref,libraries:[{library_id:ref.library_id,name:"Mine"},{library_id:"7",name:"Not mine"}]});
  });
- await fixture.h.view(1);const html=fixture.elements.get("shared-continue-0").innerHTML;
- assert.match(html,/Library title 0/);assert.match(html,/Library title 1/);assert.ok(!html.includes("Local"));
+ await fixture.h.view(1);await settle();
+ const html=fixture.elements.get("shared-source-0").innerHTML;assert.match(html,/Mine/);assert.ok(!html.includes("Not mine"));
+ assert.ok(fixture.requests.every(path=>!path.includes("/libraries/7/")));
 });
 
 test("Shared launch refetches current delivery and retains string file identity and resume",async()=>{
@@ -161,7 +202,7 @@ test("an expired or substituted Source cursor reopens the list once instead of r
   await fixture.h.page("/shared/imports/"+ref.import_id+"/libraries/"+ref.library_id+"/items",library,fixture.capture(),"rows");
   const rows=fixture.elements.get("rows");await rows.more.onclick();
   assert.equal(calls,3,code);assert.ok(fixture.requests[1].includes("cursor=opaque-1"));assert.ok(!fixture.requests[2].includes("cursor="),"fresh open");
-  assert.match(rows.innerHTML,/reopened from the start/);assert.equal((rows.innerHTML.match(/<strong class="t">Item 1/g)||[]).length,1);
+  assert.match(rows.innerHTML,/reopened from the start/);assert.equal((rows.innerHTML.match(/<div class="t">Item 1/g)||[]).length,1);
   assert.equal(rows.more,null,"the reopened list ended without another dead cursor");
  }
  // Other refusals keep the existing retry affordance and never reopen.
@@ -174,11 +215,11 @@ test("an expired or substituted Source cursor reopens the list once instead of r
 
 test("a show page renders its seasons instead of refusing children as a changed source",async()=>{
  const show={...ref,item_id:"100"},season={...ref,item_id:"9007199254740995"};
- const fixture=harness(async path=>{
+ const fixture=harness(shareSource(async path=>{
   if(path.endsWith("/items/100"))return reply({item:{source:"shared",reference:show,title:"Show",kind:"show"},files:[],delivery_status:"unavailable",watch:null});
   if(path.includes("/items/100/children"))return reply({items:[{source:"shared",reference:season,title:"Season 1",kind:"season"}],next_cursor:null});
   throw new Error("unexpected "+path);
- });
+ }));
  const route=fixture.h.href(show);fixture.context.location.hash=route;
  await fixture.h.view(1);
  const children=fixture.elements.get("shared-children").innerHTML;
@@ -224,7 +265,7 @@ test("manual Shared watched state posts only to the B-private Shared route",asyn
 
 
 test("Shared movie detail formats milliseconds and does not request unsupported children",async()=>{
- const f=harness(path=>{assert.ok(!path.includes("/children"));return reply({item:{source:"shared",reference:ref,title:"Twelve minutes",kind:"movie"},delivery_status:"available",files:[{file_id:"1",reference:{item:ref,file_id:"1"},duration_ms:720000,video_codec:"h264"}]});});
+ const f=harness(shareSource(path=>{assert.ok(!path.includes("/children"));return reply({item:{source:"shared",reference:ref,title:"Twelve minutes",kind:"movie"},delivery_status:"available",files:[{file_id:"1",reference:{item:ref,file_id:"1"},duration_ms:720000,video_codec:"h264"}]});}));
  const durations=[];f.context.fmtDur=ms=>{durations.push(ms);return "12:00";};
  f.context.location.hash=f.h.href(ref);await f.h.view(1);
  assert.ok(durations.length>0);assert.ok(durations.every(ms=>ms===720000));assert.match(f.elements.get("shared-catalogue").innerHTML,/12:00/);
@@ -239,4 +280,103 @@ test("shared details render delivered enrichment and track facts without local i
  assert.ok(!html.includes("#/item/"));assert.ok(!html.includes("refreshMediaPreparation"));assert.ok(!html.includes("openEdit"));
  assert.match(f.h.detail({item:{source:"shared",reference:ref,title:"Old source",kind:"movie"},files:[file],delivery_status:"unavailable"},ref,null),/data-shared-play="0" disabled/);
  assert.throws(()=>f.h.detail({item:{source:"shared",reference:ref,title:"Bad",kind:"movie"},files:[{...file,reference:{item:{...ref,library_id:"9"},file_id:"7"}}]},ref,null),/Shared file changed/);
+});
+
+const libraryHref=suffix=>`#/shared/library/${ref.import_id}/${ref.server_id}/${ref.catalogue_epoch}/${ref.library_id}`+suffix;
+test("library routes accept q, sort and show; index and item routes refuse every one of them",()=>{
+ const {h}=harness();
+ assert.deepEqual({...h.route(libraryHref("")),reference:undefined},{kind:"library",q:"",sort:"title",show:"all",reference:undefined});
+ for(const sort of ["title","added","year","resolution"])assert.equal(h.route(libraryHref("?sort="+sort)).sort,sort);
+ for(const show of ["all","unwatched","inprogress","watched"])assert.equal(h.route(libraryHref("?show="+show)).show,show);
+ const full=h.route(libraryHref("?q=a%20b&sort=year&show=watched"));
+ assert.equal(full.q,"a b");assert.equal(full.sort,"year");assert.equal(full.show,"watched");assert.equal(full.reference.library_id,ref.library_id);
+ for(const bad of ["?sort=name","?show=seen","?show=In%20progress","?sort=year&sort=added","?show=all&show=all","?x=1","?q=a&q=b","?q="+"x".repeat(513),"?q=a%00b","?sort=year?q=x"])assert.throws(()=>h.route(libraryHref(bad)),bad);
+ for(const filter of ["?q=x","?sort=year","?show=watched"]){
+  assert.throws(()=>h.route("#/shared"+filter),filter);assert.throws(()=>h.route(h.href(ref)+filter),filter);
+ }
+ assert.equal(h.route("#/shared").kind,"index");assert.equal(h.route(h.href(ref)).kind,"item");
+});
+test("a library page with sorts and a total shows the Sort select and the item count; the read carries the chosen filters",async()=>{
+ const fixture=harness(shareSource(async path=>reply({...ref,items:[movie(ref,"One")],next_cursor:null,total:412,sorts:["title","added","year","resolution","bogus"]})),["shared-sort"]);
+ fixture.context.location.hash=libraryHref("?sort=year&show=unwatched&q=x");
+ await fixture.h.view(1);
+ const items=fixture.requests.find(path=>path.includes("/items"));
+ assert.equal(items,`/shared/imports/${ref.import_id}/libraries/${ref.library_id}/items?limit=100&q=x&sort=year&show=unwatched`);
+ const bar=fixture.elements.get("shared-libbar").innerHTML;
+ assert.match(bar,/id="shared-sort"/);assert.match(bar,/<option value="year" selected>/);assert.match(bar,/Recently added/);assert.ok(!bar.includes("bogus"));
+ assert.match(bar,/<option value="unwatched" selected>Unwatched/);assert.match(bar,/Everything/);assert.match(bar,/In progress/);assert.match(bar,/Watched/);
+ assert.match(bar,/id="shared-search"/);assert.match(bar,/id="shared-query"[^>]*value="x"/);assert.match(bar,/Search this library/);
+ assert.equal(fixture.elements.get("libcount").textContent,"412 items");
+ const page=fixture.elements.get("shared-catalogue").innerHTML;
+ assert.match(page,/phtitle">Movies<span class="pill acc sx-src">Anna/);assert.match(page,/Home/);assert.match(page,/Shared libraries/);
+ assert.match(fixture.elements.get("shared-items").innerHTML,/class="t">One/);
+});
+test("a v1 Source that lists only title sorting and gives no total hides the Sort select and counts what it loaded",async()=>{
+ const fixture=harness(shareSource(async path=>reply({...ref,items:[movie(ref,"One"),movie({...ref,item_id:"2"},"Two")],next_cursor:null,sorts:["title"]})),["shared-sort"]);
+ fixture.context.location.hash=libraryHref("");
+ await fixture.h.view(1);
+ assert.ok(!fixture.elements.get("shared-catalogue").innerHTML.includes('id="shared-sort"'));
+ assert.ok(!fixture.elements.has("shared-libbar")||fixture.elements.get("shared-libbar").innerHTML==="","the bar is never rebuilt with a Sort select");
+ assert.ok(!fixture.h.libbar({sort:"title",show:"all",q:""},["title"]).includes("shared-sort"));
+ assert.match(fixture.h.libbar({sort:"title",show:"all",q:"<b>"},["title"]),/value="&lt;b>"/);
+ assert.equal(fixture.elements.get("libcount").textContent,"2 items");
+ assert.ok(fixture.requests.find(path=>path.includes("/items")).endsWith("/items?limit=100"),"default sort and show add no parameters");
+});
+test("a library page refuses an unassigned library and an unreachable Cinema keeps the standard box",async()=>{
+ const unassigned=harness(shareSource(async()=>reply({items:[]})));unassigned.context.location.hash=libraryHref("").replace(ref.library_id,"7");
+ await unassigned.h.view(1);assert.match(unassigned.elements.get("shared-catalogue").innerHTML,/not assigned/);
+ assert.ok(!unassigned.requests.some(path=>path.includes("/items")));
+ const away=harness(shareSource(async()=>{throw new Error("offline");}));away.context.location.hash=libraryHref("");
+ await away.h.view(1);assert.match(away.elements.get("shared-catalogue").innerHTML,/Anna’s Cinema isn’t reachable right now/);
+});
+test("cards use the local format with resolution badge, watched mark and progress bar",()=>{
+ const {h}=harness(),at=n=>({...ref,item_id:String(n)}),{item_id:_unused,...lib}=ref;
+ const watched=h.item({...movie(at(1),"Seen",{year:2016,resolution:2160,watch:{watched:true,position_ms:0,duration_ms:1000}})},lib);
+ assert.match(watched,/<a class="poster k-movie" href="#\/shared\/item\//);assert.match(watched,/<span class="badge">✓<\/span>/);
+ assert.match(watched,/<span class="resbadge resgrad r4k">/);assert.match(watched,/<span class="stxt">2016<\/span>/);assert.ok(!watched.includes('class="prog"'));
+ assert.match(watched,/class="artbox"><div class="art">/);assert.match(watched,/<div class="meta"><div class="t">Seen<\/div>/);assert.ok(!watched.includes("<strong"));
+ const partial=h.item(movie(at(2),"Half",{resolution:1080,watch:{watched:false,position_ms:30000,duration_ms:120000}}),lib);
+ assert.match(partial,/<div class="prog"><i style="width:25%"><\/i><\/div>/);assert.ok(!partial.includes("badge\">✓")&&!partial.includes(" unw"));assert.match(partial,/resbadge resgrad r1080/);
+ const fresh=h.item(movie(at(3),"New"),lib);assert.match(fresh,/class="poster k-movie unw"/);assert.ok(!fresh.includes("resbadge")&&!fresh.includes("prog"));
+ const episode=h.item({source:"shared",reference:at(4),title:"Pilot",kind:"episode",season_number:2,episode_number:5},lib,null,"Anna");
+ assert.match(episode,/k-episode/);assert.match(episode,/<span class="stxt">S2E5<\/span>/);assert.match(episode,/<div class="shared-card-source" title="Anna">Anna<\/div>/);
+ for(const resolution of [0,-1,1.5,"2160",70000])assert.ok(!h.item(movie(at(5),"X",{resolution}),lib).includes("resbadge"),String(resolution));
+ assert.throws(()=>h.item(movie({...at(6),library_id:"7"},"Foreign library"),lib));
+});
+test("the item page offers Resume and Start over when partly watched and disables Play when not deliverable",()=>{
+ const f=harness(),file={file_id:"7",reference:{item:ref,file_id:"7"},duration_ms:7200000,height:2160,width:3840,video_codec:"hevc"};
+ const trail={source:"Anna",crumbs:[{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{href:"#/shared/library/x",label:"Movies"},{label:"Film"}]};
+ const make=(watch,status="available",files=[file])=>f.h.detail({item:{source:"shared",reference:ref,title:"Film",kind:"movie"},files,delivery_status:status,watch},ref,null,trail);
+ const resume=make({position_ms:600000,watched:false});
+ assert.match(resume,/class="btnplay" data-shared-play="0">▶ Resume · 600000</);assert.match(resume,/data-shared-start="1">Start over/);assert.match(resume,/Mark watched/);assert.match(resume,/class="playinfo"/);
+ assert.match(resume,/Shared by Anna/);assert.match(resume,/class="hero shared-detail"/);assert.match(resume,/class="dhead"/);assert.match(resume,/class="vbadges"/);
+ assert.match(resume,/Home<\/a><span class="sep">\/<\/span><a href="#\/shared">Shared libraries<\/a><span class="sep">\/<\/span><a href="#\/shared\/library\/x">Movies<\/a><span class="sep">\/<\/span><span class="cur">Film/);
+ assert.ok(!resume.includes("Play this version"),"one file has no per-version button");
+ const fresh=make({position_ms:0,watched:false});assert.match(fresh,/▶ Play</);assert.ok(!fresh.includes("Start over")&&!fresh.includes("Resume"));
+ const seen=make({position_ms:600000,watched:true});assert.match(seen,/▶ Play</);assert.ok(!seen.includes("Start over"));assert.match(seen,/Mark unwatched/);
+ const gone=make({position_ms:600000,watched:false},"unavailable");
+ assert.match(gone,/class="btnplay" data-shared-play="0" disabled>/);assert.match(gone,/data-shared-start="1" disabled>/);assert.match(gone,/Playback is not available for this shared item yet\./);
+ assert.match(make(null),/▶ Play</);
+ const many=make({},"available",[file,{...file,file_id:"8",reference:{item:ref,file_id:"8"}}]);assert.equal((many.match(/Play this version/g)||[]).length,2);
+ for(const text of ["openEdit","refreshMediaPreparation","Edit","Refresh artwork"])assert.ok(!resume.includes(text),text);
+});
+test("Start over forces the beginning and a failed Play shows the not-reachable note without publishing after a route change",async()=>{
+ const fixture=harness(),launches=[],fileContext={source_file_id:"77"};
+ fixture.context.SHARED_DECISION={details:async()=>({detail:{delivery_status:"available",item:{title:"Film",reference:ref},watch:{position_ms:45000,duration_ms:90000,watched:false}},files:[{context:fileContext,file:{duration_ms:90000}}]})};
+ fixture.context.play=(...args)=>{launches.push(args);};
+ vm.runInContext("this.launch=sharedCataloguePlay;this.raw=sharedCatalogueLaunch",fixture.context);
+ await fixture.context.launch(ref,"77",fixture.capture());await fixture.context.launch(ref,"77",fixture.capture(),true);await fixture.context.raw(ref,"77",()=>true,true);
+ assert.deepEqual(launches.map(args=>args[2]),[45000,0,0]);assert.equal(launches[1][4].fileContext,fileContext);
+ // The item page: a failing Play reports the other Cinema, and a stale page publishes nothing.
+ const film={...ref,item_id:"5"},file={file_id:"77",reference:{item:film,file_id:"77"},duration_ms:90000};
+ const page=harness(shareSource(async()=>reply({item:movie(film,"Film"),files:[file],delivery_status:"available",watch:{position_ms:45000,watched:false}})));
+ const button=new page.context.HTMLButtonElement();button.dataset={sharedPlay:"0"};
+ const mount=page.context.document.getElementById("shared-catalogue");mount.querySelectorAll=selector=>selector==="button[data-shared-play]"?[button]:[];
+ page.context.location.hash=page.h.href(film);
+ page.context.SHARED_DECISION={details:async()=>{throw new Error("Anna is away");}};
+ await page.h.view(1);assert.equal(typeof button.onclick,"function");
+ await button.onclick();
+ const note=page.elements.get("shared-play-note").innerHTML;assert.match(note,/class="sx-note bad"/);assert.match(note,/Anna’s Cinema isn’t reachable right now/);assert.match(note,/Try again/);
+ page.elements.get("shared-play-note").innerHTML="";page.context.location.hash="#/shared";
+ await button.onclick();assert.equal(page.elements.get("shared-play-note").innerHTML,"","a changed route publishes no failure note");
 });
