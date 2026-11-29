@@ -41,6 +41,9 @@ use crate::titlestore::{Manifest, ReaderWindow, SegState};
 
 /// The initialization segment's name, as every other producer writes it.
 pub const INIT_NAME: &str = "init.mp4";
+const STAGED_SEGMENT_PREFIX: &str = ".segment-";
+const STAGED_SEGMENT_SUFFIX: &str = ".tmp";
+const STAGED_SEGMENT_RANDOM_BYTES: usize = 6;
 
 /// The two digests plan §2.2's identity check compares, and the inputs that
 /// connect them.
@@ -179,6 +182,15 @@ fn parse_segment_name(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+fn is_staged_segment_name(name: &str) -> bool {
+    name.strip_prefix(STAGED_SEGMENT_PREFIX)
+        .and_then(|name| name.strip_suffix(STAGED_SEGMENT_SUFFIX))
+        .is_some_and(|random| {
+            random.len() == STAGED_SEGMENT_RANDOM_BYTES
+                && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
 /// The muxer init as the identity digests it (see [`InitIdentity`]). A single
 /// description, or descriptions that differ, pass through unchanged, so every
 /// identity recorded before this normalization still matches.
@@ -286,7 +298,10 @@ impl RenditionDir {
         use std::io::Write;
 
         let mut builder = tempfile::Builder::new();
-        builder.prefix(".segment-").suffix(".tmp");
+        builder
+            .prefix(STAGED_SEGMENT_PREFIX)
+            .suffix(STAGED_SEGMENT_SUFFIX)
+            .rand_bytes(STAGED_SEGMENT_RANDOM_BYTES);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -440,8 +455,8 @@ impl RenditionDir {
     ///   *forgotten*. This is the phantom row, and the only safe move is to
     ///   stop claiming it.
     ///
-    /// Files that are not planned segments are left alone. This owns the
-    /// rendition's own names, not the directory.
+    /// While adopting an inactive directory, reclaim ordinary staging files
+    /// left by a crash. Other unplanned names are left alone.
     pub async fn reconcile(&self, manifest: &mut Manifest, at_ms: i64) -> io::Result<Reconciled> {
         // A rendition with no init is unplayable whatever else survived: every
         // segment under it decodes with parameter sets that are not there.
@@ -462,7 +477,19 @@ impl RenditionDir {
         let mut entries = tokio::fs::read_dir(&self.dir).await?;
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name();
-            let Some(index) = parse_segment_name(&name.to_string_lossy()) else {
+            let name = name.to_string_lossy();
+            if is_staged_segment_name(&name) {
+                if entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
+                    let path = entry.path();
+                    if let Err(error) = tokio::fs::remove_file(&path).await {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            tracing::warn!(%error, path = %path.display(), "could not reclaim orphaned segment staging file");
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(index) = parse_segment_name(&name) else {
                 continue;
             };
             if index >= planned {
@@ -930,6 +957,29 @@ mod tests {
     }
 
     // ---- durability ------------------------------------------------------
+
+    #[tokio::test]
+    async fn adoption_reclaims_abandoned_ordinary_staging_files() {
+        let (_temp, rendition) = dir().await;
+        let mut manifest = manifest(6);
+        let orphan = rendition
+            .stage_segment(0, b"unpublished")
+            .expect("stage")
+            .temporary
+            .keep()
+            .expect("simulate a process exit");
+        let unrelated = rendition.path().join(".segment-unrelated.tmp");
+        tokio::fs::write(&unrelated, b"other")
+            .await
+            .expect("unrelated file");
+
+        let report = rendition.reconcile(&mut manifest, 99).await.expect("adopt");
+
+        assert!(!orphan.exists());
+        assert!(unrelated.exists());
+        assert!(report.adopted.is_empty());
+        assert_eq!(manifest.state(0), Some(SegState::Planned));
+    }
 
     #[tokio::test]
     async fn a_segment_whose_length_disagrees_with_the_record_is_not_adopted() {
