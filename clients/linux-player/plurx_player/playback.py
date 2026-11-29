@@ -16,6 +16,7 @@ from concurrent.futures import Future
 from threading import Thread
 
 from .caps import control_capabilities
+from .audio_route import NO_ROUTE
 from .api import ApiError, error_text
 from .mpv import CLOSED, MpvError
 from .badges import NATIVE_MAPPER, video_facts
@@ -121,10 +122,13 @@ def _float(text):
 
 
 class Playback:
-    def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None):
+    def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None,
+                 routes=None):
         self.http = http
         self.mpv = mpv
         self.caps = caps
+        self.routes = routes
+        self.audio_spdif = None
         self.clock = clock
         self.sleep = sleep
         self.timing = timing or Timing()
@@ -199,6 +203,28 @@ class Playback:
         if status == 401 and auth:
             raise ServerStop("Signed out of plurx: playback stopped")
         return status, payload
+
+    def apply_audio_route(self, route):
+        """Set mpv's local codec policy and remember it after acknowledgment."""
+        codecs = route.mpv_audio_spdif
+        try:
+            self.mpv.set("audio-spdif", codecs)
+        except MpvError as error:
+            # A timed-out IPC command may still have reached mpv.
+            self.audio_spdif = None
+            self.log(f"audio-spdif: {error}")
+        else:
+            self.audio_spdif = codecs
+
+    def follow_audio_route(self):
+        """Follow the current route while retaining the playing track."""
+        if self.routes is None or not self.started or self.loading:
+            return
+        current = self.routes.current
+        if current.mpv_audio_spdif != self.audio_spdif:
+            # mpv updates its decoder from this option. Reselecting the track
+            # would flush audio and can trigger an HLS refresh seek.
+            self.apply_audio_route(current)
 
     def decide(self):
         force = self.quality if self.quality in ("auto", "original") else "transcode"
@@ -359,6 +385,7 @@ class Playback:
             self.mpv.set("http-header-fields", [f"Authorization: Bearer {self.http.token}"])
             self._auth_header = True
         self.loading = True
+        self.apply_audio_route(self.routes.current if self.routes is not None else NO_ROUTE)
         self.mpv.set("start", f"{max(0.0, start_local_s):.3f}")
         self.mpv.command("loadfile", url, "replace")
 
@@ -1115,6 +1142,7 @@ class Playback:
                     return
             if self.mpv.closed:
                 return
+            self.follow_audio_route()
             self.refresh_tone_mapping(start_probe=False)
             self.observe_split_audio()
             now = self.clock()

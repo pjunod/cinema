@@ -127,12 +127,7 @@ def reviewed_mobile_inputs(source, current):
     choices = []
     for rev in (source, current):
         native.regular_inputs(rev, 'tv_navigation')
-        for path in native.FAMILY_SPECS['tv_navigation']:
-            raw = retention.git_bytes(rev, path)
-            r.require(raw is not None and (
-                native.reviewed_build_spec(path, raw)
-                or (path == 'scripts/apple-tv-navigation-test' and retention.digest(raw) == native.CASE_RUNNER_SHA256)
-            ), 'Unreviewed native build specification: ' + path)
+        native.case_build_specs(rev)
         r.require(retention.digest(retention.git_bytes(rev, PROJECT)) == PROJECT_SHA
                   and retention.digest(retention.git_bytes(rev, PIP_SOURCE)) == PIP_SHA,
                   'Reviewed Apple target boundary or PiP guard changed')
