@@ -196,7 +196,7 @@ final class ProgressiveCaptionSession: ObservableObject {
                                     return
                                 }
                             } catch let error as CaptionServiceError {
-                                if Self.endsAIViewer(error),
+                                if error.endsAISubtitleOperation,
                                    self.current(captured), self.aiPlaybackId == playback {
                                     self.deselect()
                                     return
@@ -231,10 +231,6 @@ final class ProgressiveCaptionSession: ObservableObject {
         }
     }
 
-    private static func endsAIViewer(_ error: CaptionServiceError) -> Bool {
-        [401, 403, 404].contains(error.status) || (error.status == 409 && error.code == "source_changed")
-    }
-
     private func releaseAI(api: PlurxAPI, id: String, playback: String) {
         networkTasks.run(cleanup: true) {
             _ = try? await api.captionBytes("ai-subtitles/operations/\(id)/viewer",
@@ -260,7 +256,7 @@ final class ProgressiveCaptionSession: ObservableObject {
                         if traversal == windowGeneration { aiOperation = reply.value; lastHeartbeat = began }
                     } catch {
                         guard current(captured), aiPlaybackId == playback else { return }
-                        if let error = error as? CaptionServiceError, Self.endsAIViewer(error) {
+                        if let error = error as? CaptionServiceError, error.endsAISubtitleOperation {
                             deselect()
                             return
                         }
@@ -293,7 +289,7 @@ final class ProgressiveCaptionSession: ObservableObject {
                 }
             } catch {
                 guard current(captured), aiPlaybackId == playback else { return }
-                if let error = error as? CaptionServiceError, Self.endsAIViewer(error) {
+                if let error = error as? CaptionServiceError, error.endsAISubtitleOperation {
                     deselect()
                     return
                 }

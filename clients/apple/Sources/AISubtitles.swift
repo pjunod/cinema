@@ -190,11 +190,25 @@ struct AISubtitleSettingsView: View {
 }
 
 enum ItemSubtitleChange {
+    case refresh
     case use(trackId: String?, index: Int?)
     case removed(trackId: String, index: Int)
 
+    static func completed(_ operation: AISubtitleOperation, started: (id: String, revision: Int)?,
+                          currentRevision: Int) -> Self {
+        guard let started, started.id == operation.id, started.revision == currentRevision else { return .refresh }
+        return .use(trackId: operation.trackId, index: operation.trackIndex)
+    }
+
     func selectedIndex(_ chosen: Int?, before: [SubtitleStream], after: [SubtitleStream]?) -> Int? {
         switch self {
+        case .refresh:
+            guard let after, let chosen, chosen != PrePlaySelection.subtitleOff else { return chosen }
+            guard let previous = before.first(where: { $0.index == chosen }) else { return PrePlaySelection.subtitleOff }
+            if let id = previous.trackId {
+                return after.first { $0.trackId == id }?.index ?? PrePlaySelection.subtitleOff
+            }
+            return after.contains(previous) ? chosen : PrePlaySelection.subtitleOff
         case let .use(trackId, index):
             guard let after else { return chosen }
             if let trackId { return after.first { $0.trackId == trackId }?.index ?? PrePlaySelection.subtitleOff }
@@ -220,9 +234,11 @@ struct AISubtitleItemView: View {
     @EnvironmentObject private var model: AppModel
     let file: MediaFile
     let audioIndex: Int?
+    let selectionRevision: () -> Int
     let changed: (ItemSubtitleChange) async -> Void
     @State private var options: AISubtitleOptions?
     @State private var operation: AISubtitleOperation?
+    @State private var startedOperation: (id: String, revision: Int)?
     @State private var status = ""
     @State private var busy = false
     @State private var matches: [OnlineMatch] = []
@@ -293,12 +309,17 @@ struct AISubtitleItemView: View {
             operation = reply.value
             if reply.value.state == "complete" {
                 status = "English AI subtitles are ready."
-                await changed(.use(trackId: reply.value.trackId, index: reply.value.trackIndex))
+                await completed(reply.value)
             } else if !reply.value.active {
                 status = "AI subtitles could not finish."
             }
         } catch {
-            if !Task.isCancelled { status = error.localizedDescription }
+            guard !Task.isCancelled, operation?.id == id else { return }
+            if let failure = error as? CaptionServiceError, failure.endsAISubtitleOperation {
+                operation = nil
+                startedOperation = nil
+            }
+            status = error.localizedDescription
         }
     }
 
@@ -315,15 +336,23 @@ struct AISubtitleItemView: View {
     @MainActor private func start(route: String, quality: String? = nil) async {
         busy = true
         defer { busy = false }
+        let revision = selectionRevision()
         var body: [String: CaptionValue] = ["request_id": .string(UUID().uuidString.lowercased()),
             "target": .string("en"), "route": .string(route)]
         if let quality { body["quality"] = .string(quality) }
         if let audioIndex { body["audio_index"] = .integer(audioIndex) }
         do {
             let reply: CaptionHTTPReply<AISubtitleOperation> = try await api.caption(path, method: "POST", body: body)
+            startedOperation = (reply.value.id, revision)
             operation = reply.value
-            if reply.value.state == "complete" { await changed(.use(trackId: reply.value.trackId, index: reply.value.trackIndex)) }
+            if reply.value.state == "complete" { await completed(reply.value) }
         } catch { status = error.localizedDescription }
+    }
+
+    @MainActor private func completed(_ result: AISubtitleOperation) async {
+        let change = ItemSubtitleChange.completed(result, started: startedOperation, currentRevision: selectionRevision())
+        startedOperation = nil
+        await changed(change)
     }
 
     @MainActor private func search() async {

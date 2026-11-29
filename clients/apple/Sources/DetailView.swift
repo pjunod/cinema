@@ -1231,7 +1231,8 @@ struct DetailView: View {
                     let language = Locale.current.localizedString(forLanguageCode: code) ?? code
                     NavigationLink((file.subtitleStreams ?? []).contains(where: { $0.ai == true })
                                    ? "Manage AI subtitles" : "Add \(language) subtitles") {
-                        AISubtitleItemView(file: file, audioIndex: trackSelection(for: file).audioIndex) { change in
+                        AISubtitleItemView(file: file, audioIndex: trackSelection(for: file).audioIndex,
+                                          selectionRevision: { trackChoiceRevision }) { change in
                             let prior = detail?.files?.first { $0.id == file.id } ?? file
                             let before = prior.subtitleStreams ?? []
                             let binding = trackSelectionBinding(for: prior)
@@ -1241,11 +1242,19 @@ struct DetailView: View {
                             let revision = trackChoiceRevision
                             guard let refreshed = try? await model.itemDetail(itemId),
                                   let current = refreshed.files?.first(where: { $0.id == file.id }) else { return }
+                            // A manual choice during the read belongs to the catalog
+                            // still on screen. Preserve its identity if the new track
+                            // changed the order before the response arrived.
+                            let updated: Int?
+                            if revision == trackChoiceRevision {
+                                updated = change.selectedIndex(chosen, before: before, after: current.subtitleStreams ?? [])
+                            } else {
+                                let visible = detail?.files?.first { $0.id == file.id } ?? prior
+                                updated = ItemSubtitleChange.refresh.selectedIndex(binding.wrappedValue.subtitleIndex,
+                                    before: visible.subtitleStreams ?? [], after: current.subtitleStreams ?? [])
+                            }
                             detail = refreshed
-                            guard revision == trackChoiceRevision else { return }
-                            binding.wrappedValue.subtitleIndex = change.selectedIndex(
-                                chosen, before: before, after: current.subtitleStreams ?? []
-                            )
+                            if updated != binding.wrappedValue.subtitleIndex { binding.wrappedValue.subtitleIndex = updated }
                         }
                     }
                 }

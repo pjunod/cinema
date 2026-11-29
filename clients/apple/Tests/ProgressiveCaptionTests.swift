@@ -31,6 +31,7 @@ private final class CaptionFixture: @unchecked Sendable {
     let lock = NSLock()
     var requests: [URLRequest] = []
     var invalidCue = false
+    var substituteSavedRendition = false
     var largeCueWindow = false
     var oversizedOptions = false
     var completeOperation = false
@@ -75,6 +76,18 @@ private final class CaptionFixture: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         requests.append(request)
         let path = request.url!.path
+        if path.hasPrefix("/api/v1/hls/"), path.hasSuffix("/master.m3u8") {
+            // The first successor and the post-handoff quality reopen carry B.
+            // The intervening explicit retry is the one session that carries A.
+            let id = substituteSavedRendition && !path.contains("/s3/")
+                ? String(repeating: "b", count: 64) : asset
+            return Data("""
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English · English",LANGUAGE="en",DEFAULT=NO,AUTOSELECT=YES,FORCED=NO,URI="subs/3/index.m3u8?track_id=\(id)"
+            #EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS="avc1.64001f,mp4a.40.2",SUBTITLES="subs"
+            index.m3u8
+            """.utf8)
+        }
         let filePath = "/api/v1/files/7/ai-subtitles"
         let operationPath = "/api/v1/ai-subtitles/operations/" + operation
         if path == filePath && request.httpMethod == "GET" {
@@ -730,10 +743,11 @@ final class ProgressiveCaptionTests: XCTestCase {
         try await switchFromGeneratedCaptions(to: 2)
     }
 
-    private enum SavedTrackOutcome { case missingOption, seekDuringSelection, seekDuringCreate, rejectedCreate }
+    private enum SavedTrackOutcome { case missingOption, sameNameReplacement, seekDuringSelection, seekDuringCreate, rejectedCreate }
 
     private func exerciseSavedTrackHandoff(_ outcome: SavedTrackOutcome) async throws {
         fixture.completeOperation = true
+        fixture.substituteSavedRendition = outcome == .sameNameReplacement
         let decoder = JSONDecoder()
         let initial = try decoder.decode(Decision.self, from: Data("""
         {"fileId":7,"method":"remux","playUrl":"/fixture","source":{"height":1080,"durationMs":120000},
@@ -746,7 +760,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         let caps = Caps.snapshot(displayPeak: .nits1000).document, player = CaptionHandoffPlayer()
         player.allowsExternalPlayback = true
         var decisions = 0, starts = 0, exactPreparations = 0, nativeCommits = 0
-        var allowSaved = false
+        var allowSaved = outcome == .sameNameReplacement
         weak var previousItem: AVPlayerItem?
         var held: CheckedContinuation<Void, Never>?
         let seekItem: @MainActor (AVPlayer, Int) async -> Bool = { player, ms in
@@ -754,7 +768,7 @@ final class ProgressiveCaptionTests: XCTestCase {
             return true
         }
         let controller = PlayerController(player: player,
-            makePlayerItem: { _ in CaptionHandoffItem(asset: AVMutableComposition()) },
+            makePlayerItem: { CaptionHandoffItem(asset: AVURLAsset(url: $0)) },
             requestPlaybackDecision: { _, _, _, _ in
                 decisions += 1
                 if decisions > 1 {
@@ -788,7 +802,7 @@ final class ProgressiveCaptionTests: XCTestCase {
                 }
                 if starts == 2, outcome == .rejectedCreate { throw URLError(.cannotCreateFile) }
                 return try decoder.decode(HlsStart.self, from: Data("""
-                {"sessionId":"s\(starts)","playlistUrl":"/hls/s\(starts)/index.m3u8",
+                {"sessionId":"s\(starts)","playlistUrl":"/api/v1/hls/s\(starts)/master.m3u8",
                  "mediaOriginMs":0,"durationMs":120000,"vod":true}
                 """.utf8))
             }, requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) })
@@ -829,6 +843,12 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertFalse(player.allowsExternalPlayback)
         XCTAssertEqual(captions.window?.cues.first?.text, "A literal <caption> & source clock")
         XCTAssertFalse(fixture.captured.contains { $0.httpMethod == "DELETE" })
+        if outcome == .sameNameReplacement {
+            XCTAssertEqual(exactPreparations, 0, "The reused display name cannot authorize AVFoundation selection")
+            let masterReads = fixture.captured.filter { $0.url?.path == "/api/v1/hls/s2/master.m3u8" }
+            XCTAssertEqual(masterReads.count, 1)
+            XCTAssertNil(masterReads.first?.value(forHTTPHeaderField: "Authorization"))
+        }
 
         if outcome == .rejectedCreate {
             XCTAssertTrue(player.currentItem === incumbent)
@@ -846,10 +866,58 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertEqual(nativeCommits, outcome == .rejectedCreate ? 0 : 1)
         XCTAssertEqual(controller.selectedSubtitle, outcome == .rejectedCreate ? nil : saved.index)
         XCTAssertEqual(fixture.captured.filter { $0.httpMethod == "DELETE" }.count, 1)
+        if outcome == .sameNameReplacement {
+            controller.selectQuality(720)
+            try await eventually { starts == 4 && !controller.isChangingStream && controller.selectedSubtitle == nil }
+            XCTAssertEqual(fixture.captured.filter { $0.url?.path == "/api/v1/hls/s4/master.m3u8" }.count, 1)
+            XCTAssertEqual(nativeCommits, 1, "The decoy must remain Off on a later ordinary reopen")
+        }
     }
 
     func testCompletedCaptionReopensOnceAndManualSavedSelectionKeepsLiveCuesUntilCommit() async throws {
         try await exerciseSavedTrackHandoff(.missingOption)
+    }
+
+    func testSavedHandoffRetainsLiveViewerWhenFreshMasterReusesNameForDifferentStoredID() async throws {
+        try await exerciseSavedTrackHandoff(.sameNameReplacement)
+    }
+
+    func testSavedMasterRequiresOneBoundRenditionInTheVariantGroup() {
+        let name = "English · speech, music"
+        let row = "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"\(name)\",LANGUAGE=\"en\",URI=\"subs/0/prepared.m3u8?track_id=provider%3A17\""
+        func proves(_ rows: [String], group: String = "subs") -> Bool {
+            let master = (["#EXTM3U"] + rows + ["#EXT-X-STREAM-INF:BANDWIDTH=1000,SUBTITLES=\"\(group)\"", "index.m3u8"]).joined(separator: "\n")
+            return PlayerController.masterProvesStoredRendition(master, id: "provider:17", name: name, language: "en")
+        }
+        XCTAssertTrue(proves([row]))
+        XCTAssertFalse(proves([row, row]))
+        XCTAssertFalse(proves([row.replacingOccurrences(of: "?track_id=provider%3A17", with: "")]))
+        XCTAssertFalse(proves([row.replacingOccurrences(of: "LANGUAGE=\"en\"", with: "LANGUAGE=\"de\"")]))
+        XCTAssertFalse(proves([row], group: "other"))
+    }
+
+    func testItemCaptionPollingRetiresMissingOrChangedSourceAndPreservesNewerChoice() {
+        let result = AISubtitleOperation(id: "op", state: "complete", progress: 1, trackId: "wanted", trackIndex: 3, route: "audio")
+        let after = [SubtitleStream(index: 3, codec: "webvtt", default: false, forced: false, trackId: "wanted")]
+        let off = PrePlaySelection.subtitleOff
+        func choice(_ started: (String, Int)?, revision: Int) -> Int? {
+            ItemSubtitleChange.completed(result, started: started, currentRevision: revision).selectedIndex(off, before: [], after: after)
+        }
+        XCTAssertEqual(choice(nil, revision: 2), off)
+        XCTAssertEqual(choice(("other", 2), revision: 2), off)
+        XCTAssertEqual(choice(("op", 2), revision: 3), off)
+        XCTAssertEqual(choice(("op", 2), revision: 2), 3)
+        let prior = SubtitleStream(index: 3, codec: "webvtt", default: false, forced: false, trackId: "prior")
+        let moved = SubtitleStream(index: 4, codec: "webvtt", default: false, forced: false, trackId: "prior")
+        for owner: (String, Int)? in [nil, ("op", 2)] {
+            let refresh = ItemSubtitleChange.completed(result, started: owner, currentRevision: 3)
+            XCTAssertEqual(refresh.selectedIndex(3, before: [prior], after: after + [moved]), 4)
+            XCTAssertEqual(refresh.selectedIndex(3, before: [prior], after: after), off)
+        }
+        XCTAssertTrue(CaptionServiceError(status: 404, code: "not_found").endsAISubtitleOperation)
+        XCTAssertTrue(CaptionServiceError(status: 409, code: "source_changed").endsAISubtitleOperation)
+        XCTAssertFalse(CaptionServiceError(status: 409, code: "demand_conflict").endsAISubtitleOperation)
+        XCTAssertFalse(CaptionServiceError(status: 503, code: "unavailable").endsAISubtitleOperation)
     }
 
     func testViewerSeekFencesSavedNativeSelectionAfterMasterRefresh() async throws {
