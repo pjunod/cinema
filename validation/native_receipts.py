@@ -488,20 +488,25 @@ def adopt(api, scope, current, run_id, artifacts):
     return adopted
 
 
-# Exact reviewed fixture transitions preserve earlier successful assertions.
-# Nothing else in the input closure may change. Failed journeys are excluded
-# even where their sibling methods' full files have an approved transition.
+# Exact reviewed byte pairs preserve earlier successful assertions. The
+# affected journeys remain due whenever their fixture moves across a pair.
+HISTORICAL_FIXTURE_INVALIDATIONS = {
+    'TVLiveNavigationTests/testLiveFullscreenRevealMoreReportAndBackRetainSession',
+    'TVMeridianNavigationTests/testPanelOwnsNativeFocusAndBackPreservesLibraryRoute',
+}
 FIXTURE_TRANSITIONS = {
     'clients/apple/UITests/TVNavigationTestCase.swift': (
         '5d25989409706e2e7b82c3c563f44313b2a020deddbad98f3d2def80fd3106d8',
-        '87ebaaf6158e6114cdb939ba66c00fa05303a336c4f86e71afd50a2174a3f21e'),
+        '87ebaaf6158e6114cdb939ba66c00fa05303a336c4f86e71afd50a2174a3f21e',
+        HISTORICAL_FIXTURE_INVALIDATIONS),
     'clients/apple/UITests/TVLiveNavigationTests.swift': (
         '464293ad77eaabb18cd3e53eddfb0e99a44b8e8da20b07bfe1a83e209f373873',
-        'ee78be532ccdd614ec4acd108b4191345b817f065d332de6ffa68cd768956846'),
-}
-TRANSITION_INVALIDATES = {
-    'TVLiveNavigationTests/testLiveFullscreenRevealMoreReportAndBackRetainSession',
-    'TVMeridianNavigationTests/testPanelOwnsNativeFocusAndBackPreservesLibraryRoute',
+        'ee78be532ccdd614ec4acd108b4191345b817f065d332de6ffa68cd768956846',
+        HISTORICAL_FIXTURE_INVALIDATIONS),
+    'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift': (
+        '9a8e7ec7e19c1a3a83a10fdaa743f25584a981bebf6fe0121be1e2b4105dbc4f',
+        '9530e646d9b979b1b9455aca7b324be1993c402ac23e775ee9384394d0cc113e',
+        {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'}),
 }
 # Reviewed schema-2 runner; changes require another explicit producer review.
 # The current producer selects the standard simulator for the active SDK.
@@ -528,10 +533,11 @@ def case_input_compatibility(commit, current):
     # The new runner's parser is checked against its reviewed hash below.
     # Earlier producers had no parser import and omit that path by design.
     require(old.keys() - {CASE_TRANSCRIPT} == now.keys() - {CASE_TRANSCRIPT}, 'Native input names changed')
-    changed_fixture = False
+    invalidated = set()
     runner_path = 'scripts/apple-tv-navigation-test'
     legacy_runner = BUILD_SPECS[runner_path]
-    allowed = {path: {pair} for path, pair in FIXTURE_TRANSITIONS.items()}
+    allowed = {path: {(before, after)}
+               for path, (before, after, _) in FIXTURE_TRANSITIONS.items()}
     allowed[runner_path] = {
         (legacy_runner, CASE_PRE_TIMEOUT_RUNNER_SHA256),
         (legacy_runner, CASE_RUNNER_SHA256),
@@ -546,11 +552,12 @@ def case_input_compatibility(commit, current):
             ['git', 'show', source + ':' + path], timeout=10)).hexdigest()
             for source in (commit, current))
         require(pair in allowed[path], 'Unreviewed native input transition: ' + path)
-        changed_fixture |= path in FIXTURE_TRANSITIONS
+        if path in FIXTURE_TRANSITIONS:
+            invalidated.update(FIXTURE_TRANSITIONS[path][2])
     for source, tree in zip((commit, current), (old, now)):
         require((CASE_TRANSCRIPT in tree) == case_build_specs(source),
                 'Native transcript parser and runner do not match')
-    return TRANSITION_INVALIDATES if changed_fixture else set()
+    return invalidated
 
 
 def case_build_specs(commit):
