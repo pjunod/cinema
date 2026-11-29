@@ -10,8 +10,8 @@ where docs/clients/LINUX-PLAYER-PLAN.md section 3.2 says otherwise:
 * ``display`` carries no ``max_nits``: on the preserved route the player maps
   locally at the compositor's target, so the server never display-targets
   this client, and a guessed peak would be an over-claim.
-* audio is every codec mpv decodes, never passthrough, at most 8 channels:
-  mpv decodes and downmixes to the real sink.
+* Audio claims describe mpv's decoders. PipeWire route changes affect only
+  local output, so these claims remain stable for the playback session.
 * no subtitle overlays in v1; text subtitles load as sidecar tracks.
 """
 
