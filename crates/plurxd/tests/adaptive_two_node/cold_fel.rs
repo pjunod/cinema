@@ -140,7 +140,9 @@ fn caps() -> Value {
         "v": 2,
         "video": [{"codec":"hevc","profiles":["main10"],"present":["sdr","pq"],"dv_profiles":[8],"max_height":2160}],
         "transports": ["hls"], "hls_hevc_sample_entries": ["hvc1"],
-        "audio": ["aac"], "containers": ["mkv","mp4"], "dv_transport":"hls",
+        "audio": ["aac"],
+        "audio_sinks": [{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
+        "containers": ["mkv","mp4"], "dv_transport":"hls",
         "display": {"hdr":true,"dolby_vision":true}
     })
 }
