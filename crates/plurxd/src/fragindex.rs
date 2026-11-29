@@ -1607,6 +1607,10 @@ fn fitted_parameter_set_refusal(video: transcode::CopyVideoOptions) -> Option<&'
 
 pub(crate) const DV_REFIT_TRANSFORM_REVISION: &str = "dv-p7-to-p81-rpu-v4";
 
+/// The post-muxer transform that writes generated HDR10+ into a stripped
+/// copy's samples. Bound into the identity with the scan's digest.
+pub(crate) const HDR10PLUS_GENERATED_TRANSFORM_REVISION: &str = "hdr10plus-generated-sei-v1";
+
 pub(crate) fn output_transform_identity(
     file: &MediaFile,
     video: transcode::CopyVideoOptions,
@@ -1626,7 +1630,7 @@ fn identity_for_transform(
     transform: Option<&str>,
 ) -> SourceIdentity {
     let mut recipe = transcode::copy_video_args(file, video);
-    if video.dolby_vision_refit().is_none() {
+    if video.dolby_vision_refit().is_none() && video.hdr10plus_generated().is_none() {
         recipe.push(format!(
             "--plurx-copy-landing-clock={}",
             plurx_core::segplan::COPY_LANDING_CLOCK_REVISION
@@ -1657,6 +1661,12 @@ fn identity_for_transform(
             // Rebuild only fitted indexes that predate this measurement.
             recipe.push("--plurx-dv-refit-cadence=1".into());
         }
+    }
+    if let Some(digest) = video.hdr10plus_generated() {
+        recipe.push(format!(
+            "--plurx-output-transform={HDR10PLUS_GENERATED_TRANSFORM_REVISION}"
+        ));
+        recipe.push(format!("--plurx-hdr10plus-generated={}", hex::encode(digest)));
     }
     SourceIdentity::new(
         file.size.max(0) as u64,
