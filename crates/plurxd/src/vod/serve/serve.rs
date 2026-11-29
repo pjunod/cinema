@@ -351,6 +351,7 @@ impl VodServe {
             audio_delivery: rendition.recipe.audio_delivery.clone(),
             preserve_dolby_vision: rendition.recipe.video.preserves_dolby_vision(),
             convert_dolby_vision: rendition.recipe.video.converts_dolby_vision(),
+            hdr10plus_generated_copy: rendition.recipe.video.hdr10plus_generated().is_some(),
             encoding: rendition.recipe.encoding.clone(),
             response_owner: owner,
         })

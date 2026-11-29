@@ -360,6 +360,7 @@ async fn publish(
         identity,
         convert_dolby_vision: true,
         dv_refit: Some(table),
+        hdr10plus_copy: None,
         retain_hevc_parameter_sets: false,
         start_entry: start.0,
         policy,

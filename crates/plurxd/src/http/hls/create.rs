@@ -1744,6 +1744,9 @@ pub(crate) fn session_hdr10plus_rows(
     use plurx_core::transcode::OutputGrade;
     let file = source?;
     let delivery = match kind {
+        crate::transcode::SessionKind::Copy { .. } if generated == Some(true) => {
+            Hdr10PlusDelivery::CopiedGenerated
+        }
         crate::transcode::SessionKind::Copy { .. } => Hdr10PlusDelivery::Copied,
         crate::transcode::SessionKind::Transcode { .. } => match grade {
             OutputGrade::Sdr => Hdr10PlusDelivery::ToneMappedSdr,

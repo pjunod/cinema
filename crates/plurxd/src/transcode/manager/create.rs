@@ -5513,14 +5513,19 @@ impl TranscodeManager {
                 response_facts.as_ref().map(|facts| &facts.response_owner),
             );
         }
-        let hdr10plus_carried = response_facts
+        let generated_copy = response_facts
             .as_ref()
-            .and_then(|facts| facts.encoding.as_ref())
-            .is_some_and(|encoding| encoding.hdr10plus.is_some());
-        let hdr10plus_generated = response_facts
-            .as_ref()
-            .and_then(|facts| facts.encoding.as_ref())
-            .is_some_and(|encoding| encoding.hdr10plus_generated.is_some());
+            .is_some_and(|facts| facts.hdr10plus_generated_copy);
+        let hdr10plus_carried = generated_copy
+            || response_facts
+                .as_ref()
+                .and_then(|facts| facts.encoding.as_ref())
+                .is_some_and(|encoding| encoding.hdr10plus.is_some());
+        let hdr10plus_generated = generated_copy
+            || response_facts
+                .as_ref()
+                .and_then(|facts| facts.encoding.as_ref())
+                .is_some_and(|encoding| encoding.hdr10plus_generated.is_some());
         Ok(StartInfo {
             hdr10plus_carried,
             hdr10plus_generated,
