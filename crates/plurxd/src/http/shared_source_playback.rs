@@ -2188,7 +2188,12 @@ async fn start(
         entry.start_owned_task(state, headers.clone(), input, deadline);
     }
     let assignment = clock
-        .answer(ingress::assigned(&state, &entry, deadline))
+        .answer(ingress::assigned(
+            &state,
+            &entry,
+            deadline,
+            headers.receiver_start_refusal_stage(),
+        ))
         .await
         .map_err(refusal("assignment"))?
         .map_err(refusal("assignment"))?;
@@ -2198,11 +2203,10 @@ async fn start(
     ingress::register_local(&state, &connection.0, &entry, &assignment, deadline)
         .await
         .map_err(refusal("ingress"))?;
-    // A receiver that affirmed it is told the stage its refusal failed at.
-    // This node serialises these refusals itself; a forwarded owner's reply
-    // never names one, because the forward wire carries no affirmation yet.
-    let stage_affirmed =
-        receiver_presentation::authenticated_receiver_start_refusal_stage(&headers);
+    // A receiver that affirmed it is told the stage its refusal failed at,
+    // whether it reached this node directly or through an ingress that
+    // carried the affirmation on the forward wire.
+    let stage_affirmed = headers.receiver_start_refusal_stage();
     let owned = clock
         .answer(entry.wait(deadline))
         .await

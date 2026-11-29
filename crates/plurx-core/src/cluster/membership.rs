@@ -224,6 +224,7 @@ pub const SHARING_CATALOGUE_ITEM_IDENTITY_CAPABILITY: &str = "sharing_catalogue_
 pub const SHARING_PURPOSE_KEYS_CAPABILITY: &str = "sharing_purpose_keys_v1";
 /// Binary support plus a separately checked exact installed custody adjunct.
 pub const SHARING_INGRESS_CUSTODY_CAPABILITY: &str = "sharing_ingress_custody_v1";
+pub use crate::store::sharing_source_sessions::SOURCE_START_REFUSAL_STAGE_CAPABILITY;
 /// Guarded Local dispatch and snapshot-checked reads are active before publication.
 pub const SHARING_SOURCE_LIVE_DISPATCH_CAPABILITY: &str = "sharing_source_live_dispatch_v1";
 
@@ -7791,7 +7792,7 @@ impl MembershipManager {
         // capability row can carry this heartbeat's `last_seen_at` only if
         // this binary wrote both. A rollback to an older build advances
         // `cluster_nodes.last_seen_at` without touching these rows, and their
-        // readiness equality breaks. The validation harness omits all three
+        // readiness equality breaks. The validation harness omits all four
         // current rolling capabilities when it emulates the older binary.
         if !emulate_pre_learner_protocol_heartbeat() {
             statements.push((
@@ -7827,6 +7828,20 @@ impl MembershipManager {
                 params!(
                     inner.identity.node_id.as_str(),
                     CACHE_ADMIN_REVOCATION_CAPABILITY,
+                    now
+                ),
+            ));
+            // The forward wire's optional `receiver_start_refusal` field is
+            // sent only to an owner whose current heartbeat stamps this.
+            statements.push((
+                "INSERT INTO cluster_node_capabilities \
+                     (node_id, capability, last_seen_at) VALUES ($1, $2, $3) \
+                     ON CONFLICT(node_id, capability) DO UPDATE SET \
+                       last_seen_at = excluded.last_seen_at"
+                    .to_owned(),
+                params!(
+                    inner.identity.node_id.as_str(),
+                    SOURCE_START_REFUSAL_STAGE_CAPABILITY,
                     now
                 ),
             ));

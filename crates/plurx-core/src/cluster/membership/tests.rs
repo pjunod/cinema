@@ -7448,6 +7448,16 @@ fn the_learner_capability_is_written_inside_the_heartbeat_transaction() {
         commit_heartbeat.contains("CACHE_ADMIN_REVOCATION_CAPABILITY"),
         "cache revocation capability must be written by the heartbeat itself"
     );
+    // The forward wire's `receiver_start_refusal` field is sent only to an
+    // owner whose current heartbeat says it decodes it; a node rolled back to
+    // an older build stops saying so at its next heartbeat.
+    assert_eq!(
+        commit_heartbeat
+            .matches("SOURCE_START_REFUSAL_STAGE_CAPABILITY")
+            .count(),
+        1,
+        "the Start refusal stage capability is stamped once, by the heartbeat"
+    );
     // One statement list, submitted once. The heartbeat builds its
     // statements before it submits them so the capability write can be
     // omitted by a validation build, but every statement it builds still

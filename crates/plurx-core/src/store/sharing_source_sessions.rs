@@ -1589,6 +1589,12 @@ async fn settle_terminal_worker<T: Backend>(
     }
 }
 
+/// This node's Source decodes the forward wire's optional
+/// `receiver_start_refusal` field and names a refused Start's stage for it.
+/// An ingress sends that field only to an owner whose current heartbeat
+/// carries this, because the forward wire is decoded strictly.
+pub const SOURCE_START_REFUSAL_STAGE_CAPABILITY: &str = "source_start_refusal_stage_v1";
+
 #[async_trait]
 pub trait SharingSourceSessionStore: Send + Sync {
     /// SQL accounting only. The private worker actor invokes this after its
@@ -1688,6 +1694,9 @@ pub trait SharingSourceSessionStore: Send + Sync {
         revision: &FileRevision,
     ) -> Result<Option<String>, StoreError>;
     async fn source_copy_coordination_capable(&self, node_id: &str) -> Result<bool, StoreError>;
+    /// Whether `node_id`'s current heartbeat advertises
+    /// [`SOURCE_START_REFUSAL_STAGE_CAPABILITY`].
+    async fn source_start_refusal_stage_capable(&self, node_id: &str) -> Result<bool, StoreError>;
     async fn source_copy_coordination_boot_capable(
         &self,
         node_id: &str,
@@ -1973,6 +1982,12 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         rows.first()
             .map(|row| serde_json::from_str(row).map_err(|_| invalid()))
             .transpose()
+    }
+    async fn source_start_refusal_stage_capable(&self, node_id: &str) -> Result<bool, StoreError> {
+        // Advisory: a lagging replica only withholds or names an optional
+        // stage, so this never costs the Start a leader round trip.
+        let rows = self.sharing_read_local("SELECT json_quote(EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND c.capability=$2)) AS payload", vec![node_id.to_owned().into(), SOURCE_START_REFUSAL_STAGE_CAPABILITY.to_owned().into()]).await?;
+        Ok(rows.first().is_some_and(|row| row == "1"))
     }
     async fn source_copy_coordination_capable(&self, node_id: &str) -> Result<bool, StoreError> {
         let rows=self.sharing_read("SELECT json_quote(EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND c.capability=$2)) AS payload",vec![node_id.to_owned().into(),super::analysis_coordination::SOURCE_COPY_COORDINATION_CAPABILITY.to_owned().into()]).await?;
