@@ -32,9 +32,10 @@ impl crate::playback_control::RollingTerminalAdmission for RollingTerminalAdmiss
             if shared.is_some() {
                 return;
             }
-            let handoff = crate::playback_control::TerminalResponseHandoff::new(Arc::clone(
-                &self.session.terminal_response_pending,
-            ));
+            let handoff = crate::playback_control::TerminalResponseHandoff::for_actor(
+                Arc::clone(&self.session.terminal_response_pending),
+                self.session.control.payload_lifetime(),
+            );
             *shared = Some(operation.clone());
             handoff
         };
@@ -52,20 +53,7 @@ impl crate::playback_control::RollingTerminalAdmission for RollingTerminalAdmiss
                 .finish_hls_session_control(
                     session_id,
                     session,
-                    outcome.disposition,
-                    outcome.accepted_sequence,
-                    outcome.action,
-                    outcome.action_suppressed,
-                    outcome.preparation_directive,
-                    outcome.platform,
-                    outcome.selection,
-                    outcome.lease.expires_at_unix_ms(),
-                    outcome.lease.timeout_ms(),
-                    outcome.flow_ticket,
-                    outcome.lease.terminal.map_or(
-                        "active",
-                        crate::playback_control::RollingTerminalCause::status,
-                    ),
+                    outcome,
                     true,
                     Some(handoff),
                     terminal_committer,

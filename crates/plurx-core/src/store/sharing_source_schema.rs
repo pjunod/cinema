@@ -203,27 +203,22 @@ fn legacy_columns(table: &str) -> Vec<(String, String)> {
 /// rebuild replaces, including the refresh trigger on background_job_commands.
 /// Exact SQL preserves old CHECK, UNIQUE, foreign-key and trigger semantics;
 /// additional indexes/triggers or any substituted definition refuse activation.
-fn legacy_object_guard() -> String {
-    type Object = (String, String, String, Vec<Option<String>>);
-    let objects: Vec<Object> =
-        serde_json::from_str(include_str!("sharing_source_legacy_schema.json"))
-            .expect("compiled closed predecessor snapshot");
-    let families = FAMILIES
-        .iter()
-        .map(|name| quote(name))
-        .collect::<Vec<_>>()
-        .join(",");
-    let predicates = objects.iter().map(|(kind,name,table,sql)| {
-        let sql = sql.iter().map(|sql|sql.as_ref().map_or_else(|| "sql IS NULL".to_owned(), |sql| format!("sql={}",quote(sql)))).collect::<Vec<_>>().join(" OR ");
-        format!("EXISTS(SELECT 1 FROM sqlite_master WHERE type={} AND name={} AND tbl_name={} AND ({sql}))",quote(kind),quote(name),quote(table))
-    }).collect::<Vec<_>>();
+fn legacy_object_guard(outage: super::adaptive_resource_attempts::schema::OutageFence) -> String {
+    use super::adaptive_resource_attempts::schema as adaptive;
     format!(
-        "(SELECT count(*) FROM sqlite_master WHERE tbl_name IN({families}) OR name='background_analysis_viewer_refresh')={} AND ({})",
-        objects.len(),
-        predicates.join(") AND (")
+        "({}) AND (({}) OR ({}))",
+        adaptive::session_shape_guard(adaptive::Layout::Legacy),
+        adaptive::absent_guard(),
+        adaptive::exact_objects_guard_for(adaptive::Layout::Legacy, outage)
     )
 }
 pub(crate) fn predecessor_layout_guard() -> String {
+    predecessor_layout_guard_for(super::adaptive_resource_attempts::schema::OutageFence::Standalone)
+}
+
+pub(crate) fn predecessor_layout_guard_for(
+    outage: super::adaptive_resource_attempts::schema::OutageFence,
+) -> String {
     let mut objects = vec![
         "sharing_source_schema_installation".to_owned(),
         "sharing_source_schema_transaction_guard".to_owned(),
@@ -279,7 +274,7 @@ pub(crate) fn predecessor_layout_guard() -> String {
             .join(" OR ");
         guards.push(format!("(SELECT count(*) FROM pragma_table_info('{table}'))={} AND NOT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE NOT ({expected})) AND EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='user_id' AND \"notnull\"=1) AND EXISTS(SELECT 1 FROM pragma_table_list WHERE schema='main' AND name='{table}' AND strict=1)",columns.len()));
     }
-    guards.push(legacy_object_guard());
+    guards.push(legacy_object_guard(outage));
     guards.push(super::session_dependency_guard());
     format!("({})", guards.join(") AND ("))
 }
@@ -287,31 +282,37 @@ pub(crate) fn predecessor_guard(now_parameter: usize) -> String {
     assert!((1..=256).contains(&now_parameter));
     format!(
         "({}) AND NOT EXISTS(SELECT 1 FROM media_sessions WHERE state!='ended') AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE state='starting') AND NOT EXISTS(SELECT 1 FROM media_session_preparations) AND NOT EXISTS(SELECT 1 FROM job_leases WHERE expires_at_ms>${now_parameter})",
-        predecessor_layout_guard()
+        format_args!("({}) AND ({})", predecessor_layout_guard(), super::adaptive_resource_attempts::schema::absent_guard())
     )
 }
 
-/// Frozen statement order preserves child authority rows and then seeds the
-/// allocator before order-maintenance triggers can observe ordinary inserts.
-pub(crate) fn layout_statements() -> Vec<String> {
-    let mut statements = super::media_session_principal_rebuild_schema()
-        .split("-- next statement\n")
-        .map(|part| {
-            part.lines()
-                .skip_while(|line| line.trim().is_empty() || line.trim_start().starts_with("--"))
-                .collect::<Vec<_>>()
-                .join("\n")
-                .trim()
-                .trim_end_matches(';')
-                .to_owned()
-        })
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    statements.extend(sharing_catalogue_source::candidate_item_identity_statements());
-    statements.extend(sharing_catalogue_source::candidate_statements());
-    statements.extend(sharing_source_sessions::candidate_statements());
-    statements
+/// Present-adjunct branch; caller dispatches BEFORE preparing table reads.
+/// A live Source rebuild is not permission to erase adaptive physical debt.
+pub(crate) fn adaptive_predecessor_guard_for(
+    now_parameter: usize,
+    live: bool,
+    outage: super::adaptive_resource_attempts::schema::OutageFence,
+) -> String {
+    use super::adaptive_resource_attempts::schema as adaptive;
+    assert!((1..=256).contains(&now_parameter));
+    let drained = if live {
+        "1".to_owned()
+    } else {
+        format!(
+        "NOT EXISTS(SELECT 1 FROM media_sessions WHERE state!='ended') AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE state='starting') AND NOT EXISTS(SELECT 1 FROM media_session_preparations) AND NOT EXISTS(SELECT 1 FROM job_leases WHERE expires_at_ms>${now_parameter})"
+    )
+    };
+    format!(
+        "({}) AND ({}) AND ({drained})",
+        predecessor_layout_guard_for(outage),
+        adaptive::migration_drained_guard_for(outage)
+    )
 }
+
+// The Source layout statements are plain SQL; they live in the ungated
+// `sharing_source_layout` so SQLite-only tests build the same layout.
+pub(crate) use super::sharing_source_layout::{adaptive_layout_statements_for, layout_statements};
+
 #[cfg(test)]
 mod tests {
     use super::*;
