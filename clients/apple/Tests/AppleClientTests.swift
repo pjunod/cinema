@@ -4173,7 +4173,7 @@ final class AppleClientTests: XCTestCase {
             "the owner's stop must record that the picture stopped presenting"
         )
         let start = try XCTUnwrap(
-            source.range(of: "private func sampleSurfacePresentation(at observedPosition: Int, evidence: LocalVideoEvidence) {")
+            source.range(of: "private func sampleSurfacePresentation(")
         )
         let end = try XCTUnwrap(
             source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex)
@@ -4288,6 +4288,45 @@ final class AppleClientTests: XCTestCase {
             XCTAssertEqual(model.kind, .blocking, name)
             XCTAssertEqual(model.currentFault?.cls, .stopped, name)
         }
+    }
+
+    func testSavedStartupFrameRetiresBlockingAtStationaryClock() {
+        let destination = 1_424_363
+        let atDestination = PlayerController.startupVideoFrameMatches(
+            positionMs: destination - 29, clockMs: destination, destinationMs: destination
+        )
+        XCTAssertTrue(atDestination)
+        XCTAssertFalse(PlayerController.startupVideoFrameMatches(
+            positionMs: destination - 500, clockMs: destination, destinationMs: destination
+        ))
+        XCTAssertFalse(PlayerController.startupVideoFrameMatches(
+            positionMs: destination + 700, clockMs: destination + 700, destinationMs: destination
+        ))
+
+        var surface = PlaybackSurfaceModel()
+        let now = ContinuousClock.now
+        surface.apply(.attach(1), now: now)
+        surface.apply(
+            PlaybackSurfaceModel.raise(source: "client_preparing", context: .start, attached: 1),
+            now: now
+        )
+        XCTAssertEqual(surface.kind, .blocking)
+        let presenting = PlayerController.surfaceIsPresenting(
+            observedPosition: destination, lastSampleMs: destination,
+            isChangingStream: false, rate: 1, picture: true, firstVideoFrame: atDestination
+        )
+        surface.apply(.presenting(presenting, attached: 1), now: now.advanced(by: .milliseconds(1)))
+        XCTAssertTrue(surface.presenting)
+        XCTAssertEqual(surface.kind, .none)
+
+        XCTAssertFalse(PlayerController.surfaceIsPresenting(
+            observedPosition: destination, lastSampleMs: destination,
+            isChangingStream: false, rate: 1, picture: true
+        ))
+        XCTAssertFalse(PlayerController.surfaceIsPresenting(
+            observedPosition: destination, lastSampleMs: destination,
+            isChangingStream: false, rate: 0, picture: true, firstVideoFrame: atDestination
+        ))
     }
 
     func testAPresentingSampleAfterAStopDemotesToABannerAndLogsTheDisagreement() {

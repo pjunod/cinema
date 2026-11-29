@@ -3,6 +3,7 @@ import Combine
 import CryptoKit
 import Foundation
 import MediaPlayer
+import QuartzCore
 
 /// Drives one AVPlayer and executes the server-owned delivery plan. It also
 /// supplies the controls AVPlayer withholds for a growing EVENT playlist: an
@@ -1190,6 +1191,14 @@ final class PlayerController: ObservableObject {
     /// Whether this playback has ever presented. It is the whole of the
     /// difference between the `start` and `attached` contexts.
     private var surfaceHasPresented = false
+    private struct StartupSurfaceDestination {
+        let item: ObjectIdentifier
+        let generation: Int
+        let action: Int
+        let positionMs: Int
+    }
+    private var startupSurfaceDestination: StartupSurfaceDestination?
+    private var startupSurfaceDisplayLink: CADisplayLink?
     /// Declared by AVKit, never inferred: a PiP window is presentation this
     /// controller cannot see in `presentationSize`.
     private var pictureInPictureIsActive = false
@@ -4634,6 +4643,12 @@ final class PlayerController: ObservableObject {
         // The destination this open was asked for has landed.
         present(.intentSettled(viewerActionEpoch))
         isChangingStream = false
+        if case .normal = intent, !surfaceHasPresented, isVOD, sessionId != nil,
+           startMs > 0, seekAfterAttach != nil, wantsPlayback, decision.source?.videoCodec != nil {
+            observeStartupSurface(
+                item: item, generation: generation, positionMs: startMs
+            )
+        }
         updateNowPlaying()
         // The status observer holds its fire while `isChangingStream` is up,
         // so a replacement that failed during its own attach is caught here.
@@ -6219,6 +6234,7 @@ final class PlayerController: ObservableObject {
         lastSurfaceSampleMs = nil
         lastSurfaceSampleAtMs = nil
         surfaceHasPresented = false
+        retireStartupSurfaceObservation()
         streamChangePreparingIntent = nil
         surfaceLogOnlyReasons.removeAll()
         // The last playback's wait reading is not this one's.
@@ -6678,10 +6694,11 @@ final class PlayerController: ObservableObject {
         raiseSurfaceNotice(source: "degraded_notice", context: surfaceContext, detail: message)
     }
 
-    /// One evidence sample from the client's existing presentation proof. No
-    /// detector and no timer of its own: the periodic observer supplies the
-    /// same current-layer snapshot used by TTFF and the black-frame watchdog.
-    private func sampleSurfacePresentation(at observedPosition: Int, evidence: LocalVideoEvidence) {
+    /// Publish a current-layer sample from the playback clock or a verified
+    /// frame at the settled startup destination.
+    private func sampleSurfacePresentation(
+        at observedPosition: Int, evidence: LocalVideoEvidence, firstVideoFrame: Bool = false
+    ) {
         // Nothing attached is nothing to prove.
         guard let attached = surface.attached else { return }
         let hasVideoSource = decision?.source?.videoCodec != nil
@@ -6695,13 +6712,83 @@ final class PlayerController: ObservableObject {
             lastSampleMs: lastSurfaceSampleMs,
             isChangingStream: isChangingStream,
             rate: player.rate,
-            picture: picture
+            picture: picture,
+            firstVideoFrame: firstVideoFrame
         )
         lastSurfaceSampleMs = observedPosition
         lastSurfaceSampleAtMs = PlaybackControlSession.monotonicMs()
-        if presenting { surfaceHasPresented = true }
+        if presenting {
+            surfaceHasPresented = true
+            retireStartupSurfaceObservation()
+        }
         present(.presenting(presenting, attached: attached))
         endSystemHoldIfPlaying()
+    }
+
+    private final class StartupSurfaceDisplayTarget: NSObject {
+        weak var controller: PlayerController?
+
+        @MainActor
+        @objc func refresh(_ link: CADisplayLink) {
+            guard let controller else {
+                link.invalidate()
+                return
+            }
+            controller.sampleStartupSurfaceFrame()
+        }
+    }
+
+    private func observeStartupSurface(item: AVPlayerItem, generation: Int, positionMs: Int) {
+        retireStartupSurfaceObservation()
+        startupSurfaceDestination = StartupSurfaceDestination(
+            item: ObjectIdentifier(item), generation: generation, action: viewerActionEpoch,
+            positionMs: positionMs
+        )
+        let target = StartupSurfaceDisplayTarget()
+        target.controller = self
+        let link = CADisplayLink(target: target, selector: #selector(StartupSurfaceDisplayTarget.refresh(_:)))
+        startupSurfaceDisplayLink = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    private func retireStartupSurfaceObservation() {
+        startupSurfaceDisplayLink?.invalidate()
+        startupSurfaceDisplayLink = nil
+        startupSurfaceDestination = nil
+    }
+
+    /// A decoded frame can reach the saved position between ordinary samples.
+    /// Unsuccessful display probes leave the presenter's clock untouched.
+    private func sampleStartupSurfaceFrame() {
+        guard let destination = startupSurfaceDestination,
+              let item = player.currentItem,
+              destination.item == ObjectIdentifier(item),
+              destination.generation == surface.attached, destination.generation == openGeneration,
+              destination.action == viewerActionEpoch,
+              started, wantsPlayback, !surfaceHasPresented, !isChangingStream, !isPlaybackBlocked,
+              seekState.pendingMs == nil, seekPresentationTask == nil, resumeAttempt == nil,
+              !player.isExternalPlaybackActive, !pictureInPictureIsActive,
+              UIApplication.shared.applicationState != .background
+        else {
+            retireStartupSurfaceObservation()
+            return
+        }
+        let evidence = currentLocalVideoEvidence()
+        guard player.rate > 0, evidence.frameReady, let seconds = sampleResumeVideoDisplaySeconds()
+        else { return }
+        let framePositionMs = baseMs + max(0, Int(seconds * 1_000))
+        let observedPosition = realPositionMs()
+        guard Self.startupVideoFrameMatches(
+            positionMs: framePositionMs, clockMs: observedPosition, destinationMs: destination.positionMs
+        ) else { return }
+        sampleSurfacePresentation(at: observedPosition, evidence: evidence, firstVideoFrame: true)
+    }
+
+    nonisolated static func startupVideoFrameMatches(positionMs: Int, clockMs: Int, destinationMs: Int) -> Bool {
+        let (fromDestination, destinationOverflow) = positionMs.subtractingReportingOverflow(destinationMs)
+        let (fromClock, clockOverflow) = positionMs.subtractingReportingOverflow(clockMs)
+        return !destinationOverflow && !clockOverflow
+            && (-100...250).contains(fromDestination) && (-100...100).contains(fromClock)
     }
 
     #if DEBUG
@@ -6747,21 +6834,23 @@ final class PlayerController: ObservableObject {
     /// is otherwise reachable only from a periodic observer over a decoding
     /// `AVPlayer` no headless test has.
     ///
-    /// The film position must have ADVANCED since the previous sample. A
-    /// transport that reports itself as playing over a frozen position is
-    /// precisely the disagreement this exists to find, so a rate — or a
+    /// After first presentation, the film position must advance between
+    /// samples. A transport that reports itself as playing over a frozen
+    /// position is the disagreement this exists to find, so a rate — or a
     /// `timeControlStatus`, or the published `isPlaying` — is necessary and
     /// can never be sufficient. The first sample of an attachment has no
-    /// predecessor to beat and counts as movement.
+    /// predecessor to beat and counts as movement. A fresh decoded startup
+    /// frame at the settled destination can establish presentation once.
     nonisolated static func surfaceIsPresenting(
         observedPosition: Int,
         lastSampleMs: Int?,
         isChangingStream: Bool,
         rate: Float,
-        picture: Bool
+        picture: Bool,
+        firstVideoFrame: Bool = false
     ) -> Bool {
         let moved = observedPosition > (lastSampleMs ?? observedPosition - 1)
-        return !isChangingStream && rate > 0 && moved && picture
+        return !isChangingStream && rate > 0 && (moved || firstVideoFrame) && picture
     }
 
     #if DEBUG
