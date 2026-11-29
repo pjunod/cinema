@@ -543,8 +543,11 @@ jobs:
     # only runs when the diff can reach it; qualification and queue runs force
     # the complete fan-out.
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true')
-    # The 20-GiB unit container shares a capacity-one build slot on a nonvoter.
-    runs-on: [ci-nonvoter-heavy-amd64]
+    # The bounded daemon suite joins an IPv4 multicast group. Stock Docker
+    # carriers advertise both roles, while Firecracker advertises one per lease.
+    # Only official-image defines a partition. Guard that lookup before using
+    # the heavy-only route for core and Store, which skip daemon binary tests.
+    runs-on: ${{ fromJSON(needs.scope.outputs.execution_mode == 'official-image' && (matrix.partition == 'core' || matrix.partition == 'store') && '["ci-nonvoter-heavy-amd64"]' || '["ci-nonvoter-heavy-amd64","ci-nonvoter-compile-amd64"]') }}
     # Private, smoke-tested CI target; never expose the management credential.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d

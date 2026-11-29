@@ -3590,9 +3590,9 @@ assert.equal(context.ACT_TIMER, null);
     def test_full_unit_suite_has_dedicated_bounded_resident_capacity(self):
         job = workflow_job_blocks(".github/workflows/ci.yml")["check"]
         header = job.split("    steps:\n", 1)[0]
-        self.assertIn(
-            "    runs-on: [ci-nonvoter-heavy-amd64]\n",
-            header,
+        self.assertEqual(
+            self_hosted_label_sets(header),
+            [("ci-nonvoter-heavy-amd64",), ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64")],
         )
         self.assertIn(
             "      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096\n",
@@ -3727,6 +3727,21 @@ assert.equal(context.ACT_TIMER, null);
         check = jobs["check"]
         self.assertIn("name: Rust unit and SQLite contracts", check)
         self.assertIn("matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}", check)
+        self.assertEqual(len(runner_fleet_module.RUST_PARTITION_RUNS_ON.findall(check)), 1)
+        core_and_store, stock_docker = self_hosted_label_sets(check)
+        heavy = ("ci-nonvoter-heavy-amd64",)
+        stock = (*heavy, "ci-nonvoter-compile-amd64")
+        for mode, partition, expected in (("official-image", "core", heavy),
+                                          ("official-image", "store", heavy),
+                                          ("official-image", "daemon", stock),
+                                          ("official-image", "future", stock),
+                                          ("legacy", None, stock), ("accelerated", None, stock)):
+            with self.subTest(mode=mode, partition=partition):
+                selected = (core_and_store if mode == "official-image" and partition in ("core", "store")
+                            else stock_docker)
+                self.assertEqual(selected, expected)
+                self.assertTrue(runner_fleet_module.eligible(set(stock), set(selected)))
+                self.assertEqual(runner_fleet_module.eligible(set(heavy), set(selected)), expected == heavy)
         steps = workflow_step_blocks(check)
         self.assertIn("!matrix.partition && inputs.workspace_rust_evidence == ''",
                       steps["Run format, Clippy, unit, and SQLite contracts"])
@@ -5087,7 +5102,8 @@ assert.equal(context.ACT_TIMER, null);
                 ):
                     expected = apple
                 elif path == ".github/workflows/ci.yml" and name == "check":
-                    expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
+                    self.assertIsNotNone(runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch(runs_on.group(0)))
+                    continue
                 elif path == ".github/workflows/ci.yml" and name == "cluster_daemon":
                     # The pinned image retains shipped FFmpeg 8; placement is
                     # the bounded nonvoter compile pool.
@@ -5515,11 +5531,9 @@ assert.equal(context.ACT_TIMER, null);
             value = values[0]
             if re.fullmatch(r"\[[^\]]+\]", value):
                 return [tuple(part.strip().strip("\"'") for part in value[1:-1].split(","))]
-            if value == "${{ fromJSON(matrix.runs_on) }}":
-                found = [
-                    tuple(json.loads(literal))
-                    for literal in re.findall(r"(?m)^ +runs_on: '(\[[^']*\])'$", block)
-                ]
+            if (value == "${{ fromJSON(matrix.runs_on) }}"
+                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)):
+                found = runner_fleet_module.workflow_label_sets(block)
             elif value == "${{ matrix.runner }}":
                 found = [(name,) for name in re.findall(r"(?m)^ +runner: (\S+)$", block)]
             elif re.fullmatch(r"(?:ubuntu|macos|windows)-[0-9a-z.-]+", value):
