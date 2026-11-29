@@ -325,9 +325,43 @@ pub(crate) enum IndexCensus {
 /// record, so a revision gets at most [`hevc_census::INDEX_ATTEMPTS`] of them
 /// on every node together; after that the index takes the historical recipe
 /// its copies use. A start never retries it.
+///
+/// This is the cluster analysis claim's entry: a run the moment stopped is
+/// `Failed`, and the claim's own charged attempt limit bounds its retries.
+/// The local pass, which has no such limit, uses
+/// [`ensure_local_index_census`].
 pub(crate) async fn ensure_index_census(
     store: &dyn Store,
     file: &MediaFile,
+) -> Result<IndexCensus, StoreError> {
+    index_census_for(store, file, IndexPass::Claim).await
+}
+
+/// [`ensure_index_census`] for the node-local index pass. Its retries of a
+/// revision the moment stops are bounded in this process
+/// ([`TRANSIENT_AT_INDEX`]): past [`hevc_census::INDEX_ATTEMPTS`] it takes the
+/// historical recipe for the revision until a restart, since nothing else
+/// stops the pass from holding the revision at its front. The bound is the
+/// local pass's alone: a claim answering `Ready` for another node's request
+/// must mean that a record answers it.
+pub(crate) async fn ensure_local_index_census(
+    store: &dyn Store,
+    file: &MediaFile,
+) -> Result<IndexCensus, StoreError> {
+    index_census_for(store, file, IndexPass::Local).await
+}
+
+/// Which index work is asking: whether its retries need this process's bound.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexPass {
+    Local,
+    Claim,
+}
+
+async fn index_census_for(
+    store: &dyn Store,
+    file: &MediaFile,
+    pass: IndexPass,
 ) -> Result<IndexCensus, StoreError> {
     let probe = store.get_file_probe_json(file.id).await?;
     if !hevc_census::needs_conclusive_census(file, probe.as_deref()) {
@@ -351,7 +385,7 @@ pub(crate) async fn ensure_index_census(
         }
         // The moment has stopped this revision's index runs as often as the
         // bytes may: take the historical recipe for this process's life.
-        if transient_index_runs(file) >= hevc_census::INDEX_ATTEMPTS {
+        if pass == IndexPass::Local && transient_index_runs(file) >= hevc_census::INDEX_ATTEMPTS {
             return Ok(IndexCensus::Ready);
         }
         let started = Instant::now();
@@ -368,7 +402,7 @@ pub(crate) async fn ensure_index_census(
         let Some(run) = census else {
             return Ok(IndexCensus::Deferred);
         };
-        settle_index_run(store, file, probe, run, started).await
+        settle_index_run(store, file, probe, run, started, pass).await
     }
     .await;
     forget_census_lock(file.id, &lock);
@@ -388,8 +422,16 @@ async fn settle_index_run(
     probe: Option<String>,
     run: Run,
     started: Instant,
+    pass: IndexPass,
 ) -> Result<IndexCensus, StoreError> {
     if !run.durable() {
+        if pass == IndexPass::Claim {
+            tracing::info!(
+                file_id = file.id,
+                "HEVC census claim stopped by the moment; the claim's attempt limit retries it"
+            );
+            return Ok(IndexCensus::Failed);
+        }
         let runs = note_transient_index_run(file);
         tracing::info!(
             file_id = file.id,
@@ -1306,11 +1348,12 @@ mod tests {
         (metadata.len() as i64, mtime, fixture)
     }
 
-    /// Index work that another test's census holds the lock of (stores in
-    /// this binary share file ids) is deferred; ask again rather than flake.
+    /// The local index pass's census. Index work that another test's census
+    /// holds the lock of (stores in this binary share file ids) is deferred;
+    /// ask again rather than flake.
     async fn index_census(store: &plurx_core::store::SqliteStore, file: &MediaFile) -> IndexCensus {
         loop {
-            match ensure_index_census(store, file)
+            match ensure_local_index_census(store, file)
                 .await
                 .expect("index census")
             {
@@ -1467,9 +1510,16 @@ mod tests {
 
         for run in 1..=hevc_census::INDEX_ATTEMPTS {
             let probe = store.get_file_probe_json(file.id).await.expect("probe");
-            let answer = settle_index_run(&store, &file, probe, stalled(), Instant::now())
-                .await
-                .expect("settle");
+            let answer = settle_index_run(
+                &store,
+                &file,
+                probe,
+                stalled(),
+                Instant::now(),
+                IndexPass::Local,
+            )
+            .await
+            .expect("settle");
             assert_eq!(
                 matches!(answer, IndexCensus::Failed),
                 run < hevc_census::INDEX_ATTEMPTS,
@@ -1481,8 +1531,24 @@ mod tests {
                 "run {run}"
             );
         }
-        // Past the bound the index does not measure: the readable revision
-        // would record Varying if it did.
+        // A claim stopped by the moment is not counted here: its request's
+        // attempt limit bounds it, and its Ready must mean a record.
+        let probe = store.get_file_probe_json(file.id).await.expect("probe");
+        assert!(matches!(
+            settle_index_run(
+                &store,
+                &file,
+                probe,
+                stalled(),
+                Instant::now(),
+                IndexPass::Claim
+            )
+            .await
+            .expect("settle"),
+            IndexCensus::Failed
+        ));
+        // Past the bound the local pass does not measure: the readable
+        // revision would record Varying if it did.
         assert!(matches!(
             index_census(&store, &file).await,
             IndexCensus::Ready

@@ -92,9 +92,15 @@ failure is classed by what stopped it:
   charged: an outage must not spend the bound. Index work measures the
   revision again on a later turn, at most `INDEX_ATTEMPTS` times per process
   (`TRANSIENT_AT_INDEX`), then takes the historical recipe until a restart,
-  so an input that stalls every run cannot hold the local pass. A held read
+  so an input that stalls every run cannot hold the local pass. That bound
+  is the local pass's: a cluster analysis claim returns such a run as
+  failed, and its request's charged attempt limit bounds it, so a claim's
+  `Ready` for another node's request always means a record answers it. A held read
   refused at the input's sealed ceiling, or failed by the storage (EIO, a
-  short object), is the revision's: the same reads fail the same way. A start remembers the revision in its
+  short object), is the revision's: the same reads fail the same way. (The
+  ceiling counts read-ahead, which follows contention, so a revision near it
+  may spend it on one run and not another; that costs one of the bounded
+  attempts, not a wrong verdict.) A start remembers the revision in its
   process (`TRANSIENT_AT_START`, keyed on file, size and mtime, with no
   expiry), so later starts there keep the stored decision instead of waiting
   on the census again; the next process's first start measures it. That is

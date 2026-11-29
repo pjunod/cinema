@@ -9455,7 +9455,7 @@ impl JobManager {
                     let established = local_index_until_foreground(
                         &transcode,
                         &held,
-                        crate::hevc_census::ensure_index_census(self.store.as_ref(), &file),
+                        crate::hevc_census::ensure_local_index_census(self.store.as_ref(), &file),
                     )
                     .await;
                     match established {
