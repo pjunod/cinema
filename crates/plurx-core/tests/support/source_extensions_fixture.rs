@@ -1039,9 +1039,17 @@ pub(crate) fn validated_empty_m7_rewind(
     shape: &[(String, String)],
     records: i64,
 ) -> [&'static str; 5] {
+    // SQLite executes the migration batch with its semicolon, while the
+    // replicated installer executes individual statements without it. The
+    // stored SQL can differ in trailing whitespace between those paths.
+    let catalogue = shape.iter().map(|(name, sql)| (name, sql.trim_end()));
+    let expected = current_rewind_shapes()
+        .m7
+        .iter()
+        .map(|(name, sql)| (name, sql.trim_end()));
     assert_eq!(
-        shape,
-        current_rewind_shapes().m7,
+        catalogue.collect::<Vec<_>>(),
+        expected.collect::<Vec<_>>(),
         "exact M7 catalog required"
     );
     assert_eq!(records, 0, "historical fixture must not discard M7 records");
