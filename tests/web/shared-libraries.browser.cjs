@@ -171,7 +171,8 @@ test("shared hub scales to many named shares, filters locally, and renames witho
   assert.ok(await canvas.evaluate(el=>el.isConnected),"expanding history keeps existing artwork");
   const writesBefore=requests.filter(request=>request.method==="PUT").length;
   await page.getByRole("button",{name:"Rename Alex’s Cinema",exact:true}).click();
-  await page.getByRole("dialog").getByLabel("Share name").fill("Alex’s Weekend Cinema");
+  const shareName=page.getByRole("dialog",{name:"Rename share",exact:true}).getByRole("textbox",{name:"Name",exact:true});
+  await shareName.fill("Alex’s Weekend Cinema");
   await page.getByRole("button",{name:"Save name",exact:true}).click();
   await page.getByRole("heading",{name:"Alex’s Weekend Cinema",exact:true}).waitFor();
   assert.equal(requests.filter(request=>request.method==="PUT").length,writesBefore+1);
@@ -181,8 +182,8 @@ test("shared hub scales to many named shares, filters locally, and renames witho
   assert.equal(requests.filter(request=>request.method==="PUT").length,writesBefore+1,"cancel does not save");
   groups[0].source_name="";
   await page.reload();await page.getByRole("button",{name:"Rename Shared source",exact:true}).click();
-  assert.equal(await page.getByRole("dialog").getByLabel("Share name").inputValue(),"","rename compares the exact stored label, not its display fallback");
-  await page.getByRole("dialog").getByLabel("Share name").fill("Alex’s Cinema");
+  assert.equal(await shareName.inputValue(),"","rename compares the exact stored label, not its display fallback");
+  await shareName.fill("Alex’s Cinema");
   await page.getByRole("button",{name:"Save name",exact:true}).click();
   await page.getByRole("heading",{name:"Alex’s Cinema",exact:true}).waitFor();
   assert.deepEqual(errors,[]);assert.ok(!requests.some(request=>/^\/items\//.test(request.path)),"all source navigation keeps shared identities");
