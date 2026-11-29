@@ -997,7 +997,7 @@ impl Cluster {
         Some(mark.watch(&[mark.slot("cluster_node_capabilities")?]))
     }
 
-    pub(crate) async fn observed_local_ingress_boots(
+    pub(crate) async fn local_source_ingress_boots(
         &self,
     ) -> Result<Vec<(String, String)>, MembershipError> {
         self.membership.observed_local_ingress_boots().await

@@ -431,7 +431,7 @@ pub(crate) async fn reconcile_loop(
             // A production Source owner is an admitted, embedded member.
             return;
         };
-        if let Ok(boots) = state.cluster.observed_local_ingress_boots().await {
+        if let Ok(boots) = state.cluster.local_source_ingress_boots().await {
             if observed.as_ref() != Some(&boots) {
                 let result = tokio::select! {
                     () = shutdown.cancelled() => return,
