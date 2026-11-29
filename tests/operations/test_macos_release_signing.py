@@ -415,6 +415,47 @@ class MacosReleaseSigningCase(unittest.TestCase):
         body = step.split("        run: |\n", 1)[1]
         return textwrap.dedent(re.split(r"(?m)^ {0,9}\S", body, maxsplit=1)[0])
 
+    def test_release_resolver_binds_protected_tag_to_the_workflow_commit(self):
+        resolver = self.workflow_step_script("Validate the release tag and read its source")
+        repo = self.root / "fixture-repo"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.com", *args],
+                cwd=repo, text=True).strip()
+
+        git("init", "-q")
+        (repo / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
+        (repo / "CHANGELOG.md").write_text("## [1.2.3]\n")
+        git("add", ".")
+        git("commit", "-qm", "Release")
+        source = git("rev-parse", "HEAD")
+        git("tag", "-a", "v1.2.3", "-m", "Release")
+        git("commit", "--allow-empty", "-qm", "Later workflow")
+        later = git("rev-parse", "HEAD")
+        cases = [
+            ("push", "refs/tags/v1.2.3", source, True),
+            ("push", "refs/tags/v1.2.3", later, False),
+            ("workflow_dispatch", "refs/tags/v1.2.3", later, False),
+            ("workflow_dispatch", "refs/heads/main", later, True),
+            ("workflow_dispatch", "refs/heads/feature", later, False),
+        ]
+        for index, (event, ref, sha, allowed) in enumerate(cases):
+            with self.subTest(event=event, ref=ref, sha=sha):
+                run = self.root / f"resolve-{index}"
+                run.mkdir()
+                output = run / "output"
+                result = subprocess.run(["bash", "-c", resolver], cwd=run, capture_output=True, text=True,
+                    env={**os.environ, "REPO_URL": str(repo), "GITHUB_SHA": sha, "GITHUB_REF": ref,
+                         "GITHUB_REF_NAME": ref.rsplit("/", 1)[-1], "GITHUB_OUTPUT": str(output),
+                         "EVENT_NAME": event, "INPUT_TAG": "v1.2.3", "INPUT_QUALIFICATION_RUN_ID": ""})
+                self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
+                if allowed:
+                    self.assertIn(f"commit={source}\n", output.read_text())
+                else:
+                    self.assertFalse(output.exists())
+
     def test_update_publication_selector_requires_every_qualified_field(self):
         script = self.workflow_step_script("Select qualified in-app update publication")
         fields = ["UPGRADE_FROM", "DATA_COMPATIBILITY", "CLUSTER_COMPATIBILITY", "MINIMUM_CONTROLLER", "ROLLBACK"]
