@@ -90,9 +90,12 @@ impl CopyClockCensus {
         )
     }
 }
-/// `first_dts + (canonical_dts - canonical_title_start - av_dts) / timescale
-/// + av_start - format_start`, in milliseconds, exact until the final
-/// truncation.
+/// In milliseconds, exact until the final truncation:
+///
+/// ```text
+/// first_dts + (canonical_dts - canonical_title_start - av_dts) / timescale
+///           + av_start - format_start
+/// ```
 fn project_media_origin_ms(
     first_dts: SourceTimestamp,
     format_start: Option<SourceTimestamp>,
