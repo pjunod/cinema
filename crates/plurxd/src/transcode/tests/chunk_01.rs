@@ -779,6 +779,81 @@ async fn channel_playback_repair_validates_distinct_init_before_publication() {
     assert!(matches!(error, CopyInitValidationError::Invalid(_)));
 }
 
+/// A local rolling copy checks its head against the scan row it was planned
+/// from, the same check the shared Source start runs: a head that disagrees
+/// never reaches the first-media handoff, and one that agrees does.
+#[tokio::test]
+async fn local_copy_init_is_checked_against_its_scan_like_a_shared_start() {
+    let dir = crate::test_tempdir().expect("copy init directory");
+    let feed = plurx_core::testfixtures::pipe("closed-gop");
+    let mut reader = plurx_core::fmp4::FragmentReader::new();
+    reader.push(&feed);
+    let Some(plurx_core::fmp4::Unit::Init(init)) = reader.next_unit().expect("parse fixture")
+    else {
+        panic!("fixture must begin with init");
+    };
+    let Some(plurx_core::fmp4::Unit::Fragment(first)) =
+        reader.next_unit().expect("parse first fixture fragment")
+    else {
+        panic!("fixture init must be followed by media");
+    };
+    tokio::fs::write(dir.path().join("init.mp4"), &init.bytes)
+        .await
+        .expect("write emitted init");
+    tokio::fs::write(
+        dir.path().join(plurx_core::fmp4::segment_name(0)),
+        &first.bytes,
+    )
+    .await
+    .expect("write first media");
+    let facts = plurx_core::fmp4::copy_video_sample_entry_facts(&init).expect("fixture facts");
+    let frozen = |file: plurx_core::domain::MediaFile, kind: &SessionKind| {
+        FrozenHlsPresentation::new(
+            file,
+            HlsContext {
+                codec_facts: None,
+                bandwidth: None,
+                file_id: 91,
+                start_seconds: 0.0,
+                media_origin_seconds: 0.0,
+                codecs: "hvc1.1.6.L93.B0".into(),
+                supplemental_codecs: None,
+                frame_rate: Some(24.0),
+            },
+            kind,
+        )
+    };
+    let mut session = test_session(dir.path().to_path_buf());
+    session.kind = SessionKind::Copy {
+        aac: true,
+        preserve_dolby_vision: false,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    let mut agreeing = execution_file_for_retry();
+    agreeing.width = Some(i64::from(facts.width));
+    agreeing.height = Some(i64::from(facts.height));
+    agreeing.video_profile = Some(if facts.profile_idc == 2 { "Main 10" } else { "Main" }.into());
+    let mut disagreeing = agreeing.clone();
+    disagreeing.width = Some(i64::from(facts.width) + 16);
+    session.frozen_presentation = Some(frozen(disagreeing, &session.kind));
+    session.actor_prepublication_producer.store(true, Release);
+    let attempt = session.control.current_producer_attempt();
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    let error = validate_copy_init_before_publication(&session, attempt, deadline())
+        .await
+        .expect_err("a head wider than its scan never reaches the handoff");
+    let CopyInitValidationError::Invalid(reason) = error else {
+        panic!("a scan disagreement is an invalid init");
+    };
+    assert!(reason.contains("disagrees with its scan: width"), "{reason}");
+
+    session.frozen_presentation = Some(frozen(agreeing, &session.kind));
+    validate_copy_init_before_publication(&session, attempt, deadline())
+        .await
+        .expect("a head that agrees with its scan is validated");
+}
+
 #[tokio::test]
 async fn copy_init_wait_without_completed_media_respects_the_request_deadline() {
     let dir = crate::test_tempdir().expect("copy init directory");
