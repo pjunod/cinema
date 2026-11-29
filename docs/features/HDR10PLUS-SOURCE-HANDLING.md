@@ -151,9 +151,13 @@ HDR10+ display tone-maps each shot from that shot's own statistics.
   write no post-muxer rewrite.
 
 Not yet: rolling, live and range copies (no source clock, so they keep the
-plain strip copy), the processed (libplacebo) grade, whose pixels are not
-the base layer's, and device checks on a real HDR10+ display (AC-5),
+plain strip copy), and device checks on a real HDR10+ display (AC-5),
 including whether a target luminance of 0 behaves on real TVs.
+
+The processed (libplacebo) grade never needs generated HDR10+. It renders
+for a reported peak only; a display with no supported peak gets the master
+grade (`display_target_policy`), which is the stripped copy or re-encode
+above. A known-peak session keeps its processed picture unchanged (AC-6).
 
 ## Still to do
 
