@@ -96,10 +96,10 @@ Not covered yet:
   - **For the display:** the display reports HDR10+, it does not, or the
     player cannot ask. It never claims the metadata reaches a display that
     was not sent it.
-- **Shown on:** web, Android and Apple. Omitted for a re-encode whose owner is
-  another node, which cannot say whether it carries the metadata; for a
-  prepared successor (its prepare action does not carry the row yet); and
-  for direct play (no session).
+- **Shown on:** web, Android and Apple. A prepared copy successor shows
+  "Copied". Omitted for a prepared re-encode successor and for a re-encode
+  whose owner is another node, neither of which can yet say whether it
+  carries the metadata, and for direct play (no session).
 - **Not measured:** no platform reports the display's actual output mode, so
   "For the display" is the client's capability claim, not proof.
 
@@ -110,5 +110,6 @@ Not covered yet:
    the record on its first frame.
 2. Re-encode: the routes in the table above. Where a route cannot carry
    it, Playback info must say so.
-3. The row for prepared successors, direct play and remote-owner re-encodes.
+3. The row for direct play, prepared re-encode successors and remote-owner
+   re-encodes.
 4. Device checks on a real HDR10+ display.
