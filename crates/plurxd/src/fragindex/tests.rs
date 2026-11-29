@@ -191,6 +191,7 @@ async fn fitted_index_clock_matches_nonzero_start_b_frame_packet_pts() {
         source.to_str().expect("fixture path"),
         0,
         false,
+        None,
     ));
     let identity = testfixtures::run(&mut identity_probe);
     let origin_probe = RefitPacketOrigin {

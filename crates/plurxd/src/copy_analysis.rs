@@ -304,6 +304,11 @@ impl CopyIndexDemand {
         if recipe.video.dolby_vision_refit().is_some() {
             return Err("fitted copy requires its dedicated index builder");
         }
+        // The same for a stripped copy carrying generated HDR10+: Analysis
+        // writes no post-muxer rewrite, so its seal would describe other bytes.
+        if recipe.video.hdr10plus_generated().is_some() {
+            return Err("a copy carrying generated HDR10+ requires the local index builder");
+        }
         Ok(Self {
             file,
             catalog_namespace,

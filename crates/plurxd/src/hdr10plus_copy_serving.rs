@@ -120,3 +120,14 @@ pub(crate) async fn index_digest(
         .await?
         .and_then(|generation| digest_bytes(&generation.digest)))
 }
+
+/// The message for the source picture presenting at `pts` (the scan's time
+/// base): its shot's, `[first_pts, end_pts)`, or none past every shot.
+pub(crate) fn payload_at(generation: &Hdr10PlusGeneration, pts: i64) -> Option<Arc<[u8]>> {
+    let shots = &generation.shots;
+    let index = shots
+        .partition_point(|shot| shot.first_pts <= pts)
+        .checked_sub(1)?;
+    let shot = &shots[index];
+    (pts < shot.end_pts).then(|| Arc::from(shot.payload.as_slice()))
+}
