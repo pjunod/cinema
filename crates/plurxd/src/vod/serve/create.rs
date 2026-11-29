@@ -2974,6 +2974,7 @@ impl VodServe {
         // Only the Linux finite charge below mutates the finished record.
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut replacement = Session {
+            original_subtitle_catalog: fences.release_fence.is_none(),
             adopted_reader: fences
                 .expected_attempt
                 .map(|(_, reader)| Arc::clone(reader)),
@@ -4080,6 +4081,7 @@ impl VodServe {
             marker_destinations,
         } = prepared;
         let rendition = Arc::clone(&attachment.rendition);
+        let original_subtitle_catalog = fences.release_fence.is_none();
         let _release_transition = if let Some(release_fence) = fences.release_fence {
             let guard = release_fence.transition.lock_owned().await;
             if release_fence.released.load(Acquire) {
@@ -4113,6 +4115,7 @@ impl VodServe {
             })
             .transpose()?;
         let replacement = Session {
+            original_subtitle_catalog,
             adopted_reader: None,
             children: Vec::new(),
             parked_children: Vec::new(),

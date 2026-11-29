@@ -609,7 +609,7 @@ internal fun MainNav(
             // optional: an ordinary Play navigates to exactly the route it
             // always did, and the next episode below carries neither — the
             // choice belongs to one playback, not to the queue.
-            "player/{itemId}/{fileId}/{startMs}?audio={audio}&subtitle={subtitle}&returnChannel={returnChannel}",
+            "player/{itemId}/{fileId}/{startMs}?audio={audio}&subtitle={subtitle}&subtitleId={subtitleId}&returnChannel={returnChannel}",
             arguments = listOf(
                 navArgument("itemId") { type = NavType.LongType },
                 navArgument("fileId") { type = NavType.LongType },
@@ -629,6 +629,11 @@ internal fun MainNav(
                     nullable = true
                     defaultValue = null
                 },
+                navArgument("subtitleId") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
             ),
         ) { entry ->
             CompositionLocalProvider(LocalRemoteScope provides entry.id) {
@@ -641,6 +646,7 @@ internal fun MainNav(
                 preplayTracks = preplayTracksFromRoute(
                     audio = a.getString("audio"),
                     subtitle = a.getString("subtitle"),
+                    subtitleId = a.getString("subtitleId"),
                 ),
                 returnChannelId = a.getString("returnChannel"),
                 onReturnToChannel = {

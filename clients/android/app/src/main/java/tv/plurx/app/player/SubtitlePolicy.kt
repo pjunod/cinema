@@ -495,4 +495,5 @@ internal fun normalizedLanguage(code: String?): String? {
 }
 
 /** Stable renderer identity; downloaded indices never masquerade as embedded ordinals. */
-internal fun downloadedCaptionId(index: Long): String = "plurx-downloaded-$index"
+internal fun downloadedCaptionId(index: Long, stableId: String? = null): String =
+    if (stableId != null) "plurx-stored-$stableId" else "plurx-downloaded-$index"

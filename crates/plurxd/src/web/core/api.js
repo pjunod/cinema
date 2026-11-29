@@ -50,9 +50,9 @@ function startupRemainingHeaders(startupRemainingMs){
 }
 /**
  * @param {string} path
- * @param {{method?:string, body?:Record<string, unknown>|unknown[]|null, raw?:boolean, signal?:AbortSignal|null, keepSessionOn401?:boolean, linkReceipt?:string|null, startupRemainingMs?:number|null}} [options]
+ * @param {{method?:string, body?:Record<string, unknown>|unknown[]|null, raw?:boolean, signal?:AbortSignal|null, keepalive?:boolean, keepSessionOn401?:boolean, linkReceipt?:string|null, startupRemainingMs?:number|null}} [options]
  */
-async function api(path, {method="GET", body=null, raw=false, signal=null, keepSessionOn401=false, linkReceipt=null, startupRemainingMs=null}={}){
+async function api(path, {method="GET", body=null, raw=false, signal=null, keepalive=false, keepSessionOn401=false, linkReceipt=null, startupRemainingMs=null}={}){
   if(typeof body==="string"||body instanceof String)
     throw new TypeError(`api(${path}): pass the body value, not a JSON string; api() serializes it`);
   const authGeneration=AUTH_GENERATION;
@@ -68,7 +68,7 @@ async function api(path, {method="GET", body=null, raw=false, signal=null, keepS
   if(body){ headers["content-type"]="application/json"; }
   let res;
   try{
-    res=await fetch(API+path,{method,headers,body:body?JSON.stringify(body):null,signal});
+    res=await fetch(API+path,{method,headers,body:body?JSON.stringify(body):null,signal,keepalive});
   }catch(error){
     if(authGeneration===AUTH_GENERATION)observeDiagnosticRequest("network","error",{route:diagnosticRoute,method,duration_ms:Math.round(performance.now()-diagnosticStarted),failure:signal?.aborted?"cancelled":"browser_network"});
     if(method!=="GET"&&method!=="HEAD") forgetReadAfter(readAfter);

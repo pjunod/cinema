@@ -82,6 +82,8 @@ pub use field_order_backfill::{
 mod file_grants;
 pub mod invitations;
 pub use invitations::InvitationStore;
+mod ai_subtitle_compat;
+pub mod ai_subtitles;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_invitations;
 pub mod remote;
@@ -325,6 +327,7 @@ mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
 mod subtitle_translation_schema;
+mod subtitle_translation_tracks;
 pub mod watched_drain;
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -333,9 +336,20 @@ pub use dv_conversion::validation_pre_provenance_admission_trigger;
 /// Canonical expanded generation and its generated contract for owned fixtures.
 #[cfg(feature = "hiqlite-contract-tests")]
 pub fn validation_expanded_source_lease_fixture(
+    ai_authority: bool,
 ) -> Result<(rusqlite::Connection, Vec<String>), crate::error::StoreError> {
     let conn = sqlite::SqliteStore::open_migrated_through(source_leases::EXPANDED_VERSION)?;
     fragment_publication::install_sqlite(&conn)?;
+    if ai_authority {
+        // Keep the current non-lease triggers in the expanded catalogue oracle.
+        conn.execute_batch(dv_m7_attempts::SQLITE_MIGRATION)?;
+        conn.execute_batch(dv_m7_outcomes::SCHEMA)?;
+        conn.execute_batch(dv_m7_attempts::SQLITE_SUPERSESSION_MIGRATION)?;
+        conn.execute_batch(background_job_turns::AI_AUTHORITY_MIGRATION)?;
+        conn.execute_batch(subtitle_translation_schema::AUTHORITY_MIGRATION)?;
+        conn.execute_batch(subtitle_translation_schema::FINISH_MIGRATION)?;
+        conn.execute_batch(source_leases::EXPANDED_AI_AUTHORITY_MIGRATION)?;
+    }
     Ok((conn, source_leases::statements(source_leases::CONTRACT)))
 }
 
@@ -814,6 +828,9 @@ pub(crate) const MEDIA_SESSION_RECOVERY_EPOCH_SCHEMA: &str = "ALTER TABLE media_
 /// `recovery_pending`, then the current owner freezes its alternate. Re-homing
 /// either consumed state moves to `rehome_pending` and clears both node-local
 /// recipe references, but can never return the budget to `primary`.
+pub(crate) const OFFLINE_STORED_SUBTITLE_COLUMN: &str =
+    "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity TEXT;";
+
 pub(crate) const OFFLINE_CLAIM_GENERATION_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0
         CHECK (claim_generation >= 0)";

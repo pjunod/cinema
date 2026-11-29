@@ -1152,6 +1152,9 @@ pub(super) struct Session {
     pub(super) passive_grant: Option<Arc<passive_grant::Grant>>,
     pub(super) retained_output: Option<Arc<retained::RetainedVodArtifact>>,
     pub(super) rendition_key: String,
+    /// True only for the frozen file of the original viewer start. An ordinary
+    /// VOD recipe can reconstruct this file with different saved captions.
+    pub(super) original_subtitle_catalog: bool,
     pub(super) file: Arc<MediaFile>,
     pub(super) playback_id: String,
     pub(super) user_name: String,
@@ -1373,6 +1376,7 @@ impl Session {
 
     pub(super) fn response_owner(&self) -> ResponseOwner {
         ResponseOwner {
+            original_subtitle_catalog: self.original_subtitle_catalog,
             preferred_start_ms: self.preferred_start_ms,
             scalar_playlist: self.children.is_empty() && !self.encoded_split_only(),
             encoded_split_only: self.encoded_split_only(),

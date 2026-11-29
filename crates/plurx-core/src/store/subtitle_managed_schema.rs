@@ -386,6 +386,14 @@ mod tests {
         conn.execute_batch(super::super::background_jobs_resources::SOURCE_ARBITRATION_SCHEMA)
             .expect("current source authority for current claim query");
         super::super::source_leases::install_for_fixture(conn);
+        // The historical resource view and triggers are under test. The
+        // current claim also parses these two AI subtitle admission tables.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS subtitle_translation_finish_demands(operation_id TEXT PRIMARY KEY,requested_by INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS subtitle_translation_schedule_exclusions(
+                 file_id INTEGER PRIMARY KEY, source_size INTEGER, source_mtime INTEGER);",
+        )
+        .expect("AI subtitle claim dependencies");
         // These contracts were written against one maintenance source reader
         // (plus the live slot); keep that number on the one node they use.
         conn.execute(
@@ -407,7 +415,7 @@ mod tests {
     fn text_artifact_upgrade_preserves_readers_and_legacy_worker_fences() {
         let conn = rusqlite::Connection::open_in_memory().expect("SQLite");
         SqliteStore::apply_migrations_for_test(&conn, 120).expect("deployed v2");
-        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','unused',1); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[]'); INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}'); INSERT INTO settings(key,value) VALUES('subtitles.text_translation.config.v1','{\"version\":1,\"enabled\":true}');").expect("current source and authority");
+        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','unused',1); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[]'); INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}'); INSERT INTO settings(key,value) VALUES('subtitles.text_translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR REPLACE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("current source and authority");
         queued(
             &conn,
             "metadata",
@@ -420,6 +428,14 @@ mod tests {
             ("artifact", "subtitle_text_translate_artifact"),
         ] {
             queued(&conn, id, kind, &serde_json::json!({"kind":kind,"file_id":1,"source_size":100,"source_mtime":20,"target_node_id":"node-a","admin_user_id":1}).to_string());
+            // Current workers require a live waiter for the requesting account.
+            conn.execute(
+                "UPDATE background_job_waiters
+                 SET request_scope='subtitle-text-user:1', consumer_kind='subtitle_text_translation'
+                 WHERE job_id=?1",
+                [id],
+            )
+            .expect("live subtitle waiter for the fixture");
             assert!(!claim_raw(&conn, id, kind), "v2 fences every text reader");
         }
         let before: String = conn.query_row("SELECT json_group_array(json_object('resource',resource_key,'slot',slot,'job',job_id,'fence',fence,'expiry',expires_at_ms)) FROM background_job_reservations", [], |row|row.get(0)).expect("active reservation");

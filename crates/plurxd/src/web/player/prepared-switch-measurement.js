@@ -209,7 +209,10 @@ function rollbackPreparedReplacement(p,state,successor){
   p.qualityCandidateId=predecessor.qualityCandidateId;
   clearEffectiveProcessing(p);
   p.deliveredRange=predecessor.deliveredRange;
-  if(p.mediaAttachment) p.mediaAttachment.qualityRange=predecessor.qualityRange??null;
+  if(p.mediaAttachment){
+    p.mediaAttachment.qualityRange=predecessor.qualityRange??null;
+    p.mediaAttachment.nativeSubtitles=predecessor.nativeSubtitles;
+  }
   p.deliveredDvProfile=predecessor.deliveredDvProfile??null;
   p.enhancement=predecessor.enhancement||null;
   // Transport intent belongs to the viewer, including commands made while
@@ -278,6 +281,7 @@ function adoptPlaybackMediaElement(p,v){
   // supersedes quality intent, which would revert an automatic handoff's
   // requested candidate just before its committed acknowledgement is sent.
   attachPlaybackSubtitle(v,p,p.curSub);
+  if(typeof aiCaptionAdoptMediaElement==="function")aiCaptionAdoptMediaElement(p,v);
   pbTick(); pbSyncPlayIcon();
 }
 // The retired element leaves the page.
