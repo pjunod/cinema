@@ -7001,13 +7001,34 @@ impl HiqliteAuthStore {
         let mut statements = Vec::new();
         #[cfg(feature = "hiqlite-contract-tests")]
         {
-            use super::adaptive_resource_attempts::{transactions::Backend, validation};
-            let layout = self.attempt_layout().await?;
-            statements.extend(
-                validation::reset_statements_for(layout, self.attempt_outage_fence())
-                    .into_iter()
-                    .map(|sql| (sql, params!())),
-            );
+            use super::adaptive_resource_attempts::{schema, transactions::Backend, validation};
+
+            // A fixture without the membership outage protocol can legitimately
+            // have no adaptive adjunct. A partial catalogue still fails reset.
+            let absent = schema::absent_guard();
+            let inventory = self
+                .client()
+                .query_consistent_map::<CountRow, _>(
+                    "validation_reset_contract_state",
+                    format!("SELECT CASE WHEN ({absent}) THEN 1 ELSE 0 END AS count"),
+                    params!(),
+                )
+                .await?;
+            if matches!(inventory.as_slice(), [row] if row.count == 1) {
+                statements.push((
+                    format!(
+                        "INSERT INTO sharing_source_dispatch_guard SELECT 1,0 WHERE NOT({absent})"
+                    ),
+                    params!(),
+                ));
+            } else {
+                let layout = self.attempt_layout().await?;
+                statements.extend(
+                    validation::reset_statements_for(layout, self.attempt_outage_fence())
+                        .into_iter()
+                        .map(|sql| (sql, params!())),
+                );
+            }
         }
         statements.extend(vec![
             ("DELETE FROM delegation_grants".to_owned(), params!()),
