@@ -117,7 +117,11 @@ BUILD_SPECS = {
     # plurx#1979 changes only the docker-up deploy recipe (fleet-image
     # pull/push around `docker compose up`) and its comment; no native recipe
     # changes.
-    'Makefile': '1d14c5e0154a310699dfad422cc04f1d3c0070df9237ec59cda47b3855b43ec1',
+    # E-EBA309FB3F (Raft stream ledger) changes only
+    # cluster-transport-recovery-contracts' expected test count from 79 to
+    # 85 and adds three exact vendored hiqlite ledger and pool tests to
+    # cluster-wal-check; no native recipe changes.
+    'Makefile': 'd5eadabb14508f8964732f20494d51952b376c04e2e27a3a0d85987ebf95b31c',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

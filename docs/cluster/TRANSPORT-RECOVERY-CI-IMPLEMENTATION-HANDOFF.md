@@ -3,6 +3,12 @@
 **Status:** ready to build · **Owner:** Sol · **Written:** 2026-09-08 ·
 **Reviewed source:** `9fcd151c98485707d2dc28195adf9c0c1e4a6d4c`
 
+> **2026-11-29:** the resource sample now carries hiqlite's Raft stream
+> ledger, the canonical artifact is schema version 3 and the role report
+> version 2. What the check asserts is in
+> [TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md](TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md)
+> §0.8; the schema notes below describe the version this handoff built.
+
 This is the implementation handoff for improving the transport-recovery
 campaign. Read [DEVELOPMENT_PIPELINE.md](../DEVELOPMENT_PIPELINE.md) and
 [AGENTS.md](../../AGENTS.md) first, then execute the milestones in §8 in

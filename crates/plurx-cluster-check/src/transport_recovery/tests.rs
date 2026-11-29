@@ -87,12 +87,20 @@ fn role_campaign_with_cycles(
                             threads: 12,
                             sockets: 8,
                             owned_async_tasks: 10,
+                            raft_stream_sockets: 0,
+                            raft_stream_async_tasks: 0,
+                            raft_streams_in_use: 0,
                         },
+                        baseline_leader: node_id == 1,
                         post_quiescence: ProcessResourceCount {
                             threads: 12,
                             sockets: 8,
                             owned_async_tasks: 10,
+                            raft_stream_sockets: 0,
+                            raft_stream_async_tasks: 0,
+                            raft_streams_in_use: 0,
                         },
+                        post_quiescence_leader: node_id == 1,
                     })
                     .collect(),
             }
@@ -132,7 +140,24 @@ fn counts(threads: u64, sockets: u64, owned_async_tasks: u64) -> ProcessResource
         threads,
         sockets,
         owned_async_tasks,
+        raft_stream_sockets: 0,
+        raft_stream_async_tasks: 0,
+        raft_streams_in_use: 0,
     }
+}
+
+/// `sample` with `sockets` of its sockets and `tasks` of its owned tasks held
+/// by Raft streams, `in_use` of which are with a live client.
+fn streams(
+    mut sample: ProcessResourceCount,
+    sockets: u64,
+    tasks: u64,
+    in_use: u64,
+) -> ProcessResourceCount {
+    sample.raft_stream_sockets = sockets;
+    sample.raft_stream_async_tasks = tasks;
+    sample.raft_streams_in_use = in_use;
+    sample
 }
 
 fn artifact() -> ClusterTransportRecoveryArtifact {
@@ -339,6 +364,8 @@ fn pending_snapshot_status(snapshot_index: Option<u64>) -> RecoveryRuntimeStatus
             observing_node_id: 1,
             observed_at_unix_ms: 0,
             owned_async_tasks: 0,
+            raft_connection_async_tasks: 0,
+            raft_connections: Vec::new(),
             observations: Vec::new(),
             local_request_started_at: None,
             local_receipt_at: None,
@@ -1126,8 +1153,8 @@ fn mismatched_installed_snapshot_is_rejected() {
     assert!(validate_transport_recovery_artifact(&value).is_err());
 }
 
-/// The fixture's baseline is 12 threads, 8 sockets, 10 owned tasks on
-/// every node; the series below are written against it.
+/// A socket that is not a Raft stream and is never released is named at the
+/// first cycle it appears in.
 #[test]
 fn a_socket_leaked_every_cycle_is_rejected() {
     let mut value = artifact();
@@ -1137,11 +1164,12 @@ fn a_socket_leaked_every_cycle_is_rejected() {
     let error = validate_transport_recovery_artifact(&value).expect_err("a socket leak");
     let rendered = format!("{error:#}");
     assert!(
-        rendered.contains("node 1 sockets floor rose 9 -> 19"),
+        rendered
+            .contains("node 1 sockets outside Raft streams rose 8 -> 9 at cycle 1 (allowance 0)"),
         "{rendered}"
     );
     assert!(
-        rendered.contains("node 1 sockets ceiling rose 18 -> 25"),
+        rendered.contains("node 1 sockets outside Raft streams rose 8 -> 28 at cycle 20"),
         "{rendered}"
     );
 }
@@ -1159,174 +1187,104 @@ fn a_thread_leaked_every_cycle_is_rejected() {
     );
 }
 
-/// A leak that starts after the opening window never lifts the closing
-/// floor — the closing window's first cycles are still at the old floor
-/// — so it is the ceiling that has to catch it: most of the closing
-/// window sits above anything the opening window showed. The onset here
-/// is cycle 13, past the edge, which puts eight samples above the
-/// opening ceiling and makes the fourth-highest 13; a single leaked
-/// socket at cycle 15 that is never released is the smallest possible
-/// late leak and puts six.
+/// With Raft streams taken out, nothing outside them moves between
+/// recoveries, so the check is exact at every cycle: one socket leaked from
+/// any cycle, the last included, is caught, and so is one leaked for a
+/// single cycle. Pool churn on the same node — streams opening and closing
+/// one recovery apart — changes neither answer.
 #[test]
 fn a_leak_that_begins_late_in_the_campaign_is_rejected() {
-    let mut value = artifact();
-    with_node_series(&mut value.voter, 1, |cycle| {
-        counts(12, 8 + u64::from(cycle.saturating_sub(12)), 10)
-    });
-    let error = validate_transport_recovery_artifact(&value).expect_err("a late leak");
-    let rendered = format!("{error:#}");
-    assert!(!rendered.contains("floor rose"), "{rendered}");
-    assert!(
-        rendered.contains("node 2 sockets ceiling rose 8 -> 13"),
-        "{rendered}"
-    );
-
-    let mut value = artifact();
-    with_node_series(&mut value.voter, 1, |cycle| {
-        counts(12, if cycle >= 15 { 9 } else { 8 }, 10)
-    });
-    assert!(validate_transport_recovery_artifact(&value).is_err());
-
-    // On a follower alternating between 8 and 9 sockets one recovery
-    // apart, a leak has to rise across the campaign as well as lift the
-    // envelope. A per-cycle leak is caught from any onset up to cycle 13
-    // and missed from 14; a socket every k-th recovery from the start is
-    // caught for k up to six and missed from nine. One connection leaked once is a single
-    // step on a drain that already steps by one, and it is not
-    // distinguishable from the drain changing phase: that is the
-    // documented miss, at any onset.
-    let drain = |cycle: u32| if cycle % 2 == 1 { 9 } else { 8 };
+    let churn = |cycle: u32| u64::from(cycle % 2 == 1);
     for onset in 1..=20_u32 {
         let mut value = artifact();
         with_node_series(&mut value.voter, 1, |cycle| {
-            counts(
-                12,
-                drain(cycle) + u64::from((cycle + 1).saturating_sub(onset)),
-                10,
+            let open = churn(cycle);
+            streams(
+                counts(12, 8 + open + u64::from(cycle >= onset), 10 + 3 * open),
+                open,
+                3 * open,
+                0,
             )
         });
-        assert_eq!(
-            validate_transport_recovery_artifact(&value).is_err(),
-            onset <= 13,
-            "per-cycle leak from cycle {onset}"
+        let error = validate_transport_recovery_artifact(&value)
+            .expect_err("a socket leaked from any cycle");
+        assert!(
+            format!("{error:#}").contains(&format!(
+                "node 2 sockets outside Raft streams rose 8 -> 9 at cycle {onset}"
+            )),
+            "leak from cycle {onset}: {error:#}"
         );
-    }
-    for every in (1..=6_u32).chain(9..=10) {
+
         let mut value = artifact();
         with_node_series(&mut value.voter, 1, |cycle| {
-            counts(12, drain(cycle) + u64::from(cycle / every), 10)
+            counts(12, 8 + u64::from(cycle == onset), 10)
         });
-        assert_eq!(
+        assert!(
             validate_transport_recovery_artifact(&value).is_err(),
-            every <= 6,
-            "one socket every {every} recoveries"
+            "a socket held through cycle {onset} only"
         );
     }
-    for onset in [6_u32, 12, 15] {
-        let mut value = artifact();
-        with_node_series(&mut value.voter, 1, |cycle| {
-            counts(12, drain(cycle) + u64::from(cycle >= onset), 10)
-        });
-        validate_transport_recovery_artifact(&value).expect("the documented miss");
-    }
+
+    let mut value = artifact();
+    with_node_series(&mut value.voter, 1, |cycle| {
+        let open = churn(cycle);
+        streams(counts(12, 8 + open, 10 + 3 * open), open, 3 * open, 0)
+    });
+    validate_transport_recovery_artifact(&value).expect("pool churn is not a leak");
 }
 
-/// Run 9084's voter campaign, sample for sample. Node 4 — a fresh process
-/// every cycle — sampled 12 sockets and 19 owned tasks once, at cycle 7,
-/// when nodes 1-3 were replacing connections (44/20/20 sockets), and never
-/// below 13 and 22 again; the closing floor of 13/22 therefore "rose" by
-/// one connection over that single opening sample. No node's series rises
-/// across the campaign, so nothing here is a leak; the envelope rise is
-/// printed and not failed.
+/// Fleet measurement run 10582: an idle leader rests at 19 sockets and 40
+/// owned tasks, followers at 9 and 10, and every 30 to 150 s the leader's
+/// idle pool opens one to three connections — a socket and three tasks on
+/// each end — that close 30 s later. Run 9084's failure was that churn,
+/// sampled raw. Attributed to Raft streams it is never a leak, wherever it
+/// lands; one socket outside them, in the last cycle, is.
 #[test]
-fn run_9084_voter_campaign_is_sampling_noise_not_growth() {
-    const SERIES: [[(u64, u64, u64); 4]; 20] = [
-        [(16, 35, 88), (10, 14, 25), (10, 14, 25), (10, 15, 28)],
-        [(17, 25, 58), (10, 10, 13), (10, 10, 13), (11, 13, 22)],
-        [(17, 30, 73), (10, 11, 16), (10, 12, 19), (11, 15, 28)],
-        [(17, 26, 61), (10, 10, 13), (10, 10, 13), (11, 14, 25)],
-        [(17, 28, 67), (10, 11, 16), (10, 11, 16), (11, 14, 25)],
-        [(17, 27, 64), (10, 10, 13), (12, 10, 13), (11, 15, 28)],
-        [(17, 44, 115), (10, 20, 43), (10, 20, 43), (11, 12, 19)],
-        [(17, 27, 64), (10, 10, 13), (11, 10, 13), (10, 15, 28)],
-        [(17, 29, 70), (10, 11, 16), (10, 11, 16), (11, 15, 28)],
-        [(17, 30, 73), (10, 11, 16), (10, 11, 16), (11, 16, 31)],
-        [(17, 27, 64), (11, 11, 16), (10, 10, 13), (10, 14, 25)],
-        [(17, 27, 64), (10, 10, 13), (10, 11, 16), (10, 14, 25)],
-        [(17, 25, 58), (10, 10, 13), (10, 10, 13), (10, 13, 22)],
-        [(15, 26, 61), (9, 11, 16), (9, 9, 10), (12, 14, 25)],
-        [(15, 26, 61), (10, 10, 13), (10, 10, 13), (11, 14, 25)],
-        [(16, 28, 67), (10, 10, 13), (10, 11, 16), (11, 15, 28)],
-        [(16, 44, 115), (10, 19, 40), (10, 19, 40), (11, 14, 25)],
-        [(16, 23, 52), (10, 9, 10), (11, 9, 10), (10, 13, 22)],
-        [(17, 26, 61), (10, 11, 16), (11, 10, 13), (11, 13, 22)],
-        [(17, 25, 58), (10, 9, 10), (10, 9, 10), (10, 15, 28)],
-    ];
+fn pool_churn_attributed_to_raft_streams_is_not_a_leak() {
+    const POOLED: [u64; 20] = [3, 0, 1, 0, 2, 0, 0, 3, 1, 0, 0, 2, 0, 1, 3, 0, 0, 1, 0, 2];
+    let rest = |node: usize| if node == 0 { (19, 40, 6) } else { (9, 10, 0) };
+    let sample = |node: usize, cycle: u32, leaked: u64| {
+        let (sockets, tasks, in_use) = rest(node);
+        let pooled = POOLED[cycle as usize - 1];
+        // The leader holds every pooled stream; node 2 is the target of each.
+        let open = match node {
+            0 | 1 => pooled,
+            _ => 0,
+        };
+        let base_streams = if node == 0 { 6 } else { 2 };
+        streams(
+            counts(17, sockets + open + leaked, tasks + 3 * open),
+            base_streams + open,
+            3 * (base_streams + open),
+            in_use,
+        )
+    };
     let mut value = artifact();
-    for node in 0..4 {
-        with_node_series(&mut value.voter, node, |cycle| {
-            let (threads, sockets, tasks) = SERIES[cycle as usize - 1]
-                .get(node)
-                .copied()
-                .expect("four nodes per cycle");
-            counts(threads, sockets, tasks)
-        });
-    }
-    let envelopes = &value.voter.resource_envelopes;
-    assert_eq!(envelopes.nodes[3].opening.floor, counts(10, 12, 19));
-    assert_eq!(envelopes.nodes[3].closing.floor, counts(10, 13, 22));
-    let verdict = resource_envelope_verdict(
-        envelopes,
-        &value.voter.cycles,
-        ResourceEnvelopeAllowances {
-            threads: THREAD_ENVELOPE_ALLOWANCE,
-            sockets: SOCKET_ENVELOPE_ALLOWANCE,
-            owned_async_tasks: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
-        },
-    );
-    assert!(verdict.leaks.is_empty(), "{:?}", verdict.leaks);
-    assert!(
-        verdict
-            .rises_within_noise
-            .contains(&"node 4 sockets floor rose 12 -> 13 (allowance 0)".to_owned()),
-        "{:?}",
-        verdict.rises_within_noise
-    );
-    validate_transport_recovery_artifact(&value).expect("run 9084 is not a leak");
-
-    // On the leader, whose noise is the widest (23-44 sockets), the same
-    // values carrying a socket leaked every recovery are a trend, and fifty
-    // sockets leaked at once at cycle 8 are a step the ranks alone miss.
-    for (leak, shape) in [
-        (
-            (|cycle: u32| u64::from(cycle)) as fn(u32) -> u64,
-            "rose across the campaign",
-        ),
-        (
-            |cycle: u32| if cycle >= 8 { 50 } else { 0 },
-            "stepped above every earlier cycle",
-        ),
-    ] {
-        let mut value = artifact();
-        with_node_series(&mut value.voter, 0, |cycle| {
-            let (threads, sockets, tasks) = SERIES[cycle as usize - 1][0];
-            counts(threads, sockets + leak(cycle), tasks)
-        });
-        let error = validate_transport_recovery_artifact(&value).expect_err("a leader leak");
-        let rendered = format!("{error:#}");
-        assert!(rendered.contains("node 1 sockets"), "{rendered}");
-        assert!(rendered.contains(shape), "{rendered}");
-    }
-
-    // The same values with a socket leaked every recovery on node 4 are.
-    let mut value = artifact();
-    with_node_series(&mut value.voter, 3, |cycle| {
-        let (threads, sockets, tasks) = SERIES[cycle as usize - 1][3];
-        counts(threads, sockets + u64::from(cycle), tasks)
+    value.voter.cycles.iter_mut().for_each(|cycle| {
+        for (node, record) in cycle.node_resources.iter_mut().enumerate() {
+            let (sockets, tasks, in_use) = rest(node);
+            let base_streams = if node == 0 { 6 } else { 2 };
+            record.baseline = streams(
+                counts(17, sockets, tasks),
+                base_streams,
+                3 * base_streams,
+                in_use,
+            );
+        }
     });
-    let error = validate_transport_recovery_artifact(&value).expect_err("a leak on that noise");
+    for node in 0..4 {
+        with_node_series(&mut value.voter, node, |cycle| sample(node, cycle, 0));
+    }
+    validate_transport_recovery_artifact(&value).expect("pool churn is not a leak");
+
+    let mut leaked = value.clone();
+    with_node_series(&mut leaked.voter, 0, |cycle| {
+        sample(0, cycle, u64::from(cycle == 20))
+    });
+    let error = validate_transport_recovery_artifact(&leaked).expect_err("a last-cycle leak");
     assert!(
-        format!("{error:#}").contains("node 4 sockets floor rose"),
+        format!("{error:#}")
+            .contains("node 1 sockets outside Raft streams rose 13 -> 14 at cycle 20"),
         "{error:#}"
     );
 }
@@ -1398,47 +1356,43 @@ fn the_step_separation_bound_is_the_chance_the_largest_values_land_last() {
     assert!(!step_separation_is_significant(&[9; 20]));
 }
 
-/// Exactly the measured shape: one connection and one owned task per
-/// peer, alternating one recovery apart, on a source with three peers.
-/// Nothing accumulates, so nothing is a leak — and the same series with
-/// the warmup on the high side, or landing high only every third cycle,
-/// is the same answer.
+/// The measured shape: a connection per peer — one socket and three tasks —
+/// open on one recovery and closed by the next, on a source with three
+/// peers. It is Raft streams moving, so it is not growth. The same sockets
+/// and tasks with no stream to account for them are a leak: the check no
+/// longer has a drain to excuse anything with.
 #[test]
-fn the_per_peer_transport_drain_is_not_growth() {
+fn raft_stream_churn_is_not_growth_but_unattributed_sockets_are() {
+    let drain = |cycle: u32| if cycle % 2 == 1 { 3 } else { 0 };
     let mut value = artifact();
     with_node_series(&mut value.voter, 0, |cycle| {
-        if cycle % 2 == 1 {
-            counts(12, 8 + 3, 10 + 3)
-        } else {
-            counts(12, 8, 10)
-        }
+        let open = drain(cycle);
+        streams(counts(12, 8 + open, 10 + 3 * open), open, 3 * open, 0)
     });
     validate_transport_recovery_artifact(&value).expect("a drain is not a leak");
     let node = &value.voter.resource_envelopes.nodes[0];
     assert_eq!(node.opening.floor, counts(12, 8, 10));
-    assert_eq!(node.opening.ceiling, counts(12, 11, 13));
-    assert_eq!(node.closing.floor, counts(12, 8, 10));
-    assert_eq!(node.closing.ceiling, counts(12, 11, 13));
+    assert_eq!(node.opening.ceiling, streams(counts(12, 11, 19), 3, 9, 0));
 
     let mut value = artifact();
-    value.voter.cycles.iter_mut().for_each(|cycle| {
-        cycle.node_resources[0].baseline = counts(12, 11, 13);
-    });
     with_node_series(&mut value.voter, 0, |cycle| {
-        if cycle % 3 == 0 {
-            counts(12, 11, 13)
-        } else {
-            counts(12, 8, 10)
-        }
+        let open = drain(cycle);
+        counts(12, 8 + open, 10 + 3 * open)
     });
-    validate_transport_recovery_artifact(&value).expect("a high warmup is not a leak");
+    let error =
+        validate_transport_recovery_artifact(&value).expect_err("sockets no stream accounts for");
+    assert!(
+        format!("{error:#}")
+            .contains("node 1 sockets outside Raft streams rose 8 -> 11 at cycle 1"),
+        "{error:#}"
+    );
 }
 
 /// Node 1 of the voter campaign on run 1034, sample for sample: a cold
 /// baseline of fourteen threads, sixteen once recoveries start, seventeen
 /// from cycle ten onward, and then eleven consecutive cycles that do not
-/// move. Sockets and owned tasks drain a peer's worth every third cycle
-/// or so throughout.
+/// move. A peer's worth of Raft streams is open every third cycle or so
+/// throughout.
 ///
 /// A pool that grows twice during warmup and then stops is not a leak: a
 /// leak has no last cycle. Admitting the baseline to the opening floor
@@ -1458,7 +1412,7 @@ fn a_warmup_step_that_plateaus_is_not_growth() {
     with_node_series(&mut value.voter, 0, |cycle| {
         let threads = THREADS[cycle as usize - 1];
         if high.contains(&u64::from(cycle)) {
-            counts(threads, 19, 34)
+            streams(counts(threads, 19, 40), 3, 9, 0)
         } else {
             counts(threads, 16, 31)
         }
@@ -1546,55 +1500,70 @@ fn a_thread_envelope_past_the_allowance_is_rejected() {
     validate_transport_recovery_artifact(&value).expect("hidden inside the allowance");
 }
 
-/// One high sample, in either window, is recorded and is not a verdict,
-/// whether or not the other window ever showed that height. This is the
-/// sample the old per-cycle ceiling failed the whole lane on.
+/// One high sample is a verdict only where nothing is supposed to move. In
+/// Raft streams it is the pool, and in threads it is jitter, so both are
+/// recorded and pass; the same sample outside Raft streams is a leak, named
+/// with its cycle.
 #[test]
 fn a_single_high_sample_in_either_window_is_recorded_not_rejected() {
     let mut value = artifact();
-    value.voter.cycles[0].node_resources[0].post_quiescence = counts(14, 11, 13);
-    value.voter.cycles[15].node_resources[2].post_quiescence = counts(15, 12, 14);
+    value.voter.cycles[0].node_resources[0].post_quiescence = streams(counts(14, 11, 19), 3, 9, 0);
+    value.voter.cycles[15].node_resources[2].post_quiescence =
+        streams(counts(15, 12, 22), 4, 12, 0);
     value.voter.resource_envelopes =
         resource_envelopes(&value.voter.cycles).expect("rewritten envelopes");
     validate_transport_recovery_artifact(&value).expect("a high sample is evidence");
+
+    let mut value = artifact();
+    value.voter.cycles[15].node_resources[2].post_quiescence = counts(12, 9, 10);
+    value.voter.resource_envelopes =
+        resource_envelopes(&value.voter.cycles).expect("rewritten envelopes");
+    let error =
+        validate_transport_recovery_artifact(&value).expect_err("a socket outside Raft streams");
+    assert!(
+        format!("{error:#}")
+            .contains("node 3 sockets outside Raft streams rose 8 -> 9 at cycle 16"),
+        "{error:#}"
+    );
 }
 
-/// The closing ceiling is the fourth-highest sample: three cycles that
-/// reached a count the opening window never did are spikes — a
-/// replacement connection, a slower drain, a blocking thread that had
-/// not idled out — and four lift the ceiling, which is a leak only when
-/// they also rise across the campaign. The opening ceiling is the
-/// highest of its cycles, so a spike there raises the bar for the
-/// closing window rather than lowering it, and the warmup baseline,
-/// which nothing recomputes, bounds the floor only.
+/// Threads keep the envelope and the exact trend and step tests, because
+/// they jitter with no recovery in flight. Three high closing samples are
+/// spikes; four scattered ones lift the sustained ceiling but are not a
+/// trend (p = 1/40) and are printed, not failed; the same height held over
+/// the last six cycles is a leak.
 #[test]
 fn three_high_closing_samples_are_spikes_and_four_are_a_leak_only_as_a_trend() {
     let mut value = artifact();
     with_node_series(&mut value.voter, 0, |cycle| {
-        counts(12, if [12, 15, 19].contains(&cycle) { 9 } else { 8 }, 10)
+        counts(
+            if [12, 15, 19].contains(&cycle) {
+                15
+            } else {
+                12
+            },
+            8,
+            10,
+        )
     });
     validate_transport_recovery_artifact(&value).expect("three spikes");
     assert_eq!(
         value.voter.resource_envelopes.nodes[0]
             .closing
             .ceiling
-            .sockets,
-        8
+            .threads,
+        12
     );
 
-    // Four scattered high samples lift the closing ceiling, but four of
-    // ten closing samples one higher is not growth until it rises across
-    // the campaign (p = 1/40 here): the rise is printed, not failed. The
-    // same samples held over the last six cycles are a step.
     let mut value = artifact();
     with_node_series(&mut value.voter, 0, |cycle| {
         counts(
-            12,
             if [12, 15, 17, 19].contains(&cycle) {
-                9
+                15
             } else {
-                8
+                12
             },
+            8,
             10,
         )
     });
@@ -1607,32 +1576,26 @@ fn three_high_closing_samples_are_spikes_and_four_are_a_leak_only_as_a_trend() {
             owned_async_tasks: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
         },
     );
+    assert!(verdict.leaks.is_empty(), "{:?}", verdict.leaks);
     assert_eq!(
         verdict.rises_within_noise,
-        vec!["node 1 sockets ceiling rose 8 -> 9 (allowance 0)".to_owned()]
+        vec!["node 1 threads ceiling rose 12 -> 15 (allowance 2)".to_owned()]
     );
     validate_transport_recovery_artifact(&value).expect("four scattered samples");
-    let mut value = artifact();
-    with_node_series(&mut value.voter, 0, |cycle| {
-        counts(12, if cycle > 14 { 9 } else { 8 }, 10)
-    });
-    let error = validate_transport_recovery_artifact(&value).expect_err("six late samples");
-    assert!(
-        format!("{error:#}").contains("node 1 sockets ceiling rose 8 -> 9"),
-        "{error:#}"
-    );
 
     let mut value = artifact();
-    value.voter.cycles.iter_mut().for_each(|cycle| {
-        cycle.node_resources[0].baseline = counts(12, 99, 10);
-    });
     with_node_series(&mut value.voter, 0, |cycle| {
-        counts(12, if cycle >= 13 { 8 + u64::from(cycle) } else { 8 }, 10)
+        counts(if cycle > 14 { 15 } else { 12 }, 8, 10)
     });
-    let envelopes = &value.voter.resource_envelopes;
-    assert_eq!(envelopes.nodes[0].opening.floor.sockets, 8);
-    assert_eq!(envelopes.nodes[0].opening.ceiling.sockets, 8);
-    assert!(validate_transport_recovery_artifact(&value).is_err());
+    let error = validate_transport_recovery_artifact(&value).expect_err("six late samples");
+    let rendered = format!("{error:#}");
+    assert!(
+        rendered.contains("node 1 threads ceiling rose 12 -> 15"),
+        "{rendered}"
+    );
+    // Six of twenty at the top, last, is both a step and a trend; the trend
+    // is named first.
+    assert!(rendered.contains("(p < 1/10000)"), "{rendered}");
 }
 
 #[test]
@@ -1826,6 +1789,9 @@ fn resource_counts(
             threads,
             sockets,
             owned_async_tasks: tasks,
+            raft_stream_sockets: 0,
+            raft_stream_async_tasks: 0,
+            raft_streams_in_use: 0,
         },
     )
 }
@@ -1839,7 +1805,7 @@ fn an_expired_resource_wait_names_every_node_still_owning_work() {
         resource_counts(1, 10, 10, 10),
         resource_counts(3, 10, 10, 10),
     ];
-    let report = describe_resource_wait(&[1, 3], &current, None, 0);
+    let report = describe_resource_wait(&[1, 3], &[], false, &current, None, 0);
     assert!(
         report.contains("node(s) 1, 3 still owning transport work"),
         "{report}"
@@ -1858,6 +1824,216 @@ fn an_expired_resource_wait_names_every_node_still_owning_work() {
     );
 }
 
+/// A leader holds every peer's replication streams and a follower none, so
+/// a node that takes over the lead mid-campaign is read against its own
+/// first sample as leader, not against its follower baseline; a rise after
+/// that in the new role is still a leak.
+#[test]
+fn a_leadership_change_is_read_in_the_new_role() {
+    let leader = streams(counts(12, 14, 28), 6, 18, 6);
+    let mut value = artifact();
+    for cycle in &mut value.voter.cycles {
+        let moved = cycle.cycle >= 9;
+        for record in &mut cycle.node_resources {
+            let leads = if moved {
+                record.node_id == 2
+            } else {
+                record.node_id == 1
+            };
+            record.post_quiescence_leader = leads;
+            record.post_quiescence = if leads {
+                leader.clone()
+            } else {
+                counts(12, 8, 10)
+            };
+        }
+    }
+    value.voter.resource_envelopes =
+        resource_envelopes(&value.voter.cycles).expect("rewritten envelopes");
+    // Node 1's baseline is the fixture's follower-shaped one; give it the
+    // leader's counts it had when it led at warmup.
+    for cycle in &mut value.voter.cycles {
+        cycle.node_resources[0].baseline = leader.clone();
+    }
+    value.voter.resource_envelopes =
+        resource_envelopes(&value.voter.cycles).expect("rewritten envelopes");
+    validate_transport_recovery_artifact(&value).expect("a leadership change is not a leak");
+
+    let mut leaked = value.clone();
+    with_node_series(&mut leaked.voter, 1, |cycle| {
+        if cycle >= 9 {
+            let extra = u64::from(cycle >= 15);
+            streams(counts(12, 14 + extra, 28), 6, 18, 6)
+        } else {
+            counts(12, 8, 10)
+        }
+    });
+    let error = validate_transport_recovery_artifact(&leaked).expect_err("a leak as leader");
+    assert!(
+        format!("{error:#}")
+            .contains("node 2 sockets outside Raft streams rose 8 -> 9 at cycle 15"),
+        "{error:#}"
+    );
+}
+
+/// A Raft-stream task with no socket at rest — a supervisor that keeps
+/// reconnecting after its client is gone — is neither a socket nor a task
+/// outside the streams, so it is asserted on its own.
+#[test]
+fn a_stream_task_without_its_socket_is_a_leak() {
+    let mut value = artifact();
+    for cycle in &mut value.voter.cycles {
+        cycle.node_resources[0].baseline = streams(counts(12, 14, 28), 6, 18, 6);
+    }
+    with_node_series(&mut value.voter, 0, |cycle| {
+        let orphan = u64::from(cycle >= 20);
+        streams(counts(12, 14, 28 + orphan), 6, 18 + orphan, 6)
+    });
+    let error = validate_transport_recovery_artifact(&value).expect_err("an orphaned supervisor");
+    assert!(
+        format!("{error:#}")
+            .contains("node 1 Raft stream tasks beyond three per stream rose 0 -> 1 at cycle 20"),
+        "{error:#}"
+    );
+}
+
+/// The exact checks need no window, so a short campaign fails on them too;
+/// only the thread envelope waits for a full closing window.
+#[test]
+fn a_short_campaign_fails_on_an_exact_leak() {
+    let mut report = role_report(RecoveryRole::Voter, 3);
+    assert!(!report.resource_envelope_asserted);
+    with_node_series(&mut report.campaign, 0, |cycle| {
+        counts(12, 8 + u64::from(cycle == 3), 10)
+    });
+    report.resource_envelope_asserted = envelope_is_asserted(&report.campaign.resource_envelopes);
+    let error = validate_transport_recovery_role_report(&report).expect_err("an exact leak");
+    assert!(
+        format!("{error:#}").contains("sockets outside Raft streams rose 8 -> 9 at cycle 3"),
+        "{error:#}"
+    );
+}
+
+/// A sample that counts more in Raft streams than in the process, or that
+/// does not name exactly one leader, cannot be read and is refused.
+#[test]
+fn inconsistent_resource_samples_are_refused() {
+    for corrupt in [
+        (|record: &mut RecoveryNodeResourceEvidence| {
+            record.post_quiescence.raft_stream_sockets = record.post_quiescence.sockets + 1;
+        }) as fn(&mut RecoveryNodeResourceEvidence),
+        |record| {
+            record.post_quiescence.raft_stream_async_tasks =
+                record.post_quiescence.owned_async_tasks + 1
+        },
+        |record| {
+            record.post_quiescence.raft_stream_sockets = 2;
+            record.post_quiescence.raft_streams_in_use = 3;
+        },
+        |record| record.post_quiescence_leader = false,
+    ] {
+        let mut value = artifact();
+        corrupt(&mut value.voter.cycles[4].node_resources[0]);
+        value.voter.resource_envelopes =
+            resource_envelopes(&value.voter.cycles).expect("rewritten envelopes");
+        assert!(validate_transport_recovery_artifact(&value).is_err());
+    }
+}
+
+/// The sampler waits for every node to name the same leader.
+#[test]
+fn a_sample_needs_one_agreed_leader() {
+    let sample = |leader| NodeResourceSample {
+        counts: counts(12, 8, 10),
+        raft_connections: Vec::new(),
+        raft_leader: leader,
+    };
+    assert_eq!(
+        agreed_leader(&[(1, sample(Some(1))), (2, sample(Some(1)))]),
+        Some(1)
+    );
+    assert_eq!(
+        agreed_leader(&[(1, sample(Some(1))), (2, sample(Some(2)))]),
+        None
+    );
+    assert_eq!(agreed_leader(&[(1, sample(None)), (2, sample(None))]), None);
+    // A stale id naming no sampled node is no leader to read roles against.
+    assert_eq!(
+        agreed_leader(&[(1, sample(Some(7))), (2, sample(Some(7)))]),
+        None
+    );
+    let report = describe_resource_wait(&[], &[], true, &[resource_counts(1, 10, 10, 10)], None, 0);
+    assert_eq!(report, "the nodes to agree on one database Raft leader");
+}
+
+/// Every stream counted on one end must be counted on the other. A
+/// mismatch names both ends and the group; streams to a node that was not
+/// sampled have no counterpart and are not compared.
+#[test]
+fn raft_streams_are_paired_across_the_sampled_nodes() {
+    use hiqlite::{
+        RaftConnectionCount,
+        RaftConnectionDirection::{Inbound, Outbound},
+    };
+    let count = |direction, raft_group: &str, peer_node_id, open| RaftConnectionCount {
+        direction,
+        raft_group: raft_group.to_owned(),
+        peer_node_id,
+        open,
+        parked: 0,
+    };
+    let paired = vec![
+        (
+            1,
+            vec![
+                count(Outbound, "sqlite", 2, 3),
+                count(Outbound, "cache", 2, 1),
+                count(Outbound, "sqlite", 9, 4),
+            ],
+        ),
+        (
+            2,
+            vec![
+                count(Inbound, "cache", 1, 1),
+                count(Inbound, "sqlite", 1, 3),
+            ],
+        ),
+    ];
+    assert!(unpaired_raft_streams(&paired).is_empty());
+
+    let half_open = vec![
+        (1, vec![count(Outbound, "sqlite", 2, 2)]),
+        (
+            2,
+            vec![
+                count(Inbound, "sqlite", 1, 3),
+                count(Outbound, "cache", 1, 1),
+            ],
+        ),
+    ];
+    assert_eq!(
+        unpaired_raft_streams(&half_open),
+        vec![
+            "node 1 -> node 2 sqlite: 1 outbound 2, 2 inbound 3".to_owned(),
+            "node 2 -> node 1 cache: 2 outbound 1, 1 inbound 0".to_owned(),
+        ]
+    );
+    let current = vec![resource_counts(1, 10, 10, 10)];
+    let report = describe_resource_wait(
+        &[],
+        &unpaired_raft_streams(&half_open),
+        false,
+        &current,
+        None,
+        0,
+    );
+    assert!(
+        report.starts_with("Raft streams open on one end only (node 1 -> node 2 sqlite"),
+        "{report}"
+    );
+    assert!(!report.contains("every node idle"), "{report}");
+}
+
 /// Whether a longer horizon would help is decided by what moved, so the
 /// report has to carry the deltas and has to say when there were none.
 #[test]
@@ -1870,7 +2046,7 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
         resource_counts(1, 10, 10, 10),
         resource_counts(2, 10, 10, 8),
     ];
-    let report = describe_resource_wait(&[], &current, Some(&previous), 1);
+    let report = describe_resource_wait(&[], &[], false, &current, Some(&previous), 1);
     assert!(report.contains("node 1 sockets 9 -> 10"), "{report}");
     assert!(
         report.contains("node 2 owned async tasks 10 -> 8"),
@@ -1878,7 +2054,7 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
     );
     assert!(!report.contains("node 1 threads"), "{report}");
 
-    let settled = describe_resource_wait(&[], &current, Some(&current), 1);
+    let settled = describe_resource_wait(&[], &[], false, &current, Some(&current), 1);
     assert!(
         settled.contains("the last two samples were identical"),
         "{settled}"
@@ -1890,7 +2066,7 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
 #[test]
 fn an_expired_resource_wait_that_is_only_unstable_says_exactly_that() {
     let current = vec![resource_counts(1, 10, 10, 10)];
-    let report = describe_resource_wait(&[], &current, None, 1);
+    let report = describe_resource_wait(&[], &[], false, &current, None, 1);
     assert!(report.contains("every node idle"), "{report}");
     assert!(
         report.contains(&format!(
@@ -1911,11 +2087,9 @@ fn an_expired_resource_wait_that_is_only_unstable_says_exactly_that() {
 }
 
 /// The sampler is a sample, not a verdict: a count above the warmup is
-/// recorded as it stands, and the campaign asks the leak question once,
-/// over the floors. An owned task that is never released moves the
-/// closing floor by one for every cycle it survives, and the allowance
-/// for that resource is zero, so one per-peer transport that stops being
-/// released is exactly the size of leak this catches.
+/// recorded as it stands, and the campaign asks the leak question once. An
+/// owned task outside Raft streams that is never released is named at the
+/// first cycle it is seen, at zero allowance.
 #[test]
 fn owned_async_task_growth_has_no_resource_slack() {
     assert_eq!(RESOURCE_BASELINE_WARMUP_CYCLES, 1);
@@ -1925,7 +2099,7 @@ fn owned_async_task_growth_has_no_resource_slack() {
     let baseline = vec![resource_counts(1, 10, 10, 10)];
     let mut high = baseline.clone();
     high[0].1.owned_async_tasks += 1;
-    let recorded = collect_node_resource_evidence(&baseline, &high)
+    let recorded = collect_node_resource_evidence(&baseline, 1, &high, 1)
         .expect("a high sample is recorded, not refused");
     assert_eq!(recorded[0].post_quiescence.owned_async_tasks, 11);
     assert_eq!(recorded[0].baseline.owned_async_tasks, 10);
@@ -1936,17 +2110,41 @@ fn owned_async_task_growth_has_no_resource_slack() {
     });
     let error = validate_transport_recovery_artifact(&value).expect_err("an owned task leak");
     assert!(
-        format!("{error:#}").contains("node 1 owned async tasks floor rose 11 -> 21"),
+        format!("{error:#}")
+            .contains("node 1 owned async tasks outside Raft streams rose 10 -> 11 at cycle 1"),
         "{error:#}"
     );
 
-    // The smallest possible rise — the closing window never again shows
-    // the opening floor — is still a leak at zero allowance.
+    // One task from cycle 11 on is the same verdict.
     let mut value = artifact();
     with_node_series(&mut value.voter, 0, |cycle| {
         counts(12, 8, if cycle > 10 { 11 } else { 10 })
     });
     assert!(validate_transport_recovery_artifact(&value).is_err());
+
+    // A Raft stream Raft keeps using after a recovery is a leak too: the
+    // connections in use do not move between recoveries.
+    let mut value = artifact();
+    value.voter.cycles.iter_mut().for_each(|cycle| {
+        for record in &mut cycle.node_resources {
+            record.baseline = streams(counts(12, 14, 28), 6, 18, 6);
+        }
+    });
+    with_node_series(&mut value.voter, 0, |cycle| {
+        let extra = u64::from(cycle >= 18);
+        streams(
+            counts(12, 14 + extra, 28 + 3 * extra),
+            6 + extra,
+            18 + 3 * extra,
+            6 + extra,
+        )
+    });
+    let error =
+        validate_transport_recovery_artifact(&value).expect_err("a stream Raft never released");
+    assert!(
+        format!("{error:#}").contains("node 1 Raft streams in use rose 6 -> 7 at cycle 18"),
+        "{error:#}"
+    );
 }
 
 #[tokio::test]
