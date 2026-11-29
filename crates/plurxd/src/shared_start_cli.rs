@@ -37,6 +37,7 @@ async fn request(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| cli_exit(2, "could not initialize the HTTP client"))?;
+    let body_is_start = body.is_some();
     let mut request = match body {
         Some(body) => client
             .post(url)
@@ -51,10 +52,17 @@ async fn request(
         .map_err(|_| cli_exit(3, "the server is unreachable"))?;
     let status = response.status();
     if status == reqwest::StatusCode::CONFLICT {
-        return Err(cli_exit(
-            2,
-            "a shared-start qualification is already running on this node",
-        ));
+        return Err(if body_is_start {
+            cli_exit(
+                2,
+                "a shared-start qualification is already running on this node",
+            )
+        } else {
+            cli_exit(
+                3,
+                "the qualification run changed before all results were read",
+            )
+        });
     }
     if !status.is_success() {
         return Err(cli_exit(
@@ -76,10 +84,22 @@ pub(crate) async fn qualify_start(command: QualifyStart) -> anyhow::Result<()> {
         "clients": command.clients,
         "from_file_id": command.from_file,
     });
-    let mut snapshot = request(&command, &token, None, Some(start.to_string().into_bytes())).await?;
+    let mut snapshot =
+        request(&command, &token, None, Some(start.to_string().into_bytes())).await?;
+    let run_id = snapshot["run_id"]
+        .as_str()
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .ok_or_else(|| cli_exit(3, "the node did not identify the qualification run"))?;
+    let run_id = run_id.to_string();
     let mut cursor = 0_u64;
     let mut refused = 0_u64;
     loop {
+        if snapshot["run_id"].as_str() != Some(run_id.as_str()) {
+            return Err(cli_exit(
+                3,
+                "the qualification run changed before all results were read",
+            ));
+        }
         for line in snapshot["lines"].as_array().into_iter().flatten() {
             if line["verdict"] == "refused" {
                 refused += 1;
@@ -93,13 +113,23 @@ pub(crate) async fn qualify_start(command: QualifyStart) -> anyhow::Result<()> {
         // The operator's own follow of a run on the node; nothing in
         // playback waits on it.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        snapshot = request(&command, &token, Some(&format!("after={cursor}")), None).await?;
+        snapshot = request(
+            &command,
+            &token,
+            Some(&format!("run_id={run_id}&after={cursor}")),
+            None,
+        )
+        .await?;
     }
     let state = snapshot["state"].as_str().unwrap_or("unknown");
     let done = snapshot["files_done"].as_u64().unwrap_or(0);
     let total = snapshot["files_total"].as_u64().unwrap_or(0);
     eprintln!("shared-start qualification {state}: {done} of {total} files, {refused} refused");
     match state {
+        "finished" if total == 0 || done != total => Err(cli_exit(
+            3,
+            "the qualification finished without complete file coverage",
+        )),
         "finished" if refused == 0 => Ok(()),
         "finished" => Err(cli_exit(
             1,

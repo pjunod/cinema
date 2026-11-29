@@ -110,6 +110,7 @@ pub(crate) struct StartRun {
 
 #[derive(Default)]
 struct Run {
+    id: Option<uuid::Uuid>,
     state: &'static str,
     started_at_ms: i64,
     ended_at_ms: Option<i64>,
@@ -130,27 +131,48 @@ static RUN: LazyLock<Mutex<Run>> = LazyLock::new(|| {
 });
 
 fn run() -> std::sync::MutexGuard<'static, Run> {
-    RUN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    RUN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn snapshot(state: &AppState, after: usize) -> serde_json::Value {
-    let run = run();
-    let after = after.min(run.lines.len());
-    serde_json::json!({
-        "state": run.state,
-        "node_id": state.node_id,
-        // Reads are admitted by this node's background turn only; they are
-        // not arbitrated against a viewer's reads of the same disk.
-        "arbitration": "node_local",
-        "started_at_ms": run.started_at_ms,
-        "ended_at_ms": run.ended_at_ms,
-        "files_total": run.files_total,
-        "files_done": run.files_done,
-        "next_file_id": run.next_file_id,
-        "error": run.error,
-        "lines": &run.lines[after..],
-        "next": run.lines.len(),
-    })
+impl Run {
+    fn check_id(&self, id: Option<uuid::Uuid>) -> Result<(), ApiError> {
+        if id.is_some() && self.id != id {
+            return Err(ApiError::Conflict(
+                "the requested qualification run is no longer current".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn fail_if_running(&mut self, id: uuid::Uuid, ended_at_ms: i64) {
+        if self.id == Some(id) && self.state == "running" {
+            self.state = "failed";
+            self.error = Some("the run ended unexpectedly".into());
+            self.ended_at_ms = Some(ended_at_ms);
+            self.stop = None;
+        }
+    }
+
+    fn snapshot(&self, node_id: &str, after: usize) -> serde_json::Value {
+        let after = after.min(self.lines.len());
+        serde_json::json!({
+            "run_id": self.id,
+            "state": self.state,
+            "node_id": node_id,
+            // Reads are admitted by this node's background turn only; they are
+            // not arbitrated against a viewer's reads of the same disk.
+            "arbitration": "node_local",
+            "started_at_ms": self.started_at_ms,
+            "ended_at_ms": self.ended_at_ms,
+            "files_total": self.files_total,
+            "files_done": self.files_done,
+            "next_file_id": self.next_file_id,
+            "error": self.error,
+            "lines": &self.lines[after..],
+            "next": self.lines.len(),
+        })
+    }
 }
 
 fn is_hdr(file: &MediaFile) -> bool {
@@ -340,7 +362,11 @@ async fn execute(
             () = stop.cancelled() => None,
         };
         let Some(admission) = admission.map(Arc::new) else {
-            end = if stop.is_cancelled() { "stopped" } else { "yielded" };
+            end = if stop.is_cancelled() {
+                "stopped"
+            } else {
+                "yielded"
+            };
             run().next_file_id = Some(file_id);
             break;
         };
@@ -348,7 +374,11 @@ async fn execute(
             match qualify(&state, file_id, client, &admission, &stop).await {
                 Ok(line) => run().lines.push(line),
                 Err(line) => {
-                    end = if stop.is_cancelled() { "stopped" } else { "yielded" };
+                    end = if stop.is_cancelled() {
+                        "stopped"
+                    } else {
+                        "yielded"
+                    };
                     let mut run = run();
                     run.lines.push(line);
                     run.next_file_id = Some(file_id);
@@ -366,6 +396,7 @@ async fn execute(
 
 #[derive(Deserialize)]
 pub struct Cursor {
+    run_id: Option<uuid::Uuid>,
     /// Lines already read: the previous answer's `next`.
     #[serde(default)]
     after: usize,
@@ -378,7 +409,9 @@ pub async fn status(
     State(state): State<AppState>,
     Query(cursor): Query<Cursor>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    Ok(Json(snapshot(&state, cursor.after)))
+    let run = run();
+    run.check_id(cursor.run_id)?;
+    Ok(Json(run.snapshot(&state.node_id, cursor.after)))
 }
 
 /// POST /api/v1/analysis/shared-start — start a run on this node. 202 with
@@ -412,8 +445,14 @@ pub async fn start(
         ));
     }
     let files = files_of(&state, &body).await?;
+    if files.is_empty() {
+        return Err(ApiError::BadRequest(
+            "the qualification selects no files".into(),
+        ));
+    }
     let stop = CancellationToken::new();
-    {
+    let id = uuid::Uuid::new_v4();
+    let accepted = {
         let mut run = run();
         // Decided again under the lock the claim is made under.
         if run.state == "running" {
@@ -422,32 +461,28 @@ pub async fn start(
             ));
         }
         *run = Run {
+            id: Some(id),
             state: "running",
             started_at_ms: crate::state::clock_ms(),
             files_total: files.len(),
             stop: Some(stop.clone()),
             ..Run::default()
         };
-    }
+        run.snapshot(&state.node_id, 0)
+    };
     let task_state = state.clone();
     tokio::spawn(async move {
         // The claim is released however the run ends, a panic included.
-        struct Release;
+        struct Release(uuid::Uuid);
         impl Drop for Release {
             fn drop(&mut self) {
-                let mut run = run();
-                if run.state == "running" {
-                    run.state = "failed";
-                    run.error = Some("the run ended unexpectedly".into());
-                    run.ended_at_ms = Some(crate::state::clock_ms());
-                    run.stop = None;
-                }
+                run().fail_if_running(self.0, crate::state::clock_ms());
             }
         }
-        let _release = Release;
+        let _release = Release(id);
         execute(task_state, files, clients, stop).await;
     });
-    Ok((StatusCode::ACCEPTED, Json(snapshot(&state, 0))))
+    Ok((StatusCode::ACCEPTED, Json(accepted)))
 }
 
 /// POST /api/v1/analysis/shared-start/stop — stop the running run. Its
@@ -455,11 +490,14 @@ pub async fn start(
 pub async fn stop(
     _admin: AdminUser,
     State(state): State<AppState>,
+    Query(cursor): Query<Cursor>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if let Some(stop) = run().stop.as_ref() {
+    let run = run();
+    run.check_id(cursor.run_id)?;
+    if let Some(stop) = run.stop.as_ref() {
         stop.cancel();
     }
-    Ok(Json(snapshot(&state, usize::MAX)))
+    Ok(Json(run.snapshot(&state.node_id, usize::MAX)))
 }
 
 #[cfg(test)]

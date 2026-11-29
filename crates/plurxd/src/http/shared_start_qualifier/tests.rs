@@ -49,9 +49,7 @@ fn the_clients_differ_as_their_players_do() {
     }
     let chrome = CLIENTS[1].caps();
     assert!(chrome.video.iter().any(|entry| entry.codec == "hevc"
-        && entry
-            .present
-            .contains(&plurx_core::playback::Transfer::Pq)));
+        && entry.present.contains(&plurx_core::playback::Transfer::Pq)));
 }
 
 /// A create body carries the asks the decision named, as a player's does.
@@ -82,4 +80,31 @@ fn a_start_request_names_its_scope() {
             .scope,
         Scope::All
     );
+}
+
+#[test]
+fn stale_qualifier_follow_and_cleanup_cannot_affect_the_next_run() {
+    let earlier = uuid::Uuid::new_v4();
+    let current = uuid::Uuid::new_v4();
+    let mut run = Run {
+        id: Some(current),
+        state: "running",
+        stop: Some(CancellationToken::new()),
+        ..Run::default()
+    };
+
+    assert!(matches!(
+        run.check_id(Some(earlier)),
+        Err(ApiError::Conflict(_))
+    ));
+    run.fail_if_running(earlier, 22);
+    assert_eq!(run.state, "running");
+    assert!(run.stop.is_some());
+    assert!(run.check_id(Some(current)).is_ok());
+    assert_eq!(run.snapshot("source", 0)["run_id"], current.to_string());
+
+    run.fail_if_running(current, 23);
+    assert_eq!(run.state, "failed");
+    assert_eq!(run.ended_at_ms, Some(23));
+    assert!(run.stop.is_none());
 }
