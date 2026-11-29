@@ -43,211 +43,9 @@
 //! re-decides from the file's facts and reaches the delivery that needs no
 //! rewrite; nothing is served in between.
 
-use std::sync::Arc;
-
-use plurx_core::fmp4::{self, Fmp4Error, Fragment, Init};
-use plurx_core::transcode::dv_refit_serve::{ServedCurveTable, SourceClock};
-use plurx_core::transcode::dvconvert::{self, Converted, EnhancementLayer};
-
-/// What one session's conversion observed, folded across its fragments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Report {
-    /// RPUs rewritten so far.
-    pub rpus: u64,
-    /// The source's enhancement layer, from the first RPU that declared one.
-    ///
-    /// The honest half of the badge: MEL carries no picture detail of its own,
-    /// so dropping it is lossless; FEL carries real residual detail, and
-    /// dropping it is not.
-    pub enhancement_layer: EnhancementLayer,
-    /// The profile the first RPU declared.
-    pub source_profile: Option<u8>,
-    /// RPUs that now carry F+ curves.
-    pub refitted: u64,
-}
-
-impl Default for Report {
-    fn default() -> Report {
-        Report {
-            rpus: 0,
-            enhancement_layer: EnhancementLayer::None,
-            source_profile: None,
-            refitted: 0,
-        }
-    }
-}
-
-impl Report {
-    /// Fold one fragment's result in.
-    ///
-    /// The first fragment that saw an RPU decides the source facts, for the
-    /// reason [`dvconvert::convert_length_prefixed`] gives one sample at a
-    /// time: the badge names what the title *was*, and a stream spliced from
-    /// two sources must not have that answer depend on where the fragment
-    /// boundaries happened to fall.
-    fn absorb(&mut self, batch: Converted) {
-        self.rpus += batch.rpus;
-        self.refitted += batch.refitted;
-        if self.source_profile.is_none() {
-            self.source_profile = batch.source_profile;
-            self.enhancement_layer = batch.enhancement_layer;
-        }
-    }
-}
-
-/// Why a stream cannot be converted.
-#[derive(Debug, Clone)]
-pub struct Refused(pub String);
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Rewrites the Dolby Vision RPUs in one session's fragments.
-///
-/// Holds the two facts a rewrite needs from the init — which track carries the
-/// video, and how wide its NAL length prefixes are — so a caller that has seen
-/// the init can convert every fragment after it without re-deriving them.
-#[derive(Debug)]
-pub struct Converter {
-    video_track: u32,
-    nal_length_size: u8,
-    /// The init's track table, kept because a rewrite re-parses the fragment
-    /// it changed and the `moof` alone does not carry the `trex` defaults that
-    /// parse needs.
-    tracks: Vec<plurx_core::fmp4::Track>,
-    report: Report,
-    /// The session's pinned F+ table and where the video track's timeline
-    /// sits in the source. `None` converts with identity curves (v1).
-    refit: Option<Refit>,
-}
-
-/// F+ curves for one session's conversion (FEL-RPU-REFIT-BUILD.md §3.5).
-///
-/// The table is the one the session read when it started; every fragment it
-/// converts uses it, whatever is published later. Each sample's scene is
-/// found from its own presentation time through `clock`, so a window that
-/// starts mid-title gets the same RPU bytes the whole-title pass wrote there.
-#[derive(Debug, Clone)]
-struct Refit {
-    table: Arc<ServedCurveTable>,
-    clock: SourceClock,
-}
-
-impl Converter {
-    /// Read what the conversion needs out of the init.
-    ///
-    /// Refuses an init it cannot describe rather than converting on a guess: a
-    /// wrong NAL length width does not fail, it reads picture bytes as a NAL
-    /// header and rewrites the middle of a frame.
-    pub fn for_init(init: &Init) -> Result<Converter, Refused> {
-        let Some(video) = init.video() else {
-            return Err(Refused("this init declares no video track".into()));
-        };
-        if !matches!(video.nal_length_size, 1 | 2 | 4) {
-            return Err(Refused(format!(
-                "this init declares a {}-byte NAL length prefix, which is not an hvcC value",
-                video.nal_length_size
-            )));
-        }
-        Ok(Converter {
-            video_track: video.id,
-            nal_length_size: video.nal_length_size,
-            tracks: init.tracks.clone(),
-            report: Report::default(),
-            refit: None,
-        })
-    }
-
-    /// Write `table`'s curves into every RPU, each sample's scene found by
-    /// mapping its presentation time through `clock`.
-    ///
-    /// Refuses a clock that does not describe this init's video track or the
-    /// table's time base: a mismatch would place every sample in the wrong
-    /// scene and nothing downstream could tell.
-    // Called by the session wiring (FEL-RPU-REFIT-BUILD.md §3.5, milestone 4
-    // part 2); until then only the tests here reach it.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn with_refit(
-        mut self,
-        table: Arc<ServedCurveTable>,
-        clock: SourceClock,
-    ) -> Result<Converter, Refused> {
-        let timescale = self
-            .tracks
-            .iter()
-            .find(|track| track.id == self.video_track)
-            .map(|track| track.timescale);
-        if timescale != Some(clock.track_timescale) {
-            return Err(Refused(format!(
-                "the F+ clock is for a {}-tick track and the video track has {timescale:?}",
-                clock.track_timescale
-            )));
-        }
-        if clock.source_time_base != table.time_base() {
-            return Err(Refused(format!(
-                "the F+ clock maps to time base {:?} and the curve table is keyed in {:?}",
-                clock.source_time_base,
-                table.time_base()
-            )));
-        }
-        self.refit = Some(Refit { table, clock });
-        Ok(self)
-    }
-
-    /// What the conversion has seen so far.
-    pub fn report(&self) -> Report {
-        self.report
-    }
-
-    /// Rewrite one fragment in place.
-    ///
-    /// Answers whether anything changed. `false` for a fragment carrying no
-    /// RPUs, which is not an error at this layer — whether a source believed
-    /// to be Profile 7 producing none at all is a reason to refuse is the
-    /// caller's judgement, made with the file's stored facts.
-    pub fn convert(&mut self, fragment: &mut Fragment) -> Result<bool, Refused> {
-        let width = self.nal_length_size;
-        let mut batch = Converted::default();
-        let mut scratch = Vec::new();
-        let refit = self.refit.as_ref();
-        let changed = fmp4::rewrite_timed_video_samples(
-            fragment,
-            &self.tracks,
-            self.video_track,
-            |sample, time| {
-                let curves = match refit {
-                    Some(refit) => {
-                        let pts = refit
-                            .clock
-                            .source_pts(time.presentation())
-                            .map_err(|error| Fmp4Error::Unsupported(error.to_string()))?;
-                        refit.table.curves_at(pts)
-                    }
-                    None => None,
-                };
-                let seen = dvconvert::convert_length_prefixed(sample, width, curves, &mut scratch)
-                    .map_err(|error| Fmp4Error::Unsupported(error.to_string()))?;
-                // Folded here rather than after the call, because
-                // `rewrite_video_samples` collects every edit before applying any:
-                // a refusal on a later sample must leave neither the bytes nor the
-                // tally changed, and `batch` is discarded with the error.
-                batch.rpus += seen.rpus;
-                batch.refitted += seen.refitted;
-                if batch.source_profile.is_none() {
-                    batch.source_profile = seen.source_profile;
-                    batch.enhancement_layer = seen.enhancement_layer;
-                }
-                Ok(std::mem::take(&mut scratch))
-            },
-        )
-        .map_err(|error| Refused(error.to_string()))?;
-        self.report.absorb(batch);
-        Ok(changed)
-    }
-}
+#[cfg(test)]
+use plurx_core::fmp4::{Fragment, Init};
+pub use plurx_core::vod_generation::conversion::*;
 
 #[cfg(test)]
 mod tests {
@@ -495,7 +293,10 @@ mod tests {
     // ---- F+ curves (FEL-RPU-REFIT-BUILD.md §3.5) ----
 
     use plurx_core::transcode::dv_refit::{servable, RefitCurves, ServableCurves};
-    use plurx_core::transcode::dv_refit_serve::{curves_match, written_curves};
+    use plurx_core::transcode::dv_refit_serve::{
+        curves_match, written_curves, ServedCurveTable, SourceClock,
+    };
+    use std::sync::Arc;
 
     fn lifted(codes: f64) -> RefitCurves {
         let mut curves = RefitCurves::identity();
@@ -737,16 +538,23 @@ mod tests {
             .is_err());
         let mut fragment = fragments[0].clone();
         let before = fragment.bytes.clone();
-        let mut odd = Converter::for_init(&init).expect("fixture");
-        odd.refit = Some(Refit {
-            table,
-            // A source tick of 7 track ticks: the samples do not all land
-            // on whole source ticks.
-            clock: SourceClock {
-                source_time_base: (7, timescale),
-                ..coarse
-            },
-        });
+        // A source tick of 7 track ticks: the samples do not all land
+        // on whole source ticks even when the table uses the matching base.
+        let base = format!("7/{timescale}");
+        let table = Arc::new(
+            ServedCurveTable::new("e".repeat(64), [(0, 2 * ORIGIN, base.as_str(), None)])
+                .expect("matching coarse table"),
+        );
+        let mut odd = Converter::for_init(&init)
+            .expect("fixture")
+            .with_refit(
+                table,
+                SourceClock {
+                    source_time_base: (7, timescale),
+                    ..coarse
+                },
+            )
+            .expect("matching coarse clock");
         let refused = odd
             .convert(&mut fragment)
             .expect_err("7-tick source time base");

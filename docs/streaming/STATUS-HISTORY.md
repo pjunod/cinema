@@ -12,6 +12,10 @@ describes the state on the day it was written, and
 merged-pull-request rule it held in `STATUS.md`.
 
 
+## 2026-11-03 · Playback publication and Resume overlay
+
+Codex/root repaired initial playlist consumption accounting and destination-owned web wait retirement ([PR #1376](http://forge.lan:3000/noirr/plurx/pulls/1376), merged as `edf6d08fa`); deployed 2026-11-07 to media1, lab4 and lab6 (media1 and lab6 on build `4ddbf1229`, which contains it; lab4 on `edf6d08fa`). [Live implementation, review and merge status](PLAYBACK-PUBLICATION-OVERLAY-STATUS.md).
+
 ## Playback startup path: the per-read stall and the web scrim
 
 **Branch `effort/startup-read-path`, in a draft pull request; not deployed.** Two fixes: consistent reads on a cluster no longer wait 40 ms each on a delayed ACK (44.0 ms to 1.7 ms per read on three-voter TLS loopback; a start makes about forty), and the web scrim clears about two frames after playback starts instead of 500 to 1000 ms later. Fleet effect unmeasured. The remaining waits, ranked with owners, are in [PLAYBACK-STARTUP-PATH-FINDINGS.md](PLAYBACK-STARTUP-PATH-FINDINGS.md); its §5 client waits are unowned.
