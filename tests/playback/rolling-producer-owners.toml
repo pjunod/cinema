@@ -3044,6 +3044,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Media I/O isolation (E-08DAF9B91B): spawn_blocking sites that touch media storage moved to plurx_core::media_io::blocking (bounded, reviewed in docs/server/MEDIA-IO-ISOLATION-PLAN.md).
 # Native split measured need (#1973): +1 joined test task in copyseg.rs that
 # stands in for the session's periodic scratch walk. No production task.
+# M7 adds twelve awaited blocking stages for installed-tool checks,
+# title-owned scratch and journal work, capture scoring and receipt I/O.
+# The existing title job owns cancellation and awaits settlement.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3079,7 +3082,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/dv_runtime.rs" = 2
 "crates/plurxd/src/dv_segment.rs" = 12
 "crates/plurxd/src/dv_segment/window_run.rs" = 7
-"crates/plurxd/src/dv_tools.rs" = 2
+"crates/plurxd/src/dv_tools.rs" = 4
 "crates/plurxd/src/ffmpeg.rs" = 6
 "crates/plurxd/src/ffmpeg/tests.rs" = 9
 "crates/plurxd/src/ffmpeg_support.rs" = 1
@@ -3205,6 +3208,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/source_probe/fel_qualification.rs" = 6
 "crates/plurxd/src/source_probe/fel_qualification/child_group.rs" = 1
 "crates/plurxd/src/source_probe/levels_work.rs" = 1
+"crates/plurxd/src/source_probe/m7_candidate/production.rs" = 1
+"crates/plurxd/src/source_probe/m7_comparison.rs" = 1
+"crates/plurxd/src/source_probe/m7_title.rs" = 5
+"crates/plurxd/src/source_probe/m7_title/publication.rs" = 1
+"crates/plurxd/src/source_probe/m7_title/recovery.rs" = 2
 "crates/plurxd/src/source_probe/refit_work.rs" = 1
 "crates/plurxd/src/source_probe/refit_work_tests.rs" = 2
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 5
@@ -7406,14 +7414,18 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # Source range audio fixture: +1 test-only FFmpeg command muxing a generated
 # E-AC-3 or TrueHD track beside the fixture video; its awaited output() joins
 # the child before the fixture continues. No production command.
+# M7 makes two existing scan probes explicit and adds the renderer,
+# mastering probe, encoder, trace, ROI muxer and fitted-copy commands.
+# Production children are bounded and reaped before held inputs close.
+# One joined fixture exercises the captured launcher.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
-"crates/plurx-core/src/process/mod.rs" = 7
+"crates/plurx-core/src/process/mod.rs" = 8
 "crates/plurx-core/src/process/priority.rs" = 4
 "crates/plurx-core/src/process/rlimit.rs" = 2
 "crates/plurx-core/src/process/source_lifetime/policy.rs" = 2
-"crates/plurx-core/src/scan/probe.rs" = 1
+"crates/plurx-core/src/scan/probe.rs" = 3
 "crates/plurxd/src/background_jobs.rs" = 1
 "crates/plurxd/src/copy_analysis/gap_fill_tests.rs" = 2
 "crates/plurxd/src/copyseg.rs" = 3
@@ -7468,6 +7480,10 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/source_probe/dv_title.rs" = 2
 "crates/plurxd/src/source_probe/fel_qualification.rs" = 10
 "crates/plurxd/src/source_probe/levels_work.rs" = 3
+"crates/plurxd/src/source_probe/m7_candidate/production.rs" = 3
+"crates/plurxd/src/source_probe/m7_comparison.rs" = 1
+"crates/plurxd/src/source_probe/m7_title.rs" = 1
+"crates/plurxd/src/source_probe/m7_title/publication.rs" = 1
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 2
 "crates/plurxd/src/startup_tests.rs" = 2
 "crates/plurxd/src/state.rs" = 1
@@ -7599,7 +7615,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/hls/subtitle_playlist.rs" = 1
 "crates/plurxd/src/http/hls/tests/authority_recovery.rs" = 2
 "crates/plurxd/src/http/hls/tests/cached_owner_delivery.rs" = 5
-"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 13
+# The writer-attested FEL master regression reads the Axum response status.
+"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 14
 "crates/plurxd/src/http/hls/tests/chunk_02.rs" = 18
 "crates/plurxd/src/http/hls/tests/chunk_03.rs" = 2
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 1
@@ -9020,6 +9037,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 # it neither signals an OS child nor creates another process/reap owner.
 # DV window runs (#1862): +1 is the declaration `async fn kill(self)` of the
 # WindowRun owner above; it signals the existing helper stage owner only.
+# The M7 test's local signal closure constructs a synthetic exit status.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 5
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -9047,6 +9065,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd/src/sharing_host.rs" = 1
 "crates/plurxd/src/source_custody.rs" = 2
 "crates/plurxd/src/source_probe/fel_qualification/child_group.rs" = 4
+"crates/plurxd/src/source_probe/m7_title.rs" = 1
 "crates/plurxd/src/startup_tests.rs" = 2
 "crates/plurxd/src/subtitle_ride_along.rs" = 1
 "crates/plurxd/src/subtitle_transcription.rs" = 1

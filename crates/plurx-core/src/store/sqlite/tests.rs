@@ -875,8 +875,10 @@ async fn v6_rebuild_preserves_everything() {
     // reader reserves only the library root holding its file. v139 records
     // ordered title scanner authority and provenance for aggregate reuse.
     // v140/v141 expand and contract the source-lease catalog.
+    // v142 freezes M7 protocols and candidate slots, v143 records each title
+    // generation's outcome, and v144 preserves superseded rate-admission evidence.
     assert_eq!(
-        version, 141,
+        version, 144,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

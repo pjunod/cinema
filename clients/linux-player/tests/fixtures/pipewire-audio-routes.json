@@ -1,0 +1,195 @@
+{
+  "capable-hdmi": {
+    "objects": [
+      {
+        "id": 1,
+        "type": "PipeWire:Interface:Metadata",
+        "props": {
+          "metadata.name": "default"
+        },
+        "metadata": [
+          {
+            "subject": 0,
+            "key": "default.audio.sink",
+            "value": {
+              "name": "receiver"
+            }
+          }
+        ]
+      },
+      {
+        "id": 10,
+        "type": "PipeWire:Interface:Node",
+        "info": {
+          "props": {
+            "node.name": "receiver",
+            "media.class": "Audio/Sink"
+          },
+          "params": {
+            "EnumFormat": [
+              {
+                "mediaType": "audio",
+                "mediaSubtype": "raw",
+                "channels": 8
+              },
+              {
+                "mediaType": "audio",
+                "mediaSubtype": "iec958",
+                "iec958Codec": {
+                  "default": "PCM",
+                  "alt1": "PCM",
+                  "alt2": "AC3",
+                  "alt3": "EAC3",
+                  "alt4": "DTS",
+                  "alt5": "DTS-HD",
+                  "alt6": "TrueHD"
+                }
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "sink": "receiver",
+    "pcm_channels": 8,
+    "audio_spdif": "ac3,eac3,dts,dts-hd,truehd"
+  },
+  "pcm-default": {
+    "objects": [
+      {
+        "id": 1,
+        "type": "PipeWire:Interface:Metadata",
+        "props": {
+          "metadata.name": "default"
+        },
+        "metadata": [
+          {
+            "subject": 0,
+            "key": "default.audio.sink",
+            "value": {
+              "name": "speakers"
+            }
+          }
+        ]
+      },
+      {
+        "id": 10,
+        "type": "PipeWire:Interface:Node",
+        "info": {
+          "props": {
+            "node.name": "receiver",
+            "media.class": "Audio/Sink"
+          },
+          "params": {
+            "EnumFormat": [
+              {
+                "mediaType": "audio",
+                "mediaSubtype": "raw",
+                "channels": 8
+              },
+              {
+                "mediaType": "audio",
+                "mediaSubtype": "iec958",
+                "iec958Codec": {
+                  "default": "PCM",
+                  "alt1": "PCM",
+                  "alt2": "AC3",
+                  "alt3": "EAC3",
+                  "alt4": "DTS",
+                  "alt5": "DTS-HD",
+                  "alt6": "TrueHD"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": 11,
+        "type": "PipeWire:Interface:Node",
+        "info": {
+          "props": {
+            "node.name": "speakers",
+            "media.class": "Audio/Sink"
+          },
+          "params": {
+            "EnumFormat": [
+              {
+                "mediaType": "audio",
+                "mediaSubtype": "raw",
+                "channels": 2
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "sink": "speakers",
+    "pcm_channels": 2,
+    "audio_spdif": ""
+  },
+  "effective-codec-override": {
+    "objects": [
+      {
+        "id": 1,
+        "type": "PipeWire:Interface:Metadata",
+        "props": {
+          "metadata.name": "default"
+        },
+        "metadata": [
+          {
+            "subject": 0,
+            "key": "default.audio.sink",
+            "value": {
+              "name": "receiver"
+            }
+          }
+        ]
+      },
+      {
+        "id": 10,
+        "type": "PipeWire:Interface:Node",
+        "info": {
+          "props": {
+            "node.name": "receiver",
+            "media.class": "Audio/Sink",
+            "iec958.codecs.detected": [
+              "AC3",
+              "EAC3",
+              "DTS",
+              "DTS-HD",
+              "TrueHD"
+            ]
+          },
+          "params": {
+            "EnumFormat": [
+              {
+                "mediaType": "audio",
+                "mediaSubtype": "raw",
+                "channels": 8
+              },
+              {
+                "mediaType": "audio",
+                "mediaSubtype": "iec958",
+                "iec958Codec": {
+                  "default": "PCM",
+                  "alt1": "PCM",
+                  "alt2": "AC3"
+                }
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "sink": "receiver",
+    "pcm_channels": 8,
+    "audio_spdif": "ac3"
+  },
+  "no-pipewire": {
+    "objects": [],
+    "sink": null,
+    "pcm_channels": null,
+    "audio_spdif": ""
+  }
+}

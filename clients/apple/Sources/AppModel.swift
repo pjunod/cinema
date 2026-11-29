@@ -47,6 +47,7 @@ final class AppModel: ObservableObject {
     @Published var posterSize: PosterSize
     @Published var subtitleReadiness: SubtitleReadiness
     @Published var playbackQuality: PlaybackQuality
+    @Published var hdrDisplayPeak: HDRDisplayPeak
     @Published var autoSkip: Bool
     @Published var offlineQuality: OfflineQuality
     @Published var offlineNetwork: OfflineNetworkPolicy
@@ -106,6 +107,7 @@ final class AppModel: ObservableObject {
         posterSize = settings.posterSize
         subtitleReadiness = settings.subtitleReadiness
         playbackQuality = settings.playbackQuality
+        hdrDisplayPeak = settings.hdrDisplayPeak
         autoSkip = settings.autoSkip
         libraryGrouping = settings.libraryGrouping
         offlineQuality = settings.offlineQuality
@@ -158,7 +160,7 @@ final class AppModel: ObservableObject {
 
     /// Read live for every decision. In particular, Apple TV output format can
     /// change in Settings without the app relaunching.
-    func caps() -> DeviceCaps { Caps.capsDocument() }
+    func caps() -> DeviceCaps { Caps.capsDocument(displayPeak: hdrDisplayPeak) }
 
     // MARK: - Session lifecycle
 
@@ -879,6 +881,13 @@ final class AppModel: ObservableObject {
         settings.playbackQuality = quality
     }
 
+    /// A change takes effect on the next playback: a playing title keeps the
+    /// peak admitted at its first decision (`DisplayCaps.withPeak(from:)`).
+    func setHdrDisplayPeak(_ peak: HDRDisplayPeak) {
+        hdrDisplayPeak = peak
+        settings.hdrDisplayPeak = peak
+    }
+
     /// Read live by the player on every clock tick, like the Android and web
     /// clients: nothing about the stream depends on it, so a change mid-film
     /// is safe to honor immediately.
@@ -1242,9 +1251,11 @@ final class AppModel: ObservableObject {
         speculative: Bool = false,
         initialCapabilities: CapabilitySnapshot? = nil
     ) async throws -> (decision: Decision, caps: DeviceCaps) {
-        let snapshot = initialCapabilities ?? Caps.snapshot()
+        let snapshot = initialCapabilities ?? Caps.snapshot(displayPeak: hdrDisplayPeak)
         var document = snapshot.document
         document.display.presentationTarget = displayAwareAuto ? Caps.PresentationContext.target : nil
+        // A re-decision of a playing title keeps the peak it was admitted with.
+        document.display = document.display.withPeak(from: Caps.PresentationContext.admittedDisplay)
         let query = quality.decisionQueryItems + selection.queryItems +
             (displayAwareAuto && displayAwareAutoProtocol == "route-v1"
                 ? [URLQueryItem(name: "audio_offset_ms", value: String(audioOffsetMs))] : [])
@@ -1322,7 +1333,7 @@ final class AppModel: ObservableObject {
             let context = try await PlaybackFileContext.authenticatedDetail(reference: reference, fileId: fileId)
             guard !Task.isCancelled, current?() ?? true, context.lifecycleGeneration == detail.lifecycleGeneration else { throw APIError.badURL }
             let client = try SharedDecisionClient()
-            let result = try await client.decision(context: context, quality: playbackQuality)
+            let result = try await client.decision(context: context, quality: playbackQuality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
             let position = detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0
             let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0)

@@ -42,9 +42,13 @@ struct SharedDecisionClient {
 
     func decision(context: PlaybackFileContext, selection: PrePlaySelection = .none,
                   quality: PlaybackQuality = .auto, audioOffsetMs: Int = 0,
-                  presentationTarget: PresentationTarget? = nil) async throws -> (decision: SharedDecision, caps: DeviceCaps) {
-        var document = Caps.snapshot().document
+                  presentationTarget: PresentationTarget? = nil,
+                  displayPeak: HDRDisplayPeak,
+                  admittedDisplay: DisplayCaps? = nil) async throws -> (decision: SharedDecision, caps: DeviceCaps) {
+        var document = Caps.snapshot(displayPeak: displayPeak).document
         document.display.presentationTarget = presentationTarget
+        // A reopen of the same playback keeps the peak its first decision admitted.
+        document.display = document.display.withPeak(from: admittedDisplay)
         return try await execute(context: context, caps: document,
             query: quality.decisionQueryItems + selection.queryItems + [URLQueryItem(name: "audio_offset_ms", value: String(audioOffsetMs))])
     }

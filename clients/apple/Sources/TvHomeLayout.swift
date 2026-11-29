@@ -97,7 +97,7 @@ struct TvTheaterHero: View {
     private func playFeature() {
         #if os(tvOS)
         // Sample the visible output before the player cover changes the route.
-        presentation.requestPlay(item.id, capabilities: Caps.snapshot())
+        presentation.requestPlay(item.id, capabilities: Caps.snapshot(displayPeak: model.hdrDisplayPeak))
         #else
         presentation.requestPlay(item.id, capabilities: nil)
         #endif
