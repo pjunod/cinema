@@ -3439,6 +3439,8 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
     let session = uuid::Uuid::new_v4().to_string();
     let incarnation = uuid::Uuid::new_v4().to_string();
     let info = crate::transcode::StartInfo {
+        hdr10plus_carried: false,
+        hdr10plus_generated: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
         processed_dv_profile: None,

@@ -443,6 +443,85 @@ pub fn replace_avc_sample_entry(init: &mut crate::fmp4::Init, sample_entry: [u8;
 }
 
 /// Where [`pipe`] caches its output, for tests that hand the path to ffprobe.
+/// An SMPTE ST 2094-40 (HDR10+) T.35 message with one processing window,
+/// written field by field from the standard's syntax. `tag` is stored in the
+/// first maxscl component and in average_maxrgb, so a decoder that parses
+/// the message reports which picture it came from (`tag/100000`).
+pub fn st2094_40(tag: u32) -> Vec<u8> {
+    let fields: [(u32, u32); 21] = [
+        (0xB5, 8),    // itu_t_t35_country_code
+        (0x003C, 16), // itu_t_t35_terminal_provider_code
+        (0x0001, 16), // itu_t_t35_terminal_provider_oriented_code
+        (4, 8),       // application_identifier
+        (1, 8),       // application_version
+        (1, 2),       // num_windows
+        (1000, 27),   // targeted_system_display_maximum_luminance
+        (0, 1),       // targeted_system_display_actual_peak_luminance_flag
+        (tag, 17),    // maxscl[0]
+        (50_000, 17), // maxscl[1]
+        (40_000, 17), // maxscl[2]
+        (tag, 17),    // average_maxrgb
+        (2, 4),       // num_distribution_maxrgb_percentiles
+        (1, 7),       // distribution_maxrgb_percentages[0]
+        (100, 17),    // distribution_maxrgb_percentiles[0]
+        (99, 7),      // distribution_maxrgb_percentages[1]
+        (90_000, 17), // distribution_maxrgb_percentiles[1]
+        (0, 10),      // fraction_bright_pixels
+        (0, 1),       // mastering_display_actual_peak_luminance_flag
+        (0, 1),       // tone_mapping_flag
+        (0, 1),       // color_saturation_mapping_flag
+    ];
+    let mut out = Vec::new();
+    let mut used = 0u32;
+    for (value, width) in fields {
+        for bit in (0..width).rev() {
+            if used.is_multiple_of(8) {
+                out.push(0);
+            }
+            let last = out.last_mut().expect("a byte was pushed");
+            *last |= (((value >> bit) & 1) as u8) << (7 - used % 8);
+            used += 1;
+        }
+    }
+    out
+}
+
+/// The `open-gop` pipe (B-frame HEVC with AAC) with an HDR10+ message on
+/// every picture: [`st2094_40`] tagged with the picture's presentation time
+/// in track ticks, modulo 100 000. A fragmented MP4 file, cached.
+pub fn hdr10plus_source() -> PathBuf {
+    use crate::fmp4::{FragmentReader, Unit};
+    let out = fixture_dir().join("hdr10plus-open-gop.pipe.mp4");
+    let stream = pipe("open-gop");
+    publish_fixture_if_absent(&out, "hdr10plus-open-gop", |temporary| {
+        let mut reader = FragmentReader::new();
+        reader.push(&stream);
+        let mut init = None;
+        let mut bytes = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("the pipe fixture parses") {
+            match unit {
+                Unit::Init(parsed) => {
+                    bytes.extend_from_slice(&parsed.bytes);
+                    init = Some(parsed);
+                }
+                Unit::Fragment(mut fragment) => {
+                    let init = init.as_ref().expect("init precedes fragments");
+                    crate::fmp4::write_st2094_40_fragment(&mut fragment, init, |time| {
+                        let tag =
+                            u32::try_from(time.presentation()).expect("a short fixture") % 100_000;
+                        Ok(Some(std::sync::Arc::from(st2094_40(tag))))
+                    })
+                    .expect("HDR10+ fits every fixture picture");
+                    bytes.extend_from_slice(&fragment.bytes);
+                }
+                Unit::Trailer => {}
+            }
+        }
+        std::fs::write(temporary, bytes).expect("writing the HDR10+ fixture");
+    });
+    out
+}
+
 pub fn pipe_path(kind: &str) -> PathBuf {
     // Keep the cache key tied to the authored timeline. Older fixture files
     // contain movie edit lists and therefore expose different first-frame

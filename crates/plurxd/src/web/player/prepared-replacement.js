@@ -384,6 +384,7 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     // The successor's own enhancement claim, parsed as on a create response;
     // absent (an older server) stays null.
     enhancement:typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null,
+    hdr10plus:action.hdr10plus&&typeof action.hdr10plus==='object'?action.hdr10plus:null,
     deliveredDvProfile:action.effective_selection?.dynamic_range==='dolby_vision'
       ?action.delivered_dolby_vision_profile??null:null,
     sharedContext,
@@ -1426,7 +1427,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     method:p.method,copyHls:p.copyHls,autoHeight:p.autoHeight,encoder:p.encoder,
     qualityCandidateId:p.qualityCandidateId,deliveredRange:p.deliveredRange,
     deliveredDvProfile:p.deliveredDvProfile,qualityRange:p.mediaAttachment?.qualityRange,
-    enhancement:p.enhancement||null,health:p.health,healthObservedAt:p.healthObservedAt,
+    enhancement:p.enhancement||null,hdr10plus:p.hdr10plus||null,health:p.health,healthObservedAt:p.healthObservedAt,
     presentationAdvancedAt:p.presentationAdvancedAt,
     muted:intent.muted,volume:intent.volume,playbackRate:intent.playbackRate,
     defaultPlaybackRate:intent.defaultPlaybackRate};
@@ -1448,6 +1449,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   // report cleared above still gates any `requires_effective_processing` claim.
   p.enhancement=state.enhancement||null;
   p.hls=state.hls;
+  p.hdr10plus=state.hdr10plus||null;
   p.sessionId=state.sessionId;
   p.probeUrl=state.playlistUrl;
   p.offset=state.mediaOriginMs/1000;

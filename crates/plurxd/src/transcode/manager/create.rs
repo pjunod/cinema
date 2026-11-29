@@ -2950,6 +2950,22 @@ impl TranscodeManager {
                 caps.display.as_ref(),
                 planning.probe_json.as_deref(),
             ));
+            // One line per processed (enhanced HDR10 or SDR) start, for the
+            // unknown-peak count the HDR10+ generation question (backlog D08)
+            // is decided from: which client, and whether its display reported
+            // a peak this server can target. `peak_nits` is the HDR10 target
+            // bucket, or `unknown`. Grep the target to count.
+            tracing::info!(
+                target: "plurxd::enhanced_hdr10_peak",
+                client = caps.client.as_ref().map_or("unknown", |client| client.kind.as_str()),
+                peak_nits = caps
+                    .display
+                    .as_ref()
+                    .and_then(|display| display.hdr10_target_bucket())
+                    .map_or_else(|| "unknown".to_owned(), |bucket| bucket.to_string()),
+                destination = ?destination,
+                "processed delivery display peak"
+            );
             if destination == DvDestination::Sdr
                 && !display_target.is_some_and(|target| target.is_sdr())
             {
@@ -4458,7 +4474,49 @@ impl TranscodeManager {
             if copy_attempt && retained.4.is_none() { return Ok(None); }
             retained
         };
+        let hdr10plus = crate::vodencode::carries_hdr10plus(
+            file,
+            &options,
+            &dv_processing,
+            shared_audio.is_some(),
+        )
+        .then(Arc::default);
+        // Generated HDR10+ only where nothing is carried, and only from a
+        // completed scan of this exact file.
+        let display_peak_known = req
+            .candidate_context
+            .as_ref()
+            .and_then(|context| context.canonical_caps.as_ref())
+            .and_then(|caps| caps.display.as_ref())
+            .and_then(|display| display.hdr10_target_bucket())
+            .is_some();
+        let hdr10plus_generated = if hdr10plus.is_none()
+            && crate::vodencode::generates_hdr10plus(
+                file,
+                &options,
+                &dv_processing,
+                shared_audio.is_some(),
+                display_peak_known,
+            ) {
+            self.store
+                .hdr10plus_generation(
+                    file.id,
+                    plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, file_id = file.id, "reading the generated HDR10+ scan");
+                    None
+                })
+                .filter(|generation| !generation.shots.is_empty())
+                .map(Arc::new)
+        } else {
+            None
+        };
+        let hdr10plus = hdr10plus.or_else(|| hdr10plus_generated.as_ref().map(|_| Arc::default()));
         let mut encoding = crate::vodencode::Encoding {
+            hdr10plus,
+            hdr10plus_generated,
             source_clock,
             shared_audio,
             source_object_version,
@@ -5455,7 +5513,17 @@ impl TranscodeManager {
                 response_facts.as_ref().map(|facts| &facts.response_owner),
             );
         }
+        let hdr10plus_carried = response_facts
+            .as_ref()
+            .and_then(|facts| facts.encoding.as_ref())
+            .is_some_and(|encoding| encoding.hdr10plus.is_some());
+        let hdr10plus_generated = response_facts
+            .as_ref()
+            .and_then(|facts| facts.encoding.as_ref())
+            .is_some_and(|encoding| encoding.hdr10plus_generated.is_some());
         Ok(StartInfo {
+            hdr10plus_carried,
+            hdr10plus_generated,
             vod_copy_layout: start.vod_copy_layout,
             rolling_hls_layout: None,
             processed_dv_profile,

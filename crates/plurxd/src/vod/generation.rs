@@ -1430,6 +1430,156 @@ pub(super) fn first_packet_time(framecrc: &str) -> Result<LandingPacket, String>
     Err("the probe printed no video packet".to_owned())
 }
 
+/// The HDR10+ carriage for an encoded rendition whose recipe carries it.
+///
+/// Its source reads use the producer's own input and clock: the rendition's
+/// held descriptor, reopened so a second demuxer never shares the
+/// producer's file offset, or the recipe's path where nothing is held.
+fn hdr10plus_carriage(
+    shared: &Arc<Shared>,
+    rendition: &Arc<Rendition>,
+    retirement: &tokio_util::sync::CancellationToken,
+) -> Option<vodgen::Hdr10PlusCarriage> {
+    let encoding = rendition.recipe.encoding.as_ref()?;
+    let report = Arc::clone(encoding.hdr10plus.as_ref()?);
+    let film_seconds = rendition.recipe.file.duration_ms.unwrap_or(0).max(0) as f64 / 1_000.0;
+    let program = recipe_program(&rendition.recipe);
+    let clock = encoding.source_clock;
+    let codec = plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::from_scan(
+        rendition.recipe.file.video_codec.as_deref(),
+    )?;
+    let stream = encoding.plan.decode().input_video_stream() as usize;
+    let runtime_cache = shared.runtime_cache.clone();
+    let owner = Arc::clone(rendition);
+    let cancel = retirement.clone();
+    let generated = encoding.hdr10plus_generated.clone();
+    let spans: vodgen::Hdr10PlusSpans = Arc::new(move |start, duration| {
+        let program = program.clone();
+        let runtime_cache = runtime_cache.clone();
+        let rendition = Arc::clone(&owner);
+        let cancel = cancel.clone();
+        let generated = generated.clone();
+        Box::pin(async move {
+            read_hdr10plus_span(
+                &program,
+                &rendition,
+                generated.as_deref(),
+                codec,
+                clock,
+                stream,
+                start,
+                duration,
+                &runtime_cache,
+                &cancel,
+            )
+            .await
+        })
+    });
+    Some(vodgen::Hdr10PlusCarriage {
+        spans,
+        grid: encoding.grid,
+        film_seconds,
+        report,
+    })
+}
+
+/// One span's two source reads, assembled
+/// (`plurx_core::transcode::vod_hdr10plus`).
+#[allow(clippy::too_many_arguments)]
+async fn read_hdr10plus_span(
+    program: &std::path::Path,
+    rendition: &Rendition,
+    generated: Option<&plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>,
+    codec: plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec,
+    clock: plurx_core::transcode::VodSourceClock,
+    stream: usize,
+    start: f64,
+    duration: f64,
+    runtime_cache: &std::path::Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<plurx_core::fmp4::Hdr10PlusTimeline, String> {
+    use plurx_core::transcode::vod_hdr10plus as carriage;
+    let source = rendition
+        .source
+        .as_ref()
+        .filter(|_| attested_source_setup(rendition))
+        .map(|source| (source, &rendition.recipe.file));
+    let input = if source.is_some() {
+        "/dev/fd/3".to_owned()
+    } else {
+        rendition.recipe.file.path.to_string_lossy().into_owned()
+    };
+    let reads = carriage::hdr10plus_span_reads(&input, codec, clock, stream, start, duration);
+    let listing = run_hdr10plus_read(
+        program,
+        &reads.listing,
+        source,
+        runtime_cache,
+        cancel,
+        HDR10PLUS_LISTING_MAX_BYTES,
+    )
+    .await?;
+    if let Some(generated) = generated {
+        // Generated metadata: only the pictures are read; each takes its
+        // shot's message from the scan this rendition pinned.
+        let listing = carriage::parse_hdr10plus_listing(&String::from_utf8_lossy(&listing))?;
+        return carriage::generated_span_timeline(
+            &listing,
+            clock,
+            generated.time_base,
+            &generated.shots,
+        );
+    }
+    let payloads = run_hdr10plus_read(
+        program,
+        &reads.payloads,
+        source,
+        runtime_cache,
+        cancel,
+        HDR10PLUS_PAYLOAD_MAX_BYTES,
+    )
+    .await?;
+    let listing = carriage::parse_hdr10plus_listing(&String::from_utf8_lossy(&listing))?;
+    carriage::assemble_hdr10plus_span(codec, &listing, &payloads)
+}
+
+/// A span's listing: two short lines per picture.
+const HDR10PLUS_LISTING_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// A span's SEI units: metadata messages are a few hundred bytes a picture.
+const HDR10PLUS_PAYLOAD_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// A stream copy of one span reads, and never decodes, its packets.
+const HDR10PLUS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+async fn run_hdr10plus_read(
+    program: &std::path::Path,
+    args: &[String],
+    source: Option<(&crate::fragment_index_cluster::SourceFence, &MediaFile)>,
+    runtime_cache: &std::path::Path,
+    cancel: &tokio_util::sync::CancellationToken,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let reopened = match source {
+        Some((source, file)) => Some(source.reopen(file).await?),
+        None => None,
+    };
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
+    if let Some(reopened) = &reopened {
+        crate::ffmpeg::inherit_file_descriptors(&mut command, &[(&reopened.handle, 3)]);
+    }
+    let output = crate::ffmpeg::bounded_command_output_cancellable(
+        command,
+        HDR10PLUS_READ_TIMEOUT,
+        max_bytes,
+        "VOD HDR10+ source read",
+        Some(cancel),
+        crate::process_control::ChildWork::realtime("VOD HDR10+ source read"),
+    )
+    .await?;
+    Ok(output.stdout)
+}
+
 /// Read one generation to its end: establish or verify the init identity,
 /// then let [`vodgen::run`] cut the plan's entries into the sink.
 async fn run_generation(
@@ -1496,6 +1646,7 @@ async fn run_generation(
         None => None,
     };
     let generation = Generation {
+        hdr10plus: hdr10plus_carriage(&shared, &rendition, &retirement),
         plan: rendition.plan.clone(),
         index: rendition.index.clone(),
         landing_clock: landing_probe.map(|probe| {

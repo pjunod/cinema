@@ -53,6 +53,7 @@ mod ffmpeg_support;
 mod fontenv;
 mod fragindex;
 mod fragment_index_cluster;
+mod hdr10plus_generation;
 mod hevc_census;
 mod http;
 mod https;

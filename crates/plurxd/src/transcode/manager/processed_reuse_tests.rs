@@ -1914,6 +1914,8 @@ printf '%s\n' '{}'
     resources.hardware_slot = true;
     resources.cpu_threads = 15;
     let mut encoding = crate::vodencode::Encoding {
+        hdr10plus: None,
+        hdr10plus_generated: None,
         source_object_version: source.object_version().to_owned(),
         source_clock: runtime.source_clock,
         shared_audio: None,

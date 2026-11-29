@@ -75,7 +75,8 @@ impl VodSourceClock {
         }
     }
 
-    fn input_offset(self) -> String {
+    /// The `-itsoffset` that puts this origin at film zero.
+    pub fn input_offset(self) -> String {
         let value = -i128::from(self.origin_microseconds());
         let sign = if value < 0 { "-" } else { "" };
         let value = value.abs();
