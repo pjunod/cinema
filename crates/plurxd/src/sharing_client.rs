@@ -126,6 +126,14 @@ pub(crate) enum PeerError {
 /// either side sees exactly the shapes it always has.
 pub(crate) const START_BUDGET_FEATURE: &str = "start_budget_v1";
 
+/// A Source that advertises this accepts `POST /sharing/v1/grant/end`: the
+/// recipient holding the credential ends its own grant. A receiver sends it
+/// only to a Source that advertises it, and otherwise keeps the end pending
+/// until the Source upgrades, so no grant is silently left behind.
+pub(crate) const GRANT_END_FEATURE: &str = "grant_end_v1";
+/// Every additive capability this Cinema advertises as a Source.
+pub(crate) const SOURCE_FEATURES: &[&str] = &[START_BUDGET_FEATURE, GRANT_END_FEATURE];
+
 /// A retryable shared Start answer as B gives it to its viewer: the codes and
 /// `Retry-After` a local create answers with (`create_503_not_yet` in the
 /// playback contract). From the Source it comes as `PeerError::StartNotYet`
@@ -995,6 +1003,16 @@ impl PeerConnection {
     ) -> Result<T, PeerError> {
         self.request(Method::GET, "/sharing/v1/grant", Some(credential), None)
             .await
+    }
+    /// End this recipient's own grant. Only reduces access.
+    pub async fn end_grant(&mut self, credential: &Secret) -> Result<serde_json::Value, PeerError> {
+        self.request(
+            Method::POST,
+            "/sharing/v1/grant/end",
+            Some(credential),
+            None,
+        )
+        .await
     }
     pub async fn endpoints<T: DeserializeOwned>(
         &mut self,
