@@ -305,6 +305,25 @@ impl Hdr10PlusFrames {
             .count()
     }
 
+    /// The first recorded picture at or after `pts`.
+    pub fn first_at_or_after(&self, pts: i64) -> Option<i64> {
+        self.pts
+            .get(self.pts.partition_point(|at| *at < pts))
+            .copied()
+    }
+
+    /// The recorded picture nearest `pts`, with its payload.
+    pub fn nearest(&self, pts: i64) -> Option<(i64, Option<&Arc<[u8]>>)> {
+        let after = self.pts.partition_point(|at| *at < pts);
+        let index = match (after.checked_sub(1), self.pts.get(after)) {
+            (Some(before), Some(next)) if next - pts < pts - self.pts[before] => after,
+            (Some(before), _) => before,
+            (None, Some(_)) => after,
+            (None, None) => return None,
+        };
+        Some((self.pts[index], self.payloads[index].as_ref()))
+    }
+
     /// The payload of the picture presenting exactly at `pts`, or of the
     /// latest one before it no more than `hold` ticks earlier.
     pub fn presenting_at(&self, pts: i64, hold: i64) -> Option<&Arc<[u8]>> {
@@ -326,6 +345,20 @@ impl Hdr10PlusFrames {
     /// carries no payload, or when no picture at or after `first` was
     /// recorded.
     pub fn for_rate_grid(&self, index: i64, rate: (u32, u32), first: i64) -> Option<&Arc<[u8]>> {
+        self.for_shifted_rate_grid(index, rate, first, 0)
+    }
+
+    /// [`Self::for_rate_grid`] for a filter that saw every picture `shift`
+    /// ticks earlier than this timeline records it: FFmpeg subtracts the
+    /// file's start time and the seek from every timestamp before the `fps`
+    /// filter when it does not copy timestamps.
+    pub fn for_shifted_rate_grid(
+        &self,
+        index: i64,
+        rate: (u32, u32),
+        first: i64,
+        shift: i64,
+    ) -> Option<&Arc<[u8]>> {
         let start = self.pts.partition_point(|at| *at < first);
         let kept = &self.pts[start..];
         if kept.is_empty() || rate.0 == 0 || rate.1 == 0 {
@@ -345,7 +378,7 @@ impl Hdr10PlusFrames {
             }
         };
         let chosen = kept
-            .partition_point(|pts| rounded(*pts) <= i128::from(index))
+            .partition_point(|pts| rounded(*pts - shift) <= i128::from(index))
             .saturating_sub(1);
         self.payloads[start + chosen].as_ref()
     }

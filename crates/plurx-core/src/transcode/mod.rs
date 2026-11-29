@@ -33,6 +33,7 @@ pub mod manifest;
 mod pipeline;
 pub mod progress;
 mod recipe;
+pub mod rolling_hdr10plus;
 pub mod split_master;
 mod vod;
 mod vod_copy_layout;
