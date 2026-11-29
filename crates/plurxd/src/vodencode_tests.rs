@@ -292,6 +292,7 @@ async fn encoded_fixture(base: &Path) -> (MediaFile, Arc<crate::vodencode::Encod
     );
     let encoding = Arc::new(crate::vodencode::Encoding {
         hdr10plus: None,
+        hdr10plus_generated: None,
         source_clock: plurx_core::transcode::VodSourceClock::ReportedOrigin(0),
         shared_audio: None,
         candidate_recipe: None,
@@ -2154,6 +2155,7 @@ async fn encoded_vod_resurrection_cannot_adopt_same_size_mtime_replacement() {
     assert!(refused.contains("source changed"), "{refused}");
     let fresh = Arc::new(crate::vodencode::Encoding {
         hdr10plus: None,
+        hdr10plus_generated: None,
         source_clock: plurx_core::transcode::VodSourceClock::ReportedOrigin(0),
         shared_audio: None,
         candidate_recipe: None,

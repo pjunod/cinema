@@ -126,3 +126,51 @@ fn a_span_read_recovers_every_pictures_payload_at_its_film_time() {
         }
     }
 }
+
+#[test]
+fn a_generated_timeline_gives_each_picture_its_shots_message() {
+    use crate::transcode::hdr10plus_scan::GeneratedShot;
+    let shots = [
+        GeneratedShot {
+            first_pts: 1000,
+            end_pts: 1084,
+            payload: st2094_40(1),
+        },
+        GeneratedShot {
+            first_pts: 1084,
+            end_pts: 1209,
+            payload: st2094_40(2),
+        },
+    ];
+    let listing = Hdr10PlusListing {
+        time_base: (1, 1000),
+        // Film times under a one-second origin: source 1000, 1042, 1083, 1125, 1250.
+        pictures: vec![0, 42, 83, 125, 250],
+        sei_packets: vec![],
+    };
+    let frames = generated_span_timeline(
+        &listing,
+        VodSourceClock::ReportedOrigin(1_000_000),
+        (1, 1000),
+        &shots,
+    )
+    .expect("same time base")
+    .freeze();
+    let at = |pts| frames.presenting_at(pts, 0).map(|payload| payload.to_vec());
+    assert_eq!(at(0), Some(st2094_40(1)));
+    assert_eq!(
+        at(83),
+        Some(st2094_40(1)),
+        "the last picture before the cut"
+    );
+    assert_eq!(at(125), Some(st2094_40(2)));
+    assert_eq!(at(250), None, "past the last shot nothing is invented");
+    assert_eq!(frames.pictures(), 5);
+    assert!(generated_span_timeline(
+        &listing,
+        VodSourceClock::ReportedOrigin(0),
+        (1, 90_000),
+        &shots
+    )
+    .is_err());
+}

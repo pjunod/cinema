@@ -3111,6 +3111,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             &staged_request.kind,
             grade,
             None,
+            None,
             staged_request
                 .candidate_context
                 .as_ref()

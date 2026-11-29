@@ -97,6 +97,7 @@ impl TranscodeManager {
             let encoding = facts.encoding.as_ref();
             return Some(StartInfo {
                 hdr10plus_carried: encoding.is_some_and(|encoding| encoding.hdr10plus.is_some()),
+                hdr10plus_generated: encoding.is_some_and(|encoding| encoding.hdr10plus_generated.is_some()),
                 vod_copy_layout: recovered.start.vod_copy_layout,
                 rolling_hls_layout: None,
                 processed_dv_profile: encoding
@@ -148,6 +149,7 @@ impl TranscodeManager {
             .and_then(|split| split.sealed_layout());
         Some(StartInfo {
             hdr10plus_carried: false,
+            hdr10plus_generated: false,
             vod_copy_layout: None,
             rolling_hls_layout: rolling_hls_layout.clone(),
             processed_dv_profile: None,

@@ -1736,6 +1736,7 @@ pub(crate) fn session_hdr10plus_rows(
     kind: &crate::transcode::SessionKind,
     grade: plurx_core::transcode::OutputGrade,
     carried: Option<bool>,
+    generated: Option<bool>,
     display: Option<bool>,
 ) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows> {
     use plurx_core::playback::hdr10plus_rows::{hdr10plus_rows, Hdr10PlusDelivery};
@@ -1747,9 +1748,10 @@ pub(crate) fn session_hdr10plus_rows(
             OutputGrade::Sdr => Hdr10PlusDelivery::ToneMappedSdr,
             // A remote owner's answer does not say; no row is better than a
             // guessed one.
-            _ => match carried? {
-                true => Hdr10PlusDelivery::ReEncodedCarried,
-                false => Hdr10PlusDelivery::ReEncodedNotCarried,
+            _ => match (carried?, generated.unwrap_or(false)) {
+                (true, true) => Hdr10PlusDelivery::ReEncodedGenerated,
+                (true, false) => Hdr10PlusDelivery::ReEncodedCarried,
+                (false, _) => Hdr10PlusDelivery::ReEncodedNotCarried,
             },
         },
     };
@@ -5255,6 +5257,7 @@ async fn create_with_purpose_attempt(
         &info.kind,
         info.grade,
         info.hdr10plus_carried,
+        info.hdr10plus_generated,
         hdr10plus_display,
     );
     let response = StartResponse {
@@ -7169,6 +7172,7 @@ impl PreparedSourcePlayback {
                         &info.kind,
                         info.grade,
                         Some(info.hdr10plus_carried),
+                        Some(info.hdr10plus_generated),
                         self.resolved
                             .request
                             .candidate_context

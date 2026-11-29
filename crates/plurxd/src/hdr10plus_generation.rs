@@ -40,25 +40,41 @@ pub(crate) fn video_stream_index(probe_json: &str) -> Option<usize> {
 }
 
 /// Scan one title: its shots in the source stream's time base.
+/// The facts of the title a scan reads.
+pub(crate) struct ScanTitle<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) duration_ms: i64,
+    pub(crate) probe_json: &'a str,
+}
+
+impl<'a> ScanTitle<'a> {
+    pub(crate) fn of(file: &'a MediaFile, probe_json: &'a str) -> Self {
+        Self {
+            path: &file.path,
+            width: u32::try_from(file.width.unwrap_or(0)).unwrap_or(0),
+            height: u32::try_from(file.height.unwrap_or(0)).unwrap_or(0),
+            duration_ms: file.duration_ms.unwrap_or(0),
+            probe_json,
+        }
+    }
+}
+
+/// Scan one title: its shots in the source stream's time base.
 pub(crate) async fn scan_title(
     program: &Path,
-    file: &MediaFile,
-    probe_json: &str,
+    title: ScanTitle<'_>,
     runtime_cache: &Path,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<((u32, u32), Vec<GeneratedShot>), String> {
-    let stream = video_stream_index(probe_json).ok_or("the probe names no video stream")?;
-    let (width, height) = (
-        u32::try_from(file.width.unwrap_or(0)).unwrap_or(0),
-        u32::try_from(file.height.unwrap_or(0)).unwrap_or(0),
-    );
-    let size = proxy_size(width, height).ok_or("the title has no picture size")?;
-    let duration = file
-        .duration_ms
-        .filter(|ms| *ms > 0)
-        .ok_or("the title has no duration")? as f64
-        / 1_000.0;
-    let input = file.path.to_string_lossy().into_owned();
+    let stream = video_stream_index(title.probe_json).ok_or("the probe names no video stream")?;
+    let size = proxy_size(title.width, title.height).ok_or("the title has no picture size")?;
+    if title.duration_ms <= 0 {
+        return Err("the title has no duration".into());
+    }
+    let duration = title.duration_ms as f64 / 1_000.0;
+    let input = title.path.to_string_lossy().into_owned();
 
     // 1. RPUs, span by span, merged by presentation time.
     let mut time_base = None;
@@ -209,6 +225,53 @@ async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real title with real Dolby Vision RPUs on every picture, through
+    /// both reads: every shot's message is valid ST 2094-40, the shots tile
+    /// the title, and the pictures' statistics are real (not empty).
+    #[tokio::test]
+    async fn a_dolby_vision_title_scans_into_valid_per_shot_messages() {
+        use plurx_core::testfixtures;
+        testfixtures::require_ffmpeg();
+        let stream = testfixtures::with_dolby_vision_rpus(&testfixtures::pipe("open-gop"));
+        let path = testfixtures::fixture_dir()
+            .join(format!("hdr10plus-gen-dv-{}.mp4", std::process::id()));
+        std::fs::write(&path, &stream).expect("fixture");
+        let probe = testfixtures::run(
+            std::process::Command::new(testfixtures::ffprobe())
+                .args(["-v", "error", "-show_streams", "-of", "json"])
+                .arg(&path),
+        );
+        let probe = String::from_utf8(probe).expect("utf-8 probe");
+        let program = std::path::PathBuf::from(testfixtures::ffmpeg());
+        let scanned = scan_title(
+            &program,
+            ScanTitle {
+                path: &path,
+                width: 640,
+                height: 360,
+                duration_ms: 12_000,
+                probe_json: &probe,
+            },
+            &std::env::temp_dir(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        std::fs::remove_file(&path).ok();
+        let (time_base, shots) = scanned.expect("the title scans");
+        assert!(time_base.1 > 0);
+        assert!(!shots.is_empty());
+        for shot in &shots {
+            assert!(plurx_core::fmp4::is_st2094_40(&shot.payload));
+            assert!(shot.end_pts > shot.first_pts);
+            // average_maxrgb (17 bits after 89 bits of header and MaxSCL) is
+            // not zero for a lit picture: the decode reached the statistics.
+            assert!(shot.payload.iter().skip(8).any(|byte| *byte != 0));
+        }
+        for pair in shots.windows(2) {
+            assert_eq!(pair[0].end_pts, pair[1].first_pts);
+        }
+    }
 
     #[test]
     fn the_video_stream_is_found_by_its_type() {

@@ -1452,15 +1452,18 @@ fn hdr10plus_carriage(
     let runtime_cache = shared.runtime_cache.clone();
     let owner = Arc::clone(rendition);
     let cancel = retirement.clone();
+    let generated = encoding.hdr10plus_generated.clone();
     let spans: vodgen::Hdr10PlusSpans = Arc::new(move |start, duration| {
         let program = program.clone();
         let runtime_cache = runtime_cache.clone();
         let rendition = Arc::clone(&owner);
         let cancel = cancel.clone();
+        let generated = generated.clone();
         Box::pin(async move {
             read_hdr10plus_span(
                 &program,
                 &rendition,
+                generated.as_deref(),
                 codec,
                 clock,
                 stream,
@@ -1486,6 +1489,7 @@ fn hdr10plus_carriage(
 async fn read_hdr10plus_span(
     program: &std::path::Path,
     rendition: &Rendition,
+    generated: Option<&plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>,
     codec: plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec,
     clock: plurx_core::transcode::VodSourceClock,
     stream: usize,
@@ -1515,6 +1519,17 @@ async fn read_hdr10plus_span(
         HDR10PLUS_LISTING_MAX_BYTES,
     )
     .await?;
+    if let Some(generated) = generated {
+        // Generated metadata: only the pictures are read; each takes its
+        // shot's message from the scan this rendition pinned.
+        let listing = carriage::parse_hdr10plus_listing(&String::from_utf8_lossy(&listing))?;
+        return carriage::generated_span_timeline(
+            &listing,
+            clock,
+            generated.time_base,
+            &generated.shots,
+        );
+    }
     let payloads = run_hdr10plus_read(
         program,
         &reads.payloads,

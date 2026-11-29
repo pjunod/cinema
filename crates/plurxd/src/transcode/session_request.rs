@@ -1499,6 +1499,9 @@ pub struct StartInfo {
     /// pictures (`vodencode::Encoding::hdr10plus`). False for every copy and
     /// every encoding that does not.
     pub(crate) hdr10plus_carried: bool,
+    /// The delivered encoding writes HDR10+ plurx generated from the title's
+    /// Dolby Vision scan (`vodencode::Encoding::hdr10plus_generated`).
+    pub(crate) hdr10plus_generated: bool,
     /// The request was dispatched with a processed Auto candidate that could
     /// not be consumed, and this session serves the ordinary request it
     /// enhanced instead; the reason, for the create's plan notes.

@@ -305,6 +305,51 @@ pub fn split_span_units<'a>(
         .collect())
 }
 
+/// A span's timeline from generated HDR10+: every listed picture (film time,
+/// as [`hdr10plus_span_reads`] lists them under `source_clock`) takes the
+/// message of the shot its source time falls in, `[first_pts, end_pts)` in
+/// the scan's own source time base.
+pub fn generated_span_timeline(
+    listing: &Hdr10PlusListing,
+    source_clock: VodSourceClock,
+    time_base: (u32, u32),
+    shots: &[super::hdr10plus_scan::GeneratedShot],
+) -> Result<Hdr10PlusTimeline, String> {
+    if !listing.pictures.is_empty() && listing.time_base != time_base {
+        return Err(format!(
+            "the scan is in {time_base:?} and the title now lists {:?}",
+            listing.time_base
+        ));
+    }
+    // The input offset FFmpeg applied, in stream ticks, rounded as it
+    // rescales -itsoffset (nearest).
+    let (num, den) = (i128::from(time_base.0), i128::from(time_base.1));
+    let micros = i128::from(source_clock.origin_microseconds());
+    let scaled = micros * den;
+    let divisor = 1_000_000 * num;
+    let origin = if scaled >= 0 {
+        (2 * scaled + divisor) / (2 * divisor)
+    } else {
+        (2 * scaled - divisor) / (2 * divisor)
+    } as i64;
+    let mut timeline = Hdr10PlusTimeline::new(time_base);
+    for &film in &listing.pictures {
+        let source = film + origin;
+        let shot = shots
+            .partition_point(|shot| shot.first_pts <= source)
+            .checked_sub(1)
+            .map(|index| &shots[index])
+            .filter(|shot| source < shot.end_pts);
+        match shot {
+            Some(shot) => timeline
+                .insert(film, &shot.payload)
+                .map_err(|error| error.to_string())?,
+            None => timeline.picture(film),
+        }
+    }
+    Ok(timeline)
+}
+
 /// The payload for the encoded frame presenting at `film_ticks` (grid
 /// ticks, `grid.numerator` per second) of a generation whose trim started at
 /// `first_film_ticks`.

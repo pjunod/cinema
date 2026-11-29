@@ -4301,7 +4301,7 @@ fn an_hdr10plus_titles_row_follows_its_delivery_and_display() {
     };
     let encode = crate::transcode::SessionKind::Transcode { height: 1080 };
     let row = |kind, grade, carried, display| {
-        session_hdr10plus_rows(Some(&file), kind, grade, carried, display)
+        session_hdr10plus_rows(Some(&file), kind, grade, carried, None, display)
     };
 
     let copied = row(&copy, OutputGrade::Hdr10, None, Some(true)).expect("copy row");
@@ -4314,6 +4314,29 @@ fn an_hdr10plus_titles_row_follows_its_delivery_and_display() {
     assert!(sdr.delivered.text.contains("SDR"));
     assert!(row(&encode, OutputGrade::Hdr10, None, Some(true)).is_none());
 
+    // A Dolby Vision title has the row only when its HDR10+ was generated.
+    file.hdr_format = Some("Dolby Vision".into());
+    let generated = session_hdr10plus_rows(
+        Some(&file),
+        &encode,
+        OutputGrade::Hdr10,
+        Some(true),
+        Some(true),
+        None,
+    )
+    .expect("generated row");
+    assert!(generated.delivered.text.starts_with("Generated"));
+    assert!(session_hdr10plus_rows(
+        Some(&file),
+        &encode,
+        OutputGrade::Hdr10,
+        Some(false),
+        None,
+        None
+    )
+    .is_none());
     file.hdr_format = Some("HDR10".into());
-    assert!(session_hdr10plus_rows(Some(&file), &copy, OutputGrade::Hdr10, None, None).is_none());
+    assert!(
+        session_hdr10plus_rows(Some(&file), &copy, OutputGrade::Hdr10, None, None, None).is_none()
+    );
 }

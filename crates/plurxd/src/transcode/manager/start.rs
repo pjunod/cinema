@@ -1901,6 +1901,7 @@ impl TranscodeManager {
 
         Ok(StartInfo {
             hdr10plus_carried: false,
+            hdr10plus_generated: false,
             vod_copy_layout: None,
             rolling_hls_layout: rolling_hls_layout.clone(),
             processed_dv_profile: None,
@@ -2973,6 +2974,7 @@ impl TranscodeManager {
 
         Ok(StartInfo {
             hdr10plus_carried: false,
+            hdr10plus_generated: false,
             vod_copy_layout: None,
             rolling_hls_layout: rolling_hls_layout.clone(),
             processed_dv_profile: None,

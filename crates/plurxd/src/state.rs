@@ -9069,8 +9069,7 @@ impl JobManager {
             let started = std::time::Instant::now();
             let outcome = crate::hdr10plus_generation::scan_title(
                 std::path::Path::new(&crate::ffmpeg::ffmpeg_bin()),
-                &file,
-                &candidate.probe_json,
+                crate::hdr10plus_generation::ScanTitle::of(&file, &candidate.probe_json),
                 // The runtime cache only places GPU driver caches, which the
                 // scan's software decode never uses (and which are disabled).
                 &std::env::temp_dir(),
