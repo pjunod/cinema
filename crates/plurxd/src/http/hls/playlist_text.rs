@@ -948,4 +948,23 @@ mod signed_source_native_projection_tests {
         );
         assert!(text.contains("00:00:00.083 --> 00:00:01.083"), "{text}");
     }
+    /// Local sessions and the full-film Source pass a zero clock, and get
+    /// exactly the bytes the slicer wrote before the clock existed: the map
+    /// is the segment's playlist start in 90 kHz ticks (here 6 s).
+    #[test]
+    fn a_zero_clock_slice_is_byte_identical_to_the_playlist_time_map() {
+        let track = b"WEBVTT\n\n00:00:07.000 --> 00:00:08.000\nlater\n";
+        assert_eq!(
+            super::slice_webvtt(track, 0.0, 6.0, 12.0, 0),
+            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:540000,LOCAL:00:00:00.000\n\n\
+              00:00:01.000 --> 00:00:02.000\nlater\n\n"
+                .to_vec()
+        );
+        assert_eq!(
+            super::slice_webvtt(track, 1.5, 0.0, 6.0, 0),
+            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n\
+              00:00:05.500 --> 00:00:06.500\nlater\n\n"
+                .to_vec()
+        );
+    }
 }
