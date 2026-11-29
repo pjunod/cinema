@@ -767,14 +767,19 @@ def discover(suite_name):
 
 
 class RecordingResult(unittest.TextTestResult):
-    def __init__(self, *args, journal, path, suite, known_ids, **kwargs):
+    def __init__(self, *args, journal, path, suite, known_ids, success_checks=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.journal, self.path, self.suite = journal, path, suite
         self.known_ids = known_ids
+        self.success_checks = success_checks or {}
 
     def addSuccess(self, test):
+        test_id = test.id()
+        check = self.success_checks.get(test_id)
+        if check is not None:
+            check()
         super().addSuccess(test)
-        self.journal["passes"][self.suite + ":" + test.id()] = {
+        self.journal["passes"][self.suite + ":" + test_id] = {
             "commit": self.journal["commit"], "run": self.journal["run"]}
         atomic_json(self.path, self.journal)
 
@@ -813,6 +818,22 @@ def execute(journal, path, suites=None):
     inventories = {name: list(suites[name]) if suites is not None else discover(name) for name in SUITES}
     for tests in inventories.values():
         require(tests and len({test.id() for test in tests}) == len(tests), "Empty or duplicate unit inventory")
+    isolated_case = None
+    operations_success_checks = {}
+    if suites is None:
+        from validation import selected_python_dependencies as dependencies
+
+        uncovered = [test.id() for test in inventories["operations"]
+                     if "operations:" + test.id() not in journal["passes"]]
+        profile = dependencies.requirements_for_operations(uncovered, journal["commit"])
+        if profile is not None:
+            require(hashlib.sha256(Path(dependencies.TEST_SOURCE).read_bytes()).hexdigest()
+                    == dependencies.TEST_SHA256, "NumPy packing test checkout differs from reviewed source")
+            runtime = dependencies.stage(profile, dependencies.offline_environment())
+            isolated_case = dependencies.IsolatedRgb16Case(runtime)
+            # A positive body is persisted immediately, including in a run
+            # that later fails. Recheck the dependency before writing it.
+            operations_success_checks[isolated_case.id()] = lambda: dependencies.verify_staged(runtime)
     failed = False
     for suite_name in SUITES:
         tests = inventories[suite_name]
@@ -822,9 +843,12 @@ def execute(journal, path, suites=None):
         pending = [test for test in tests if suite_name + ":" + test.id() not in journal["passes"]]
         print(f"{suite_name}: discovered={len(tests)}, historical-passes={len(tests)-len(pending)}, pending={len(pending)}")
         if pending:
+            if isolated_case is not None and suite_name == "operations":
+                pending = [isolated_case if test.id() == isolated_case.id() else test for test in pending]
             runner = unittest.TextTestRunner(verbosity=2, resultclass=lambda *a, **kw:
                 RecordingResult(*a, **kw, journal=journal, path=path, suite=suite_name,
-                                known_ids=set(ids)))
+                                known_ids=set(ids),
+                                success_checks=operations_success_checks if suite_name == "operations" else None))
             result = runner.run(unittest.TestSuite(pending))
             failed |= not result.wasSuccessful() or bool(result.skipped) or bool(result.expectedFailures)
         require(all(suite_name + ":" + test_id in journal["passes"] for test_id in ids)
