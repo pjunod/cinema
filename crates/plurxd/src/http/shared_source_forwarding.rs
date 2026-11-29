@@ -813,6 +813,29 @@ async fn custody(
     }
     serde_json::from_slice(&response.body).map_err(|_| unavailable())
 }
+#[cfg(test)]
+pub(super) fn test_ack_after_driver_join(
+    state: &AppState,
+    incarnation: Uuid,
+    deadline: Instant,
+) -> impl std::future::Future<Output = Result<CustodyReply, ApiError>> + '_ {
+    let held = state
+        .transcode
+        .source_http_starts
+        .forwarding
+        .held
+        .lock()
+        .expect("actual outer registration")
+        .iter()
+        .find(|held| held.authority.incarnation_id == incarnation)
+        .cloned()
+        .expect("live accepted-driver obligation");
+    async move {
+        let receipt = held.obligation.joined().await;
+        custody(state, &held, CustodyAction::Ack { receipt }, deadline).await
+    }
+}
+
 async fn acknowledge(
     state: &AppState,
     registry: &ForwardingRegistry,

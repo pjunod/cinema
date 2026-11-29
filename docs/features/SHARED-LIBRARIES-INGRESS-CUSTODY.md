@@ -70,6 +70,71 @@ session owner; retiring one owner cannot substitute its proof for, or revoke,
 a surviving owner's permission. Sealing prevents new admission and renewal
 for that owner while actual closure remains a separate retirement condition.
 
+## Amendment 2026-11-27: a superseded owner boot
+
+Item 4 stands for the missing entry and for a boot that is merely new. It
+does not stand for a boot that is gone. A Source owner process that dies
+leaves its incarnation's durable rows behind:
+- a `held` binding that counts against the grant's occupancy;
+- the request row;
+- the media session;
+- an unsealed ledger.
+
+The restarted process had no entry for it, so every End was refused as
+retryable and the binding never released (observed on a Source owner,
+2026-11-27, request `4f1f2061`).
+
+**Rule.** A live, non-removed member's fresh heartbeat can prove that an
+older ingress registry boot is gone. The heartbeat replaces its
+`sharing_ingress_boot_v1:` marker in the same write, and one data directory
+admits one daemon. Record this evidence as supersession, with a receipt
+domain distinct from an actual driver close.
+
+Media children have a separate lifetime contract. The Linux and Windows
+launchers bind child lifetime to the daemon. On other platforms an
+unreleased assignment needs the exact persisted direct-play response,
+which identifies delivery without a media writer. A missing or ended media
+route leaves writer custody unresolved. Some writers start before route
+activation, and the terminal row alone cannot attest to their shutdown.
+
+`crates/plurxd/src/http/shared_source_superseded.rs` observes pending
+incarnations at startup and on a change to applied ingress boot markers.
+The embedded Source member reads its locally applied markers to detect
+changes. The Store checks supersession against the authoritative state
+when writing the receipt. Transient Store errors leave the scan eligible
+for retry on the next applied event. A signed ACK can finish settlement
+after the last live ingress closes.
+Only an explicit End may request a graceful drain of an active connection.
+An End on a registered connection returns a retryable 503 so that same
+connection can complete its response. A bounded task keeps the drain and
+settlement running while the request returns.
+
+1. Check the exact media owner and writer lifetime before changing custody.
+2. Seal the ledger and record supersession for slots whose old boots are
+   gone. The Store checks the fresh replacement marker in the same
+   compare-and-swap write. Without fresh replacement evidence, the slot
+   remains open and eligible for the normal drain.
+3. Wait for natural close acknowledgements or drain the live ingress on
+   explicit End. Record actual closure receipts from the close exchange.
+4. End the exact media route after custody settles.
+5. Release through the guarded Store write. A dispatched End returns the
+   same confirmation on replay across owner boots for receipts originating
+   with this implementation.
+
+Cleanup Status verifies the known lineage and reports the durable state. It
+does not settle custody.
+
+**What stays fail-closed.**
+- A slot whose node still publishes the slot's boot needs a real close
+  receipt. End can request a drain and settles after the ingress confirms
+  the close. If a node stops heartbeating, End remains unresolved until
+  there is a close receipt or fresh proof of a replacement boot.
+- Start, media and Register never take this path.
+- A request this node never assigned finds no row.
+- A forwarded control or ACK takes this path only when its signed authority
+  names this node under the exact boot the ledger routes to, and every
+  identity field agrees with the durable rows.
+
 ## Options considered
 
 | Option | Complexity and cost | Result |
