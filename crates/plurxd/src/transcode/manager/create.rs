@@ -2950,6 +2950,22 @@ impl TranscodeManager {
                 caps.display.as_ref(),
                 planning.probe_json.as_deref(),
             ));
+            // One line per processed (enhanced HDR10 or SDR) start, for the
+            // unknown-peak count the HDR10+ generation question (backlog D08)
+            // is decided from: which client, and whether its display reported
+            // a peak this server can target. `peak_nits` is the HDR10 target
+            // bucket, or `unknown`. Grep the target to count.
+            tracing::info!(
+                target: "plurxd::enhanced_hdr10_peak",
+                client = caps.client.as_ref().map_or("unknown", |client| client.kind.as_str()),
+                peak_nits = caps
+                    .display
+                    .as_ref()
+                    .and_then(|display| display.hdr10_target_bucket())
+                    .map_or_else(|| "unknown".to_owned(), |bucket| bucket.to_string()),
+                destination = ?destination,
+                "processed delivery display peak"
+            );
             if destination == DvDestination::Sdr
                 && !display_target.is_some_and(|target| target.is_sdr())
             {
