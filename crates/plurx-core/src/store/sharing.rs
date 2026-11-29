@@ -140,6 +140,16 @@ pub(crate) trait Backend: Send + Sync {
     /// Actual selected backend, independent of compiled optional features.
     fn sharing_is_replicated(&self) -> bool;
     async fn sharing_read(&self, sql: &str, values: Vec<Value>) -> Result<Vec<String>, StoreError>;
+    /// A read of this node's applied replica, never a leader round trip: for
+    /// an advisory fact a caller may answer without (a capability hint).
+    /// A single-node backend has no replica to lag, so it reads as usual.
+    async fn sharing_read_local(
+        &self,
+        sql: &str,
+        values: Vec<Value>,
+    ) -> Result<Vec<String>, StoreError> {
+        self.sharing_read(sql, values).await
+    }
     async fn sharing_txn(&self, statements: Vec<Statement>) -> Result<Vec<usize>, StoreError>;
     /// Optional candidate table. SQLite reads its shape and rows in one
     /// snapshot; Hiqlite currently requires coordinated schema/rewrap quiescence.
