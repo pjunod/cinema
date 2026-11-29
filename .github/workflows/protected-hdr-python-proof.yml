@@ -1,0 +1,195 @@
+name: Protected HDR Python proof
+
+# Disposable proof carrier for the exact protected HDR candidate.
+on:
+  workflow_dispatch:
+    inputs:
+      compile_only:
+        description: "Task compile gate; reserve unit execution for the main-bound effort"
+        type: boolean
+        required: false
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Never cancel units before their success evidence can be published.
+concurrency:
+  group: effort-ci-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: github.server_url != 'https://github.com' && github.repository == 'noirr/plurx' && github.ref == 'refs/heads/codex/protected-hdr-python-proof-run' && !inputs.compile_only
+    name: Python unit receipts
+    concurrency:
+      group: python-unit-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: false
+    # History and bounded TLC share this job; use high-cpu general workers.
+    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    # Allows the 5-minute worker witness smoke, other package smokes, toolchain
+    # provisioning and preflight validation to finish with headroom.
+    timeout-minutes: 30
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the exact proof and protected runtime trees
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = fa74acc57a3893962fc1732900aade4dcfddbf7c
+          test "$(git rev-parse 'HEAD^^')" = f3b764a386413c30f2f0db553a1d60a1a636baa4
+          test "$(git rev-parse 'HEAD~2^{tree}')" = 6bfd6855f0c142c3ef4929979f798bcccb7cffdb
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 7a2a6d26659bf376fe31b71b0450bdf801fc8d69
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/protected-hdr-python-proof.yml
+          diff -u <(printf '%s\n' .github/workflows/protected-hdr-python-proof.yml tests/validation/test_selected_python_dependencies.py validation/python_unit_receipts.py validation/selected_python_dependencies.py) <(git diff --name-only HEAD^^ HEAD)
+      - name: Check the ci image toolchain
+        run: bash scripts/ci-toolchain-check
+      - name: Restore attributable Python successes
+        if: ${{ !inputs.compile_only }}
+        id: receipts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m validation.python_unit_receipts prepare
+      - name: Require full Python execution from an empty receipt
+        run: |
+          python3 -B - <<'PY'
+          import json
+          from pathlib import Path
+          receipt = json.loads(Path(".python-unit-receipts/receipt.json").read_text())
+          if receipt["complete"] or receipt["passes"] or receipt["fixture_errors"]:
+              raise SystemExit("Expected a fresh full Python attempt with no adopted methods")
+          PY
+      - name: Publish Python attempt-start marker
+        if: ${{ !inputs.compile_only }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: ${{ steps.receipts.outputs.receipt_key }}-start-${{ github.run_id }}
+          path: .python-unit-receipts/receipt.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Audit corrective-history evidence
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLURX_HISTORY_CONTEXT: effort-task
+          PLURX_HISTORY_MERGE_TARGET: ${{ inputs.compile_only && 'origin/main' || '' }}
+        run: make history-check
+      - name: Check validation catalog and contract unit tests
+        run: |
+          make validation-lint
+      - name: Check formal protocol source mapping
+        id: formal-inputs
+        env:
+          PLURX_FORMAL_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          mkdir -p target/verification/durable-jobs target/verification/operation-progress target/verification/worker-refinement
+          if [ -n "$PLURX_FORMAL_BASE" ]; then
+            python3 scripts/check-formal check-mapping --package durable-jobs --affected-base "$PLURX_FORMAL_BASE" > target/verification/durable-jobs/ci-inputs.json
+            python3 scripts/check-formal check-mapping --package operation-progress --affected-base "$PLURX_FORMAL_BASE" > target/verification/operation-progress/ci-inputs.json
+            python3 scripts/check-formal check-mapping --package worker-refinement --affected-base "$PLURX_FORMAL_BASE" > target/verification/worker-refinement/ci-inputs.json
+          else
+            python3 scripts/check-formal check-mapping --package durable-jobs > target/verification/durable-jobs/ci-inputs.json
+            python3 scripts/check-formal check-mapping --package operation-progress > target/verification/operation-progress/ci-inputs.json
+            python3 scripts/check-formal check-mapping --package worker-refinement > target/verification/worker-refinement/ci-inputs.json
+          fi
+          python3 -c 'import json, os; from pathlib import Path; base=Path("target/verification"); durable=json.loads((base/"durable-jobs/ci-inputs.json").read_text()); progress=json.loads((base/"operation-progress/ci-inputs.json").read_text()); worker=json.loads((base/"worker-refinement/ci-inputs.json").read_text()); assert all(type(item["affected"]) is bool for item in (durable, progress, worker)); out=open(os.environ["GITHUB_OUTPUT"], "a"); print("affected_durable=" + str(durable["affected"]).lower(), file=out); print("affected_progress=" + str(progress["affected"]).lower(), file=out); print("affected_worker_refinement=" + str(worker["affected"]).lower(), file=out); print("affected=" + str(durable["affected"] or progress["affected"] or worker["affected"]).lower(), file=out)'
+      - name: Provision the pinned formal toolchain
+        if: ${{ steps.formal-inputs.outputs.affected == 'true' && !inputs.compile_only }}
+        run: python3 scripts/bootstrap-formal-toolchain fetch --cache-dir target/formal-toolchain
+      - name: Complete the bounded formal smoke configuration
+        id: formal-smoke
+        if: ${{ steps.formal-inputs.outputs.affected_durable == 'true' && !inputs.compile_only }}
+        run: python3 scripts/check-formal smoke --package durable-jobs --cache-dir target/formal-toolchain
+      - name: Complete operation-progress formal smoke configurations
+        id: formal-progress-smoke
+        if: ${{ steps.formal-inputs.outputs.affected_progress == 'true' && !inputs.compile_only }}
+        run: python3 scripts/check-formal smoke --package operation-progress --cache-dir target/formal-toolchain
+      - name: Complete worker-refinement formal smoke configurations
+        id: formal-worker-refinement-smoke
+        if: ${{ steps.formal-inputs.outputs.affected_worker_refinement == 'true' && !inputs.compile_only }}
+        run: python3 scripts/check-formal smoke --package worker-refinement --cache-dir target/formal-toolchain
+      - name: Preserve formal model receipts and counterexamples
+        if: always() && steps.formal-inputs.outcome != 'skipped'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: formal-model-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/verification/durable-jobs/
+            target/verification/operation-progress/
+            target/verification/worker-refinement/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Provision checksummed public K08 oracle sources
+        if: ${{ !inputs.compile_only }}
+        run: |
+          set -eu
+          fixture="$RUNNER_TEMP/hiqlite-public-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          timeout 90s python3 scripts/provision-hiqlite-upstream "$fixture"
+          printf 'PLURX_HIQLITE_UPSTREAM_DIR=%s\n' "$fixture" >> "$GITHUB_ENV"
+      - name: Check CI, deploy, and shipping contracts
+        if: ${{ !inputs.compile_only }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Fetch only inside the one pending test, so failure records a failed
+          # method in its completed journal rather than interrupting prepare.
+          PLURX_HIQLITE_FETCH_UPSTREAM: "1"
+        run: python3 -m validation.python_unit_receipts run
+      - name: Verify every Python pass came from this full run
+        run: |
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from validation import selected_python_dependencies as dependencies
+
+          receipt = json.loads(Path(".python-unit-receipts/receipt.json").read_text())
+          dependent_profile = json.loads(
+              Path("target/validation/python-dependency-profile.json").read_text()
+          )
+          expected_source = {"commit": os.environ["GITHUB_SHA"], "run": int(os.environ["GITHUB_RUN_ID"])}
+          passes = receipt["passes"]
+          if (
+              not receipt["complete"]
+              or receipt["fixture_errors"]
+              or not all(any(key.startswith(prefix) for key in passes)
+                         for prefix in ("validation:", "operations:"))
+              or not all(source == expected_source for source in passes.values())
+              or passes.get(dependencies.CASE) != expected_source
+              or dependent_profile["profile"] != dependencies.PROFILE
+          ):
+              raise SystemExit("Incomplete, inherited, or unpinned protected Python proof")
+          print("Completed all Python suites from a fresh receipt, including the pinned RGB16 control.")
+          PY
+      - name: Preserve the pinned dependency profile
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: protected-hdr-python-dependency-profile-${{ github.run_id }}
+          path: target/validation/python-dependency-profile.json
+          if-no-files-found: ignore
+          retention-days: 90
+      - name: Preserve Python success journal even on unit failure
+        if: always() && steps.receipts.outcome == 'success'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: ${{ steps.receipts.outputs.receipt_key }}
+          path: .python-unit-receipts/receipt.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
