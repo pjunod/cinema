@@ -1106,12 +1106,12 @@ async fn a_fragmented_start_survives_an_in_flight_prefix_write() {
     let input = LiveTunerInput {
         prefix,
         queued: None,
-        remainder: futures_util::stream::once(wait_for_write)
-            .flat_map(move |started| {
-                started.expect("prefix write started");
-                futures_util::stream::iter(fragments.into_iter().map(Ok))
-            })
-            .boxed(),
+        remainder: futures_util::stream::once(async move {
+            wait_for_write.await.expect("prefix write started");
+            futures_util::stream::iter(fragments.into_iter().map(Ok))
+        })
+        .flatten()
+        .boxed(),
     };
     let fanout = tokio::spawn(pump_tuner_fanout(
         input,
