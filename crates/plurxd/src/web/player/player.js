@@ -60,6 +60,7 @@
  * Tracks and subtitles
  * @property {any[]} [audio]               the decision's audio tracks; `default` marks the effective one
  * @property {any[]} [subs]                the decision's subtitle tracks
+ * @property {(() => void)|null} [_pgsOverlayCleanup] teardown for the current inline bitmap overlay
  * @property {number} [curAudio]           index into `audio`
  * @property {number} [curSub]             index into `subs`, -1 for none
  * @property {number|null} [burnedSub]     the subtitle burned into the picture, if any

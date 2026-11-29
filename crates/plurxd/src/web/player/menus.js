@@ -6,7 +6,7 @@ const LANGS={eng:"English",en:"English",jpn:"Japanese",ja:"Japanese",spa:"Spanis
   chi:"Chinese",zho:"Chinese",zh:"Chinese",hin:"Hindi",ara:"Arabic",nld:"Dutch",swe:"Swedish",pol:"Polish",und:"Unknown"};
 function langName(c){ return c?(LANGS[c.toLowerCase()]||c.toUpperCase()):null; }
 function audioLabelMenu(a,i){ return (langName(a.language)||("Track "+(i+1)))+(a.channels?" · "+fmtChannels(a.channels):"")+(a.title?" · "+a.title:""); }
-// Which subtitle tracks this player has to have BURNED into the picture.
+// Which subtitle tracks need the bitmap delivery policy.
 //
 // `text` is the right field here and `native` is not, and the difference is a
 // functional regression waiting to be introduced. The server sends both, and
@@ -21,15 +21,12 @@ function audioLabelMenu(a,i){ return (langName(a.language)||("Track "+(i+1)))+(a
 // those non-HLS routes without asking the HLS master for a rendition it cannot
 // publish.
 function subNeedsBurn(s){ return !!s && s.text===false; }
-// A bitmap track is labelled as one. Selecting it restarts the stream as a
-// transcode, and somebody choosing between two English tracks deserves to know
-// which one costs that — the alternative is an unexplained pause and a picture
-// they cannot switch off without another one.
+// Label the tracks whose selection changes the video through a burn-in.
 function subLabelMenu(s){
   return (langName(s.language)||("Subtitle "+(s.index+1)))
     +(s.forced?" (forced)":"")
     +(s.title?" · "+s.title:"")
-    +(subNeedsBurn(s)?" · burned in":"");
+    +(subNeedsBurn(s)&&s.overlay!=="pgs-v1"?" · burned in":"");
 }
 function setupTrackMenus(){
   const m=document.getElementById("pmenu");

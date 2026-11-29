@@ -377,6 +377,16 @@ let CAPS_Q=capsQuery(PLAY_CAPS);
 // server keeps translating it. Both shapes reach one translation on the
 // server, pinned by a test, so this browser cannot get two verdicts for one
 // machine.
+function pgsOverlaySupported(v=null){
+  if(typeof HTMLVideoElement==="undefined"||typeof createImageBitmap!=="function"
+    ||typeof ResizeObserver!=="function"||typeof HTMLVideoElement.prototype.requestVideoFrameCallback!=="function") return false;
+  const fullscreen=document.fullscreenElement
+    ||("webkitFullscreenElement" in document&&document.webkitFullscreenElement);
+  return !fullscreen
+    &&(!v||(document.pictureInPictureElement!==v&&!v.webkitDisplayingFullscreen
+      &&(!v.webkitPresentationMode||v.webkitPresentationMode==="inline")
+      &&!v.webkitCurrentPlaybackTargetIsWireless&&v.remote?.state!=="connected"));
+}
 function capsDocument(c, limits){
   // One entry per (codec, profile-set) with its own ceiling. `hevc10` is this
   // app's name for the Main10 half of the HEVC answer; on the wire it is the
@@ -421,11 +431,7 @@ function capsDocument(c, limits){
     audio:String(c.acodec||"").split(",").filter(Boolean),
     containers:String(c.container||"").split(",").filter(Boolean),
     transports:["progressive","hls","hls-bounded-range-v1"],
-    // No `subtitle_overlays`. This player has no PGS renderer, and absent is
-    // never a claim — so the server offers it no PGS default, advertises no
-    // `overlay` protocol, and tells it the truth when a viewer picks a bitmap
-    // track: that delivery needs a burn-in. Add the key here the day a
-    // renderer lands, not before.
+    ...(typeof pgsOverlaySupported==="function"&&pgsOverlaySupported()?{subtitle_overlays:["pgs-v1"]}:{}),
     hls_hevc_sample_entries:Array.isArray(c.hlsHevcSampleEntries)
       ?c.hlsHevcSampleEntries.filter(x=>x==="hvc1"||x==="hev1").filter((x,i,a)=>a.indexOf(x)===i).slice(0,2):[],
     progressive_hevc_sample_entries:Array.isArray(c.progressiveHevcSampleEntries)

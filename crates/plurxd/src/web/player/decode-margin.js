@@ -382,6 +382,7 @@ function teardownHls(){
   }
 }
 function resetMediaSource(v){
+  v?._pgsOverlayCleanup?.();
   if(PLAYER){
     cancelHlsStartup(PLAYER,'media_source_reset');
     PLAYER.mediaAttachment=null;

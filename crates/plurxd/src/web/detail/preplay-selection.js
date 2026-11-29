@@ -175,19 +175,16 @@ async function downloadSubtitle(fileId,providerId,language,button){
 }
 // Does THIS player have to burn the chosen subtitle into the picture?
 //
-// Two authorities that answer two different questions, and the player owes the
-// viewer whichever one says yes. `selection.subtitle_requires_burn_in` is about
-// the server's delivery plan, and it is false when the PGS application overlay
-// is enabled — a route the native clients have and this player does not.
-// `subNeedsBurn()` is about the browser: a picture has nothing to hand a
-// <track>. Trusting only the server's field would start a pre-play choice on a
-// plan that cannot show it and then restart to fix that, which is precisely the
-// re-buffer a pre-play choice exists to avoid.
+// The server's own burn requirement and the browser's current presentation
+// both govern a cold start. An advertised PGS overlay is handled by the
+// application subtitle renderer on an inline video.
 function prePlayBurnNeeded(decision, index){
   if(index==null || index<0) return false;
   const sel=decision.selection||{};
   const server=sel.subtitle_index===index && !!sel.subtitle_requires_burn_in;
-  return server || subNeedsBurn((decision.subtitles||[]).find(s=>s.index===index));
+  const track=(decision.subtitles||[]).find(s=>s.index===index);
+  const overlay=track?.overlay==="pgs-v1"&&pgsOverlaySupported();
+  return server || (subNeedsBurn(track)&&!overlay);
 }
 // What a pre-play selection means for the cold start, decided in one place so
 // it can be reasoned about — and checked — without standing a player up.
@@ -211,8 +208,8 @@ function prePlayApplication(decision, selection, {skipDefaultSub=false}={}){
     // `PLAYER.burnedSub` — or applying it costs a second session and a visible
     // re-buffer to satisfy a choice made before playback began.
     burnedSub:action==="burn"?sub:null,
-    // A text track is handed to a <track> once the route knows its offset. Off
-    // (`-1`) and a decision with no selected subtitle apply nothing here.
+    // Apply the selected subtitle once the route knows its offset. Off and
+    // a decision with no selected subtitle apply nothing here.
     textSub:action==="native"&&sub!=null&&sub>=0?sub:null,
   };
 }
@@ -958,7 +955,14 @@ async function completeSubtitleGeneration(state,request,job){
   state.file.subtitle_streams=options.subtitle_streams;
   const mount=document.getElementById(`pp-sub-field-${id}`),sel=prePlaySelection(state.context)||{subtitle:null};
   if(mount){const opt=(value,label,on)=>`<option value="${esc(String(value))}"${on?" selected":""}>${esc(label)}</option>`;mount.innerHTML=`<div class="ppfield"><label for="pp-s-${id}">Subtitles</label><select id="pp-s-${id}" onchange="setPrePlay('${id}','subtitle',this.value)">${opt("","Default",sel.subtitle==null)}${opt(-1,"Off",sel.subtitle===-1)}${options.subtitle_streams.map(row=>opt(row.index,subFactLabel(row),sel.subtitle===row.index)).join("")}</select></div>`;}
-  if(typeof PLAYER!=="undefined"&&samePlaybackFile(PLAYER,state.context)&&PLAYER.started)PLAYER.subs=options.subtitle_streams;
+  if(typeof PLAYER!=="undefined"&&samePlaybackFile(PLAYER,state.context)&&PLAYER.started){
+    // The refreshed inventory supplies stream facts. The active decision
+    // supplies the overlay capability for that same bitmap stream.
+    const previous=new Map((PLAYER.subs||[]).filter(track=>track.overlay==="pgs-v1")
+      .map(track=>[track.index,track.codec]));
+    PLAYER.subs=options.subtitle_streams.map(track=>track.text===false&&previous.has(track.index)
+      &&previous.get(track.index)===track.codec?{...track,overlay:"pgs-v1"}:track);
+  }
   if(typeof watchRenderLedger==="function"&&typeof WATCH!=="undefined"&&WATCH?.page===state.page)watchRenderLedger();
   state.readyIndex=caption.index;
   document.getElementById(`sg-status-${id}`).innerHTML=`Captions ready — use generated subtitles. <button class="sm" onclick="useGeneratedSubtitles('${id}')">Use generated subtitles</button> ${subtitleJobLink(state.jobId)}`;
