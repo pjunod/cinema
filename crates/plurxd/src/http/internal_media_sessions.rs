@@ -1,6 +1,8 @@
 //! Exact-auth worker endpoints for cluster-owned HLS sessions.
 
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::State;
