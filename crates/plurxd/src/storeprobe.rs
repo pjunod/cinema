@@ -528,7 +528,12 @@ impl TempFixture {
         for root in roots {
             match Self::write_in(root, bytes) {
                 Ok(f) => return Ok(f),
-                Err(e) => why = format!("a temporary one could not be written in {}: {e}", root.display()),
+                Err(e) => {
+                    why = format!(
+                        "a temporary one could not be written in {}: {e}",
+                        root.display()
+                    )
+                }
             }
         }
         Err(why)
@@ -648,7 +653,10 @@ fn cache_caveat(root: &Path) -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 fn cache_caveat(_root: &Path) -> Option<String> {
-    Some("measured on a temporary file this platform cannot drop from cache — an upper bound".to_owned())
+    Some(
+        "measured on a temporary file this platform cannot drop from cache — an upper bound"
+            .to_owned(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1033,14 +1041,20 @@ mod tests {
             .flatten()
             .map(|e| e.file_name())
             .collect();
-        assert_eq!(left, vec![std::ffi::OsString::from("small.mkv")], "the fixture must be removed");
+        assert_eq!(
+            left,
+            vec![std::ffi::OsString::from("small.mkv")],
+            "the fixture must be removed"
+        );
     }
 
     /// Another probe's fixture is never chosen as a library file to read.
     #[test]
     fn a_fixture_is_never_sampled_as_a_library_file() {
         let dir = crate::test_tempdir().expect("tempdir");
-        let live = dir.path().join(format!("{FIXTURE_PREFIX}9-9{FIXTURE_SUFFIX}"));
+        let live = dir
+            .path()
+            .join(format!("{FIXTURE_PREFIX}9-9{FIXTURE_SUFFIX}"));
         sparse_file(&live, MIN_FILE_BYTES);
         assert!(find_sample_file(&[dir.path().to_path_buf()]).is_none());
     }
@@ -1061,7 +1075,10 @@ mod tests {
             seen[*b as usize] = true;
         }
         assert!(seen.iter().filter(|x| **x).count() > 200);
-        assert_ne!(bytes[..CHUNK_BYTES / 2], bytes[CHUNK_BYTES / 2..CHUNK_BYTES]);
+        assert_ne!(
+            bytes[..CHUNK_BYTES / 2],
+            bytes[CHUNK_BYTES / 2..CHUNK_BYTES]
+        );
     }
 
     /// A root that cannot take the file says so, rather than going back to a
@@ -1082,8 +1099,12 @@ mod tests {
     #[test]
     fn only_stale_fixtures_are_swept() {
         let dir = crate::test_tempdir().expect("tempdir");
-        let stale = dir.path().join(format!("{FIXTURE_PREFIX}1-1{FIXTURE_SUFFIX}"));
-        let fresh = dir.path().join(format!("{FIXTURE_PREFIX}2-2{FIXTURE_SUFFIX}"));
+        let stale = dir
+            .path()
+            .join(format!("{FIXTURE_PREFIX}1-1{FIXTURE_SUFFIX}"));
+        let fresh = dir
+            .path()
+            .join(format!("{FIXTURE_PREFIX}2-2{FIXTURE_SUFFIX}"));
         let other = dir.path().join("movie.tmp");
         for p in [&stale, &fresh, &other] {
             std::fs::write(p, b"x").expect("write");
