@@ -2496,6 +2496,18 @@ the generation before projection. Clients clear an omitted or stale report,
 retain the original enhancement facts and active badges, and explain only
 inactive enhancements for their current generation.
 
+While an optional upgrade is pending the response may also include
+`enhancement_status: {generation, stage, reason_code?, reason?, blocking?}`,
+the player's stage timeline (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md).
+`stage` is `first_frame` (waiting for the first frame), `qualifying` (waiting
+for the title's quality measurement), `preparing` (the processed trial) or
+`declined`; staged is the `prepare` action and active is
+`effective_processing`, so neither repeats here. `blocking` is
+`{type: "job", kind, file_id, job_id?}` (the title scan, named for View job),
+`{type: "slot_trial"}` or `{type: "awaiting_first_frame"}`. It rides its own
+private header, so an older ingress drops it and the response is what it was.
+`processing_skip` is unchanged and still carries the reason text.
+
 The request reports what the client is doing — `demand` (`active` · `hold` ·
 `end`), `position_ms`, `buffered_from_ms` (absent means *no contiguity
 evidence*, not a hole), `buffered_through_ms`, `playback_rate`,

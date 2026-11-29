@@ -63,6 +63,16 @@ publication maintenance uses, ahead of the maintenance walk and behind live
 viewers. Opening the item never starts work; only the button does. Play never
 waits for it.
 
+Enqueueing alone is not enough. Title-scan jobs are not left in a queue for
+any worker to take: the title dispatcher in `source_probe` enqueues a job and
+claims it in the same step, choosing from live viewer demands, the in-memory
+native prewarm target, or the maintenance walk. A bare queued job would wait
+until the walk reaches the file. Prepare therefore needs a durable demand the
+dispatcher reads after live viewers and before the maintenance page — a
+waiter row with its own consumer kind (not `playback_qualification`, which
+takes foreground priority), settled when the scan publishes. T3 designs that
+against `dv_title_jobs.rs` and the waiter triggers on both backends.
+
 What Prepare cannot do: the Profile 8.1 FEL reconstruction's recipe
 measurement needs the frozen play plan, so it still runs on first play. The
 stage timeline says so ("Qualify the FEL" after the scan).
