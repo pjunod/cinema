@@ -2987,7 +2987,12 @@ async fn activate_with_authority(
                     predecessor_incarnation
                 ),
             ),
-            (
+        ];
+    // Without a predecessor the supersede predicate cannot match. Keep the
+    // guarded sharing statement sequence intact and leave loser cleanup to
+    // the update after the pointer write.
+    if !predecessor_incarnation.is_empty() || authority.is_some() || receiver.is_some() {
+        statements.push((
                 format!("UPDATE media_sessions SET state = 'ended', terminal_reason = 'superseded', lease_expires_at_ms = $1,
                         publication_ready_at_ms = $2, updated_at_ms = $1
                   WHERE incarnation_id = (SELECT current_incarnation_id
@@ -3020,24 +3025,29 @@ async fn activate_with_authority(
                     predecessor_incarnation,
                     activation.expected_desired_revision.unwrap_or(0)
                 ),
-            ),
-            (
-                format!("DELETE FROM cache_consumer_pins
+            ));
+    }
+    statements.extend([
+        (
+            format!(
+                "DELETE FROM cache_consumer_pins
                   WHERE consumer_kind = 'media_session'
                     AND consumer_id IN (
                       SELECT incarnation_id FROM media_sessions
                        WHERE {owner_1} AND playback_id = $2
                          AND incarnation_id != $3 AND state = 'ended'
-                         AND updated_at_ms = $4)"),
-                params!(
-                    principal_value.clone(),
-                    activation.playback_id.as_str(),
-                    activation.incarnation_id.as_str(),
-                    activation.now_ms
-                ),
+                         AND updated_at_ms = $4)"
             ),
-            (
-                format!("UPDATE job_leases
+            params!(
+                principal_value.clone(),
+                activation.playback_id.as_str(),
+                activation.incarnation_id.as_str(),
+                activation.now_ms
+            ),
+        ),
+        (
+            format!(
+                "UPDATE job_leases
                     SET expires_at_ms = CASE
                           WHEN expires_at_ms < $1 THEN expires_at_ms ELSE $1 END,
                         revision = revision + 1, updated_at_ms = $1
@@ -3049,15 +3059,19 @@ async fn activate_with_authority(
                         AND session.incarnation_id = $5
                         AND session.updated_at_ms = $1
                         AND session.owner_node_id = job_leases.owner_node_id
-                        AND session.owner_epoch = job_leases.fence)"),
-                params!(
-                    activation.now_ms,
-                    principal_value.clone(),
-                    activation.playback_id.as_str(),
-                    activation.incarnation_id.as_str(),
-                    predecessor_incarnation
-                ),
+                        AND session.owner_epoch = job_leases.fence)"
             ),
+            params!(
+                activation.now_ms,
+                principal_value.clone(),
+                activation.playback_id.as_str(),
+                activation.incarnation_id.as_str(),
+                predecessor_incarnation
+            ),
+        ),
+    ]);
+    let pointer_result = statements.len();
+    statements.extend([
             (
                 format!("INSERT INTO media_playback_pointers
                     (user_id, playback_id, current_incarnation_id, updated_at_ms,
@@ -3148,7 +3162,7 @@ async fn activate_with_authority(
                     activation.incarnation_id.as_str()
                 ),
             ),
-        ];
+        ]);
     if let Some(authority) = authority {
         let Some(guard) =
             super::sharing_source_sessions::source_activation_guard(authority, activation)?
@@ -3245,8 +3259,8 @@ async fn activate_with_authority(
         statement_count - usize::from(authority.is_some()) - if receiver.is_some() { 3 } else { 0 };
     let fresh_activation = changed.first().copied() == Some(1)
         && changed.get(1).copied() == Some(1)
-        && changed.get(5).copied() == Some(1)
-        && changed.get(6).copied() == Some(0);
+        && changed.get(pointer_result).copied() == Some(1)
+        && changed.get(pointer_result + 1).copied() == Some(0);
     // The optimistic pointer read above may lose a race to this exact
     // activation and a later renewal. Every write in that replay path is
     // guarded inside the transaction, so the only valid alternative to a
