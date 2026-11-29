@@ -4005,13 +4005,20 @@ impl MediaSessionCoordinator {
         node_id: &str,
         deadline: tokio::time::Instant,
     ) -> Result<String, PeerTransportError> {
-        owner_base(
-            tokio::time::timeout_at(
-                deadline,
-                self.directory.peers(crate::cluster::Purpose::MediaWorkers),
-            )
+        self.peer_base_for(node_id, deadline, crate::cluster::Purpose::MediaWorkers)
             .await
-            .ok(),
+    }
+
+    async fn peer_base_for(
+        &self,
+        node_id: &str,
+        deadline: tokio::time::Instant,
+        purpose: crate::cluster::Purpose,
+    ) -> Result<String, PeerTransportError> {
+        owner_base(
+            tokio::time::timeout_at(deadline, self.directory.peers(purpose))
+                .await
+                .ok(),
             node_id,
         )
     }
@@ -4136,9 +4143,27 @@ impl MediaSessionCoordinator {
         &self,
         owner_node_id: &str,
         request: &RemoteStartRequest,
+        upgrade: Option<&crate::http::hls::processed_upgrade::RemoteUpgrade>,
         deadline: tokio::time::Instant,
     ) -> Result<RemoteSessionStart, RemoteStartFailure> {
-        let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
+        let upgraded_body = upgrade
+            .and_then(|upgrade| {
+                serde_json::to_vec(&crate::http::hls::processed_upgrade::RemoteUpgradeStart {
+                    start: request,
+                    upgrade: upgrade.clone(),
+                })
+                .ok()
+            })
+            .filter(|body| body.len() <= MAX_CONTROL_REQUEST_BYTES);
+        let used_upgrade_envelope = upgraded_body.is_some();
+        let legacy_body =
+            || serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse);
+        let body = match upgraded_body {
+            Some(body) => body,
+            // The optional part must not turn a valid ordinary START into a
+            // capacity or envelope refusal.
+            None => legacy_body()?,
+        };
         if body.len() > MAX_CONTROL_REQUEST_BYTES {
             return Err(PeerTransportError::InvalidResponse.into());
         }
@@ -4146,9 +4171,8 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::TimedOut.into());
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        let response = self
-            .transport
-            .request_with_static_header(
+        let send = |body| {
+            self.transport.request_with_static_header(
                 owner_node_id,
                 &base,
                 reqwest::Method::POST,
@@ -4159,7 +4183,14 @@ impl MediaSessionCoordinator {
                 PeerAuthMode::ExactRequest,
                 (REMOTE_START_OWNERSHIP_HEADER, REMOTE_START_OWNERSHIP_V1),
             )
-            .await?;
+        };
+        let mut response = send(body).await?;
+        // A recently advertised worker can restart into an older binary.
+        // START's 400 is before producer allocation; a missing or ambiguous
+        // reply still follows the usual exact-incarnation retry.
+        if used_upgrade_envelope && response.status == reqwest::StatusCode::BAD_REQUEST {
+            response = send(legacy_body()?).await?;
+        }
         // The worker's own word that it cannot take this start now: the
         // status its start route answers for a capacity refusal, a serving
         // fence or start infrastructure, each of which a retry can outlive.
@@ -4347,7 +4378,15 @@ impl MediaSessionCoordinator {
         let deadline = deadline_after(Duration::from_millis(
             u64::try_from(remaining).map_err(|_| PeerTransportError::InvalidResponse)?,
         ));
-        let base = self.peer_base(ingress_node, deadline).await?;
+        // An ingress can retain an accepted driver while ineligible for
+        // media placement. The close endpoint independently verifies the
+        // signed owner, exact registration, and live driver.
+        let purpose = if request.principal_kind == "source" {
+            crate::cluster::Purpose::Operations
+        } else {
+            crate::cluster::Purpose::MediaWorkers
+        };
+        let base = self.peer_base_for(ingress_node, deadline, purpose).await?;
         let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
         let response = self
             .transport

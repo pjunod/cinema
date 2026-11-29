@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-24, plurx has 449 routes declared by the ordinary listener's
+As of 2026-11-28, plurx has 450 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 449 routes across the registered routers.
+plurx has 450 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -996,6 +996,7 @@ node does not hold, `409` while a session is reading the published artifact.
 | GET | `/api/v1/items/{id}` | bearer | Item detail: item, ancestors, children, files, editions, reading. Each video file carries its Dolby Vision record (`dv_profile`, `dv_level`, `dv_bl_compat_id`, `dv_el_present`, and `dv_el_kind` `fel`/`mel` once the complete-title scan found it), `dv_facts` (those facts as the one line every client shows as sent, e.g. "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base") and `plays_on[{id, device, client, label, method, el_dropped, full_quality}]`: how it plays on each of the caller's signed-in devices with no track chosen, from the same verdict function `POST /files/{id}/decision` uses (transport-narrowed conversion, learned limits still in force, decoder geometry, the language policy's audio track) |
 | PATCH | `/api/v1/items/{id}` | admin | Hand-edits metadata — **home libraries only** |
 | POST | `/api/v1/items/{id}/reanalyze` | admin | Re-runs ffprobe over every file on the item |
+| POST | `/api/v1/items/{id}/m7/reevaluate` | admin | Clears eligible settled M7 outcomes for the idle sweep. Returns 409 without M7 configuration. |
 | POST | `/api/v1/items/{id}/refresh-artwork` | admin | Forces an artwork re-fetch for the item and its ancestors |
 | GET | `/api/v1/items/{id}/photo` | bearer | Original photo bytes with range support, or the thumbnail |
 | GET | `/api/v1/hubs` | bearer | Home rows: continue watching, next up, recently added |
@@ -1393,6 +1394,13 @@ cluster-wide leases can run the pass. Each refusal is a typed 503 with a
 | `probe_repair_interrupted` | 5 | This node lost the lease mid-pass. Files already re-probed stay published, so re-read the item before retrying. |
 | `probe_repair_not_eligible` | 5 | This node cannot take cluster-wide leases right now: it is entering maintenance, cannot read committed membership, or has just been demoted. Retry, or send the request to another voter. A learner is refused earlier with `learner_route_ineligible`. |
 
+`POST /items/{id}/m7/reevaluate` clears eligible settled M7 outcomes for the
+item and returns the number cleared in `cleared`. Active evaluations and
+legacy rate stops retain the evidence the idle title sweep needs. The sweep
+reopens eligible titles under the running M7 identity while no other title work
+waits. A server without an M7 experiment directory answers 409 with "M7 is not
+configured on this server".
+
 ### 6.7 Images
 
 `GET /api/v1/images/{filename}` takes a bare filename — no directories, no
@@ -1617,8 +1625,19 @@ so a transcode verdict is not an exemption.
 `selection.subtitle_route` is additive and names how the selected track's cues
 are produced: `"overlay"` when the PGS overlay is serving it, `"native"` when
 the codec can be an HLS WebVTT rendition, `"sidecar"` for text that cannot be a
-rendition (ASS/SSA, `mov_text` — a manual pick only), and `"burn"` otherwise.
-It is absent when no subtitle is selected, and it says nothing about which
+rendition (ASS/SSA, `mov_text` — a manual pick only), `"burn"` for an image
+format with no overlay route (VobSub, XSUB, DVB, PGS without the overlay), and
+`"unavailable"` for a codec no decoder on this server can read (teletext,
+ARIB, TTML, or any unclassified name). Such a track is left out of
+`subtitles`, whose `index` values may therefore skip it, because every client
+reads `text: false` as a burn and a burn of it can only be refused. Asked for
+by index anyway, `GET /files/{id}/subs/{i}.vtt` answers 400, the translation
+route answers `subtitle_not_text`, and a session that selects it is refused
+with `vod_subtitle_undeliverable` (422). The Jellyfin facade still lists it
+(its stream indexes are global) as a non-text track, and no transcode output
+offers to deliver it. Every
+route reads one classification, `plurx_core::tracks::SubtitleKind`. It is
+absent when no subtitle is selected, and it says nothing about which
 transport carries the result. Older clients ignore it.
 
 The server's own default is filtered by deliverability, and it surfaces in the

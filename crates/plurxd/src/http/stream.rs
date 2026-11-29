@@ -10,7 +10,8 @@ use axum::Json;
 use plurx_core::domain::{ItemKind, MediaFile};
 use plurx_core::playback::{self, Decision};
 use plurx_core::tracks::{
-    is_bitmap_subtitle, is_native_text_subtitle, is_pgs_subtitle, prefers_original_audio,
+    is_bitmap_subtitle, is_native_text_subtitle, is_pgs_subtitle, is_text_subtitle,
+    prefers_original_audio, subtitle_kind, SubtitleKind,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -1154,10 +1155,18 @@ fn overlay_for_caller(served: bool, caps: Option<&plurx_core::playback::DeviceCa
     served && caps.is_none_or(|caps| caps.renders_subtitle_overlay(crate::pgs_overlay::PROTOCOL))
 }
 
+/// The subtitle tracks a client may offer. A track no decoder here can read
+/// (`SubtitleKind::Undeliverable`, e.g. DVB teletext) is left out: every
+/// client reads `text: false` as "burn it", and a burn of such a track can
+/// only be refused, so listing it would turn a pick into a failed start.
+/// `index` stays the track's position among the probe's subtitle streams, so
+/// the list may be sparse; an explicit `subtitle=N` for a left-out track still
+/// answers `subtitle_route: "unavailable"`.
 fn sub_tracks(file: &MediaFile, overlay_enabled: bool) -> Vec<SubTrackDto> {
     file.subtitle_streams
         .iter()
         .enumerate()
+        .filter(|(_, s)| subtitle_kind(&s.codec) != SubtitleKind::Undeliverable)
         .map(|(i, s)| SubTrackDto {
             source: if file.downloaded_subtitle(i as i64).is_some() {
                 "downloaded"
@@ -1173,7 +1182,7 @@ fn sub_tracks(file: &MediaFile, overlay_enabled: bool) -> Vec<SubTrackDto> {
             title: s.title.clone(),
             default: s.default,
             forced: s.forced,
-            text: !is_bitmap_subtitle(&s.codec),
+            text: is_text_subtitle(&s.codec),
             native: is_native_text_subtitle(&s.codec),
             overlay: (overlay_enabled && is_pgs_subtitle(&s.codec))
                 .then_some(crate::pgs_overlay::PROTOCOL),
@@ -1243,7 +1252,8 @@ fn subtitle_requires_burn_in(
 /// re-encodes. Two clients, one file, two answers, and neither of them is
 /// the server's.
 ///
-/// The four values, in the order they are decided:
+/// The five values, one per `plurx_core::tracks::SubtitleKind` (an exhaustive
+/// match, so a new kind cannot reach the wire unrouted):
 ///
 /// - `overlay` — a PGS track while this server is serving the `pgs-v1`
 ///   application overlay. The client draws the bitmaps; the video is
@@ -1256,8 +1266,14 @@ fn subtitle_requires_burn_in(
 ///   typefaces do not survive the conversion. `GET /files/{id}/subs/{i}.vtt`
 ///   is the route, and it is a *manual* pick only — see
 ///   `plurx_core::tracks::deliverable_as_default`.
-/// - `burn` — nothing else is left. The server draws the track into the
-///   picture, which costs an encode and, on an HDR delivery, the grade.
+/// - `burn` — an image format with no overlay route (VobSub, XSUB, DVB, or
+///   PGS without the overlay). The server draws the track into the picture,
+///   which costs an encode and, on an HDR delivery, the grade.
+/// - `unavailable` — a codec no decoder here can read (teletext, ARIB, TTML,
+///   or one nobody has classified). Listed so the viewer can see it exists;
+///   the `.vtt` route answers 400 and a session refuses it with
+///   `vod_subtitle_undeliverable`. Older clients, which read `text:false` as
+///   "burn", get that refusal instead of a broken picture.
 ///
 /// This names the route by **codec**, which is a deliberate limit and the one
 /// thing a client must not misread. `sidecar` means "this server can hand you
@@ -1286,14 +1302,12 @@ fn subtitle_route(
             .iter()
             .find(|track| track.index == index)
     })?;
-    Some(if overlay_enabled && is_pgs_subtitle(&track.codec) {
-        "overlay"
-    } else if is_native_text_subtitle(&track.codec) {
-        "native"
-    } else if !is_bitmap_subtitle(&track.codec) {
-        "sidecar"
-    } else {
-        "burn"
+    Some(match subtitle_kind(&track.codec) {
+        SubtitleKind::Pgs if overlay_enabled => "overlay",
+        SubtitleKind::NativeText => "native",
+        SubtitleKind::Text | SubtitleKind::StyledText => "sidecar",
+        SubtitleKind::Pgs | SubtitleKind::Bitmap => "burn",
+        SubtitleKind::Undeliverable => "unavailable",
     })
 }
 
@@ -3132,12 +3146,21 @@ pub(crate) async fn subtitle_vtt_for_file_revision(
         .subtitle_streams
         .get(index as usize)
         .ok_or(ApiError::NotFound("subtitle track"))?;
-    if is_bitmap_subtitle(&stream.codec) {
-        return Err(ApiError::BadRequest(
-            "this is a bitmap subtitle (PGS/VobSub) and can't be shown as text; \
-             it can only be burned in during transcode"
-                .into(),
-        ));
+    match subtitle_kind(&stream.codec) {
+        SubtitleKind::NativeText | SubtitleKind::Text | SubtitleKind::StyledText => {}
+        SubtitleKind::Pgs | SubtitleKind::Bitmap => {
+            return Err(ApiError::BadRequest(
+                "this is a bitmap subtitle (PGS/VobSub/DVB) and can't be shown as text; \
+                 it can only be burned in during transcode"
+                    .into(),
+            ));
+        }
+        SubtitleKind::Undeliverable => {
+            return Err(ApiError::BadRequest(format!(
+                "this subtitle ({}) can't be shown: this server has no decoder for it",
+                stream.codec
+            )));
+        }
     }
 
     if let Some(revision) = revision {

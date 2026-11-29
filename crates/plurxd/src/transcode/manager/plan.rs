@@ -1080,15 +1080,12 @@ impl TranscodeManager {
         });
         Tracks {
             audio_index: audio_override.or(selection.audio_index),
+            // An undeliverable selection plans no burn: session creation
+            // refuses it plainly (`vod_subtitle_undeliverable`) rather than
+            // this plan building a graph nothing can decode.
             subtitle_burn: burn_index.and_then(|idx| {
-                let codec = file
-                    .subtitle_streams
-                    .get(idx as usize)
-                    .map(|s| s.codec.clone())?;
-                Some(plurx_core::transcode::SubtitleBurn {
-                    subtitle_index: idx,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&codec),
-                })
+                let stream = file.subtitle_streams.get(idx as usize)?;
+                plurx_core::transcode::SubtitleBurn::for_codec(idx, &stream.codec).ok()
             }),
         }
     }
