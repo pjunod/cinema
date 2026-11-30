@@ -2035,12 +2035,15 @@ impl VodServe {
             .map(|encoding| encoding.resources())
             .collect::<Vec<_>>();
         if split
-            && estimates
+            && (encodings
                 .iter()
-                .try_fold(0_usize, |sum, estimate| {
-                    sum.checked_add(estimate.cpu_threads)
-                })
-                .is_none_or(|threads| threads > software_budget)
+                .any(|encoding| encoding.unadmittable_software_floor(software_budget).is_some())
+                || estimates
+                    .iter()
+                    .try_fold(0_usize, |sum, estimate| {
+                        sum.checked_add(estimate.cpu_threads)
+                    })
+                    .is_none_or(|threads| threads > software_budget))
         {
             return Err(refuse());
         }

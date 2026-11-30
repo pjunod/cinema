@@ -4737,10 +4737,26 @@ impl TranscodeManager {
         // its source proof would exceed the memory allowance.
         let mut remaining_proof_bytes = 64_usize * 1024 * 1024;
         let mut soundtracks = Vec::with_capacity(requests.len());
+        let defer_capacity_check = matches!(
+            req.vod_copy_layout,
+            Some(VodCopyLayout::PendingV1 | VodCopyLayout::SplitV1 { .. })
+        );
         for batch in requests.chunks(4) {
             let mut preparations = Vec::with_capacity(batch.len());
             for audio in batch {
-                preparations.push(Box::pin(self.prepare_vod_encoding(audio, file)));
+                // The finalized video plan can replace this provisional AAC
+                // recipe with a prepared source copy. Check encoder capacity
+                // when the assembled split group admits its encoded roles.
+                preparations.push(Box::pin(async {
+                    if defer_capacity_check {
+                        self.prepare_vod_encoding_with_source(
+                            audio, file, None, None, None, None, None,
+                        )
+                        .await
+                    } else {
+                        self.prepare_vod_encoding(audio, file).await
+                    }
+                }));
             }
             let outcomes = futures_util::future::join_all(preparations).await;
             for (request, outcome) in batch.iter().zip(outcomes) {
