@@ -4996,7 +4996,7 @@ async fn generated_copy_video(
         Ok((carrying, Some(_))) => carrying,
         Ok(_) => return video.with_hdr10plus_generated(None),
         Err(error) => {
-            tracing::warn!(%error, file_id = file.id, "resolving the generated HDR10+ copy");
+            tracing::warn!(target: "plurxd::vodserve", %error, file_id = file.id, "resolving the generated HDR10+ copy");
             return video.with_hdr10plus_generated(None);
         }
     };

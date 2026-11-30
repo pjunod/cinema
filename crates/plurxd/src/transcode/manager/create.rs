@@ -4588,7 +4588,7 @@ impl TranscodeManager {
                 )
                 .await
                 .unwrap_or_else(|error| {
-                    tracing::warn!(%error, file_id = file.id, "reading the generated HDR10+ scan");
+                    tracing::warn!(target: "plurxd::transcode", %error, file_id = file.id, "reading the generated HDR10+ scan");
                     None
                 })
                 .filter(|generation| !generation.shots.is_empty())

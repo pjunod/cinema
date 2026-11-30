@@ -3193,14 +3193,16 @@ fn split_children_log_under_their_parent_target() {
                     // These files also emit explicitly routed diagnostic events.
                     // Native FEL qualification uses the DV channel. Segment
                     // publication and confirmed presentation use the HLS channel.
-                    // A rolling copy's generated HDR10+ read uses its own channel.
+                    // HDR10+ scan reads and peak measurements use dedicated channels.
                     let relative = path.strip_prefix(&src).expect("split child under src");
                     let dedicated = [
                         ("plurxd::retained_reuse", "transcode/manager/create.rs"),
                         ("plurxd::retained_reuse", "vod/retained.rs"),
                         ("plurxd::dv", "transcode/manager/create.rs"),
                         ("plurxd::dv", "transcode/manager/native_fel.rs"),
+                        ("plurxd::enhanced_hdr10_peak", "transcode/manager/create.rs"),
                         ("plurxd::hdr10plus", "transcode/manager/start.rs"),
+                        ("plurxd::hdr10plus", "transcode/source_actor/growing.rs"),
                         ("plurxd::http::hls", "transcode/manager/describe.rs"),
                         ("plurxd::http::hls", "transcode/manager/publication.rs"),
                         ("plurxd::auto_prepare", "http/hls/create.rs"),
