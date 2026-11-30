@@ -8846,6 +8846,199 @@ async fn preparation_status_is_viewer_readable_and_does_not_enqueue_work() {
     );
 }
 
+/// Any signed-in viewer may Prepare a Dolby Vision title; a repeat joins the
+/// standing request, which the Picture row's state then reads. Files the
+/// title scan does not read are refused with a typed reason.
+#[tokio::test]
+async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
+    use plurx_core::domain::{DolbyVisionFacts, ItemKind, NewItem, ProbeResult};
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let movie = state
+        .store
+        .insert_item(&NewItem {
+            library_id: seed.lib,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Profile 7 Prepare".into(),
+            year: Some(2026),
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("movie");
+    let probe = ProbeResult {
+        container: Some("mkv".into()),
+        video_codec: Some("hevc".into()),
+        dolby_vision: DolbyVisionFacts {
+            profile: Some(7),
+            el_present: Some(true),
+            rpu_present: Some(true),
+            ..Default::default()
+        },
+        raw_json: Some(r#"{"streams":[]}"#.into()),
+        ..Default::default()
+    };
+    let file = state
+        .store
+        .upsert_file(movie, "/media/prepare/profile7.mkv", 8_000, 100, &probe)
+        .await
+        .expect("DV file");
+    state
+        .store
+        .upsert_file(movie, "/media/prepare/profile7.mkv", 8_000, 100, &probe)
+        .await
+        .expect("fresh probe");
+    let uri = format!("/api/v1/files/{file}/enhancements/prepare");
+    assert_eq!(
+        call(&app, post(&uri, None, json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _) = call(
+        &app,
+        post(
+            "/api/v1/users",
+            Some(&admin),
+            json!({"username":"viewer","password":"longenough"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, login) = call(
+        &app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({"username":"viewer","password":"longenough"}),
+        ),
+    )
+    .await;
+    let viewer = login["token"].as_str().expect("viewer token");
+    let (status, requested) = call(&app, post(&uri, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    assert_eq!(requested["state"], "requested");
+    assert_eq!(requested["file_id"], file.to_string());
+    let expires = requested["expires_at_ms"].as_i64().expect("expiry");
+    let (status, joined) = call(&app, post(&uri, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    assert_eq!(joined["state"], "joined");
+    assert_eq!(joined["expires_at_ms"], expires);
+    assert!(
+        state
+            .store
+            .active_file_job(
+                plurx_core::store::background_jobs::JobKind::DvTitleScan,
+                file,
+                8_000,
+                100
+            )
+            .await
+            .expect("jobs")
+            .is_none(),
+        "the request is a dispatch hint; the worker enqueues and claims"
+    );
+
+    let plain = format!("/api/v1/files/{}/enhancements/prepare", seed.file);
+    let (status, refused) = call(&app, post(&plain, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "enhancement_not_applicable");
+    assert_eq!(
+        call(
+            &app,
+            post(
+                "/api/v1/files/999999/enhancements/prepare",
+                Some(viewer),
+                json!({})
+            )
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // View job: the title scan's own stages, for any viewer who can open the
+    // file; the admin-only facts only for an admin.
+    use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
+    // A title job is enqueued only against its demand row bound to a scanner,
+    // as the dispatcher does.
+    let scanner = "a".repeat(64);
+    let unbound = state
+        .store
+        .dv_title_demands(&scanner, 0, 1_000)
+        .await
+        .expect("demand read")
+        .into_iter()
+        .find(|demand| demand.file_id == file)
+        .expect("a DV title has a demand row");
+    state
+        .store
+        .bind_dv_title_demand(unbound.probe_revision, &scanner, 1, 1_000)
+        .await
+        .expect("bind scanner");
+    let demand = state
+        .store
+        .dv_title_demands(&scanner, 0, 1_000)
+        .await
+        .expect("demand read")
+        .into_iter()
+        .find(|demand| demand.file_id == file)
+        .expect("bound demand");
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let outcome = state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: job_id.clone(),
+            payload: JobPayload::DvTitleScan {
+                file_id: file,
+                source_size: demand.source_size,
+                source_mtime: demand.source_mtime,
+                probe_revision: demand.probe_revision,
+                scanner_digest: scanner.clone(),
+            },
+            dedupe_key: format!("dv-title-generation:{file}:1:test"),
+            priority: 0,
+            not_before_ms: 0,
+            now_ms: 1,
+            request: JobRequest {
+                scope: "dv-title".into(),
+                request_id: "a".repeat(64),
+                request_digest: "a".repeat(64),
+                consumer_kind: "dv_title_scan".into(),
+                consumer_ref: file.to_string(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("title job");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    let work = format!("/api/v1/enhancement-work/{job_id}");
+    let (status, view) = call(&app, get(&work, Some(viewer))).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["title"], "Dolby Vision title scan");
+    assert_eq!(view["file_id"], file);
+    assert_eq!(view["stages"][0]["id"], "requested");
+    assert_eq!(view["stages"][1]["state"], "current", "{view}");
+    assert!(view["admin"].is_null(), "{view}");
+    let (status, admin_view) = call(&app, get(&work, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{admin_view}");
+    assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    for missing in [
+        format!("/api/v1/enhancement-work/{}", uuid::Uuid::new_v4()),
+        "/api/v1/enhancement-work/not-a-job".to_owned(),
+    ] {
+        assert_eq!(
+            call(&app, get(&missing, Some(viewer))).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
 #[tokio::test]
 async fn user_management_lifecycle_and_lockout_guards() {
     let app = test_app();

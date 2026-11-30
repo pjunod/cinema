@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const SCHEMA_V1: &str = include_str!("dv_title_jobs.sql");
 pub(crate) const MIGRATION_V2: &str = include_str!("dv_title_jobs_v2.sql");
 pub(crate) const MIGRATION_V3: &str = include_str!("dv_title_jobs_v3.sql");
+pub(crate) const MIGRATION_V4: &str = include_str!("dv_title_jobs_v4.sql");
 pub(crate) const SCHEMA_V2: &str = concat!(
     include_str!("dv_title_jobs.sql"),
     "\n-- next statement\n",
@@ -352,7 +353,8 @@ SELECT json_extract($1,'$.id'),'bind_dv_title',json($1),json_object(
  'revision',CASE WHEN scanner_digest IS NOT NULL AND scanner_digest IS NOT json_extract($1,'$.scanner')
   THEN (SELECT seq+1 FROM sqlite_sequence WHERE name='dv_title_jobs_demand') ELSE revision END,
  'rotate',scanner_digest IS NOT NULL AND scanner_digest IS NOT json_extract($1,'$.scanner'),
- 'changed',scanner_digest IS NOT json_extract($1,'$.scanner'),'bound',json('true'))
+ 'changed',scanner_digest IS NOT json_extract($1,'$.scanner'),'bound',json('true'),
+ 'prepare_until_ms',prepare_until_ms)
 FROM dv_title_jobs_demand d WHERE revision=json_extract($1,'$.revision')
  AND (scanner_generation<json_extract($1,'$.generation') OR
   (scanner_generation=json_extract($1,'$.generation') AND scanner_digest IS json_extract($1,'$.scanner')))
@@ -841,7 +843,8 @@ pub(super) async fn request_requalification<T: QueueSql>(
             r#"
 INSERT INTO background_job_commands(id,operation,request_json,result_json)
 SELECT json_extract($1,'$.id'),'bind_dv_title',json($1),json_object(
- 'file_id',d.file_id,'previous_revision',d.revision,'revision',seq.seq+1,'rotate',1)
+ 'file_id',d.file_id,'previous_revision',d.revision,'revision',seq.seq+1,'rotate',1,
+ 'prepare_until_ms',d.prepare_until_ms)
 FROM dv_title_jobs_demand d JOIN sqlite_sequence seq ON seq.name='dv_title_jobs_demand'
 WHERE d.file_id=json_extract($1,'$.file_id') AND seq.seq<9223372036854775807
  AND d.scanner_digest=json_extract($1,'$.scanner')
@@ -1461,6 +1464,228 @@ ON CONFLICT(request_scope,request_id) DO UPDATE SET state='pending',job_id=exclu
 RETURNING 'true' AS result_json
 "#.into(),encode(&body_value)?,true,true).await?;
     Ok(!rows.is_empty())
+}
+
+/// How long a Prepare request keeps the title ahead of the maintenance walk.
+pub const PREPARE_TTL_MS: i64 = 12 * 60 * 60 * 1000;
+/// Unexpired Prepare requests the whole cluster holds at once. A request
+/// beyond it is refused with a retry, not queued behind the others.
+pub const PREPARE_LIMIT: i64 = 64;
+
+/// A viewer asked, from the item window, for one title's scan ahead of play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PrepareTitleRequest {
+    pub file_id: i64,
+    /// The source the viewer saw; a changed file is refused, not prepared.
+    pub source_size: i64,
+    pub source_mtime: i64,
+    pub now_ms: i64,
+    pub ttl_ms: i64,
+    pub limit: i64,
+}
+
+/// What a Prepare request found. Only `Requested` and `Joined` leave work for
+/// the dispatcher; every other answer wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareTitleOutcome {
+    /// The request is recorded until `until_ms`.
+    Requested { until_ms: i64 },
+    /// An unexpired request already stands; it keeps its own expiry.
+    Joined { until_ms: i64 },
+    /// The title's aggregate is stored; there is nothing to prepare.
+    Ready,
+    /// The current generation ended without an aggregate (a scanner verdict,
+    /// a cancellation, an exhausted retry). Only a new source or scanner
+    /// reopens it.
+    Settled,
+    /// The catalogue no longer describes the source the viewer saw, or it
+    /// awaits fresh probe facts.
+    SourceChanged,
+    /// Not a source the title scan reads.
+    NotApplicable,
+    /// [`PREPARE_LIMIT`] requests already stand.
+    QueueFull,
+}
+
+/// One unexpired Prepare request, in dispatch order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct PreparedTitle {
+    pub file_id: i64,
+    pub revision: i64,
+    pub prepare_until_ms: i64,
+}
+
+/// Record a Prepare request on the title's demand row. The request is a
+/// dispatch hint with an expiry: the job token still owns execution, and
+/// publication or settlement clears it (`dv_title_jobs_v4.sql`). One write
+/// decides the request and the cluster-wide cap; a read only explains a
+/// refusal.
+pub(super) async fn request_prepare<T: QueueSql>(
+    store: &T,
+    request: PrepareTitleRequest,
+) -> Result<PrepareTitleOutcome, StoreError> {
+    if request.file_id <= 0
+        || request.source_size < 0
+        || request.source_mtime < 0
+        || request.now_ms < 0
+        || request.ttl_ms <= 0
+        || request.limit <= 0
+    {
+        return Err(StoreError::Task("invalid title prepare request".into()));
+    }
+    let until = request
+        .now_ms
+        .checked_add(request.ttl_ms)
+        .ok_or_else(|| StoreError::Task("invalid title prepare expiry".into()))?;
+    let body = encode(&serde_json::json!({
+        "file_id": request.file_id,
+        "size": request.source_size,
+        "mtime": request.source_mtime,
+        "now": request.now_ms,
+        "until": until,
+        "limit": request.limit,
+    }))?;
+    #[derive(Deserialize)]
+    struct Recorded {
+        until_ms: i64,
+        requested: bool,
+    }
+    let rows = store
+        .queue_sql(
+            r#"
+UPDATE dv_title_jobs_demand SET prepare_until_ms=CASE
+  WHEN prepare_until_ms>json_extract($1,'$.now') THEN prepare_until_ms
+  ELSE json_extract($1,'$.until') END
+WHERE file_id=json_extract($1,'$.file_id') AND terminal=0
+ AND aggregate_revision IS NOT revision
+ AND EXISTS(SELECT 1 FROM files f WHERE f.id=dv_title_jobs_demand.file_id
+  AND f.size=json_extract($1,'$.size') AND f.mtime=json_extract($1,'$.mtime')
+  AND json_valid(f.probe_json) AND json_type(f.probe_json,'$.plurx_dv_title_v1') IS NULL)
+ AND (prepare_until_ms>json_extract($1,'$.now')
+  OR (SELECT count(*) FROM dv_title_jobs_demand o WHERE o.prepare_until_ms IS NOT NULL
+   AND o.prepare_until_ms>json_extract($1,'$.now'))<json_extract($1,'$.limit'))
+RETURNING json_object('until_ms',prepare_until_ms,'requested',
+ json(CASE WHEN prepare_until_ms=json_extract($1,'$.until') THEN 'true' ELSE 'false' END)) AS result_json
+"#
+            .into(),
+            body.clone(),
+            true,
+            true,
+        )
+        .await?;
+    if let Some(row) = rows.first() {
+        let recorded = decode::<Recorded>(row)?;
+        return Ok(if recorded.requested {
+            PrepareTitleOutcome::Requested {
+                until_ms: recorded.until_ms,
+            }
+        } else {
+            PrepareTitleOutcome::Joined {
+                until_ms: recorded.until_ms,
+            }
+        });
+    }
+    #[derive(Deserialize)]
+    struct Refusal {
+        outcome: String,
+        until_ms: Option<i64>,
+    }
+    let rows = store
+        .queue_sql(
+            r#"
+SELECT json_object('outcome',CASE
+ WHEN f.id IS NULL THEN 'not_applicable'
+ WHEN f.size IS NOT json_extract($1,'$.size') OR f.mtime IS NOT json_extract($1,'$.mtime') THEN 'source_changed'
+ WHEN NOT COALESCE(f.video_codec='hevc' AND f.dv_profile IN (5,7,8) AND f.dv_rpu_present=1,0) THEN 'not_applicable'
+ WHEN json_valid(f.probe_json) AND json_type(f.probe_json,'$.plurx_dv_title_v1') IS NOT NULL THEN 'ready'
+ WHEN d.revision IS NULL THEN 'source_changed'
+ WHEN d.aggregate_revision IS d.revision THEN 'ready'
+ WHEN d.terminal=1 THEN 'settled'
+ WHEN d.prepare_until_ms>json_extract($1,'$.now') THEN 'joined'
+ ELSE 'queue_full' END,'until_ms',d.prepare_until_ms) AS result_json
+FROM (SELECT json_extract($1,'$.file_id') AS id) q
+LEFT JOIN files f ON f.id=q.id LEFT JOIN dv_title_jobs_demand d ON d.file_id=f.id
+"#
+            .into(),
+            body,
+            false,
+            true,
+        )
+        .await?;
+    let refusal = decode::<Refusal>(
+        rows.first()
+            .ok_or_else(|| StoreError::Task("no title prepare verdict".into()))?,
+    )?;
+    Ok(match (refusal.outcome.as_str(), refusal.until_ms) {
+        ("joined", Some(until_ms)) => PrepareTitleOutcome::Joined { until_ms },
+        ("ready", _) => PrepareTitleOutcome::Ready,
+        ("settled", _) => PrepareTitleOutcome::Settled,
+        ("source_changed", _) => PrepareTitleOutcome::SourceChanged,
+        ("not_applicable", _) => PrepareTitleOutcome::NotApplicable,
+        _ => PrepareTitleOutcome::QueueFull,
+    })
+}
+
+/// Unexpired Prepare requests after `after` (expiry, revision), oldest
+/// expiry first: the request made earliest is dispatched first.
+pub(super) async fn prepared<T: QueueSql>(
+    store: &T,
+    after: (i64, i64),
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<PreparedTitle>, StoreError> {
+    if after.0 < 0 || after.1 < 0 || now_ms < 0 || !(1..=128).contains(&limit) {
+        return Err(StoreError::Task("invalid prepared title query".into()));
+    }
+    let rows = store
+        .queue_sql(
+            format!(
+                r#"
+SELECT json_object('file_id',file_id,'revision',revision,'prepare_until_ms',prepare_until_ms) AS result_json
+FROM dv_title_jobs_demand
+WHERE prepare_until_ms IS NOT NULL AND prepare_until_ms>json_extract($1,'$.now') AND terminal=0
+ AND (prepare_until_ms>json_extract($1,'$.until')
+  OR (prepare_until_ms=json_extract($1,'$.until') AND revision>json_extract($1,'$.revision')))
+ORDER BY prepare_until_ms,revision LIMIT {limit}"#
+            ),
+            encode(&serde_json::json!({"until": after.0, "revision": after.1, "now": now_ms}))?,
+            false,
+            true,
+        )
+        .await?;
+    rows.iter().map(|row| decode(row)).collect()
+}
+
+/// The unexpired Prepare request standing on `file_id`, if any.
+pub(super) async fn prepare_until<T: QueueSql>(
+    store: &T,
+    file_id: i64,
+    now_ms: i64,
+) -> Result<Option<i64>, StoreError> {
+    if file_id <= 0 || now_ms < 0 {
+        return Err(StoreError::Task("invalid title prepare lookup".into()));
+    }
+    #[derive(Deserialize)]
+    struct Until {
+        until_ms: i64,
+    }
+    // Read-your-writes: the item window shows the request its viewer just made.
+    let rows = store
+        .queue_sql(
+            r#"
+SELECT json_object('until_ms',prepare_until_ms) AS result_json FROM dv_title_jobs_demand
+WHERE file_id=json_extract($1,'$.file_id') AND terminal=0
+ AND prepare_until_ms IS NOT NULL AND prepare_until_ms>json_extract($1,'$.now')
+"#
+            .into(),
+            encode(&serde_json::json!({"file_id": file_id, "now": now_ms}))?,
+            false,
+            true,
+        )
+        .await?;
+    rows.first()
+        .map(|row| decode::<Until>(row).map(|until| until.until_ms))
+        .transpose()
 }
 
 /// Conservative advisory handoff. Real typed claim still owns admission.

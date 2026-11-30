@@ -5266,11 +5266,12 @@ impl HiqliteAuthStore {
         match rows.as_slice() {
             [row] if row.count == version => Ok(Some(version)),
             [row]
-                if version < 3
-                    && row.count == 3
-                    && self.dv_title_jobs_catalogue_version().await? == Some(3) =>
+                if version < super::dv_title_jobs_schema::VERSION
+                    && row.count == super::dv_title_jobs_schema::VERSION
+                    && self.dv_title_jobs_catalogue_version().await?
+                        == Some(super::dv_title_jobs_schema::VERSION) =>
             {
-                Ok(Some(3))
+                Ok(Some(super::dv_title_jobs_schema::VERSION))
             }
             _ => Err(StoreError::Migration(
                 "title jobs marker does not match catalogue".into(),
@@ -5284,7 +5285,7 @@ impl HiqliteAuthStore {
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
         let version = self.dv_title_jobs_schema_version().await?;
-        if version == Some(3) {
+        if version == Some(super::dv_title_jobs_schema::VERSION) {
             return Ok(());
         }
         let statements = super::dv_title_jobs_schema::migration_statements(version)
@@ -5293,7 +5294,8 @@ impl HiqliteAuthStore {
             .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.dv_title_jobs_schema_version().await? == Some(3) {
+        if self.dv_title_jobs_schema_version().await? == Some(super::dv_title_jobs_schema::VERSION)
+        {
             return Ok(());
         }
         result?;

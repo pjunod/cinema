@@ -119,7 +119,8 @@ BUILD_SPECS = {
     # changes.
     # AI subtitles extends the Node inventory. The Raft stream ledger
     # changes the transport and WAL recipes. Native recipes stay unchanged.
-    'Makefile': 'f95b11e94a85a647feabb26cbb6a95fa4d7f185290c59b27e70225c01834ee9f',
+    # The HDR10+ row and pending-enhancement chip add only Node tests.
+    'Makefile': '8c5cf62e8045316a67659a96a270245564ca7c1df82c383f0c68724a6cf644bf',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -511,7 +512,8 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # The same suite, selection, and simulator; reconcile named XCTest timeout
 # records alongside ordinary events using the pinned transcript parser.
 CASE_RUNNER_SHA256 = '5777c7b1cb71ac51b2eb3db9b6f634135aa6568b180531c5f34b92c6af7005fc'
-CASE_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
+CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
+CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 
 
 def case_input_compatibility(commit, current):
@@ -579,7 +581,8 @@ def case_build_specs(commit):
             digest = hashlib.sha256(data).hexdigest()
             if digest == CASE_RUNNER_SHA256:
                 parser = subprocess.check_output(['git', 'show', commit + ':' + CASE_TRANSCRIPT], timeout=10)
-                require(hashlib.sha256(parser).hexdigest() == CASE_TRANSCRIPT_SHA256,
+                require(hashlib.sha256(parser).hexdigest() in
+                        {CASE_TIMEOUT_TRANSCRIPT_SHA256, CASE_TRANSCRIPT_SHA256},
                         'Unreviewed native transcript parser')
                 uses_transcript = True
                 continue
@@ -628,22 +631,30 @@ def verify_tv_cases(receipt, log, commit):
                 and receipt.get('finished_source') == {
                     'sha': commit, 'dirty': False, 'tree_sha256': receipt['source_tree_sha256']},
                 'Native case end-source proof unavailable')
-    outcomes, timeouts = case_outcomes(log, selected)
-    require(receipt['schema'] == 2 or not timeouts, 'Legacy native receipt cannot prove a named timeout')
+    outcomes, interruptions = case_outcomes(log, selected)
+    require(receipt['schema'] == 2 or not interruptions,
+            'Legacy native receipt cannot prove a named timeout or termination')
     summary = receipt.get('test_summary', {})
     require(all(type(summary.get(field)) is int and summary[field] == list(outcomes.values()).count(value)
                 for field, value in (('passedTests', 'passed'), ('failedTests', 'failed'), ('skippedTests', 'skipped'))),
             'Native named outcomes and summary disagree')
-    require(summary_matches_timeouts(summary, timeouts), 'Native timeout identity differs from result summary')
+    require(summary_matches_timeouts(summary, interruptions),
+            'Native interruption identity differs from result summary')
     if receipt['schema'] == 2 and receipt.get('case_results') != outcomes:
-        # The old pinned producer discarded the entire inventory on a named
-        # timeout. Recover only from its exact diagnostic and an independently
-        # reconciled log and XCTest summary. Other inventories must agree.
+        # Earlier producers discarded the entire inventory on these specific
+        # interruptions. Recover only from a pinned producer whose parser
+        # lacked that event, with independent transcript and summary agreement.
         require(receipt.get('case_results') == {} and receipt['status'] == 'failed'
                 and receipt.get('error') == 'Native named outcomes and result summary disagree'
-                and bool(timeouts), 'Native case inventory differs from original log')
+                and bool(interruptions), 'Native case inventory differs from original log')
         data = subprocess.check_output(['git', 'show', commit + ':scripts/apple-tv-navigation-test'], timeout=10)
-        require(hashlib.sha256(data).hexdigest() == CASE_PRE_TIMEOUT_RUNNER_SHA256,
+        runner = hashlib.sha256(data).hexdigest()
+        termination = None in interruptions.values()
+        compatible = runner == CASE_PRE_TIMEOUT_RUNNER_SHA256 and not termination
+        if runner == CASE_RUNNER_SHA256 and termination:
+            parser = subprocess.check_output(['git', 'show', commit + ':' + CASE_TRANSCRIPT], timeout=10)
+            compatible = hashlib.sha256(parser).hexdigest() == CASE_TIMEOUT_TRANSCRIPT_SHA256
+        require(compatible,
                 'Unsupported producer with a missing native case inventory')
     if receipt['status'] == 'passed':
         require(set(outcomes) == set(selected) and set(outcomes.values()) == {'passed'},

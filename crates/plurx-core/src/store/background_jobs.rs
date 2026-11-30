@@ -3605,6 +3605,26 @@ pub trait BackgroundJobStore: Send + Sync {
         file_id: i64,
         now_ms: i64,
     ) -> Result<Option<super::dv_title_jobs::TitleDemand>, StoreError>;
+    /// Record a viewer's Prepare request on the title's demand row; see
+    /// `dv_title_jobs::request_prepare`. Not a waiter: nothing settles or
+    /// cancels the title when the request lapses.
+    async fn request_dv_title_prepare(
+        &self,
+        request: super::dv_title_jobs::PrepareTitleRequest,
+    ) -> Result<super::dv_title_jobs::PrepareTitleOutcome, StoreError>;
+    /// Unexpired Prepare requests after the (expiry, revision) cursor.
+    async fn dv_title_prepared_files(
+        &self,
+        after: (i64, i64),
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<super::dv_title_jobs::PreparedTitle>, StoreError>;
+    /// The expiry of the unexpired Prepare request on `file_id`, if any.
+    async fn dv_title_prepare_until(
+        &self,
+        file_id: i64,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError>;
     async fn bind_dv_title_demand(
         &self,
         revision: i64,
@@ -4090,6 +4110,17 @@ pub trait BackgroundJobStore: Send + Sync {
 
     async fn job_attempts(&self, job_id: &str) -> Result<Vec<JobAttemptObservation>, StoreError>;
     async fn list_jobs(&self, query: JobQuery) -> Result<JobPage, StoreError>;
+    /// The newest queued, running or cancelling job of `kind` for this exact
+    /// source generation (`file_id`, size, mtime), read through the
+    /// file-scoped index; `None` when none is in flight. A job for an earlier
+    /// generation of the file is not this file's current work.
+    async fn active_file_job(
+        &self,
+        kind: JobKind,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
     async fn job_candidates(&self, query: CandidateQuery) -> Result<CandidatePage, StoreError>;
     async fn renew_jobs(&self, request: RenewJobs) -> Result<Vec<RenewOutcome>, StoreError>;
     /// Node-local continuation artifacts still referenced by live jobs or
@@ -5033,6 +5064,27 @@ LIMIT 1
         )
         .await?
         .pop())
+    }
+    async fn request_dv_title_prepare(
+        &self,
+        request: super::dv_title_jobs::PrepareTitleRequest,
+    ) -> Result<super::dv_title_jobs::PrepareTitleOutcome, StoreError> {
+        super::dv_title_jobs::request_prepare(self, request).await
+    }
+    async fn dv_title_prepared_files(
+        &self,
+        after: (i64, i64),
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<super::dv_title_jobs::PreparedTitle>, StoreError> {
+        super::dv_title_jobs::prepared(self, after, now_ms, limit).await
+    }
+    async fn dv_title_prepare_until(
+        &self,
+        file_id: i64,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        super::dv_title_jobs::prepare_until(self, file_id, now_ms).await
     }
     async fn bind_dv_title_demand(
         &self,
@@ -6912,6 +6964,33 @@ LIMIT 1
             jobs,
             next_after_id,
         })
+    }
+
+    async fn active_file_job(
+        &self,
+        kind: JobKind,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        let rows = self
+            .queue_sql(
+                format!(
+                    "SELECT {JOB_JSON} AS result_json FROM background_jobs
+              WHERE kind = json_extract($1, '$.kind')
+                AND json_extract(payload_json, '$.file_id') = json_extract($1, '$.file_id')
+                AND json_extract(payload_json, '$.source_size') = json_extract($1, '$.source_size')
+                AND json_extract(payload_json, '$.source_mtime') = json_extract($1, '$.source_mtime')
+                AND state IN ('queued', 'running', 'cancelling')
+              ORDER BY updated_at_ms DESC LIMIT 1"
+                ),
+                encode(&serde_json::json!({"kind": kind, "file_id": file_id,
+                    "source_size": source_size, "source_mtime": source_mtime}))?,
+                false,
+                false,
+            )
+            .await?;
+        rows.first().map(|row| decode(row)).transpose()
     }
 }
 

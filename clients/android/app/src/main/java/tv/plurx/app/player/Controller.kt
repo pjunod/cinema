@@ -714,6 +714,25 @@ class Controller internal constructor(
         directPlaybackEnhancement(plan.mode, plan.deliveredDynamicRange, plan.enhancement),
     )
     private var processingSkip: tv.plurx.app.data.ProcessingSkip? by mutableStateOf(null)
+
+    /**
+     * The pending upgrade's stage from the last control response. It is only
+     * ever shown for the generation [effectiveProcessingGeneration] currently
+     * holds, so every place that clears that generation (a seek, a new
+     * session, a stop) also hides it; [clearEnhancementStatus] drops it too.
+     */
+    private var reportedEnhancementStatus: tv.plurx.app.data.EnhancementStatus? by mutableStateOf(null)
+
+    /**
+     * What the player's one enhancement chip shows: a pending stage for the
+     * current generation while no processing report is current. The chip is
+     * gone once the upgrade is active (a current [effectiveProcessing]) or
+     * declined.
+     */
+    val enhancementStatus: tv.plurx.app.data.EnhancementStatus?
+        get() = reportedEnhancementStatus?.takeIf {
+            it.generation == effectiveProcessingGeneration && effectiveProcessing == null && it.chipWord != null
+        }
     var enhancement: tv.plurx.app.data.PlaybackEnhancement?
         get() = baseEnhancement?.explainingSkip(processingSkip, effectiveProcessingGeneration)
         private set(value) { baseEnhancement = value; processingSkip = null }
@@ -3560,6 +3579,7 @@ class Controller internal constructor(
         val claim = playbackControlBootstrapFence.claim(hls.session_id)
         effectiveProcessing = null
         effectiveProcessingGeneration = null
+        reportedEnhancementStatus = null
         // Session-level, so it is taken even from a session the server does
         // not consider controllable; a processed delivery's badges stay hidden
         // there anyway because no effective-processing report can arrive.
@@ -3588,10 +3608,11 @@ class Controller internal constructor(
                 observe = ::playbackControlObservation,
                 linkReceipt = { if (playbackControlBootstrapFence.isCurrent(claim, sessionId)) currentLinkReceipt() else null },
                 onSubtitleReady = ::retryNativeSubtitleAfterReadiness,
-                onProcessingGeneration = { generation, report, skip ->
+                onProcessingGeneration = { generation, report, skip, status ->
                     effectiveProcessing = report?.takeIf { it.matches(generation, deliveredRange) }
                     effectiveProcessingGeneration = generation
                     processingSkip = skip?.takeIf { it.matches(generation) }
+                    reportedEnhancementStatus = status?.takeIf { effectiveProcessing == null && it.generation == generation }
                 },
                 onSubtitleUnavailable = {
                     if (selectedSubtitle != null) raiseDegradedNotice(SUBTITLE_UNAVAILABLE_NOTICE)

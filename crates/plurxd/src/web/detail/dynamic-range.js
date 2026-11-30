@@ -127,9 +127,10 @@ function effectiveProcessingDetail(report){
 }
 function clearEffectiveProcessing(p){
   if(!p) return;
-  const changed=!!p.effectiveProcessing||!!p.processingSkip;
+  const changed=!!p.effectiveProcessing||!!p.processingSkip||!!p.enhancementStatus;
   p.effectiveProcessing=null;
   p.processingSkip=null;
+  p.enhancementStatus=null;
   if(changed&&typeof PLAYER!=='undefined'&&p===PLAYER&&typeof renderPlayerInfo==='function') renderPlayerInfo();
 }
 // The Dolby Vision enhancement the server says this session's picture carries
@@ -160,6 +161,43 @@ function processingSkipFromWire(raw,generation){
   return raw&&raw.generation===generation&&typeof generation==='string'&&generation.length>0
     &&typeof raw.reason==='string'&&raw.reason.trim().length>0&&[...raw.reason].length<=512
     &&!/[\u0000-\u001f\u007f-\u009f]/.test(raw.reason)?raw:null;
+}
+// The pending upgrade's stage (control `enhancement_status`, docs/API.md §10):
+// what the player's one chip and its stage timeline show. Current generation
+// only; anything this client cannot render is dropped, never guessed.
+const ENHANCEMENT_STAGES=["first_frame","qualifying","preparing","declined"];
+function enhancementStatusFromWire(raw,generation){
+  if(!raw||typeof generation!=="string"||!generation||raw.generation!==generation) return null;
+  if(!ENHANCEMENT_STAGES.includes(raw.stage)) return null;
+  if(raw.reason!=null&&(typeof raw.reason!=="string"||!raw.reason.trim()||[...raw.reason].length>512)) return null;
+  const blocking=raw.blocking&&["job","slot_trial","awaiting_first_frame"].includes(raw.blocking.type)?raw.blocking:null;
+  return {stage:raw.stage,reason:raw.reason||null,reason_code:raw.reason_code||null,blocking};
+}
+const ENHANCEMENT_STAGE_WORDS={first_frame:"starting",qualifying:"qualifying",preparing:"preparing"};
+// One step per stage of the timeline, in the order the server moves through
+// them; the active step follows from `effective_processing`.
+function enhancementStagesHtml(status){
+  const order=["first_frame","qualifying","preparing","active"];
+  const at=order.indexOf(status.stage);
+  const job=status.blocking?.type==="job"?status.blocking:null;
+  const steps=[
+    ["first_frame","First frame",at>0?"Started on the ordinary picture":"Waiting for the first frame",""],
+    ["qualifying","Qualifying",job?"Waiting for the title scan":"Checks the title’s measurement",
+      job?.job_id?`<a class="r" href="#/enhancement-work/${encodeURIComponent(job.job_id)}">View job</a>`:""],
+    ["preparing","Preparing",status.blocking?.type==="slot_trial"?"A short trial in a processing slot, not a job":"A short trial in a processing slot",""],
+    ["active","Active","Switches at a segment boundary",""]];
+  return `<ol class="stages">${steps.map(([id,label,detail,link],i)=>
+    `<li class="stg ${i<at?"done":i===at?"current":"todo"}"><span class="m" aria-hidden="true"></span><span>${esc(label)}<span class="d">${esc(detail)}</span></span>${link}</li>`).join("")}</ol>`;
+}
+// The player's one enhancement chip: only while an upgrade is pending, gone
+// once it is active or declined (the Info panel keeps the reasons).
+let ENHANCEMENT_STAGES_OPEN=false;
+function playerEnhancementChip(p){
+  const status=p&&p.enhancementStatus;
+  const word=status&&ENHANCEMENT_STAGE_WORDS[status.stage];
+  if(!word) return "";
+  return `<details class="enh-stages"${ENHANCEMENT_STAGES_OPEN?" open":""} ontoggle="ENHANCEMENT_STAGES_OPEN=this.open"><summary class="vbadge enh pending" aria-label="Enhancement ${esc(word)}; show its stages"><span class="enh-ring" aria-hidden="true"></span>Enhancement · ${esc(word)}</summary><div class="enh-pop">${
+    enhancementStagesHtml(status)}${status.reason?`<p class="enh-reason">${esc(status.reason)}</p>`:""}</div></details>`;
 }
 function enhancementWithProcessingSkip(enhancement,raw,generation){
   const skip=processingSkipFromWire(raw,generation);
@@ -363,6 +401,8 @@ function playerFactBadges(){
   // qualify; the reasons for the inactive ones live in the details panel.
   const enhancement=enhancementPills(playerEnhancement(PLAYER));
   if(enhancement) b.push(enhancement);
+  const pending=playerEnhancementChip(PLAYER);
+  if(pending) b.push(pending);
   if(playerToneMapping(PLAYER)) b.push('<span class="vbadge tonemap" title="Cinema is tone mapping this playback" aria-label="Cinema is tone mapping this playback">Tone mapping</span>');
   const au=playbackAudioChip(PLAYER.audio&&PLAYER.audio[PLAYER.curAudio]);
   if(au) b.push(`<span class="vbadge audio" title="${esc(au.full)}">${mediaIcon('audio')}${esc(au.text)}</span>`);

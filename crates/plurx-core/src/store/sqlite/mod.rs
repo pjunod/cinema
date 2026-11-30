@@ -1406,6 +1406,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::OFFLINE_STORED_SUBTITLE_COLUMN,
     // v150: repair installations that activated AI authority before folding old settings.
     "-- The checked legacy settings bridge is installed by apply_migration_step.",
+    // v151: a viewer's Prepare request on the title's demand row.
+    super::dv_title_jobs::MIGRATION_V4,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

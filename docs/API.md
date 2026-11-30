@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-29, plurx has 450 routes declared by the ordinary listener's
+As of 2026-11-30, plurx has 453 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 450 routes across the registered routers.
+plurx has 453 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -1063,7 +1063,7 @@ node does not hold, `409` while a session is reading the published artifact.
 | GET | `/api/v1/libraries/{id}/items` | bearer | Paged, sorted, optionally genre-filtered grid |
 | POST | `/api/v1/scan` | scoped key: `scan:trigger` | "Index exactly this path", for another application; also the `probe_paths` connection test |
 | GET | `/api/v1/scan/requests/{id}` | scoped key: `status:read`, or the creating `scan:trigger` key | Polls one targeted-scan request |
-| GET | `/api/v1/items/{id}` | bearer | Item detail: item, ancestors, children, files, editions, reading. Each video file carries its Dolby Vision record (`dv_profile`, `dv_level`, `dv_bl_compat_id`, `dv_el_present`, and `dv_el_kind` `fel`/`mel` once the complete-title scan found it), `dv_facts` (those facts as the one line every client shows as sent, e.g. "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base") and `plays_on[{id, device, client, label, method, el_dropped, full_quality}]`: how it plays on each of the caller's signed-in devices with no track chosen, from the same verdict function `POST /files/{id}/decision` uses (transport-narrowed conversion, learned limits still in force, decoder geometry, the language policy's audio track) |
+| GET | `/api/v1/items/{id}` | bearer | Item detail: item, ancestors, children, files, editions, reading. Each video file carries its Dolby Vision record (`dv_profile`, `dv_level`, `dv_bl_compat_id`, `dv_el_present`, and `dv_el_kind` `fel`/`mel` once the complete-title scan found it), `dv_facts` (those facts as the one line every client shows as sent, e.g. "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base"). How a version plays on the caller's own device is `POST /files/{id}/picture`; the item route no longer lists every signed-in device |
 | PATCH | `/api/v1/items/{id}` | admin | Hand-edits metadata — **home libraries only** |
 | POST | `/api/v1/items/{id}/reanalyze` | admin | Re-runs ffprobe over every file on the item |
 | POST | `/api/v1/items/{id}/m7/reevaluate` | admin | Clears eligible settled M7 outcomes for the idle sweep. Returns 409 without M7 configuration. |
@@ -2012,6 +2012,7 @@ existing cache and source budgets. The hint creates no viewer session.
 |---|---|---|---|
 | POST | `/files/{id}/hls/sessions` | bearer | Creates a session; body ≤ 64 KiB |
 | POST | `/files/{id}/hls/startup-decision` | full bearer | Previews local playback using stored evidence; body ≤ 64 KiB |
+| POST | `/files/{id}/picture` | full bearer | The item window's Picture row for the device whose capabilities are in the body (the decision body; ≤ 64 KiB), planned from stored evidence like `startup-decision`, so opening an item never launches a probe: `{file_id, picture}`, `picture` null for a file without video. `picture` is `now` (what plays: "Dolby Vision 8.1", "HDR10", "SDR, tone-mapped"), `next` (what an enhancement would add, or the setting that keeps it off), `state` (`enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`), `action` (`prepare` when the complete-title scan the enhancement needs is not queued), `setting` (the key, for `off_in_settings`) and `stages[{id (title_scan · qualify_fel · ready), label, state (done · current · todo), detail, job_id}]`. Reads only and starts nothing; the decision route itself carries no Picture row |
 | POST | `/files/{id}/hls/prepare-startup` | full bearer | Accepts fresh VOD create inputs for bounded copy preparation; body ≤ 64 KiB |
 | POST | `/files/{id}/hls/continuous-candidates` | bearer | Read-only continuous-quality pair negotiation; body ≤ 64 KiB (§9.6) |
 | POST | `/files/{id}/hls/continuous-sessions` | bearer | Creates a continuous-quality family session; body ≤ 64 KiB (§9.6) |
@@ -2517,6 +2518,18 @@ relays it through a private header bounded to 4096 bytes; ingress validates
 the generation before projection. Clients clear an omitted or stale report,
 retain the original enhancement facts and active badges, and explain only
 inactive enhancements for their current generation.
+
+While an optional upgrade is pending the response may also include
+`enhancement_status: {generation, stage, reason_code?, reason?, blocking?}`,
+the player's stage timeline (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md).
+`stage` is `first_frame` (waiting for the first frame), `qualifying` (waiting
+for the title's quality measurement), `preparing` (the processed trial) or
+`declined`; staged is the `prepare` action and active is
+`effective_processing`, so neither repeats here. `blocking` is
+`{type: "job", kind, file_id, job_id?}` (the title scan, named for View job),
+`{type: "slot_trial"}` or `{type: "awaiting_first_frame"}`. It rides its own
+private header, so an older ingress drops it and the response is what it was.
+`processing_skip` is unchanged and still carries the reason text.
 
 The request reports what the client is doing — `demand` (`active` · `hold` ·
 `end`), `position_ms`, `buffered_from_ms` (absent means *no contiguity
@@ -3240,11 +3253,13 @@ page is capped at 256.
 
 ## 16. The analysis queue
 
-The preparation status read requires an authenticated viewer; every other route here is admin.
+The preparation status read and the enhancement Prepare request require an authenticated viewer; every other route here is admin.
 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/v1/files/{id}/preparation` | Read-only per-file preparation facts; authenticated viewers, no work enqueued |
+| POST | `/api/v1/files/{id}/enhancements/prepare` | Asks for the file's Dolby Vision title scan ahead of play (the item window's Prepare); authenticated viewers. 202 `requested` with `expires_at_ms` (12 h), 200 `joined`, `running` (with `job`) or `ready`; 409 `enhancement_not_applicable`, `title_analysis_settled`, `source_changed` or `item_offloaded`; 503 `prepare_queue_full` with a retry |
+| GET | `/api/v1/enhancement-work/{job_id}` | The job view behind View job; authenticated viewers. Dolby Vision title-scan and F+ refit jobs only, on a file the caller can open (404 otherwise): `{job_id, title, state, item{id, title}, file_id, stages[{id (requested · queued · running · recorded · failed · cancelled), label, state (done · current · todo), detail?, at_ms?}], unlocks, fallback, admin}`. `admin` is `{node_id, last_error_code, cancellable}` for an admin and `null` otherwise; cancelling uses the admin job routes |
 | POST | `/api/v1/files/{id}/analysis` | Durably requests analysis for one or both components. 202 |
 | GET | `/api/v1/analysis/summary` | Counters plus a queue-health verdict |
 | GET | `/api/v1/analysis/coverage` | This node's index coverage measurement: the one running (progress) and the last result |

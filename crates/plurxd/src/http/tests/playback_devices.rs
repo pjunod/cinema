@@ -1,8 +1,9 @@
 //! Playback devices (Curator ADR 0031 §5, §7): a signed-in device's
 //! capabilities are kept from its successful decision request, as a record
 //! of its login token that goes with the token; listed for the account and
-//! for a `playback:read` key; and turned into a per-version "plays on" line
-//! on the title page by the same verdict Play reaches.
+//! for a `playback:read` key. The title page no longer lists how a version
+//! plays on every device: the asking device's own answer is the decision's
+//! Picture row.
 use super::*;
 
 async fn login_as(app: &Router, username: &str, password: &str, device: &str) -> String {
@@ -88,7 +89,8 @@ async fn a_devices_reported_capabilities_are_listed_for_its_account() {
     assert_eq!(d["hdr"]["hlg"], true);
     assert_eq!(d["hdr"]["hdr10plus"], Value::Null);
 
-    // The title page says how each version plays on this device.
+    // The title page names no device: how this version plays here is the
+    // decision's Picture row, never a list of every signed-in device.
     let item_id = state
         .store
         .get_file(seed.file)
@@ -102,13 +104,7 @@ async fn a_devices_reported_capabilities_are_listed_for_its_account() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{item}");
-    let plays_on = &item["files"][0]["plays_on"];
-    assert_eq!(plays_on[0]["device"], "Living room", "{item}");
-    assert!(
-        plays_on[0]["label"].as_str().is_some_and(|l| !l.is_empty()),
-        "{item}"
-    );
-    assert!(plays_on[0]["method"].is_string(), "{item}");
+    assert!(item["files"][0].get("plays_on").is_none(), "{item}");
 }
 
 #[tokio::test]
@@ -285,7 +281,7 @@ async fn a_capability_document_the_decision_refused_is_not_recorded() {
 /// Profile 7 version on a device whose decoder stops at 1080p transcodes on
 /// Play, and the title page says so.
 #[tokio::test]
-async fn plays_on_reaches_the_verdict_play_does_for_a_4k_profile_7_on_a_1080p_device() {
+async fn the_picture_row_reads_the_verdict_play_reaches_for_a_4k_profile_7_on_a_1080p_device() {
     use plurx_core::domain::{AudioStream, DolbyVisionFacts, ItemKind, NewItem, ProbeResult};
 
     let (app, state, _fixture) = test_app_with_fixture_store();
@@ -361,7 +357,7 @@ async fn plays_on_reaches_the_verdict_play_does_for_a_4k_profile_7_on_a_1080p_de
         "audio": ["aac"], "containers": ["mp4", "mkv"], "transports": ["hls"],
         "display": {"hdr": true, "dolby_vision": true}}});
     let tv = login(&app, "1080p TV").await;
-    let play = decide(&app, &tv, file, hd_tv).await;
+    let play = decide(&app, &tv, file, hd_tv.clone()).await;
     assert_eq!(play["method"], "transcode", "{play}");
 
     let (status, item) = call(&app, get(&format!("/api/v1/items/{movie}"), Some(&tv))).await;
@@ -373,11 +369,22 @@ async fn plays_on_reaches_the_verdict_play_does_for_a_4k_profile_7_on_a_1080p_de
         "Profile 7 · enhancement layer, type not yet scanned · level 6 · HDR10 base",
         "{item}"
     );
-    let line = &item["files"][0]["plays_on"][0];
-    assert_eq!(line["device"], "1080p TV", "{item}");
-    assert_eq!(line["method"], play["method"], "{item}");
-    assert_eq!(
-        line["full_quality"], false,
-        "a re-encode is a fallback: {item}"
-    );
+    assert!(item["files"][0].get("plays_on").is_none(), "{item}");
+    // The asking device's Picture row names what that verdict delivers.
+    let now = match play["delivered_dynamic_range"].as_str() {
+        Some("hdr10") => "HDR10",
+        Some("sdr") => "SDR, tone-mapped",
+        other => panic!("a 1080p re-encode delivers HDR10 or SDR, not {other:?}: {play}"),
+    };
+    // Play's own decision carries no Picture row; the item window asks
+    // `/picture` with the same capabilities.
+    assert!(play.get("picture").is_none(), "{play}");
+    let (status, row) = call(
+        &app,
+        post(&format!("/api/v1/files/{file}/picture"), Some(&tv), hd_tv),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["picture"]["now"], now, "{row}");
+    assert_ne!(row["picture"]["state"], "enhanced", "{row}");
 }

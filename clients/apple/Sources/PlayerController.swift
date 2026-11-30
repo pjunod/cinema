@@ -585,6 +585,11 @@ final class PlayerController: ObservableObject {
     private var processingSkip: ProcessingSkip? {
         didSet { projectPlaybackEnhancement() }
     }
+    /// The pending upgrade's stage for the current control generation, which
+    /// the player's one enhancement chip shows. It is a readout like
+    /// `processingSkip`: nothing here decides, starts or waits on anything.
+    /// A new session answer drops it with the previous session's skip report.
+    @Published private(set) var enhancementStatus: EnhancementStatus?
     private func projectPlaybackEnhancement() {
         let projected = basePlaybackEnhancement?.explainingSkip(
             processingSkip, generation: effectiveProcessingGeneration)
@@ -593,6 +598,7 @@ final class PlayerController: ObservableObject {
     /// A new session answer replaces the old one and its skip report.
     private func adoptPlaybackEnhancement(_ enhancement: PlaybackEnhancement?) {
         processingSkip = nil
+        if enhancementStatus != nil { enhancementStatus = nil }
         basePlaybackEnhancement = enhancement
         // The HDR10+ row is the session's too; a start response sets it after.
         hdr10PlusRows = nil
@@ -9686,13 +9692,15 @@ extension PlayerController {
                 guard let self, self.selectedSubtitle != nil else { return }
                 self.showPlaybackNotice("That subtitle could not be prepared. Playback was kept unchanged.")
             },
-            onProcessingGeneration: { [weak self] generation, report, skip in
+            onProcessingGeneration: { [weak self] generation, report, skip, status in
                 guard let self else { return }
                 self.effectiveProcessing = report.flatMap {
                     $0.matches(generation: generation, delivered: self.deliveredRange) ? $0 : nil
                 }
                 self.effectiveProcessingGeneration = generation
                 self.processingSkip = skip.flatMap { $0.matches(generation: generation) ? $0 : nil }
+                let current = status.flatMap { $0.matches(generation: generation) ? $0 : nil }
+                if self.enhancementStatus != current { self.enhancementStatus = current }
             },
             // Deliberately ungated at this call site. Everything that could
             // refuse a staging — one already live, one already settled, a
