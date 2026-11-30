@@ -422,6 +422,7 @@ impl SoftwarePump {
             inner: stdout,
             control: &self.stop,
             blocked_since: None,
+            first_output_seen: false,
         };
         let mut muxer = super::initial_unit::read_initial_unit(
             &mut stdout,
@@ -429,6 +430,11 @@ impl SoftwarePump {
             self.plan.memory.read_chunk_bytes,
         )
         .await?;
+        tracing::debug!(
+            target: "plurx_core::adaptive_resources::finite_startup",
+            phase = "init_read",
+            "original finite producer startup"
+        );
         if muxer
             .resident_memory_bytes()
             .ok()
@@ -484,6 +490,11 @@ impl SoftwarePump {
         )
         .await?;
         publish(&self.output, FiniteFile::Init, &mut served.bytes, None).await?;
+        tracing::debug!(
+            target: "plurx_core::adaptive_resources::finite_startup",
+            phase = "init_published",
+            "original finite producer startup"
+        );
         drop(served);
         self.events
             .send(initialized_event(&identity)?)
@@ -515,6 +526,7 @@ impl SoftwarePump {
             events: &self.events,
             stop: &self.stop,
             complete,
+            first_entry: self.plan.start_entry,
             #[cfg(target_os = "linux")]
             telemetry: std::sync::Mutex::new(telemetry),
         };
@@ -546,6 +558,7 @@ struct FiniteSink<'a> {
     events: &'a EventSender,
     stop: &'a FiniteControl,
     complete: &'a AtomicBool,
+    first_entry: u32,
     #[cfg(target_os = "linux")]
     telemetry: std::sync::Mutex<FiniteTelemetry>,
 }
@@ -562,6 +575,14 @@ impl Sink for FiniteSink<'_> {
             Some(self.stop),
         )
         .await?;
+        if entry == self.first_entry {
+            tracing::debug!(
+                target: "plurx_core::adaptive_resources::finite_startup",
+                phase = "first_segment_published",
+                publication_ms = entered_publish.elapsed().as_millis(),
+                "original finite producer startup"
+            );
+        }
         #[cfg(target_os = "linux")]
         self.telemetry
             .lock()
@@ -635,6 +656,7 @@ struct ProducerWaitTimed<'a, R> {
     inner: R,
     control: &'a FiniteControl,
     blocked_since: Option<Instant>,
+    first_output_seen: bool,
 }
 impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ProducerWaitTimed<'_, R> {
     fn poll_read(
@@ -643,11 +665,31 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ProducerWaitTimed
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
         let this = &mut *self;
+        let before = buf.filled().len();
         let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
         if poll.is_pending() {
+            if this.blocked_since.is_none() && !this.first_output_seen {
+                tracing::debug!(
+                    target: "plurx_core::adaptive_resources::finite_startup",
+                    phase = "first_pipe_wait",
+                    "original finite producer startup"
+                );
+            }
             this.blocked_since.get_or_insert_with(Instant::now);
-        } else if let Some(since) = this.blocked_since.take() {
-            this.control.producer_waited(since.elapsed());
+        } else {
+            let blocked = this.blocked_since.take().map(|since| since.elapsed());
+            if let Some(wait) = blocked {
+                this.control.producer_waited(wait);
+            }
+            if !this.first_output_seen && buf.filled().len() > before {
+                this.first_output_seen = true;
+                tracing::debug!(
+                    target: "plurx_core::adaptive_resources::finite_startup",
+                    phase = "first_pipe_bytes",
+                    wait_ms = blocked.unwrap_or_default().as_millis(),
+                    "original finite producer startup"
+                );
+            }
         }
         poll
     }
