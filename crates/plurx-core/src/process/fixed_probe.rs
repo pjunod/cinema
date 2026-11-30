@@ -4716,7 +4716,21 @@ impl ProbeExitAnchor {
                 "FFprobe pidfd exceeded the descriptor range",
             )
         })?;
-        let owner = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) });
+        Self::bind_original_pidfd(
+            unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) },
+            launch_mode,
+            bound_root_close_operation_id,
+            command_slot,
+        )
+    }
+
+    fn bind_original_pidfd(
+        original: std::os::fd::OwnedFd,
+        _launch_mode: ProbeLaunchMode,
+        bound_root_close_operation_id: uuid::Uuid,
+        command_slot: Option<&Arc<std::sync::Mutex<ProbeOriginalOwners>>>,
+    ) -> std::io::Result<Self> {
+        let owner = Arc::new(original);
         let pidfd = match tokio::io::unix::AsyncFd::new(ProbeSharedPidfd(Arc::clone(&owner))) {
             Ok(pidfd) => pidfd,
             Err(error) => {
@@ -4735,7 +4749,7 @@ impl ProbeExitAnchor {
             owner,
             bound_root_close_operation_id,
             #[cfg(any(test, feature = "fixtures"))]
-            inject_read_failure: launch_mode.inject_pidfd_read_failure(),
+            inject_read_failure: _launch_mode.inject_pidfd_read_failure(),
         })
     }
 

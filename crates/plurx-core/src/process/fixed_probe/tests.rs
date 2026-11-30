@@ -511,6 +511,8 @@ async fn native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf
     supervisor.parent_after_spawn();
     drop(probe);
     assert!(child.id().is_some(), "original native root identity");
+    let close_operation = uuid::Uuid::new_v4();
+    let exit = native_probe_exit_anchor(&child, close_operation);
     assert!(
         child.take_stderr().is_none(),
         "the version probe uses null stderr"
@@ -523,18 +525,10 @@ async fn native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf
         stdout.expect("original stdout"),
         MAX_VERSION_BYTES,
         deadline,
+        close_operation,
     )
     .await;
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait for original root") {
-            break status;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "original probe did not exit"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    };
+    let status = reap_native_probe_fixture(&mut child, exit, deadline, close_operation).await;
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     supervisor
         .finish()
@@ -630,6 +624,8 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
     };
     supervisor.parent_after_spawn();
     drop(probe);
+    let close_operation = uuid::Uuid::new_v4();
+    let exit = native_probe_exit_anchor(&child, close_operation);
     let (mut stdout, mut stderr) = (None, None);
     let mut uncertain = false;
     install_native_stdout(child.take_stdout(), &mut stdout, &mut uncertain)
@@ -640,24 +636,17 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
         read_native_probe_pipe(
             stdout.expect("bounded original document stdout"),
             ProbeProjection::SourceDocument.output_limit(),
-            deadline
+            deadline,
+            close_operation,
         ),
         read_native_probe_pipe(
             stderr.expect("bounded original document diagnostics"),
             MAX_PROBE_STDERR_BYTES,
             deadline,
+            close_operation,
         ),
     );
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait for original root") {
-            break status;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "original probe did not exit"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    };
+    let status = reap_native_probe_fixture(&mut child, exit, deadline, close_operation).await;
     assert!(
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         "{}",
@@ -716,8 +705,8 @@ async fn read_native_probe_pipe<R: OriginalProbePipe>(
     reader: R,
     output_limit: usize,
     deadline: std::time::Instant,
+    close_operation: uuid::Uuid,
 ) -> Vec<u8> {
-    let close_operation = uuid::Uuid::new_v4();
     let mut pipe = BoundProbePipe {
         reader,
         bound_root_close_operation_id: close_operation,
@@ -734,6 +723,44 @@ async fn read_native_probe_pipe<R: OriginalProbePipe>(
     assert_eq!(closed.bound_root_close_operation_id, close_operation);
     assert!(!truncated, "original probe exceeded its output bound");
     output
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn native_probe_exit_anchor(
+    child: &crate::process::contained_launch::OwnedContainedChild,
+    close_operation: uuid::Uuid,
+) -> ProbeExitAnchor {
+    ProbeExitAnchor::bind_original_pidfd(
+        child
+            .original_pidfd_copy()
+            .expect("retain original clone3 pidfd"),
+        ProbeLaunchMode::Production,
+        close_operation,
+        None,
+    )
+    .expect("register original pidfd")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn reap_native_probe_fixture(
+    child: &mut crate::process::contained_launch::OwnedContainedChild,
+    exit: ProbeExitAnchor,
+    deadline: std::time::Instant,
+    close_operation: uuid::Uuid,
+) -> i32 {
+    tokio::time::timeout_at(deadline.into(), exit.wait_until_exit())
+        .await
+        .expect("original native root exited within its deadline")
+        .expect("original pidfd is readable");
+    let status = child
+        .try_wait()
+        .expect("wait for original root")
+        .expect("original pidfd readiness agrees with reap");
+    let closed = exit
+        .checked_close()
+        .expect("close original readiness pidfd");
+    assert_eq!(closed.bound_root_close_operation_id, close_operation);
+    status
 }
 
 #[cfg(unix)]
