@@ -79,3 +79,6 @@ pub(crate) async fn for_finite_serving() -> Option<RealRuntime> {
         None
     }
 }
+
+#[cfg(target_os = "linux")]
+mod fd_probe;
