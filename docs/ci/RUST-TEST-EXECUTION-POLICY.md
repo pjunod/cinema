@@ -92,7 +92,8 @@ Re-verify at build time.
 | dispatch | `lint.yml` | `make fmt-check lint` (workspace Clippy), badge |
 | weekly cron | `rust-audit.yml` | advisories only |
 | commit (local) | `scripts/pre-commit` → `precommit-check` (`Makefile:88-90`) | `validation-lint fmt-check lint` + `js-check` — Clippy, no tests |
-| weekly on Forgejo `main`, manual retry | `coverage.yml` | configured coverage measures the source it checks out; a failed run retains the last successful badge/date, not a green current suite |
+| eligible full promotion with `measure_coverage` | `ci.yml` | collects profiles during qualification and retains the complete receipt |
+| push to `main`, manual retry | `coverage.yml` | verifies and publishes the matching qualification artifact with zero Rust tests |
 
 Re-verified at `8e242787c` on 2026-10-08: the ready Rust job has a 60-minute
 ceiling and `CARGO_BUILD_JOBS=1`. These are compile/Clippy bounds, not test

@@ -27,6 +27,9 @@ LLVM_COV = '0.9.1'
 FEATURES = ('plurx-core/cluster-read-cost-validation,'
             'plurx-core/cluster-validation,plurxd/cluster-integration-tests')
 EXCLUDED = 'plurx-cluster-check'
+BASE_CORPUS = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
+               'augmented-full-integrations']
+QUALIFICATION_CORPUS = [*BASE_CORPUS, 'vodencode-restart-check']
 HERE = Path(__file__).resolve().parent
 AUGMENTED = (
     ('plurx-core', 'plurx_core', 'lib', 2),
@@ -383,6 +386,7 @@ def validated_lines(report):
 class Campaign:
     def __init__(self, args):
         self.args = args
+        self.qualification = getattr(args, "qualification", False)
         self.root = Path.cwd().resolve()
         self.output = args.output.resolve()
         self.cache = Path('/opt/coverage-cache').resolve()
@@ -485,8 +489,15 @@ class Campaign:
             if not (self.llvm / name).is_file():
                 raise ValueError('pinned LLVM tool missing: ' + name)
         ffmpeg = self.capture('ffmpeg-version', ['ffmpeg', '-version']).splitlines()[0]
-        if not re.match(r'ffmpeg version n?6\.', ffmpeg):
-            raise ValueError('this corpus requires Ubuntu 24.04 FFmpeg major 6')
+        expected_ffmpeg = 8 if self.qualification else 6
+        if not re.match(rf'ffmpeg version n?{expected_ffmpeg}\.', ffmpeg):
+            raise ValueError(f'this corpus requires FFmpeg major {expected_ffmpeg}')
+        if self.qualification:
+            for name in ('ffmpeg', 'ffprobe'):
+                executable = Path(shutil.which(name, path=self.env['PATH']) or '/')
+                if executable.resolve() != Path('/usr/lib/jellyfin-ffmpeg') / name:
+                    raise ValueError(f'qualification requires the CI image Jellyfin {name}')
+                self.env['PLURX_' + name.upper()] = str(executable.resolve())
         self.tools = {'rustc': rustc, 'cargo': cargo, 'cargo_llvm_cov': version,
                       'ffmpeg': ffmpeg, 'llvm_cov_sha256': digest(self.llvm / 'llvm-cov'),
                       'llvm_profdata_sha256': digest(self.llvm / 'llvm-profdata'),
@@ -658,13 +669,17 @@ class Campaign:
         self.bootstrap()
         default_metadata, default_receipt = self.build(self.output)
         self.verify_normal_bins(default_receipt)
-        self.preflight(default_metadata, default_receipt)
+        if not self.qualification:
+            self.preflight(default_metadata, default_receipt)
         self.sharing(default_metadata, default_receipt)
         status = self.run('default-tests', ['cargo', 'test', '--offline', '--workspace', '--tests',
                           '--locked', '--exclude', EXCLUDED, '--no-fail-fast'], bound=21600, check=False)
         (self.output / 'test-exit-status.txt').write_text(str(status) + '\n')
         if status:
             raise RuntimeError('full default workspace suite failed')
+        if self.qualification:
+            self.run("qualification-vod-restart", ["make", "vodencode-restart-check", "CARGO=cargo"],
+                     bound=1800)
         expanded, core_scope = self.augmented()
         if self.args.native:
             self.native(default_metadata, default_receipt)
@@ -687,8 +702,8 @@ class Campaign:
             'measured_at_utc': datetime.now(timezone.utc).isoformat(),
             'source_epoch': self.args.source_epoch, 'toolchain': self.tools,
             'core_execution_scope': core_scope,
-            'corpus': ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
-                       'augmented-full-integrations'] + (['native-software-12'] if self.args.native else []),
+            'corpus': QUALIFICATION_CORPUS if self.qualification else
+                      BASE_CORPUS + (['native-software-12'] if self.args.native else []),
             'native_tests': [name for _, name, _ in NATIVE] if self.args.native else [],
             'line_coverage': lines, 'report_sha256': digest(self.output / 'cov.json'),
             'object_manifests': ['objects-default/objects.json', 'expanded/objects/objects.json'],
@@ -706,7 +721,9 @@ def main(argv=None):
     parser.add_argument('--source-commit', required=True)
     parser.add_argument('--source-epoch', type=int, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--native', action='store_true')
+    corpus = parser.add_mutually_exclusive_group()
+    corpus.add_argument('--native', action='store_true')
+    corpus.add_argument('--qualification', action='store_true')
     args = parser.parse_args(argv)
     if not re.fullmatch('[0-9a-f]{64}', args.source_sha256) or not re.fullmatch('[0-9a-f]{40}', args.source_commit):
         parser.error('source SHA256 and commit must be full lowercase hexadecimal identities')

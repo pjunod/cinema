@@ -52,17 +52,13 @@
 > surfaces. A passing subset does not close the whole-app or physical-device
 > acceptance matrix, and no periodic schedule is introduced.
 
-> **Coverage amendment, 2026-10-29, updated 2026-11-29:** [coverage.yml](../.github/workflows/coverage.yml)
-> refreshes the dated unit coverage badge weekly on Forgejo `main` and supports
-> manual retries. Coverage uses the `ci-nonvoter-heavy-amd64` host pool.
-> [The coverage command](../scripts/unit-coverage) launches a standard Docker
-> child with three CPUs, 16 GiB resident/18 GiB combined memory, one Cargo job
-> and two test threads. Its fixed corpus covers default workspace tests,
-> isolated sharing and replicated contracts; it preserves the existing source
-> exclusions and records exact source/artifact identities. Only successful
-> execution creates badge publication inputs. A failed or cancelled refresh
-> retains the previous successful badge and its UTC measurement date. See
-> [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for corpus and evidence limits.
+> **Coverage amendment, 2026-11-30:** An authenticated full promotion can
+> enroll Rust coverage with the `measure_coverage` input in
+> [ci.yml](../.github/workflows/ci.yml). The coverage job supplies that run's
+> workspace unit and VOD restart results. Other jobs use their existing
+> build flags. After landing, [coverage.yml](../.github/workflows/coverage.yml)
+> publishes a matching complete artifact to the existing Forgejo badge branch.
+> See [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for the test scope.
 
 
 **Status:** accepted and implemented · **Decider:** Paul · **Written:**

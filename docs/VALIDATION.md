@@ -233,16 +233,21 @@ release-build, and container checks run as parallel jobs only when the diff can
 affect their contracts. Ready pull requests run the unit suite in the fast Rust
 lane. After the current-head and base gate passes, it publishes the PR gate
 badge; the PR lint badge updates when that PR also ran the Rust lane. Coverage
-runs independently through [coverage.yml](../.github/workflows/coverage.yml)
-on Forgejo each Saturday at 07:17 UTC, with manual dispatch on `main` for
-retries. The heavy nonvoter runner launches a bounded Ubuntu 24.04 container
-with FFmpeg 6. Each run checks out current `main` when it starts and measures
-Rust workspace line coverage excluding `plurx-cluster-check`. A successful
-run publishes the percentage and UTC measurement date to Forgejo's `badges`
-branch. Both READMEs load the same SVG from the public GitHub mirror after
-that branch syncs. A failed run leaves the last successful percentage and date
-in place.
-This diagnostic is separate from the current PR verdict and full CI sweep.
+comes from an explicitly enrolled full Forgejo promotion. Set
+`measure_coverage=true` when dispatching [ci.yml](../.github/workflows/ci.yml)
+on the promotion head with its PR, head and base fields. The bounded coverage
+job replaces the usual workspace unit invocation and VOD restart tests in
+that run. It also covers the fixed ignored sharing and augmented replicated
+suites. Formatting, Clippy, doctests and ordinary requested PR tests keep their
+normal build flags.
+
+The coverage job retains its line report and receipt as Forgejo artifacts.
+After merge, [coverage.yml](../.github/workflows/coverage.yml) checks the
+qualification run, the artifact's originating job and the landed Git tree.
+Only a complete matching report updates Forgejo's dated badge. Both READMEs
+use the mirrored GitHub SVG. A merge without matching evidence keeps the
+previous measurement date. Manually dispatch `coverage.yml` on current
+`main` to retry publication without running Rust tests.
 [CI_TEST_OVERHAUL_PLAN.md](ci/CI_TEST_OVERHAUL_PLAN.md)
 records the measured failure history and the remaining suite-splitting,
 invalidation, rebase-evidence, and telemetry milestones.

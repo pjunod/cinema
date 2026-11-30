@@ -193,8 +193,12 @@ cannot qualify the corrected source or update the badge.
 
 ## Reproducing the measurement
 
-The weekly workflow and manual retries use `scripts/unit-coverage` on the
-`ci-nonvoter-heavy-amd64` host pool. It archives committed source without Git
+An enrolled full promotion uses `scripts/unit-coverage --qualification` on
+the heavy nonvoter host pool with the same CI image and Jellyfin FFmpeg 8 as
+the uninstrumented qualification. It replaces the default workspace unit
+and VOD restart executions in that run. The standalone command retains its
+Ubuntu 24.04 and FFmpeg 6 recipe for diagnostics. Both archive committed
+source without Git
 metadata, creates one bounded standard Docker child, and uses an isolated CGNAT
 bridge for sharing fixtures. No additional container capabilities or host
 network namespace are required. The command preserves source archives, full
