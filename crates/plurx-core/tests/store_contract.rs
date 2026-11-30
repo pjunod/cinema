@@ -748,6 +748,10 @@ const SHARED_CACHE_METHODS: &[&str] = &[
     "finalize_retired_shared_cache_generation",
 ];
 const BACKGROUND_JOB_METHODS: &[&str] = &[
+    // The split soundtrack publication test checks source and job fencing
+    // and resolves the result only on the placement that prepared it.
+    "latest_split_truehd_job",
+    "publish_split_truehd",
     "ai_subtitle_active_work",
     "ai_subtitle_intent",
     "ai_subtitle_viewer",
@@ -19107,25 +19111,44 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
     assert_eq!(ambiguous.request_id, "ambiguous-request");
     assert_eq!(ambiguous.state, "ready");
 
+    let request = NewAnalysisRequest {
+        request_id: "analysis-request".to_owned(),
+        file_id: 1,
+        source_size: 100,
+        source_mtime: 10,
+        component: "fragment_index".to_owned(),
+        pipeline_version: "pipeline-v1".to_owned(),
+        video_identity: String::new(),
+        requested_generation: "analysis-generation-v1".to_owned(),
+        priority: "normal".to_owned(),
+        trigger: "admin".to_owned(),
+        force_rebuild: false,
+        target_node_id: "node-a".to_owned(),
+        not_before_ms: 10,
+        created_at_ms: 10,
+    };
     store
-        .enqueue_analysis_request(&NewAnalysisRequest {
-            request_id: "analysis-request".to_owned(),
-            file_id: 1,
-            source_size: 100,
-            source_mtime: 10,
-            component: "fragment_index".to_owned(),
-            pipeline_version: "pipeline-v1".to_owned(),
-            video_identity: String::new(),
-            requested_generation: "analysis-generation-v1".to_owned(),
-            priority: "normal".to_owned(),
-            trigger: "admin".to_owned(),
-            force_rebuild: false,
-            target_node_id: "node-a".to_owned(),
-            not_before_ms: 10,
-            created_at_ms: 10,
-        })
+        .enqueue_analysis_request(&request)
         .await
         .expect("enqueue analysis request");
+    let duplicate = NewAnalysisRequest {
+        request_id: "rediscovered-generation".to_owned(),
+        trigger: "background".to_owned(),
+        ..request
+    };
+    let counts = plurx_core::store::HttpStoreOperationCounts::default();
+    let joined = plurx_core::store::scope_http_store_operations(
+        counts.clone(),
+        store.enqueue_analysis_request(&duplicate),
+    )
+    .await
+    .expect("join the existing generation");
+    assert_eq!(joined.request_id, "analysis-request");
+    assert_eq!(
+        counts.snapshot()[2],
+        0,
+        "joining must not replicate an enqueue"
+    );
     let stale = store
         .claim_analysis_request("node-a", 10, 20)
         .await
@@ -22909,14 +22932,16 @@ fn contract_inventory_matches_every_store_method() {
     // of whole-file work. Named in BACKGROUND_JOB_METHODS.
     // 659 -> 660: progressive subtitle finishing selects a missing core or
     // reconciles a failed core under the current operation epoch.
-    // 660 -> 664: `BackgroundJobStore`'s `request_dv_title_prepare`,
+    // 660 -> 662: split TrueHD reads the latest job on its target node and
+    // publishes its sealed soundtrack only for the current source-owning claim.
+    // 662 -> 666: `BackgroundJobStore`'s `request_dv_title_prepare`,
     // `dv_title_prepared_files` and `dv_title_prepare_until` keep the item
     // window's Prepare request on the title's demand row, and
     // `active_file_job` reads a file's in-flight job for the Picture row.
     // Named in BACKGROUND_JOB_METHODS and exercised on both backends by
     // dv_title_jobs::title_prepare_request_*. No new trait or supertrait of
     // `Store`.
-    assert_eq!(declared.len(), 664, "review the Store method count");
+    assert_eq!(declared.len(), 666, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

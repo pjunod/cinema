@@ -555,6 +555,35 @@ impl SecureDirectory {
         .map_err(io::Error::other)?
     }
 
+    /// Create a new regular child under this held directory. The caller
+    /// owns the private stage and must flush the writer before publication.
+    pub async fn create_write_child(&self, name: &str) -> io::Result<tokio::fs::File> {
+        let directory = Arc::clone(&self.file);
+        let name = name.to_owned();
+        let file = tokio::task::spawn_blocking(move || {
+            let name = child_name(&name)?;
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::mode_t,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(unsafe { File::from_raw_fd(fd) })
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(tokio::fs::File::from_std(file))
+    }
+
     /// Append bytes to an existing regular child and durably flush them while
     /// enforcing a total-file ceiling from the same opened descriptor. A
     /// torn final write remains detectable by record-oriented callers, while

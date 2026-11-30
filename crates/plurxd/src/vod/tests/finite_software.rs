@@ -896,6 +896,7 @@ async fn finite_cancellation_fixture() -> FiniteCancellationFixture {
         source_object_version: Some(encoding.source_object_version.clone()),
         cluster_cache_key: None,
         copy_index_init_contract: None,
+        split_video_index_artifact: None,
         encoding: Some(encoding),
     };
     FiniteCancellationFixture {

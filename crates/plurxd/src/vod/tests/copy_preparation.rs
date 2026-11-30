@@ -30,7 +30,7 @@ async fn manual_copy_queued_metadata_and_unsupported_versions_refuse_before_publ
         plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
     ).with_cache(base.path().join("cache"), "metadata-test".into(), "test-local".into());
     let mut manual = request("metadata", 0.0);
-    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
         decoders: vec!["aac".into()], sinks: vec![],
     });
     manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
@@ -117,7 +117,7 @@ async fn manual_copy_manager_queue_worker_and_matching_new_attachment_use_only_l
         .with_copy_test_vod(Arc::clone(&serve));
     // A real cold mid-film attachment leaves a suffix, not a complete output.
     let mut manual = request("cold-manual", 8.0);
-    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
         decoders: vec!["aac".into()], sinks: vec![],
     });
     manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
@@ -807,7 +807,7 @@ async fn output_prepare_rows_carry_a_deadline() {
         plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
     ).with_cache(base.path().join("cache"), "d2-deadline".into(), "test-local".into());
     let mut manual = request("deadline", 0.0);
-    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
         decoders: vec!["aac".into()], sinks: vec![],
     });
     manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
@@ -1111,7 +1111,7 @@ async fn retain_output_off_cancels_only_an_unshared_queued_own_preparation() {
         plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
     ).with_cache(base.path().join("cache"), "metadata-test".into(), "test-local".into());
     let mut manual = request("metadata", 0.0);
-    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
         decoders: vec!["aac".into()], sinks: vec![],
     });
     manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
@@ -1182,7 +1182,7 @@ async fn retain_output_off_never_cancels_a_running_preparation() {
         plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
     ).with_cache(base.path().join("cache"), "metadata-test".into(), "test-local".into());
     let mut manual = request("metadata", 0.0);
-    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
         decoders: vec!["aac".into()], sinks: vec![],
     });
     manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(

@@ -5346,6 +5346,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                     audio_index: None,
                     audio_offset_ms: 0,
                     audio_claim: Some(plurx_core::playback::audio::AudioClaim {
+                        hls_truehd_sample_entry: None,
                         decoders: vec!["aac".into()],
                         sinks: vec![],
                     }),
@@ -5820,6 +5821,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
         wrong_offset.audio_offset_ms = 15_001;
         let mut wrong_claim = queued.clone();
         wrong_claim.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+            hls_truehd_sample_entry: None,
             decoders: vec!["unknown".into()],
             sinks: vec![],
         });

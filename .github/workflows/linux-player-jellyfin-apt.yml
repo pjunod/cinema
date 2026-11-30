@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   release:
+    enable-openid-connect: true
     if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/main'
     runs-on: [ci-nonvoter-heavy-amd64]
     timeout-minutes: 15
@@ -29,4 +30,5 @@ jobs:
             --staging-id "$STAGING_ID"
         env:
           RELEASE_TOKEN: ${{ github.token }}
+          CINEMA_RELEASE_ATTACHMENT_AUDIENCE: ${{ vars.CINEMA_RELEASE_ATTACHMENT_AUDIENCE }}
           STAGING_ID: ${{ inputs.staging_id }}

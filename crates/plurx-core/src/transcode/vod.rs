@@ -598,6 +598,44 @@ impl VodSharedAudioRendition {
                 .map(|alignment| alignment.plan.clone()),
         })
     }
+    /// Describe the sample table from its exact prepared TrueHD manifest.
+    /// The caller has matched init bytes to that witness and pins its spool.
+    pub fn from_prepared_truehd(
+        init: &crate::fmp4::Init,
+        rendition_id: &str,
+        source_object_version: &str,
+        witness: &str,
+        aligned_plan: std::sync::Arc<SegmentPlan>,
+    ) -> Result<Self, crate::fmp4::Fmp4Error> {
+        use sha2::{Digest, Sha256};
+        if rendition_id.len() != 64
+            || source_object_version.is_empty()
+            || source_object_version.len() > 512
+            || witness.len() != 134
+            || !witness.starts_with("thd1:")
+            || aligned_plan.timescale != 48_000
+        {
+            return Err(crate::fmp4::Fmp4Error::Unsupported(
+                "invalid prepared TrueHD soundtrack identity".into(),
+            ));
+        }
+        let channels = crate::fmp4::truehd_audio_channels(init)?;
+        Ok(Self {
+            rendition_id: rendition_id.to_owned(),
+            init_id: hex::encode(Sha256::digest(&init.bytes)),
+            recipe_id: hex::encode(Sha256::digest(witness)),
+            source_object_version: source_object_version.to_owned(),
+            facts: VodAudioSampleEntryFacts {
+                codec: "mlpa",
+                channels,
+                sample_rate: 48_000,
+                samples_per_frame: 40,
+            },
+            bitrate_kbps: 18_000,
+            aligned_plan: Some(aligned_plan),
+        })
+    }
+
     pub fn rendition_id(&self) -> &str {
         &self.rendition_id
     }
