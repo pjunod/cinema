@@ -9471,6 +9471,10 @@ pub(crate) enum CopyHeadRefusalClass {
     /// The head is what the scan promised; this client's capabilities do not
     /// admit it.
     Client,
+    /// The head disagrees with what this delivery's own copy recipe asked the
+    /// muxer to write (a Dolby Vision record kept or dropped, the transfer it
+    /// signals), so the fault may be the recipe's rather than the file's.
+    CopyRecipe,
 }
 
 /// The one condition that refused a copy head, with what the head declared
@@ -9588,7 +9592,7 @@ impl CopyHeadRefusal {
     /// bytes the scan read: only a fact the scan never recorded is a rescan's
     /// to supply.
     pub(crate) fn class(&self) -> CopyHeadRefusalClass {
-        use CopyHeadRefusalClass::{Client, ScanFactMissing, SourceDeclaration};
+        use CopyHeadRefusalClass::{Client, CopyRecipe, ScanFactMissing, SourceDeclaration};
         match self {
             Self::Codec { scan: None, .. }
             | Self::Profile { scan: None, .. }
@@ -9597,6 +9601,9 @@ impl CopyHeadRefusal {
             | Self::BitDepth { scan: None, .. }
             | Self::DolbyVisionProfileMissing => ScanFactMissing,
             Self::NotACopy | Self::ClientDecoder { .. } | Self::ClientSampleEntry { .. } => Client,
+            Self::DolbyVisionConfig { .. }
+            | Self::Transfer { .. }
+            | Self::DolbyVisionSampleEntry { .. } => CopyRecipe,
             Self::HeadUnreadable(_)
             | Self::CodecProfileUnknown { .. }
             | Self::EmptyRaster { .. }
@@ -9606,11 +9613,8 @@ impl CopyHeadRefusal {
             | Self::Height { .. }
             | Self::BitDepth { .. }
             | Self::ChromaFormat { .. }
-            | Self::DolbyVisionConfig { .. }
             | Self::DeliveredRangeUnknown { .. }
-            | Self::Transfer { .. }
-            | Self::SampleEntryUnreadable { .. }
-            | Self::DolbyVisionSampleEntry { .. } => SourceDeclaration,
+            | Self::SampleEntryUnreadable { .. } => SourceDeclaration,
         }
     }
 }
@@ -9688,7 +9692,23 @@ impl std::fmt::Display for CopyHeadRefusal {
 
 /// Checks only declared decoder configuration/raster/color. Missing facts do
 /// not acquire an optimistic source or decoder qualification. Each condition
-/// refuses with its own [`CopyHeadRefusal`].
+/// refuses with its own [`CopyHeadRefusal`], in a fixed order that the
+/// refusal class depends on (pinned by `copy_head_refusal_order_is_pinned`).
+///
+/// Only the shared Source start runs this, and every condition is
+/// shared-specific (W1 Task 2). A head that disagrees with the scan is a fact
+/// about the file here only because the start holds a fence on the scanned
+/// object (`growing.object_version`), and these checks protect what only the
+/// shared path does: its Start response declares the scanned facts to another
+/// server. Local rolling copy has no such identity check, and a file replaced
+/// before its rescan, a Matroska `PixelCrop` on a newer ffmpeg, or a row from
+/// an older ffprobe plays there today; a refusal would end it as a terminal
+/// `producer_ended`. Several conditions also refuse heads local plays
+/// knowingly: profiles ffprobe names outside this table ("High 10 Intra",
+/// "Rext"), 4:2:2 and 4:4:4 chroma, a head with no `colr` box. `bit_depth`
+/// compares the `hvcC` header byte, not the SPS, until W3's repair covers
+/// every copy init. The two client-capability checks belong in planning, for
+/// both paths (follow-up).
 ///
 /// A Dolby Vision delivery (a preserve, or the Profile 7 → 8.1 conversion,
 /// which also preserves) is checked against the client's Dolby Vision claim
@@ -9728,7 +9748,14 @@ fn validate_prepared_copy_head(
             height: facts.height,
         });
     }
-    if file.video_codec.as_deref() != Some(codec) {
+    // The scan names these codecs either way; the rest of the copy path
+    // accepts both (`copy_video_args`, `copyseg::supports`).
+    let scanned_codec = match file.video_codec.as_deref() {
+        Some("h265") => Some("hevc"),
+        Some("avc") => Some("h264"),
+        other => other,
+    };
+    if scanned_codec != Some(codec) {
         return Err(CopyHeadRefusal::Codec {
             head: codec,
             scan: file.video_codec.clone(),
@@ -10649,6 +10676,67 @@ mod source_copy_head_tests {
         assert_eq!(
             SourceWorkerError::from(&refusal),
             SourceWorkerError::SourceDeclarationUnsupported("chroma_format")
+        );
+        // A transfer the muxer did not write as the delivery asked is the
+        // copy recipe's disagreement, not proven to be the file's.
+        let mut pq = good.clone();
+        pq.color = Some((9, 16, 9, false));
+        let refusal = validate_prepared_copy_head(&file(), &caps, (false, false), &pq)
+            .expect_err("an SDR delivery's head claims PQ");
+        assert_eq!(refusal.condition(), "transfer");
+        assert_eq!(refusal.class(), CopyHeadRefusalClass::CopyRecipe);
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::CopyRecipeDisagrees("transfer")
+        );
+    }
+    /// The order of the conditions decides the refusal class when a head
+    /// fails two: #2058's order is kept. An unknown profile is the file's
+    /// declaration even when the scan has no width, and a scan with no
+    /// profile asks for a rescan even when the width also disagrees.
+    #[test]
+    fn copy_head_refusal_order_is_pinned() {
+        use crate::transcode::source_actor::SourceWorkerError;
+        let mut unknown_profile = facts();
+        unknown_profile.profile_idc = 122;
+        let mut no_width = file();
+        no_width.width = None;
+        let refusal =
+            validate_prepared_copy_head(&no_width, &caps(), (false, false), &unknown_profile)
+                .expect_err("an unknown profile is refused");
+        assert_eq!(refusal.condition(), "codec_profile_unknown");
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::SourceDeclarationUnsupported("codec_profile_unknown")
+        );
+        let mut unprofiled = file();
+        unprofiled.video_profile = None;
+        let mut wider = facts();
+        wider.width = 1280;
+        let refusal = validate_prepared_copy_head(&unprofiled, &caps(), (false, false), &wider)
+            .expect_err("a scan with no profile cannot confirm the head");
+        assert_eq!(refusal.condition(), "profile");
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::RescanRequired
+        );
+    }
+    /// The scan names H.264 and HEVC either way, as the rest of the copy
+    /// path accepts (`copy_video_args`, `copyseg::supports`).
+    #[test]
+    fn copy_head_codec_accepts_the_scans_alias() {
+        let mut avc = file();
+        avc.video_codec = Some("avc".into());
+        assert_eq!(
+            validate_prepared_copy_head(&avc, &caps(), (false, false), &facts()),
+            Ok(())
+        );
+        let mut vp9 = file();
+        vp9.video_codec = Some("vp9".into());
+        assert_eq!(
+            validate_prepared_copy_head(&vp9, &caps(), (false, false), &facts())
+                .map_err(|r| r.condition()),
+            Err("codec")
         );
     }
     #[test]

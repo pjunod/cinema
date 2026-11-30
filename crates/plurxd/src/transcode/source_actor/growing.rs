@@ -585,18 +585,6 @@ impl SourceViewerActor {
     }
 }
 
-/// Records why a start stage refused, for the one "Source producer startup
-/// failed" line, and answers with the refusal's class.
-fn refused_because<E: std::fmt::Display>(
-    reason: &mut Option<String>,
-    class: SourceWorkerError,
-) -> impl FnOnce(E) -> SourceWorkerError + '_ {
-    move |error| {
-        *reason = Some(error.to_string());
-        class
-    }
-}
-
 impl TranscodeManager {
     // `stage` and `reason` are the caller's one startup-failure record, kept
     // as two out-parameters so the owner's many stage assignments stay plain.
@@ -1288,6 +1276,11 @@ impl TranscodeManager {
         // once, exactly as the indexed owner's does.
         if let Err(error) = &start {
             tracing::warn!(target: "plurxd::transcode", stage = startup_stage, error_class = ?error, reason = startup_reason.as_deref(), retirement_requested = owner.state.lock().expect("Source worker state").retirement_requested, "Source producer startup failed");
+            {
+                let mut current = owner.state.lock().expect("Source worker state");
+                current.startup_failure_stage = Some(startup_stage);
+                current.startup_failure_reason = startup_reason.clone();
+            }
         }
         owner.state.lock().expect("Source worker state").start = Some(start.clone());
         owner.changed.notify_waiters();
