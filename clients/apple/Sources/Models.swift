@@ -1045,14 +1045,11 @@ struct Decision: Codable {
     /// profile columns existed all produce it; `deliveredDynamicRange` beside
     /// it is the field that answers "is this Dolby Vision".
     var deliveredDolbyVisionProfile: Int?
-    /// The item window's Picture row for the device that sent these
-    /// capabilities. Absent for a file without video, on a shared-library
-    /// decision and from an older server; the row is then hidden.
-    var picture: PictureOutlook?
 }
 
 /// What plays on this device now, what an enhancement would add and what it
-/// needs (`picture` on `POST /files/{id}/decision`, docs/API.md section 7.2).
+/// needs (`picture` in the answer of `POST /files/{id}/picture`, docs/API.md
+/// section 7.2).
 /// A readout: decoding or showing it never starts work.
 ///
 /// Decoding never throws: a malformed row must not cost the viewer the whole

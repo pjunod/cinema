@@ -757,7 +757,7 @@ struct DetailView: View {
     @State private var pendingTrackSelection = PrePlaySelection.none
     @State private var pendingTrackSelectionFileId: Int?
     @State private var selectedMediaFileID: Int?
-    /// This device's Picture row for one version, asked of `/decision` when the
+    /// This device's Picture row for one version, asked of `/picture` when the
     /// item opens (and again after Prepare). Keyed by file so a stale answer for
     /// another version is never shown.
     @State private var picture: (fileId: Int, outlook: PictureOutlook)?
@@ -1226,10 +1226,10 @@ struct DetailView: View {
         return picture.outlook
     }
 
-    /// Ask `/decision` for this device's Picture row. A failed or absent answer
+    /// Ask `/files/{id}/picture` for this device's Picture row. A failed or absent answer
     /// hides the row; it is never a reason to block the window.
     private func refreshPicture(_ fileId: Int) async {
-        let outlook = (try? await model.decision(fileId: fileId))?.picture
+        let outlook = (try? await model.pictureOutlook(fileId: fileId)) ?? nil
         guard !Task.isCancelled else { return }
         picture = outlook.flatMap { $0.isShown ? (fileId, $0) : nil }
     }

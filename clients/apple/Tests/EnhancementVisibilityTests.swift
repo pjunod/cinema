@@ -21,10 +21,11 @@ final class EnhancementVisibilityTests: XCTestCase {
 
     // MARK: - picture
 
-    func testDecisionPictureDecodesFromTheSharedFixture() throws {
+    func testPictureResponseDecodesFromTheSharedFixture() throws {
         let root = try fixtureObject()
-        let decision = try decode(Decision.self, from: try XCTUnwrap(root["decision"]))
-        let picture = try XCTUnwrap(decision.picture)
+        let response = try decode(PlurxAPI.PictureResponse.self, from: try XCTUnwrap(root["picture_response"]))
+        XCTAssertEqual(response.fileId, 9)
+        let picture = try XCTUnwrap(response.picture)
         XCTAssertEqual(picture.now, "Dolby Vision 8.1")
         XCTAssertEqual(picture.next, "Full FEL after a title scan")
         XCTAssertEqual(picture.state, "can_prepare")
@@ -35,25 +36,36 @@ final class EnhancementVisibilityTests: XCTestCase {
         XCTAssertEqual(picture.stages.map(\.state), ["todo", "todo", "todo"])
         XCTAssertEqual(picture.stages.first?.detail, "Not queued")
         XCTAssertNil(picture.stages.first?.jobId)
+        // The decision no longer carries a Picture row.
+        XCTAssertNil((try XCTUnwrap(root["decision"]) as? [String: Any])?["picture"])
     }
 
-    func testPictureHidesWhenAbsentAndNeverFailsTheDecision() throws {
-        var decision = try XCTUnwrap(fixtureObject()["decision"] as? [String: Any])
-        decision.removeValue(forKey: "picture")
-        XCTAssertNil(try decode(Decision.self, from: decision).picture)
+    func testPictureHidesWhenNullAndNeverFailsTheResponse() throws {
+        XCTAssertNil(try decode(PlurxAPI.PictureResponse.self, from: ["file_id": 9, "picture": NSNull()]).picture)
+        XCTAssertNil(try decode(PlurxAPI.PictureResponse.self, from: ["file_id": 9]).picture)
 
-        // A row this client cannot read costs the row, not the decision.
-        decision["picture"] = "garbage"
-        let garbled = try decode(Decision.self, from: decision)
-        XCTAssertEqual(garbled.fileId, 9)
+        // A row this client cannot read costs the row, not the response.
+        let garbled = try decode(PlurxAPI.PictureResponse.self, from: ["file_id": 9, "picture": "garbage"])
         XCTAssertEqual(garbled.picture?.isShown, false)
 
-        decision["picture"] = ["now": "HDR10", "stages": [["label": 3], ["id": "ready", "label": "Ready", "state": "done", "job_id": "j1"]]]
-        let partial = try XCTUnwrap(decode(Decision.self, from: decision).picture)
+        let partial = try XCTUnwrap(decode(PlurxAPI.PictureResponse.self, from: [
+            "file_id": 9,
+            "picture": ["now": "HDR10", "stages": [["label": 3], ["id": "ready", "label": "Ready", "state": "done", "job_id": "j1"]]],
+        ]).picture)
         XCTAssertTrue(partial.isShown)
         XCTAssertEqual(partial.state, "none")
         XCTAssertNil(partial.dot)
         XCTAssertEqual(partial.stages.last?.jobId, "j1")
+    }
+
+    func testPrepareRateLimitShowsTheServersMessage() {
+        let response = HTTPURLResponse(url: URL(string: "https://x.test")!, statusCode: 429,
+                                       httpVersion: nil, headerFields: nil)!
+        let body = Data(#"{"code":"prepare_rate_limited","message":"Too many prepare requests; try again shortly."}"#.utf8)
+        XCTAssertThrowsError(try PlurxAPI.check(response, data: body)) { error in
+            XCTAssertEqual((error as? LocalizedError)?.errorDescription, "Too many prepare requests; try again shortly.")
+            XCTAssertEqual((error as? APIError)?.refusalCode, "prepare_rate_limited")
+        }
     }
 
     func testPictureStatusDotsFollowTheStates() {

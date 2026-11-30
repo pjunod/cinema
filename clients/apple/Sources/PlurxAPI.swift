@@ -534,7 +534,26 @@ struct PlurxAPI {
     /// A one-time analysis request, not a playback dependency: Play never waits
     /// on it. 200 and 202 are both success; the caller asks `/decision` again.
     func prepareEnhancements(fileId: Int) async throws {
-        try await postNoContent("files/\(fileId)/enhancements/prepare", body: EmptyBody())
+        // Read the body: a 429 `prepare_rate_limited` carries the message the
+        // viewer is shown.
+        var req = try jsonRequest("files/\(fileId)/enhancements/prepare", body: EmptyBody())
+        Session.shared.authorize(&req)
+        let (data, resp) = try await ReadAfterHTTP.shared.data(for: req, using: session)
+        try Self.check(resp, data: data)
+    }
+
+    struct PictureResponse: Decodable {
+        let fileId: Int
+        /// Null for a file without video; never fails the decode.
+        let picture: PictureOutlook?
+    }
+
+    /// This device's Picture row (`POST /files/{id}/picture`, docs/API.md
+    /// section 7.2): planned from stored evidence, so opening an item never
+    /// launches a probe. `caps` is the document `/decision` takes.
+    func picture(fileId: Int, caps: DeviceCaps) async throws -> PictureOutlook? {
+        let response: PictureResponse = try await post("files/\(fileId)/picture", body: DecisionBody(caps: caps))
+        return response.fileId == fileId ? response.picture : nil
     }
 
     /// The viewer-safe job view behind "View job" (docs/API.md,
