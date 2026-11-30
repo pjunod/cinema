@@ -1451,9 +1451,16 @@ impl VodServingAdmission {
     }
 
     async fn commit_guard_before(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.commit_guard_or_refusal_before().await.ok()
+    }
+
+    async fn commit_guard_or_refusal_before(
+        &self,
+    ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, crate::serving_fence::CommitGuardRefusal>
+    {
         self.hooks.before_commit().await;
         self.authority
-            .commit_guard_before(self.generation, self.deadline)
+            .commit_guard_or_refusal_before(self.generation, self.deadline)
             .await
     }
 }

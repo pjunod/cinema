@@ -126,6 +126,7 @@ pub(crate) enum AdaptivePrepareReplay {
 /// with a known diagnostic payload after the original debit is released.
 #[derive(Debug)]
 pub(crate) struct ScalarAdaptiveDiagnostic(&'static str);
+pub(crate) const ADAPTIVE_ADOPT_AUTHORITY_LOST: &str = "adaptive_adopt_authority_lost";
 impl ScalarAdaptiveDiagnostic {
     fn from_static(message: &'static str) -> Self {
         Self(message)
@@ -136,11 +137,19 @@ impl ScalarAdaptiveDiagnostic {
     pub(crate) fn into_string(self) -> String {
         self.0.to_owned()
     }
+    pub(crate) fn adopt_authority_lost(&self) -> bool {
+        self.0 == ADAPTIVE_ADOPT_AUTHORITY_LOST
+    }
 }
 impl From<String> for ScalarAdaptiveDiagnostic {
     fn from(message: String) -> Self {
         tracing::warn!(target: "plurxd::transcode", diagnostic = %message,
             "adaptive operation failed; retaining only its static diagnostic category in the reply");
+        if crate::transcode::vod_refusal(&message)
+            .is_some_and(|(code, _)| code == ADAPTIVE_ADOPT_AUTHORITY_LOST)
+        {
+            return Self::from_static(ADAPTIVE_ADOPT_AUTHORITY_LOST);
+        }
         let category = match message.as_str() {
             "adaptive Adopt was refused; owner remains held" => {
                 "adaptive Adopt was refused; owner remains held"
@@ -2711,10 +2720,10 @@ impl super::TranscodeManager {
     ) -> Result<(), String> {
         loop {
             if !authority.is_current(entry.serving_generation()) {
-                return Err(
-                    "adaptive worker lost its serving authority before publication; owner remains held"
-                        .into(),
-                );
+                return Err(crate::transcode::vod_refusal_error(
+                    ADAPTIVE_ADOPT_AUTHORITY_LOST,
+                    crate::serving_fence::SERVING_FENCED_MESSAGE,
+                ));
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {

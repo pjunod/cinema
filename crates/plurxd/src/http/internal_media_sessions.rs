@@ -177,6 +177,17 @@ async fn authorize(
     path: &'static str,
     body: &[u8],
 ) -> Result<(), StatusCode> {
+    authorize_exact_context(state, headers, path, body)
+        .await
+        .map(drop)
+}
+
+async fn authorize_exact_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &'static str,
+    body: &[u8],
+) -> Result<plurx_core::cluster::membership::InternalPeerAuth, StatusCode> {
     let auth = exact_auth_from_headers(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     if state
         .cluster
@@ -185,7 +196,7 @@ async fn authorize(
         .await
         .unwrap_or(false)
     {
-        Ok(())
+        Ok(auth)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
@@ -527,9 +538,11 @@ pub(crate) async fn adaptive_attempt_adopt(
     body: Bytes,
 ) -> Response {
     use crate::media_sessions::{AdaptiveAttemptAdoptV1, ADAPTIVE_ATTEMPT_ADOPT_PATH};
-    if let Err(status) = authorize(&state, &headers, ADAPTIVE_ATTEMPT_ADOPT_PATH, &body).await {
-        return status.into_response();
-    }
+    let auth =
+        match authorize_exact_context(&state, &headers, ADAPTIVE_ATTEMPT_ADOPT_PATH, &body).await {
+            Ok(auth) => auth,
+            Err(status) => return status.into_response(),
+        };
     if let Ok(request) =
         serde_json::from_slice::<crate::media_sessions::AdaptiveAttemptStagedAdoptV1>(&body)
     {
@@ -591,10 +604,43 @@ pub(crate) async fn adaptive_attempt_adopt(
                 "duration_ms": start.duration_ms,
             }),
         ),
+        Ok(Ok(Err(error))) if error.adopt_authority_lost() => {
+            signed_adopt_authority_refusal(&state, &auth)
+        }
         Ok(Ok(Err(_))) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Ok(Err(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => StatusCode::ACCEPTED.into_response(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn signed_adopt_authority_refusal(
+    state: &AppState,
+    auth: &plurx_core::cluster::membership::InternalPeerAuth,
+) -> Response {
+    use crate::http::peer_transport::{signed_response_payload, RESPONSE_SIGNATURE_HEADER};
+
+    let payload = signed_response_payload(
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        crate::serving_fence::SERVING_FENCED_JSON.as_bytes(),
+    );
+    let signature = state.cluster.authentication().sign_exact_response(
+        &auth.node_id,
+        &auth.nonce,
+        crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH,
+        &payload,
+    );
+    let Ok(signature) = signature else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(signature) = HeaderValue::from_str(signature.as_str()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let mut response = RemoteStartError::ServingFence.into_response();
+    response
+        .headers_mut()
+        .insert(RESPONSE_SIGNATURE_HEADER, signature);
+    response
 }
 
 #[cfg(target_os = "linux")]

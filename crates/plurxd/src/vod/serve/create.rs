@@ -3147,9 +3147,27 @@ impl VodServe {
         }
         let mut replacement_readers = rendition.readers.lock().await;
         let _serving_transition = if let Some(admission) = fences.serving_admission.as_ref() {
-            Some(admission.commit_guard_before().await.ok_or_else(|| {
-                crate::transcode::serving_fence_error(crate::serving_fence::SERVING_FENCED_MESSAGE)
-            })?)
+            Some(
+                admission
+                    .commit_guard_or_refusal_before()
+                    .await
+                    .map_err(|refusal| {
+                        #[cfg(target_os = "linux")]
+                        if fences.expected_attempt.is_some()
+                            && refusal == crate::serving_fence::CommitGuardRefusal::AuthorityLost
+                        {
+                            return crate::transcode::vod_refusal_error(
+                                crate::transcode::adaptive_attempts::ADAPTIVE_ADOPT_AUTHORITY_LOST,
+                                crate::serving_fence::SERVING_FENCED_MESSAGE,
+                            );
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = refusal;
+                        crate::transcode::serving_fence_error(
+                            crate::serving_fence::SERVING_FENCED_MESSAGE,
+                        )
+                    })?,
+            )
         } else {
             None
         };

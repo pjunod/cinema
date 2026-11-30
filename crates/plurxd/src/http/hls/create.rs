@@ -181,6 +181,109 @@ pub(super) struct AdaptiveOriginPrepared {
     _reply_permit: Option<plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit>,
 }
 
+#[cfg(target_os = "linux")]
+enum OriginalRemoteAdoptReply {
+    Completed(crate::http::peer_transport::PeerResponse),
+    Pending,
+    ReconcileOnly,
+}
+
+#[cfg(target_os = "linux")]
+fn original_remote_adopt_reply(
+    answer: Result<
+        (crate::http::peer_transport::PeerResponse, bool),
+        crate::http::peer_transport::PeerTransportError,
+    >,
+    replay: bool,
+) -> Result<OriginalRemoteAdoptReply, ApiError> {
+    use crate::http::peer_transport::PeerTransportError;
+
+    match answer {
+        Ok((answer, true))
+            if answer.status == StatusCode::SERVICE_UNAVAILABLE
+                && answer.body == crate::serving_fence::SERVING_FENCED_JSON.as_bytes() =>
+        {
+            Err(create_owner_transition(
+                "the original adaptive worker lost serving authority during Adopt",
+            ))
+        }
+        Ok((answer, _)) if answer.status == StatusCode::OK => {
+            Ok(OriginalRemoteAdoptReply::Completed(answer))
+        }
+        Ok((answer, _)) if answer.status == StatusCode::ACCEPTED => {
+            Ok(OriginalRemoteAdoptReply::Pending)
+        }
+        Ok((answer, _)) if replay && answer.status == StatusCode::CONFLICT => {
+            // A legacy worker may still own the original control slot.
+            Ok(OriginalRemoteAdoptReply::ReconcileOnly)
+        }
+        Err(PeerTransportError::TimedOut | PeerTransportError::Unreachable) => {
+            Ok(OriginalRemoteAdoptReply::Pending)
+        }
+        _ => Err(ApiError::ServiceUnavailable(
+            "adaptive peer refused original Adopt".into(),
+        )),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn original_adopt_only_retries_an_authenticated_authority_loss() {
+    use crate::http::peer_transport::{PeerResponse, PeerTransportError};
+    use crate::serving_fence::SERVING_FENCED_JSON;
+
+    let response = |status, body: &str, verified| {
+        Ok((
+            PeerResponse {
+                dv_processing_header: None,
+                processing_skip_header: None,
+                status,
+                body: body.as_bytes().to_vec(),
+                clock_timing: None,
+            },
+            verified,
+        ))
+    };
+    for replay in [false, true] {
+        let Err(error) = original_remote_adopt_reply(
+            response(StatusCode::SERVICE_UNAVAILABLE, SERVING_FENCED_JSON, true),
+            replay,
+        ) else {
+            panic!("verified authority loss must return the client retry");
+        };
+        assert_eq!(error.code(), Some("media_owner_transition"));
+        let wire = error.into_response();
+        assert_eq!(wire.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(wire.headers()[axum::http::header::RETRY_AFTER], "1");
+        for answer in [
+            response(StatusCode::SERVICE_UNAVAILABLE, SERVING_FENCED_JSON, false),
+            response(StatusCode::SERVICE_UNAVAILABLE, "", true),
+            response(StatusCode::FORBIDDEN, SERVING_FENCED_JSON, true),
+            Err(PeerTransportError::InvalidResponse),
+        ] {
+            let Err(error) = original_remote_adopt_reply(answer, replay) else {
+                panic!("an unproven refusal must remain a held failure");
+            };
+            assert_eq!(error.code(), None);
+        }
+        for answer in [
+            response(StatusCode::ACCEPTED, "", false),
+            Err(PeerTransportError::TimedOut),
+            Err(PeerTransportError::Unreachable),
+        ] {
+            assert!(matches!(
+                original_remote_adopt_reply(answer, replay),
+                Ok(OriginalRemoteAdoptReply::Pending)
+            ));
+        }
+    }
+    assert!(matches!(
+        original_remote_adopt_reply(response(StatusCode::CONFLICT, "", false), true),
+        Ok(OriginalRemoteAdoptReply::ReconcileOnly)
+    ));
+    assert!(original_remote_adopt_reply(response(StatusCode::CONFLICT, "", false), false).is_err());
+}
+
 /// Store Winner only selects the dormant original worker. The exact Adopt
 /// mutation commits the route and starts that worker; the legacy activation
 /// path would mint a second owner and must never run for this selection.
@@ -269,6 +372,11 @@ async fn adopt_adaptive_origin(
                     "adaptive worker attached a different session".into(),
                 ))
             }
+            Ok(Ok(Err(error))) if error.adopt_authority_lost() => {
+                return Err(create_owner_transition(
+                    "the original adaptive worker lost serving authority during Adopt",
+                ));
+            }
             Ok(Ok(Err(error))) => return Err(ApiError::ServiceUnavailable(error.into_string())),
             Ok(Err(_)) | Err(_) => {} // The registered original task may still complete.
         }
@@ -280,38 +388,30 @@ async fn adopt_adaptive_origin(
         };
         let answer = state
             .media_sessions
-            .adaptive_attempt_peer_request(
+            .adaptive_original_adopt_peer_request(
                 &selected.claim.key.worker_node_id,
-                crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH,
                 &request,
                 first_reply_deadline,
             )
             .await;
         remote_adopt = Some(request);
-        if let Ok(answer) = answer {
-            if answer.status != reqwest::StatusCode::OK
-                && answer.status != reqwest::StatusCode::ACCEPTED
+        if let OriginalRemoteAdoptReply::Completed(answer) =
+            original_remote_adopt_reply(answer, false)?
+        {
+            let body: serde_json::Value = serde_json::from_slice(&answer.body)?;
+            if body.get("version").and_then(serde_json::Value::as_u64)
+                != Some(u64::from(crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION))
+                || body.get("session_id").and_then(serde_json::Value::as_str)
+                    != Some(activation.session_id.as_str())
+                || body.get("duration_ms").and_then(serde_json::Value::as_i64)
+                    != selected.preview.duration_ms
             {
                 return Err(ApiError::ServiceUnavailable(
-                    "adaptive peer refused original Adopt".into(),
+                    "adaptive peer Adopt returned a different session".into(),
                 ));
             }
-            if answer.status == reqwest::StatusCode::OK {
-                let body: serde_json::Value = serde_json::from_slice(&answer.body)?;
-                if body.get("version").and_then(serde_json::Value::as_u64)
-                    != Some(u64::from(crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION))
-                    || body.get("session_id").and_then(serde_json::Value::as_str)
-                        != Some(activation.session_id.as_str())
-                    || body.get("duration_ms").and_then(serde_json::Value::as_i64)
-                        != selected.preview.duration_ms
-                {
-                    return Err(ApiError::ServiceUnavailable(
-                        "adaptive peer Adopt returned a different session".into(),
-                    ));
-                }
-                attached = true;
-            }
-        } // Unknown transport outcome is reconciled by original Store/worker status.
+            attached = true;
+        }
     }
     // A timed-out HTTP waiter never cancels the registered worker task. Read
     // its original status and the same durable Winner/Adopt row until the
@@ -378,7 +478,21 @@ async fn adopt_adaptive_origin(
                             })
                             .is_some_and(|row| row == status)
                 }
-                _ => false,
+                Ok(reply) if reply.status.is_client_error() => {
+                    return Err(ApiError::ServiceUnavailable(
+                        "adaptive peer refused original Adopt status".into(),
+                    ));
+                }
+                Ok(_)
+                | Err(
+                    crate::http::peer_transport::PeerTransportError::TimedOut
+                    | crate::http::peer_transport::PeerTransportError::Unreachable,
+                ) => false,
+                Err(_) => {
+                    return Err(ApiError::ServiceUnavailable(
+                        "adaptive original Adopt status could not be verified".into(),
+                    ));
+                }
             }
         };
         if local
@@ -393,15 +507,20 @@ async fn adopt_adaptive_origin(
             // transport outcome. Worker and Store replay its UUID and bytes;
             // this never creates a replacement attempt or new native owner.
             let next = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
-            let _ = state
+            let reply = state
                 .media_sessions
-                .adaptive_attempt_peer_request(
+                .adaptive_original_adopt_peer_request(
                     &selected.claim.key.worker_node_id,
-                    crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH,
                     original,
                     next,
                 )
                 .await;
+            if !matches!(
+                original_remote_adopt_reply(reply, true)?,
+                OriginalRemoteAdoptReply::Pending
+            ) {
+                remote_adopt = None;
+            }
         }
         tokio::time::sleep_until(
             (tokio::time::Instant::now() + Duration::from_millis(200)).min(deadline),
