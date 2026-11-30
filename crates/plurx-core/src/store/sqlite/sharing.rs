@@ -303,7 +303,6 @@ mod tests {
             .is_err());
         assert!(s.delete_library(l.id).await.expect("transactional delete"));
     }
-    #[cfg(feature = "hiqlite-store")]
     #[tokio::test]
     async fn sharing_restore_fences_old_authority_without_deleting_private_history() {
         let s = SqliteStore::open_in_memory().expect("store");

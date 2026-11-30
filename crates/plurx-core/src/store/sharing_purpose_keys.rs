@@ -453,14 +453,13 @@ async fn verify_installed<T: Backend + ?Sized>(
 }
 /// The caller holds a read snapshot or the offline restore transaction. No
 /// optional-table reads escape that snapshot, and no key is generated here.
-#[cfg(feature = "hiqlite-store")]
 pub(crate) struct ConnectionPurposeMaterial {
     marker: Installation,
     active: Vec<ArchivedPurposeKey>,
     archived: Vec<ArchivedPurposeKey>,
 }
-#[cfg(feature = "hiqlite-store")]
 impl ConnectionPurposeMaterial {
+    #[cfg(feature = "hiqlite-store")]
     pub(crate) fn observe(&self, census: &mut crate::secrets::SealedRowCensus) {
         for row in self.active.iter().chain(&self.archived) {
             census.observe_envelopes("sharing_purpose_keys", &[&row.sealed()]);
@@ -476,7 +475,6 @@ impl ConnectionPurposeMaterial {
         Ok(())
     }
 }
-#[cfg(feature = "hiqlite-store")]
 pub(crate) fn connection_material(
     connection: &rusqlite::Connection,
 ) -> Result<Option<ConnectionPurposeMaterial>, StoreError> {
@@ -602,7 +600,6 @@ pub(crate) fn connection_material(
 /// Explicit offline restore disposition, inside the caller's fencing write.
 /// Retains old ciphertext under its old AAD identity before retiring that
 /// identity; normal startup cannot use this operation to replace keys.
-#[cfg(feature = "hiqlite-store")]
 pub(crate) fn archive_for_restore(connection: &rusqlite::Connection) -> Result<(), StoreError> {
     let Some(material) = connection_material(connection)? else {
         return Ok(());
@@ -1098,6 +1095,15 @@ mod tests {
             }
         }
     }
+}
+
+/// Offline restore archiving runs in every build: a native restore fences
+/// purpose material exactly as the replicated restore does.
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use crate::store::{sharing::Backend, SqliteStore};
+
     #[tokio::test]
     async fn sharing_purpose_restore_archives_exact_keys_and_refuses_partial_or_excess_state() {
         for pooled in [false, true] {

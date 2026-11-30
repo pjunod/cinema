@@ -3,6 +3,7 @@
 //! This layer constructs no consensus runtime. Replicated storage is composed
 //! by the daemon through its separate cluster adapter.
 
+pub mod backup;
 pub(crate) mod durability;
 pub mod identity;
 pub mod mode;
