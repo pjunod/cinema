@@ -86,11 +86,12 @@ fn encode(path: &Path, seconds: u32, video: &[&str]) {
     plurx_core::testfixtures::run(&mut command);
 }
 
-/// One rehearsed start of `file` from position 0: the head census, the
+/// One rehearsed start of `file` at the requested position: the head census, the
 /// normalization contract and the primary generation up to `forward_ms`.
 async fn rehearse(
     file: &MediaFile,
     video: CopyVideoOptions,
+    start_seconds: f64,
     forward_ms: u64,
 ) -> Result<StartWindow, String> {
     let bytes = std::fs::read(&file.path).expect("bounded fixture bytes");
@@ -151,7 +152,7 @@ async fn rehearse(
             contract,
             census: &census,
             memory,
-            start_seconds: 0.0,
+            start_seconds,
             forward_ms,
             runtime_cache: cache.path(),
             stop: &stop,
@@ -191,7 +192,7 @@ async fn an_sdr_title_reaches_its_first_window() {
         ],
     );
     let file = media_file(path, "h264", "High", 30_000);
-    let window = rehearse(&file, CopyVideoOptions::new(false, false), 16_000)
+    let window = rehearse(&file, CopyVideoOptions::new(false, false), 0.0, 16_000)
         .await
         .expect("an SDR start reaches its window");
     assert!(window.segments > 0);
@@ -200,6 +201,23 @@ async fn an_sdr_title_reaches_its_first_window() {
         "the window leads the request by the forward window: {window:?}"
     );
     assert!(!window.complete, "a 30 s title is not finished at 16 s");
+
+    // A resume after several keyframes must start from its verified landing.
+    let resume = rehearse(&file, CopyVideoOptions::new(false, false), 8.0, 16_000)
+        .await
+        .expect("the same SDR title reaches its window from a resume");
+    assert!(
+        (6_000..=8_500).contains(&resume.media_origin_ms),
+        "the range starts near the resume: {resume:?}"
+    );
+    assert!(
+        resume.media_origin_ms as f64 + resume.produced_ms as f64 >= 24_000.0,
+        "the window leads the resume by the forward window: {resume:?}"
+    );
+    assert!(
+        !resume.complete,
+        "the resume window precedes EOF: {resume:?}"
+    );
 }
 
 /// The same title asked for more than it holds: a short title's start is
@@ -230,7 +248,7 @@ async fn a_title_shorter_than_the_window_starts_once_complete() {
         ],
     );
     let file = media_file(path, "h264", "High", 8_000);
-    let window = rehearse(&file, CopyVideoOptions::new(false, false), 48_000)
+    let window = rehearse(&file, CopyVideoOptions::new(false, false), 0.0, 48_000)
         .await
         .expect("a short title starts");
     assert!(window.complete);
@@ -296,7 +314,7 @@ async fn a_title_whose_parameter_sets_change_is_refused_hevc_configuration_unsup
         "a Varying census keeps the in-band parameter sets"
     );
     // The change is 12 s in; the hls.js window needs 16 s.
-    let refused = rehearse(&file, video, 16_000)
+    let refused = rehearse(&file, video, 0.0, 16_000)
         .await
         .expect_err("a configuration change refuses the start");
     assert_eq!(refused, "hevc_configuration_unsupported");

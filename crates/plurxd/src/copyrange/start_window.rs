@@ -10,8 +10,11 @@
 //! owner, and stops at the same window rule. Segment media is dropped as it
 //! is verified; nothing is written, served or recorded.
 use super::{
-    meter::HoldMirror, production::landing_failure, spawn_source_generation, CopyClockCensus,
-    CopyGenerationOwner, CopyMuxEvent, ObservedCopyMux,
+    meter::HoldMirror,
+    production::{landing_failure, start_window, ProducedRange, StartWindow as Eligibility},
+    spawn_source_generation,
+    storage::validate_origin,
+    CopyClockCensus, CopyGenerationOwner, CopyMuxEvent, ObservedCopyMux,
 };
 use crate::{
     copy_analysis::CopyRecipe, copy_normalization::CopyNormalizationContract,
@@ -20,48 +23,6 @@ use crate::{
 use plurx_core::domain::MediaFile;
 use std::{path::Path, sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
-
-/// Where a start stands against its window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StartWindowState {
-    /// The start would answer now.
-    Eligible,
-    /// More media is needed.
-    Pending,
-    /// The copy ended without reaching the requested position.
-    PastEnd,
-}
-
-/// The rule [`super::CopyRangeProduction::wait_eligible`] applies to a range:
-/// some segment is committed, the produced end is past the request, and it
-/// leads the request by the forward window or the copy is complete. A
-/// complete copy that never passed the request is a seek past its end.
-///
-/// This is that method's arithmetic restated, because the production owner
-/// reads it from a range a rehearsal does not have. `the_window_rule_is_the_
-/// production_rule` pins the cases; the rule belongs in one function both
-/// call (W4, `copyrange/production.rs`).
-pub(crate) fn start_window_state(
-    origin_ms: Option<i64>,
-    produced_seconds: f64,
-    segments: usize,
-    complete: bool,
-    requested_ms: i64,
-    forward_ms: u64,
-) -> StartWindowState {
-    let Some(origin) = origin_ms.filter(|_| produced_seconds.is_finite()) else {
-        return StartWindowState::Pending;
-    };
-    let end = origin as f64 + produced_seconds * 1000.0;
-    let request = requested_ms as f64;
-    if segments != 0 && end > request && (end - request >= forward_ms as f64 || complete) {
-        StartWindowState::Eligible
-    } else if complete {
-        StartWindowState::PastEnd
-    } else {
-        StartWindowState::Pending
-    }
-}
 
 pub(crate) struct StartWindowRehearsal<'a> {
     pub(crate) file: &'a MediaFile,
@@ -154,7 +115,7 @@ pub(crate) async fn rehearse_start_window(
     )
     .await?;
     let mut origin = None;
-    let mut seconds = 0.0_f64;
+    let mut produced_ms = 0.0_f64;
     let mut segments = 0_usize;
     let mut init_seen = false;
     let mut reached = None;
@@ -175,28 +136,38 @@ pub(crate) async fn rehearse_start_window(
                         canonical_dts,
                         av_dts,
                         timescale,
+                        av_start,
                     } => {
                         census.verify_seek_landing(first_packet, wanted_ms)?;
-                        origin =
-                            Some(census.media_origin_ms(canonical_dts, 0, av_dts, timescale)?);
+                        let projected = census.range_origin_ms(
+                            canonical_dts,
+                            0,
+                            av_dts,
+                            timescale,
+                            av_start,
+                        )?;
+                        validate_origin(origin, projected)?;
+                        origin = Some(projected);
                         seek_bootstrap.verified_landing();
                     }
                     // The kernel verified this segment against its canonical
                     // rows before emitting it; only its span is kept.
                     CopyMuxEvent::Segment(output) => {
-                        seconds += output.segment.seconds;
+                        produced_ms += output.segment.seconds * 1000.0;
                         segments += 1;
                     }
                 }
                 if reached.is_none()
-                    && start_window_state(
-                        origin,
-                        seconds,
-                        segments,
-                        false,
+                    && start_window(
+                        origin.map(|origin_ms| ProducedRange {
+                            origin_ms,
+                            produced_ms,
+                            segments,
+                            complete: false,
+                        }),
                         requested_ms,
                         forward_ms,
-                    ) == StartWindowState::Eligible
+                    ) == Eligibility::Eligible
                 {
                     reached = Some(Instant::now());
                 }
@@ -271,82 +242,26 @@ pub(crate) async fn rehearse_start_window(
     if complete && !receipt.exit_success() {
         return Err("copy_child_failed".into());
     }
-    match start_window_state(
-        origin,
-        seconds,
+    let range = origin.map(|origin_ms| ProducedRange {
+        origin_ms,
+        produced_ms,
         segments,
         complete,
-        requested_ms,
-        forward_ms,
-    ) {
-        StartWindowState::Eligible => Ok(StartWindow {
-            media_origin_ms: origin.unwrap_or(0),
-            produced_ms: (seconds * 1000.0).round().max(0.0) as u64,
-            segments,
-            complete,
-            wall: reached.unwrap_or_else(Instant::now).duration_since(started),
-            eligible_at: reached.unwrap_or_else(Instant::now),
-        }),
-        // A complete copy that never passed the request, as the production
-        // owner answers it.
-        StartWindowState::PastEnd | StartWindowState::Pending => {
-            Err("copy_range_seek_past_end".into())
+    });
+    match start_window(range, requested_ms, forward_ms) {
+        Eligibility::Eligible => {
+            let eligible_at = reached.unwrap_or_else(Instant::now);
+            Ok(StartWindow {
+                media_origin_ms: range.expect("an eligible range has an origin").origin_ms,
+                produced_ms: produced_ms.round().max(0.0) as u64,
+                segments,
+                complete,
+                wall: eligible_at.duration_since(started),
+                eligible_at,
+            })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{start_window_state, StartWindowState::*};
-
-    /// The cases `CopyRangeProduction::wait_eligible` decides
-    /// (`copyrange/production.rs`), one per branch of its condition.
-    #[test]
-    fn the_window_rule_is_the_production_rule() {
-        // Nothing projected yet, or no segment committed: wait.
-        assert_eq!(start_window_state(None, 60.0, 4, false, 0, 16_000), Pending);
-        assert_eq!(
-            start_window_state(Some(0), 0.0, 0, false, 0, 16_000),
-            Pending
-        );
-        // The forward window is measured from the request, not the origin.
-        assert_eq!(
-            start_window_state(Some(0), 15.9, 2, false, 0, 16_000),
-            Pending
-        );
-        assert_eq!(
-            start_window_state(Some(0), 16.0, 2, false, 0, 16_000),
-            Eligible
-        );
-        // Avatar 6751 in Safari (2026-11-28): a resume at 17.9 s against a
-        // copy anchored at 0 needs 17,897 + 48,000 ms; 22 s is not it.
-        assert_eq!(
-            start_window_state(Some(0), 22.022, 2, false, 17_897, 48_000),
-            Pending
-        );
-        assert_eq!(
-            start_window_state(Some(0), 65.897, 6, false, 17_897, 48_000),
-            Eligible
-        );
-        // A B-frame head projects a negative origin.
-        assert_eq!(
-            start_window_state(Some(-83), 16.0, 2, false, 0, 16_000),
-            Pending
-        );
-        // A short title is eligible once complete and past the request.
-        assert_eq!(
-            start_window_state(Some(0), 9.0, 1, true, 0, 48_000),
-            Eligible
-        );
-        // A complete copy that ends at or before the request refuses.
-        assert_eq!(
-            start_window_state(Some(0), 9.0, 1, true, 9_000, 48_000),
-            PastEnd
-        );
-        assert_eq!(
-            start_window_state(Some(0), 0.0, 0, true, 0, 48_000),
-            PastEnd
-        );
+        Eligibility::Invalid => Err("copy_range_start_invalid".into()),
+        Eligibility::PastEnd | Eligibility::NotYet => Err("copy_range_seek_past_end".into()),
     }
 }
 
