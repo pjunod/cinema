@@ -18,12 +18,165 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncReadExt;
+#[cfg(any(test, not(target_os = "linux")))]
+use tokio::io::AsyncSeekExt;
 
 use super::error::ApiError;
 use super::extract::AuthUser;
 use crate::ffmpeg::{ffmpeg_bin, ffprobe_bin, pacing_caps, PacingCaps};
 use crate::state::AppState;
+
+/// Keep the original egress owner through both body polling and any frames
+/// handed to the HTTP connection before cancellation or end-of-stream.
+pub(crate) fn protect_body<L: Clone + Send + Sync + Unpin + 'static>(
+    response: Response,
+    lane: L,
+) -> Response {
+    response.map(|body| Body::new(ProtectedBody { body, lane }))
+}
+
+struct ProtectedBody<L> {
+    body: Body,
+    lane: L,
+}
+
+struct ProtectedFrame<L> {
+    bytes: bytes::Bytes,
+    _lane: L,
+}
+
+impl<L> AsRef<[u8]> for ProtectedFrame<L> {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl<L: Clone + Send + Sync + Unpin + 'static> http_body::Body for ProtectedBody<L> {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let frame = std::pin::Pin::new(&mut self.body).poll_frame(cx);
+        match frame {
+            std::task::Poll::Ready(Some(Ok(frame))) => std::task::Poll::Ready(Some(Ok(frame
+                .map_data(|bytes| {
+                    bytes::Bytes::from_owner(ProtectedFrame {
+                        bytes,
+                        _lane: self.lane.clone(),
+                    })
+                })))),
+            other => other,
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+}
+
+/// The original lifetimes that follow a relayed response on this node.
+#[derive(Clone, Default)]
+pub(crate) struct RelayLifetime {
+    restart: Option<std::sync::Arc<crate::serving_fence::RestartAdmission>>,
+    #[cfg(target_os = "linux")]
+    playback: Option<std::sync::Arc<crate::admission::ProtectedPlaybackLane>>,
+}
+
+impl RelayLifetime {
+    pub(crate) fn new(
+        restart: Option<std::sync::Arc<crate::serving_fence::RestartAdmission>>,
+        #[cfg(target_os = "linux")] playback: Option<
+            std::sync::Arc<crate::admission::ProtectedPlaybackLane>,
+        >,
+    ) -> Self {
+        Self {
+            restart,
+            #[cfg(target_os = "linux")]
+            playback,
+        }
+    }
+
+    pub(crate) fn is_owned(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.playback.is_some() {
+            return true;
+        }
+        self.restart.is_some()
+    }
+
+    pub(crate) fn protect(self, response: Response) -> Response {
+        if self.restart.is_some() {
+            return protect_body(response, self);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(lane) = self.playback {
+            return protect_body(response, lane);
+        }
+        response
+    }
+}
+
+/// One actual lane spans its original native owner and the work it spawned.
+#[cfg(target_os = "linux")]
+pub(crate) struct ProtectedOriginalWork {
+    lane: crate::admission::ProtectedPlaybackLane,
+    native_possible: std::sync::atomic::AtomicBool,
+    uncertain_helper: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl ProtectedOriginalWork {
+    fn try_acquire(state: &AppState) -> Result<std::sync::Arc<Self>, ApiError> {
+        let lane = state
+            .transcode
+            .admissions()
+            .try_acquire_protected_playback_lane()
+            .map_err(|reason| ApiError::ServiceUnavailable(reason.into()))?;
+        Ok(Self::new(lane))
+    }
+
+    pub(crate) fn new(lane: crate::admission::ProtectedPlaybackLane) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            lane,
+            native_possible: std::sync::atomic::AtomicBool::new(false),
+            uncertain_helper: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn track_original(&self, possible: bool) {
+        self.native_possible
+            .store(possible, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl plurx_core::process::bounded::OriginalWorkKeeper for ProtectedOriginalWork {
+    fn retain_uncertainty(&self, _reason: plurx_core::process::bounded::OriginalWorkUncertainty) {
+        self.uncertain_helper
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn requires_group_quiescence(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProtectedOriginalWork {
+    fn drop(&mut self) {
+        if *self.native_possible.get_mut() || *self.uncertain_helper.get_mut() {
+            self.lane.arm_physical();
+        }
+    }
+}
 
 /// How fast a remux is allowed to run, as a multiple of real time, and how much
 /// it may deliver flat-out before that limit engages.
@@ -404,6 +557,8 @@ pub struct SubTrackDto {
     pub source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub downloaded_subtitle_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ai: bool,
     /// Position among subtitle streams (`s:{index}`).
     pub index: i64,
     pub codec: String,
@@ -1168,6 +1323,9 @@ fn sub_tracks(file: &MediaFile, overlay_enabled: bool) -> Vec<SubTrackDto> {
         .enumerate()
         .filter(|(_, s)| subtitle_kind(&s.codec) != SubtitleKind::Undeliverable)
         .map(|(i, s)| SubTrackDto {
+            ai: file
+                .downloaded_subtitle(i as i64)
+                .is_some_and(|caption| caption.is_ai()),
             source: if file.downloaded_subtitle(i as i64).is_some() {
                 "downloaded"
             } else {
@@ -1179,7 +1337,7 @@ fn sub_tracks(file: &MediaFile, overlay_enabled: bool) -> Vec<SubTrackDto> {
             index: i as i64,
             codec: s.codec.clone(),
             language: s.language.clone(),
-            title: s.title.clone(),
+            title: super::hls::subtitle_names::playback_subtitle_title(file, i).map(str::to_owned),
             default: s.default,
             forced: s.forced,
             text: is_text_subtitle(&s.codec),
@@ -2520,7 +2678,7 @@ pub(super) async fn decision_for_source_file(
     // Source Start prepares a missing non-Dolby HEVC index under its owned
     // admission. Keep the common capability plan: an absent index does not
     // require video encoding or an HDR10 encoder for HDR10 copy delivery.
-    decision_for_file(
+    let mut result = decision_for_file(
         state,
         file,
         q,
@@ -2529,7 +2687,12 @@ pub(super) async fn decision_for_source_file(
         (None, None),
         PlanningReadPolicy::StoredSourceEvidence,
     )
-    .await
+    .await?;
+    // The Source export envelope is a closed protocol on older peers.
+    for track in &mut result.subtitles {
+        track.ai = false;
+    }
+    Ok(result)
 }
 
 async fn decision_for_file(
@@ -2563,7 +2726,7 @@ async fn decision_for_file(
     // Select tracks before evaluating compatibility. The container's default
     // audio is only a fallback; the execution plan must describe the codec
     // selected by the same language policy exposed to the clients below.
-    let prefs = state.transcode.lang_prefs().await;
+    let prefs = crate::ai_subtitles::preferences::playback(state, user).await;
     let prefer_original = prefers_original_audio(&file.audio_streams);
     let policy_audio = policy_audio_index(&file, &prefs);
     let selected_audio = effective_audio_selection(&file, q.audio, policy_audio)?;
@@ -3117,6 +3280,22 @@ pub async fn subtitles_vtt(
     AxPath((id, subtitle)): AxPath<(i64, String)>,
     Query(query): Query<SubtitleVttQuery>,
 ) -> Result<Response, ApiError> {
+    if subtitle == "stored.vtt" {
+        if query.revision.is_some() {
+            return Err(ApiError::BadRequest(
+                "a stored subtitle ID cannot be combined with a readiness revision".into(),
+            ));
+        }
+        // Select and read from one source-revision snapshot. A publication or
+        // deletion may have moved this track since the viewer chose it.
+        let file = load_file(&state, id).await?;
+        let index = query
+            .track_id
+            .as_deref()
+            .and_then(|id| crate::ai_subtitles::routes::stored_track(&file, id))
+            .ok_or(ApiError::NotFound("subtitle track"))?;
+        return subtitle_vtt_for_file_revision(&state, &file, index, None).await;
+    }
     let index = subtitle
         .strip_suffix(".vtt")
         .unwrap_or(&subtitle)
@@ -3130,6 +3309,7 @@ pub async fn subtitles_vtt(
 #[derive(Default, Deserialize)]
 pub struct SubtitleVttQuery {
     pub revision: Option<String>,
+    pub track_id: Option<String>,
 }
 
 /// One text track of an already-resolved file as WebVTT. Local callers resolve
@@ -3167,12 +3347,20 @@ pub(crate) async fn subtitle_vtt_for_file_revision(
         if revision.len() > 192 {
             return Err(ApiError::BadRequest("invalid subtitle revision".into()));
         }
-        let cached = crate::subtitles::read_cached_revision(&state.subs_dir, file, index, revision)
-            .await
-            .map_err(|_| ApiError::Internal("subtitle cache read failed".into()))?;
+        let cached = crate::subtitles::read_cached_revision(
+            &state.subs_dir,
+            file,
+            index,
+            revision,
+            Some(&state.subtitle_source_access()),
+        )
+        .await
+        .map_err(|_| ApiError::Internal("subtitle cache read failed".into()))?;
         return Ok(match cached {
             Some((bytes, complete)) => {
-                let mut response = vtt_response(bytes);
+                let mut response = vtt_response(
+                    crate::ai_subtitles::timing::shifted(state, file, index, bytes).await?,
+                );
                 response.headers_mut().insert(
                     HeaderName::from_static("x-plurx-subtitle-complete"),
                     HeaderValue::from_static(if complete { "true" } else { "false" }),
@@ -3201,7 +3389,9 @@ pub(crate) async fn subtitle_vtt_for_file_revision(
         tracing::warn!(file_id = id, index, "subtitle extraction failed: {why}");
         ApiError::Internal("subtitle extraction failed".into())
     })?;
-    Ok(vtt_response(bytes))
+    Ok(vtt_response(
+        crate::ai_subtitles::timing::shifted(state, file, index, bytes).await?,
+    ))
 }
 
 fn vtt_response(bytes: Vec<u8>) -> Response {
@@ -3232,14 +3422,15 @@ pub struct DirectQuery {
 /// GET /api/v1/files/:id/download — download the original file without treating the transfer as playback.
 /// Authentication and range handling are identical to the direct media route.
 pub async fn download(
-    _user: AuthUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     AxPath(id): AxPath<i64>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let file = load_file(&state, id).await?;
-    let mut response = serve_original_file_range(&state, &file, &headers, &method).await?;
+    let mut response =
+        serve_authorized_file_range(&state, user.id, &file, &headers, &method).await?;
     response.headers_mut().insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static("attachment"),
@@ -3276,7 +3467,7 @@ pub async fn direct(
             return Err(error);
         }
     };
-    let served = serve_original_file_range(&state, &file, &headers, &method).await;
+    let served = serve_authorized_file_range(&state, user.id, &file, &headers, &method).await;
     match &served {
         // Bytes are going out: this is the moment playback is real. Every
         // request in the storm reports, and the registry collapses them — the
@@ -3333,17 +3524,61 @@ fn count_direct_play_bytes(response: Response) -> Response {
 /// Separate from `direct` because opening an EPUB/PDF is not timed playback:
 /// it must not announce a viewer, scrobble, or manufacture audio progress.
 pub async fn book_content(
-    _user: AuthUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     AxPath(id): AxPath<i64>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_book_content(&state, id, &method, &headers).await
+    serve_book_content(&state, user.id, id, &method, &headers).await
 }
 
 pub(super) async fn serve_book_content(
     state: &AppState,
+    authenticated_user_id: i64,
+    id: i64,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    serve_bound_book_content(
+        state,
+        DirectRangeAuthority {
+            user_id: authenticated_user_id,
+            file_id: id,
+            grant_id: None,
+        },
+        id,
+        method,
+        headers,
+    )
+    .await
+}
+
+pub(super) async fn serve_verified_grant_book_content(
+    state: &AppState,
+    verified_grant_id: uuid::Uuid,
+    user_id: i64,
+    id: i64,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    serve_bound_book_content(
+        state,
+        DirectRangeAuthority {
+            user_id,
+            file_id: id,
+            grant_id: Some(verified_grant_id),
+        },
+        id,
+        method,
+        headers,
+    )
+    .await
+}
+
+async fn serve_bound_book_content(
+    state: &AppState,
+    authority: DirectRangeAuthority,
     id: i64,
     method: &Method,
     headers: &HeaderMap,
@@ -3357,7 +3592,7 @@ pub(super) async fn serve_book_content(
     if item.kind != ItemKind::Book {
         return Err(ApiError::NotFound("book content"));
     }
-    let mut response = serve_original_file_range(state, &file, headers, method).await?;
+    let mut response = serve_bound_file_range(state, authority, &file, headers, method).await?;
     if response.status().is_success() {
         let name = file
             .path
@@ -3542,6 +3777,27 @@ async fn serve_stream_mp4(
             "this source cannot be made compatible by the progressive copy endpoint; use the planned HLS session",
         ));
     }
+    #[cfg(target_os = "linux")]
+    let protection = ProtectedOriginalWork::try_acquire(&state)?;
+    #[cfg(target_os = "linux")]
+    let probe_json = {
+        let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
+            protection.clone();
+        let store = state.store.clone();
+        let census_file = file.clone();
+        // The caller may abandon its response while the original census
+        // is still joining its helpers. The admitted task retains the lane.
+        tokio::spawn(async move {
+            plurx_core::process::bounded::with_original_work_keeper(
+                keeper,
+                crate::hevc_census::probe_json_for_copy(store.as_ref(), &census_file),
+            )
+            .await
+        })
+        .await
+        .map_err(|error| ApiError::Internal(format!("progressive census worker: {error}")))??
+    };
+    #[cfg(not(target_os = "linux"))]
     let probe_json = crate::hevc_census::probe_json_for_copy(state.store.as_ref(), &file).await?;
     let promote_hevc_parameter_sets =
         plurx_core::transcode::hevc_parameter_set_promotion_required(&file, probe_json.as_deref());
@@ -3669,6 +3925,8 @@ async fn serve_stream_mp4(
         readrate,
         tracked,
         serving: state.cluster.subscribe_authority(),
+        #[cfg(target_os = "linux")]
+        protection,
     })
     .await
 }
@@ -3880,9 +4138,198 @@ pub(crate) fn file_content_type(path: &Path) -> &'static str {
     content_type(path)
 }
 
-/// HTTP range serving of a file (direct play). Shared by the native part
-/// endpoint and the Plex-compat `/library/parts/...` endpoint.
-pub(crate) async fn serve_original_file_range(
+/// Serve an authenticated local file through its original admitted native
+/// owner. The ordinary scanner row supplies the bounded plan; the first
+/// admitted open records the actual file identity. The response owns one
+/// body guard, and a registered manager task retires that same core owner
+/// after this Body and its last charged Bytes aliases are gone.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct DirectRangeAuthority {
+    user_id: i64,
+    file_id: i64,
+    grant_id: Option<uuid::Uuid>,
+}
+
+pub(crate) async fn serve_authorized_file_range(
+    state: &AppState,
+    authenticated_user_id: i64,
+    file: &MediaFile,
+    headers: &HeaderMap,
+    method: &Method,
+) -> Result<Response, ApiError> {
+    serve_bound_file_range(
+        state,
+        DirectRangeAuthority {
+            user_id: authenticated_user_id,
+            file_id: file.id,
+            grant_id: None,
+        },
+        file,
+        headers,
+        method,
+    )
+    .await
+}
+
+async fn serve_bound_file_range(
+    state: &AppState,
+    authority: DirectRangeAuthority,
+    file: &MediaFile,
+    headers: &HeaderMap,
+    method: &Method,
+) -> Result<Response, ApiError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = authority;
+        return serve_original_file_range(state, file, headers, method).await;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding;
+        let binding = match authority.grant_id {
+            Some(verified_grant_id) => DirectSourceBinding::FileGrant {
+                verified_grant_id,
+                user_id: authority.user_id,
+                file_id: authority.file_id,
+            },
+            None => DirectSourceBinding::Local {
+                authenticated_user_id: authority.user_id,
+                file_id: authority.file_id,
+            },
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        let opened = state
+            .transcode
+            .open_local_direct(state, binding, file, deadline)
+            .await
+            .map_err(|error| match error {
+                crate::transcode::local_direct::LocalDirectFailure::LengthMismatch => {
+                    ApiError::NotFound("file on disk")
+                }
+                crate::transcode::local_direct::LocalDirectFailure::NotFound => {
+                    ApiError::NotFound("file on disk")
+                }
+                crate::transcode::local_direct::LocalDirectFailure::Unavailable => {
+                    ApiError::ServiceUnavailable("direct source unavailable".into())
+                }
+            })?;
+        let crate::transcode::local_direct::LocalDirectOpen {
+            owner,
+            guard,
+            length,
+        } = opened;
+        let plan = plan_file_range(headers, method, length);
+        let region = match plan {
+            FileRangePlan::Partial { start, end } if *method == Method::GET => {
+                Some((start, end - start + 1))
+            }
+            FileRangePlan::Full if *method == Method::GET && length > 0 => Some((0, length)),
+            _ => None,
+        };
+        let body = match region {
+            Some((start, range_length)) => {
+                let request = state.transcode.foreground_source_request(
+                    file,
+                    &format!("original-range-{}", file.id),
+                    uuid::Uuid::new_v4(),
+                    plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Transfer,
+                );
+                let transfer = if let Some(request) = request {
+                    let version = owner.object_version().map_err(|_| {
+                        ApiError::ServiceUnavailable("direct source identity unavailable".into())
+                    })?;
+                    Some(
+                        crate::source_custody::DirectTransfer::start(
+                            request,
+                            &version,
+                            start,
+                            range_length,
+                        )
+                        .await
+                        .map_err(ApiError::Internal)?,
+                    )
+                } else {
+                    None
+                };
+                let read = owner.begin_body().map_err(|_| {
+                    ApiError::ServiceUnavailable("direct source unavailable".into())
+                })?;
+                local_admitted_body(owner, read, guard, start, range_length, transfer)
+            }
+            _ => {
+                drop((owner, guard));
+                Body::empty()
+            }
+        };
+        let (status, fields) = file_range_head(plan, length, content_type(&file.path));
+        let mut response = (status, body).into_response();
+        for (name, value) in fields {
+            response.headers_mut().insert(
+                name,
+                HeaderValue::from_str(&value).map_err(|e| ApiError::Internal(e.to_string()))?,
+            );
+        }
+        Ok(response)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn local_admitted_body(
+    owner: std::sync::Arc<
+        plurx_core::adaptive_resources::runtime::direct_source::DirectSourceOwner,
+    >,
+    read: plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBody,
+    guard: crate::transcode::local_direct::LocalDirectGuard,
+    start: u64,
+    length: u64,
+    transfer: Option<crate::source_custody::DirectTransfer>,
+) -> Body {
+    let stream = futures_util::stream::try_unfold(
+        (owner, read, guard, start, length, transfer),
+        |(owner, read, guard, offset, remaining, mut transfer)| async move {
+            if remaining == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let chunk = remaining.min(64 * 1024) as usize;
+            let (chunk, activity) = match transfer.as_mut() {
+                Some(transfer) => {
+                    let (chunk, activity) = transfer.reserve_read(chunk).await?;
+                    (chunk, Some(activity))
+                }
+                None => (chunk, None),
+            };
+            let permit = std::sync::Arc::clone(&super::shared_source_playback::SOURCE_READ_JOBS)
+                .acquire_owned()
+                .await
+                .map_err(std::io::Error::other)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+            let buffer = owner
+                .read_at_with_guard(&read, offset, chunk, permit, deadline, activity)
+                .await
+                .map_err(std::io::Error::other)?;
+            if buffer.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "direct source truncated",
+                ));
+            }
+            let actual = buffer.len() as u64;
+            let next = offset
+                .checked_add(actual)
+                .ok_or_else(|| std::io::Error::other("direct offset overflow"))?;
+            let bytes = bytes::Bytes::from_owner(buffer);
+            guard.note_emitted(actual, deadline);
+            Ok(Some((
+                bytes,
+                (owner, read, guard, next, remaining - actual, transfer),
+            )))
+        },
+    );
+    Body::from_stream(stream)
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn serve_original_file_range(
     state: &AppState,
     file: &MediaFile,
     headers: &HeaderMap,
@@ -3922,6 +4369,10 @@ pub(crate) async fn serve_original_file_range(
     Ok(response)
 }
 
+/// Legacy raw-file range serving on unsupported platforms, and the range
+/// parser's fixture reference on Linux. Production Linux handlers use the
+/// registered admitted owner above.
+#[cfg(any(test, not(target_os = "linux")))]
 pub(crate) async fn serve_file_range(
     path: &Path,
     headers: &HeaderMap,
@@ -4013,6 +4464,8 @@ struct RemuxSpec<'a> {
     /// Process-wide quorum authority. Its monotonic generation makes a loss
     /// observable even when recovery is published before this task runs.
     serving: tokio::sync::watch::Receiver<crate::serving_fence::ServingState>,
+    #[cfg(target_os = "linux")]
+    protection: std::sync::Arc<ProtectedOriginalWork>,
 }
 
 /// Cancels the independent child owner when the HTTP body is dropped. The
@@ -4069,7 +4522,74 @@ fn spawn_remux_process_owner(
         admitted_generation,
         registry_guard,
         None,
+        #[cfg(target_os = "linux")]
+        None,
     )
+}
+
+#[cfg(target_os = "linux")]
+struct RemuxProtection {
+    lane: std::sync::Arc<ProtectedOriginalWork>,
+    stderr: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+struct PendingRemuxInput {
+    input: Option<crate::source_input::SourceInput>,
+    protection: std::sync::Arc<ProtectedOriginalWork>,
+}
+
+#[cfg(target_os = "linux")]
+impl PendingRemuxInput {
+    async fn open(
+        request: crate::source_custody::SourceRequest,
+        protection: std::sync::Arc<ProtectedOriginalWork>,
+    ) -> Result<Self, ApiError> {
+        // The request observes this one original native open. Its result also
+        // owns actual cleanup if the observer leaves before taking it.
+        tokio::spawn(async move {
+            let input = plurx_core::process::bounded::with_original_work_keeper(
+                protection.clone(),
+                crate::source_input::SourceInput::open(request, "progressive-remux"),
+            )
+            .await
+            .map_err(ApiError::Internal)?;
+            protection.track_original(true);
+            Ok(Self {
+                input: Some(input),
+                protection,
+            })
+        })
+        .await
+        .map_err(|error| ApiError::Internal(format!("progressive source worker: {error}")))?
+    }
+
+    fn into_input(mut self) -> crate::source_input::SourceInput {
+        self.input
+            .take()
+            .expect("one prepared original remux source")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PendingRemuxInput {
+    fn drop(&mut self) {
+        if let Some(input) = self.input.take() {
+            let protection = self.protection.clone();
+            // If the runtime cannot run the actual cleanup, the armed lane
+            // preserves the original uncertainty.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    match input.close_and_wait().await {
+                        Ok(()) => protection.track_original(false),
+                        Err(error) => {
+                            tracing::warn!(%error, "abandoned remux source is still settling")
+                        }
+                    }
+                });
+            }
+        }
+    }
 }
 
 fn spawn_remux_process_owner_with_source(
@@ -4079,6 +4599,7 @@ fn spawn_remux_process_owner_with_source(
     admitted_generation: u64,
     registry_guard: Option<crate::progressive::StreamGuard>,
     source_custody: Option<crate::source_input::SourceInput>,
+    #[cfg(target_os = "linux")] protection: Option<RemuxProtection>,
 ) -> (
     RemuxProcessGuard,
     tokio_util::sync::CancellationToken,
@@ -4088,8 +4609,10 @@ fn spawn_remux_process_owner_with_source(
     let owner_cancel = cancel.clone();
     let fenced = tokio_util::sync::CancellationToken::new();
     let owner_fenced = fenced.clone();
+    #[cfg(target_os = "linux")]
+    let process_group = child.id().and_then(|id| i32::try_from(id).ok());
     let task = tokio::spawn(async move {
-        let _child_job = child_job;
+        let job = child_job;
         let mut source_custody = source_custody;
         // Registration belongs to the process lifetime. It disappears on
         // natural exit, body drop, or serving loss—not merely when Hyper next
@@ -4102,6 +4625,8 @@ fn spawn_remux_process_owner_with_source(
         // (or, at startup, a response not yet sent), and only this owner can
         // tell it that a loss outlasted the grace.
         let mut exited = false;
+        #[cfg(target_os = "linux")]
+        let mut original_closed = false;
         // `Some(reason)`: the stream ends because authority is gone.
         let fenced_out: Option<&'static str> = loop {
             let authority = *serving.borrow_and_update();
@@ -4139,14 +4664,12 @@ fn spawn_remux_process_owner_with_source(
             }
             tokio::select! {
                 status = child.wait(), if !exited => {
-                    if let Err(error) = status {
-                        tracing::warn!(%error, "waiting for remux ffmpeg failed");
-                        if let Some(custody)=source_custody.take() { custody.cleanup_pending(); }
-                    }
+                    let closed = close_remux_source(status, source_custody.take()).await;
+                    #[cfg(target_os = "linux")]
+                    { original_closed = closed; }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = closed;
                     exited = true;
-                    if let Some(input)=source_custody.take() {
-                        if let Err(error)=input.close_and_wait().await {tracing::warn!(%error,"progressive original input settlement failed");}
-                    }
                     drop(registry_guard.take());
                 }
                 () = owner_cancel.cancelled() => break None,
@@ -4170,23 +4693,54 @@ fn spawn_remux_process_owner_with_source(
             if child.try_wait().ok().flatten().is_none() {
                 let _ = child.kill().await;
             }
-            match child.wait().await {
-                Ok(_) => {
-                    if let Some(input) = source_custody.take() {
-                        if let Err(error) = input.close_and_wait().await {
-                            tracing::warn!(%error,"progressive original input settlement failed");
-                        }
-                    }
-                }
-                Err(_) => {
-                    if let Some(custody) = source_custody.take() {
-                        custody.cleanup_pending();
+            let closed = close_remux_source(child.wait().await, source_custody.take()).await;
+            #[cfg(target_os = "linux")]
+            {
+                original_closed = closed;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = closed;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(RemuxProtection { lane, stderr }) = protection {
+            let stderr_closed = stderr.await.is_ok();
+            drop(child);
+            drop(job);
+            if original_closed && stderr_closed {
+                if let Some(group) = process_group {
+                    if matches!(
+                        plurx_core::process::bounded::source_group_quiescent(group, false).await,
+                        Ok(true)
+                    ) {
+                        lane.track_original(false);
                     }
                 }
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        drop(job);
     });
     (RemuxProcessGuard { cancel }, fenced, task)
+}
+
+async fn close_remux_source(
+    status: std::io::Result<std::process::ExitStatus>,
+    source: Option<crate::source_input::SourceInput>,
+) -> bool {
+    if let Err(error) = status {
+        tracing::warn!(%error, "waiting for remux ffmpeg failed");
+        if let Some(source) = source {
+            source.cleanup_pending();
+        }
+        return false;
+    }
+    if let Some(source) = source {
+        if let Err(error) = source.close_and_wait().await {
+            tracing::warn!(%error, "progressive original input settlement failed");
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether the progressive body may publish now: serving authority is held,
@@ -4396,6 +4950,8 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         readrate,
         tracked,
         mut serving,
+        #[cfg(target_os = "linux")]
+        protection,
     } = spec;
     let admitted_generation = {
         let authority = *serving.borrow_and_update();
@@ -4525,7 +5081,14 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         .map_err(ApiError::Internal)?;
     #[cfg(not(windows))]
     let descriptors = crate::producer_spawn::Descriptors::default();
-    let source_custody = match source_request {
+    let mut source_custody = match source_request {
+        #[cfg(target_os = "linux")]
+        Some(request) => Some(
+            PendingRemuxInput::open(request, protection.clone())
+                .await?
+                .into_input(),
+        ),
+        #[cfg(not(target_os = "linux"))]
         Some(request) => Some(
             crate::source_input::SourceInput::open(request, "progressive-remux")
                 .await
@@ -4533,6 +5096,8 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         ),
         None => None,
     };
+    #[cfg(target_os = "linux")]
+    protection.track_original(true);
     let args = crate::source_input::source_args(
         &args,
         path,
@@ -4540,12 +5105,7 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         source_custody.as_ref().map(|input| input.url()),
     );
     let program = ffmpeg_bin();
-    let crate::producer_spawn::Spawned {
-        child,
-        child_job,
-        stdout,
-        stderr,
-    } = crate::producer_spawn::spawn(
+    let spawn = crate::producer_spawn::spawn(
         Path::new(&program),
         &args,
         crate::producer_spawn::SpawnOptions {
@@ -4559,8 +5119,23 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
             env: &[],
             work: crate::process_control::ChildWork::realtime("playback remux"),
         },
-    )
-    .map_err(ApiError::Internal)?;
+    );
+    let crate::producer_spawn::Spawned {
+        child,
+        child_job,
+        stdout,
+        stderr,
+    } = match spawn {
+        Ok(spawn) => spawn,
+        Err(error) => {
+            if let Some(source) = source_custody.take() {
+                if let Err(cleanup_error) = source.close_and_wait().await {
+                    tracing::warn!(%cleanup_error, "failed remux start's source is still settling");
+                }
+            }
+            return Err(ApiError::Internal(error));
+        }
+    };
 
     let (tracked_stream, guard) = match tracked {
         Some((s, g)) => (Some(s), Some(g)),
@@ -4579,7 +5154,9 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         let generation = p.begin_attempt();
         (p, generation)
     });
-    tokio::spawn(consume_remux_stderr(stderr, telemetry));
+    let stderr = tokio::spawn(consume_remux_stderr(stderr, telemetry));
+    #[cfg(not(target_os = "linux"))]
+    drop(stderr);
 
     // The owner takes the child before anything else can wait, so a loss of
     // serving authority during the origin probe is resolved by the same grace
@@ -4592,6 +5169,11 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         admitted_generation,
         owner_guard,
         source_custody,
+        #[cfg(target_os = "linux")]
+        Some(RemuxProtection {
+            lane: protection.clone(),
+            stderr,
+        }),
     );
 
     // Probe after the remux starts opening the source, matching the HLS copy
@@ -4599,11 +5181,35 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
     // `make_zero` makes the preceding keyframe local time zero, so the
     // requested seek is not an accurate source-time origin for copied video.
     let start_seconds = start.unwrap_or(0.0).max(0.0);
+    #[cfg(target_os = "linux")]
+    let origin = {
+        let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
+            protection.clone();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let cancel_on_drop = cancellation.clone().drop_guard();
+        let path = path.to_owned();
+        let worker = tokio::spawn(async move {
+            plurx_core::process::bounded::with_original_work_keeper(
+                keeper,
+                plurx_core::process::bounded::cancellable(
+                    cancellation,
+                    crate::transcode::probe_media_origin(&path, start_seconds),
+                ),
+            )
+            .await
+        });
+        async move {
+            let _cancel_on_drop = cancel_on_drop;
+            worker.await.unwrap_or(start_seconds)
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let origin = crate::transcode::probe_media_origin(path, start_seconds);
     let media_origin_seconds = tokio::select! {
         origin = bounded_progressive_media_origin(
             start_seconds,
             PROGRESSIVE_MEDIA_ORIGIN_PROBE_TIMEOUT,
-            crate::transcode::probe_media_origin(path, start_seconds),
+            origin,
         ) => origin,
         () = fenced.cancelled() => {
             return Err(ApiError::ServiceUnavailable(
@@ -4640,6 +5246,8 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         HeaderValue::from_str(&media_origin_ms.to_string())
             .expect("a signed integer is a valid HTTP header value"),
     );
+    #[cfg(target_os = "linux")]
+    let response = protect_body(response, protection);
     Ok(response)
 }
 

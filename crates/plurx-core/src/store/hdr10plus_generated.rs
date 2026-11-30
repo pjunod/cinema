@@ -66,6 +66,18 @@ pub struct Hdr10PlusGeneration {
 struct StoredShot(i64, i64, String);
 
 impl Hdr10PlusGeneration {
+    /// The message for the source picture presenting at `pts` (the scan's
+    /// time base): its shot's, `[first_pts, end_pts)`, or none past every
+    /// shot.
+    pub fn payload_at(&self, pts: i64) -> Option<std::sync::Arc<[u8]>> {
+        let index = self
+            .shots
+            .partition_point(|shot| shot.first_pts <= pts)
+            .checked_sub(1)?;
+        let shot = &self.shots[index];
+        (pts < shot.end_pts).then(|| std::sync::Arc::from(shot.payload.as_slice()))
+    }
+
     /// A successful scan, with its digest computed over the shots.
     pub fn succeeded(
         file_id: i64,

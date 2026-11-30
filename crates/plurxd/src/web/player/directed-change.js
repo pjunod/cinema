@@ -613,8 +613,17 @@ function subtitleReadinessUnavailableNotice(player,delivery){
   return true;
 }
 function nativeHlsSubtitleOrdinal(player,index){
-  const native=(player&&player.subs||[]).filter(s=>s.native===true);
-  return native.findIndex(s=>s.index===index);
+  const track=player?.subs?.find(track=>track.index===index);
+  if(!track?.native)return -1;
+  // A local decision and its later HLS create can see different catalogs.
+  // Select a remembered saved track through the ID-bound sidecar on this file.
+  if((player.fileContext==null||player.fileContext.source_ref?.kind==="local")&&track.downloaded_subtitle_id
+    &&player.preplay?.subtitleTrackId===track.downloaded_subtitle_id)return -1;
+  // Refreshing the file's catalog does not add renditions to the attached HLS master.
+  const native=player.mediaAttachment?.nativeSubtitles||player.subs.filter(track=>track.native===true);
+  return native.findIndex(rendition=>track.downloaded_subtitle_id
+    ? rendition.downloaded_subtitle_id===track.downloaded_subtitle_id
+    : rendition.index===index&&!rendition.downloaded_subtitle_id);
 }
 // Re-selecting a subtitle rendition asks the HLS engine for the current
 // segment again. Video stays attached throughout; this is subtitle I/O only.

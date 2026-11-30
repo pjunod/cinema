@@ -198,26 +198,31 @@ pub(super) async fn exact_hls_context_at(
     // playlist request can never allocate without limit. VOD init bytes come
     // through their own registry; live bytes retain the internal delivery
     // tracker that keeps this probe out of player throughput telemetry.
-    let mut init = Vec::new();
+    let init;
     match state
         .transcode
         .vod_segment_before(session, &init_object, deadline)
         .await
     {
         Some(crate::transcode::VodResponsePublication {
-            result: Ok(Some(ready)),
+            result: Ok(Some(mut ready)),
             ..
         }) => {
             if ready.len > INIT_INSPECTION_LIMIT_BYTES {
                 return Err(HlsInitInspectionError::invalid());
             }
-            init.reserve(ready.len as usize);
-            let mut reader = ready.file.take(ready.len);
-            let read = reader
-                .read_to_end(&mut init)
+            init = ready
+                .file
+                .read_all_bounded(INIT_INSPECTION_LIMIT_BYTES, deadline)
                 .await
-                .map_err(|_| HlsInitInspectionError::unavailable())?;
-            if read as u64 != ready.len {
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                        HlsInitInspectionError::invalid()
+                    } else {
+                        HlsInitInspectionError::unavailable()
+                    }
+                })?;
+            if init.len() as u64 != ready.len {
                 return Err(HlsInitInspectionError::invalid());
             }
         }
@@ -237,7 +242,8 @@ pub(super) async fn exact_hls_context_at(
                 Err(
                     error @ (crate::vodserve::VodError::ProducerFailed(_)
                     | crate::vodserve::VodError::CapacityUnavailable { .. }
-                    | crate::vodserve::VodError::PublicationFailed(_)),
+                    | crate::vodserve::VodError::PublicationFailed(_)
+                    | crate::vodserve::VodError::FiniteMaterialization(_)),
                 ),
             ..
         })
@@ -250,7 +256,7 @@ pub(super) async fn exact_hls_context_at(
             )));
         }
         None => {
-            let opened = match state
+            let mut opened = match state
                 .transcode
                 .rolling_init_for_inspection_before(session, &init_object, deadline)
                 .await
@@ -290,28 +296,52 @@ pub(super) async fn exact_hls_context_at(
                 delivery.finish_without_body();
                 return Err(HlsInitInspectionError::invalid());
             }
-            init.reserve(opened.len as usize);
             // No response body exists here — this is the playlist generator
             // reading `hvcC` for itself.
             delivery.expect_at_most(opened.len);
             let started = Instant::now();
-            let mut reader = opened.file.take(opened.len);
-            match reader.read_to_end(&mut init).await {
+            init = match opened
+                .file
+                .read_all_bounded(INIT_INSPECTION_LIMIT_BYTES, deadline)
+                .await
+            {
                 Ok(bytes) => {
-                    delivery.note_read(bytes as u64, started.elapsed());
+                    delivery.note_read(bytes.len() as u64, started.elapsed());
                     delivery.finish();
-                    if bytes as u64 != opened.len {
+                    if bytes.len() as u64 != opened.len {
                         return Err(HlsInitInspectionError::invalid());
                     }
+                    bytes
                 }
                 Err(error) => {
                     delivery.fail(&error);
                     return Err(HlsInitInspectionError::unavailable());
                 }
-            }
+            };
         }
     }
+    // This guard precedes parser allocation and outlives all temporary track
+    // and codec-location vectors. It reserves from the actual finite payload's
+    // partition; local legacy bytes retain their existing ownership path.
+    #[cfg(unix)]
+    let _metadata_memory = init
+        .reserve_metadata_workspace(
+            plurx_core::fmp4::BorrowedInit::metadata_workspace_bytes(init_inspection_bounds())
+                .map_err(|_| HlsInitInspectionError::unavailable())?,
+        )
+        .map_err(|_| HlsInitInspectionError::unavailable())?;
     bind_hls_init_context(context, &init, sample_entry)
+}
+
+fn init_inspection_bounds() -> plurx_core::fmp4::FragmentReaderBounds {
+    let inspection_limit = INIT_INSPECTION_LIMIT_BYTES as usize;
+    plurx_core::fmp4::FragmentReaderBounds {
+        buffer_bytes: inspection_limit,
+        unit_bytes: inspection_limit,
+        max_tracks: 8,
+        max_runs: 1,
+        max_samples: 1,
+    }
 }
 
 fn bind_hls_init_context(
@@ -319,11 +349,10 @@ fn bind_hls_init_context(
     init: &[u8],
     sample_entry: &str,
 ) -> Result<crate::transcode::HlsContext, HlsInitInspectionError> {
-    let mut reader = plurx_core::fmp4::FragmentReader::new();
-    reader.push(init);
-    let parsed = match reader.next_unit() {
-        Ok(Some(plurx_core::fmp4::Unit::Init(init))) => init,
-        Ok(Some(_)) | Ok(None) | Err(plurx_core::fmp4::Fmp4Error::Malformed(_)) => {
+    let bounds = init_inspection_bounds();
+    let parsed = match plurx_core::fmp4::BorrowedInit::parse(init, bounds) {
+        Ok(parsed) => parsed,
+        Err(plurx_core::fmp4::Fmp4Error::Malformed(_)) => {
             return Err(HlsInitInspectionError::invalid());
         }
         Err(
@@ -344,7 +373,7 @@ fn bind_hls_init_context(
         return Err(HlsInitInspectionError::invalid());
     }
     if matches!(sample_entry, "hvc1" | "dvh1") {
-        match plurx_core::fmp4::hevc_parameter_sets_complete(&parsed) {
+        match parsed.hevc_parameter_sets_complete() {
             Ok(true) => {}
             Ok(false) | Err(plurx_core::fmp4::Fmp4Error::Malformed(_)) => {
                 return Err(HlsInitInspectionError::invalid());
@@ -356,7 +385,7 @@ fn bind_hls_init_context(
         }
     }
     if sample_entry != "avc1" {
-        match plurx_core::fmp4::validate_hevc_sample_entries(&parsed) {
+        match parsed.validate_hevc_sample_entries() {
             Ok(plurx_core::fmp4::HevcSampleEntryLayout::Single) => {}
             Ok(plurx_core::fmp4::HevcSampleEntryLayout::NotHevc)
             | Ok(plurx_core::fmp4::HevcSampleEntryLayout::Multiple { .. }) => {
@@ -372,7 +401,7 @@ fn bind_hls_init_context(
         }
     }
     let derived = if sample_entry == "avc1" {
-        match plurx_core::fmp4::avc_rfc6381_codec(&parsed) {
+        match parsed.avc_rfc6381_codec() {
             Ok(Some(codec)) => Some(codec),
             Ok(None) | Err(plurx_core::fmp4::Fmp4Error::Malformed(_)) => {
                 return Err(HlsInitInspectionError::invalid());

@@ -444,9 +444,7 @@ fn http_route_group(path: &str) -> usize {
         "/api/v1/items/{id}"
         | "/api/v1/files/{id}/subtitles/search"
         | "/api/v1/files/{id}/subtitles/download"
-        | "/api/v1/files/{id}/subtitles/transcribe"
-        | "/api/v1/files/{id}/subtitle-text-translation/options"
-        | "/api/v1/files/{id}/subtitle-translation/options"
+        | "/api/v1/files/{id}/ai-subtitles"
         | "/api/v1/files/{id}/subtitle-translation/assets"
         | "/api/v1/items/{id}/classification"
         | "/api/v1/items/{id}/photo"
@@ -557,8 +555,12 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/items/{id}/unscrobble"
         | "/api/v1/files/{id}/decision"
         | "/api/v1/files/{id}/hls/startup-decision"
-        | "/api/v1/files/{id}/subtitle-translation"
         | "/api/v1/subtitle-translation/operations/{id}"
+        | "/api/v1/ai-subtitles/operations/{id}"
+        | "/api/v1/ai-subtitles/operations/{id}/cues"
+        | "/api/v1/ai-subtitles/operations/{id}/viewer"
+        | "/api/v1/ai-subtitles/operations/{id}/stop"
+        | "/api/v1/files/{id}/subtitles/{index}"
         | "/api/v1/subtitle-translation/operations/{id}/demands/{demand}"
         | "/api/v1/subtitle-translation/operations/{id}/stop"
         | "/api/v1/subtitle-translation/operations/{id}/retry"
@@ -610,6 +612,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/hls/{session}/master.m3u8"
         | "/api/v1/hls/{session}/index.m3u8"
         | "/api/v1/hls/{session}/video.m3u8"
+        | "/api/v1/hls/{session}/prepared-video.m3u8"
         | "/api/v1/hls/{session}/subs/{index}/index.m3u8"
         | "/api/v1/hls/{session}/subs/{index}/{segment}"
         | "/api/v1/hls/{session}/status"
@@ -652,20 +655,12 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/server/node"
         | crate::discovery::PATH
         | "/api/v1/settings"
-        | "/api/v1/subtitle-transcription"
-        | "/api/v1/subtitle-translation"
-        | "/api/v1/subtitle-translation/models"
-        | "/api/v1/subtitle-text-translation/config"
-        | "/api/v1/subtitle-text-translation/models"
-        | "/api/v1/subtitle-text-translation/models/install"
-        | "/api/v1/subtitle-text-translation/models/verify"
-        | "/api/v1/files/{id}/subtitles/{index}/translation"
+        | "/api/v1/ai-subtitles/settings"
+        | "/api/v1/ai-subtitles/preferences"
+        | "/api/v1/files/{id}/subtitles/{index}/timing"
+        | "/api/v1/settings/transcode-capacity"
         | "/api/v1/subtitle-text-translation/jobs/{id}"
         | "/api/v1/subtitle-text-translation/jobs/{id}/retry"
-        | "/api/v1/subtitle-transcription/managed"
-        | "/api/v1/subtitle-transcription/models"
-        | "/api/v1/subtitle-transcription/models/{id}/install"
-        | "/api/v1/subtitle-transcription/models/{id}/verify"
         | "/api/v1/subtitle-transcription/jobs/{id}"
         | "/api/v1/subtitle-provider"
         | "/api/v1/developer/readiness"
@@ -788,6 +783,11 @@ fn http_route_group(path: &str) -> usize {
         | hls::QUALITY_SCHEDULE_PATH
         | hls::RETAIN_OUTPUT_PATH
         | crate::media_sessions::CONTROL_PATH => 7,
+        #[cfg(target_os = "linux")]
+        crate::media_sessions::ADAPTIVE_ATTEMPT_PREPARE_PATH
+        | crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH
+        | crate::media_sessions::ADAPTIVE_ATTEMPT_CANCEL_PATH
+        | crate::media_sessions::ADAPTIVE_ATTEMPT_STATUS_PATH => 7,
         _ => 8,
     }
 }
@@ -1733,10 +1733,6 @@ pub fn router(state: AppState) -> Router {
         .route("/settings", get(system::get_settings))
         .route("/system/https", get(https_admin::get))
         .route("/system/https/certificate", get(https_admin::certificate))
-        .route(
-            "/subtitle-transcription",
-            get(crate::subtitle_transcription::settings),
-        )
         .route("/subtitle-provider", get(subtitle_downloads::settings))
         // Advisory only. The Developer section lists what must be true
         // before each switch is safe; this is the other half — what this
@@ -1999,33 +1995,16 @@ pub fn router(state: AppState) -> Router {
             delete(users::revoke_user_device),
         )
         .route(
-            "/subtitle-transcription",
-            put(crate::subtitle_transcription::update_settings),
+            "/ai-subtitles/settings",
+            get(crate::ai_subtitles::get_settings).put(crate::ai_subtitles::put_settings),
         )
         .route(
-            "/subtitle-text-translation/config",
-            get(crate::subtitle_text_translation::api::settings)
-                .put(crate::subtitle_text_translation::api::update_settings),
+            "/ai-subtitles/preferences",
+            get(crate::ai_subtitles::preferences::get).put(crate::ai_subtitles::preferences::put),
         )
         .route(
-            "/subtitle-text-translation/models",
-            get(crate::subtitle_text_translation::api::models),
-        )
-        .route(
-            "/subtitle-text-translation/models/install",
-            post(crate::subtitle_text_translation::api::install),
-        )
-        .route(
-            "/subtitle-text-translation/models/verify",
-            post(crate::subtitle_text_translation::api::verify),
-        )
-        .route(
-            "/files/{id}/subtitle-text-translation/options",
-            get(crate::subtitle_text_translation::api::options),
-        )
-        .route(
-            "/files/{id}/subtitles/{index}/translation",
-            post(crate::subtitle_text_translation::api::create),
+            "/files/{id}/subtitles/{index}/timing",
+            get(crate::ai_subtitles::timing::get).put(crate::ai_subtitles::timing::put),
         )
         .route(
             "/subtitle-text-translation/jobs/{id}",
@@ -2036,21 +2015,29 @@ pub fn router(state: AppState) -> Router {
             post(crate::subtitle_text_translation::api::retry),
         )
         .route(
-            "/subtitle-translation",
-            get(crate::subtitle_translation::api::settings)
-                .put(crate::subtitle_translation::api::update_settings),
+            "/files/{id}/ai-subtitles",
+            get(crate::ai_subtitles::routes::describe).post(crate::ai_subtitles::routes::start),
         )
         .route(
-            "/subtitle-translation/models",
-            get(crate::subtitle_translation::api::models),
+            "/ai-subtitles/operations/{id}",
+            get(crate::ai_subtitles::routes::status),
         )
         .route(
-            "/files/{id}/subtitle-translation/options",
-            get(crate::subtitle_translation::api::options),
+            "/ai-subtitles/operations/{id}/cues",
+            get(crate::ai_subtitles::routes::cues),
         )
         .route(
-            "/files/{id}/subtitle-translation",
-            post(crate::subtitle_translation::api::create),
+            "/ai-subtitles/operations/{id}/viewer",
+            put(crate::ai_subtitles::routes::update_viewer)
+                .delete(crate::ai_subtitles::routes::release_viewer),
+        )
+        .route(
+            "/ai-subtitles/operations/{id}/stop",
+            post(crate::ai_subtitles::routes::release_viewer),
+        )
+        .route(
+            "/files/{id}/subtitles/{index}",
+            axum::routing::delete(crate::ai_subtitles::routes::delete_track),
         )
         .route(
             "/files/{id}/subtitle-translation/assets",
@@ -2094,31 +2081,14 @@ pub fn router(state: AppState) -> Router {
             get(crate::subtitle_translation::api::segment),
         )
         .route(
-            "/subtitle-transcription/managed",
-            get(crate::subtitle_models::api::settings)
-                .put(crate::subtitle_models::api::update_settings),
-        )
-        .route(
-            "/subtitle-transcription/models",
-            get(crate::subtitle_models::api::models),
-        )
-        .route(
-            "/subtitle-transcription/models/{id}/install",
-            post(crate::subtitle_models::install),
-        )
-        .route(
-            "/subtitle-transcription/models/{id}/verify",
-            post(crate::subtitle_models::verify),
-        )
-        .route(
             "/subtitle-transcription/jobs/{id}",
             get(crate::subtitle_models::api::job),
         )
-        .route(
-            "/files/{id}/subtitles/transcribe",
-            get(crate::subtitle_models::api::options).post(crate::subtitle_models::generate),
-        )
         .route("/settings", put(system::update_settings))
+        .route(
+            "/settings/transcode-capacity",
+            put(system::update_resource_capacity),
+        )
         .route(
             "/system/https",
             put(https_admin::put).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -2390,6 +2360,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/hls/{session}/index.m3u8", get(hls::playlist))
         .route("/hls/{session}/video.m3u8", get(hls::video_playlist))
+        .route(
+            "/hls/{session}/prepared-video.m3u8",
+            get(hls::prepared_video_playlist),
+        )
         .route(
             "/hls/{session}/subs/{index}/index.m3u8",
             get(hls::subtitle_playlist),
@@ -2682,6 +2656,7 @@ pub fn router(state: AppState) -> Router {
                 crate::media_sessions::MAX_CONTROL_REQUEST_BYTES,
             )),
         )
+        .merge(internal_media_sessions::adaptive_attempt_router())
         .merge(shared_receiver_playback::internal_forwarding_router())
         .route(
             crate::media_sessions::ACTIVATE_PATH,
@@ -3408,9 +3383,52 @@ async fn desktop_http_admission_gate(
         )
             .into_response();
     };
-    next.run(request)
-        .await
-        .map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, Some(admission))))
+    with_http_restart_admission(admission, next.run(request)).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+tokio::task_local! {
+    static HTTP_RESTART_ADMISSION: std::cell::RefCell<Option<HttpRestartAdmission>>;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn with_http_restart_admission(
+    admission: crate::serving_fence::RestartAdmission,
+    response: impl std::future::Future<Output = Response>,
+) -> Response {
+    let mut scope = std::pin::pin!(HTTP_RESTART_ADMISSION.scope(
+        std::cell::RefCell::new(Some(HttpRestartAdmission::Original { _owner: admission })),
+        response,
+    ));
+    let response = scope.as_mut().await;
+    let admission = scope
+        .as_mut()
+        .take_value()
+        .and_then(std::cell::RefCell::into_inner);
+    response.map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, admission)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn retain_relay_restart_admission(
+) -> Option<std::sync::Arc<crate::serving_fence::RestartAdmission>> {
+    HTTP_RESTART_ADMISSION
+        .try_with(|admission| {
+            let mut admission = admission.borrow_mut();
+            let owner = match admission.take()? {
+                HttpRestartAdmission::Original { _owner: owner } => std::sync::Arc::new(owner),
+                HttpRestartAdmission::Shared(owner) => owner,
+            };
+            *admission = Some(HttpRestartAdmission::Shared(std::sync::Arc::clone(&owner)));
+            Some(owner)
+        })
+        .ok()
+        .flatten()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn retain_relay_restart_admission(
+) -> Option<std::sync::Arc<crate::serving_fence::RestartAdmission>> {
+    None
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn desktop_http_admission_gate(
@@ -3421,17 +3439,22 @@ async fn desktop_http_admission_gate(
     next.run(request).await
 }
 
+enum HttpRestartAdmission {
+    Original {
+        _owner: crate::serving_fence::RestartAdmission,
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Shared(std::sync::Arc<crate::serving_fence::RestartAdmission>),
+}
+
 /// Direct response bodies (including Range reconnects) own admission until
 /// delivery finishes or the connection closes, rather than merely to headers.
 struct RestartAdmissionBody {
     body: axum::body::Body,
-    _admission: Option<crate::serving_fence::RestartAdmission>,
+    _admission: Option<HttpRestartAdmission>,
 }
 impl RestartAdmissionBody {
-    fn new(
-        body: axum::body::Body,
-        mut admission: Option<crate::serving_fence::RestartAdmission>,
-    ) -> Self {
+    fn new(body: axum::body::Body, mut admission: Option<HttpRestartAdmission>) -> Self {
         if http_body::Body::is_end_stream(&body) {
             admission.take();
         }
@@ -3521,8 +3544,12 @@ async fn serving_gate(
     };
     let Some(policy) = state.cluster.http_refusal(request.uri().path()) else {
         let response = next.run(request).await;
-        return response
-            .map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, restart_admission)));
+        return response.map(|body| {
+            axum::body::Body::new(RestartAdmissionBody::new(
+                body,
+                restart_admission.map(|owner| HttpRestartAdmission::Original { _owner: owner }),
+            ))
+        });
     };
 
     let mut response = (

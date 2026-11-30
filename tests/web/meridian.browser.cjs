@@ -169,7 +169,7 @@ test("Integrations stays open when a focused header search receives an autofill-
   for(const layout of ["classic","catalog","theater","meridian"]){
    const {page,errors,requests}=await fixture(browser,{layout,admin:true});
    await page.goto("http://meridian.test/#/settings/integrations");
-   await page.getByRole("button",{name:"Configure OpenSubtitles"}).waitFor();
+   await page.getByRole("heading",{name:"Integrations",exact:true}).waitFor();
    const field=page.locator("#q");
    await field.focus();
    await field.evaluate(q=>{

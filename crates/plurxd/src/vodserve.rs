@@ -19,7 +19,7 @@
 //! - **The producer driver** turns wait-pool and reader demand into
 //!   [`prodsched::decide`](crate::prodsched::decide) →
 //!   [`prodexec::next_step`](crate::prodexec::next_step) →
-//!   [`ProducerSlot::perform`], and spawns real `ffmpeg` generations whose
+//!   [`ProducerSlot::perform_with_effect`], and spawns real `ffmpeg` generations whose
 //!   output [`vodgen::run`] cuts on the plan's own boundaries.
 //!
 //! The plan is normative (ledger D10): it is fetched from the store or
@@ -51,7 +51,7 @@ use plurx_core::transcode::{
     COPY_SEGMENT_MAX_SECS, COPY_SEGMENT_SECONDS,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Mutex, Notify, Semaphore};
 
 use crate::copyseg::sanitize_stale_dolby_brand;
@@ -575,6 +575,7 @@ pub struct VodHlsFacts {
 /// session that reused the durable session id.
 #[derive(Clone)]
 pub(crate) struct ResponseOwner {
+    pub(crate) original_subtitle_catalog: bool,
     preferred_start_ms: Option<i64>,
     /// Frozen parent shape; a response-only scalar hint cannot stand in for
     /// a continuous family's independently owned child playlist.
@@ -732,6 +733,13 @@ impl<T> VodPublication<T> {
 /// numbers would make the player diagnose the wrong system.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct VodSessionInfo {
+    /// Actual useful-output service; Unknown stays explicit and pacing is
+    /// separate from production. This diagnostic grants no admission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_service: Option<plurx_core::resource_observation::ServiceObservation>,
+    /// The attached shared soundtrack's original producer, when observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_resource_service: Option<plurx_core::resource_observation::ServiceObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dolby_vision_refit: Option<crate::transcode::RefitPlaybackReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -845,6 +853,10 @@ pub struct VodActivityObservation {
     pub render_state: Option<String>,
     pub position_ms: Option<i64>,
     pub client_runway_ms: Option<i64>,
+    /// Fresh accepted client runway clamped to the server's contiguous,
+    /// materialized frontier. Missing proof is absent, never zero capacity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_runway_ms: Option<u64>,
     pub control_age_ms: Option<u64>,
     pub producer_state: Option<String>,
     pub producer_hold: Option<String>,
@@ -994,6 +1006,19 @@ pub struct VodStart {
     pub(crate) vod_copy_layout: Option<crate::transcode::VodCopyLayout>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl VodStart {
+    pub(crate) fn fixture_muxed(session_id: String, duration_ms: i64) -> Self {
+        Self {
+            incarnation: Arc::new(()),
+            session_id,
+            duration_ms,
+            split: false,
+            vod_copy_layout: None,
+        }
+    }
+}
+
 /// Actual init-verified media and exact catalog provenance for one parent.
 pub(crate) struct VerifiedContinuousFamily {
     pub versioned: bool,
@@ -1126,10 +1151,31 @@ impl<'a> From<&'a SessionRequest> for VodRecipeRequest<'a> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use vod_serve_create::bounded_adaptive_selected_recipe;
+
+/// The actual private graph slot. Its last field reports after returning
+/// the semaphore permit, even when the last alias is released off-task.
+pub(crate) struct ProcessedInstanceAllowance {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    #[cfg(target_os = "linux")]
+    release: std::sync::OnceLock<ProcessedOwnerRelease>,
+}
+
+impl From<tokio::sync::OwnedSemaphorePermit> for ProcessedInstanceAllowance {
+    fn from(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self {
+            _permit: permit,
+            #[cfg(target_os = "linux")]
+            release: std::sync::OnceLock::new(),
+        }
+    }
+}
+
 pub(crate) struct PreparedRootAdmission {
     pub(crate) reuse_scope: Option<[u8; 32]>,
     pub(crate) reused_parent: Option<ProcessedRootReuse>,
-    pub(crate) instance_allowance: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub(crate) instance_allowance: Option<Arc<ProcessedInstanceAllowance>>,
     pub(crate) instance_nonce: Option<[u8; 16]>,
     pub(crate) encoding: Arc<crate::vodencode::Encoding>,
     pub(crate) permit: crate::vodencode::EncodePermit,
@@ -1283,10 +1329,99 @@ impl VodServingAdmissionHooks for NoopVodServingAdmissionHooks {
     }
 }
 
+/// Startup policy for one negotiated ordinary hardware VOD placement.
+/// The original local or remote owner task carries it through preparation.
+#[derive(Clone)]
+pub(crate) struct InitialHardwareStart {
+    deadline: tokio::time::Instant,
+    continuous: plurx_core::cluster::clock::ContinuousDeadline,
+    pub(crate) peer: bool,
+}
+
+impl std::fmt::Debug for InitialHardwareStart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InitialHardwareStart")
+            .field("deadline", &self.deadline)
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InitialHardwareStart {
+    pub(crate) fn local(deadline: tokio::time::Instant) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            Self::with_continuous(
+                deadline,
+                crate::media_pool::create_continuous_activation_deadline()?,
+                false,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = deadline;
+            None
+        }
+    }
+
+    pub(crate) fn peer(
+        deadline: tokio::time::Instant,
+        proof: plurx_core::cluster::clock::ContinuousDeadline,
+    ) -> Option<Self> {
+        Self::with_continuous(deadline, proof, true)
+    }
+
+    fn with_continuous(
+        deadline: tokio::time::Instant,
+        continuous: plurx_core::cluster::clock::ContinuousDeadline,
+        peer: bool,
+    ) -> Option<Self> {
+        let start = Self {
+            deadline: deadline.min(continuous.monotonic_cutoff().ok()?.into()),
+            continuous,
+            peer,
+        };
+        start.entry_is_live().then_some(start)
+    }
+
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    pub(crate) fn entry_is_live(&self) -> bool {
+        tokio::time::Instant::now() < self.deadline && self.continuous.entry_remaining().is_ok()
+    }
+
+    pub(crate) fn grant_cutoff_unix_ms(&self) -> Option<i64> {
+        let now_unix_ms = crate::media_sessions::unix_ms();
+        let remaining = self.continuous.grant_remaining().ok()?.min(
+            self.deadline
+                .checked_duration_since(tokio::time::Instant::now())?,
+        );
+        let remaining_ms = i64::try_from(remaining.as_millis()).ok()?;
+        if remaining_ms == 0 {
+            return None;
+        }
+        now_unix_ms.checked_add(remaining_ms)
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static INITIAL_HARDWARE_START: Option<InitialHardwareStart>;
+}
+
+pub(crate) fn initial_hardware_start() -> Option<InitialHardwareStart> {
+    INITIAL_HARDWARE_START.try_with(Clone::clone).ok().flatten()
+}
+
 struct VodCreateFences<'a> {
     release_fence: Option<VodReleaseFence<'a>>,
     serving_admission: Option<VodServingAdmission>,
     viewer: Option<crate::state::PlaybackViewerDemand>,
+    // Installed only by the private adaptive-attempt entrypoint after its
+    // exact Store Adopt. Resolution may select this Arc, never build another.
+    expected_attempt: Option<(&'a Arc<Rendition>, &'a Arc<AdoptedReaderTerminal>)>,
 }
 
 impl VodServingAdmission {
@@ -1378,6 +1513,8 @@ pub enum VodError {
     /// The producer delivered the entry's fragment; publication did not make
     /// it servable within the deadline. Typed `segment_publication_failed` 502.
     PublicationFailed(String),
+    /// Original charged diagnostic and serialized body shared across waiters.
+    FiniteMaterialization(Arc<crate::waitpool::FiniteWaitFailure>),
     /// 410 — the session ended for good.
     Gone(Terminal),
     /// A wait-pool cap was hit → typed 503, no wait.
@@ -1402,7 +1539,7 @@ pub enum VodSupersedeError {
 pub struct SegmentReady {
     /// Immutable plan duration, rounded outward to milliseconds; init is None.
     pub observed_media_duration_ms: Option<u32>,
-    pub file: tokio::fs::File,
+    pub(crate) file: ready_file::ReadyFile,
     pub len: u64,
     /// Strong: rendition key + plan index + materialization instant + length.
     pub etag: String,
@@ -1419,9 +1556,18 @@ pub struct SegmentReady {
 }
 
 // split: begin vod-reader
+#[path = "vod/client_state.rs"]
+mod client_state;
 #[path = "vod/reader.rs"]
 mod reader;
+use client_state::{DemandTable, ReaderTable};
+#[path = "vod/ready_file.rs"]
+mod ready_file;
 use reader::*;
+#[cfg(target_os = "linux")]
+#[path = "vod/finite_metadata.rs"]
+mod finite_metadata;
+pub(crate) use ready_file::{ReadyBytes, ReadyFile};
 // split: end vod-reader
 
 // split: begin vod-marker-prewarm
@@ -1434,6 +1580,8 @@ use marker_prewarm::*;
 #[path = "vod/session.rs"]
 mod session;
 pub(crate) use session::*;
+#[path = "vod/adaptive_runway.rs"]
+pub(crate) mod adaptive_runway;
 // split: end vod-session
 
 /// Everything the tasks share. `VodServe` is a thin handle over this so the
@@ -1443,6 +1591,17 @@ struct Shared {
     base: PathBuf,
     runtime_cache: PathBuf,
     store: Arc<dyn Store>,
+    resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    #[cfg(target_os = "linux")]
+    ordinary_collector: StdMutex<
+        Option<
+            plurx_core::adaptive_resources::runtime::ordinary_finite_collector::OrdinaryPoolClient,
+        >,
+    >,
+    #[cfg(target_os = "linux")]
+    ordinary_collector_required: AtomicBool,
+    #[cfg(target_os = "linux")]
+    ordinary_collector_draining: AtomicBool,
     /// Files a start was refused `vod_index_pending` for, newest first, for
     /// the node-local fragment-index pass to examine before its round-robin
     /// backlog ([`VodServe::local_index_demand`]). Bounded: it is a priority
@@ -1479,8 +1638,26 @@ struct Shared {
     /// Per-rendition single-flight gates. Slow Store/filesystem/ffmpeg build
     /// work owns only its key; the node-wide rendition registry is held solely
     /// for short lookup/install/remove transactions.
-    rendition_builds: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
+    rendition_builds: shared::RenditionBuildDirectory,
     renditions: Mutex<HashMap<String, Arc<Rendition>>>,
+    /// Exact finite native owner after the rich rendition leaves the serving
+    /// registry. A same-key build must observe this under its build gate.
+    #[cfg(target_os = "linux")]
+    finite_closing: Mutex<std::collections::BTreeMap<String, shared::FiniteClosingRef>>,
+    /// A collected finite close signals this when it starts waiting for its
+    /// application owners and again once it has retired. The transcode
+    /// manager then reconciles adaptive attempts at once, so an attempt's
+    /// application lease and its terminal entry are released on those events
+    /// rather than on the next repair tick.
+    #[cfg(target_os = "linux")]
+    finite_close_progress: Arc<Notify>,
+    /// A successor generation waiting for its key's finite close to hand
+    /// over the predecessor's charge, compatibility share and cache grant.
+    #[cfg(target_os = "linux")]
+    pending_successors: std::sync::Mutex<HashMap<String, succession::PendingSuccessor>>,
+    /// Keys whose finite succession is in flight (single-flight per key).
+    #[cfg(target_os = "linux")]
+    successions: std::sync::Mutex<std::collections::HashSet<String>>,
     head_regeneration_slots: Arc<Semaphore>,
     pool: WaitPool,
     /// Node-wide un-admitted materialized bytes — `prodsched`'s working set.
@@ -1517,6 +1694,18 @@ struct Shared {
 /// is the struct and the set of await points, not scheduling. `Any` is a
 /// supertrait only so a test can reach the test hooks behind the registry.
 pub(crate) trait VodSharedHooks: std::any::Any + Send + Sync {
+    #[cfg(all(test, target_os = "linux"))]
+    fn before_finite_second_segment(&self) -> crate::seam_hooks::HookFuture<'_> {
+        Box::pin(crate::seam_hooks::HookReady)
+    }
+    #[cfg(target_os = "linux")]
+    fn before_finite_metadata_reservation(&self, _key: &str) -> crate::seam_hooks::HookFuture<'_> {
+        Box::pin(crate::seam_hooks::HookReady)
+    }
+    #[cfg(target_os = "linux")]
+    fn before_successor_reattach(&self) -> crate::seam_hooks::HookFuture<'_> {
+        Box::pin(crate::seam_hooks::HookReady)
+    }
     /// Production starts its ordinary driver. Custody controls can retain a
     /// scoped worker claim without qualifying normal producer scheduling.
     fn controlled_driver(
@@ -1629,6 +1818,10 @@ pub(crate) struct VodSharedTestHooks {
     dormant_purge: crate::seam_hooks::PauseSlot,
     terminal_route_outcomes: StdMutex<HashMap<String, TerminalRouteTestOutcome>>,
     ordinary_materialize: crate::seam_hooks::PauseSlot,
+    #[cfg(target_os = "linux")]
+    finite_second_segment: crate::seam_hooks::PauseSlot,
+    #[cfg(target_os = "linux")]
+    successor_reattach: crate::seam_hooks::PauseSlot,
     cache_presence: crate::seam_hooks::PauseSlot,
     private_marker: crate::seam_hooks::PauseSlot,
     private_registration: crate::seam_hooks::PauseSlot,
@@ -1641,6 +1834,16 @@ pub(crate) struct VodSharedTestHooks {
 
 #[cfg(test)]
 impl VodSharedHooks for VodSharedTestHooks {
+    #[cfg(target_os = "linux")]
+    fn before_finite_second_segment(&self) -> crate::seam_hooks::HookFuture<'_> {
+        self.finite_second_segment.hold()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn before_successor_reattach(&self) -> crate::seam_hooks::HookFuture<'_> {
+        self.successor_reattach.hold()
+    }
+
     fn controlled_driver(
         &self,
         encoding: Option<&Arc<crate::vodencode::Encoding>>,
@@ -1745,9 +1948,20 @@ impl Shared {
 
 pub struct VodServe {
     shared: Arc<Shared>,
+    // This root is never reachable from Shared or the permanent service F.
+    #[cfg(target_os = "linux")]
+    ordinary_finalizer: Option<Arc<Mutex<plurx_core::adaptive_resources::runtime::ordinary_finite_collector::OrdinaryFinalizerLifecycle>>>,
 }
 
 impl VodServe {
+    fn callback_handle(shared: Arc<Shared>) -> Self {
+        Self {
+            shared,
+            #[cfg(target_os = "linux")]
+            ordinary_finalizer: None,
+        }
+    }
+
     /// Files whose start was refused `vod_index_pending`, newest first.
     pub(crate) fn local_index_demand(&self) -> Vec<i64> {
         self.shared
@@ -1792,6 +2006,8 @@ mod vod_serve_create;
 mod vod_startup_prediction;
 #[cfg(test)]
 pub(crate) use vod_serve_create::AdmittedSourceVodRendition;
+#[cfg(target_os = "linux")]
+pub(crate) use vod_serve_create::PreparedAdaptiveRecipe;
 pub(crate) use vod_serve_create::ReservedSourceVodRendition;
 #[path = "vod/serve/delivery.rs"]
 mod vod_serve_delivery;
@@ -1806,8 +2022,41 @@ mod vod_serve_split;
 // split: end vod-serve
 
 // split: begin vod-shared
+#[cfg(target_os = "linux")]
+#[path = "vod/finite_finalizer.rs"]
+mod finite_finalizer;
+#[cfg(target_os = "linux")]
+#[path = "vod/finite_profile.rs"]
+mod finite_profile;
+#[cfg(target_os = "linux")]
+#[path = "vod/finite_software.rs"]
+pub(crate) mod finite_software;
+#[cfg(target_os = "linux")]
+#[path = "vod/processed_terminal.rs"]
+mod processed_terminal;
 #[path = "vod/shared.rs"]
 mod shared;
+#[cfg(target_os = "linux")]
+#[path = "vod/succession.rs"]
+pub(crate) mod succession;
+#[cfg(target_os = "linux")]
+pub(crate) use processed_terminal::{
+    AdoptedProcessedTerminal, ConfirmedAdoptedProcessedTerminal, OriginalProcessedRoot,
+    ProcessedOwner, ProcessedOwnerRelease,
+};
+
+#[cfg(target_os = "linux")]
+pub(crate) use shared::prepared_attempt_cleanup_frame_bytes;
+#[cfg(target_os = "linux")]
+pub(crate) use shared::AdaptiveBuildFailure;
+#[cfg(target_os = "linux")]
+pub(crate) use shared::PreparedAttemptCleanup;
+#[cfg(target_os = "linux")]
+pub(crate) use shared::PreparedAttemptCleanupTask;
+#[cfg(target_os = "linux")]
+pub(crate) use shared::{
+    AdoptedFiniteTerminal, ConfirmedAdoptedFiniteTerminal, PreparedAttemptRendition,
+};
 // split: end vod-shared
 
 // split: begin vod-driver
@@ -1837,6 +2086,9 @@ pub use stream_format::StreamFormat;
 #[path = "vod/output_measurement.rs"]
 mod output_measurement;
 use output_measurement::PublishedOutputMeasurement;
+#[cfg(target_os = "linux")]
+#[path = "vod/background_artifact.rs"]
+mod background_artifact;
 #[path = "vod/copy_preparation.rs"]
 mod copy_preparation;
 #[path = "vod/preparation_storage.rs"]
@@ -1847,6 +2099,10 @@ mod resume_preparation;
 pub(crate) mod retained;
 #[path = "vod/retained_manifest.rs"]
 mod retained_manifest;
+#[cfg(target_os = "linux")]
+pub(crate) use background_artifact::{
+    StaticArtifactAdmission, StaticArtifactExposure, StaticArtifactPolicy, StaticArtifactRun,
+};
 // split: end vod-generation
 
 // split: begin vod-plan

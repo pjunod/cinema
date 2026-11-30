@@ -209,6 +209,15 @@ def corrective_subjects(root: Path, base: str, head: str) -> tuple[str, ...]:
     )
 
 
+def description_from_environment(*, event_fallback: bool = False) -> str:
+    """Read full PR data without putting a large description in execve's env."""
+    if os.environ.get("PR_BODY_FROM_EVENT") == "1":
+        return pr_event.body(require_event=True) or ""
+    if event_fallback:
+        return pr_event.body() or ""
+    return os.environ.get("PR_BODY", "")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check a pull request's Regression-Test fields against the tree it merges to."
@@ -233,13 +242,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = args.root
-    if args.body_file:
-        body = args.body_file.read_text(encoding="utf-8")
-    elif args.body is not None:
-        body = args.body
-    else:
-        body = pr_event.body() or ""
-    title = args.title if args.title is not None else (pr_event.title() or "")
+    try:
+        if args.body_file:
+            body = args.body_file.read_text(encoding="utf-8")
+        elif args.body is not None:
+            body = args.body
+        else:
+            body = description_from_environment(event_fallback=True)
+        title = args.title if args.title is not None else (pr_event.title() or "")
+    except (OSError, ValueError) as error:
+        parser.error(f"cannot read PR description or title: {error}")
     base = args.base or os.environ.get("PR_BASE_SHA", "")
     head = args.head or os.environ.get("PR_HEAD_SHA", "")
     say = (lambda *_args, **_kwargs: None) if args.landing_lines else print

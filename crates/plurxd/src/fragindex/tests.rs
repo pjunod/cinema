@@ -2373,7 +2373,7 @@ mod dv_title_companion {
             "argv carries no scan"
         );
         let spawn = source
-            .find(".spawn(source, runtime_cache, budget)")
+            .find(".spawn(source, runtime_cache, budget, cancel)")
             .expect("spawn with the runtime cache");
         let finish = source
             .find("let pending = ride.finish(file.id, task, lead_built, wait).await;")
@@ -2425,7 +2425,7 @@ exec /bin/sleep 60
         let source = std::fs::File::open(source_path).expect("source descriptor");
         let (_store, _job, active) = crate::background_jobs::tests::active().await;
         let task = crate::background_jobs::budgeted(active.fence().source_budget(), async {
-            ride.spawn(&source, directory.path(), Duration::from_secs(60))
+            ride.spawn(&source, directory.path(), Duration::from_secs(60), None)
                 .expect("owned companion")
         })
         .await;

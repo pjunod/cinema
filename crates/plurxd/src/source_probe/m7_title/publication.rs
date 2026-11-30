@@ -471,7 +471,7 @@ impl Sink for PublicationSink {
         if entry >= self.retain {
             let mut manifest = self.manifest.lock().await;
             self.dir
-                .materialize(&mut manifest, entry, &bytes, super::super::now_ms())
+                .materialize_owned(&mut manifest, entry, bytes, super::super::now_ms(), None)
                 .await?;
         }
         Ok(())

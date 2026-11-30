@@ -1877,6 +1877,7 @@ printf '%s\n' '{}'
     .expect("checked control receipt");
     let payloads = vec![digest(&bytes)];
     let runtime = Arc::new(crate::vodencode::dv_runtime::RuntimeRecipe {
+        adaptive_terminal: std::sync::OnceLock::new(),
         tools: Arc::new(crate::vodencode::dv_runtime::ToolSet::lifecycle_fixture(
             backend,
         )),
@@ -1917,6 +1918,10 @@ printf '%s\n' '{}'
     let mut encoding = crate::vodencode::Encoding {
         hdr10plus: None,
         hdr10plus_generated: None,
+        #[cfg(target_os = "linux")]
+        planning_metadata: None,
+        #[cfg(target_os = "linux")]
+        placement_request_digest: None,
         source_object_version: source.object_version().to_owned(),
         source_clock: runtime.source_clock,
         shared_audio: None,

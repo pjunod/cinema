@@ -364,7 +364,9 @@ function clusterSettingRows(){ return [
   {id:"cluster-placement-enabled",key:"cluster_media_pool_enabled",title:"Remote media placement",
     line:"Start new streams on any compatible worker with spare capacity.",
     more:"Existing sessions keep their owner; new sessions can use another worker. Unknown performance measurements affect ranking only. Streams continue through their existing ingress proxy, so ingress bandwidth is still used. Requirements are advisory and never prevent saving.",
-    // Placement's readiness is a saved-settings fact, not a readiness item.
+    item:"adaptive_remote_placement",reqs:[
+      ["remote_grant_policy","Cluster clock admits a cross-node grant","Adaptive create considers a peer when clock evidence supports the grant."],
+      ["remote_placements","Peer placement activity","Reports peer placements, refusals based on clock evidence, and fenced remote attempts."]],
     checks:settings=>[
       {title:"Peer protocol observations",status:settings.cluster_media_pool_ready?"met":"unmet",
         evidence:settings.cluster_media_pool_ready?"met":"not fully met",
@@ -413,11 +415,11 @@ function clusterBackupChecks(){ return {id:"cluster-backup",item:"cluster_backup
 // One row's requirement lines: the server's row for each listed requirement,
 // or the row's own static facts. `status` null means nothing was reported.
 function clusterSettingChecks(row,settings,readiness){
-  if(row.checks) return row.checks(settings);
-  return (row.reqs||[]).map(([reqId,title,detail])=>{
+  const observed=(row.reqs||[]).map(([reqId,title,detail])=>{
     const found=devReadinessRow(readiness,row.item,reqId);
     return {title,detail,status:found?found.status:null,evidence:devReadinessEvidence(found,readiness)};
   });
+  return [...(row.checks?row.checks(settings):[]),...observed];
 }
 // The chip and the text it opens. Both are drawn from the row definition, so
 // a readiness document arriving later redraws exactly these and never the

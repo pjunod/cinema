@@ -1023,6 +1023,10 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
         self.assertIn("libmfx1", guard)
         self.assertIn("--step verify-shipping", guard)
         self.assertIn('trusted-packaging/scripts/build-linux-dolby-ffmpeg', guard)
+        extract = guard.split('if python3 -c', 1)[1].split('--step verify-shipping', 1)[0]
+        self.assertIn('"mat_eof_patch_sha256" not in json.load(sys.stdin)["source"]', extract)
+        self.assertIn('name=source-offer/0002-preserve-pending-truehd-mat.patch', extract)
+        self.assertIn('docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/$name"', extract)
         self.assertLess(publication.index(marker), publication.index("      - name: Compile and export the exact tagged binaries"))
         # Run the actual container preflight body against an ordinary runtime
         # with no audit capsule: release must stop with an actionable error.
