@@ -302,6 +302,7 @@ async fn a_title_whose_parameter_sets_change_is_refused_hevc_configuration_unsup
         mtime: file.mtime,
         samples: 7,
         differing: 6,
+        index_attempts: 0,
     };
     let probe = format!(
         r#"{{"{}":{}}}"#,
