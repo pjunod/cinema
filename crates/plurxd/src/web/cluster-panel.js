@@ -675,6 +675,25 @@
     return `${esc(clusterOperationReason(first.code))}${first.node_id?` on ${esc(clusterHost(cluster,first.node_id))}`:""}${
       list.length>1?`, and ${list.length-1} more`:""}`;
   }
+  function clusterWaitingForDrain(verdict){
+    return Boolean(verdict&&!verdict.safe_to_restart_one&&verdict.blockers?.length===1
+      &&verdict.blockers[0].code==="no_drained_non_leader_candidate");
+  }
+  function clusterDrainDetails(env,ops){
+    return clusterAnswered(ops).filter(({membership,status})=>
+      membership.is_voter&&status.raft?.is_leader===false&&status.media&&!status.media.drained
+    ).map(({membership,status})=>{
+      const media=status.media, workers=status.workers, details=[];
+      if(media.local_active_sessions) details.push(`${Number(media.local_active_sessions)} active session${media.local_active_sessions===1?"":"s"}`);
+      if(media.admissions_in_flight) details.push(`${Number(media.admissions_in_flight)} admission${media.admissions_in_flight===1?"":"s"} in flight`);
+      if(workers?.heavy_in_use) details.push("background worker active");
+      if(!details.length&&media.owned_work?.state==="unknown"){
+        const reason=media.owned_work.reason;
+        details.push(typeof reason==="string"?clusterOperationReason(reason):"work inventory unavailable");
+      }
+      return `<li><b>${env.esc(membership.hostname||membership.node_id)}</b> · ${env.esc(details.join(", ")||"waiting for owned work to drain")}</li>`;
+    }).join("");
+  }
   // The strip's six cells, left to right. `tone` is good / warn / bad / calm or
   // empty; the first cell's tone is the page's.
   function clusterStripCells(env,cluster,ops){
@@ -703,6 +722,7 @@
 
     const unobserved=clusterUnobservedVoters(cluster,ops);
     const verdict=ops&&!ops.unavailable&&ops.verdict;
+    const healthBlocked=verdict&&!verdict.safe_to_restart_one&&!clusterWaitingForDrain(verdict);
     let health;
     if(recovery.required)
       health={value:"Recovery required",tone:"bad",
@@ -719,13 +739,13 @@
         sub:`${reachableVoters} of ${voters.length} voters reachable · tolerates ${Math.max(0,reachableVoters-q.majority)} more`};
     // The roster says every voter is reachable; the direct status, already
     // fetched, may know better. A collection that failed, a voter it could not
-    // observe, a blocked rollout verdict or degraded replication is not
+    // observe, a safety fault or degraded replication is not
     // "Healthy". Still collecting (`ops === null`) degrades nothing.
     else if(cluster.availability==="high_availability"&&ops&&ops.unavailable)
       health={value:"Status unavailable",tone:"warn",sub:"direct status could not be collected"};
-    else if(cluster.availability==="high_availability"&&(unobserved.length||(verdict&&!verdict.safe_to_restart_one)))
+    else if(cluster.availability==="high_availability"&&(unobserved.length||healthBlocked))
       health={value:"Degraded",tone:"warn",
-        sub:(verdict&&!verdict.safe_to_restart_one&&clusterBlockerText(env,verdict.blockers,cluster))
+        sub:(healthBlocked&&clusterBlockerText(env,(verdict.blockers||[]).filter(b=>b.code!=="no_drained_non_leader_candidate"),cluster))
           ||`${voters.length-unobserved.length} of ${voters.length} voters answered`};
     else if(cluster.availability==="high_availability"&&cluster.replication&&cluster.replication.health==="degraded")
       health={value:"Degraded",tone:"warn",sub:"replication degraded"};
@@ -769,7 +789,7 @@
       restart={value:"Safe",tone:"good",
         sub:verdict.candidate_node_id?`next: ${esc(clusterHost(cluster,verdict.candidate_node_id))}`:"no candidate named"};
     else restart={value:"Blocked",tone:"warn",
-      sub:clusterBlockerText(env,verdict.blockers,cluster)||"a direct safety condition is missing"};
+      sub:clusterWaitingForDrain(verdict)?"waiting for a follower to drain":clusterBlockerText(env,verdict.blockers,cluster)||"a direct safety condition is missing"};
 
     return [
       Object.assign({key:"cluster",label:"Cluster"},health),
@@ -869,7 +889,7 @@
       // already names the blocked restart, and maintenance and recovery
       // explain their own; a one- or two-voter cluster states its own shape.
       const verdict=ops&&!ops.unavailable&&ops.verdict;
-      if(verdict&&!verdict.safe_to_restart_one&&!down&&!recovery.required&&!nodes.some(n=>n.maintenance)
+      if(verdict&&!verdict.safe_to_restart_one&&!clusterWaitingForDrain(verdict)&&!down&&!recovery.required&&!nodes.some(n=>n.maintenance)
         &&cluster.availability==="high_availability") kinds.push({kind:"restart_blocked",tone:"warn"});
       if(ops&&ops.unavailable) kinds.push({kind:"ops_unavailable",tone:"warn"});
       if(cluster.availability==="degraded_reconfiguration") kinds.push({kind:"reconfiguration",tone:"warn"});
@@ -1038,6 +1058,13 @@
         text:`The observed voters preserve majority after one restart.${named?` Prepare only <b>${candidate}</b> and re-check before touching another node.`:""}`+
           findingList(verdict.warnings||[]),
         action:here||!named?prepare(here):`<span class="clwhy">Open ${candidate} to prepare it</span>`});
+    }else if(clusterWaitingForDrain(verdict)){
+      const details=clusterDrainDetails(env,ops);
+      rows.push({id:"restart",title:"Rolling restart",
+        text:blocked("Waiting for a non-leader voter to drain.")+
+          (details?`<ul class="clopsblockers">${details}</ul>`:"")+
+          ' <a href="#/activity">View running work in Activity</a>'+findingList(verdict.warnings||[]),
+        action:prepare(false)});
     }else{
       // The verdict's own sentences, then every finding it reported.
       rows.push({id:"restart",title:"Rolling restart",

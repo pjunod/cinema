@@ -4533,6 +4533,30 @@ test("the status strip states the healthy cluster from roster and direct status"
   assert.equal(s.get("restart").sub, "next: lab2");
 });
 
+test("busy followers block restart while the serving cluster stays healthy", () => {
+  const ui = sandbox();
+  const cluster = labCluster();
+  const ops = operationStatus(cluster, { safe: false });
+  ops.verdict.blockers = [{ code: "no_drained_non_leader_candidate", message: "no drained follower" }];
+  for (const row of ops.nodes) {
+    row.status.media = { drained: false, local_active_sessions: 0, admissions_in_flight: 1 };
+    row.status.workers = { heavy_in_use: 1 };
+  }
+  const strip = () => stripMap(PANEL.clusterStripCells(ui.env, cluster, ops));
+  assert.equal(strip().get("cluster").value, "Healthy");
+  assert.equal(strip().get("restart").value, "Blocked");
+  const maintenance = ui.clusterMaintenanceCard(cluster, ops);
+  assert.match(maintenance, /lab2<\/b> · 1 admission in flight, background worker active/);
+  assert.doesNotMatch(maintenance, /(?:lab1|lab5)<\/b> · 1 admission/);
+  assert.match(maintenance, /disabled>Prepare<\/button>/);
+  assert.doesNotMatch(ui.clusterAlerts(cluster, ops), /Do not restart/);
+
+  cluster.replication = { ...REPLICATION, health: "degraded" };
+  assert.equal(strip().get("cluster").sub, "replication degraded");
+  ops.verdict.blockers.push({ code: "wal_not_healthy", node_id: "node-2" });
+  assert.equal(strip().get("cluster").sub, "wal not healthy on lab2");
+});
+
 test("the strip's leader and lag cells read the direct status, not the roster", () => {
   const cluster = labCluster();
   const ops = operationStatus(cluster);
