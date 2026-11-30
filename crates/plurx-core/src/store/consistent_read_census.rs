@@ -70,7 +70,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Source leases check the lease shape and the contract readiness: two more.
     // M7 startup verifies committed attempt, supersession, and outcome schema shapes.
     // Offline subtitle receipt and rolling AI policy upgrades each check committed shape.
-    ("hiqlite.rs", 99),
+    // Generated HDR10+ (E-3EDECE2CA6) checks its table shape and marker: two more.
+    ("hiqlite.rs", 101),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -100,7 +101,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     ("hiqlite_live_tv_resource.rs", 1),
     // #1546: the probe-only scan's removal sweep reads the files under one folder.
     // Offload: two identity lookups and one authoritative leaf-count read.
-    ("hiqlite_media.rs", 76),
+    // HDR10+ (E-3EDECE2CA6): the first-frame walk's and the generation walk's
+    // cursors, and the scan a session pins: three more.
+    ("hiqlite_media.rs", 79),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -578,6 +581,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("bridge_private_lineage_inner", STARTUP),
     ("custody_retention_schema_version", STARTUP),
     ("fragment_publication_installed", STARTUP),
+    ("hdr10plus_generated_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
     ("custody_migration_settled", STARTUP),
