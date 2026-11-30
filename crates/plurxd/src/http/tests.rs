@@ -8960,6 +8960,30 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
     // View job: the title scan's own stages, for any viewer who can open the
     // file; the admin-only facts only for an admin.
     use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
+    // A title job is enqueued only against its demand row bound to a scanner,
+    // as the dispatcher does.
+    let scanner = "a".repeat(64);
+    let unbound = state
+        .store
+        .dv_title_demands(&scanner, 0, 1_000)
+        .await
+        .expect("demand read")
+        .into_iter()
+        .find(|demand| demand.file_id == file)
+        .expect("a DV title has a demand row");
+    state
+        .store
+        .bind_dv_title_demand(unbound.probe_revision, &scanner, 1, 1_000)
+        .await
+        .expect("bind scanner");
+    let demand = state
+        .store
+        .dv_title_demands(&scanner, 0, 1_000)
+        .await
+        .expect("demand read")
+        .into_iter()
+        .find(|demand| demand.file_id == file)
+        .expect("bound demand");
     let job_id = uuid::Uuid::new_v4().to_string();
     let outcome = state
         .store
@@ -8967,10 +8991,10 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
             id: job_id.clone(),
             payload: JobPayload::DvTitleScan {
                 file_id: file,
-                source_size: 8_000,
-                source_mtime: 100,
-                probe_revision: 1,
-                scanner_digest: "a".repeat(64),
+                source_size: demand.source_size,
+                source_mtime: demand.source_mtime,
+                probe_revision: demand.probe_revision,
+                scanner_digest: scanner.clone(),
             },
             dedupe_key: format!("dv-title-generation:{file}:1:test"),
             priority: 0,
