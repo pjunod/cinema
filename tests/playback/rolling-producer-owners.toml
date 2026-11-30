@@ -3252,8 +3252,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # requests.
 "crates/plurxd/src/http/shared_source_playback/tests.rs" = 41
 "crates/plurxd/src/http/shared_source_playback/tests/captions.rs" = 1
-"crates/plurxd/src/http/shared_source_playback/tests/resume.rs" = 1
 "crates/plurxd/src/http/shared_source_playback/tests/census_order.rs" = 2
+"crates/plurxd/src/http/shared_source_playback/tests/resume.rs" = 1
 "crates/plurxd/src/http/shared_source_superseded.rs" = 1
 "crates/plurxd/src/http/shared_start_qualifier.rs" = 1
 "crates/plurxd/src/http/sharing_source_adapter_tests.rs" = 2
@@ -5180,8 +5180,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Fixture-only polling observes the committed terminal soundtrack flush.
 "crates/plurxd/src/http/shared_source_playback/tests.rs" = 66
 "crates/plurxd/src/http/shared_source_playback/tests/captions.rs" = 1
-"crates/plurxd/src/http/shared_source_playback/tests/resume.rs" = 2
 "crates/plurxd/src/http/shared_source_playback/tests/census_order.rs" = 1
+"crates/plurxd/src/http/shared_source_playback/tests/resume.rs" = 2
 "crates/plurxd/src/http/shared_source_superseded.rs" = 1
 "crates/plurxd/src/http/sharing.rs" = 1
 "crates/plurxd/src/http/sharing_source_adapter_tests.rs" = 2
@@ -7909,8 +7909,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Includes the fixture-only split HTTP client.
 "crates/plurxd/src/http/shared_source_playback/tests.rs" = 88
 "crates/plurxd/src/http/shared_source_playback/tests/captions.rs" = 2
-"crates/plurxd/src/http/shared_source_playback/tests/resume.rs" = 1
 "crates/plurxd/src/http/shared_source_playback/tests/census_order.rs" = 1
+"crates/plurxd/src/http/shared_source_playback/tests/resume.rs" = 1
 "crates/plurxd/src/http/sharing.rs" = 1
 "crates/plurxd/src/http/sharing_source_adapter_tests.rs" = 8
 "crates/plurxd/src/http/sharing_start_decode.rs" = 4
