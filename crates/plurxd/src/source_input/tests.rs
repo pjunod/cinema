@@ -266,6 +266,32 @@ async fn bounded_sequential_window_charges_once_and_seek_replaces_it() {
 }
 
 #[tokio::test]
+async fn closing_source_cancels_a_cached_read_waiting_for_its_original_slot() {
+    let bytes = vec![7; 2 * SOURCE_HTTP_CHUNK];
+    let (input, _file, _) = input(&bytes, bytes.len(), None).await;
+    let chunk = SOURCE_HTTP_CHUNK as u64;
+    let first = read_source(&input.state, 0, 2 * chunk)
+        .await
+        .expect("fill read window");
+    assert_eq!(first.len() as u64, chunk);
+    let slot = Arc::clone(&input.state.read_slot)
+        .acquire_owned()
+        .await
+        .expect("hold read slot");
+    let mut pending = Box::pin(read_source(&input.state, chunk, chunk));
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    input.close.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(1), pending)
+        .await
+        .expect("cached read should cancel despite the held slot")
+        .expect_err("closed Source must not expose cached bytes");
+    assert_eq!(error.to_string(), "source input closed");
+    assert_eq!(input.observation().cache_hits, 0);
+    drop(slot);
+    input.close_and_wait().await.expect("join original source");
+}
+
+#[tokio::test]
 async fn qualification_control_caps_window_and_cache_refuses_source_change() {
     let bytes = vec![7; 2 * 1024 * 1024];
     let (input, file, _) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
@@ -329,6 +355,57 @@ async fn a_failed_served_read_is_recorded_for_the_consumer() {
         "the actual served read must record the source failure"
     );
     input.close_and_wait().await.expect("close source");
+}
+
+#[tokio::test]
+async fn source_response_slots_follow_retained_frames_across_bodies() {
+    use futures_util::StreamExt;
+
+    let (input, _file, _) = input(b"0123456789abcdef", SOURCE_WINDOW_CONTROL, None).await;
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let http = SourceHttpState {
+        source: Arc::clone(&input.state),
+        response_frames: Arc::clone(&slots),
+    };
+    let mut first = input_body(http.clone(), 0, 4).into_data_stream();
+    let frame = first
+        .next()
+        .await
+        .expect("first frame")
+        .expect("media bytes");
+    assert_eq!(frame.as_ref(), b"0123");
+    let retained = frame.clone();
+    drop(frame);
+    drop(first);
+    assert_eq!(slots.available_permits(), 0);
+
+    let mut second = input_body(http.clone(), 4, 4).into_data_stream();
+    let next = second.next();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(retained);
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), &mut next)
+        .await
+        .expect("original frame release wakes the next source response")
+        .expect("second frame")
+        .expect("media bytes");
+    assert_eq!(frame.as_ref(), b"4567");
+
+    let mut third = input_body(http, 8, 4).into_data_stream();
+    let next = third.next();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    input.close.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), &mut next)
+        .await
+        .expect("source cancellation wakes the blocked response")
+        .expect("body error")
+        .expect_err("closed source cannot read another frame");
+    assert!(error.to_string().contains("source input closed"));
+    assert_eq!(slots.available_permits(), 0);
+    drop(frame);
+    assert_eq!(slots.available_permits(), 1);
+    input.close_and_wait().await.expect("close original source");
 }
 
 #[tokio::test]
