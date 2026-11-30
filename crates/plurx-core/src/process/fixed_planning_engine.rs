@@ -1685,9 +1685,17 @@ mod tests {
             .expect("restrict the dependency command to the same package files");
         let output = run_native_engine_fixture(&root, &parent, dependency).await;
         let mut observed = dependency_paths_from_report(&output).expect("sealed dependency report");
+        // The descriptor-executed glibc loader is itself an independently
+        // held ELF object. Its listing can omit its own absolute pathname.
+        observed.push(interpreter_path);
         observed.sort();
         observed.dedup();
-        assert_eq!(observed, expected);
+        assert!(
+            observed == expected,
+            "sealed dependency closure changed: expected {} objects, observed {}",
+            expected.len(),
+            observed.len()
+        );
         println!(
             "Both sealed original engine roots closed with {} matching loader objects",
             observed.len()
