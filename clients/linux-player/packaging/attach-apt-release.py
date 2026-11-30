@@ -217,6 +217,9 @@ def validate_companion(directory, version, base, revision, approval):
         "ffmpeg": "8.1.3-Jellyfin", "ffprobe": "8.1.3-Jellyfin", "transcode_probe_codec": "aac",
     }:
         raise ValueError("companion qualification is missing the native Cinema tool round trip")
+    if ("usr/lib/plurx/cinema-jellyfin/sealed-ffprobe" in lock.get("tools_sha256", {})
+            and qualification.get("standalone_probe") != {"codec": "aac", "headless_install": True}):
+        raise ValueError("companion qualification is missing the headless install and standalone probe")
     mat = qualification["mat"]
     dts = qualification["dts_fallback"]
     if (qualification["package_uninstall_and_original_mpv_byte_identity"] is not True

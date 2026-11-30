@@ -11,6 +11,7 @@ libdir=$runtime/lib
 
 # The audited executable has an absolute RPATH for the container layout.
 # Suppress it and the private libraries' RPATHs for this process.
+# The leading colon supplies the empty glibc link-map name of the executable.
 inhibit_rpath=
 for library in "$libdir"/*.so.*; do
     test -f "$library"
