@@ -1934,7 +1934,7 @@ fn a_v3_recipe_serves_only_the_init_contract_its_index_was_sealed_with() {
     );
     let mut av_muxer = muxer.clone();
     assert_eq!(&av_muxer.bytes[4..8], b"ftyp");
-    let ftyp_size = u32::from_be_bytes(av_muxer.bytes[..4].try_into().unwrap());
+    let ftyp_size = u32::from_be_bytes(av_muxer.bytes[..4].try_into().expect("ftyp size"));
     let brand_at = ftyp_size as usize;
     av_muxer.bytes.splice(brand_at..brand_at, *b"dby1");
     av_muxer.bytes[..4].copy_from_slice(&(ftyp_size + 4).to_be_bytes());
