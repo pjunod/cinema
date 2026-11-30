@@ -152,11 +152,14 @@ def main():
     workspace.require({"release: 1.97.1", "host: x86_64-unknown-linux-gnu"}.issubset(rustc.splitlines()),
                       "Diagnostic requires the native official Rust 1.97.1 toolchain")
     OUTPUT.mkdir(mode=0o700, parents=True, exist_ok=False)
-    workspace.require(OUTPUT.resolve().is_relative_to(ROOT.resolve()),
-                      "Diagnostic output must be mounted on the exact checkout")
+    workspace.require(OUTPUT.resolve() == ROOT.resolve() / "target" / OUTPUT.name
+                      and OUTPUT.stat().st_mode & 0o777 == 0o700,
+                      "Diagnostic output must be private and on the exact checkout")
     filesystem = subprocess.check_output(["stat", "-f", "-c", "%T", str(OUTPUT)], text=True).strip()
     workspace.require(filesystem in {"ext2/ext3", "xfs", "btrfs", "f2fs"},
                       "Fixture scratch must use a supported durable Linux filesystem")
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as outputs:
+        outputs.write("private_root=true\n")
     digest = prove_build_plan()
     identity = {"commit": commit, "filesystem": filesystem, "rustc": rustc,
                 "daemon_build_graph_sha256": digest}

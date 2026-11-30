@@ -55,11 +55,12 @@ jobs:
               exit 1
             fi
           done
-      - name: Capture mounted runner workspace owner
+      - name: Require fresh Forgejo job volumes
+        id: mount
         run: |
-          # Forgejo v13.1.0 provisions paired random job volumes and deletes
-          # both on cleanup (BindWorkdir=false, ReuseContainers=false).
-          # Persistent host binds still require their actual non-root owner.
+          set -eu
+          # Verify paired randomly named Docker volumes, owned and removed by
+          # Forgejo when BindWorkdir=false and ReuseContainers=false.
           ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
           import os
           import re
@@ -93,22 +94,11 @@ jobs:
           print("yes" if ephemeral else "no")
           PYTHON
           )"
-          if [ "$ephemeral" = yes ]; then
-            echo 'PLURX_WORKSPACE_MODE=forgejo-ephemeral' >> "$GITHUB_ENV"
-            echo 'HOST_WORKSPACE_OWNER=' >> "$GITHUB_ENV"
-            echo 'Paired Forgejo job volumes are removed by the provisioner; no host bind to restore'
-            exit 0
-          fi
-          owner="$(stat -c '%u:%g' "$(dirname -- "$GITHUB_WORKSPACE")")"
-          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
-            owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
-          fi
-          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
-            echo '::error::No non-root mounted workspace owner; refusing to leave root-owned runner files' >&2
+          if [ "$ephemeral" != yes ]; then
+            echo '::error::Diagnostic requires paired ephemeral Forgejo job volumes'
             exit 1
           fi
-          echo "HOST_WORKSPACE_OWNER=$owner" >> "$GITHUB_ENV"
-          echo 'PLURX_WORKSPACE_MODE=persistent-bind' >> "$GITHUB_ENV"
+          printf 'ephemeral=true\n' >> "$GITHUB_OUTPUT"
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
@@ -136,12 +126,13 @@ jobs:
         with:
           lane: rust-gate
       - name: Build the single verified daemon test target and compare fixture ownership
+        id: witness
         shell: bash
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: timeout --signal=TERM --kill-after=10s 39m python3 -m validation.official_rust_fd_witness
       - name: Keep private sanitized descriptor observations
-        if: always()
+        if: always() && steps.mount.outputs.ephemeral == 'true' && steps.witness.outputs.private_root == 'true'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
         with:
           name: official-daemon-fd-witness
@@ -160,10 +151,3 @@ jobs:
           cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
           budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
           last-used: ${{ steps.cargo-cache.outputs.last-used }}
-      - name: Restore persistent runner workspace ownership
-        if: always() && env.PLURX_WORKSPACE_MODE == 'persistent-bind'
-        shell: bash
-        run: |
-          set -eu
-          test -n "$HOST_WORKSPACE_OWNER"
-          chown -R "$HOST_WORKSPACE_OWNER" "$GITHUB_WORKSPACE"
