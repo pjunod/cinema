@@ -172,8 +172,6 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels_after = 0;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let levels_backoff = levels_work::Backoff::default();
     #[cfg(target_os = "linux")]
     let mut live_title_after = 0;
     loop {
@@ -326,9 +324,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 }
             }
             if title.is_none() && refit.is_none() && levels.is_none() {
-                match levels_work::LevelsTask::start(&state, &mut levels_after, &levels_backoff)
-                    .await
-                {
+                match levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await {
                     Ok(work) => levels = work,
                     Err(error) => tracing::warn!(%error, "DV levels demand unavailable"),
                 }
