@@ -117,11 +117,9 @@ BUILD_SPECS = {
     # plurx#1979 changes only the docker-up deploy recipe (fleet-image
     # pull/push around `docker compose up`) and its comment; no native recipe
     # changes.
-    # E-EBA309FB3F (Raft stream ledger) changes only
-    # cluster-transport-recovery-contracts' expected test count from 79 to
-    # 85 and adds three exact vendored hiqlite ledger and pool tests to
-    # cluster-wal-check; no native recipe changes.
-    'Makefile': 'd5eadabb14508f8964732f20494d51952b376c04e2e27a3a0d85987ebf95b31c',
+    # AI subtitles extends the Node inventory. The Raft stream ledger
+    # changes the transport and WAL recipes. Native recipes stay unchanged.
+    'Makefile': 'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -511,6 +509,16 @@ FIXTURE_TRANSITIONS = {
         '9a8e7ec7e19c1a3a83a10fdaa743f25584a981bebf6fe0121be1e2b4105dbc4f',
         '9530e646d9b979b1b9455aca7b324be1993c402ac23e775ee9384394d0cc113e',
         {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'}),
+    # The compact Settings XCTest waits for the iPad push to finish.
+    # The tvOS UI test target does not compile this file.
+    'clients/apple/Tests/MeridianTests.swift': (
+        'bd404698b37be6c09e00f9cb661ebc2f0079b43b30aed363632b4a1cfb47c3cf',
+        '318345cf4c6b8a5399c7a92bf4e03e8b27fdffe44e18951fc09439ca194cba41',
+        set()),
+    'clients/apple/UITests/TVPlaybackNavigationTests.swift': (
+        '0e90a830af9e5705b7e2f1ea615ea0e9ff96686e43f03e57059cb842da68cde7',
+        '92651eb74d6cf48769e29b92d048747dbbc6e5eb80c3d3f655be071609a369d1',
+        {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'}),
 }
 # Reviewed schema-2 runner; changes require another explicit producer review.
 # The current producer selects the standard simulator for the active SDK.

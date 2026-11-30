@@ -449,10 +449,16 @@ class NativeCaseReceiptTests(unittest.TestCase):
     def test_fixture_transitions_invalidate_only_their_affected_journeys(self):
         shared = 'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift'
         historical = 'clients/apple/UITests/TVNavigationTestCase.swift'
+        meridian = 'clients/apple/Tests/MeridianTests.swift'
+        timeline = 'clients/apple/UITests/TVPlaybackNavigationTests.swift'
         affected = {
             shared: {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'},
             historical: native.HISTORICAL_FIXTURE_INVALIDATIONS,
+            meridian: set(),
+            timeline: {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'},
         }
+        for path, journeys in affected.items():
+            self.assertEqual(native.FIXTURE_TRANSITIONS[path][2], journeys, path)
 
         def contents(path, revision):
             return f'{path} {revision}'.encode()
@@ -463,7 +469,7 @@ class NativeCaseReceiptTests(unittest.TestCase):
                    journeys)
             for path, journeys in affected.items()
         }
-        for changed in ({shared}, {shared, historical}):
+        for changed in ({shared}, {meridian}, {timeline}, set(affected)):
             def tree(*args):
                 return ''.join(
                     f"100644 blob {('b' if args[-1] == 'new' and path in changed else 'a') * 40}\t{path}\0"

@@ -857,7 +857,7 @@ function closeVodForPageHide(){
     ||hasPendingPlaybackOpen(p)||preparation.active)) return;
   // Close tears down every decoder synchronously, before its keepalive
   // DELETEs. Its progress/detail refresh must not delay unload cleanup.
-  closePlayer({routeLeave:true}).catch(()=>{});
+  closePlayer({routeLeave:true,pageHide:true}).catch(()=>{});
 }
 // Attach the persistent listeners once; they read live PLAYER state each fire.
 function wirePlayer(){

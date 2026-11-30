@@ -111,9 +111,9 @@ pub(super) fn classify(method: &axum::http::Method, template: &str, path: &str) 
     let template = template.strip_prefix("/api/v1").unwrap_or(template);
     let (surface, resource, role) = match template {
         "/hls/{session}/master.m3u8" => ("session", "master", "none"),
-        "/hls/{session}/index.m3u8" | "/hls/{session}/video.m3u8" => {
-            ("session", "media_playlist", "muxed")
-        }
+        "/hls/{session}/index.m3u8"
+        | "/hls/{session}/video.m3u8"
+        | "/hls/{session}/prepared-video.m3u8" => ("session", "media_playlist", "muxed"),
         "/hls/{session}/subs/{index}/index.m3u8" => ("session", "media_playlist", "subtitle"),
         "/hls/{session}/subs/{index}/{segment}" => ("session", "segment", "subtitle"),
         "/hls/{session}/{segment}" => ("session", init_or_segment(last_component(path)), "muxed"),

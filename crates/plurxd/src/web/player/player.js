@@ -108,6 +108,7 @@
  * @property {Player|null} [mediaPredecessor] the outgoing player kept until preparation succeeds
  * @property {boolean} [internalMediaReset] the next media reset is ours, not a fault
  * @property {any} [mediaAttachment]       the current media attachment token
+ * @property {any} [retainedCaptionAttachment] incumbent decoder retained during a full replacement open or its refusal
  * @property {number} [frameDropAuthGeneration] authentication generation that owns frame-drop observations
  * @property {{count:number,last:number}} [frameDropBudget] current attachment's incident count and cooldown time
  * @property {{sessionId:string|null,attachment:any,reason:string|null,message?:string}|null} [sessionTerminal] definitive terminal fact bound to the current attachment
@@ -1949,6 +1950,7 @@ function observeNativeAudio(video,player,episode){
       const ordinal=player.audio?.findIndex(track=>'a'+track.index===selected.stable)??-1;
       player.selectedAudioRendition=selected.stable;
       if(ordinal>=0&&ordinal!==player.curAudio){
+        if(typeof aiCaptionRetirePlayback==='function') aiCaptionRetirePlayback();
         if(typeof translationRetire==='function') translationRetire('audio changed');
         player.curAudio=ordinal;
         player.mediaAttachment.audioOrdinal=player.audio[ordinal].index;

@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unittest
 import urllib.request
 import zipfile
 from validation import promotion_unit_retention as retention
@@ -31,7 +32,13 @@ RUNTIME_FIELDS = {'profile', 'root', 'python_sha256', 'python_version', 'python_
 
 
 def requirements(plan, candidate):
-    if plan.get('comparison') is None or CASE.split(':', 1)[1] not in plan['suites']['operations']['uncovered']:
+    if plan.get('comparison') is None:
+        return None
+    return requirements_for_operations(plan['suites']['operations']['uncovered'], candidate)
+
+
+def requirements_for_operations(uncovered, candidate):
+    if CASE.split(':', 1)[1] not in uncovered:
         return None
     raw = retention.git_bytes(candidate, TEST_SOURCE)
     r.require(raw is not None and retention.digest(raw) == TEST_SHA256,
@@ -143,11 +150,7 @@ machine=platform.machine(),numpy_version=numpy.__version__,numpy_file=str(origin
     return runtime
 
 
-def activate(plan, kind):
-    expected, runtime = plan.get('dependency_profile'), plan.get('dependency_runtime')
-    validate_runtime(runtime, expected)
-    if expected is None:
-        return
+def verify_staged(runtime):
     host_profile()
     root = Path(runtime['root'])
     parent = STAGING.resolve(strict=True)
@@ -155,6 +158,15 @@ def activate(plan, kind):
               and root.resolve(strict=True) == root and tree_hash(root) == PROFILE['tree_sha256']
               and retention.digest(Path(sys.executable).resolve().read_bytes()) == runtime['python_sha256'],
               'Selected NumPy source or interpreter changed after eligibility check')
+    return root
+
+
+def activate(plan, kind):
+    expected, runtime = plan.get('dependency_profile'), plan.get('dependency_runtime')
+    validate_runtime(runtime, expected)
+    if expected is None:
+        return
+    root = verify_staged(runtime)
     if kind != 'operations':
         return
     r.require(CASE.split(':', 1)[1] in plan['suites'][kind]['uncovered'] and 'numpy' not in sys.modules,
@@ -166,6 +178,55 @@ def activate(plan, kind):
     r.require(numpy.__version__ == PROFILE['numpy_version']
               and Path(numpy.__file__).resolve() == root / 'numpy/__init__.py',
               'Selected NumPy import came from another environment')
+
+
+def offline_environment():
+    return {key: os.environ[key] for key in ('LANG', 'LC_ALL', 'TMPDIR') if key in os.environ}
+
+
+class IsolatedRgb16Case(unittest.TestCase):
+    """Run the reviewed test and its unittest fixtures in a private process."""
+
+    def __init__(self, runtime):
+        super().__init__()
+        self.runtime = runtime
+
+    def id(self):
+        return CASE.split(':', 1)[1]
+
+    def runTest(self):
+        validate_runtime(self.runtime, PROFILE)
+        root = verify_staged(self.runtime)
+        code = """
+import hashlib, pathlib, runpy, sys, unittest
+
+root, source = map(pathlib.Path, sys.argv[1:3])
+class_name, method, source_sha256, numpy_version = sys.argv[3:]
+if hashlib.sha256(source.read_bytes()).hexdigest() != source_sha256:
+    raise RuntimeError('RGB16 check source changed before execution')
+sys.path.insert(0, str(root))
+import numpy
+if numpy.__version__ != numpy_version or pathlib.Path(numpy.__file__).resolve() != root / 'numpy/__init__.py':
+    raise RuntimeError('RGB16 check did not import the staged NumPy')
+case = runpy.run_path(str(source))[class_name](method)
+result = unittest.TextTestRunner().run(unittest.TestSuite([case]))
+if result.skipped:
+    sys.exit(5)
+if result.failures:
+    sys.exit(1)
+if result.testsRun != 1 or not result.wasSuccessful() or result.expectedFailures:
+    sys.exit(2)
+"""
+        _, class_name, method = self.id().split('.')
+        result = subprocess.run(
+            [sys.executable, '-I', '-B', '-c', code, str(root), str(Path(TEST_SOURCE).resolve()),
+             class_name, method, TEST_SHA256, PROFILE['numpy_version']],
+            env={**offline_environment(), 'OPENBLAS_NUM_THREADS': '1'}, timeout=60)
+        if result.returncode == 5:
+            self.skipTest('Isolated RGB16 child reported a skipped test')
+        if result.returncode == 1:
+            self.fail('Isolated RGB16 child reported a test failure')
+        r.require(result.returncode == 0, 'Isolated RGB16 child failed to execute')
 
 
 def finish(plan):
