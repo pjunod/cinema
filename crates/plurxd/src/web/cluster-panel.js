@@ -679,6 +679,28 @@
     return Boolean(verdict&&!verdict.safe_to_restart_one&&verdict.blockers?.length===1
       &&verdict.blockers[0].code==="no_drained_non_leader_candidate");
   }
+  function clusterOwnedWorkDetails(inventory){
+    if(inventory?.state!=="known"||!inventory.counts) return [];
+    const counts=inventory.counts, details=[];
+    for(const [field,label] of [
+      ["registered_adaptive_attempts","adaptive playback attempt"],
+      ["planning_metadata_roles","metadata planning task"],
+      ["native_producer_roles","native producer"],
+      ["unknown_resource_roles","unclassified resource holder"],
+      ["legacy_hardware_slots","hardware slot"],
+      ["legacy_software_threads","software thread"],
+      ["legacy_live_waiters","waiting playback request"],
+      ["legacy_reservations","resource reservation"],
+    ]){
+      const count=counts[field];
+      if(Number.isSafeInteger(count)&&count>0) details.push(`${count} ${label}${count===1?"":"s"}`);
+    }
+    if(counts.legacy_background_active===true) details.push("background work active");
+    if(counts.background_heavy_held===true) details.push("heavy-work slot held");
+    if(details.length<=3) return details;
+    const more=details.length-3;
+    return [...details.slice(0,3),`${more} more work categor${more===1?"y":"ies"}`];
+  }
   function clusterDrainDetails(env,ops){
     return clusterAnswered(ops).filter(({membership,status})=>
       membership.is_voter&&status.raft?.is_leader===false&&status.media&&!status.media.drained
@@ -686,6 +708,7 @@
       const media=status.media, workers=status.workers, details=[];
       if(media.local_active_sessions) details.push(`${Number(media.local_active_sessions)} active session${media.local_active_sessions===1?"":"s"}`);
       if(media.admissions_in_flight) details.push(`${Number(media.admissions_in_flight)} admission${media.admissions_in_flight===1?"":"s"} in flight`);
+      details.push(...clusterOwnedWorkDetails(media.owned_work));
       if(workers?.heavy_in_use) details.push("background worker active");
       if(!details.length&&media.owned_work?.state==="unknown"){
         const reason=media.owned_work.reason;

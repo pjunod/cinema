@@ -4551,6 +4551,19 @@ test("busy followers block restart while the serving cluster stays healthy", () 
   assert.match(maintenance, /disabled>Prepare<\/button>/);
   assert.doesNotMatch(ui.clusterAlerts(cluster, ops), /Do not restart/);
 
+  const follower = ops.nodes.find(row => row.membership.hostname === "lab2").status;
+  follower.workers = null;
+  follower.media = { drained: false, owned_work: { state: "known", counts: {
+    registered_adaptive_attempts: 1, planning_metadata_roles: 0, native_producer_roles: 2,
+    legacy_software_threads: 3, legacy_background_active: true, background_heavy_held: true,
+    future_field: 99,
+  } } };
+  const inventory = ui.clusterMaintenanceCard(cluster, ops);
+  assert.match(inventory, /lab2<\/b> · 1 adaptive playback attempt, 2 native producers, 3 software threads, 2 more work categories<\/li>/);
+  assert.doesNotMatch(inventory, /0 metadata planning|future_field/);
+  follower.media.owned_work.counts = { legacy_background_active: true, background_heavy_held: true };
+  assert.match(ui.clusterMaintenanceCard(cluster, ops), /lab2<\/b> · background work active, heavy-work slot held<\/li>/);
+
   cluster.replication = { ...REPLICATION, health: "degraded" };
   assert.equal(strip().get("cluster").sub, "replication degraded");
   ops.verdict.blockers.push({ code: "wal_not_healthy", node_id: "node-2" });
