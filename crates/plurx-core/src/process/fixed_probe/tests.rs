@@ -501,15 +501,18 @@ async fn native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf
     }
 
     let deadline = std::time::Instant::now() + VERSION_DEADLINE;
-    let (probe, mut supervisor) =
-        NativeFixedProbe::version(&identity, ProbeLaunchMode::Production, deadline)
-            .expect("prepare the same original probe handshake");
-    let mut child = match crate::process::contained_launch::launch_fixed_probe(domain, &probe) {
+    let (probe, supervisor) = NativeFixedProbe::version(
+        &identity.executable_snapshot,
+        &identity.executable,
+        ProbeLaunchMode::Production,
+        deadline,
+    )
+    .expect("prepare the same original probe handshake");
+    let (child, mut supervisor) = probe.launch_original(domain, supervisor);
+    let mut child = match child {
         Ok(child) => child,
         Err(_) => panic!("the original sealed probe could not enter its delegated leaf"),
     };
-    supervisor.parent_after_spawn();
-    drop(probe);
     assert!(child.id().is_some(), "original native root identity");
     let close_operation = uuid::Uuid::new_v4();
     let exit = native_probe_exit_anchor(&child, close_operation);
@@ -557,6 +560,72 @@ async fn native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf
         !leaf.exists(),
         "the original leaf unlink must be observable"
     );
+    supervisor.mark_original_source_joined();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn abandoned_probe_spawn_retains_source_offset_until_original_worker_joins() {
+    use std::os::fd::AsRawFd;
+
+    let custody = Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody::default()));
+    let original = register_probe_command_slot(Some(&custody))
+        .expect("register original command")
+        .expect("admitted owner");
+    let source = Arc::new(tempfile::tempfile().expect("held source"));
+    let lane = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::clone(&lane)
+        .try_acquire_owned()
+        .expect("original source permit");
+    let offset = RestoreProbeOffset::new(Arc::clone(&source)).expect("original offset");
+    let original_position = offset.offset;
+    assert_eq!(
+        unsafe { libc::lseek(source.as_raw_fd(), 3, libc::SEEK_SET) },
+        3
+    );
+    original.lock().unwrap().source_offset = Some(ProbeSourceOffset {
+        offset,
+        _permit: permit,
+    });
+    let (entered, worker_entered) = tokio::sync::oneshot::channel();
+    let (allow_return, wait_for_release) = tokio::sync::oneshot::channel();
+    let pending = tokio::task::spawn_blocking(move || -> ProbeSpawnResult {
+        let _ = entered.send(());
+        let _ = wait_for_release.blocking_recv();
+        Err(DecodeFactError::Cancelled)
+    });
+    let lost_waiter =
+        CapturedProbeOwner::new(pending, Some(Arc::clone(&original)), |owners, pending| {
+            owners.pending_spawn = Some(pending)
+        });
+    worker_entered.await.expect("original worker started");
+    drop(lost_waiter);
+
+    let mut failed =
+        AdmittedProbeNativeFailure::with_custody(DecodeFactError::Cancelled, custody, None, None);
+    let error = failed
+        .retry_cleanup(std::time::Instant::now() + Duration::from_millis(50))
+        .await
+        .expect_err("blocked worker still owns possible entry");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(original.lock().unwrap().pending_spawn.is_some());
+    assert_eq!(lane.available_permits(), 0);
+    assert_eq!(
+        unsafe { libc::lseek(source.as_raw_fd(), 0, libc::SEEK_CUR) },
+        3
+    );
+
+    allow_return.send(()).expect("release original worker");
+    failed
+        .retry_cleanup(std::time::Instant::now() + Duration::from_secs(2))
+        .await
+        .expect("join original worker and restore source offset");
+    assert_eq!(
+        unsafe { libc::lseek(source.as_raw_fd(), 0, libc::SEEK_CUR) },
+        original_position
+    );
+    assert_eq!(lane.available_permits(), 1);
+    assert!(!original.lock().unwrap().has_original_owner());
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -588,11 +657,74 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
         .await
         .expect("verify the pinned FFprobe image");
     let deadline = std::time::Instant::now() + PROBE_DEADLINE;
-    let offset_permit = Arc::new(tokio::sync::Semaphore::new(1))
+    let offset_lane = Arc::new(tokio::sync::Semaphore::new(1));
+    let offset_permit = Arc::clone(&offset_lane)
         .try_acquire_owned()
         .expect("hold the source offset permit");
-    let offset = RestoreProbeOffset::new(&held).expect("retain original source offset");
-    let (probe, mut supervisor) = NativeFixedProbe::source_document(&probe, &held, deadline)
+    let offset = RestoreProbeOffset::new(Arc::new(
+        held.try_clone()
+            .expect("retain the held source in the offset owner"),
+    ))
+    .expect("retain original source offset");
+    let expected_offset = offset.offset;
+    let original_slot = Arc::new(std::sync::Mutex::new(ProbeOriginalOwners::default()));
+    let source_offset = CapturedProbeOwner::new(
+        ProbeSourceOffset {
+            offset,
+            _permit: offset_permit,
+        },
+        Some(Arc::clone(&original_slot)),
+        |owners, offset| owners.source_offset = Some(offset),
+    );
+    #[derive(Default)]
+    struct RecordingProbeAuthority {
+        permitted: bool,
+        entered: AtomicBool,
+        joined: AtomicBool,
+    }
+
+    impl source_service::ProbeReadPermission for Arc<RecordingProbeAuthority> {
+        fn reserve(
+            &self,
+            _count: usize,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<(), DecodeFactError> {
+            Ok(())
+        }
+
+        fn raw_retirement(&self) -> Result<Option<Box<dyn RawProbeRetirement>>, DecodeFactError> {
+            Ok(Some(Box::new(Arc::clone(self))))
+        }
+    }
+
+    impl RawProbeRetirement for Arc<RecordingProbeAuthority> {
+        fn declare_spawn(&self, spawn: &mut dyn FnMut()) {
+            if self.permitted {
+                assert!(!self.entered.swap(true, Ordering::SeqCst));
+                spawn();
+            }
+        }
+
+        fn joined(self: Box<Self>) {
+            assert!(self.entered.load(Ordering::SeqCst));
+            assert!(!self.joined.swap(true, Ordering::SeqCst));
+        }
+    }
+
+    let authority = Arc::new(RecordingProbeAuthority {
+        permitted: true,
+        ..RecordingProbeAuthority::default()
+    });
+    let (native_probe, supervisor) =
+        source_service::with_probe_read_permission(Some(Arc::new(Arc::clone(&authority))), async {
+            NativeFixedProbe::source_document(
+                &probe,
+                &held,
+                deadline,
+                crate::process::ChildWork::realtime("fixture adaptive fixed planning probe"),
+            )
+        })
+        .await
         .expect("prepare exact SourceDocument arguments and original source descriptor");
 
     let root = NativeDomainRoot::open(parent).expect("open original private cgroup");
@@ -618,14 +750,20 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
         assert_eq!(actual.trim().parse::<u64>(), Ok(expected));
     }
 
-    let mut child = match crate::process::contained_launch::launch_fixed_probe(domain, &probe) {
+    let (child, mut supervisor) = native_probe.launch_original(domain, supervisor);
+    let mut child = match child {
         Ok(child) => child,
         Err(_) => panic!("original sealed probe could not enter its delegated leaf"),
     };
-    supervisor.parent_after_spawn();
-    drop(probe);
+    let process = spawned_probe_identity(child.id()).expect("observe the original document root");
+    assert_eq!(Some(process.pid), child.id());
+    assert!(authority.entered.load(Ordering::SeqCst));
+    assert!(!authority.joined.load(Ordering::SeqCst));
     let close_operation = uuid::Uuid::new_v4();
     let exit = native_probe_exit_anchor(&child, close_operation);
+    drop(source_offset);
+    assert_eq!(offset_lane.available_permits(), 0);
+    assert!(original_slot.lock().unwrap().has_original_owner());
     let (mut stdout, mut stderr) = (None, None);
     let mut uncertain = false;
     install_native_stdout(child.take_stdout(), &mut stdout, &mut uncertain)
@@ -653,15 +791,10 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
         String::from_utf8_lossy(&stderr)
     );
     supervisor
-        .finish()
+        .finish_joined()
         .expect("join original single-exec supervisor");
-    let expected_offset = offset.offset;
-    drop(offset);
-    assert_eq!(
-        unsafe { libc::lseek(held.as_raw_fd(), 0, libc::SEEK_CUR) },
-        expected_offset
-    );
-    drop(offset_permit);
+    assert!(!authority.joined.load(Ordering::SeqCst));
+    assert_eq!(offset_lane.available_permits(), 0);
     let document: serde_json::Value =
         serde_json::from_slice(&stdout).expect("original source JSON");
     let streams = document["streams"].as_array().expect("document streams");
@@ -698,6 +831,62 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
         !leaf.exists(),
         "the original leaf unlink must be observable"
     );
+    ProbeRetryOwner::take(Arc::clone(&original_slot))
+        .expect("reacquire the registered offset owner")
+        .owners
+        .retry_cleanup(deadline)
+        .await
+        .expect("restore the original offset after native close");
+    assert_eq!(
+        unsafe { libc::lseek(held.as_raw_fd(), 0, libc::SEEK_CUR) },
+        expected_offset
+    );
+    assert_eq!(offset_lane.available_permits(), 1);
+    assert!(!original_slot.lock().unwrap().has_original_owner());
+    supervisor.mark_original_source_joined();
+    assert!(authority.joined.load(Ordering::SeqCst));
+
+    // A closed Source grant does not enter any process. Its original native
+    // leaf and prepared supervisor must remain available to the caller.
+    let denied = Arc::new(RecordingProbeAuthority::default());
+    let deadline = std::time::Instant::now() + PROBE_DEADLINE;
+    let (native_probe, supervisor) =
+        source_service::with_probe_read_permission(Some(Arc::new(Arc::clone(&denied))), async {
+            NativeFixedProbe::source_document(
+                &probe,
+                &held,
+                deadline,
+                crate::process::ChildWork::realtime("fixture denied adaptive planning probe"),
+            )
+        })
+        .await
+        .expect("prepare the same source command for a refused grant");
+    let refused_domain = root.create_domain(limits).expect("own the refused leaf");
+    let original_leaf = refused_domain.identity();
+    let (child, mut supervisor) = native_probe.launch_original(refused_domain, supervisor);
+    let Err(mut refused) = child else {
+        panic!("a refused Source grant launched an FFprobe process");
+    };
+    assert_eq!(refused.domain.identity(), original_leaf);
+    while !refused
+        .try_cleanup()
+        .expect("close the same unentered leaf")
+    {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    loop {
+        match supervisor.try_finish_nonblocking() {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("closing the same prepared supervisor: {error}"),
+        }
+    }
+    assert!(!denied.entered.load(Ordering::SeqCst));
+    assert!(!denied.joined.load(Ordering::SeqCst));
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
