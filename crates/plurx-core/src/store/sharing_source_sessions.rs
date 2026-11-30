@@ -505,13 +505,23 @@ async fn superseded_incarnations<T: Backend>(
     Ok(found)
 }
 
-const OCCUPANCY: &str = "WITH obligations(incarnation_id,grant_id) AS (
+fn occupancy(local: bool) -> String {
+    // Restore retains the old identity's bindings and custody. They remain
+    // part of the retained-row bounds but cannot consume this identity's
+    // live slots. The complete binding still witnesses each obligation.
+    let active_identity = if local {
+        "incarnation_id IN (SELECT b.incarnation_id FROM sharing_source_session_bindings b JOIN sharing_identity s ON s.singleton=1 AND s.server_id=b.source_server_id AND s.catalogue_epoch=b.catalogue_epoch)"
+    } else {
+        "1"
+    };
+    format!("WITH obligations(incarnation_id,grant_id) AS (
  SELECT incarnation_id,share_grant_id FROM sharing_source_session_bindings WHERE reservation_state='held'
  UNION SELECT incarnation_id,share_grant_id FROM media_session_requests WHERE principal_kind='sharing' AND state='starting'
  UNION SELECT incarnation_id,share_grant_id FROM media_sessions WHERE principal_kind='sharing' AND state IN('starting','active')
  UNION SELECT staged_incarnation_id,share_grant_id FROM media_session_preparations WHERE principal_kind='sharing'),
- counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots FROM obligations),
- pending AS(SELECT count(*) AS grant_starts FROM sharing_source_session_bindings WHERE share_grant_id=$5 AND reservation_state='held' AND start_resolved_at_ms IS NULL)";
+ counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots FROM obligations WHERE {active_identity}),
+ pending AS(SELECT count(*) AS grant_starts FROM sharing_source_session_bindings WHERE share_grant_id=$5 AND reservation_state='held' AND start_resolved_at_ms IS NULL AND {active_identity})")
+}
 
 fn coherent_bindings() -> &'static str {
     "NOT EXISTS(SELECT 1 FROM media_session_requests r LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=r.incarnation_id WHERE r.principal_kind='sharing' AND (b.incarnation_id IS NULL OR b.owner_key<>r.owner_key OR b.share_grant_id<>r.share_grant_id OR b.share_viewer_key<>r.share_viewer_key OR b.request_id<>r.request_id OR b.request_fingerprint<>r.request_fingerprint OR b.playback_id<>r.playback_id))
@@ -617,7 +627,9 @@ fn fresh_statements(
     routing_identity: &str,
     routing_json: &str,
     designated_node: &str,
+    local: bool,
 ) -> Vec<Statement> {
+    let occupancy = occupancy(local);
     let node = quote(designated_node);
     let designation=format!("EXISTS(SELECT 1 FROM copy_source_owner_designations d WHERE d.server_id=$11 AND d.catalogue_epoch=$12 AND d.file_id=$15 AND d.file_revision=$16 AND d.owner_node_id={node})");
     let guarded = format!("({guard}) AND ({designation})");
@@ -628,7 +640,7 @@ fn fresh_statements(
     let exact="b.incarnation_id=$10 AND b.owner_key=$4 AND b.share_grant_id=$5 AND b.share_viewer_key=$6 AND b.request_id=$7 AND b.request_fingerprint=$8 AND b.playback_id=$9 AND b.source_server_id=$11 AND b.catalogue_epoch=$12 AND b.library_id=$13 AND b.item_id=$14 AND b.file_id=$15 AND b.file_revision=$16 AND b.reservation_state='held' AND b.dispatch_generation=0 AND b.start_resolved_at_ms IS NULL";
     vec![
       (format!("INSERT INTO copy_source_owner_designations(server_id,catalogue_epoch,file_id,file_revision,owner_node_id,anchor_owner_key,anchor_request_id,anchor_incarnation_id,designation_epoch) SELECT $11,$12,$15,$16,{node},$4,$7,$10,1 WHERE ({claim_guard}) AND $19>$3 ON CONFLICT(server_id,catalogue_epoch,file_id,file_revision) DO UPDATE SET owner_node_id=excluded.owner_node_id,anchor_owner_key=excluded.anchor_owner_key,anchor_request_id=excluded.anchor_request_id,anchor_incarnation_id=excluded.anchor_incarnation_id,designation_epoch=copy_source_owner_designations.designation_epoch+1 WHERE (copy_source_owner_designations.anchor_owner_key<>$4 OR copy_source_owner_designations.anchor_request_id<>$7) AND ({})",designation_retirable("copy_source_owner_designations")),values.clone()),
-      (format!("{OCCUPANCY} INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms)
+      (format!("{occupancy} INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms)
  SELECT $10,$4,$5,$6,$7,$8,$9,$11,$12,$13,$14,$15,$16,'held',NULL,0,$3 FROM counts,pending
  WHERE {guard} AND $19>$3 AND source_slots<8 AND grant_slots<4 AND grant_starts<2
  AND (SELECT count(*) FROM sharing_source_session_bindings)<{MAX_SOURCE_ROWS}
@@ -828,7 +840,7 @@ async fn capacity<T: Backend>(
     backend: &T,
     grant: Uuid,
 ) -> Result<Option<SourceCapacity>, StoreError> {
-    let sql = OCCUPANCY.replace("$5", "$1");
+    let sql = occupancy(backend.local_source_authority().is_some()).replace("$5", "$1");
     let rows=backend.sharing_read(&format!("{sql} SELECT json_object('source_slots',source_slots,'grant_slots',grant_slots,'grant_starts',grant_starts,'bindings',(SELECT count(*) FROM sharing_source_session_bindings),'requests',(SELECT count(*) FROM media_session_requests WHERE principal_kind='sharing')) AS payload FROM counts,pending"),vec![grant.into()]).await?;
     let [row] = rows.as_slice() else {
         return Err(invalid());
@@ -2227,6 +2239,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
                 &identity,
                 &routing.encode()?,
                 &node,
+                members.local().is_some(),
             ))
             .await
         {

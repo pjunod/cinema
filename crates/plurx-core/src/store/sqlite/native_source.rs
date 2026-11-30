@@ -95,7 +95,9 @@ mod tests {
             SourceAuthority, SourceClaimOutcome, SourceIntentRead, SourcePublicationAuthorityRead,
             SourceSessionIntent, SourceSessionRequest, SourceWriteAuthorityRead,
         },
-        storage::{open_native_store_at, NativeStoreHandle},
+        storage::{
+            backup::restore_native_backup_artifact, open_native_store_at, NativeStoreHandle,
+        },
         store::{
             sharing::{wall_clock_ms, Backend},
             sharing_catalogue_details::SourceDetailsRead,
@@ -469,6 +471,92 @@ mod tests {
                 .expect("ended route")
                 .state,
             "ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_restore_preserves_old_custody_without_consuming_current_source_slots() {
+        let source = tempfile::tempdir().expect("source directory");
+        let key_path = source.path().join("credentials.key");
+        let handle = open_native_store_at(source.path(), &key_path)
+            .await
+            .expect("source store");
+        let now = wall_clock_ms().expect("clock");
+        let identity = handle
+            .sqlite
+            .sharing_identity(now)
+            .await
+            .expect("old identity");
+        let mut holds = Vec::new();
+        for ordinal in 0..8 {
+            let grant = Uuid::new_v4();
+            let incarnation = Uuid::new_v4();
+            let viewer = "c".repeat(64);
+            holds.push((
+                "INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$5,$7,$8,'1','1','1',$9,'held',$10)".into(),
+                vec![incarnation.into(), format!("share:{grant}:{viewer}").into(), grant.into(), viewer.into(),
+                    format!("retained-{ordinal}").into(), "d".repeat(64).into(), identity.server_id.into(),
+                    identity.catalogue_epoch.into(), "e".repeat(64).into(), now.into()],
+            ));
+            holds.push((
+                "INSERT INTO sharing_ingress_custody VALUES('source',$1,$2,$3,1)".into(),
+                vec![
+                    incarnation.into(),
+                    "a".repeat(64).into(),
+                    crate::sharing_ingress_custody::IngressCustodyState::default()
+                        .encode()
+                        .expect("old custody")
+                        .into(),
+                ],
+            ));
+        }
+        handle
+            .sqlite
+            .sharing_txn(holds)
+            .await
+            .expect("retained old holds and custody");
+        let backups = tempfile::tempdir().expect("backup destination");
+        let (archive, _) = handle
+            .sqlite
+            .build_native_backup(
+                backups.path().to_owned(),
+                handle.identity.clone(),
+                key_path,
+                handle.credential_key.id().to_owned(),
+                "fixture".into(),
+            )
+            .await
+            .expect("native backup with all Source slots held");
+        drop(handle);
+
+        let destination = tempfile::tempdir().expect("restore directory");
+        restore_native_backup_artifact(&archive, destination.path(), None)
+            .await
+            .expect("restore full Source ledger");
+        let restored = open_native_store_at(
+            destination.path(),
+            &destination.path().join("credentials.key"),
+        )
+        .await
+        .expect("native boot after restore");
+        let intent = source_request(&restored).await;
+        assert!(matches!(
+            restored
+                .sqlite
+                .claim_source_media_session(
+                    &intent,
+                    &SourceAuthority::Local(restored.source_authority.clone())
+                )
+                .await
+                .expect("new identity can claim a live Source slot"),
+            SourceClaimOutcome::Acquired(_)
+        ));
+        assert_eq!(
+            restored.sqlite.sharing_read(
+                "SELECT json_array(count(*),(SELECT count(*) FROM sharing_ingress_custody WHERE principal_kind='source')) AS payload FROM sharing_source_session_bindings WHERE source_server_id=$1 AND reservation_state='held'",
+                vec![identity.server_id.into()]
+            ).await.expect("retained old rows"),
+            ["[8,9]"]
         );
     }
 

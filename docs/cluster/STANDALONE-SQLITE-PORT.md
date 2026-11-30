@@ -56,6 +56,8 @@ and redoes the daemon wiring at the facade.
   inside their committing transactions. Restore publishes a new storage
   generation and leaves sharing disabled. The next native boot renews the
   authority and installs fresh active keys while preserving archived keys.
+  Historical custody and reservations remain in the image. Live Source
+  capacity follows the current sharing identity.
   Replicated operations continue to use Raft observations. The Local facade
   exposes Source authority when composed with native storage. Store selection
   in slice 3 connects that path to daemon startup.
