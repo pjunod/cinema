@@ -14,7 +14,9 @@ export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 jobs=${JOBS:-8}
 player=/build/plurx-player
 
-bash /repo/clients/linux-player/packaging/apt-snapshot.sh /repo/clients/linux-player/packaging/upstream.lock
+packaging=/repo/clients/linux-player/packaging
+bash "$packaging/apt-snapshot.sh" "$packaging/upstream.lock"
+bash "$packaging/prefill-snapshot-archives.sh" install --no-install-recommends build-essential dpkg-dev git
 apt-get install -y -q --no-install-recommends build-essential dpkg-dev git
 
 rm -rf /build
@@ -31,6 +33,7 @@ mkdir -p "$player/dm"
 cp /repo/tools/dv_processing/dm_closed_form.h /repo/tools/dv_processing/dv_dm.h "$player/dm/"
 
 "$player/packaging/fetch-sources.sh" "$player"
+bash "$packaging/prefill-snapshot-archives.sh" build-dep --no-install-recommends "$player"
 apt-get build-dep -y -q --no-install-recommends "$player"
 version=$(dpkg-parsechangelog -l "$player/debian/changelog" -S Version)
 upstream=${version%-*}
