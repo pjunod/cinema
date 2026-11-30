@@ -112,10 +112,14 @@ jobs:
           major: "8"
           binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
       - name: Smoke-test a pinned debugger against its own child
+        shell: bash
         run: |
           set -euo pipefail
           root="$GITHUB_WORKSPACE/target/web-recovery-diagnostic"
-          install -d -m 700 "$root" "$root/debugger"
+          mkdir -p -- "$GITHUB_WORKSPACE/target"
+          mkdir -m 700 -- "$root"
+          printf 'WEB_TRACE_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+          mkdir -m 700 -- "$root/debugger"
           fetch() {
             local path="$1" digest="$2"
             local archive="$root/${path##*/}"
@@ -156,12 +160,14 @@ jobs:
           test "$("$CARGO_TARGET_DIR/debug/plurxd" --source-commit)" = "$source_sha"
           sha256sum "$CARGO_TARGET_DIR/debug/plurxd" >> target/web-recovery-diagnostic/identity.txt
       - name: Trace the first fault in the ordinary SQLite recovery boot
+        shell: bash
         env:
           RUST_BACKTRACE: "1"
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -euo pipefail
           unset RUST_MIN_STACK DEBUGINFOD_URLS
+          ulimit -c 0
           root="$GITHUB_WORKSPACE/target/web-recovery-diagnostic"
           printf 'RUST_MIN_STACK=unset\n' >> "$root/identity.txt"
           export DIAGNOSTIC_ROOT="$root" EXACT_DAEMON="$CARGO_TARGET_DIR/debug/plurxd"
@@ -178,13 +184,14 @@ jobs:
             -ex 'set disable-randomization off' -ex 'set auto-load off' \
             -ex 'set print frame-arguments none' \
             -ex 'handle SIGSEGV stop print nopass' -ex 'handle SIGABRT stop print nopass' \
-            -ex run -ex 'backtrace 40' -ex 'info registers rsp rip rbp' \
+            -ex run -ex 'backtrace 40' -ex 'info threads' -ex 'info registers rsp rip rbp' \
             --args "$EXACT_DAEMON" "$@"
           SH
           chmod 700 "$launcher"
           python3 - "$launcher" "$root/boot" <<'PY'
           import argparse
           import os
+          import re
           import runpy
           import signal
           import sys
@@ -220,10 +227,15 @@ jobs:
               with fixture.log.open("rb") as log:
                   log.seek(max(0, fixture.log.stat().st_size - 262144))
                   tail = log.read().decode(errors="replace")
-              if "received signal SIGSEGV" not in tail and "received signal SIGABRT" not in tail:
+              stop = re.search(r'Thread [\d.]+ "tokio-rt-worker" received signal SIG(?:SEGV|ABRT)', tail)
+              if not stop:
                   raise SystemExit(str(error)) from error
-              if "#0 " not in tail or "#1 " not in tail:
-                  raise SystemExit("Debugger stopped without a usable backtrace.") from error
+              frames = re.findall(r"^#\d+\s+.*$", tail[stop.end():], re.MULTILINE)
+              if len(frames) < 2 or not any(
+                  re.search(r"plurxd::|plurx_core::|crates/plurxd/|crates/plurx-core/", frame)
+                  for frame in frames
+              ):
+                  raise SystemExit("Debugger stopped without a symbolized project frame.") from error
               print("The debugger captured the failing worker's call stack.")
           finally:
               if fixture.proc is not None and fixture.proc.poll() is None:
@@ -244,6 +256,13 @@ jobs:
             target/web-recovery-diagnostic/boot/selfhost/plurxd.log
           if-no-files-found: warn
           retention-days: 14
+      - name: Remove owned diagnostic scratch
+        if: always()
+        shell: bash
+        run: |
+          if [ "${WEB_TRACE_ROOT:-}" = "$GITHUB_WORKSPACE/target/web-recovery-diagnostic" ]; then
+            rm -rf --one-file-system -- "$WEB_TRACE_ROOT"
+          fi
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
