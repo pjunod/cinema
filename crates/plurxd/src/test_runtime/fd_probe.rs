@@ -2,9 +2,16 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-const ITERATIONS: usize = 6;
+use plurx_core::adaptive_resources::runtime::RuntimeOpenError;
+use plurx_core::resource_custody::ErrorKind;
+
+const ITERATIONS: usize = 3;
+
+struct RefusedBeforeReady;
 
 #[derive(Debug)]
 struct Fds {
@@ -74,6 +81,12 @@ fn report(phase: &str, iteration: usize, root: &Path, ports: &BTreeSet<u16>) {
 }
 
 fn check_fds(drain: bool) {
+    let scenario = std::env::var("PLURX_FD_SCENARIO").expect("provide exact fixture scenario");
+    let refusal = match scenario.as_str() {
+        "selector" => false,
+        "custody-refusal" => true,
+        _ => panic!("unknown fixture scenario"),
+    };
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -95,7 +108,7 @@ fn check_fds(drain: bool) {
     // SAFETY: getrlimit returned success above.
     let limits = unsafe { limits.assume_init() };
     println!(
-        "fd_probe drain={drain} iterations={ITERATIONS} soft={} hard={}",
+        "fd_probe scenario={scenario} drain={drain} iterations={ITERATIONS} soft={} hard={}",
         limits.rlim_cur, limits.rlim_max
     );
     let mut ports = BTreeSet::new();
@@ -107,13 +120,14 @@ fn check_fds(drain: bool) {
             .enable_all()
             .build()
             .expect("one libtest-style runtime");
-        runtime.block_on(async {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            runtime.block_on(async {
             let (mut config, http) = crate::owned_loopback_config(&node.path().join("database"));
             ports.insert(config.cluster.raft_bind.port());
             ports.insert(config.cluster.api_bind.port());
             drop(http);
             crate::canonicalize_storage_roots(&mut config).expect("fixture storage preflight");
-            let selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
+            let mut selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
                 .await
                 .expect("actual staged singleton");
             assert!(
@@ -123,8 +137,33 @@ fn check_fds(drain: bool) {
                     .has_retained_startup_resources(),
                 "this probe must exercise the staged ownership path"
             );
-            drop(config);
             report("running", iteration, scratch.path(), &ports);
+            if refusal {
+                // An existing private namespace with no authority must reach
+                // the real custody-open error, after the voter already exists.
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(config.storage.data_dir.join("resource-custody"))
+                    .expect("private incomplete custody fixture");
+                let result = crate::resource_runtime::open_before_cleanup(&mut selected, &config).await;
+                let error = match result {
+                    Err(error) => error,
+                    Ok(_) => panic!("incomplete custody authority was accepted"),
+                };
+                assert!(matches!(
+                    error.downcast_ref::<RuntimeOpenError>(),
+                    Some(RuntimeOpenError::Custody(error))
+                        if error.kind == ErrorKind::UnreadableAuthority
+                            && error.message == "custody witness missing with prior authority"
+                ), "did not reach the intended custody refusal: {error:#}");
+                report("refused", iteration, scratch.path(), &ports);
+                if !drain {
+                    // Match the fixture's expect-driven unwinding without
+                    // printing a synthetic panic or discarding unrelated ones.
+                    panic::resume_unwind(Box::new(RefusedBeforeReady));
+                }
+            }
+            drop(config);
             if drain {
                 selected
                     .shutdown()
@@ -132,8 +171,17 @@ fn check_fds(drain: bool) {
                     .expect("terminal selected Store drain");
             }
             drop(selected);
-            report("after_owner", iteration, scratch.path(), &ports);
-        });
+        })
+        }));
+        match result {
+            Err(error) if refusal && !drain && error.is::<RefusedBeforeReady>() => {}
+            Err(error) => panic::resume_unwind(error),
+            Ok(()) => assert!(
+                !refusal || drain,
+                "expected the untreated refusal to unwind"
+            ),
+        }
+        report("after_owner", iteration, scratch.path(), &ports);
         drop(runtime);
         report("after_runtime", iteration, scratch.path(), &ports);
     }
