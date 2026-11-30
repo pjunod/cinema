@@ -3533,6 +3533,28 @@ impl super::TranscodeManager {
             .validate()
             .map_err(|error| format!("invalid adaptive Fence: {error}"))?;
         let mut state = entry.state().await;
+        if let AttemptState::PlanningFailed(failed) = &mut *state {
+            if fence.binding != failed.claim.binding
+                || fence.key != failed.claim.key
+                || fence.key.attempt_id != entry.attempt_id()
+                || failed.claim.worker_instance_id != entry.worker_instance_id()
+                || failed.claim.serving_generation != entry.serving_generation()
+            {
+                return Err("adaptive Fence targets a different failed planning owner".into());
+            }
+            match &failed.fence {
+                Some(original) if original != &fence => {
+                    return Err("adaptive Fence changed its original planning operation".into());
+                }
+                Some(_) => {}
+                None => failed.fence = Some(fence),
+            }
+            // Accept the same original cleanup request while the coordinator
+            // remains held. Failed-planning reconciliation still requires
+            // the durable Fence, the original task join and actual P/M close.
+            drop(state);
+            return self.finish_failed_adaptive_planning(entry).await;
+        }
         let AttemptState::Rich(rich) = &mut *state else {
             return Err("adaptive attempt has no prepared finite owner to fence".into());
         };
