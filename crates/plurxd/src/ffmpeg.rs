@@ -70,7 +70,20 @@ pub fn ffprobe_bin() -> String {
 /// Dedicated self-contained parser for descriptor-bound local source facts.
 /// General scanning keeps its configured FFprobe and codec/network behavior.
 pub fn bound_ffprobe_bin() -> String {
-    resolve_bin(std::env::var("PLURX_BOUND_FFPROBE").ok(), &ffprobe_bin())
+    let bound_override = std::env::var("PLURX_BOUND_FFPROBE").ok();
+    #[cfg(target_os = "linux")]
+    let fallback = {
+        let sealed = "/usr/lib/plurx/cinema-jellyfin/sealed-ffprobe";
+        let default = if std::path::Path::new(sealed).is_file() {
+            sealed
+        } else {
+            "ffprobe"
+        };
+        resolve_bin(std::env::var("PLURX_FFPROBE").ok(), default)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fallback = ffprobe_bin();
+    resolve_bin(bound_override, &fallback)
 }
 
 /// Pass held source/sidecar capabilities into reserved child FDs. Duplicate

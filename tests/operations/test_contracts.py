@@ -5911,7 +5911,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("${PLURX_PKG_DEB_MEDIA_DEPENDENCY}", packaging)
         package_linux = read("scripts/package-linux")
         self.assertIn("ffmpeg (>= 7:5.1)", package_linux)
-        self.assertIn("plurx-cinema-jellyfin-runtime (>= 8.1.3-1+plurx2)", package_linux)
+        self.assertIn("plurx-cinema-jellyfin-runtime (>= 8.1.3-1+plurx3)", package_linux)
         self.assertIn('install -d -o plurx -g plurx -m 0750 "$state"', read("deploy/packaging/postinstall"))
         self.assertIn("ExecStart=/usr/local/bin/plurxd run", read("deploy/plurxd.service"))
         windows = read(".github/actions/windows-cross/action.yml")
