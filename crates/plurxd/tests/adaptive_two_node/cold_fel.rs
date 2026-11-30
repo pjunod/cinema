@@ -491,6 +491,7 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
     let source = media.join("Cold FEL Control (2026).mkv");
     std::fs::rename(authored.join("source.mkv"), &source).expect("authored FEL source");
     let ordinary_dump = root.path().join("ordinary.mp4");
+    let incumbent_before_commit = root.path().join("incumbent-before-commit.mp4");
     let occupied_dump = root.path().join("occupied.mp4");
     let peer_window = root.path().join("peer-window");
     std::fs::create_dir(&peer_window).expect("peer sample directory");
@@ -586,7 +587,6 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
 
     let prepares = cluster.proxy_b.hits(PREPARE_PATH);
     let adopts = cluster.proxy_b.hits(ADOPT_PATH);
-    let relays = cluster.proxy_b.hits(RELAY_PATH);
     let presented = Instant::now();
     first_frame(&cluster, file, &ordinary, ordinary_ms).await;
     tokio::time::sleep(Duration::from_millis(260)).await;
@@ -658,13 +658,20 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
     );
     assert_eq!(
         cluster.proxy_b.hits(ADOPT_PATH),
-        adopts,
-        "viewer has not committed"
+        adopts + 1,
+        "one worker attachment stages the offered output before viewer commit"
     );
     assert_eq!(
         status(&cluster, &a, &ordinary).await,
         StatusCode::OK,
         "incumbent stays usable"
+    );
+    let relays = cluster.proxy_b.hits(RELAY_PATH);
+    decoded_first_picture(&cluster, &ordinary, &ffmpeg, &incumbent_before_commit).await;
+    assert_eq!(
+        cluster.proxy_b.hits(RELAY_PATH),
+        relays,
+        "the incumbent still serves its original media after the worker attaches"
     );
     assert_eq!(action["media_origin_ms"], 0);
     assert_eq!(action["delivered_dolby_vision_profile"], 8);
@@ -719,9 +726,10 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        cluster.proxy_b.hits(ADOPT_PATH) > adopts,
-        "actual viewer commit adopted B"
+    assert_eq!(
+        cluster.proxy_b.hits(ADOPT_PATH),
+        adopts + 1,
+        "viewer commit reuses the original staged worker attachment"
     );
     let probe = run_tool(
         Command::new(ffprobe)
@@ -782,5 +790,22 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
             .arg(composition)
             .arg(source)
             .arg(peer_window),
+    );
+
+    let worker_session = action["session_id"]
+        .as_str()
+        .expect("staged worker session");
+    let ended = cluster
+        .client
+        .delete(format!("{b}/api/v1/hls/{worker_session}"))
+        .bearer_auth(&cluster.token)
+        .send()
+        .await
+        .expect("end the original winning worker session");
+    assert_eq!(ended.status(), StatusCode::NO_CONTENT, "{}", cluster.logs());
+    assert_eq!(
+        status(&cluster, &b, &action).await,
+        StatusCode::GONE,
+        "the winning worker route closes after the viewer ends it"
     );
 }
