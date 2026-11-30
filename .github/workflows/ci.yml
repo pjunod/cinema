@@ -2463,7 +2463,13 @@ jobs:
         if: always() && steps.buildx-cache.outputs.local == 'true'
         env:
           BUILDER_NAME: ${{ steps.buildx-cache.outputs.builder-name }}
-        run: scripts/ci-buildkit-prune "$BUILDER_NAME" 50
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          if [ "$PACKAGE_ARCH" = amd64 ]; then
+            scripts/ci-buildkit-prune "$BUILDER_NAME" 50 "${RUNNER_WORKSPACE:-$GITHUB_WORKSPACE}" 25
+          else
+            scripts/ci-buildkit-prune "$BUILDER_NAME" 50
+          fi
 
   # Only an operator's manual dispatch on main may publish a sha- image.
   # Merging allocates no runtime sweep or image build (P-01 option (a)); the

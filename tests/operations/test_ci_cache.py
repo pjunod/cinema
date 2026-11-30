@@ -617,9 +617,13 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertNotIn("buildkitd.toml", action)
         self.assertIn('[registry."%s"]' % FLEET_REGISTRY_EXPR, action)
         self.assertIn("http = true", action)
-        self.assertIn(
-            'run: scripts/ci-buildkit-prune "$BUILDER_NAME" 50', workflow
+        self.assertIn('scripts/ci-buildkit-prune "$BUILDER_NAME" 50\n', workflow)
+        shared_prune = (
+            'scripts/ci-buildkit-prune "$BUILDER_NAME" 50 '
+            '"${RUNNER_WORKSPACE:-$GITHUB_WORKSPACE}" 25'
         )
+        self.assertIn(shared_prune, workflow)
+        self.assertIn(shared_prune, (ROOT / ".github/workflows/store-shards.yml").read_text())
         self.assertIn("scope=package-compile-{0}", workflow)
         self.assertIn("mode=max,scope=package-compile-{0}", workflow)
         self.assertIn("scope=package-runtime-{0}", workflow)
@@ -632,8 +636,10 @@ class CiCacheContractCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw_directory:
             fixture = Path(raw_directory)
             docker_root = fixture / "docker-root"
+            workspace = fixture / "workspace"
             fake_bin = fixture / "bin"
             docker_root.mkdir()
+            workspace.mkdir()
             fake_bin.mkdir()
             marker = fixture / "pruned"
             log = fixture / "docker.log"
@@ -643,6 +649,10 @@ class CiCacheContractCase(unittest.TestCase):
                 "#!/bin/sh\n"
                 "if [ \"$1\" = info ]; then\n"
                 "  printf '%s\\n' \"$DOCKER_ROOT_FIXTURE\"\n"
+                "elif [ \"$1 $2\" = 'context inspect' ]; then\n"
+                "  printf 'unix:///var/run/docker.sock\\n'\n"
+                "elif [ \"$1\" = inspect ]; then\n"
+                "  printf '%s/volumes/buildx_buildkit_plurx-runner-010_state/_data\\n' \"$DOCKER_ROOT_FIXTURE\"\n"
                 "elif [ \"$1 $2\" = 'buildx du' ]; then\n"
                 "  if [ -f \"$DOCKER_PRUNED\" ]; then size=$DU_AFTER_BYTES; "
                 "else size=$DU_BEFORE_BYTES; fi\n"
@@ -661,13 +671,31 @@ class CiCacheContractCase(unittest.TestCase):
             fake_df.write_text(
                 "#!/bin/sh\n"
                 "if [ -f \"$DOCKER_PRUNED\" ]; then "
-                "available=$AFTER_AVAILABLE_KB; else available=52428800; fi\n"
+                "available=$AFTER_AVAILABLE_KB; else available=${BEFORE_AVAILABLE_KB:-52428800}; fi\n"
+                "printf '%s\\n' \"$2\" > \"$DF_PATH_LOG\"\n"
                 "printf '%s\\n' "
                 "'Filesystem 1024-blocks Used Available Capacity Mounted'\n"
-                "printf 'fixture 1073741824 1 %s 1%% /fixture\\n' \"$available\"\n",
+                "printf 'fixture %s 1 %s 1%% /fixture\\n' \"${FILESYSTEM_KB:-1073741824}\" \"$available\"\n",
                 encoding="utf-8",
             )
             fake_df.chmod(0o755)
+            fake_findmnt = fake_bin / "findmnt"
+            fake_findmnt.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$2\" = -T ]; then\n"
+                "  printf '%s\\n' \"$WORKSPACE_DEVICE\"\n"
+                "else\n"
+                "  printf '/ 8:1\\n'\n"
+                "  if [ -z \"${OMIT_DOCKER_MOUNT:-}\" ]; then\n"
+                "    printf '%s 8:16\\n' \"$DOCKER_ROOT_FIXTURE\"\n"
+                "  fi\n"
+                "  if [ -n \"${VOLUME_DEVICE:-}\" ]; then\n"
+                "    printf '%s/volumes/buildx_buildkit_plurx-runner-010_state/_data %s\\n' \"$DOCKER_ROOT_FIXTURE\" \"$VOLUME_DEVICE\"\n"
+                "  fi\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            fake_findmnt.chmod(0o755)
 
             summary = fixture / "summary.md"
             environment = os.environ.copy()
@@ -677,6 +705,7 @@ class CiCacheContractCase(unittest.TestCase):
                     "DOCKER_LOG": str(log),
                     "DOCKER_PRUNED": str(marker),
                     "DOCKER_ROOT_FIXTURE": str(docker_root),
+                    "DF_PATH_LOG": str(fixture / "df.log"),
                     "DU_AFTER_BYTES": str(40 * 1024**3),
                     "DU_BEFORE_BYTES": str(60 * 1024**3),
                     "GITHUB_STEP_SUMMARY": str(summary),
@@ -719,6 +748,45 @@ class CiCacheContractCase(unittest.TestCase):
                                  str(expected * 1024**3))
 
             marker.unlink()
+            shared = {
+                **environment,
+                "DOCKER_HOST": "unix:///var/run/docker.sock",
+                "DOCKER_CONTEXT": "",
+                "FILESYSTEM_KB": str(80 * 1024**2),
+                "BEFORE_AVAILABLE_KB": str(24 * 1024**2),
+                "AFTER_AVAILABLE_KB": str(25 * 1024**2),
+                "DU_BEFORE_BYTES": str(43 * 1024**3 // 2),
+                "DU_AFTER_BYTES": str(20 * 1024**3),
+                "WORKSPACE_DEVICE": "8:16",
+            }
+            command = [str(script), "plurx-runner-01", "50", str(workspace), "25"]
+            for name, overrides, floor, path in (
+                ("shared", {}, 25, workspace),
+                ("nested separate volume", {"VOLUME_DEVICE": "8:17"}, 16, docker_root),
+                ("root cannot be traversed", {"DOCKER_ROOT_FIXTURE": str(fixture / "inaccessible-root")}, 25, workspace),
+                ("socket with no backing mount", {"OMIT_DOCKER_MOUNT": "1",
+                                                 "WORKSPACE_DEVICE": "8:1"}, 16, docker_root),
+                ("larger percentage", {"FILESYSTEM_KB": str(200 * 1024**2),
+                                       "AFTER_AVAILABLE_KB": str(40 * 1024**2)}, 40, workspace),
+            ):
+                with self.subTest(name=name):
+                    subprocess.run(command, check=True, env={**shared, **overrides})
+                    arguments = log.read_text().splitlines()
+                    self.assertEqual(arguments[arguments.index("--min-free-space") + 1],
+                                     str(floor * 1024**3))
+                    self.assertEqual(Path(environment["DF_PATH_LOG"]).read_text().strip(), str(path))
+                    marker.unlink()
+
+            failed = subprocess.run(
+                command,
+                env={**shared, "AFTER_AVAILABLE_KB": str(24 * 1024**2)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(str(workspace), failed.stderr)
+            marker.unlink()
+
             environment.update(
                 {
                     "AFTER_AVAILABLE_KB": "1048576",

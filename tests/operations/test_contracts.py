@@ -4153,9 +4153,13 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("docker_machine: aarch64", package)
         self.assertIn("linux/$DOCKER_ARCH", proof)
         self.assertNotIn("persistent-eligible", package)
+        prune = workflow_step_blocks(package)["Bound persistent BuildKit state"]
+        self.assertIn('if [ "$PACKAGE_ARCH" = amd64 ]; then', prune)
         self.assertIn(
-            'run: scripts/ci-buildkit-prune "$BUILDER_NAME" 50', package
+            'scripts/ci-buildkit-prune "$BUILDER_NAME" 50 "${RUNNER_WORKSPACE:-$GITHUB_WORKSPACE}" 25',
+            prune,
         )
+        self.assertRegex(prune, r'else\n\s+scripts/ci-buildkit-prune "\$BUILDER_NAME" 50\n')
         self.assertIn("package_smoke", workflow_job_needs(pr_gate))
         self.assertNotIn("native_arm_shadow", jobs)
         self.assertIn("plurx-apple-silicon-heavy", package)
@@ -4725,9 +4729,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertEqual(workflow.count(label_template), 1)
         self.assertNotIn(r'index .Config.Labels \"', workflow)
-        self.assertIn(
-            'run: scripts/ci-buildkit-prune "$BUILDER_NAME" 50', package
-        )
+        self.assertIn("PACKAGE_ARCH: ${{ matrix.arch }}", package)
 
     def test_hiqlite_shutdown_budget_covers_its_deliberate_cluster_waits(self):
         management = read("vendor/hiqlite/src/client/mgmt.rs")

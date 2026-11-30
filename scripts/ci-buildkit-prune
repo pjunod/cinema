@@ -6,9 +6,11 @@ die() {
   exit 1
 }
 
-[ "$#" -eq 2 ] || die "usage: ci-buildkit-prune <builder-name> <budget-gb>"
+[[ "$#" -eq 2 || "$#" -eq 4 ]] \
+  || die "usage: ci-buildkit-prune <builder-name> <budget-gb> [<workspace> <required-free-gb>]"
 builder_name=$1
 budget_gb=$2
+workspace=${3:-}
 [[ "$builder_name" =~ ^plurx-[a-z0-9][a-z0-9_.-]*$ ]] \
   || die "refusing unsafe builder name: $builder_name"
 [[ "$budget_gb" =~ ^[1-9][0-9]*$ ]] || die "budget must be whole gigabytes"
@@ -42,8 +44,62 @@ else
   docker_root=$docker_root_raw
 fi
 
+reserve_path=$docker_root
+workspace_floor_kb=0
+
+# The local mount table still identifies where the named builder writes when
+# the runner can read its workspace but cannot traverse Docker's data root.
+state_mount_device() {
+  findmnt -rn -o TARGET,MAJ:MIN | awk -v path="$1" -v root="$docker_root_raw" '
+    ($1 == root || index($1, root "/") == 1) &&
+      ($1 == path || index(path, $1 "/") == 1) {
+      if (length($1) > longest) {
+        longest = length($1)
+        device = $2
+        ambiguous = 0
+      } else if (length($1) == longest && device != $2) {
+        ambiguous = 1
+      }
+    }
+    END { if (!ambiguous && device ~ /^[0-9]+:[0-9]+$/) print device }
+  '
+}
+
+shares_builder_filesystem() {
+  local endpoint=${DOCKER_HOST:-} state_path workspace_device state_device
+  if [[ -n "${DOCKER_CONTEXT:-}" || -z "$endpoint" ]]; then
+    endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null) || return 1
+  fi
+  [[ "$endpoint" = unix://* && "$docker_root_raw" =~ ^(/[a-zA-Z0-9_.-]+)+$ ]] || return 1
+  state_path=$(docker inspect --type=container \
+    --format '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Driver "local") (eq .Destination "/var/lib/buildkit")}}{{println .Source}}{{end}}{{end}}' \
+    "buildx_buildkit_${builder_name}0" 2>/dev/null) || return 1
+  [[ "$state_path" == "$docker_root_raw/volumes/buildx_buildkit_${builder_name}0_state/_data" ]] || return 1
+  if state_device=$(stat -c %d -- "$state_path" 2>/dev/null) &&
+    workspace_device=$(stat -c %d -- "$workspace" 2>/dev/null); then
+    [[ "$workspace_device" =~ ^[0-9]+$ && "$workspace_device" == "$state_device" ]]
+    return
+  fi
+  # A Unix socket can also be mounted into a job container. Without a mount
+  # at the Docker root or below, a lexical fallback to / proves nothing.
+  workspace_device=$(findmnt -rn -T "$workspace" -o MAJ:MIN 2>/dev/null) || return 1
+  state_device=$(state_mount_device "$state_path" 2>/dev/null) || return 1
+  [[ "$workspace_device" =~ ^[0-9]+:[0-9]+$ && "$workspace_device" == "$state_device" ]]
+}
+
+if [ "$#" -eq 4 ]; then
+  required_free_gb=$4
+  [[ -d "$workspace" && "$required_free_gb" =~ ^[1-9][0-9]{0,3}$ ]] \
+    || die "workspace must exist and its reserve must be whole gigabytes"
+  if shares_builder_filesystem; then
+    reserve_path=$workspace
+    workspace_floor_kb=$((required_free_gb * 1024 * 1024))
+    filesystem_readable=true
+  fi
+fi
+
 read_disk() {
-  df -Pk "$docker_root" | awk 'NR == 2 { print $2, $4 }'
+  df -Pk "$reserve_path" | awk 'NR == 2 { print $2, $4 }'
 }
 
 # buildx changed what `Size` means in its JSON. It was a byte count; on 0.30.1,
@@ -113,7 +169,8 @@ else
   before_available_kb=0
 fi
 
-# The floor is a share of the filesystem, never a fixed size.
+# The default floor is a share of the filesystem. A named builder on a
+# guarded workspace's disk must also leave enough space for the next job.
 #
 # It used to be a flat 100 GiB, with 20 % taking over on larger disks. The
 # runner fleet is not all large disks: the Incus guests carrying
@@ -136,6 +193,9 @@ fi
 floor_kb=$percent_floor_kb
 if [ "$minimum_floor_kb" -gt "$floor_kb" ]; then
   floor_kb=$minimum_floor_kb
+fi
+if [ "$workspace_floor_kb" -gt "$floor_kb" ]; then
+  floor_kb=$workspace_floor_kb
 fi
 floor_bytes=$((floor_kb * 1024))
 budget_bytes=$((budget_gb * 1024 * 1024 * 1024))
@@ -164,6 +224,11 @@ fi
   echo "- builder: \`$builder_name\`"
   echo "- Docker root: \`$docker_root\`"
   echo "- budget: ${budget_gb} GiB"
+  if [ "$workspace_floor_kb" -gt 0 ]; then
+    echo "- shared workspace: $workspace"
+  elif [ -n "$workspace" ]; then
+    echo "- shared workspace reserve: no matching builder filesystem established"
+  fi
   if [ "$filesystem_readable" = true ]; then
     echo "- filesystem floor: ${floor_kb} KiB"
     echo "- before: $((before_bytes / 1024 / 1024)) MiB cache, $((before_available_kb / 1024 / 1024)) GiB free"
@@ -179,5 +244,5 @@ fi
   || die "BuildKit cache remains over its ${budget_gb} GiB budget"
 if [ "$filesystem_readable" = true ]; then
   [ "$after_available_kb" -ge "$floor_kb" ] \
-    || die "Docker filesystem remains below its required reserve"
+    || die "filesystem at $reserve_path remains below its required reserve"
 fi
