@@ -446,7 +446,10 @@ pub(in crate::http) fn enhancement_status(
                 kind: "dv_title_scan".to_owned(),
                 file_id: wait.wait.file_id,
                 job_id: None,
-                source: Some((wait.wait.request.source_size, wait.wait.request.source_mtime)),
+                source: Some((
+                    wait.wait.request.source_size,
+                    wait.wait.request.source_mtime,
+                )),
             }),
         ),
         Entry::Skipped { report, .. } => {

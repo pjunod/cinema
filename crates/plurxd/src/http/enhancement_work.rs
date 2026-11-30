@@ -34,7 +34,8 @@ pub(super) fn now_ms() -> i64 {
 const PER_VIEWER_REQUESTS: usize = 8;
 const PER_VIEWER_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
 
-fn viewer_requests() -> &'static std::sync::Mutex<std::collections::HashMap<i64, Vec<std::time::Instant>>> {
+fn viewer_requests(
+) -> &'static std::sync::Mutex<std::collections::HashMap<i64, Vec<std::time::Instant>>> {
     static REQUESTS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<i64, Vec<std::time::Instant>>>,
     > = std::sync::OnceLock::new();

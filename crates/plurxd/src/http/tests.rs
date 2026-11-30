@@ -9013,7 +9013,10 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
         })
         .await
         .expect("title job");
-    assert!(matches!(outcome, EnqueueOutcome::Accepted { .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
     let work = format!("/api/v1/enhancement-work/{job_id}");
     let (status, view) = call(&app, get(&work, Some(viewer))).await;
     assert_eq!(status, StatusCode::OK, "{view}");
