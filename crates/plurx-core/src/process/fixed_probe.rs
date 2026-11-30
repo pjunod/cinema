@@ -4279,19 +4279,37 @@ impl LinuxProbeBootstrap {
     }
 }
 
-/// The fixture exercises the real fixed version bootstrap through native
-/// atomic entry. No caller supplies a shell, command arguments or child callback.
+/// Fixed FFprobe invocations can use atomic native entry while preserving
+/// their existing sealed bootstrap and input descriptor manifest.
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(super) struct NativeProbeVersion {
+pub(super) struct NativeFixedProbe {
     bootstrap: LinuxProbeBootstrap,
     descriptors: Arc<crate::process::source_lifetime::DescriptorManifest>,
     null: std::fs::File,
+    document: bool,
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-impl NativeProbeVersion {
-    fn new(
+impl NativeFixedProbe {
+    fn version(
         probe: &DecodeProbeIdentity,
+        launch_mode: ProbeLaunchMode,
+        deadline: std::time::Instant,
+    ) -> Result<(Self, LinuxProbeExecSupervisor), DecodeFactError> {
+        Self::prepare(probe, None, launch_mode, deadline)
+    }
+
+    fn source_document(
+        probe: &DecodeProbeIdentity,
+        held_source: &std::fs::File,
+        deadline: std::time::Instant,
+    ) -> Result<(Self, LinuxProbeExecSupervisor), DecodeFactError> {
+        Self::prepare(probe, Some(held_source), probe.launch_mode, deadline)
+    }
+
+    fn prepare(
+        probe: &DecodeProbeIdentity,
+        source: Option<&std::fs::File>,
         launch_mode: ProbeLaunchMode,
         deadline: std::time::Instant,
     ) -> Result<(Self, LinuxProbeExecSupervisor), DecodeFactError> {
@@ -4303,20 +4321,40 @@ impl NativeProbeVersion {
             .write(true)
             .open("/dev/null")
             .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
-        let descriptors = prepare_probe_descriptors(
-            &[(
-                probe.executable_snapshot.as_file().as_raw_fd(),
-                HELD_PROBE_FD,
-            )],
-            StdioFacts {
-                stdin: StdioMode::Null,
-                stdout: StdioMode::Piped,
-                stderr: StdioMode::Null,
-            },
-        )?;
+        let document = source.is_some();
+        let mut mappings = vec![(
+            probe.executable_snapshot.as_file().as_raw_fd(),
+            HELD_PROBE_FD,
+        )];
+        let (args, stdio) = if let Some(source) = source {
+            let observation = source_observation(source)?;
+            if observation.executable {
+                return Err(DecodeFactError::SourceMetadata(
+                    "bound media source must not have executable mode bits".to_owned(),
+                ));
+            }
+            mappings.push((source.as_raw_fd(), 3));
+            let mut arguments = ProbeProjection::SourceDocument
+                .arguments()
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            arguments.extend(strict_source_input());
+            (arguments, StdioFacts::CAPTURED)
+        } else {
+            (
+                vec![OsString::from("-version")],
+                StdioFacts {
+                    stdin: StdioMode::Null,
+                    stdout: StdioMode::Piped,
+                    stderr: StdioMode::Null,
+                },
+            )
+        };
+        let descriptors = prepare_probe_descriptors(&mappings, stdio)?;
         let (bootstrap, supervisor) = LinuxProbeBootstrap::prepare(
             probe.executable.as_os_str(),
-            &[OsString::from("-version")],
+            &args,
             launch_mode,
             deadline,
         )
@@ -4326,6 +4364,7 @@ impl NativeProbeVersion {
                 bootstrap,
                 descriptors,
                 null,
+                document,
             },
             supervisor,
         ))
@@ -4335,13 +4374,24 @@ impl NativeProbeVersion {
         std::os::fd::AsRawFd::as_raw_fd(&self.null)
     }
 
-    pub(super) fn class() -> crate::process::ChildClass {
-        DECODE_FACT_VERSION_PROBE.class
+    pub(super) fn has_stderr_pipe(&self) -> bool {
+        self.document
+    }
+
+    pub(super) fn class(&self) -> crate::process::ChildClass {
+        if self.document {
+            crate::process::ChildWork::realtime("adaptive fixed planning probe").class
+        } else {
+            DECODE_FACT_VERSION_PROBE.class
+        }
     }
 
     pub(super) fn execute_in_domain(&self) -> std::io::Result<()> {
         start_probe_session()?;
         self.descriptors.inherit_target(HELD_PROBE_FD)?;
+        if self.document {
+            self.descriptors.inherit_target(3)?;
+        }
         self.bootstrap.execute(&self.descriptors)
     }
 }

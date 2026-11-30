@@ -712,9 +712,9 @@ pub(super) fn launch(
     clippy::result_large_err,
     reason = "Keep the fixture's original domain inline."
 )]
-pub(super) fn launch_probe_version(
+pub(super) fn launch_fixed_probe(
     domain: OwnedNativeDomain,
-    probe: &super::fixed_probe::NativeProbeVersion,
+    probe: &super::fixed_probe::NativeFixedProbe,
 ) -> Result<OwnedContainedChild, LaunchFailure> {
     if let Err(error) = prepare_reaper() {
         return Err(LaunchFailure {
@@ -723,13 +723,13 @@ pub(super) fn launch_probe_version(
             setup_close_uncertain: false,
         });
     }
-    launch_prepared(domain, EntryProgram::ProbeVersion(probe))
+    launch_prepared(domain, EntryProgram::FixedProbe(probe))
 }
 
 enum EntryProgram<'a> {
     Finite(&'a SealedLaunchSpec, Option<super::priority::ChildClass>),
     #[cfg(all(test, target_arch = "x86_64"))]
-    ProbeVersion(&'a super::fixed_probe::NativeProbeVersion),
+    FixedProbe(&'a super::fixed_probe::NativeFixedProbe),
 }
 
 impl EntryProgram<'_> {
@@ -737,7 +737,7 @@ impl EntryProgram<'_> {
         match self {
             Self::Finite(spec, _) => spec.validate(),
             #[cfg(all(test, target_arch = "x86_64"))]
-            Self::ProbeVersion(_) => Ok(()),
+            Self::FixedProbe(_) => Ok(()),
         }
     }
 
@@ -745,7 +745,7 @@ impl EntryProgram<'_> {
         match self {
             Self::Finite(_, _) => true,
             #[cfg(all(test, target_arch = "x86_64"))]
-            Self::ProbeVersion(_) => false,
+            Self::FixedProbe(probe) => probe.has_stderr_pipe(),
         }
     }
 }
@@ -788,8 +788,8 @@ fn launch_prepared(
                 linux::PreparedChild::new(spec, &mut scratch, class)?
             }
             #[cfg(all(test, target_arch = "x86_64"))]
-            EntryProgram::ProbeVersion(probe) => {
-                linux::PreparedChild::new_probe_version(probe, &mut scratch)?
+            EntryProgram::FixedProbe(probe) => {
+                linux::PreparedChild::new_fixed_probe(probe, &mut scratch)?
             }
         };
         Ok::<_, io::Error>((slot, child, Arc::clone(reaper)))

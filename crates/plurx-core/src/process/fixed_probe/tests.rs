@@ -503,9 +503,9 @@ async fn native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf
 
     let deadline = std::time::Instant::now() + VERSION_DEADLINE;
     let (probe, mut supervisor) =
-        NativeProbeVersion::new(&identity, ProbeLaunchMode::Production, deadline)
+        NativeFixedProbe::version(&identity, ProbeLaunchMode::Production, deadline)
             .expect("prepare the same original probe handshake");
-    let mut child = match crate::process::contained_launch::launch_probe_version(domain, &probe) {
+    let mut child = match crate::process::contained_launch::launch_fixed_probe(domain, &probe) {
         Ok(child) => child,
         Err(_) => panic!("the original sealed probe could not enter its delegated leaf"),
     };
@@ -579,6 +579,174 @@ async fn native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf
         !leaf.exists(),
         "the original leaf unlink must be observable"
     );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "needs a private delegated cgroup2 root, packaged FFprobe and synthetic H.264 input"]
+async fn native_document_entry_reads_the_original_held_source_and_closes_its_leaf() {
+    use crate::process::containment::{NativeDomainLimits, NativeDomainRoot};
+    use std::os::unix::fs::MetadataExt;
+
+    let packaged = std::env::var("PLURX_BOUND_FFPROBE").expect("packaged FFprobe path");
+    let parent = std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private cgroup delegation");
+    let parent = Path::new(&parent);
+    let input = std::env::var_os("PLURX_TEST_BOUND_SOURCE").expect("owned synthetic input path");
+    let files = test_tempdir().expect("private source fixture");
+    let locator = files.path().join("source.mkv");
+    std::fs::copy(input, &locator).expect("stage original synthetic media");
+    let held = std::fs::File::open(&locator).expect("open original source before locator change");
+    std::fs::rename(&locator, files.path().join("previous-source.mkv"))
+        .expect("move owned locator");
+    std::fs::write(
+        &locator,
+        b"replacement cannot produce the expected media document",
+    )
+    .expect("replace the owned locator");
+    let original = source_observation(&held).expect("observe the held source version");
+    let probe = DecodeProbeIdentity::discover(&packaged)
+        .await
+        .expect("verify the pinned FFprobe image");
+    let deadline = std::time::Instant::now() + PROBE_DEADLINE;
+    let (probe, mut supervisor) = NativeFixedProbe::source_document(&probe, &held, deadline)
+        .expect("prepare exact SourceDocument arguments and original source descriptor");
+
+    let root = NativeDomainRoot::open(parent).expect("open original private cgroup");
+    let limits = NativeDomainLimits::new(96 * 1024 * 1024, 16).expect("finite fixture limits");
+    let domain = root
+        .create_domain(limits)
+        .expect("create original native document leaf");
+    let domain_inode = domain.identity().inode;
+    let leaf = std::fs::read_dir(parent)
+        .expect("read the private cgroup")
+        .map(|entry| entry.expect("original cgroup entry").path())
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|metadata| metadata.ino() == domain_inode)
+        })
+        .expect("the original native leaf is linked");
+    for (name, expected) in [
+        ("memory.max", limits.memory_bytes()),
+        ("pids.max", u64::from(limits.tasks())),
+    ] {
+        let actual =
+            std::fs::read_to_string(leaf.join(name)).expect("read original kernel ceiling");
+        assert_eq!(actual.trim().parse::<u64>(), Ok(expected));
+    }
+
+    let mut child = match crate::process::contained_launch::launch_fixed_probe(domain, &probe) {
+        Ok(child) => child,
+        Err(_) => panic!("original sealed probe could not enter its delegated leaf"),
+    };
+    supervisor.parent_after_spawn();
+    let stdout = child
+        .take_stdout()
+        .expect("bounded original document stdout");
+    let stderr = child
+        .take_stderr()
+        .expect("bounded original document diagnostics");
+    let (stdout, stderr) = tokio::join!(
+        read_native_probe_pipe(
+            stdout,
+            ProbeProjection::SourceDocument.output_limit(),
+            deadline
+        ),
+        read_native_probe_pipe(stderr, MAX_PROBE_STDERR_BYTES, deadline),
+    );
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for original root") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original probe did not exit"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "{}",
+        String::from_utf8_lossy(&stderr)
+    );
+    supervisor
+        .finish()
+        .expect("join original single-exec supervisor");
+    let document: serde_json::Value =
+        serde_json::from_slice(&stdout).expect("original source JSON");
+    let streams = document["streams"].as_array().expect("document streams");
+    assert!(
+        streams.iter().any(|stream| stream["codec_type"] == "video"
+            && stream["codec_name"] == "h264"
+            && stream["width"] == 1920
+            && stream["height"] == 1080),
+        "original synthetic video stream"
+    );
+    assert!(
+        streams.iter().any(|stream| stream["codec_type"] == "audio"),
+        "original synthetic audio"
+    );
+    assert_eq!(
+        source_observation(&held)
+            .expect("recheck original descriptor")
+            .identity,
+        original.identity
+    );
+    let peak = std::fs::read_to_string(leaf.join("pids.peak")).expect("original leaf task count");
+    assert!((1..=limits.tasks()).contains(&peak.trim().parse::<u32>().expect("kernel task peak")));
+    while !child
+        .try_close_native()
+        .expect("close original document leaf")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original leaf did not close"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !leaf.exists(),
+        "the original leaf unlink must be observable"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn read_native_probe_pipe(
+    mut pipe: std::fs::File,
+    max: usize,
+    deadline: std::time::Instant,
+) -> Vec<u8> {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::IntoRawFd;
+
+    let mut result = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original probe pipe did not close"
+        );
+        match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                assert!(
+                    result.len() + count <= max,
+                    "original probe exceeded pipe bound"
+                );
+                result.extend_from_slice(&buffer[..count]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("original probe pipe error: {error}"),
+        }
+    }
+    assert_eq!(
+        unsafe { libc::close(pipe.into_raw_fd()) },
+        0,
+        "close exact output pipe"
+    );
+    result
 }
 
 #[cfg(unix)]
