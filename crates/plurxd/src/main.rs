@@ -2034,7 +2034,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
             applied,
             identity: selected.identity.clone(),
             credential_key: Arc::clone(&selected.credential_key),
-            backup_source: selected.local_client().map(crate::cluster::backup_source),
+            backup_source: crate::cluster::backup_source(&selected),
             dirs,
             encoder_caps,
             system,

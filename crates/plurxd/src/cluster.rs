@@ -20,6 +20,15 @@
 //! The reserved names have no body yet. A feature that needs one of them
 //! today uses the existing route and is counted by the census below.
 //!
+//! # Two backends
+//!
+//! A standalone node answers through the `Local` backend: authority always
+//! held, standing `Standalone`, no peers, and every membership question
+//! answered locally or refused with `MembershipError::Unavailable`, as an
+//! unreplicated membership manager answered. An explicitly configured
+//! cluster answers through the `Raft` backend, which exists only in a build
+//! with the `cluster` feature (`CLUSTER-FACADE-BUILD.md` §11).
+//!
 //! # Who may touch the raw parts
 //!
 //! The `membership`, `replication` and `serving` handles, the Raft metrics
@@ -48,17 +57,43 @@
 //! of job execution, maintenance reconciliation, the sharing member and
 //! custody observations, and every membership mutation.
 
+#[cfg(feature = "cluster")]
 use plurx_core::cluster::membership::directory::{
     roster_now, AppliedStanding, DirectoryReadCounts, RosterDirectory, RosterSnapshot,
 };
-use plurx_core::cluster::membership::{
-    ActivityPeer, LocalServingRole, MembershipError, MembershipManager,
-};
+#[cfg(feature = "cluster")]
+use plurx_core::cluster::membership::MembershipManager;
+use plurx_core::cluster::membership_types::{ActivityPeer, LocalServingRole, MembershipError};
 
 use crate::serving_fence::{ServingAuthority, ServingFence};
 
+/// Answer from whichever backend serves a facade. The `raft(..)` pattern
+/// binds the [`Raft`] backend; the `local(..)` arm is what a standalone node
+/// answers, and `unavailable` is the local refusal an unreplicated membership
+/// always gave. A build without `cluster` compiles the local arm alone, so
+/// nothing a standalone node runs can reach a Raft mechanism.
+macro_rules! by_backend {
+    ($backend:expr, raft($raft:pat) => $raft_answer:expr, unavailable $(,)?) => {
+        by_backend!(
+            $backend,
+            raft($raft) => $raft_answer,
+            local(_) => Err(
+                plurx_core::cluster::membership_types::MembershipError::Unavailable
+            ),
+        )
+    };
+    ($backend:expr, raft($raft:pat) => $raft_answer:expr, local($local:pat) => $local_answer:expr $(,)?) => {
+        match $backend {
+            #[cfg(feature = "cluster")]
+            $crate::cluster::Backend::Raft($raft) => $raft_answer,
+            $crate::cluster::Backend::Local($local) => $local_answer,
+        }
+    };
+}
+
 #[cfg(test)]
 mod census;
+
 mod operations {
     //! Typed administrative capabilities of the cluster facade.
     //!
@@ -66,13 +101,19 @@ mod operations {
     //! Request-specific ownership and admission ordering stays with its current
     //! caller until the complete operation migration is qualified.
 
-    use crate::serving_fence::{PlannedOutageFenceToken, RestartDrainStatus};
-    use plurx_core::cluster::membership::{ClusterOperationCleanupOutcome, ClusterOperationLease};
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use plurx_core::cluster::membership::{
-        FinalizeJoinRequest, IssuedJoinToken, MembershipError, MembershipStatus, ProtocolChange,
-        RedeemJoinRequest,
+    use crate::serving_fence::{PlannedOutageFenceToken, RestartDrainStatus};
+    use plurx_core::cluster::clock::ClusterClockGuard;
+    #[cfg(feature = "cluster")]
+    use plurx_core::cluster::membership::{ClockProtocol, Deployment, MembershipManager};
+    use plurx_core::cluster::membership_types::{
+        ActivityPeer, CacheAdminExclusionAdmission, CacheAdminRevocationCleanupOutcome,
+        CacheAdminRevocationLease, ClockLeadershipIdentity, ClockPeerRoster,
+        ClusterOperationCleanupOutcome, ClusterOperationLease, FinalizeJoinRequest,
+        InternalPeerAuth, IssuedJoinToken, MembershipError, MembershipStatus, ProtocolChange,
+        RedeemJoinRequest, ShutdownHandoff,
     };
 
     /// A control capability over the same mechanisms as the parent facade.
@@ -82,18 +123,19 @@ mod operations {
         cluster: super::Cluster,
     }
 
+    #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
     impl Operations {
         pub(super) fn new(cluster: super::Cluster) -> Self {
             Self { cluster }
         }
 
         pub(crate) fn clock(&self) -> ClockOperations {
-            ClockOperations::new(self.cluster.membership.clone())
+            self.cluster.clock_operations()
         }
 
         pub(crate) fn revocation(&self) -> RevocationOperations {
             RevocationOperations {
-                protocol: self.cluster.access.revocation_exclusion(),
+                cluster: self.cluster.clone(),
             }
         }
 
@@ -101,71 +143,97 @@ mod operations {
             &self,
             ttl: Duration,
         ) -> Result<IssuedJoinToken, MembershipError> {
-            self.cluster.membership.issue_token(ttl).await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.issue_token(ttl).await,
+                unavailable)
         }
         pub(crate) async fn issue_learner_join(
             &self,
             ttl: Duration,
         ) -> Result<IssuedJoinToken, MembershipError> {
-            self.cluster.membership.issue_learner_token(ttl).await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.issue_learner_token(ttl).await,
+                unavailable)
         }
         pub(crate) async fn enable_learner_protocol(
             &self,
         ) -> Result<ProtocolChange, MembershipError> {
-            self.cluster.membership.activate_learner_protocol().await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.activate_learner_protocol().await,
+                unavailable)
         }
         pub(crate) async fn disable_learner_protocol(
             &self,
         ) -> Result<ProtocolChange, MembershipError> {
-            self.cluster.membership.deactivate_learner_protocol().await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.deactivate_learner_protocol().await,
+                unavailable)
         }
         pub(crate) async fn remove_member(
             &self,
             node_id: &str,
         ) -> Result<MembershipStatus, MembershipError> {
-            self.cluster.membership.remove_node(node_id).await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.remove_node(node_id).await,
+                unavailable)
         }
         pub(crate) async fn promote_member(
             &self,
             node_id: &str,
         ) -> Result<MembershipStatus, MembershipError> {
-            self.cluster.membership.promote_learner(node_id).await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.promote_learner(node_id).await,
+                unavailable)
         }
         pub(crate) async fn resume_member(
             &self,
             node_id: &str,
         ) -> Result<MembershipStatus, MembershipError> {
-            self.cluster.membership.exit_maintenance(node_id).await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.exit_maintenance(node_id).await,
+                unavailable)
         }
         pub(crate) async fn elect_member(&self) -> Result<MembershipStatus, MembershipError> {
-            self.cluster.membership.force_election().await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.force_election().await,
+                unavailable)
         }
         pub(crate) async fn leave_member(&self) -> Result<(), MembershipError> {
-            self.cluster.membership.leave_node().await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.leave_node().await,
+                unavailable)
         }
         pub(crate) async fn redeem_voter(
             &self,
             request: &RedeemJoinRequest,
         ) -> Result<(), MembershipError> {
-            self.cluster.membership.redeem(request).await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.redeem(request).await,
+                unavailable)
         }
         pub(crate) async fn redeem_learner_join(
             &self,
             request: &RedeemJoinRequest,
         ) -> Result<(), MembershipError> {
-            self.cluster.membership.redeem_learner(request).await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.redeem_learner(request).await,
+                unavailable)
         }
         pub(crate) async fn finalize_voter(
             &self,
             request: &FinalizeJoinRequest,
         ) -> Result<(), MembershipError> {
-            self.cluster.membership.finalize(request).await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.finalize(request).await,
+                unavailable)
         }
         pub(crate) async fn finalize_learner_join(
             &self,
             request: &FinalizeJoinRequest,
         ) -> Result<(), MembershipError> {
-            self.cluster.membership.finalize_learner(request).await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.finalize_learner(request).await,
+                unavailable)
         }
 
         /// Signed-in client failover uses the original artwork endpoint rule,
@@ -180,94 +248,154 @@ mod operations {
     /// A clone retains the original clock guard and membership identity.
     #[derive(Clone)]
     pub(crate) struct ClockOperations {
-        manager: plurx_core::cluster::membership::MembershipManager,
-        protocol: plurx_core::cluster::membership::ClockProtocol,
+        arm: ClockArm,
+    }
+
+    #[derive(Clone)]
+    enum ClockArm {
+        /// A standalone node: its own guard, never enforced, and no peer to
+        /// observe or answer.
+        Local(Arc<ClusterClockGuard>),
+        #[cfg(feature = "cluster")]
+        Raft {
+            manager: MembershipManager,
+            protocol: ClockProtocol,
+        },
     }
 
     impl ClockOperations {
         /// Clock bootstrap uses the same pooled transport before AppState exists.
         pub(crate) fn calls(&self) -> super::calls::PeerTransport {
-            super::calls::PeerTransport::new(self.manager.clone())
+            match &self.arm {
+                ClockArm::Local(guard) => super::calls::PeerTransport::local(Arc::clone(guard)),
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { manager, .. } => super::calls::PeerTransport::new(manager.clone()),
+            }
         }
-        pub(super) fn new(manager: plurx_core::cluster::membership::MembershipManager) -> Self {
+        #[cfg(feature = "cluster")]
+        pub(super) fn new(manager: MembershipManager) -> Self {
             Self {
-                protocol: manager.cluster_access().clock_protocol(),
-                manager,
+                arm: ClockArm::Raft {
+                    protocol: manager.cluster_access().clock_protocol(),
+                    manager,
+                },
+            }
+        }
+        pub(super) fn local(guard: Arc<ClusterClockGuard>) -> Self {
+            Self {
+                arm: ClockArm::Local(guard),
             }
         }
 
-        pub(crate) fn guard(
-            &self,
-        ) -> std::sync::Arc<plurx_core::cluster::clock::ClusterClockGuard> {
-            self.protocol.guard()
+        pub(crate) fn guard(&self) -> Arc<ClusterClockGuard> {
+            match &self.arm {
+                ClockArm::Local(guard) => Arc::clone(guard),
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { protocol, .. } => protocol.guard(),
+            }
         }
 
         pub(crate) fn same_source(&self, other: &Self) -> bool {
-            std::sync::Arc::ptr_eq(&self.guard(), &other.guard())
+            Arc::ptr_eq(&self.guard(), &other.guard())
         }
 
-        pub(crate) fn leadership(
-            &self,
-        ) -> Option<plurx_core::cluster::membership::ClockLeadershipIdentity> {
-            self.protocol.leadership()
-        }
-
-        pub(crate) fn clustered(&self) -> bool {
-            matches!(
-                self.protocol.deployment(),
-                plurx_core::cluster::membership::Deployment::Replicated
-            )
-        }
-
-        pub(crate) fn change_source(&self) -> crate::settings_changes::SettingsChangeSource {
-            match self.protocol.changes() {
-                Some(changes) => crate::settings_changes::SettingsChangeSource::Applied(
-                    super::AppliedChanges::Clock(changes),
-                ),
-                None => crate::settings_changes::SettingsChangeSource::LocalOnly,
+        pub(crate) fn leadership(&self) -> Option<ClockLeadershipIdentity> {
+            match &self.arm {
+                ClockArm::Local(_) => None,
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { protocol, .. } => protocol.leadership(),
             }
         }
 
-        pub(crate) async fn roster(
-            &self,
-        ) -> Result<plurx_core::cluster::membership::ClockPeerRoster, MembershipError> {
-            self.protocol.prove_roster().await
+        pub(crate) fn clustered(&self) -> bool {
+            match &self.arm {
+                ClockArm::Local(_) => false,
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { protocol, .. } => {
+                    matches!(protocol.deployment(), Deployment::Replicated)
+                }
+            }
         }
 
-        pub(crate) async fn roster_hint(
-            &self,
-        ) -> Result<plurx_core::cluster::membership::ClockPeerRoster, MembershipError> {
-            self.protocol.applied_hint().await
+        pub(crate) fn change_source(&self) -> crate::settings_changes::SettingsChangeSource {
+            match &self.arm {
+                ClockArm::Local(_) => crate::settings_changes::SettingsChangeSource::LocalOnly,
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { protocol, .. } => match protocol.changes() {
+                    Some(changes) => crate::settings_changes::SettingsChangeSource::Applied(
+                        super::AppliedChanges::Clock(changes),
+                    ),
+                    None => crate::settings_changes::SettingsChangeSource::LocalOnly,
+                },
+            }
         }
 
+        /// A standalone node's clock roster names no membership and no peer.
+        fn local_roster() -> Result<ClockPeerRoster, MembershipError> {
+            Ok(ClockPeerRoster {
+                membership: None,
+                peers: Vec::new(),
+            })
+        }
+
+        pub(crate) async fn roster(&self) -> Result<ClockPeerRoster, MembershipError> {
+            match &self.arm {
+                ClockArm::Local(_) => Self::local_roster(),
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { protocol, .. } => protocol.prove_roster().await,
+            }
+        }
+
+        pub(crate) async fn roster_hint(&self) -> Result<ClockPeerRoster, MembershipError> {
+            match &self.arm {
+                ClockArm::Local(_) => Self::local_roster(),
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { protocol, .. } => protocol.applied_hint().await,
+            }
+        }
+
+        #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
         pub(crate) async fn roster_after_auth(
             &self,
-            auth: &plurx_core::cluster::membership::InternalPeerAuth,
-        ) -> Result<plurx_core::cluster::membership::ClockPeerRoster, MembershipError> {
-            self.protocol.after_authenticated_request(auth).await
+            auth: &InternalPeerAuth,
+        ) -> Result<ClockPeerRoster, MembershipError> {
+            match &self.arm {
+                ClockArm::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { protocol, .. } => protocol.after_authenticated_request(auth).await,
+            }
         }
 
+        #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
         pub(crate) async fn authorize_clock_request(
             &self,
-            auth: &plurx_core::cluster::membership::InternalPeerAuth,
+            auth: &InternalPeerAuth,
             method: &str,
             path: &str,
             body: &[u8],
         ) -> Result<bool, MembershipError> {
-            super::calls::observe_authorization(
-                self.protocol
-                    .authorize_request(auth, method, path, body)
-                    .await,
-            )
+            super::calls::observe_authorization(match &self.arm {
+                ClockArm::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { protocol, .. } => {
+                    protocol.authorize_request(auth, method, path, body).await
+                }
+            })
         }
 
+        #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
         pub(crate) fn request_still_fresh(
             &self,
-            auth: &plurx_core::cluster::membership::InternalPeerAuth,
+            auth: &InternalPeerAuth,
         ) -> Result<bool, MembershipError> {
-            self.protocol.request_still_fresh(auth)
+            match &self.arm {
+                ClockArm::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { protocol, .. } => protocol.request_still_fresh(auth),
+            }
         }
 
+        #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
         pub(crate) fn sign_clock_reply(
             &self,
             target: &str,
@@ -275,76 +403,98 @@ mod operations {
             path: &str,
             response: &[u8],
         ) -> Result<String, MembershipError> {
-            self.protocol.sign_reply(target, nonce, path, response)
+            match &self.arm {
+                ClockArm::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                ClockArm::Raft { protocol, .. } => {
+                    protocol.sign_reply(target, nonce, path, response)
+                }
+            }
         }
     }
 
     /// Exact claim-bound revocation authority; never a cached directory roster.
     #[derive(Clone)]
     pub(crate) struct RevocationOperations {
-        protocol: plurx_core::cluster::membership::RevocationExclusion,
+        cluster: super::Cluster,
     }
 
+    #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
     impl RevocationOperations {
         pub(crate) fn clustered(&self) -> bool {
-            matches!(
-                self.protocol.deployment(),
-                plurx_core::cluster::membership::Deployment::Replicated
-            )
+            by_backend!(&self.cluster.backend,
+                raft(raft) => matches!(
+                    raft.access.revocation_exclusion().deployment(),
+                    Deployment::Replicated
+                ),
+                local(_) => false)
         }
 
+        /// A fresh exact claim identity. Pure, so both backends prepare it the
+        /// same way; only admitting it needs the replicated exclusion.
         pub(crate) fn prepare_exclusion(
             &self,
             node_id: &str,
             duration: Duration,
-        ) -> Result<plurx_core::cluster::membership::CacheAdminRevocationLease, MembershipError>
-        {
-            self.protocol.prepare(node_id, duration)
+        ) -> Result<CacheAdminRevocationLease, MembershipError> {
+            CacheAdminRevocationLease::prepare(node_id, duration)
         }
 
         pub(crate) async fn admit_exclusion(
             &self,
-            lease: &mut plurx_core::cluster::membership::CacheAdminRevocationLease,
+            lease: &mut CacheAdminRevocationLease,
             deadline: tokio::time::Instant,
-        ) -> Result<plurx_core::cluster::membership::CacheAdminExclusionAdmission, MembershipError>
-        {
-            self.protocol.admit(lease, deadline).await
+        ) -> Result<CacheAdminExclusionAdmission, MembershipError> {
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.access.revocation_exclusion().admit(lease, deadline).await,
+                unavailable)
         }
 
         pub(crate) async fn release_exclusion(
             &self,
-            lease: &plurx_core::cluster::membership::CacheAdminRevocationLease,
-        ) -> Result<
-            plurx_core::cluster::membership::CacheAdminRevocationCleanupOutcome,
-            MembershipError,
-        > {
-            self.protocol.release(lease).await
+            lease: &CacheAdminRevocationLease,
+        ) -> Result<CacheAdminRevocationCleanupOutcome, MembershipError> {
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.access.revocation_exclusion().release(lease).await,
+                unavailable)
         }
 
         pub(crate) async fn claim_roster(
             &self,
             claim_id: &str,
-        ) -> Result<Vec<plurx_core::cluster::membership::ActivityPeer>, MembershipError> {
-            self.protocol.claim_roster(claim_id).await
+        ) -> Result<Vec<ActivityPeer>, MembershipError> {
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.access.revocation_exclusion().claim_roster(claim_id).await,
+                local(_) => Ok(Vec::new()))
         }
 
         pub(crate) async fn blockers(&self) -> Result<Vec<String>, MembershipError> {
-            self.protocol.blockers().await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.access.revocation_exclusion().blockers().await,
+                unavailable)
         }
 
         pub(crate) async fn activation_ready(&self) -> Result<bool, MembershipError> {
-            self.protocol.activation_ready().await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.access.revocation_exclusion().activation_ready().await,
+                local(_) => Ok(false))
         }
 
         pub(crate) async fn activated_locally(&self) -> Result<bool, MembershipError> {
-            self.protocol.activated_locally().await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.access.revocation_exclusion().activated_locally().await,
+                local(_) => Ok(false))
         }
 
+        /// No other node can hold an exclusion, so every claim is applied.
         pub(crate) async fn claim_applied(&self, claim_id: &str) -> Result<bool, MembershipError> {
-            self.protocol.claim_applied(claim_id).await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.access.revocation_exclusion().claim_applied(claim_id).await,
+                local(_) => Ok(true))
         }
     }
 
+    #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
     impl Operations {
         pub(crate) fn claim_outage_operation(
             &self,
@@ -355,11 +505,12 @@ mod operations {
             self.cluster.fence.planned_outage_cleanup_guard().await
         }
         /// The drain's stop-time leadership handoff: the manager's one
-        /// bounded handoff, which writes nothing and never fails.
-        pub(crate) async fn hand_off_leadership_for_stop(
-            &self,
-        ) -> plurx_core::cluster::membership::ShutdownHandoff {
-            self.cluster.membership.handoff_for_shutdown().await
+        /// bounded handoff, which writes nothing and never fails. A
+        /// standalone node has no Raft leadership to move.
+        pub(crate) async fn hand_off_leadership_for_stop(&self) -> ShutdownHandoff {
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.handoff_for_shutdown().await,
+                local(_) => ShutdownHandoff::NotReplicated)
         }
         pub(crate) async fn prepare_restart_fence(
             &self,
@@ -466,164 +617,210 @@ mod operations {
             &self,
             lease: &ClusterOperationLease,
         ) -> Result<(), MembershipError> {
-            self.cluster
-                .membership
-                .commit_cluster_operation_lease(lease)
-                .await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.commit_cluster_operation_lease(lease).await,
+                unavailable)
         }
         pub(crate) async fn release_outage_claim(
             &self,
             lease: &ClusterOperationLease,
         ) -> Result<ClusterOperationCleanupOutcome, MembershipError> {
-            self.cluster
-                .membership
-                .release_cluster_operation_lease(lease)
-                .await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.release_cluster_operation_lease(lease).await,
+                unavailable)
         }
         pub(crate) async fn release_restart_claim(
             &self,
             node_id: &str,
         ) -> Result<ClusterOperationCleanupOutcome, MembershipError> {
-            self.cluster
-                .membership
-                .release_restart_preparation(node_id)
-                .await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.release_restart_preparation(node_id).await,
+                unavailable)
         }
         pub(crate) async fn commit_maintenance(
             &self,
             node_id: &str,
             lease: &ClusterOperationLease,
         ) -> Result<MembershipStatus, MembershipError> {
-            self.cluster
-                .membership
-                .enter_maintenance(node_id, lease)
-                .await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.enter_maintenance(node_id, lease).await,
+                unavailable)
         }
         pub(crate) async fn reconcile_maintenance(&self) -> Result<bool, MembershipError> {
-            self.cluster
-                .membership
-                .reconcile_local_maintenance_commit()
-                .await
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.reconcile_local_maintenance_commit().await,
+                unavailable)
         }
 
+        /// The exact restart claim identity. Pure, so both backends prepare
+        /// it; a standalone node holds it for its own fence alone.
         pub(crate) fn prepare_restart_claim(
             &self,
             node_id: &str,
             duration: Duration,
         ) -> Result<ClusterOperationLease, MembershipError> {
-            plurx_core::cluster::membership::MembershipManager::prepare_restart_preparation_claim(
-                node_id, duration,
-            )
+            ClusterOperationLease::restart_preparation(node_id, duration)
         }
         pub(crate) fn prepare_maintenance_claim(
             &self,
             node_id: &str,
             duration: Duration,
         ) -> Result<ClusterOperationLease, MembershipError> {
-            plurx_core::cluster::membership::MembershipManager::prepare_maintenance_preparation_claim(
-            node_id, duration,
-        )
+            ClusterOperationLease::maintenance_preparation(node_id, duration)
         }
         pub(crate) fn ready(&self) -> bool {
             self.cluster.ready()
         }
         pub(crate) fn clustered(&self) -> bool {
-            matches!(
-                self.cluster.access.local().deployment(),
-                plurx_core::cluster::membership::Deployment::Replicated
-            )
+            by_backend!(&self.cluster.backend,
+                raft(raft) => matches!(raft.access.local().deployment(), Deployment::Replicated),
+                local(_) => false)
         }
         pub(crate) async fn topology(&self) -> Result<MembershipStatus, MembershipError> {
             self.cluster.membership_status().await
         }
         /// Always fresh: mutation preflight must not use the cached directory.
-        pub(crate) async fn fresh_targets(
-            &self,
-        ) -> Result<Vec<plurx_core::cluster::membership::ActivityPeer>, MembershipError> {
-            self.cluster.access.administrative().targets().await
+        pub(crate) async fn fresh_targets(&self) -> Result<Vec<ActivityPeer>, MembershipError> {
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.access.administrative().targets().await,
+                local(_) => Ok(Vec::new()))
         }
         pub(crate) async fn revocation_capable(&self) -> Result<bool, MembershipError> {
             self.cluster.revocation_ready().await
         }
         #[cfg(test)]
         pub(crate) fn for_local_fence_test(fence: crate::serving_fence::ServingFence) -> Self {
-            Self::new(super::Cluster::new(
-                fence,
-                plurx_core::cluster::membership::MembershipManager::unavailable(),
-                plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
-                None,
-            ))
+            Self::new(super::Cluster::local_over(fence))
         }
     }
 }
 pub(crate) use operations::{ClockOperations, Operations, RevocationOperations};
 
 /// Pre-AppState clock authority shares the original manager's guard identity.
+#[cfg(feature = "cluster")]
 pub(crate) fn startup_clock(membership: MembershipManager) -> ClockOperations {
     ClockOperations::new(membership)
 }
 
-/// Boot-time sharing coordination through the manager's original
-/// operations; see [`Cluster::sharing_boot`].
-pub(crate) struct SharingBoot {
-    membership: MembershipManager,
+/// Which mechanism answers the facade's questions
+/// (`docs/cluster/CLUSTER-FACADE-BUILD.md` §11).
+#[derive(Clone)]
+enum Backend {
+    /// Standalone: this process is the whole server. It always holds local
+    /// serving authority, its standing is [`Standing::Standalone`], it has no
+    /// peers, and every peer or membership question is answered locally or
+    /// refused with a [`MembershipError`]: the answers an unreplicated
+    /// membership manager gave before this backend existed.
+    Local(Local),
+    /// An explicitly configured cluster: Hiqlite/OpenRaft membership,
+    /// replication and the applied mark. Only a `cluster` build has it.
+    #[cfg(feature = "cluster")]
+    Raft(std::sync::Arc<Raft>),
 }
 
+/// The standalone backend's own state: a clock guard that never enforces a
+/// peer clock bound, because there is no peer.
+#[derive(Clone)]
+struct Local {
+    clock: std::sync::Arc<plurx_core::cluster::clock::ClusterClockGuard>,
+}
+
+/// The Raft backend's mechanisms. Nothing outside the facade names them.
+#[cfg(feature = "cluster")]
+#[derive(Clone)]
+struct Raft {
+    membership: MembershipManager,
+    replication: plurx_core::cluster::migration::status::ReplicationMonitor,
+    access: plurx_core::cluster::membership::ClusterAccess,
+    mark: Option<hiqlite::AppliedMarkHandle>,
+}
+
+/// Boot-time sharing coordination through the manager's original
+/// operations; see [`Cluster::sharing_boot`]. A standalone node has no
+/// custody peer and no purpose-key roster to coordinate.
+pub(crate) struct SharingBoot {
+    cluster: Cluster,
+}
+
+#[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
 impl SharingBoot {
     pub(crate) fn record_custody_boot(&self, boot: Option<uuid::Uuid>) {
-        self.membership.set_ingress_custody_boot(boot);
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.membership.set_ingress_custody_boot(boot),
+            local(_) => ())
     }
 
     pub(crate) async fn announce_custody_boot(&self) -> Result<(), MembershipError> {
-        self.membership.publish_ingress_custody_boot().await
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.membership.publish_ingress_custody_boot().await,
+            local(_) => Ok(()))
     }
 
     pub(crate) async fn qualify_purpose_master(
         &self,
         master: std::sync::Arc<plurx_core::secrets::CredentialKey>,
     ) -> Result<(), MembershipError> {
-        self.membership.prepare_purpose_master(master).await
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.membership.prepare_purpose_master(master).await,
+            local(_) => Ok(()))
     }
 
     pub(crate) async fn coordinate_purposes(&self) -> Result<(), MembershipError> {
-        self.membership.coordinate_purpose_keys().await
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.membership.coordinate_purpose_keys().await,
+            local(_) => Ok(()))
     }
 }
 
-/// The selected backend's two cluster handles, carried from store
-/// selection to composition without being named outside the facade.
-pub(crate) struct ClusterParts {
-    replication: plurx_core::cluster::migration::status::ReplicationMonitor,
-    membership: MembershipManager,
+/// The selected backend's cluster handles, carried from store selection to
+/// composition without being named outside the facade.
+pub(crate) enum ClusterParts {
+    /// No replicated membership: the facade answers as a standalone node.
+    Local,
+    #[cfg(feature = "cluster")]
+    Raft {
+        replication: Box<plurx_core::cluster::migration::status::ReplicationMonitor>,
+        membership: MembershipManager,
+    },
 }
 
 impl ClusterParts {
+    /// The parts of `selected`. A SQLite recovery boot has no replicated
+    /// membership, so it composes the standalone backend.
+    #[cfg(feature = "cluster")]
     pub(crate) fn of(selected: &plurx_core::cluster::migration::SelectedStore) -> Self {
-        Self {
-            replication: selected.replication_monitor(),
+        if matches!(
+            selected.backend,
+            plurx_core::cluster::migration::SelectedBackend::SqliteRecovery
+        ) {
+            return Self::Local;
+        }
+        Self::Raft {
+            replication: Box::new(selected.replication_monitor()),
             membership: selected.membership_manager(),
         }
     }
 
     /// Parts a fixture already holds.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cluster"))]
     pub(crate) fn from_handles(
         replication: plurx_core::cluster::migration::status::ReplicationMonitor,
         membership: MembershipManager,
     ) -> Self {
-        Self {
-            replication,
+        Self::Raft {
+            replication: Box::new(replication),
             membership,
         }
     }
 
-    /// SQLite with no membership: what unclustered tests compose.
-    #[cfg(test)]
+    /// SQLite with an unreplicated membership manager: what unclustered
+    /// tests compose when they also drive that manager directly.
+    #[cfg(all(test, feature = "cluster"))]
     pub(crate) fn standalone() -> Self {
-        Self {
-            replication: plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
-            membership: MembershipManager::unavailable(),
-        }
+        Self::from_handles(
+            plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
+            MembershipManager::unavailable(),
+        )
     }
 }
 
@@ -645,6 +842,7 @@ pub(crate) trait StartupClock: Send + Sync {
 /// Adapts a [`StartupClock`] to plurx-core's startup observer.
 pub(crate) struct StartupClockAdapter<'a, T: ?Sized>(pub(crate) &'a T);
 
+#[cfg(feature = "cluster")]
 impl<T: StartupClock + ?Sized> plurx_core::cluster::migration::StartupClockObserver
     for StartupClockAdapter<'_, T>
 {
@@ -665,14 +863,12 @@ impl<T: StartupClock + ?Sized> plurx_core::cluster::migration::StartupClockObser
 #[derive(Clone)]
 pub(crate) struct Cluster {
     fence: ServingFence,
-    membership: MembershipManager,
     directory: Directory,
-    replication: plurx_core::cluster::migration::status::ReplicationMonitor,
     jobs: Jobs,
-    access: plurx_core::cluster::membership::ClusterAccess,
-    mark: Option<hiqlite::AppliedMarkHandle>,
+    backend: Backend,
 }
 
+#[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
 impl Cluster {
     /// Test-only access to the raw parts, for fixtures that drive the
     /// fence, manager or monitor directly. Not compiled into production.
@@ -681,35 +877,46 @@ impl Cluster {
         &self.fence
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_membership(&self) -> &MembershipManager {
-        &self.membership
+    #[cfg(all(test, feature = "cluster"))]
+    fn test_raft(&self) -> &Raft {
+        match &self.backend {
+            Backend::Raft(raft) => raft.as_ref(),
+            Backend::Local(_) => panic!("a standalone facade has no Raft backend"),
+        }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cluster"))]
+    pub(crate) fn test_membership(&self) -> &MembershipManager {
+        &self.test_raft().membership
+    }
+
+    #[cfg(all(test, feature = "cluster"))]
     pub(crate) fn test_replication(
         &self,
     ) -> &plurx_core::cluster::migration::status::ReplicationMonitor {
-        &self.replication
+        &self.test_raft().replication
     }
 
     /// This facade with only its replication monitor replaced, for fixtures
     /// that replace it: the fence, manager, directory, jobs and access stay
     /// the ones every subsystem was built with.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cluster"))]
     pub(crate) fn with_replication(
         &self,
         replication: plurx_core::cluster::migration::status::ReplicationMonitor,
     ) -> Self {
         Self {
-            replication,
+            backend: Backend::Raft(std::sync::Arc::new(Raft {
+                replication,
+                ..self.test_raft().clone()
+            })),
             ..self.clone()
         }
     }
 
     /// The same fence and replication monitor over another membership
     /// manager, for fixtures that replace it.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cluster"))]
     pub(crate) fn with_membership(
         &self,
         membership: MembershipManager,
@@ -718,20 +925,53 @@ impl Cluster {
         Self::new(
             self.fence.clone(),
             membership,
-            self.replication.clone(),
+            self.test_replication().clone(),
             mark,
         )
     }
 
-    /// Compose the facade from the selected backend's parts: the fence is
-    /// built from the replication metrics handle, as `new_configured` did.
-    pub(crate) fn compose(parts: ClusterParts, mark: Option<hiqlite::AppliedMarkHandle>) -> Self {
-        let fence = ServingFence::new(parts.replication.metrics_handle());
-        Self::new(fence, parts.membership, parts.replication, mark)
+    /// Compose the facade from the selected backend's parts. A cluster's
+    /// fence is built from its replication metrics handle, as
+    /// `new_configured` did, and its peer directory stamps with `applied`'s
+    /// mark.
+    pub(crate) fn compose(parts: ClusterParts, applied: &plurx_core::store::AppliedView) -> Self {
+        match parts {
+            ClusterParts::Local => Self::local(),
+            #[cfg(feature = "cluster")]
+            ClusterParts::Raft {
+                replication,
+                membership,
+            } => {
+                let fence = ServingFence::new(replication.metrics_handle());
+                Self::new(fence, membership, *replication, applied.applied_mark())
+            }
+        }
+    }
+
+    /// The standalone facade: local serving authority, no peers.
+    pub(crate) fn local() -> Self {
+        Self::local_over(ServingFence::local())
+    }
+
+    /// The standalone facade over `fence`. The fence's restart, maintenance
+    /// and desktop drains stay live: a standalone node still drains its
+    /// sessions for a planned restart. Its authority never lapses.
+    pub(crate) fn local_over(fence: ServingFence) -> Self {
+        Self {
+            fence,
+            directory: Directory::local(),
+            jobs: Jobs::local(),
+            backend: Backend::Local(Local {
+                clock: std::sync::Arc::new(plurx_core::cluster::clock::ClusterClockGuard::new(
+                    false,
+                )),
+            }),
+        }
     }
 
     /// The facade over this node's fence and manager; `mark` is the applied
     /// mark the peer directory stamps with (`AppliedView::applied_mark`).
+    #[cfg(feature = "cluster")]
     pub(crate) fn new(
         fence: ServingFence,
         membership: MembershipManager,
@@ -741,14 +981,18 @@ impl Cluster {
         let access = membership.cluster_access();
         Self {
             directory: Directory {
-                inner: access.directory(mark.clone()),
+                inner: Some(access.directory(mark.clone())),
             },
-            mark,
-            jobs: access.jobs(),
-            access,
+            jobs: Jobs {
+                control: Some(access.jobs()),
+            },
             fence,
-            membership,
-            replication,
+            backend: Backend::Raft(std::sync::Arc::new(Raft {
+                membership,
+                replication,
+                access,
+                mark,
+            })),
         }
     }
 
@@ -779,38 +1023,61 @@ impl Cluster {
     pub(crate) fn core_failure(
         &self,
     ) -> impl std::future::Future<Output = String> + Send + 'static {
-        self.membership.raft_core_failure()
+        #[cfg(feature = "cluster")]
+        let failure = match &self.backend {
+            Backend::Raft(raft) => Some(raft.membership.raft_core_failure()),
+            Backend::Local(_) => None,
+        };
+        async move {
+            #[cfg(feature = "cluster")]
+            if let Some(failure) = failure {
+                return failure.await;
+            }
+            // A standalone node has no Raft core to fail.
+            std::future::pending().await
+        }
     }
 
     /// Start the replication sampler and the fence monitor, in that order,
-    /// as the daemon's background start always has.
+    /// as the daemon's background start always has. A standalone node has
+    /// no replication to sample; its fence monitor still runs.
     pub(crate) fn spawn_fence_and_metrics(&self, shutdown: tokio_util::sync::CancellationToken) {
-        tokio::spawn(
-            self.replication
-                .clone()
-                .passive_metrics_loop(shutdown.clone().cancelled_owned()),
-        );
+        #[cfg(feature = "cluster")]
+        if let Backend::Raft(raft) = &self.backend {
+            tokio::spawn(
+                raft.replication
+                    .clone()
+                    .passive_metrics_loop(shutdown.clone().cancelled_owned()),
+            );
+        }
         tokio::spawn(self.fence.clone().monitor_loop(shutdown));
     }
 
     /// Advertise media-relay acquisition, then start the membership
-    /// heartbeat that publishes it.
+    /// heartbeat that publishes it. A standalone node has no roster to
+    /// heartbeat into.
     pub(crate) fn start_heartbeat_with_relay(&self) {
-        self.membership.register_media_relay_acquisition();
-        tokio::spawn(self.membership.clone().heartbeat_loop());
+        #[cfg(feature = "cluster")]
+        if let Backend::Raft(raft) = &self.backend {
+            raft.membership.register_media_relay_acquisition();
+            tokio::spawn(raft.membership.clone().heartbeat_loop());
+        }
     }
 
     /// Answer peers asking whether this node can read a package's source
-    /// while a peer is removed.
+    /// while a peer is removed. A standalone node has no peer to answer.
     pub(crate) fn spawn_source_probe_answers(&self) {
-        tokio::spawn(self.membership.clone().offline_source_probe_loop());
+        #[cfg(feature = "cluster")]
+        if let Backend::Raft(raft) = &self.backend {
+            tokio::spawn(raft.membership.clone().offline_source_probe_loop());
+        }
     }
 
     /// Boot-time sharing coordination: accepted-driver custody and purpose
     /// keys, each the manager's original operation.
     pub(crate) fn sharing_boot(&self) -> SharingBoot {
         SharingBoot {
-            membership: self.membership.clone(),
+            cluster: self.clone(),
         }
     }
 
@@ -819,61 +1086,80 @@ impl Cluster {
         &self,
         owner_node_id: &str,
     ) -> Result<bool, MembershipError> {
-        self.membership
-            .media_relay_acquisition_supported(owner_node_id)
-            .await
+        by_backend!(&self.backend,
+            raft(raft) => raft.membership.media_relay_acquisition_supported(owner_node_id).await,
+            local(_) => Ok(false))
     }
 
     /// Nodes that have not yet taken the current Live TV protocol.
     pub(crate) async fn live_tv_pending_nodes(&self) -> Result<Vec<String>, MembershipError> {
-        self.membership.live_tv_protocol_pending_nodes().await
+        by_backend!(&self.backend,
+            raft(raft) => raft.membership.live_tv_protocol_pending_nodes().await,
+            local(_) => Ok(Vec::new()))
     }
 
     pub(crate) async fn permits_live_tv_split_ingress(&self) -> Result<bool, MembershipError> {
-        self.membership.live_tv_split_ready().await
+        by_backend!(&self.backend,
+            raft(raft) => raft.membership.live_tv_split_ready().await,
+            local(_) => Ok(true))
     }
 
     /// This node's own hostname, when known.
     pub(crate) fn own_hostname(&self) -> Option<String> {
-        self.membership.local_hostname()
+        by_backend!(&self.backend,
+            raft(raft) => raft.membership.local_hostname(),
+            local(_) => plurx_core::cluster::membership_types::system_short_hostname())
     }
 
     /// This node's standing and admission, from in-process state only: the
     /// applied Raft membership (the source `local_node_is_committed_voter`
     /// reads) and the two atomics the heartbeat publishes. No IO, no await.
     pub(crate) fn role(&self) -> LocalRole {
-        let facts = self.access.local().facts();
-        let standing = match facts.standing {
-            AppliedStanding::Standalone => Standing::Standalone,
-            AppliedStanding::Voter => Standing::Voter,
-            AppliedStanding::Learner => Standing::Learner,
-            AppliedStanding::Absent => Standing::Absent,
-        };
-        let admission = if facts.maintenance {
-            Admission::Maintenance
-        } else if facts.admission == LocalServingRole::Fenced {
-            Admission::Fenced
-        } else {
-            Admission::Open
-        };
-        LocalRole {
-            standing,
-            admission,
-        }
+        by_backend!(&self.backend,
+        raft(raft) => {
+            let facts = raft.access.local().facts();
+            let standing = match facts.standing {
+                AppliedStanding::Standalone => Standing::Standalone,
+                AppliedStanding::Voter => Standing::Voter,
+                AppliedStanding::Learner => Standing::Learner,
+                AppliedStanding::Absent => Standing::Absent,
+            };
+            let admission = if facts.maintenance {
+                Admission::Maintenance
+            } else if facts.admission == LocalServingRole::Fenced {
+                Admission::Fenced
+            } else {
+                Admission::Open
+            };
+            LocalRole {
+                standing,
+                admission,
+            }
+        },
+        local(_) => LocalRole {
+            standing: Standing::Standalone,
+            admission: Admission::Open,
+        })
     }
 
     /// The heartbeat-published role, preserving its standalone value independently
     /// of the combined standing/maintenance projection in `role()`.
     pub(crate) async fn admission_role(&self) -> Result<LocalServingRole, MembershipError> {
-        self.access.local().admission().await
+        by_backend!(&self.backend,
+            raft(raft) => raft.access.local().admission().await,
+            local(_) => Ok(LocalServingRole::Unclustered))
     }
 
     pub(crate) fn maintenance_active(&self) -> bool {
-        self.access.local().maintenance_fence()
+        by_backend!(&self.backend,
+            raft(raft) => raft.access.local().maintenance_fence(),
+            local(_) => false)
     }
 
     pub(crate) fn deployment_enabled(&self, configured: bool) -> bool {
-        self.membership.cluster_enabled(configured)
+        by_backend!(&self.backend,
+            raft(raft) => raft.membership.cluster_enabled(configured),
+            local(_) => configured)
     }
 
     pub(crate) fn quorum_managed(&self) -> bool {
@@ -896,27 +1182,35 @@ impl Cluster {
     }
 
     pub(crate) fn clock(&self) -> std::sync::Arc<plurx_core::cluster::clock::ClusterClockGuard> {
-        self.access.clock_protocol().guard()
+        by_backend!(&self.backend,
+            raft(raft) => raft.access.clock_protocol().guard(),
+            local(local) => std::sync::Arc::clone(&local.clock))
+    }
+
+    /// The clock capability over this facade's own guard.
+    fn clock_operations(&self) -> ClockOperations {
+        by_backend!(&self.backend,
+            raft(raft) => ClockOperations::new(raft.membership.clone()),
+            local(local) => ClockOperations::local(std::sync::Arc::clone(&local.clock)))
     }
 
     /// Fresh confirmations keep the existing metrics and consistent removal
-    /// checks. Directory projections never grant this authority.
+    /// checks. Directory projections never grant this authority. A
+    /// standalone node is no cluster's voter or member.
     pub(crate) async fn confirm_active_voter(&self) -> Result<bool, MembershipError> {
-        self.access.active_voter_authority().confirm().await
+        by_backend!(&self.backend,
+            raft(raft) => raft.access.active_voter_authority().confirm().await,
+            unavailable)
     }
     pub(crate) async fn confirm_voter(&self) -> Result<bool, MembershipError> {
-        self.access
-            .local()
-            .committed()
-            .await
-            .map(|observed| observed.voter)
+        by_backend!(&self.backend,
+            raft(raft) => raft.access.local().committed().await.map(|observed| observed.voter),
+            unavailable)
     }
     pub(crate) async fn confirm_member(&self) -> Result<bool, MembershipError> {
-        self.access
-            .local()
-            .committed()
-            .await
-            .map(|observed| observed.member)
+        by_backend!(&self.backend,
+            raft(raft) => raft.access.local().committed().await.map(|observed| observed.member),
+            unavailable)
     }
 
     pub(crate) async fn singleton_jobs_allowed(&self) -> bool {
@@ -933,29 +1227,45 @@ impl Cluster {
 
     pub(crate) async fn membership_status(
         &self,
-    ) -> Result<plurx_core::cluster::membership::MembershipStatus, MembershipError> {
-        self.access.administrative().topology().await
+    ) -> Result<plurx_core::cluster::membership_types::MembershipStatus, MembershipError> {
+        by_backend!(&self.backend,
+            raft(raft) => raft.access.administrative().topology().await,
+            unavailable)
     }
     pub(crate) async fn replication_status(
         &self,
-    ) -> plurx_core::cluster::migration::status::ReplicationStatus {
-        self.replication.status().await
+    ) -> plurx_core::cluster::replication_status::ReplicationStatus {
+        by_backend!(&self.backend,
+        raft(raft) => raft.replication.status().await,
+        local(_) => plurx_core::cluster::replication_status::ReplicationStatus::single_node(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)),
+        ))
     }
     pub(crate) async fn node_names(
         &self,
     ) -> Result<std::collections::BTreeMap<String, String>, MembershipError> {
-        self.access.names().node_names().await
+        by_backend!(&self.backend,
+            raft(raft) => raft.access.names().node_names().await,
+            local(_) => Ok(std::collections::BTreeMap::new()))
     }
+    /// No other node can hold a cached admin credential, so revocation is
+    /// always ready and never needs the replicated exclusion.
     pub(crate) async fn revocation_ready(&self) -> Result<bool, MembershipError> {
-        self.membership.cache_admin_revocation_ready().await
+        by_backend!(&self.backend,
+            raft(raft) => raft.membership.cache_admin_revocation_ready().await,
+            local(_) => Ok(true))
     }
     pub(crate) async fn revocation_activated(&self) -> Result<bool, MembershipError> {
-        self.membership
-            .cache_admin_revocation_activated_locally()
-            .await
+        by_backend!(&self.backend,
+            raft(raft) => raft.membership.cache_admin_revocation_activated_locally().await,
+            local(_) => Ok(false))
     }
     pub(crate) async fn source_layout_available(&self) -> Result<bool, MembershipError> {
-        self.membership.source_layout_ready().await
+        by_backend!(&self.backend,
+            raft(raft) => raft.membership.source_layout_ready().await,
+            local(_) => Ok(false))
     }
 
     /// Preserve the existing roster result types at protocol boundaries while
@@ -971,47 +1281,61 @@ impl Cluster {
     }
     pub(crate) fn artwork(&self) -> Artwork {
         Artwork {
-            manager: self.membership.clone(),
-            directory: self.directory.clone(),
+            cluster: self.clone(),
         }
     }
     pub(crate) fn observations(&self) -> Observations {
         Observations {
-            fence: self.fence.clone(),
-            monitor: self.replication.clone(),
-            raft: self.replication.metrics_handle(),
-            members: self.membership.metrics_handle(),
+            cluster: self.clone(),
         }
     }
 
     /// Arm before observing the tables. This wake is advisory, not authority;
-    /// unknown tables and unavailable images retain conservative polling.
+    /// unknown tables and unavailable images retain conservative polling, as
+    /// does a standalone node, which has no applied mark.
     pub(crate) fn watch(&self, tables: &[&str]) -> plurx_core::store::TableWatch {
-        plurx_core::store::TableWatch::from_applied_mark(self.mark.as_ref(), tables)
+        by_backend!(&self.backend,
+            raft(raft) => plurx_core::store::TableWatch::from_applied_mark(raft.mark.as_ref(), tables),
+            local(_) => plurx_core::store::TableWatch::Interval)
     }
 
     /// Wake on a local membership-capability apply or image replacement.
-    /// A remote-only Store has no applied event to subscribe to.
-    pub(crate) fn ingress_boot_watch(&self) -> Option<hiqlite::AppliedWatch> {
-        let mark = self.mark.as_ref()?;
-        Some(mark.watch(&[mark.slot("cluster_node_capabilities")?]))
+    /// A remote-only Store, and a standalone node, have no applied event to
+    /// subscribe to.
+    pub(crate) fn ingress_boot_watch(&self) -> Option<IngressBootWatch> {
+        by_backend!(&self.backend,
+            raft(raft) => {
+                let mark = raft.mark.as_ref()?;
+                Some(IngressBootWatch {
+                    watch: mark.watch(&[mark.slot("cluster_node_capabilities")?]),
+                })
+            },
+            local(_) => None)
     }
 
     pub(crate) async fn local_source_ingress_boots(
         &self,
     ) -> Result<Vec<(String, String)>, MembershipError> {
-        self.membership.observed_local_ingress_boots().await
+        by_backend!(&self.backend,
+            raft(raft) => raft.membership.observed_local_ingress_boots().await,
+            unavailable)
     }
 
     /// Change notification over the same local applied membership as role().
     pub(crate) fn standing_watch(&self) -> StandingWatch {
         // Subscribe before sampling so a transition cannot fall between them.
-        let changes = self.membership.local_db_raft_metrics();
-        let last = self.role().standing;
+        #[cfg(feature = "cluster")]
+        let changes = match &self.backend {
+            Backend::Raft(raft) => raft.membership.local_db_raft_metrics(),
+            Backend::Local(_) => None,
+        };
         StandingWatch {
             cluster: self.clone(),
+            #[cfg(feature = "cluster")]
             changes,
-            last,
+            #[cfg(feature = "cluster")]
+            last: self.role().standing,
+            #[cfg(feature = "cluster")]
             ended: false,
         }
     }
@@ -1023,23 +1347,23 @@ impl Cluster {
 
     pub(crate) fn sharing(&self) -> Sharing {
         Sharing {
-            manager: self.membership.clone(),
-            local: self.access.local(),
-            fence: self.fence.clone(),
+            cluster: self.clone(),
         }
     }
     pub(crate) fn source_members(&self) -> SourceMembers {
         SourceMembers {
-            manager: self.membership.clone(),
+            cluster: self.clone(),
         }
     }
     pub(crate) fn receiver_members(&self) -> ReceiverMembers {
         ReceiverMembers {
-            manager: self.membership.clone(),
+            cluster: self.clone(),
         }
     }
     pub(crate) fn authentication(&self) -> calls::PeerAuthentication {
-        calls::PeerAuthentication::new(self.membership.clone())
+        by_backend!(&self.backend,
+            raft(raft) => calls::PeerAuthentication::new(raft.membership.clone()),
+            local(local) => calls::PeerAuthentication::local(std::sync::Arc::clone(&local.clock)))
     }
     /// Retained restart admission uses the fence's expires-at predicate,
     /// which intentionally differs from projected authority admission.
@@ -1064,8 +1388,12 @@ impl Cluster {
     }
 
     /// An owned bounded peer-call capability over this manager's shared pool.
+    /// A standalone node's transport has no peer to call: every request is
+    /// refused locally before anything is sent.
     pub(crate) fn calls(&self) -> calls::PeerTransport {
-        calls::PeerTransport::new(self.membership.clone())
+        by_backend!(&self.backend,
+            raft(raft) => calls::PeerTransport::new(raft.membership.clone()),
+            local(local) => calls::PeerTransport::local(std::sync::Arc::clone(&local.clock)))
     }
 
     /// Typed control over this facade's existing mechanisms.
@@ -1084,39 +1412,149 @@ impl Cluster {
     }
 }
 
-/// Core-owned fresh job authority and reconciliation service.
-pub(crate) use plurx_core::cluster::membership::JobControl as Jobs;
+/// Fresh job authority and reconciliation evidence: the core's job control in
+/// a cluster. A standalone node runs every job itself and reconciles against
+/// itself alone.
+#[derive(Clone)]
+pub(crate) struct Jobs {
+    #[cfg(feature = "cluster")]
+    control: Option<plurx_core::cluster::membership::JobControl>,
+}
 
-/// Applied-index observation retains the original live Raft watch.
+impl Jobs {
+    fn local() -> Self {
+        Self {
+            #[cfg(feature = "cluster")]
+            control: None,
+        }
+    }
+
+    pub(crate) fn clustered(&self) -> bool {
+        #[cfg(feature = "cluster")]
+        if let Some(control) = &self.control {
+            return control.clustered();
+        }
+        false
+    }
+
+    pub(crate) async fn reconciliation_members(
+        &self,
+        local: &str,
+    ) -> Result<std::collections::BTreeSet<String>, MembershipError> {
+        #[cfg(feature = "cluster")]
+        if let Some(control) = &self.control {
+            return control.reconciliation_members(local).await;
+        }
+        Ok(std::collections::BTreeSet::from([local.to_owned()]))
+    }
+
+    /// Artifact placement retains stale/unreachable members; callers apply
+    /// their own existing reachability and endpoint requirements.
+    pub(crate) async fn artifact_workers(&self) -> Result<Vec<ActivityPeer>, MembershipError> {
+        #[cfg(feature = "cluster")]
+        if let Some(control) = &self.control {
+            return control.artifact_workers().await;
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait::async_trait]
+impl plurx_core::cluster::coordination::ClusterJobAuthority for Jobs {
+    async fn may_run_cluster_jobs(&self) -> bool {
+        #[cfg(feature = "cluster")]
+        if let Some(control) = &self.control {
+            return plurx_core::cluster::coordination::ClusterJobAuthority::may_run_cluster_jobs(
+                control,
+            )
+            .await;
+        }
+        true
+    }
+
+    #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
+    async fn may_execute_job(&self, kind: plurx_core::store::background_jobs::JobKind) -> bool {
+        #[cfg(feature = "cluster")]
+        if let Some(control) = &self.control {
+            return plurx_core::cluster::coordination::ClusterJobAuthority::may_execute_job(
+                control, kind,
+            )
+            .await;
+        }
+        true
+    }
+}
+
+/// Applied-index observation retains the original live Raft watch. A
+/// standalone build has no applied index to observe and cannot build one.
 #[derive(Clone)]
 pub(crate) enum AppliedChanges {
+    #[cfg(feature = "cluster")]
     Local(hiqlite::LocalDbRaftMetrics),
+    #[cfg(feature = "cluster")]
     Clock(plurx_core::cluster::membership::ClockChanges),
+    #[cfg(not(feature = "cluster"))]
+    Never(std::convert::Infallible),
 }
 impl AppliedChanges {
     pub(crate) fn applied_index(&self) -> Option<u64> {
         match self {
+            #[cfg(feature = "cluster")]
             Self::Local(metrics) => metrics.snapshot().last_applied_index,
+            #[cfg(feature = "cluster")]
             Self::Clock(changes) => changes.applied_index(),
+            #[cfg(not(feature = "cluster"))]
+            Self::Never(never) => match *never {},
         }
     }
     pub(crate) fn live(&self) -> bool {
         match self {
+            #[cfg(feature = "cluster")]
             Self::Local(metrics) => metrics.membership_snapshot().running,
+            #[cfg(feature = "cluster")]
             Self::Clock(changes) => changes.live(),
+            #[cfg(not(feature = "cluster"))]
+            Self::Never(never) => match *never {},
         }
     }
     pub(crate) async fn changed(&mut self) -> bool {
         match self {
+            #[cfg(feature = "cluster")]
             Self::Local(metrics) => metrics.wait_for_change().await,
+            #[cfg(feature = "cluster")]
             Self::Clock(changes) => changes.changed().await,
+            #[cfg(not(feature = "cluster"))]
+            Self::Never(never) => match *never {},
         }
     }
 }
 
+/// A wake on a local membership-capability apply or image replacement; see
+/// [`Cluster::ingress_boot_watch`]. Only a cluster's applied mark makes one.
+pub(crate) struct IngressBootWatch {
+    #[cfg(feature = "cluster")]
+    watch: hiqlite::AppliedWatch,
+    #[cfg(not(feature = "cluster"))]
+    never: std::convert::Infallible,
+}
+impl IngressBootWatch {
+    pub(crate) async fn changed(&self) {
+        #[cfg(feature = "cluster")]
+        self.watch.changed().await;
+        #[cfg(not(feature = "cluster"))]
+        match self.never {}
+    }
+}
+
+/// The replicated database's own backup protocol: an embedded Raft client's
+/// applied index, log and snapshot. Only a cluster's store has one; a
+/// standalone build cannot build one.
 #[derive(Clone)]
 pub(crate) struct BackupSource {
+    #[cfg(feature = "cluster")]
     client: hiqlite::Client,
+    #[cfg(not(feature = "cluster"))]
+    never: std::convert::Infallible,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct BackupProgress {
@@ -1131,56 +1569,84 @@ impl std::fmt::Display for BackupObservationError {
         f.write_str(&self.0)
     }
 }
-/// Bootstrap hands only the owned backup protocol to feature code.
-pub(crate) fn backup_source(client: hiqlite::Client) -> BackupSource {
-    BackupSource { client }
+/// Bootstrap hands only the owned backup protocol to feature code: the
+/// selected store's embedded Raft client, when it has one.
+#[cfg(feature = "cluster")]
+pub(crate) fn backup_source(
+    selected: &plurx_core::cluster::migration::SelectedStore,
+) -> Option<BackupSource> {
+    selected
+        .local_client()
+        .map(|client| BackupSource { client })
 }
 impl BackupSource {
     pub(crate) fn applied_changes(&self) -> Option<AppliedChanges> {
-        self.client
-            .local_db_raft_metrics()
-            .ok()
-            .map(AppliedChanges::Local)
+        #[cfg(feature = "cluster")]
+        {
+            self.client
+                .local_db_raft_metrics()
+                .ok()
+                .map(AppliedChanges::Local)
+        }
+        #[cfg(not(feature = "cluster"))]
+        match self.never {}
     }
     pub(crate) async fn progress(&self) -> Result<BackupProgress, BackupObservationError> {
-        let metrics = self
-            .client
-            .metrics_db()
-            .await
-            .map_err(|error| BackupObservationError(error.to_string()))?;
-        Ok(BackupProgress {
-            applied: metrics.last_applied.as_ref().map(|log| log.index),
-            last_log: metrics.last_log_index,
-            snapshot: metrics.snapshot.as_ref().map(|log| log.index),
-        })
+        #[cfg(feature = "cluster")]
+        {
+            let metrics = self
+                .client
+                .metrics_db()
+                .await
+                .map_err(|error| BackupObservationError(error.to_string()))?;
+            Ok(BackupProgress {
+                applied: metrics.last_applied.as_ref().map(|log| log.index),
+                last_log: metrics.last_log_index,
+                snapshot: metrics.snapshot.as_ref().map(|log| log.index),
+            })
+        }
+        #[cfg(not(feature = "cluster"))]
+        match self.never {}
     }
     pub(crate) async fn commit_anchor(&self) -> Result<u64, plurx_core::error::StoreError> {
-        use plurx_core::error::StoreError;
-        // This no-row write is forwarded to the leader and acknowledges the
-        // committed cut. The caller retains its single absolute lease budget.
-        self.client
-            .execute_acked(
-                "UPDATE settings SET updated_at = updated_at WHERE 0",
-                hiqlite::macros::params!(),
-            )
-            .await
-            .map_err(|error| StoreError::Database(format!("anchoring the backup cut: {error}")))?
-            .log_index
-            .ok_or_else(|| {
-                StoreError::Task(
-                    "the leader did not report the backup anchor's log index".to_owned(),
+        #[cfg(feature = "cluster")]
+        {
+            use plurx_core::error::StoreError;
+            // This no-row write is forwarded to the leader and acknowledges the
+            // committed cut. The caller retains its single absolute lease budget.
+            self.client
+                .execute_acked(
+                    "UPDATE settings SET updated_at = updated_at WHERE 0",
+                    hiqlite::macros::params!(),
                 )
-            })
+                .await
+                .map_err(|error| {
+                    StoreError::Database(format!("anchoring the backup cut: {error}"))
+                })?
+                .log_index
+                .ok_or_else(|| {
+                    StoreError::Task(
+                        "the leader did not report the backup anchor's log index".to_owned(),
+                    )
+                })
+        }
+        #[cfg(not(feature = "cluster"))]
+        match self.never {}
     }
     pub(crate) async fn trigger_snapshot(&self) -> Result<(), plurx_core::error::StoreError> {
-        self.client
-            .trigger_local_db_snapshot()
-            .await
-            .map_err(|error| {
-                plurx_core::error::StoreError::Database(format!(
-                    "triggering database snapshot: {error}"
-                ))
-            })
+        #[cfg(feature = "cluster")]
+        {
+            self.client
+                .trigger_local_db_snapshot()
+                .await
+                .map_err(|error| {
+                    plurx_core::error::StoreError::Database(format!(
+                        "triggering database snapshot: {error}"
+                    ))
+                })
+        }
+        #[cfg(not(feature = "cluster"))]
+        match self.never {}
     }
 }
 
@@ -1204,79 +1670,96 @@ impl RestartAdmissions {
 
 /// Read-only sharing admission uses the original advisory cache and the
 /// same fence epoch; an unreadable floor remains an unreadable observation.
+/// A standalone node has no member floor to read.
 #[derive(Clone)]
 pub(crate) struct Sharing {
-    manager: MembershipManager,
-    local: plurx_core::cluster::membership::LocalNode,
-    fence: ServingFence,
+    cluster: Cluster,
 }
 impl Sharing {
     pub(crate) fn is_clustered(&self) -> bool {
-        matches!(
-            self.local.deployment(),
-            plurx_core::cluster::membership::Deployment::Replicated
-        )
+        by_backend!(&self.cluster.backend,
+            raft(raft) => matches!(
+                raft.access.local().deployment(),
+                plurx_core::cluster::membership::Deployment::Replicated
+            ),
+            local(_) => false)
     }
+    #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
     pub(crate) fn member_floor(
         &self,
-        required: plurx_core::cluster::membership::SharingMemberFloor,
+        required: plurx_core::cluster::membership_types::SharingMemberFloor,
     ) -> impl std::future::Future<Output = Result<bool, MembershipError>> + Send + '_ {
         // Sample at call creation, just as the original argument expression
         // did before the caller's timeout future was constructed.
-        self.manager
-            .sharing_member_floor_advisory(required, self.fence.advisory_epoch())
+        #[cfg(feature = "cluster")]
+        let advisory = match &self.cluster.backend {
+            Backend::Raft(raft) => Some(
+                raft.membership
+                    .sharing_member_floor_advisory(required, self.cluster.fence.advisory_epoch()),
+            ),
+            Backend::Local(_) => None,
+        };
+        async move {
+            #[cfg(feature = "cluster")]
+            if let Some(advisory) = advisory {
+                return advisory.await;
+            }
+            Err(MembershipError::Unavailable)
+        }
     }
 }
 
 /// Reacquire the opaque Source write observation at every proof boundary.
 /// This capability retains a source, never a previously observed permission.
+/// A standalone node refuses at once: Source sharing needs the cluster build
+/// until a local Source authority exists (effort slice 1c).
 #[derive(Clone)]
 pub(crate) struct SourceMembers {
-    manager: MembershipManager,
+    cluster: Cluster,
 }
 impl SourceMembers {
-    pub(crate) fn observe(
+    pub(crate) async fn observe(
         &self,
-    ) -> impl std::future::Future<
-        Output = Result<
-            Option<plurx_core::cluster::membership::SourceAdmissionMembers>,
-            MembershipError,
-        >,
-    > + Send
-           + '_ {
-        self.manager.observe_source_admission_members()
+    ) -> Result<
+        Option<plurx_core::cluster::membership_types::SourceAdmissionMembers>,
+        MembershipError,
+    > {
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.membership.observe_source_admission_members().await,
+            unavailable)
     }
 }
 
 /// Receiver custody has a distinct opaque proof from Source admission.
 #[derive(Clone)]
 pub(crate) struct ReceiverMembers {
-    manager: MembershipManager,
+    cluster: Cluster,
 }
 impl ReceiverMembers {
-    pub(crate) fn observe(
+    pub(crate) async fn observe(
         &self,
-    ) -> impl std::future::Future<
-        Output = Result<
-            Option<plurx_core::cluster::membership::IngressCustodyMembers>,
-            MembershipError,
-        >,
-    > + Send
-           + '_ {
-        self.manager.observe_ingress_custody_members()
+    ) -> Result<Option<plurx_core::cluster::membership_types::IngressCustodyMembers>, MembershipError>
+    {
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.membership.observe_ingress_custody_members().await,
+            // No members to observe: a standalone store registers receiver
+            // ingress under its own node and boot guard, with no roster.
+            local(_) => Ok(None))
     }
 }
 
 /// Existing artwork wire proofs and repair leases. These remain fresh
 /// membership operations; the cached artwork roster is only a recovery hint.
+/// A standalone node has no peer to prove anything to.
 #[derive(Clone)]
 pub(crate) struct Artwork {
-    manager: MembershipManager,
-    directory: Directory,
+    cluster: Cluster,
 }
+#[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
 impl Artwork {
     pub(crate) async fn targets(&self) -> Result<Vec<String>, MembershipError> {
         Ok(self
+            .cluster
             .directory
             .targets(Purpose::Artwork)
             .await?
@@ -1288,38 +1771,49 @@ impl Artwork {
     pub(crate) fn sign(
         &self,
         name: &str,
-    ) -> Result<plurx_core::cluster::membership::ArtworkPeerAuth, MembershipError> {
-        self.manager.artwork_peer_auth(name)
+    ) -> Result<plurx_core::cluster::membership_types::ArtworkPeerAuth, MembershipError> {
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.membership.artwork_peer_auth(name),
+            unavailable)
     }
     pub(crate) async fn verify(
         &self,
         name: &str,
-        proof: &plurx_core::cluster::membership::ArtworkPeerAuth,
+        proof: &plurx_core::cluster::membership_types::ArtworkPeerAuth,
     ) -> Result<bool, MembershipError> {
-        self.manager.verify_artwork_peer_auth(name, proof).await
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.membership.verify_artwork_peer_auth(name, proof).await,
+            unavailable)
     }
     pub(crate) async fn claim_repair(
         &self,
         item: i64,
         lease: std::time::Duration,
-    ) -> Result<Option<plurx_core::cluster::membership::ArtworkRepairClaim>, MembershipError> {
-        self.manager.claim_artwork_source_repair(item, lease).await
+    ) -> Result<Option<plurx_core::cluster::membership_types::ArtworkRepairClaim>, MembershipError>
+    {
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.membership.claim_artwork_source_repair(item, lease).await,
+            unavailable)
     }
     pub(crate) async fn retire_repair(
         &self,
         fence: &plurx_core::store::ArtworkRepairFence,
     ) -> Result<bool, MembershipError> {
-        self.manager.retire_artwork_source_repair(fence).await
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.membership.retire_artwork_source_repair(fence).await,
+            unavailable)
     }
 }
 
 /// Plain histogram values, paired with the exact producer bucket bounds.
+#[cfg(feature = "cluster")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReadPoolWait {
     pub(crate) count: u64,
     pub(crate) sum_nanos: u64,
     pub(crate) buckets: [(u64, u64); hiqlite::DB_READ_POOL_WAIT_BOUNDS_NANOS.len()],
 }
+#[cfg(feature = "cluster")]
 impl From<hiqlite::DbReadPoolWait> for ReadPoolWait {
     fn from(wait: hiqlite::DbReadPoolWait) -> Self {
         Self {
@@ -1336,12 +1830,14 @@ impl From<hiqlite::DbReadPoolWait> for ReadPoolWait {
 }
 
 /// An already-observed writer reply outcome, with the producer's fixed label.
+#[cfg(feature = "cluster")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WriterReplyObservation {
     pub(crate) request: &'static str,
     pub(crate) ok: u64,
     pub(crate) error: u64,
 }
+#[cfg(feature = "cluster")]
 impl From<hiqlite::DbWriterAbandonedReplies> for WriterReplyObservation {
     fn from(row: hiqlite::DbWriterAbandonedReplies) -> Self {
         Self {
@@ -1353,57 +1849,83 @@ impl From<hiqlite::DbWriterAbandonedReplies> for WriterReplyObservation {
 }
 
 /// Canonical passive samples without exposing the raw metrics handles to
-/// HTTP composition or request attribution.
+/// HTTP composition or request attribution. The Raft, WAL, transport and
+/// Hiqlite pool samples exist only in a `cluster` build; a standalone node
+/// in such a build answers them as an unreplicated store does.
 #[derive(Clone)]
 pub(crate) struct Observations {
-    fence: ServingFence,
-    monitor: plurx_core::cluster::migration::status::ReplicationMonitor,
-    raft: plurx_core::cluster::migration::status::PassiveRaftMetrics,
-    members: plurx_core::cluster::membership::PassiveMembershipMetrics,
+    cluster: Cluster,
 }
 impl Observations {
+    #[cfg(feature = "cluster")]
     pub(crate) fn append_timing(&self) -> hiqlite::AppendTimingSnapshot {
         hiqlite::append_timing_observations()
     }
     pub(crate) fn monitor_wake(&self) -> crate::serving_fence::MonitorWakeObservation {
-        self.fence.monitor_wake_observation()
+        self.cluster.fence.monitor_wake_observation()
     }
 
     /// Process-wide atomics copied at scrape time, with no Store query.
+    #[cfg(feature = "cluster")]
     pub(crate) fn read_pool_wait(&self) -> ReadPoolWait {
         hiqlite::db_read_pool_wait().into()
     }
 
     /// Fixed-label writer counters; the underlying fixed array stays on stack.
+    #[cfg(feature = "cluster")]
     pub(crate) fn writer_replies(&self) -> impl ExactSizeIterator<Item = WriterReplyObservation> {
         hiqlite::db_writer_abandoned_replies()
             .map(WriterReplyObservation::from)
             .into_iter()
     }
 
+    #[cfg(feature = "cluster")]
     pub(crate) fn live_wal(
         &self,
     ) -> Option<plurx_core::cluster::migration::status::WalStatusSnapshot> {
-        self.monitor.wal_status_snapshot()
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.replication.wal_status_snapshot(),
+            local(_) => None)
     }
+    #[cfg(feature = "cluster")]
     pub(crate) fn local_transport(
         &self,
     ) -> Option<plurx_core::cluster::migration::status::SnapshotTransportStatus> {
-        self.monitor.transport_status_snapshot()
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.replication.transport_status_snapshot(),
+            local(_) => None)
     }
+    #[cfg(feature = "cluster")]
     pub(crate) async fn private_transport(
         &self,
         raft_id: u64,
     ) -> Result<Option<plurx_core::cluster::migration::status::SnapshotTransportStatus>, String>
     {
-        self.monitor.peer_transport_status(raft_id).await
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.replication.peer_transport_status(raft_id).await,
+            local(_) => Err("peer transport status requires replicated storage".to_owned()))
     }
 
+    #[cfg(feature = "cluster")]
     pub(crate) fn raft(&self) -> plurx_core::cluster::migration::status::PassiveRaftMetricsView {
-        self.raft.snapshot()
+        by_backend!(&self.cluster.backend,
+            raft(raft) => raft.replication.metrics_handle().snapshot(),
+            local(_) => plurx_core::cluster::migration::status::ReplicationMonitor::sqlite()
+                .metrics_handle()
+                .snapshot())
     }
-    pub(crate) fn members(&self) -> plurx_core::cluster::membership::PassiveMembershipMetricsView {
-        self.members.snapshot()
+    pub(crate) fn members(
+        &self,
+    ) -> plurx_core::cluster::membership_types::PassiveMembershipMetricsView {
+        by_backend!(&self.cluster.backend,
+        raft(raft) => raft.membership.metrics_handle().snapshot(),
+        local(_) => plurx_core::cluster::membership_types::PassiveMembershipMetricsView {
+            replicated: false,
+            valid: false,
+            age_seconds: None,
+            errors: 0,
+            sample: None,
+        })
     }
 }
 
@@ -1411,8 +1933,11 @@ impl Observations {
 #[derive(Clone)]
 pub(crate) struct StandingWatch {
     cluster: Cluster,
+    #[cfg(feature = "cluster")]
     changes: Option<hiqlite::LocalDbRaftMetrics>,
+    #[cfg(feature = "cluster")]
     last: Standing,
+    #[cfg(feature = "cluster")]
     ended: bool,
 }
 impl StandingWatch {
@@ -1420,6 +1945,7 @@ impl StandingWatch {
         self.cluster.role().standing
     }
 
+    #[cfg(feature = "cluster")]
     pub(crate) async fn changed(&mut self) -> Option<Standing> {
         if self.ended {
             return std::future::pending().await;
@@ -1430,14 +1956,21 @@ impl StandingWatch {
                 self.last = current;
                 return Some(current);
             }
-            let Some(changes) = self.changes.as_mut() else {
-                return std::future::pending().await;
-            };
-            if !changes.wait_for_change().await {
-                self.ended = true;
-                return None;
+            if let Some(changes) = self.changes.as_mut() {
+                if !changes.wait_for_change().await {
+                    self.ended = true;
+                    return None;
+                }
+                continue;
             }
+            // No applied membership to watch: this standing never moves.
+            return std::future::pending().await;
         }
+    }
+
+    #[cfg(not(feature = "cluster"))]
+    pub(crate) async fn changed(&mut self) -> Option<Standing> {
+        std::future::pending().await
     }
 }
 
@@ -1513,34 +2046,47 @@ impl ClusterError {
 /// The peer directory (B2): one cached roster snapshot per process, kept
 /// current by the applied mark and the applied Raft membership, never by a
 /// timer. A hit costs atomic loads and the membership watch; a miss is one
-/// local read.
+/// local read. A standalone node's directory names no peer for any purpose.
 #[derive(Clone)]
 pub(crate) struct Directory {
-    inner: RosterDirectory,
+    #[cfg(feature = "cluster")]
+    inner: Option<RosterDirectory>,
 }
 
+#[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
 impl Directory {
+    fn local() -> Self {
+        Self {
+            #[cfg(feature = "cluster")]
+            inner: None,
+        }
+    }
+
     /// A directory with no applied mark: correct, never cached. For a
     /// subsystem a test wires to its own manager.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cluster"))]
     pub(crate) fn new(membership: MembershipManager) -> Self {
         Self::with_mark(membership, None)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cluster"))]
     pub(crate) fn with_mark(
         membership: MembershipManager,
         mark: Option<hiqlite::AppliedMarkHandle>,
     ) -> Self {
         Self {
-            inner: membership.cluster_access().directory(mark),
+            inner: Some(membership.cluster_access().directory(mark)),
         }
     }
 
     /// The peers for `purpose`, evaluated now against the current snapshot.
     pub(crate) async fn peers(&self, purpose: Purpose) -> Result<Peers, ClusterError> {
-        let snapshot = self.inner.snapshot().await.map_err(ClusterError)?;
-        Peers::of(&snapshot, purpose, roster_now().map_err(ClusterError)?)
+        #[cfg(feature = "cluster")]
+        if let Some(inner) = &self.inner {
+            let snapshot = inner.snapshot().await.map_err(ClusterError)?;
+            return Peers::of(&snapshot, purpose, roster_now().map_err(ClusterError)?);
+        }
+        Ok(Peers { list: Vec::new() })
     }
 
     /// Existing protocol consumers keep their original membership error type.
@@ -1559,20 +2105,38 @@ impl Directory {
         &self,
         allow_learners: bool,
     ) -> Result<Vec<ActivityPeer>, MembershipError> {
-        self.inner
-            .snapshot()
-            .await?
-            .media_workers(roster_now()?, allow_learners)
+        #[cfg(feature = "cluster")]
+        if let Some(inner) = &self.inner {
+            return inner
+                .snapshot()
+                .await?
+                .media_workers(roster_now()?, allow_learners);
+        }
+        Ok(Vec::new())
     }
 
     /// The other committed voters with the voter facts of the same snapshot.
+    /// A standalone node counts itself as the one voter it would be, as an
+    /// unreplicated roster snapshot did, and is no committed voter.
     pub(crate) async fn voters(&self) -> Result<Voters, ClusterError> {
-        let snapshot = self.inner.snapshot().await.map_err(ClusterError)?;
-        Ok(Voters::of(&snapshot, roster_now().map_err(ClusterError)?))
+        #[cfg(feature = "cluster")]
+        if let Some(inner) = &self.inner {
+            let snapshot = inner.snapshot().await.map_err(ClusterError)?;
+            return Ok(Voters::of(&snapshot, roster_now().map_err(ClusterError)?));
+        }
+        Ok(Voters {
+            peers: Peers { list: Vec::new() },
+            voter_count: 1,
+            local_is_voter: None,
+        })
     }
 
+    #[cfg(feature = "cluster")]
     pub(crate) fn reads(&self) -> DirectoryReadCounts {
-        self.inner.reads()
+        self.inner
+            .as_ref()
+            .map(RosterDirectory::reads)
+            .unwrap_or_default()
     }
 }
 
@@ -1583,6 +2147,7 @@ pub(crate) struct Peers {
 
 impl Peers {
     /// `purpose`'s rule over `snapshot` at `now`.
+    #[cfg(feature = "cluster")]
     fn of(snapshot: &RosterSnapshot, purpose: Purpose, now: i64) -> Result<Self, ClusterError> {
         let list = match purpose {
             Purpose::Voters => snapshot.voters(now),
@@ -1634,6 +2199,7 @@ pub(crate) struct Voters {
 }
 
 impl Voters {
+    #[cfg(feature = "cluster")]
     fn of(snapshot: &RosterSnapshot, now: i64) -> Self {
         Self {
             peers: Peers {
@@ -1693,7 +2259,7 @@ impl Voters {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cluster"))]
 pub(crate) mod tests {
     use super::*;
     use plurx_core::cluster::membership::directory::TestRosterRow;
@@ -1883,8 +2449,13 @@ pub(crate) mod calls {
     use std::future::Future;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use plurx_core::cluster::membership::{
-        normalize_internal_http_base, InternalPeerAuth, MembershipManager,
+    use std::sync::Arc;
+
+    use plurx_core::cluster::clock::ClusterClockGuard;
+    #[cfg(feature = "cluster")]
+    use plurx_core::cluster::membership::MembershipManager;
+    use plurx_core::cluster::membership_types::{
+        normalize_internal_http_base, InternalPeerAuth, MembershipError,
     };
 
     pub(crate) const NODE_HEADER: &str = "x-plurx-cluster-node";
@@ -1962,9 +2533,9 @@ pub(crate) mod calls {
     }
 
     pub(super) fn observe_authorization(
-        result: Result<bool, plurx_core::cluster::membership::MembershipError>,
-    ) -> Result<bool, plurx_core::cluster::membership::MembershipError> {
-        use plurx_core::cluster::membership::{MembershipError, PeerAuthAdmissionRefusal};
+        result: Result<bool, MembershipError>,
+    ) -> Result<bool, MembershipError> {
+        use plurx_core::cluster::membership_types::PeerAuthAdmissionRefusal;
         let refusal = match &result {
             Ok(true) => None,
             Ok(false) => Some(PeerAuthRefusal::InvalidProof),
@@ -2151,11 +2722,20 @@ pub(crate) mod calls {
     /// core algorithm, without requiring an outbound HTTP pool.
     #[derive(Clone)]
     pub(crate) struct PeerAuthentication {
-        membership: MembershipManager,
+        signer: Signer,
     }
     impl PeerAuthentication {
+        #[cfg(feature = "cluster")]
         pub(super) fn new(membership: MembershipManager) -> Self {
-            Self { membership }
+            Self {
+                signer: Signer::Raft(membership),
+            }
+        }
+        /// A standalone node's authentication: no peer proof is ever valid.
+        pub(super) fn local(clock: Arc<ClusterClockGuard>) -> Self {
+            Self {
+                signer: Signer::Local(clock),
+            }
         }
         pub(crate) async fn authorize_read_request(
             &self,
@@ -2163,9 +2743,9 @@ pub(crate) mod calls {
             method: &str,
             path: &str,
             body: &[u8],
-        ) -> Result<bool, plurx_core::cluster::membership::MembershipError> {
+        ) -> Result<bool, MembershipError> {
             observe_authorization(
-                self.membership
+                self.signer
                     .authorize_internal_peer_read_request(auth, method, path, body)
                     .await,
             )
@@ -2176,9 +2756,9 @@ pub(crate) mod calls {
             method: &str,
             path: &str,
             body: &[u8],
-        ) -> Result<bool, plurx_core::cluster::membership::MembershipError> {
+        ) -> Result<bool, MembershipError> {
             observe_authorization(
-                self.membership
+                self.signer
                     .authorize_internal_peer_voter_request(auth, method, path, body)
                     .await,
             )
@@ -2189,9 +2769,9 @@ pub(crate) mod calls {
             method: &str,
             path: &str,
             body: &[u8],
-        ) -> Result<bool, plurx_core::cluster::membership::MembershipError> {
+        ) -> Result<bool, MembershipError> {
             observe_authorization(
-                self.membership
+                self.signer
                     .authorize_internal_peer_request(auth, method, path, body)
                     .await,
             )
@@ -2202,15 +2782,187 @@ pub(crate) mod calls {
             nonce: &str,
             path: &str,
             response: &[u8],
-        ) -> Result<String, plurx_core::cluster::membership::MembershipError> {
-            self.membership
+        ) -> Result<String, MembershipError> {
+            self.signer
                 .sign_internal_peer_response(target_node_id, nonce, path, response)
+        }
+    }
+
+    /// Who signs this node's peer requests and proves peers' answers: the
+    /// cluster's membership manager, or nobody on a standalone node, which
+    /// has no peer. Every Local answer is the refusal an unreplicated
+    /// membership manager gave.
+    #[derive(Clone)]
+    enum Signer {
+        Local(Arc<ClusterClockGuard>),
+        #[cfg(feature = "cluster")]
+        Raft(MembershipManager),
+    }
+
+    #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
+    impl Signer {
+        fn clock_guard(&self) -> Arc<ClusterClockGuard> {
+            match self {
+                Self::Local(clock) => Arc::clone(clock),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => membership.clock_guard(),
+            }
+        }
+
+        fn sign_internal_peer_request(
+            &self,
+            target_node_id: &str,
+            timestamp_ms: i64,
+            nonce: &str,
+            method: &str,
+            path: &str,
+            body: &[u8],
+        ) -> Result<InternalPeerAuth, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => membership.sign_internal_peer_request(
+                    target_node_id,
+                    timestamp_ms,
+                    nonce,
+                    method,
+                    path,
+                    body,
+                ),
+            }
+        }
+
+        fn sign_internal_peer_response(
+            &self,
+            target_node_id: &str,
+            request_nonce: &str,
+            path: &str,
+            response: &[u8],
+        ) -> Result<String, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => membership.sign_internal_peer_response(
+                    target_node_id,
+                    request_nonce,
+                    path,
+                    response,
+                ),
+            }
+        }
+
+        async fn authorize_internal_peer_member_response(
+            &self,
+            source_node_id: &str,
+            target_node: &str,
+            request_nonce: &str,
+            path: &str,
+            response: &[u8],
+            signature: &str,
+        ) -> Result<bool, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => {
+                    membership
+                        .authorize_internal_peer_member_response(
+                            source_node_id,
+                            target_node,
+                            request_nonce,
+                            path,
+                            response,
+                            signature,
+                        )
+                        .await
+                }
+            }
+        }
+
+        async fn authorize_internal_peer_response(
+            &self,
+            source_node_id: &str,
+            target_node_id: &str,
+            request_nonce: &str,
+            path: &str,
+            response: &[u8],
+            signature: &str,
+        ) -> Result<bool, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => {
+                    membership
+                        .authorize_internal_peer_response(
+                            source_node_id,
+                            target_node_id,
+                            request_nonce,
+                            path,
+                            response,
+                            signature,
+                        )
+                        .await
+                }
+            }
+        }
+
+        async fn authorize_internal_peer_read_request(
+            &self,
+            auth: &InternalPeerAuth,
+            method: &str,
+            path: &str,
+            body: &[u8],
+        ) -> Result<bool, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => {
+                    membership
+                        .authorize_internal_peer_read_request(auth, method, path, body)
+                        .await
+                }
+            }
+        }
+
+        async fn authorize_internal_peer_voter_request(
+            &self,
+            auth: &InternalPeerAuth,
+            method: &str,
+            path: &str,
+            body: &[u8],
+        ) -> Result<bool, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => {
+                    membership
+                        .authorize_internal_peer_voter_request(auth, method, path, body)
+                        .await
+                }
+            }
+        }
+
+        async fn authorize_internal_peer_request(
+            &self,
+            auth: &InternalPeerAuth,
+            method: &str,
+            path: &str,
+            body: &[u8],
+        ) -> Result<bool, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => {
+                    membership
+                        .authorize_internal_peer_request(auth, method, path, body)
+                        .await
+                }
+            }
         }
     }
 
     #[derive(Clone)]
     pub(crate) struct PeerTransport {
-        membership: MembershipManager,
+        signer: Signer,
         client: Result<reqwest::Client, String>,
         outcomes: std::sync::Arc<PeerOutcomes>,
     }
@@ -2219,11 +2971,23 @@ pub(crate) mod calls {
         /// A transport over the membership manager's pooled client. Building one
         /// is cheap and opens nothing: every transport made from the same cluster
         /// membership shares one connection pool, however many callers make one.
+        #[cfg(feature = "cluster")]
         pub(super) fn new(membership: MembershipManager) -> Self {
             let client = membership.peer_http().into_result();
             Self {
-                membership,
+                signer: Signer::Raft(membership),
                 client,
+                outcomes: std::sync::Arc::new(PeerOutcomes::default()),
+            }
+        }
+
+        /// A standalone node's transport: it has no peer, so it has no
+        /// client, and every request is refused locally before anything is
+        /// signed or sent.
+        pub(super) fn local(clock: Arc<ClusterClockGuard>) -> Self {
+            Self {
+                signer: Signer::Local(clock),
+                client: Err("a standalone node has no peer to call".to_owned()),
                 outcomes: std::sync::Arc::new(PeerOutcomes::default()),
             }
         }
@@ -2326,7 +3090,7 @@ pub(crate) mod calls {
             expected_node_id: &str,
             base: &str,
         ) -> Result<PeerResponse, PeerTransportError> {
-            let guard = self.membership.clock_guard();
+            let guard = self.signer.clock_guard();
             self.request_with_optional_header(
                 expected_node_id,
                 base,
@@ -2410,7 +3174,7 @@ pub(crate) mod calls {
                 PeerAuthMode::ExactRequest
                 | PeerAuthMode::ExactRequestAndResponse
                 | PeerAuthMode::ExactRequestAndMemberResponse => {
-                    self.membership.sign_internal_peer_request(
+                    self.signer.sign_internal_peer_request(
                         expected_node_id,
                         timestamp_ms,
                         &uuid::Uuid::new_v4().to_string(),
@@ -2488,7 +3252,7 @@ pub(crate) mod calls {
                         let verified = if member_scoped {
                             tokio::time::timeout_at(
                                 deadline,
-                                self.membership.authorize_internal_peer_member_response(
+                                self.signer.authorize_internal_peer_member_response(
                                     expected_node_id,
                                     &target,
                                     &nonce,
@@ -2503,7 +3267,7 @@ pub(crate) mod calls {
                         } else {
                             tokio::time::timeout_at(
                                 deadline,
-                                self.membership.authorize_internal_peer_response(
+                                self.signer.authorize_internal_peer_response(
                                     expected_node_id,
                                     &target,
                                     &nonce,
@@ -2591,7 +3355,7 @@ pub(crate) mod calls {
                 | PeerAuthMode::ExactRequestAndMemberResponse => {
                     return Err(PeerTransportError::LocalUnavailable);
                 }
-                PeerAuthMode::ExactRequest => self.membership.sign_internal_peer_request(
+                PeerAuthMode::ExactRequest => self.signer.sign_internal_peer_request(
                     expected_node_id,
                     timestamp_ms,
                     &uuid::Uuid::new_v4().to_string(),
@@ -2798,7 +3562,7 @@ pub(crate) mod calls {
     }
 
     // END PEER CALL PRODUCTION
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cluster"))]
     mod tests {
         use super::*;
 
@@ -2808,7 +3572,7 @@ pub(crate) mod calls {
         #[tokio::test]
         async fn refusal_adapter_preserves_status_body_and_only_adds_actual_peer_metadata() {
             use axum::extract::Path;
-            use plurx_core::cluster::membership::{MembershipError, PeerAuthAdmissionRefusal};
+            use plurx_core::cluster::membership_types::PeerAuthAdmissionRefusal;
             use tower::ServiceExt;
             let app = Router::new()
                 .route(
@@ -2913,9 +3677,7 @@ pub(crate) mod calls {
                         |Path(kind): Path<String>,
                          State(barrier): State<Arc<tokio::sync::Barrier>>| async move {
                             if kind == "peer" {
-                                let _ = observe_authorization(Err(
-                                    plurx_core::cluster::membership::MembershipError::Unavailable,
-                                ));
+                                let _ = observe_authorization(Err(MembershipError::Unavailable));
                             }
                             barrier.wait().await;
                             StatusCode::UNAUTHORIZED
@@ -3527,7 +4289,535 @@ pub(crate) mod calls {
     }
 }
 
-#[cfg(test)]
+/// The standalone backend answers exactly as the Raft backend over an
+/// unreplicated membership manager did: the answers every SQLite node gave
+/// before the facade had a standalone backend.
+#[cfg(all(test, feature = "cluster"))]
+mod local_backend_tests {
+    use super::*;
+    use plurx_core::cluster::membership_types::{
+        ArtworkPeerAuth, InternalPeerAuth, SharingMemberFloor,
+    };
+    use plurx_core::cluster::migration::status::ReplicationMonitor;
+    use std::time::Duration;
+
+    fn unreplicated() -> Cluster {
+        Cluster::new(
+            ServingFence::local(),
+            MembershipManager::unavailable(),
+            ReplicationMonitor::sqlite(),
+            None,
+        )
+    }
+
+    fn code<T>(result: Result<T, MembershipError>) -> Result<T, &'static str> {
+        result.map_err(|error| error.code())
+    }
+
+    fn peer_auth() -> InternalPeerAuth {
+        InternalPeerAuth {
+            node_id: "peer".to_owned(),
+            target_node_id: "local".to_owned(),
+            timestamp_ms: 1,
+            nonce: "nonce".to_owned(),
+            signature: "00".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_recovery_composes_local_backend_with_restart_drain() {
+        use plurx_core::cluster::migration::{select_daemon_store, HIQLITE_INCOMING_DIRNAME};
+
+        let data_dir = tempfile::tempdir().expect("recovery data directory");
+        let mut config = plurx_core::config::Config::default();
+        config.storage.data_dir = data_dir.path().to_owned();
+        drop(
+            plurx_core::cluster::open_store(&config)
+                .await
+                .expect("create SQLite source for recovery"),
+        );
+        std::fs::create_dir(data_dir.path().join(HIQLITE_INCOMING_DIRNAME))
+            .expect("mark an interrupted activation");
+
+        let selected = select_daemon_store(&config)
+            .await
+            .expect("select the SQLite recovery store");
+        let cluster = Cluster::compose(ClusterParts::of(&selected), &selected.applied_view());
+        assert!(matches!(cluster.backend, Backend::Local(_)));
+        assert!(cluster.try_restart_admission().await.is_some());
+
+        let deadline = std::time::SystemTime::now() + Duration::from_secs(30);
+        let deadline_ms = deadline
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("restart deadline follows the Unix epoch")
+            .as_millis();
+        let operations = cluster.operations();
+        let drain = operations
+            .prepare_restart_fence(u64::try_from(deadline_ms).expect("restart deadline fits u64"))
+            .await
+            .expect("arm local restart drain");
+        assert!(cluster.try_restart_admission().await.is_none());
+        operations.cancel_outage_fence(drain, 0).await;
+        assert!(cluster.try_restart_admission().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn local_role_authority_and_jobs_match_an_unreplicated_membership() {
+        let (local, raft) = (Cluster::local(), unreplicated());
+        assert_eq!(
+            local.role(),
+            LocalRole {
+                standing: Standing::Standalone,
+                admission: Admission::Open,
+            }
+        );
+        assert_eq!(local.role(), raft.role());
+        assert_eq!(local.standing_watch().current(), Standing::Standalone);
+        assert_eq!(
+            code(local.admission_role().await),
+            code(raft.admission_role().await)
+        );
+        assert_eq!(local.maintenance_active(), raft.maintenance_active());
+        for configured in [false, true] {
+            assert_eq!(
+                local.deployment_enabled(configured),
+                raft.deployment_enabled(configured)
+            );
+        }
+        assert!(!local.quorum_managed() && local.ready());
+        assert_eq!(local.quorum_managed(), raft.quorum_managed());
+        assert!(local.authority().admit().is_some());
+        assert_eq!(
+            *local.subscribe_authority().borrow(),
+            *raft.subscribe_authority().borrow()
+        );
+        assert!(local.try_restart_admission().await.is_some());
+        assert_eq!(
+            local.http_refusal("/api/v1/items").is_none(),
+            raft.http_refusal("/api/v1/items").is_none()
+        );
+        assert_eq!(local.own_hostname(), raft.own_hostname());
+        assert!(!local.clock().is_enforced());
+        assert_eq!(
+            local.singleton_jobs_allowed().await,
+            raft.singleton_jobs_allowed().await
+        );
+        assert_eq!(
+            local
+                .job_allowed(plurx_core::store::background_jobs::JobKind::TranscodePrepare)
+                .await,
+            raft.job_allowed(plurx_core::store::background_jobs::JobKind::TranscodePrepare)
+                .await
+        );
+        assert_eq!(local.jobs().clustered(), raft.jobs().clustered());
+        assert_eq!(
+            code(local.jobs().reconciliation_members("me").await),
+            code(raft.jobs().reconciliation_members("me").await)
+        );
+        assert_eq!(
+            code(local.jobs().artifact_workers().await),
+            code(raft.jobs().artifact_workers().await)
+        );
+        let mut local_status = local.replication_status().await;
+        let raft_status = raft.replication_status().await;
+        local_status.checked_at = raft_status.checked_at;
+        assert_eq!(local_status, raft_status);
+    }
+
+    #[tokio::test]
+    async fn local_membership_questions_answer_or_refuse_as_before() {
+        let (local, raft) = (Cluster::local(), unreplicated());
+        assert_eq!(
+            code(local.relay_supported_by("n").await),
+            code(raft.relay_supported_by("n").await)
+        );
+        assert_eq!(
+            code(local.live_tv_pending_nodes().await),
+            code(raft.live_tv_pending_nodes().await)
+        );
+        assert_eq!(
+            code(local.permits_live_tv_split_ingress().await),
+            code(raft.permits_live_tv_split_ingress().await)
+        );
+        assert_eq!(
+            code(local.confirm_active_voter().await),
+            code(raft.confirm_active_voter().await)
+        );
+        assert_eq!(
+            code(local.confirm_voter().await),
+            code(raft.confirm_voter().await)
+        );
+        assert_eq!(
+            code(local.confirm_member().await),
+            code(raft.confirm_member().await)
+        );
+        assert_eq!(
+            code(local.membership_status().await),
+            code(raft.membership_status().await)
+        );
+        assert_eq!(
+            code(local.node_names().await),
+            code(raft.node_names().await)
+        );
+        assert_eq!(
+            code(local.revocation_ready().await),
+            code(raft.revocation_ready().await)
+        );
+        assert_eq!(
+            code(local.revocation_activated().await),
+            code(raft.revocation_activated().await)
+        );
+        assert_eq!(
+            code(local.source_layout_available().await),
+            code(raft.source_layout_available().await)
+        );
+        assert_eq!(
+            code(local.local_source_ingress_boots().await),
+            code(raft.local_source_ingress_boots().await)
+        );
+        assert!(local.ingress_boot_watch().is_none() && raft.ingress_boot_watch().is_none());
+        assert!(matches!(
+            local.watch(&["settings"]),
+            plurx_core::store::TableWatch::Interval
+        ));
+        let (local_boot, raft_boot) = (local.sharing_boot(), raft.sharing_boot());
+        local_boot.record_custody_boot(None);
+        assert_eq!(
+            code(local_boot.announce_custody_boot().await),
+            code(raft_boot.announce_custody_boot().await)
+        );
+        assert_eq!(
+            code(local_boot.coordinate_purposes().await),
+            code(raft_boot.coordinate_purposes().await)
+        );
+        assert_eq!(
+            local.sharing().is_clustered(),
+            raft.sharing().is_clustered()
+        );
+        assert_eq!(
+            code(
+                local
+                    .sharing()
+                    .member_floor(SharingMemberFloor::AllSharing)
+                    .await
+            ),
+            code(
+                raft.sharing()
+                    .member_floor(SharingMemberFloor::AllSharing)
+                    .await
+            )
+        );
+        assert_eq!(
+            code(
+                local
+                    .source_members()
+                    .observe()
+                    .await
+                    .map(|members| members.is_some())
+            ),
+            code(
+                raft.source_members()
+                    .observe()
+                    .await
+                    .map(|members| members.is_some())
+            )
+        );
+        // The one deliberate difference: a standalone node has no custody
+        // roster to observe, so receiver ingress registers with none, where
+        // the unreplicated manager refused (its callers never asked it).
+        assert_eq!(
+            code(
+                local
+                    .receiver_members()
+                    .observe()
+                    .await
+                    .map(|members| members.is_some())
+            ),
+            Ok(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn local_peers_and_peer_calls_are_empty_or_refused_as_before() {
+        let (local, raft) = (Cluster::local(), unreplicated());
+        for purpose in [
+            Purpose::Voters,
+            Purpose::MediaWorkers,
+            Purpose::Operations,
+            Purpose::Artwork,
+        ] {
+            assert_eq!(
+                local.peers(purpose).await.expect("local peers").all(),
+                raft.peers(purpose).await.expect("unreplicated peers").all()
+            );
+        }
+        assert_eq!(
+            code(local.operation_targets().await),
+            code(raft.operation_targets().await)
+        );
+        assert_eq!(
+            code(local.media_targets().await),
+            code(raft.media_targets().await)
+        );
+        assert_eq!(
+            code(local.voter_targets().await),
+            code(raft.voter_targets().await)
+        );
+        for allow in [false, true] {
+            assert_eq!(
+                code(local.media_targets_for_route(allow).await),
+                code(raft.media_targets_for_route(allow).await)
+            );
+        }
+        let (local_voters, raft_voters) = (
+            local.directory().voters().await.expect("local voters"),
+            raft.directory()
+                .voters()
+                .await
+                .expect("unreplicated voters"),
+        );
+        assert_eq!(local_voters.voter_count(), raft_voters.voter_count());
+        assert_eq!(local_voters.is_clustered(), raft_voters.is_clustered());
+        assert_eq!(
+            local_voters
+                .local_is_voter()
+                .map_err(|error| error.to_string()),
+            raft_voters
+                .local_is_voter()
+                .map_err(|error| error.to_string())
+        );
+        let (local_art, raft_art) = (local.artwork(), raft.artwork());
+        assert_eq!(
+            code(local_art.targets().await),
+            code(raft_art.targets().await)
+        );
+        assert_eq!(code(local_art.sign("a.jpg")), code(raft_art.sign("a.jpg")));
+        let proof = ArtworkPeerAuth {
+            node_id: "peer".to_owned(),
+            timestamp_ms: 1,
+            signature: "00".to_owned(),
+        };
+        assert_eq!(
+            code(local_art.verify("a.jpg", &proof).await),
+            code(raft_art.verify("a.jpg", &proof).await)
+        );
+        assert_eq!(
+            code(local_art.claim_repair(1, Duration::from_secs(1)).await),
+            code(raft_art.claim_repair(1, Duration::from_secs(1)).await)
+        );
+        let (local_auth, raft_auth) = (local.authentication(), raft.authentication());
+        let auth = peer_auth();
+        assert_eq!(
+            code(
+                local_auth
+                    .authorize_exact_request(&auth, "GET", "/x", b"")
+                    .await
+            ),
+            code(
+                raft_auth
+                    .authorize_exact_request(&auth, "GET", "/x", b"")
+                    .await
+            )
+        );
+        assert_eq!(
+            code(
+                local_auth
+                    .authorize_read_request(&auth, "GET", "/x", b"")
+                    .await
+            ),
+            code(
+                raft_auth
+                    .authorize_read_request(&auth, "GET", "/x", b"")
+                    .await
+            )
+        );
+        assert_eq!(
+            code(
+                local_auth
+                    .authorize_voter_request(&auth, "GET", "/x", b"")
+                    .await
+            ),
+            code(
+                raft_auth
+                    .authorize_voter_request(&auth, "GET", "/x", b"")
+                    .await
+            )
+        );
+        assert_eq!(
+            code(local_auth.sign_exact_response("peer", "nonce", "/x", b"")),
+            code(raft_auth.sign_exact_response("peer", "nonce", "/x", b""))
+        );
+        // Neither sends anything: the call is refused before the wire.
+        assert_eq!(
+            local
+                .calls()
+                .clock_request("peer", "http://127.0.0.1:9")
+                .await
+                .err(),
+            Some(calls::PeerTransportError::LocalUnavailable)
+        );
+        assert_eq!(
+            raft.calls()
+                .clock_request("peer", "http://127.0.0.1:9")
+                .await
+                .err(),
+            Some(calls::PeerTransportError::LocalUnavailable)
+        );
+        let (local_obs, raft_obs) = (local.observations(), raft.observations());
+        assert_eq!(local_obs.members(), raft_obs.members());
+        assert_eq!(local_obs.raft(), raft_obs.raft());
+        assert!(local_obs.live_wal().is_none() && raft_obs.live_wal().is_none());
+        assert!(local_obs.local_transport().is_none() && raft_obs.local_transport().is_none());
+        assert_eq!(
+            local_obs.private_transport(1).await.err(),
+            raft_obs.private_transport(1).await.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_operations_and_clock_match_an_unreplicated_membership() {
+        let (local, raft) = (Cluster::local().operations(), unreplicated().operations());
+        assert_eq!(local.clustered(), raft.clustered());
+        assert_eq!(
+            code(local.fresh_targets().await),
+            code(raft.fresh_targets().await)
+        );
+        assert_eq!(
+            code(local.revocation_capable().await),
+            code(raft.revocation_capable().await)
+        );
+        assert_eq!(code(local.topology().await), code(raft.topology().await));
+        assert_eq!(
+            local.hand_off_leadership_for_stop().await,
+            raft.hand_off_leadership_for_stop().await
+        );
+        assert_eq!(
+            code(local.issue_voter_token(Duration::from_secs(60)).await),
+            code(raft.issue_voter_token(Duration::from_secs(60)).await)
+        );
+        assert_eq!(
+            code(local.leave_member().await),
+            code(raft.leave_member().await)
+        );
+        assert_eq!(
+            code(local.elect_member().await),
+            code(raft.elect_member().await)
+        );
+        assert_eq!(
+            code(local.reconcile_maintenance().await),
+            code(raft.reconcile_maintenance().await)
+        );
+        let lease = local
+            .prepare_restart_claim("me", Duration::from_secs(30))
+            .expect("a standalone node prepares its restart claim");
+        assert!(raft
+            .prepare_restart_claim("me", Duration::from_secs(30))
+            .is_ok());
+        assert!(local
+            .prepare_maintenance_claim("me", Duration::from_secs(30))
+            .is_ok());
+        assert_eq!(
+            code(local.commit_outage_claim(&lease).await),
+            code(raft.commit_outage_claim(&lease).await)
+        );
+        assert_eq!(
+            code(local.release_outage_claim(&lease).await),
+            code(raft.release_outage_claim(&lease).await)
+        );
+        assert_eq!(
+            code(local.release_restart_claim("me").await),
+            code(raft.release_restart_claim("me").await)
+        );
+        let (local_rev, raft_rev) = (local.revocation(), raft.revocation());
+        assert_eq!(local_rev.clustered(), raft_rev.clustered());
+        assert_eq!(
+            code(local_rev.claim_roster("c").await),
+            code(raft_rev.claim_roster("c").await)
+        );
+        assert_eq!(
+            code(local_rev.blockers().await),
+            code(raft_rev.blockers().await)
+        );
+        assert_eq!(
+            code(local_rev.activation_ready().await),
+            code(raft_rev.activation_ready().await)
+        );
+        assert_eq!(
+            code(local_rev.activated_locally().await),
+            code(raft_rev.activated_locally().await)
+        );
+        assert_eq!(
+            code(local_rev.claim_applied("c").await),
+            code(raft_rev.claim_applied("c").await)
+        );
+        let mut exclusion = local_rev
+            .prepare_exclusion("me", Duration::from_secs(5))
+            .expect("a standalone node prepares its exclusion claim");
+        assert_eq!(
+            code(
+                local_rev
+                    .admit_exclusion(&mut exclusion, tokio::time::Instant::now())
+                    .await
+            ),
+            code(
+                raft_rev
+                    .admit_exclusion(&mut exclusion, tokio::time::Instant::now())
+                    .await
+            )
+        );
+        let (local_clock, raft_clock) = (local.clock(), raft.clock());
+        assert_eq!(local_clock.clustered(), raft_clock.clustered());
+        assert_eq!(local_clock.leadership(), raft_clock.leadership());
+        assert!(matches!(
+            local_clock.change_source(),
+            crate::settings_changes::SettingsChangeSource::LocalOnly
+        ));
+        let (local_roster, raft_roster) = (
+            local_clock.roster().await.expect("local roster"),
+            raft_clock.roster().await.expect("unreplicated roster"),
+        );
+        assert_eq!(local_roster.membership, raft_roster.membership);
+        assert_eq!(local_roster.peers, raft_roster.peers);
+        let auth = peer_auth();
+        assert_eq!(
+            code(
+                local_clock
+                    .roster_after_auth(&auth)
+                    .await
+                    .map(|roster| roster.peers)
+            ),
+            code(
+                raft_clock
+                    .roster_after_auth(&auth)
+                    .await
+                    .map(|roster| roster.peers)
+            )
+        );
+        assert_eq!(
+            code(
+                local_clock
+                    .authorize_clock_request(&auth, "GET", "/x", b"")
+                    .await
+            ),
+            code(
+                raft_clock
+                    .authorize_clock_request(&auth, "GET", "/x", b"")
+                    .await
+            )
+        );
+        assert_eq!(
+            code(local_clock.request_still_fresh(&auth)),
+            code(raft_clock.request_still_fresh(&auth))
+        );
+        assert_eq!(
+            code(local_clock.sign_clock_reply("peer", "n", "/x", b"")),
+            code(raft_clock.sign_clock_reply("peer", "n", "/x", b""))
+        );
+        assert!(local_clock.same_source(&local_clock.clone()));
+    }
+}
+
+#[cfg(all(test, feature = "cluster"))]
 pub(crate) fn test_calls(membership: MembershipManager) -> calls::PeerTransport {
     calls::PeerTransport::new(membership)
 }

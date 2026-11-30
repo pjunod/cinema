@@ -5194,7 +5194,7 @@ fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
         clone < router,
         "take the facade operations before the router takes the state"
     );
-    // The facade's two drain delegates reach the original mechanisms.
+    // Clustered shutdown hands off leadership and both backends drain locally.
     let facade: String = include_str!("cluster.rs").split_whitespace().collect();
     let handoff = facade
         .split_once("pub(crate)asyncfnhand_off_leadership_for_stop(")
@@ -5204,8 +5204,12 @@ fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
         .expect("the handoff delegate ends")
         .0;
     assert!(
-        handoff.contains("self.cluster.membership.handoff_for_shutdown().await"),
+        handoff.contains("raft.membership.handoff_for_shutdown().await"),
         "the drain's handoff is the manager's one bounded handoff"
+    );
+    assert!(
+        handoff.contains("local(_)=>ShutdownHandoff::NotReplicated"),
+        "the standalone drain has no leadership to hand off"
     );
     let fence = facade
         .split_once("pub(crate)asyncfnprepare_restart_fence(")

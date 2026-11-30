@@ -1248,7 +1248,7 @@ impl AppState {
             .then(|| data_dir.join("copy-ranges").join("observations"));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let m7_experiment_dir = (!data_dir.as_os_str().is_empty()).then(|| data_dir.join("dv-m7"));
-        let cluster = crate::cluster::Cluster::compose(cluster_parts, applied.applied_mark());
+        let cluster = crate::cluster::Cluster::compose(cluster_parts, &applied);
         let node_hostname = cluster.own_hostname();
         let clock_observer = crate::clock_offset::ClockObserver::new(cluster.operations().clock());
         let Dirs {
