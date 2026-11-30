@@ -311,11 +311,22 @@ resolve_binary() {
   [ "$dry_run" = 1 ] || [ -x "$binary" ] || die "build produced no $binary"
 }
 
-# ffmpeg/ffprobe are the runtime dependency. A missing one is installed with
-# the platform's package manager rather than reported, because a service that
-# starts and then cannot play anything is worse than an install that pauses
-# for a download.
+# Match the Cinema runtime used by playback on Ubuntu amd64. Other hosts
+# install the tools supplied by their platform's package manager when needed.
 ensure_ffmpeg() {
+  if [ "$(uname -s)" = Linux ] && [ -r /etc/os-release ] \
+      && ( . /etc/os-release && [ "${ID:-}" = ubuntu ] ) \
+      && [ "$(uname -m)" = x86_64 ]; then
+    local cinema_runtime=/usr/lib/plurx/cinema-jellyfin
+    if [ ! -x "$cinema_runtime/ffmpeg" ] || [ ! -x "$cinema_runtime/ffprobe" ]; then
+      run_root apt-get install -y --no-install-recommends plurx-cinema-jellyfin-runtime \
+        || die "install the Cinema runtime from your configured signed Cinema APT repository"
+    fi
+    [ "$dry_run" = 1 ] || { "$cinema_runtime/ffmpeg" -version >/dev/null &&
+      "$cinema_runtime/ffprobe" -version >/dev/null; } \
+      || die "the Cinema Jellyfin tools could not run; update the Cinema runtime package"
+    return
+  fi
   if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
     return
   fi
@@ -435,10 +446,10 @@ linux_server_only_install() {
   unit_dst=${DESTDIR:-}/etc/systemd/system/plurxd.service
   data=${DESTDIR:-}/var/lib/plurx
   resolve_binary
-  ensure_ffmpeg
   case $dir in
     /home/*|/root/*) die "the unit sets ProtectHome=true, so a prefix under $dir can never start; choose --prefix /opt/plurx or /usr/local" ;;
   esac
+  ensure_ffmpeg
   [ ! -f "$unit_dst" ] || was_installed=1
   if command -v systemctl >/dev/null 2>&1 && [ "$(systemctl show --property=LoadState --value plurxd.service 2>/dev/null || true)" = loaded ]; then was_installed=1; fi
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet plurxd 2>/dev/null; then

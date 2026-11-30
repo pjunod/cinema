@@ -118,6 +118,15 @@ printf '{"schema_version":1,"repository":"pjunod/cinema","version":"%s","source_
 export PLURX_PKG_ARCH=$arch PLURX_PKG_VERSION=$version
 export PLURX_PKG_HOMEPAGE=$repository
 export PLURX_PKG_MAINTAINER="noirr cinema <$owner@users.noreply.github.com>"
+if [ "${PLURX_PKG_USE_CINEMA_MEDIA:-0}" = 1 ]; then
+  [ "$arch" = amd64 ] && [ "$packager_choice" = deb ] || {
+    echo "package-linux: the packaged Cinema runtime requires an amd64 Debian package" >&2
+    exit 1
+  }
+  export PLURX_PKG_DEB_MEDIA_DEPENDENCY='plurx-cinema-jellyfin-runtime (>= 8.1.3-1+plurx2)'
+else
+  export PLURX_PKG_DEB_MEDIA_DEPENDENCY='ffmpeg (>= 7:5.1)'
+fi
 
 packagers="deb rpm"
 [ "$packager_choice" = all ] || packagers=$packager_choice
