@@ -3143,6 +3143,20 @@ impl super::TranscodeManager {
             Self::retain_adopted_terminal(entry, &mut state)?;
             return Ok(());
         }
+        let retirement = match &*state {
+            AttemptState::Adopted(adopted) => match adopted.terminal.as_ref() {
+                Some(AdoptedPhysicalTerminal::Finite(original)) => original.unattached_rendition(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(retirement) = retirement {
+            drop(state);
+            // This asks the existing collector for one retirement pass. Its
+            // result carries no native or application closure evidence.
+            retirement.retire_if_dormant(&self.vod).await;
+            state = entry.state().await;
+        }
         let AttemptState::Adopted(adopted) = &mut *state else {
             return Ok(());
         };
@@ -3728,6 +3742,43 @@ impl super::TranscodeManager {
                 || attempt.worker.as_ref() != Some(&original.worker)
             {
                 return Err("adaptive loser differs from the retained original Adopt".into());
+            }
+            let unattached = match &rich.pending {
+                PreparedWorkerProduct::Finite(pending) => pending
+                    .adopted_terminal()
+                    .filter(|terminal| terminal.attachment_not_entered()),
+                PreparedWorkerProduct::ProcessedFel(_) => None,
+            };
+            if let Some(terminal) = unattached.filter(|_| {
+                status.disposition == RequestDisposition::Adopted
+                    && status.winner_attempt_id == Some(original.key.attempt_id)
+                    && attempt.phase == AttemptPhase::Winner
+                    && attempt.last_operation_id == original.context.operation_id
+                    && entry.no_original_tasks_or_application()
+            }) {
+                // The ordinary Store maintenance can end this blocked route
+                // after its recovery interval. The immutable End is authority
+                // to seal only this reader that never entered.
+                let route = self
+                    .store
+                    .media_session_route_by_incarnation(&original.activation.incarnation_id)
+                    .await
+                    .map_err(|error| format!("reading original unattached Adopt route: {error}"))?
+                    .ok_or("original unattached Adopt route disappeared")?;
+                if route.state == "ended"
+                    && route.incarnation_id == original.activation.incarnation_id
+                    && route.session_id == original.activation.session_id
+                    && route.owner_node_id == original.worker.node_id
+                    && route.owner_epoch == original.key.owner_epoch
+                    && route.principal == original.binding.principal
+                    && route.playback_id == original.binding.playback_id
+                    && route.request_fingerprint == original.binding.request_fingerprint
+                    && route.recipe_json == original.activation.recipe_json
+                    && terminal.finish_without_attachment()
+                {
+                    Self::retain_adopted_terminal(entry, &mut state)?;
+                }
+                return Ok(());
             }
             // An unresolved Adopt otherwise holds the owner until a Fence
             // arrives. If the origin is gone, nothing else will send one, so
@@ -5067,13 +5118,18 @@ impl super::TranscodeManager {
 /// fence case, but this original owner wins, Adopts, attaches and publishes.
 #[cfg(all(test, feature = "cluster-integration-tests"))]
 impl super::TranscodeManager {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Exact fixture dependencies and its one barrier outcome"
+    )]
     pub(crate) async fn adopted_publication_regression<F, Fut>(
         self: &Arc<Self>,
         claim: AttemptClaim,
         selected_recipe_json: String,
         key_capacity: usize,
         settings: crate::vodserve::VodSettings,
-        authority: crate::serving_fence::ServingAuthority,
+        serving: &crate::serving_fence::ServingFence,
+        lose_serving_after_adopt: bool,
         make_pending: F,
     ) where
         F: FnOnce(usize) -> Fut + Send + 'static,
@@ -5294,7 +5350,7 @@ impl super::TranscodeManager {
             resume: resume_rx,
         });
         let reply = self
-            .begin_adaptive_adopt(adoption, preview_json, authority, deadline)
+            .begin_adaptive_adopt(adoption, preview_json, serving.authority(), deadline)
             .expect("same registered original Adopt control");
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), committed_rx)
             .await
@@ -5313,12 +5369,107 @@ impl super::TranscodeManager {
             stale_workers.clone(),
             now,
         );
+        if lose_serving_after_adopt {
+            serving.validation_set_ready(false).await;
+        }
         resume_tx.send(()).expect("resume the same adopted worker");
-        let start = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), reply)
+        let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), reply)
             .await
             .expect("original Adopt completes within its own deadline")
-            .expect("actual original Adopt reply")
-            .expect("the original owner adopts, attaches and publishes");
+            .expect("actual original Adopt reply");
+        if lose_serving_after_adopt {
+            let Err(error) = result else {
+                panic!("fenced generation attached its original reader");
+            };
+            assert!(error.adopt_authority_lost());
+            let session_id = claim.key.session_id.to_string();
+            assert!(self.vod.hls_facts(&session_id).await.is_none());
+            let route = self
+                .store
+                .media_session_route_by_incarnation(&claim.key.route_incarnation_id.to_string())
+                .await
+                .expect("read exact blocked route")
+                .expect("original blocked route");
+            assert_eq!(route.state, "active");
+            assert_eq!(
+                route.publication_ready_at_ms,
+                plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED
+            );
+            assert_eq!(route.owner_epoch, claim.key.owner_epoch);
+            assert!(crate::media_sessions::settlement_protected_ids().contains(&session_id));
+            assert_eq!(
+                self.adaptive_attempt_local_status(claim.key.attempt_id)
+                    .await,
+                "prepared_owner_held"
+            );
+
+            serving.validation_set_ready(true).await;
+            let terminal = crate::vodserve::Terminal::AdminStop;
+            let ended = self
+                .store
+                .end_media_session_if_owner(&plurx_core::domain::MediaSessionEnd {
+                    incarnation_id: route.incarnation_id,
+                    session_id,
+                    expected_owner_node_id: route.owner_node_id,
+                    expected_owner_epoch: route.owner_epoch,
+                    expected_lease_expires_at_ms: route.lease_expires_at_ms,
+                    terminal_reason: terminal.durable_reason().to_owned(),
+                    now_ms: crate::media_sessions::unix_ms(),
+                })
+                .await
+                .expect("authoritative test End")
+                .expect("the original route Ended");
+            assert_eq!(ended.state, "ended");
+            release_tx
+                .send(())
+                .expect("release the original coordinator frame");
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    self.vod.maintain().await;
+                    self.reconcile_adaptive_attempt_tasks().await;
+                    if self
+                        .adaptive_attempt_local_status(claim.key.attempt_id)
+                        .await
+                        == "adopted"
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("existing worker reconciles a durable End without a reader");
+            let held = self
+                .store
+                .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                .await
+                .expect("read original charged request")
+                .expect("retained original request");
+            assert_eq!(
+                held.attempts[0].phase,
+                AttemptPhase::Winner,
+                "durable End and no reader do not substitute for release of the escaped output"
+            );
+
+            drop(escaped);
+            drop(entry);
+            self.shutdown_adaptive_attempt_root(
+                &mut attempt_root,
+                std::time::Instant::now() + std::time::Duration::from_secs(90),
+            )
+            .await
+            .expect("original output, driver and terminal Close all settle");
+            let closed = self
+                .store
+                .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                .await
+                .expect("read physical closure settlement")
+                .expect("original request receipt");
+            assert_eq!(closed.attempts[0].phase, AttemptPhase::Closed);
+            return;
+        }
+
+        let start = result.expect("the original owner adopts, attaches and publishes");
         assert!(
             !crate::media_sessions::settlement_protected_ids()
                 .contains(&claim.key.session_id.to_string()),

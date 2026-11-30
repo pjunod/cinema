@@ -252,7 +252,22 @@ pub(crate) struct PreparedAttemptRendition {
 pub(crate) struct AdoptedFiniteTerminal {
     slot: Option<OrdinarySlot>,
     producer: std::sync::Weak<super::finite_software::FiniteSoftwareProducer>,
+    rendition: Weak<Rendition>,
     reader: Arc<AdoptedReaderTerminal>,
+}
+
+/// The original rendition may still have users or retainable output.
+#[cfg(target_os = "linux")]
+pub(crate) struct UnattachedAdoptedRendition(Weak<Rendition>);
+
+#[cfg(target_os = "linux")]
+impl UnattachedAdoptedRendition {
+    pub(crate) async fn retire_if_dormant(self, vod: &VodServe) {
+        let Some(key) = self.0.upgrade().map(|rendition| rendition.key.clone()) else {
+            return;
+        };
+        vod.shared.retire_stopped_finite(&key, self.0).await;
+    }
 }
 
 /// Local positive observation from the original finite owner only.
@@ -267,6 +282,20 @@ impl AdoptedFiniteTerminal {
 
     pub(crate) fn reader_detached(&self) -> bool {
         self.reader.detached()
+    }
+
+    pub(crate) fn attachment_not_entered(&self) -> bool {
+        self.reader.attachment_not_entered()
+    }
+
+    pub(crate) fn finish_without_attachment(&self) -> bool {
+        self.reader.finish_without_attachment()
+    }
+
+    pub(crate) fn unattached_rendition(&self) -> Option<UnattachedAdoptedRendition> {
+        self.reader
+            .ended_without_attachment()
+            .then(|| UnattachedAdoptedRendition(self.rendition.clone()))
     }
 
     pub(crate) async fn positively_closed(
@@ -567,6 +596,7 @@ impl PreparedAttemptRendition {
             self.adopted_terminal = Some(AdoptedFiniteTerminal {
                 slot,
                 producer: Arc::downgrade(&producer),
+                rendition: Arc::downgrade(self.rendition()),
                 reader: Arc::new(AdoptedReaderTerminal::default()),
             });
         }

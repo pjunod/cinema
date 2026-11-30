@@ -1713,7 +1713,16 @@ async fn refused_adopt_past_original_deadline_fences_same_finite_owner_without_o
 
 #[tokio::test]
 async fn adopted_finite_owner_publishes_its_route_before_reporting_adopted() {
-    Box::pin(finite_attempt_case(FiniteAttemptCase::Adopted)).await;
+    Box::pin(finite_attempt_case(FiniteAttemptCase::Adopted {
+        lose_serving_after_adopt: false,
+    })).await;
+}
+
+#[tokio::test]
+async fn committed_finite_adopt_ends_without_attaching_or_refunding_early() {
+    Box::pin(finite_attempt_case(FiniteAttemptCase::Adopted {
+        lose_serving_after_adopt: true,
+    })).await;
 }
 
 async fn foreign_finite_fence_cleanup(refused_adopt: bool, expire_after_refusal: bool) {
@@ -1729,7 +1738,7 @@ enum FiniteAttemptCase {
         refused_adopt: bool,
         expire_after_refusal: bool,
     },
-    Adopted,
+    Adopted { lose_serving_after_adopt: bool },
 }
 
 async fn finite_attempt_case(case: FiniteAttemptCase) {
@@ -1738,7 +1747,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
             refused_adopt,
             expire_after_refusal,
         } => (refused_adopt, expire_after_refusal),
-        FiniteAttemptCase::Adopted => (false, false),
+        FiniteAttemptCase::Adopted { .. } => (false, false),
     };
     use plurx_core::store::adaptive_resource_attempts::{
         AttemptClaim, AttemptKey, MutationContext, RequestBinding, RequestKey,
@@ -1798,7 +1807,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
         .await
         .expect("real planning snapshot")
         .expect("actual source row");
-    let source_scope = if matches!(case, FiniteAttemptCase::Adopted) {
+    let source_scope = if matches!(case, FiniteAttemptCase::Adopted { .. }) {
         Some(
             store
                 .adaptive_source_scope(
@@ -1922,7 +1931,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
     serving.validation_set_ready(false).await;
     serving.validation_set_ready(true).await;
     assert_eq!(serving.authority().admit(), Some(claim.serving_generation));
-    if matches!(case, FiniteAttemptCase::Adopted) {
+    if let FiniteAttemptCase::Adopted { lose_serving_after_adopt } = case {
         // Adopt attaches through the envelope's own request, so the pending
         // owner is resolved and built from that request the production way.
         let serve = Arc::clone(&fixture.serve);
@@ -1940,7 +1949,8 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
                 selected_recipe_json,
                 key_capacity,
                 fixture.settings.clone(),
-                serving.authority(),
+                &serving,
+                lose_serving_after_adopt,
                 move |application_bytes| async move {
                     let mut recipe_request = VodRecipeRequest {
                         admission_priority: crate::admission::Priority::Live,
