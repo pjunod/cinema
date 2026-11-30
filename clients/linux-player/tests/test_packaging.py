@@ -7,6 +7,7 @@ capabilities of the selected system mpv.
 import configparser
 import glob
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -22,6 +23,27 @@ ROOT = support.PACKAGE_ROOT
 
 
 class Packaging(unittest.TestCase):
+    def test_companion_assets_use_scoped_attachment_ids(self):
+        path = os.path.join(ROOT, "packaging/attach-apt-release.py")
+        spec = importlib.util.spec_from_file_location("attach_apt_release", path)
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        origin = "https://forge.invalid"
+        attachment = "01234567-89ab-cdef-0123-456789abcdef"
+        asset = {
+            "name": "SHA256SUMS",
+            "uuid": attachment,
+            "browser_download_url": "https://different.invalid/draft-download",
+        }
+        self.assertEqual(
+            release.companion_assets([asset], origin),
+            {"SHA256SUMS": f"{origin}/attachments/{attachment}"},
+        )
+        with self.assertRaises(ValueError):
+            release.companion_assets([asset, asset], origin)
+        with self.assertRaises(ValueError):
+            release.companion_assets([{**asset, "uuid": "../wrong"}], origin)
+
     def test_desktop_entry_handles_the_scheme(self):
         entry = configparser.ConfigParser(interpolation=None)
         entry.optionxform = str

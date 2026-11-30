@@ -2895,6 +2895,7 @@ impl EncodedEngine {
     /// Own a bounded copy of the attested dependency/reporter versions for
     /// core's fixed finite command. This carries drift facts, not proof of
     /// native custody or child closure.
+    #[cfg(unix)]
     #[cfg_attr(
         not(target_os = "linux"),
         allow(
