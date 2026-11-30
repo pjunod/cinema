@@ -174,6 +174,7 @@ async fn rendition_install_point_precedes_admission() {
         source_object_version: None,
         cluster_cache_key: None,
         copy_index_init_contract: None,
+        split_video_index_artifact: None,
         encoding: None,
     };
     let key = rendition_key(&recipe, &identity);
@@ -275,6 +276,7 @@ async fn cancelled_real_attach_is_accounted_reusable_and_purgeable() {
         source_object_version: None,
         cluster_cache_key: None,
         copy_index_init_contract: None,
+        split_video_index_artifact: None,
         encoding: None,
     };
     let key = rendition_key(&recipe, &identity);
@@ -1919,6 +1921,7 @@ fn a_v3_recipe_serves_only_the_init_contract_its_index_was_sealed_with() {
         source_object_version: None,
         cluster_cache_key: Some("copy-index-v3:fixture".to_owned()),
         copy_index_init_contract: Some(sealed.clone()),
+        split_video_index_artifact: None,
         encoding: None,
     };
     assert_eq!(sealed_init_refusal(&recipe, Some(&index), &muxer), None);

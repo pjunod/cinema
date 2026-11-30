@@ -271,12 +271,24 @@ OFFICIAL_RUST_CHECK_SHA256 = 'fec3b7b6826a2eed20fe84a9571db3713b47c59fda7e77d00e
 # to the reviewed continuation workflow.
 FIRECRACKER_RUST_GATE_WORKFLOW_SHA256 = '2e26c8d0a20fa08ed306e4d9c37128d8c0ead22372c112e5f1138abaf5a92788'
 
+# These reviewed coverage workflows have the same uninstrumented producers.
+# The second revision changes only the final CI badge publisher.
+COVERAGE_WORKFLOW_SHA256S = (
+    '909be43410fb057993044306d6a2d9663539823c33ff17d72be98dc0fdb554c1',
+    'c49f415e284ee4f0a9e8f5d2956d2772896966d11777fa979a4bde414fcf5714',
+)
+COVERAGE_WORKFLOW_BASE = 'eb67b9d33aed92403168c6c3f9b541d1f8b4ad3f'
+
 
 def continuation_preflight_recipe(raw):
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
     import hashlib
     from validation import source_gate_repair as continuation
+    if hashlib.sha256(raw).hexdigest() in COVERAGE_WORKFLOW_SHA256S:
+        raw = retention.git_bytes(COVERAGE_WORKFLOW_BASE, '.github/workflows/ci.yml')
+        receipts.require(raw is not None and hashlib.sha256(raw).hexdigest() == FIRECRACKER_RUST_GATE_WORKFLOW_SHA256,
+                         'Reviewed uninstrumented coverage baseline is missing')
     receipts.require(hashlib.sha256(raw).hexdigest() in (
         continuation.WORKFLOW_SHA256, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256,
     ), 'Unreviewed ordinary source-gate continuation workflow')
@@ -352,6 +364,8 @@ def require_native_inputs(inputs):
 
 
 def authenticate_native_inputs(api, inputs, binding, repository, prior):
+    receipts.require(inputs.get('measure_coverage') in (None, '', False, 'false'),
+                     'Coverage qualification is not a native workspace-test producer')
     digest = inputs.get('retained_units_sha256')
     attachment = inputs.get('retained_units_attachment_id')
     uuid = inputs.get('retained_units_attachment_uuid')

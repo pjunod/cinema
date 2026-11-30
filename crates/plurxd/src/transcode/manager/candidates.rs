@@ -476,7 +476,6 @@ impl TranscodeManager {
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         query: &crate::media_pool::QualityCatalogRequest,
     ) -> Option<plurx_core::transcode::dv_processing::DvDestination> {
-        use plurx_core::transcode::dv_processing::DvDestination;
         query.validate().ok()?;
         if query.file_id != snapshot.file.id
             || query.source_size != snapshot.file.size
@@ -486,51 +485,41 @@ impl TranscodeManager {
         {
             return None;
         }
-        let preferences = Self::vod_dv_preferences_from_snapshot(snapshot);
-        let destination = match query.copy_contract {
-            Some((_, _, true))
-                if preferences.fel_reencode
-                    && preferences.conversion_permitted
-                    && snapshot.file.dolby_vision.profile == Some(7)
-                    && snapshot.file.dolby_vision.el_present != Some(false) =>
-            {
-                Some(DvDestination::Profile81)
-            }
-            Some((_, _, true)) | Some((_, true, false)) => None,
-            _ if preferences.hdr_processing
-                && query
-                    .caps
-                    .display
-                    .as_ref()
-                    .is_some_and(|display| !display.hdr && !display.dolby_vision)
-                && plurx_core::store::stored_switch(
-                    snapshot
-                        .settings
-                        .get(plurx_core::store::keys::DV_DISPLAY_TARGET)
-                        .map(String::as_str),
-                    false,
-                )
-                && matches!(snapshot.file.dolby_vision.profile, Some(5 | 7 | 8)) =>
-            {
-                Some(DvDestination::Sdr)
-            }
-            _ if preferences.hdr_processing
-                && matches!(snapshot.file.dolby_vision.profile, Some(5 | 7 | 8)) =>
-            {
-                Some(DvDestination::Hdr10)
+        match plurx_core::transcode::dv_processing::processed_destination(
+            &Self::processed_destination_inputs(
+                snapshot,
+                query.caps.display.as_ref(),
+                query.copy_contract,
+            ),
+        ) {
+            plurx_core::transcode::dv_processing::ProcessedDestination::Admitted(destination) => {
+                Some(destination)
             }
             _ => None,
-        }?;
-        plurx_core::transcode::dv_processing::dv_processing_preflight(
-            plurx_core::transcode::dv_processing::DvExistingRoute::Other,
-            true,
-            destination,
-            preferences,
-            &snapshot.file.dolby_vision,
-        )
-        .ok()?
-        .is_none()
-        .then_some(destination)
+        }
+    }
+
+    /// The saved choices, display and ordinary copy that decide a processed
+    /// destination, for the catalogue and for the item window's Picture row.
+    pub(crate) fn processed_destination_inputs<'a>(
+        snapshot: &'a plurx_core::store::PlaybackPlanningSnapshot,
+        display: Option<&plurx_core::playback::caps::DisplayCaps>,
+        copy_contract: Option<(bool, bool, bool)>,
+    ) -> plurx_core::transcode::dv_processing::ProcessedDestinationInputs<'a> {
+        plurx_core::transcode::dv_processing::ProcessedDestinationInputs {
+            preferences: Self::vod_dv_preferences_from_snapshot(snapshot),
+            display_target_enabled: plurx_core::store::stored_switch(
+                snapshot
+                    .settings
+                    .get(plurx_core::store::keys::DV_DISPLAY_TARGET)
+                    .map(String::as_str),
+                false,
+            ),
+            sdr_display: display.is_some_and(|display| !display.hdr && !display.dolby_vision),
+            copy_preserves_dv: matches!(copy_contract, Some((_, true, _))),
+            copy_converts_dv: matches!(copy_contract, Some((_, _, true))),
+            catalog: &snapshot.file.dolby_vision,
+        }
     }
 
     /// One encoded audio projection for qualification and every hint consumer.
@@ -5357,6 +5346,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                     audio_index: None,
                     audio_offset_ms: 0,
                     audio_claim: Some(plurx_core::playback::audio::AudioClaim {
+                        hls_truehd_sample_entry: None,
                         decoders: vec!["aac".into()],
                         sinks: vec![],
                     }),
@@ -5831,6 +5821,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
         wrong_offset.audio_offset_ms = 15_001;
         let mut wrong_claim = queued.clone();
         wrong_claim.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+            hls_truehd_sample_entry: None,
             decoders: vec!["unknown".into()],
             sinks: vec![],
         });

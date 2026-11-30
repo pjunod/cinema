@@ -334,7 +334,12 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
             # They feed media facts only, carry no fault prose, and recovery
             # only ever clears them.
             "effectiveProcessing", "effectiveProcessingGeneration",
-            "encoder", "finished", "isChangingStream", "isPlaying", "isVOD",
+            "encoder",
+            # Not a surface: the pending processed upgrade's stage behind the
+            # one enhancement chip (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md).
+            # No fault prose; a new session or a current report clears it.
+            "enhancementStatus",
+            "finished", "isChangingStream", "isPlaying", "isVOD",
             "knownDurationMs", "lastTTFFMs", "pgsOverlayStatus", "pgsOverlayWindow",
             "playbackControlSummary",
             # Not a surface: the server's FEL / RPU / DYN enhancement answer

@@ -363,6 +363,7 @@ impl EncodedVodProjection {
                 rendition_id: audio_id,
                 init_id: audio_init_id,
                 source_copy: source_copy && !rendition.recipe.aac,
+                prepared_truehd: None,
             },
         };
         if !layout.valid() {

@@ -1997,6 +1997,7 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         transports,
         progressive_hevc_sample_entries,
         hls_hevc_sample_entries,
+        hls_truehd_sample_entry,
         subtitle_overlays,
         dv_transport,
         display,
@@ -2004,7 +2005,10 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         legacy_blanket_dolby_vision: _,
         max_height: _,
     } = caps;
-    let mut bytes = decoder_compaction.as_ref().map_or(0, String::capacity);
+    let mut bytes = decoder_compaction
+        .as_ref()
+        .map_or(0, String::capacity)
+        .checked_add(hls_truehd_sample_entry.as_ref().map_or(0, String::capacity))?;
     if let Some(client) = client {
         let plurx_core::playback::caps::ClientInfo { kind, build, ua } = client;
         bytes = bytes
@@ -5787,6 +5791,7 @@ fn validated_control_relay_response(
         .map_err(|_| PeerTransportError::InvalidResponse)?;
     let mut processing_header = None;
     let mut skip_header = None;
+    let mut status_header = None;
     let body = if status.is_success() {
         let parsed =
             serde_json::from_slice::<crate::playback_control::ControlResponseV1>(&response.body)
@@ -5814,6 +5819,16 @@ fn validated_control_relay_response(
                 )
             })
             .and_then(|report| report.owner_header());
+        status_header = response
+            .enhancement_status_header
+            .as_ref()
+            .and_then(|header| {
+                crate::http::hls::processed_upgrade::EnhancementStatus::from_owner_wire(
+                    header.as_bytes(),
+                    &request.generation,
+                )
+            })
+            .and_then(|status| status.owner_header());
         serde_json::to_vec(&parsed).map_err(|_| PeerTransportError::InvalidResponse)?
     } else {
         let parsed =
@@ -5832,6 +5847,12 @@ fn validated_control_relay_response(
     }
     if let Some(report) = skip_header {
         builder = builder.header("x-plurx-processing-skip", report);
+    }
+    if let Some(status) = status_header {
+        builder = builder.header(
+            crate::http::hls::processed_upgrade::ENHANCEMENT_STATUS_HEADER,
+            status,
+        );
     }
     builder
         .body(Body::from(body))

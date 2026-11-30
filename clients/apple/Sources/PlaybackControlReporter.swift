@@ -721,6 +721,9 @@ struct ControlResponse: Codable, Equatable {
     var delivery: ControlDelivery? = nil
     var effectiveProcessing: EffectiveProcessingReport? = nil
     var processingSkip: ProcessingSkip? = nil
+    /// The pending optional upgrade's stage (docs/API.md section 10); absent
+    /// from an older server and once nothing is pending.
+    var enhancementStatus: EnhancementStatus? = nil
     /// What the session being reported on is actually delivering. The server
     /// has always sent this; until now Swift's decoder dropped it on the
     /// floor, so a client had no way to compare what it has against what a
@@ -731,7 +734,7 @@ struct ControlResponse: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case proto = "protocol"
         case generation, controlEpoch, acceptedSequence, delivery
-        case effectiveSelection, effectiveProcessing, processingSkip, action
+        case effectiveSelection, effectiveProcessing, processingSkip, enhancementStatus, action
     }
 }
 

@@ -1649,6 +1649,7 @@ pub enum JobKind {
     CopyOutputPrepare,
     EncodedOutputPrepare,
     FragmentIndexBuild,
+    SplitTrueHdPrepare,
     /// Canonical publication consumes verified bytes, never original media.
     FragmentIndexPublish,
     ArtifactHydrate,
@@ -1682,6 +1683,7 @@ impl JobKind {
             | Self::CopyOutputPrepare
             | Self::EncodedOutputPrepare
             | Self::FragmentIndexBuild
+            | Self::SplitTrueHdPrepare
             | Self::FragmentIndexPublish
             | Self::ArtifactHydrate
             | Self::SubtitleTranscribe
@@ -1873,6 +1875,16 @@ pub enum JobPayload {
         source_sha256: String,
         cache_key: String,
         pipeline_digest: String,
+    },
+    /// A node-local immutable seed holds the exact indexed video plan.
+    /// The worker revalidates the held source and seed before producing audio.
+    SplitTrueHdPrepare {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        source_object_version: String,
+        demand_key: String,
+        target_node_id: String,
     },
     /// Engine provenance never participates in contract identity or dedupe.
     FragmentIndexPublish {
@@ -2095,6 +2107,7 @@ impl JobPayload {
             Self::CopyOutputPrepare { .. } => JobKind::CopyOutputPrepare,
             Self::TranscodePrepare { .. } => JobKind::TranscodePrepare,
             Self::FragmentIndexBuild { .. } => JobKind::FragmentIndexBuild,
+            Self::SplitTrueHdPrepare { .. } => JobKind::SplitTrueHdPrepare,
             Self::FragmentIndexPublish { .. } => JobKind::FragmentIndexPublish,
             Self::ArtifactHydrate { .. } => JobKind::ArtifactHydrate,
             Self::SubtitleExtract { .. } => JobKind::SubtitleExtract,
@@ -2122,7 +2135,8 @@ impl JobPayload {
             Self::FragmentIndexPublish { origin_node_id, .. } => Some(origin_node_id),
             Self::EncodedOutputPrepare { intent, .. } => Some(&intent.target_node_id),
             Self::CopyOutputPrepare { intent, .. } => Some(&intent.target_node_id),
-            Self::ArtifactHydrate { target_node_id, .. }
+            Self::SplitTrueHdPrepare { target_node_id, .. }
+            | Self::ArtifactHydrate { target_node_id, .. }
             | Self::ArtifactVerify { target_node_id, .. }
             | Self::SubtitleModelOperation { target_node_id, .. }
             | Self::SubtitleTranslationPrepare { target_node_id, .. }
@@ -2242,6 +2256,24 @@ impl JobPayload {
                     && digest(source_sha256)
                     && digest(cache_key)
                     && digest(pipeline_digest)
+            }
+            Self::SplitTrueHdPrepare {
+                file_id,
+                source_size,
+                source_object_version,
+                demand_key,
+                target_node_id,
+                ..
+            } => {
+                *file_id > 0
+                    && *source_size > 0
+                    && !source_object_version.is_empty()
+                    && source_object_version.len() <= 4096
+                    && !source_object_version
+                        .bytes()
+                        .any(|byte| byte.is_ascii_control())
+                    && digest(demand_key)
+                    && identifier(target_node_id)
             }
             Self::FragmentIndexPublish {
                 publication_version,
@@ -3172,10 +3204,36 @@ VALUES (json_extract($1, '$.command_id'), 'refresh_analysis_viewers', $1, '{}')
 RETURNING result_json
 "#;
 
+/// The same source on multiple storage-serving nodes owns a separate
+/// derived soundtrack cache on each node.
+pub fn split_truehd_job_key(demand: &str, node: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "split-truehd:{}",
+        hex::encode(Sha256::digest(format!("{demand}:{node}")))
+    )
+}
+
 /// No generic public enqueue endpoint is implied by this internal boundary.
 /// Domain producers authorize the request before attaching a waiter.
 #[async_trait]
 pub trait BackgroundJobStore: Send + Sync {
+    async fn latest_split_truehd_job(
+        &self,
+        demand_key: &str,
+        node: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
+
+    /// Commit a sealed local soundtrack only under its exact source-owning job claim.
+    async fn publish_split_truehd(
+        &self,
+        token: &JobToken,
+        source_object_version: &str,
+        demand_key: &str,
+        manifest_sha256: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+
     /// Select a missing finish core or reconcile a failed one before the next pass.
     async fn next_translation_finish_core(
         &self,
@@ -3547,6 +3605,26 @@ pub trait BackgroundJobStore: Send + Sync {
         file_id: i64,
         now_ms: i64,
     ) -> Result<Option<super::dv_title_jobs::TitleDemand>, StoreError>;
+    /// Record a viewer's Prepare request on the title's demand row; see
+    /// `dv_title_jobs::request_prepare`. Not a waiter: nothing settles or
+    /// cancels the title when the request lapses.
+    async fn request_dv_title_prepare(
+        &self,
+        request: super::dv_title_jobs::PrepareTitleRequest,
+    ) -> Result<super::dv_title_jobs::PrepareTitleOutcome, StoreError>;
+    /// Unexpired Prepare requests after the (expiry, revision) cursor.
+    async fn dv_title_prepared_files(
+        &self,
+        after: (i64, i64),
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<super::dv_title_jobs::PreparedTitle>, StoreError>;
+    /// The expiry of the unexpired Prepare request on `file_id`, if any.
+    async fn dv_title_prepare_until(
+        &self,
+        file_id: i64,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError>;
     async fn bind_dv_title_demand(
         &self,
         revision: i64,
@@ -4032,6 +4110,17 @@ pub trait BackgroundJobStore: Send + Sync {
 
     async fn job_attempts(&self, job_id: &str) -> Result<Vec<JobAttemptObservation>, StoreError>;
     async fn list_jobs(&self, query: JobQuery) -> Result<JobPage, StoreError>;
+    /// The newest queued, running or cancelling job of `kind` for this exact
+    /// source generation (`file_id`, size, mtime), read through the
+    /// file-scoped index; `None` when none is in flight. A job for an earlier
+    /// generation of the file is not this file's current work.
+    async fn active_file_job(
+        &self,
+        kind: JobKind,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
     async fn job_candidates(&self, query: CandidateQuery) -> Result<CandidatePage, StoreError>;
     async fn renew_jobs(&self, request: RenewJobs) -> Result<Vec<RenewOutcome>, StoreError>;
     /// Node-local continuation artifacts still referenced by live jobs or
@@ -4165,6 +4254,71 @@ pub(super) trait QueueSql: Send + Sync {
     }
 }
 
+// Use the common job and waiter histories. This distinct job kind has no
+// generic success settlement and never creates a fragment-index result.
+const PUBLISH_SPLIT_TRUEHD_SQL: &str = r#"
+UPDATE background_jobs AS job
+SET state = 'succeeded', result_ref = json_extract($1,'$.result_ref'),
+    owner_node_id = NULL, owner_boot_id = NULL, claim_id = NULL, lease_expires_ms = NULL,
+    last_error_code = NULL, revision = revision + 1, updated_at_ms = json_extract($1,'$.now')
+WHERE job.kind = 'split_true_hd_prepare' AND job.payload_version = 1 AND job.state = 'running'
+  AND job.id = json_extract($1,'$.token.job_id')
+  AND job.fence = json_extract($1,'$.token.fence')
+  AND job.revision = json_extract($1,'$.token.revision') AND job.revision < 9223372036854775807
+  AND job.owner_node_id = json_extract($1,'$.token.node_id') AND job.target_node_id = job.owner_node_id
+  AND job.owner_boot_id = json_extract($1,'$.token.boot_id')
+  AND job.claim_id = json_extract($1,'$.token.claim_id')
+  AND job.lease_expires_ms = json_extract($1,'$.token.lease_expires_ms')
+  AND job.lease_expires_ms > json_extract($1,'$.now')
+  AND json_extract(job.payload_json,'$.source_object_version') = json_extract($1,'$.object')
+  AND json_extract(job.payload_json,'$.demand_key') = json_extract($1,'$.demand')
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = json_extract(job.payload_json,'$.file_id')
+      AND f.size = json_extract(job.payload_json,'$.source_size')
+      AND f.mtime = json_extract(job.payload_json,'$.source_mtime'))
+  AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || job.owner_node_id)
+  AND NOT EXISTS (SELECT 1 FROM background_job_required_resources r WHERE r.job_id = job.id
+      AND NOT EXISTS (SELECT 1 FROM background_job_reservations h WHERE h.job_id = job.id
+          AND h.fence = job.fence AND h.resource_key = r.resource_key
+          AND h.expires_at_ms >= job.lease_expires_ms))
+  AND EXISTS (SELECT 1 FROM background_job_waiters w WHERE w.job_id = job.id
+      AND w.state = 'pending' AND (w.deadline_ms IS NULL OR w.deadline_ms > json_extract($1,'$.now')))
+"#;
+
+macro_rules! split_truehd_publication_observation {
+    () => {
+        r#"
+FROM background_jobs job JOIN background_job_attempts attempt
+    ON attempt.job_id = job.id AND attempt.fence = job.fence
+WHERE job.kind = 'split_true_hd_prepare' AND job.state = 'succeeded'
+  AND job.id = json_extract($1,'$.token.job_id') AND job.result_ref = json_extract($1,'$.result_ref')
+  AND json_extract(job.payload_json,'$.source_object_version') = json_extract($1,'$.object')
+  AND json_extract(job.payload_json,'$.demand_key') = json_extract($1,'$.demand')
+  AND attempt.fence = json_extract($1,'$.token.fence') AND attempt.outcome = 'succeeded'
+  AND attempt.claim_id = json_extract($1,'$.token.claim_id')
+  AND attempt.owner_node_id = json_extract($1,'$.token.node_id')
+  AND attempt.owner_boot_id = json_extract($1,'$.token.boot_id')
+"#
+    };
+}
+
+const COMPLETE_SPLIT_TRUEHD_WAITERS_SQL: &str = concat!(
+    r#"
+UPDATE background_job_waiters
+SET state = CASE WHEN deadline_ms <= json_extract($1,'$.now') THEN 'cancelled' ELSE 'succeeded' END,
+    result_ref = CASE WHEN deadline_ms <= json_extract($1,'$.now') THEN NULL ELSE json_extract($1,'$.result_ref') END,
+    updated_at_ms = json_extract($1,'$.now')
+WHERE job_id = json_extract($1,'$.token.job_id') AND state = 'pending'
+  AND (target_node_id IS NULL OR target_node_id = json_extract($1,'$.token.node_id'))
+  AND EXISTS (SELECT 1 "#,
+    split_truehd_publication_observation!(),
+    ")"
+);
+
+const OBSERVE_SPLIT_TRUEHD_PUBLICATION_SQL: &str = concat!(
+    "SELECT json_quote(job.result_ref) AS result_json ",
+    split_truehd_publication_observation!(),
+);
+
 // Claim acknowledgement and renewal reconciliation must not revive a token
 // whose library now requires different storage. Return the row and resource
 // verdict from one authoritative snapshot, not two independently timed reads.
@@ -4214,6 +4368,70 @@ pub(super) async fn enqueue_body<T: QueueSql>(
 
 #[async_trait]
 impl<T: QueueSql> BackgroundJobStore for T {
+    async fn latest_split_truehd_job(
+        &self,
+        demand_key: &str,
+        node: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        if !digest(demand_key) || !identifier(node) {
+            return Err(invalid("invalid split TrueHD result lookup"));
+        }
+        let sql = format!(
+            "SELECT {JOB_JSON} AS result_json FROM background_jobs
+             WHERE kind='split_true_hd_prepare' AND dedupe_key=json_extract($1,'$.key')
+               AND target_node_id=json_extract($1,'$.node')
+             ORDER BY created_at_ms DESC, id DESC LIMIT 1"
+        );
+        let request = encode(&serde_json::json!({
+            "key": split_truehd_job_key(demand_key, node), "node": node,
+        }))?;
+        self.queue_sql(sql, request, false, true)
+            .await?
+            .first()
+            .map(|row| decode(row))
+            .transpose()
+    }
+
+    async fn publish_split_truehd(
+        &self,
+        token: &JobToken,
+        source_object_version: &str,
+        demand_key: &str,
+        manifest_sha256: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        token.validate()?;
+        if !digest(demand_key)
+            || !digest(manifest_sha256)
+            || now_ms < 0
+            || source_object_version.is_empty()
+            || source_object_version.len() > 4096
+        {
+            return Err(invalid("invalid split TrueHD publication"));
+        }
+        let body = encode(&serde_json::json!({
+            "token": token,
+            "object": source_object_version,
+            "demand": demand_key,
+            "result_ref": format!("thd1:{demand_key}:{manifest_sha256}"),
+            "now": now_ms,
+        }))?;
+        self.queue_transaction(vec![
+            (PUBLISH_SPLIT_TRUEHD_SQL.into(), body.clone()),
+            (COMPLETE_SPLIT_TRUEHD_WAITERS_SQL.into(), body.clone()),
+        ])
+        .await?;
+        let rows = self
+            .queue_sql(
+                OBSERVE_SPLIT_TRUEHD_PUBLICATION_SQL.into(),
+                body,
+                false,
+                true,
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
     async fn ai_subtitle_active_work(
         &self,
         user_id: i64,
@@ -4846,6 +5064,27 @@ LIMIT 1
         )
         .await?
         .pop())
+    }
+    async fn request_dv_title_prepare(
+        &self,
+        request: super::dv_title_jobs::PrepareTitleRequest,
+    ) -> Result<super::dv_title_jobs::PrepareTitleOutcome, StoreError> {
+        super::dv_title_jobs::request_prepare(self, request).await
+    }
+    async fn dv_title_prepared_files(
+        &self,
+        after: (i64, i64),
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<super::dv_title_jobs::PreparedTitle>, StoreError> {
+        super::dv_title_jobs::prepared(self, after, now_ms, limit).await
+    }
+    async fn dv_title_prepare_until(
+        &self,
+        file_id: i64,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        super::dv_title_jobs::prepare_until(self, file_id, now_ms).await
     }
     async fn bind_dv_title_demand(
         &self,
@@ -6725,6 +6964,33 @@ LIMIT 1
             jobs,
             next_after_id,
         })
+    }
+
+    async fn active_file_job(
+        &self,
+        kind: JobKind,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        let rows = self
+            .queue_sql(
+                format!(
+                    "SELECT {JOB_JSON} AS result_json FROM background_jobs
+              WHERE kind = json_extract($1, '$.kind')
+                AND json_extract(payload_json, '$.file_id') = json_extract($1, '$.file_id')
+                AND json_extract(payload_json, '$.source_size') = json_extract($1, '$.source_size')
+                AND json_extract(payload_json, '$.source_mtime') = json_extract($1, '$.source_mtime')
+                AND state IN ('queued', 'running', 'cancelling')
+              ORDER BY updated_at_ms DESC LIMIT 1"
+                ),
+                encode(&serde_json::json!({"kind": kind, "file_id": file_id,
+                    "source_size": source_size, "source_mtime": source_mtime}))?,
+                false,
+                false,
+            )
+            .await?;
+        rows.first().map(|row| decode(row)).transpose()
     }
 }
 

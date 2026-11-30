@@ -213,7 +213,9 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         binary, native_dovi = resolve_renderer(args.mpv)
         if not binary:
             raise PlaybackError("mpv is not installed")
-        caps = device_caps(VERSION, native_dovi=native_dovi)
+        # Only the fixed companion launcher has verified split TrueHD carriage
+        # with the scoped Jellyfin runtime. Ordinary mpv keeps legacy caps.
+        split_truehd = os.path.abspath(binary) == "/usr/lib/plurx/cinema-jellyfin/mpv"
         routes = deps.audio_routes()
         routes.start()  # Reads the output once, then follows it.
         runtime = tempfile.mkdtemp(prefix=RUNTIME_PREFIX, dir=_runtime_base(deps))
@@ -223,6 +225,8 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         from .cinema import Preferences
         preferences = Preferences(deps.config_dir or default_config_dir())
         while True:
+            caps = device_caps(VERSION, native_dovi=native_dovi, split_truehd=split_truehd,
+                               route=routes.current if split_truehd else None)
             playback = Playback(http, mpv, redeemed, caps, deps.clock, deps.sleep,
                                 deps.timing, log, preferences,
                                 routes=routes)

@@ -1979,6 +1979,7 @@ async fn prepared_vod_copy_seals_the_layout_and_url_together() {
             rendition_id: "d".repeat(64),
             init_id: "c".repeat(64),
             source_copy: true,
+            prepared_truehd: None,
         }],
     };
     for layout in [split, VodCopyLayout::Muxed] {
