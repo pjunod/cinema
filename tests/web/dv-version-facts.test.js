@@ -57,3 +57,19 @@ test("a stage that is a job links to it, and a plain row has no disclosure",()=>
   const plain=c.pictureRowHtml("7",{now:"HDR10",state:"none"});
   assert.equal(plain,'<div class="pic"><span class="pic-now">HDR10</span></div>');
 });
+
+test("the job view shows the job's stages and only an admin gets Cancel",()=>{
+  const c=ctx();
+  const work={job_id:"j1",title:"Dolby Vision title scan",state:"running",item:{id:"5",title:"Example Film"},
+    stages:[{id:"requested",label:"Requested",state:"done"},{id:"queued",label:"Queued",state:"done"},
+      {id:"running",label:"Running",state:"current",detail:"Attempt 1 of 3"},{id:"recorded",label:"Recorded",state:"todo"}],
+    unlocks:"FEL qualification",fallback:"Playback keeps the ordinary picture",admin:null};
+  const viewer=c.enhancementWorkHtml(work);
+  assert.match(viewer,/<h1>Dolby Vision title scan<\/h1>/);
+  assert.match(viewer,/<li class="stg current">.*Running<span class="d">Attempt 1 of 3<\/span>/);
+  assert.match(viewer,/<dt>If it fails<\/dt><dd>Playback keeps the ordinary picture<\/dd>/);
+  assert.doesNotMatch(viewer,/Cancel job|<dt>Node/);
+  const admin=c.enhancementWorkHtml({...work,admin:{node_id:"nuc2",cancellable:true}});
+  assert.match(admin,/<dt>Node<\/dt><dd>nuc2<\/dd>/);
+  assert.match(admin,/Cancel job/);
+});

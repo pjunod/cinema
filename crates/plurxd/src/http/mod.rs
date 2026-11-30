@@ -476,6 +476,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/rows/{id}/items"
         | "/api/v1/files/{id}/preparation"
         | "/api/v1/files/{id}/enhancements/prepare"
+        | "/api/v1/enhancement-work/{job_id}"
         | "/api/v1/files/{id}/analysis"
         | "/api/v1/files/{id}/dv-conversion"
         | "/api/v1/files/{id}/timeline-annotations/{kind}"
@@ -1848,6 +1849,7 @@ pub fn router(state: AppState) -> Router {
             "/files/{id}/enhancements/prepare",
             post(enhancement_work::prepare),
         )
+        .route("/enhancement-work/{job_id}", get(enhancement_work::work))
         .route("/analysis/summary", get(analysis::summary))
         .route(
             "/analysis/coverage",

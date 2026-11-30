@@ -129,3 +129,106 @@ pub async fn prepare(
         }),
     }
 }
+
+/// What a viewer may read of one enhancement job: the kinds the Picture row
+/// and the player link to, in their own words.
+fn enhancement_job_words(kind: &str) -> Option<(&'static str, &'static str)> {
+    match kind {
+        "dv_title_scan" => Some((
+            "Dolby Vision title scan",
+            "FEL qualification, display-targeted HDR10-E and per-shot dynamic metadata",
+        )),
+        "dv_refit" => Some((
+            "Dolby Vision F+ curve fit",
+            "F+ curves for Profile 7 FEL playback",
+        )),
+        _ => None,
+    }
+}
+
+/// The job's own stages, from what its row records: requested, queued,
+/// running, then recorded or its terminal outcome.
+fn job_stages(job: &plurx_core::store::background_jobs::BackgroundJob) -> Vec<serde_json::Value> {
+    let (queued, running, last) = match job.state {
+        JobState::Queued => ("current", "todo", ("recorded", "Recorded", "todo")),
+        JobState::Running | JobState::Cancelling => {
+            ("done", "current", ("recorded", "Recorded", "todo"))
+        }
+        JobState::Succeeded => ("done", "done", ("recorded", "Recorded", "done")),
+        JobState::Failed => ("done", "done", ("failed", "Failed", "done")),
+        JobState::Cancelled => ("done", "done", ("cancelled", "Cancelled", "done")),
+    };
+    let running_detail = match &job.token {
+        Some(_) if running == "current" => Some(format!(
+            "Attempt {} of {}",
+            job.failed_attempts.saturating_add(1),
+            job.attempt_limit
+        )),
+        _ => None,
+    };
+    vec![
+        json!({"id": "requested", "label": "Requested", "state": "done", "at_ms": job.created_at_ms}),
+        json!({"id": "queued", "label": "Queued", "state": queued}),
+        json!({"id": "running", "label": "Running", "state": running, "detail": running_detail}),
+        json!({"id": last.0, "label": last.1, "state": last.2,
+               "at_ms": (last.2 == "done").then_some(job.updated_at_ms)}),
+    ]
+}
+
+/// `GET /api/v1/enhancement-work/{job_id}`: the job view the Picture row's and
+/// the player's View job open. Enhancement jobs only, on a file the caller can
+/// open; an admin also sees the owning node and last error, and the admin job
+/// routes act on it.
+pub async fn work(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if uuid::Uuid::parse_str(&job_id).is_err() {
+        return Err(ApiError::NotFound("job"));
+    }
+    let job = state
+        .store
+        .background_job(&job_id)
+        .await?
+        .ok_or(ApiError::NotFound("job"))?;
+    let (title, unlocks) = job
+        .payload
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .and_then(enhancement_job_words)
+        .ok_or(ApiError::NotFound("job"))?;
+    let file_id = job
+        .payload
+        .get("file_id")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or(ApiError::NotFound("job"))?;
+    let file = state
+        .store
+        .get_file(file_id)
+        .await?
+        .ok_or(ApiError::NotFound("job"))?;
+    let item = state
+        .catalogue
+        .get_item(file.item_id)
+        .await?
+        .ok_or(ApiError::NotFound("job"))?;
+    let admin = user.is_admin.then(|| {
+        json!({
+            "node_id": job.token.as_ref().map(|token| token.node_id.clone()),
+            "last_error_code": job.last_error_code,
+            "cancellable": matches!(job.state, JobState::Queued | JobState::Running),
+        })
+    });
+    Ok(Json(json!({
+        "job_id": job.id,
+        "title": title,
+        "state": job.state,
+        "item": {"id": item.id.to_string(), "title": item.title},
+        "file_id": file_id.to_string(),
+        "stages": job_stages(&job),
+        "unlocks": unlocks,
+        "fallback": "Playback keeps the ordinary picture",
+        "admin": admin,
+    })))
+}

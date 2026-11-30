@@ -8954,6 +8954,60 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
         .0,
         StatusCode::NOT_FOUND
     );
+
+    // View job: the title scan's own stages, for any viewer who can open the
+    // file; the admin-only facts only for an admin.
+    use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let outcome = state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: job_id.clone(),
+            payload: JobPayload::DvTitleScan {
+                file_id: file,
+                source_size: 8_000,
+                source_mtime: 100,
+                probe_revision: 1,
+                scanner_digest: "a".repeat(64),
+            },
+            dedupe_key: format!("dv-title-generation:{file}:1:test"),
+            priority: 0,
+            not_before_ms: 0,
+            now_ms: 1,
+            request: JobRequest {
+                scope: "dv-title".into(),
+                request_id: "a".repeat(64),
+                request_digest: "a".repeat(64),
+                consumer_kind: "dv_title_scan".into(),
+                consumer_ref: file.to_string(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("title job");
+    assert!(matches!(outcome, EnqueueOutcome::Accepted { .. }), "{outcome:?}");
+    let work = format!("/api/v1/enhancement-work/{job_id}");
+    let (status, view) = call(&app, get(&work, Some(viewer))).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["title"], "Dolby Vision title scan");
+    assert_eq!(view["file_id"], file.to_string());
+    assert_eq!(view["stages"][0]["id"], "requested");
+    assert_eq!(view["stages"][1]["state"], "current", "{view}");
+    assert!(view["admin"].is_null(), "{view}");
+    let (status, admin_view) = call(&app, get(&work, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{admin_view}");
+    assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    for missing in [
+        format!("/api/v1/enhancement-work/{}", uuid::Uuid::new_v4()),
+        "/api/v1/enhancement-work/not-a-job".to_owned(),
+    ] {
+        assert_eq!(
+            call(&app, get(&missing, Some(viewer))).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
 }
 
 #[tokio::test]

@@ -164,6 +164,43 @@ async function preparePicture(fileId,btn){
   }catch(error){ toast(error.message||"Couldn’t prepare enhancements"); }
   finally{ if(btn&&document.body.contains(btn)) btn.disabled=false; }
 }
+// ---- the job view behind View job (`GET /enhancement-work/{id}`) ----
+// The same stage timeline, with the job's own stages, what it unlocks and the
+// fallback. Admin-only facts and Cancel appear only for an admin.
+function enhancementWorkHtml(w){
+  const when=ms=>ms?new Date(ms).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}):"";
+  const stages=`<ol class="stages">${(w.stages||[]).map(s=>`<li class="stg ${esc(s.state)}"><span class="m" aria-hidden="true"></span><span>${esc(s.label)}${
+    s.detail?`<span class="d">${esc(s.detail)}</span>`:""}</span><span class="r">${esc(when(s.at_ms))}</span></li>`).join("")}</ol>`;
+  const admin=w.admin?`<dt>Node</dt><dd>${esc(w.admin.node_id||"Unassigned")}</dd>${
+    w.admin.last_error_code?`<dt>Last error</dt><dd>${esc(w.admin.last_error_code)}</dd>`:""}`:"";
+  const cancel=w.admin&&w.admin.cancellable
+    ?`<button class="ghost sm" onclick='cancelEnhancementWork(${esc(JSON.stringify(w.job_id))},this)'>Cancel job</button>`:"";
+  return `<section class="enh-work"><div class="prep-eyebrow">BACKGROUND JOB</div><h1>${esc(w.title)}</h1>
+    <p class="muted"><a href="#/item/${encodeURIComponent(w.item.id)}">${esc(w.item.title)}</a></p>${stages}
+    <dl class="specs"><dt>Unlocks</dt><dd>${esc(w.unlocks)}</dd><dt>If it fails</dt><dd>${esc(w.fallback)}</dd>${admin}</dl>
+    ${cancel}</section>`;
+}
+async function viewEnhancementWork(jobId,generation=PAGE_RENDER_GENERATION){
+  const route=`#/enhancement-work/${jobId}`;
+  layoutChrome("activity",`<div class="empty" aria-busy="true">Loading the job…</div>`);
+  setPagePhase(route,generation,"shell");
+  const paint=async()=>{
+    if(generation!==PAGE_RENDER_GENERATION||location.hash!==route) return false;
+    let w;
+    try{ w=await api(`/enhancement-work/${encodeURIComponent(jobId)}`); }
+    catch(error){ layoutChrome("activity",`<div class="empty">${esc(error.message||"Job unavailable")}</div>`); return false; }
+    if(generation!==PAGE_RENDER_GENERATION||location.hash!==route) return false;
+    layoutChrome("activity",enhancementWorkHtml(w));
+    setPagePhase(route,generation,"content");
+    return w.state==="queued"||w.state==="running"||w.state==="cancelling";
+  };
+  if(await paint()) setPageTimer(paint,DV_PROGRESS_POLL_MS,generation);
+}
+async function cancelEnhancementWork(jobId,btn){
+  if(btn) btn.disabled=true;
+  try{ await api(`/cluster/jobs/${encodeURIComponent(jobId)}/cancel`,{method:"POST",body:{}}); toast("Job cancelled"); render(); }
+  catch(error){ toast(error.message||"Couldn’t cancel the job"); if(btn) btn.disabled=false; }
+}
 function specBlock(f){
   const auds=f.audio_streams||[], subs=f.subtitle_streams||[];
   const pd=f.playback_defaults||{};

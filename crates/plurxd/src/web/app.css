@@ -1649,6 +1649,9 @@
      to one file, and a multi-version item must not offer one item-wide choice
      that half its files cannot honour. */
   .preplay{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+  /* The job view behind View job: one flat column, hairline stages. */
+  .enh-work{max-width:560px;margin:24px auto;padding:0 16px;display:flex;flex-direction:column;gap:14px}
+  .enh-work h1{margin:0;font-size:22px}
   .preplay .pprow{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}
   .preplay .ppfield{display:flex;flex-direction:column;gap:4px;min-width:0}
   .preplay label{color:var(--muted);font-size:12px}
