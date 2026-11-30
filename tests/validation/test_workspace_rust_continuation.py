@@ -209,3 +209,18 @@ test deliberately_skipped ... ignored
         with patch.object(proof.retention, 'digest', return_value='f' * 64):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(current, proof.HISTORICAL_JOBS)
+
+    def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
+        raw = mirror_guard.read_file('.github/workflows/ci.yml', binary=True)
+        projected = proof.selected_preflight_projection(raw)
+        fixture = proof.job_body(raw, 'cluster_daemon', 'web_layout')
+        self.assertIn(b'TMPDIR="$scratch" make cluster-daemon-check', fixture)
+        self.assertEqual(proof.job_body(projected, 'cluster_daemon', 'web_layout'), fixture)
+
+        for old, new in (
+            (b'TMPDIR="$scratch" make cluster-daemon-check', b'make cluster-daemon-check'),
+            (b"matrix.partition == 'store'", b"matrix.partition == 'daemon'"),
+        ):
+            self.assertEqual(raw.count(old), 1)
+            with self.subTest(old=old), self.assertRaises(receipts.ReceiptError):
+                proof.selected_preflight_projection(raw.replace(old, new, 1))

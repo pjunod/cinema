@@ -271,14 +271,24 @@ OFFICIAL_RUST_CHECK_SHA256 = 'fec3b7b6826a2eed20fe84a9571db3713b47c59fda7e77d00e
 # to the reviewed continuation workflow.
 FIRECRACKER_RUST_GATE_WORKFLOW_SHA256 = '2e26c8d0a20fa08ed306e4d9c37128d8c0ead22372c112e5f1138abaf5a92788'
 
+# Reviewed recovery recipe after the standard mirror guard projection. The
+# preflight producer, workspace commands and container bounds are unchanged.
+# The workspace check requires
+# the compile runner label for the daemon and unpartitioned paths. The real
+# daemon fixture's separate job checks its private scratch filesystem.
+DAEMON_RECOVERY_WORKFLOW_SHA256 = '096127dbddb832908ef1e86116c22b4f5a627c47384fa4ec7f70b7a03de5cc84'
+DAEMON_RECOVERY_OFFICIAL_RUST_CHECK_SHA256 = '12b6286a455dad847a9e26e49a5dd67a2aafe6a4a72315a59a788abc03e2dae0'
+
 
 def continuation_preflight_recipe(raw):
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
     import hashlib
     from validation import source_gate_repair as continuation
-    receipts.require(hashlib.sha256(raw).hexdigest() in (
+    workflow_digest = hashlib.sha256(raw).hexdigest()
+    receipts.require(workflow_digest in (
         continuation.WORKFLOW_SHA256, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256,
+        DAEMON_RECOVERY_WORKFLOW_SHA256,
     ), 'Unreviewed ordinary source-gate continuation workflow')
     original = retention.git_bytes(continuation.PREDECESSOR['head'], '.github/workflows/ci.yml')
     preflight = job_body(raw, 'preflight', 'rust_compile')
@@ -289,7 +299,10 @@ def continuation_preflight_recipe(raw):
     check = job_body(raw, 'check', 'cluster_store_legacy')
     expected_check = job_body(original, 'check', 'cluster_store_legacy').replace(RETIRED_ROOT_RECOVERY_STEP, b'')
     if b'Run an official Rust partition' in check:
-        receipts.require(hashlib.sha256(check).hexdigest() == OFFICIAL_RUST_CHECK_SHA256,
+        expected_digest = (DAEMON_RECOVERY_OFFICIAL_RUST_CHECK_SHA256
+                           if workflow_digest == DAEMON_RECOVERY_WORKFLOW_SHA256
+                           else OFFICIAL_RUST_CHECK_SHA256)
+        receipts.require(hashlib.sha256(check).hexdigest() == expected_digest,
                          'Unreviewed official Rust partition job')
     else:
         receipts.require(hdr_guard in check and check.replace(hdr_guard, hdr_original) == expected_check,
