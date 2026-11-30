@@ -87,6 +87,7 @@ pub(crate) mod shared_receiver_ingress;
 pub(crate) mod shared_receiver_playback;
 pub(crate) mod shared_source_assets;
 pub(crate) mod shared_source_playback;
+pub(crate) mod shared_start_qualifier;
 // Candidate projection helpers remain unregistered until Source/B lifecycle
 // authority and actual delivery binding are qualified.
 pub(crate) mod sharing;
@@ -477,6 +478,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/dv-conversions"
         | "/api/v1/analysis/summary"
         | "/api/v1/analysis/coverage"
+        | "/api/v1/analysis/shared-start"
+        | "/api/v1/analysis/shared-start/stop"
         | "/api/v1/analysis/jobs"
         | "/api/v1/analysis/jobs/{id}"
         | "/api/v1/analysis/jobs/{id}/retry"
@@ -1835,6 +1838,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/analysis/coverage",
             get(index_coverage::status).post(index_coverage::start),
+        )
+        .route(
+            "/analysis/shared-start",
+            get(shared_start_qualifier::status).post(shared_start_qualifier::start),
+        )
+        .route(
+            "/analysis/shared-start/stop",
+            post(shared_start_qualifier::stop),
         )
         .route("/analysis/jobs", get(analysis::jobs))
         .route("/analysis/jobs/{id}", get(analysis::job))

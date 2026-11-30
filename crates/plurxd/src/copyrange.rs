@@ -33,6 +33,10 @@ pub(crate) use fill::{fill_copy_gap, CopyGapFill, CopyGapFillError};
 #[cfg(unix)]
 mod meter;
 #[cfg(unix)]
+mod start_window;
+#[cfg(unix)]
+pub(crate) use start_window::{rehearse_start_window, StartWindow, StartWindowRehearsal};
+#[cfg(unix)]
 mod production;
 #[cfg(unix)]
 pub(crate) use observed::admission_charge;

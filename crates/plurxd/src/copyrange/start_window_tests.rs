@@ -1,0 +1,303 @@
+//! The first window on the real copy engine, for the titles the
+//! shared-start qualifier must tell apart. Each test generates its own
+//! source with ffmpeg and runs the head census and the primary generation
+//! as a rehearsal: the same children, mux, normalizer and HEVC trace a
+//! shared start runs, over the loopback Input bridge with the test byte
+//! budget. No store, session or range exists here.
+use super::*;
+use crate::copyrange::run_source_census;
+use plurx_core::domain::AudioStream;
+use plurx_core::transcode::CopyVideoOptions;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn media_file(path: PathBuf, codec: &str, profile: &str, duration_ms: i64) -> MediaFile {
+    let metadata = std::fs::metadata(&path).expect("fixture metadata");
+    MediaFile {
+        downloaded_subtitles: Vec::new(),
+        id: 1,
+        item_id: 1,
+        path,
+        size: metadata.len() as i64,
+        mtime: metadata
+            .modified()
+            .expect("fixture mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("unix mtime")
+            .as_secs() as i64,
+        duration_ms: Some(duration_ms),
+        container: Some("mkv".into()),
+        video_codec: Some(codec.into()),
+        video_codec_tag: None,
+        field_order: None,
+        video_profile: Some(profile.into()),
+        width: Some(640),
+        height: Some(360),
+        bit_depth: Some(8),
+        hdr: None,
+        hdr_format: None,
+        max_cll: None,
+        max_fall: None,
+        mastering_max_luminance: None,
+        luminance_source: None,
+        bitrate: Some(1_000_000),
+        audio_streams: vec![AudioStream {
+            index: 0,
+            codec: "aac".into(),
+            channels: Some(2),
+            sample_rate: Some(48_000),
+            ..Default::default()
+        }],
+        subtitle_streams: Vec::new(),
+        scanned_at: 1,
+        audio_offset_ms: 0,
+        probed: true,
+        dolby_vision: Default::default(),
+    }
+}
+
+fn encode(path: &Path, seconds: u32, video: &[&str]) {
+    let mut command = std::process::Command::new(plurx_core::testfixtures::ffmpeg());
+    command
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc2=size=640x360:rate=24:duration={seconds}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!(
+            "sine=frequency=440:sample_rate=48000:duration={seconds}"
+        ))
+        .args(["-map", "0:v:0", "-map", "1:a:0"])
+        .args(video)
+        .args([
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-threads:a",
+            "1",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-shortest",
+            "-f",
+            "matroska",
+        ])
+        .arg(path);
+    plurx_core::testfixtures::run(&mut command);
+}
+
+/// One rehearsed start of `file` from position 0: the head census, the
+/// normalization contract and the primary generation up to `forward_ms`.
+async fn rehearse(
+    file: &MediaFile,
+    video: CopyVideoOptions,
+    forward_ms: u64,
+) -> Result<StartWindow, String> {
+    let bytes = std::fs::read(&file.path).expect("bounded fixture bytes");
+    let cache = crate::test_tempdir().expect("runtime cache");
+    let stop = CancellationToken::new();
+    let recipe = CopyRecipe {
+        video,
+        audio_index: None,
+        transcode_audio: false,
+        audio_delivery: None,
+    };
+    let object_version = crate::fragment_index_cluster::inspect_source(file)
+        .await
+        .expect("fixture object version");
+    // The held fixture files stay open until every child has joined.
+    let (head_input, _head_file) = SourceInput::qualification_fixture(&bytes).await;
+    let census = run_source_census(
+        head_input,
+        object_version,
+        file,
+        video,
+        CopyGenerationOwner::Rehearsal,
+        Arc::new(ProducerSlot::new()),
+        cache.path(),
+        None,
+        &stop,
+    )
+    .await
+    .map_err(|error| format!("head census: {error}"))?;
+    let contract = Arc::new(
+        CopyNormalizationContract::from_head(
+            file,
+            video,
+            &census.raw_canonical_init,
+            &census.raw_canonical_fragment,
+        )
+        .map_err(|error| format!("contract: {error}"))?,
+    );
+    let memory = Arc::new(
+        crate::admission::CopyMemoryPool::new(1 << 30)
+            .acquire(
+                crate::copyrange::admission_charge(
+                    file.size,
+                    file.duration_ms,
+                    recipe.tracks(file).audio_bits_per_second,
+                ),
+                crate::admission::CopyPriority::Background,
+                tokio::time::Instant::now() + Duration::from_secs(60),
+            )
+            .await
+            .map_err(|_| "copy memory".to_owned())?,
+    );
+    let (input, _primary_file) = SourceInput::qualification_fixture(&bytes).await;
+    rehearse_start_window(
+        StartWindowRehearsal {
+            file,
+            recipe: &recipe,
+            contract,
+            census: &census,
+            memory,
+            start_seconds: 0.0,
+            forward_ms,
+            runtime_cache: cache.path(),
+            stop: &stop,
+            deadline: Instant::now() + Duration::from_secs(180),
+        },
+        input,
+    )
+    .await
+}
+
+/// Countdown (shared-library file 1421, 2026-11-28): an SDR H.264 title is the one that
+/// played. Its rehearsed start reaches the hls.js forward window, and the
+/// window is real media measured from the request.
+#[tokio::test]
+async fn an_sdr_title_reaches_its_first_window() {
+    plurx_core::testfixtures::require_ffmpeg();
+    let fixture = crate::test_tempdir().expect("fixture directory");
+    let path = fixture.path().join("sdr.mkv");
+    encode(
+        &path,
+        30,
+        &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-profile:v",
+            "high",
+            "-g",
+            "48",
+            "-keyint_min",
+            "48",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+        ],
+    );
+    let file = media_file(path, "h264", "High", 30_000);
+    let window = rehearse(&file, CopyVideoOptions::new(false, false), 16_000)
+        .await
+        .expect("an SDR start reaches its window");
+    assert!(window.segments > 0);
+    assert!(
+        window.media_origin_ms as f64 + window.produced_ms as f64 >= 16_000.0,
+        "the window leads the request by the forward window: {window:?}"
+    );
+    assert!(!window.complete, "a 30 s title is not finished at 16 s");
+}
+
+/// The same title asked for more than it holds: a short title's start is
+/// eligible once its copy is complete, as a viewer's start answers it.
+#[tokio::test]
+async fn a_title_shorter_than_the_window_starts_once_complete() {
+    plurx_core::testfixtures::require_ffmpeg();
+    let fixture = crate::test_tempdir().expect("fixture directory");
+    let path = fixture.path().join("short.mkv");
+    encode(
+        &path,
+        8,
+        &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-profile:v",
+            "high",
+            "-g",
+            "48",
+            "-keyint_min",
+            "48",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+        ],
+    );
+    let file = media_file(path, "h264", "High", 8_000);
+    let window = rehearse(&file, CopyVideoOptions::new(false, false), 48_000)
+        .await
+        .expect("a short title starts");
+    assert!(window.complete);
+    assert!(window.produced_ms < 48_000);
+}
+
+/// A Family Affair (shared-library file 7018, 2026-11-28, HDR10 copy for Chrome): its
+/// census recorded `Varying` (6 of 7 keyframes differ) and the copy's own
+/// HEVC trace then refused the start as `hevc_configuration_unsupported`.
+/// The fixture is two HEVC encodes with different parameter sets joined
+/// into one title, copied with the retained-parameter-set recipe a
+/// `Varying` census selects.
+#[tokio::test]
+async fn a_title_whose_parameter_sets_change_is_refused_hevc_configuration_unsupported() {
+    plurx_core::testfixtures::require_ffmpeg();
+    let fixture = crate::test_tempdir().expect("fixture directory");
+    let common = "keyint=48:min-keyint=48:open-gop=0:scenecut=0:repeat-headers=1:log-level=none:pools=1:frame-threads=1";
+    for (name, params) in [
+        ("a.mkv", format!("{common}:bframes=0:ref=1")),
+        ("b.mkv", format!("{common}:bframes=3:ref=4")),
+    ] {
+        encode(
+            &fixture.path().join(name),
+            12,
+            &[
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-x265-params",
+                &params,
+            ],
+        );
+    }
+    let list = fixture.path().join("parts.txt");
+    std::fs::write(&list, "file 'a.mkv'\nfile 'b.mkv'\n").expect("concat list");
+    let path = fixture.path().join("varying.mkv");
+    let mut join = std::process::Command::new(plurx_core::testfixtures::ffmpeg());
+    join.args([
+        "-nostdin", "-v", "error", "-f", "concat", "-safe", "0", "-i",
+    ])
+    .arg(&list)
+    .args(["-c", "copy", "-f", "matroska"])
+    .arg(&path);
+    plurx_core::testfixtures::run(&mut join);
+    let file = media_file(path, "hevc", "Main", 24_000);
+    let census = plurx_core::transcode::hevc_census::Census {
+        revision: plurx_core::transcode::hevc_census::REVISION,
+        verdict: plurx_core::transcode::hevc_census::Verdict::Varying,
+        size: file.size,
+        mtime: file.mtime,
+        samples: 7,
+        differing: 6,
+    };
+    let probe = format!(
+        r#"{{"{}":{}}}"#,
+        plurx_core::transcode::hevc_census::PROBE_KEY,
+        census.to_json()
+    );
+    let video = CopyVideoOptions::from_probe(&file, Some(&probe), false, false);
+    assert!(
+        video.retains_hevc_parameter_sets(),
+        "a Varying census keeps the in-band parameter sets"
+    );
+    // The change is 12 s in; the hls.js window needs 16 s.
+    let refused = rehearse(&file, video, 16_000)
+        .await
+        .expect_err("a configuration change refuses the start");
+    assert_eq!(refused, "hevc_configuration_unsupported");
+}

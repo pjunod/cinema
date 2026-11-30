@@ -13,6 +13,7 @@ list.
 
 | File | Answers | |
 |---|---|---|
+| [Shared-start qualification](SHARED-START-QUALIFICATION.md) | How to rehearse real shared titles and read the candidate and baseline results. | open |
 | [STATUS-HISTORY.md](STATUS-HISTORY.md) | Status history: the `STATUS.md` sections for this folder's efforts, moved verbatim on 2026-09-24 and dated by when each was first recorded; `STATUS.md` keeps a one-line row per section pointing here. | done |
 | [REPLACEMENT-GATE-SUPERSESSION-RCA.md](REPLACEMENT-GATE-SUPERSESSION-RCA.md) | Why an abandoned replacement held its player key forever, the lab6 evidence, and the supersedable gate that fixes it. | built |
 | [CALLBACK-ROOT-CAUSE-AND-FIX.md](CALLBACK-ROOT-CAUSE-AND-FIX.md) | Why Safari cold resume lost frame callbacks, the lifecycle fix, controlled evidence, and questions for Fable review. | open |

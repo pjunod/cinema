@@ -504,12 +504,13 @@ pub(crate) async fn ensure_source_census(
             return Ok(());
         }
         let started = Instant::now();
-        match measure_held(
+        match measure_held::<crate::background_jobs::SourceReadBudget>(
             file,
             // A viewer on the receiver waits on the copy this decides.
             plurx_core::process::ChildWork::realtime("HEVC Source census"),
             Some(CENSUS_BUDGET),
             read,
+            None,
         )
         .await
         {
@@ -540,11 +541,12 @@ pub(crate) async fn ensure_source_census(
 /// the child. The local lane uses the same held-descriptor policy as its
 /// fragment pass.
 async fn measure_for_index(file: &MediaFile) -> Result<Option<Run>, String> {
-    measure_held(
+    measure_held::<crate::background_jobs::SourceReadBudget>(
         file,
         plurx_core::process::ChildWork::background("HEVC index census"),
         None,
         CensusRead::Background,
+        None,
     )
     .await
 }
@@ -564,36 +566,101 @@ pub(crate) enum CensusRead<'a> {
 /// The foreground input's attempt name, as its registration records it.
 pub(crate) const SOURCE_CENSUS_ATTEMPT: &str = "source-hevc-census";
 
+/// What a caller is shown of each sample the census read: where in the film
+/// it was taken and the keyframe copy itself.
+pub(crate) type SampleObserver<'a> = &'a mut (dyn FnMut(f64, &[u8]) + Send);
+
+struct RehearsalRead<'a, B> {
+    budget: Arc<B>,
+    observer: SampleObserver<'a>,
+}
+
+/// Rehearse a Source census with the viewer's total time limit. The child
+/// remains background work, and the caller owns the broker's read budget.
+#[cfg(unix)]
+pub(crate) async fn measure_for_rehearsal<
+    B: crate::source_input::SourceInputByteBudget + 'static,
+>(
+    file: &MediaFile,
+    budget: Arc<B>,
+    cancel: tokio_util::sync::CancellationToken,
+    observer: SampleObserver<'_>,
+    collect_diagnostics: bool,
+) -> Result<Option<Census>, String> {
+    if !collect_diagnostics && transient_at_start(file) {
+        return Ok(None);
+    }
+    let lock = {
+        let mut in_flight = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Arc::clone(in_flight.entry(file.id).or_default())
+    };
+    // Never queue rehearsal work ahead of the viewer that owns this census.
+    let answer = match lock.try_lock() {
+        Ok(_measuring) => plurx_core::process::bounded::cancellable(
+            cancel,
+            measure_held(
+                file,
+                plurx_core::process::ChildWork::background("HEVC Source rehearsal census"),
+                Some(CENSUS_BUDGET),
+                CensusRead::Background,
+                Some(RehearsalRead { budget, observer }),
+            ),
+        )
+        .await
+        .map(|run| run.filter(Run::durable).map(|run| run.census)),
+        Err(_) => Err("source_census_busy".into()),
+    };
+    forget_census_lock(file.id, &lock);
+    answer
+}
+
 /// [`measure_for_index`]'s held-source read, with the children classed for
 /// whoever waits on the answer and, for a start, its run budget.
-async fn measure_held(
+async fn measure_held<B: crate::source_input::SourceInputByteBudget + 'static>(
     file: &MediaFile,
     work: plurx_core::process::ChildWork,
     run_budget: Option<Duration>,
     read: CensusRead<'_>,
+    mut rehearsal: Option<RehearsalRead<'_, B>>,
 ) -> Result<Option<Run>, String> {
     use plurx_core::process::bounded;
+    if rehearsal.is_some() {
+        bounded::check_cancellation().map_err(|error| error.to_string())?;
+    }
     let (source, input) = match read {
         CensusRead::Background => {
             let object = crate::fragment_index_cluster::inspect_source(file).await?;
             let source =
                 crate::fragment_index_cluster::open_source_fence(file, Some(&object)).await?;
-            let input = match crate::background_jobs::source_budget() {
-                Some(budget) => {
-                    let held = crate::fragment_index_cluster::SourceFence::clone_held(
-                        &source.handle,
-                        source.object_version(),
-                    )?;
-                    Some(
-                        crate::source_input::SourceInput::open_background_held(
-                            held,
-                            crate::http::stream::file_content_type(&file.path),
-                            budget,
-                        )
-                        .await?,
+            let mime = crate::http::stream::file_content_type(&file.path);
+            // A rehearsal reads under its caller's budget; other background
+            // work under the node's.
+            let input = if let Some(rehearsal) = &rehearsal {
+                let held = crate::fragment_index_cluster::SourceFence::clone_held(
+                    &source.handle,
+                    source.object_version(),
+                )?;
+                Some(
+                    crate::source_input::SourceInput::open_background_held(
+                        held,
+                        mime,
+                        Arc::clone(&rehearsal.budget),
                     )
-                }
-                None => None,
+                    .await?,
+                )
+            } else if let Some(budget) = crate::background_jobs::source_budget() {
+                let held = crate::fragment_index_cluster::SourceFence::clone_held(
+                    &source.handle,
+                    source.object_version(),
+                )?;
+                Some(
+                    crate::source_input::SourceInput::open_background_held(held, mime, budget)
+                        .await?,
+                )
+            } else {
+                None
             };
             (source, input)
         }
@@ -611,7 +678,10 @@ async fn measure_held(
         }
     };
     let result = async {
-        if let Some(input) = &input {
+        // Ordinary background index work keeps its read quota. The Source
+        // rehearsal uses the Source census's time and per-sample output
+        // bounds, with a broker for cooperative cancellation.
+        if let Some(input) = input.as_ref().filter(|_| rehearsal.is_none()) {
             input.seal_read_ceiling(128 * 1024 * 1024)?;
         }
         let deadline = run_budget.map(|budget| Instant::now() + budget);
@@ -633,6 +703,9 @@ async fn measure_held(
                 budget,
                 cancel.as_ref(),
                 work,
+                rehearsal
+                    .as_mut()
+                    .map(|rehearsal| &mut *rehearsal.observer as SampleObserver<'_>),
             )
             .await
             {
@@ -709,6 +782,7 @@ async fn sample_for_index(
     budget: Duration,
     cancel: Option<&tokio_util::sync::CancellationToken>,
     work: plurx_core::process::ChildWork,
+    observer: Option<SampleObserver<'_>>,
 ) -> Result<InBandParameterSets, SampleFailure> {
     if input_url.is_none() {
         file.rewind()
@@ -763,6 +837,9 @@ async fn sample_for_index(
         )));
     }
     let output = output.output.map_err(SampleFailure::Revision)?;
+    if let Some(observer) = observer {
+        observer(at_seconds, &output.stdout);
+    }
     hevc_census::observe(&output.stdout).map_err(SampleFailure::Revision)
 }
 

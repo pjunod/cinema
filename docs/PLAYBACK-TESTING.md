@@ -780,6 +780,12 @@ Run the iPad cases in full screen and Split View, and the iPhone cases in
 portrait and landscape. A green simulator result is source evidence; this
 table is the platform evidence the release claim depends on.
 
+## Shared-start qualification
+
+Use the [shared-start qualifier](playback-control/SHARED-START-QUALIFICATION.md)
+for a real shared-library corpus. It records the first refused Source stage
+and the results required to qualify a candidate.
+
 ## Add a regression without turning the suite into a junk drawer
 
 1. Reproduce the failure on a corpus fixture. If no fixture has the relevant

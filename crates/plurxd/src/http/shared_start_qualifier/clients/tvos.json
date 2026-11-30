@@ -1,0 +1,20 @@
+{"v":2,
+ "client":{"kind":"tvos","build":"shared-start-qualifier","ua":"Apple TV"},
+ "video":[
+  {"codec":"h264","present":["sdr","pq","hlg"]},
+  {"codec":"hevc","profiles":["main","main10"],"present":["sdr","pq","hlg"],"dv_profiles":[5,8]}],
+ "audio":["aac","ac3","eac3","alac","mp3"],
+ "audio_sinks":[
+  {"codec":"aac","max_channels":8,"passthrough":false,"sample_rates_hz":[44100,48000,88200,96000]},
+  {"codec":"ac3","max_channels":6,"passthrough":true,"sample_rates_hz":[32000,44100,48000]},
+  {"codec":"eac3","max_channels":8,"passthrough":true,"sample_rates_hz":[32000,44100,48000]},
+  {"codec":"alac","max_channels":8,"passthrough":false,"sample_rates_hz":[44100,48000,88200,96000]},
+  {"codec":"mp3","max_channels":2,"passthrough":false,"sample_rates_hz":[32000,44100,48000]}],
+ "containers":["mp4","mov","m4v","m4a","m4b","mp3","aac","flac","wav"],
+ "transports":["progressive","hls","hls-bounded-range-v1"],
+ "progressive_hevc_sample_entries":["hvc1"],
+ "hls_hevc_sample_entries":["hvc1"],
+ "subtitle_overlays":["pgs-v1"],
+ "dv_transport":"hls",
+ "display":{"hdr":true,"dolby_vision":true},
+ "learned_limits":[]}

@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-29, plurx has 450 routes declared by the ordinary listener's
+As of 2026-11-29, plurx has 452 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 450 routes across the registered routers.
+plurx has 452 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -3234,6 +3234,9 @@ The preparation status read requires an authenticated viewer; every other route 
 | GET | `/api/v1/analysis/summary` | Counters plus a queue-health verdict |
 | GET | `/api/v1/analysis/coverage` | This node's index coverage measurement: the one running (progress) and the last result |
 | POST | `/api/v1/analysis/coverage` | Starts a measurement in the background unless one is running. 202 either way; `started` says which |
+| GET | `/api/v1/analysis/shared-start` | This node's shared-start qualification: `state` (`idle` · `running` · `finished` · `yielded` · `stopped` · `rig_limited` · `failed`), progress, `next_file_id` where an unfinished run stopped, and the result `lines`. To follow one run, pass its `run_id` and the previous response's `next` as `after`. A replaced run returns 409. [the shared-start qualifier guide](playback-control/SHARED-START-QUALIFICATION.md) defines the lines |
+| POST | `/api/v1/analysis/shared-start` | Starts a qualification on this node: `{"library_id", "scope": "all"\|"hdr", "file_ids": [], "clients": [], "positions": [], "from_file_id"}`; a `library_id` or `file_ids` must select at least one file. Positions are nonnegative seconds and default to zero. 202 with its `run_id` and status. A concurrent start returns 409. It creates no session and writes nothing to the store |
+| POST | `/api/v1/analysis/shared-start/stop` | Stops the running qualification. Supply its `run_id` to fence the request against a newer run. Children are joined before it reports `stopped` |
 | GET | `/api/v1/analysis/jobs` | Keyset history page with server-side filter and search |
 | GET | `/api/v1/analysis/jobs/{id}` | One job's exact durable state and attempt history |
 | DELETE | `/api/v1/analysis/jobs/{id}` | Cooperative cancellation |

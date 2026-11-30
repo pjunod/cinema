@@ -1,6 +1,7 @@
 //! One owned FFmpeg input, AV stdout, canonical MP4 and source packet clock.
 //! Every pipe task is bounded and joined before the registered writer ack.
-//! The generation's owner is typed: Source playback or an Analysis phase.
+//! The generation's owner is typed: Source playback, an Analysis phase, or a
+//! start rehearsal that serves and records nothing.
 use crate::{
     prodrun::{ProducerRegistration, ProducerSlot, ProducerWriters},
     source_generation::{SourceGenerationDispatch, SourceRenditionOwners},
@@ -25,6 +26,11 @@ pub(crate) enum CopyGenerationOwner<'a> {
     /// Input reads under that phase's byte budget. It holds no admission
     /// permit and no Source grant, and nothing it produces may be served.
     Analysis { phase: &'a AnalysisPhysicalPhase },
+    /// The shared-start qualifier's dry run of a start. It holds no Source
+    /// grant, no custody and no admission permit of its own: its caller holds
+    /// the node's background turn for the whole title, and its Input reads
+    /// under that turn's in-memory budget. Nothing it produces is kept.
+    Rehearsal,
 }
 impl CopyGenerationOwner<'_> {
     /// Refusals that need no child. The Input is the caller's to close.
@@ -47,6 +53,14 @@ impl CopyGenerationOwner<'_> {
                     )
                 {
                     return Err("copy_analysis_owner_invalid".into());
+                }
+                Ok(())
+            }
+            // A foreground Input carries a viewer's custody; a rehearsal
+            // never reads as one.
+            Self::Rehearsal => {
+                if input.foreground_observer().is_some() {
+                    return Err("copy_rehearsal_owner_invalid".into());
                 }
                 Ok(())
             }
@@ -245,6 +259,10 @@ pub(crate) async fn spawn_source_generation(
         CopyGenerationOwner::Analysis { .. } => (
             None,
             crate::process_control::ChildWork::background("Analysis observed copy"),
+        ),
+        CopyGenerationOwner::Rehearsal => (
+            None,
+            crate::process_control::ChildWork::background("Start rehearsal copy"),
         ),
     };
     let spawned = crate::producer_spawn::spawn(
