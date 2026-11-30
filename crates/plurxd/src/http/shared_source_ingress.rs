@@ -202,11 +202,19 @@ fn authority(
         cleanup_only: false,
     }
 }
+/// `stage_affirmed`: the receiver reads a refusal's `stage` (AC-7), so a
+/// refusal before assignment names the Start task's stage.
 pub(super) async fn assigned(
     state: &crate::state::AppState,
     entry: &Arc<SourceStartEntry>,
     deadline: Instant,
+    stage_affirmed: bool,
 ) -> Result<SourceDispatchAssignment, ApiError> {
+    let refused = |failure: SourceStartFailure| {
+        let stage =
+            stage_affirmed.then(|| entry.task.stage.lock().expect("Source start stage").name());
+        failure.response_at(stage)
+    };
     loop {
         let changed = entry.changed.notified();
         tokio::pin!(changed);
@@ -222,7 +230,7 @@ pub(super) async fn assigned(
             .and_then(|result| result.as_ref().err())
             .copied()
         {
-            return Err(failure.response());
+            return Err(refused(failure));
         }
         if let Some(value) = actual_assignment(entry) {
             return Ok(value);
@@ -230,7 +238,7 @@ pub(super) async fn assigned(
         // Completion can race the assignment observation. Match this final
         // snapshot too, so a newly observed refusal never becomes generic503.
         match entry.result.lock().expect("owned Source result").as_ref() {
-            Some(Err(failure)) => return Err(failure.response()),
+            Some(Err(failure)) => return Err(refused(*failure)),
             Some(Ok(_)) => return Err(unavailable()),
             None => {}
         }
@@ -528,6 +536,7 @@ pub(super) async fn prepare_forward_start(
     bytes: &[u8],
     deadline: Instant,
     receiver_range: bool,
+    stage_affirmed: bool,
 ) -> Result<ForwardAuthority, ApiError> {
     if wire.candidate_node_id != state.node_id
         || wire
@@ -563,7 +572,7 @@ pub(super) async fn prepare_forward_start(
     if new {
         entry.start_owned_task(Arc::new(state.clone()), headers, input, deadline);
     }
-    let value = assigned(state, &entry, deadline).await?;
+    let value = assigned(state, &entry, deadline, stage_affirmed).await?;
     let ledger = state
         .store
         .source_ingress_custody(&value)

@@ -1395,7 +1395,27 @@ async fn sharing_source_http_dolby_vision_stripped_h1_h2_and_confirmed_end() {
 /// slots until the node restarted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_refused_claim_settles_end_and_frees_its_registry_slot() {
+    refused_claim_settles_end_and_frees_its_registry_slot(false).await;
+}
+
+/// AC-7 on a direct Start: a receiver that affirms `stage-v1` is told the
+/// Start task's stage for a refusal before any assignment (`claim_refused`),
+/// with the same code and status as one that does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_refusal_before_assignment_names_its_stage_for_an_affirming_receiver() {
+    refused_claim_settles_end_and_frees_its_registry_slot(true).await;
+}
+
+async fn refused_claim_settles_end_and_frees_its_registry_slot(affirm_stage: bool) {
     let mut fixture = real_source_start_fixture_with(SourceFixtureMode::Copy, None).await;
+    if affirm_stage {
+        fixture.headers.insert(
+            super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER,
+            super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE
+                .parse()
+                .expect("affirmation header"),
+        );
+    }
     fixture.keep_fixture_membership_stable().await;
     let pause = fixture
         .state
@@ -1453,21 +1473,20 @@ async fn sharing_source_http_refused_claim_settles_end_and_frees_its_registry_sl
     );
     let refusal: Value = serde_json::from_slice(&bytes).expect("typed refusal");
     assert_eq!(refusal["code"], "sharing_start_unavailable");
-    // AC-7: this receiver did not affirm `stage-v1`, so the body is exactly
-    // what an older receiver's strict decoder reads.
-    assert!(
-        !fixture
-            .headers
-            .contains_key(super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER),
-        "the fixture receiver does not affirm stage-v1"
-    );
     let keys: Vec<_> = refusal
         .as_object()
         .expect("object")
         .keys()
         .cloned()
         .collect();
-    assert_eq!(keys, ["code", "message"], "{refusal}");
+    if affirm_stage {
+        assert_eq!(keys, ["code", "message", "stage"], "{refusal}");
+        assert_eq!(refusal["stage"], "claim_refused", "{refusal}");
+    } else {
+        // AC-7: without `stage-v1` the body is exactly what an older
+        // receiver's strict decoder reads.
+        assert_eq!(keys, ["code", "message"], "{refusal}");
+    }
     fixture
         .state
         .store

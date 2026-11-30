@@ -181,6 +181,8 @@ struct ForwardAuthentication {
     ingress: ForwardIngress,
     deadline: Instant,
     receiver_range: bool,
+    /// The ingress carried the receiver's `stage-v1` affirmation.
+    receiver_start_refusal_stage: bool,
 }
 #[derive(Clone)]
 pub(in crate::http) struct SourceHeaders {
@@ -253,6 +255,16 @@ impl SourceHeaders {
     /// precedes it and starts the owned task. Either way the receiver's own
     /// headers stopped at that ingress, which already applied them to the
     /// recipe, so their absence here says nothing about the receiver.
+    /// Whether the receiver affirmed `stage-v1`: carried by the forward for a
+    /// forwarded owner, or this request's own header at the ingress.
+    pub(super) fn receiver_start_refusal_stage(&self) -> bool {
+        match &self.forwarded {
+            Some(auth) => auth.receiver_start_refusal_stage,
+            None => super::receiver_presentation::authenticated_receiver_start_refusal_stage(
+                &self.headers,
+            ),
+        }
+    }
     pub(super) fn arrived_forwarded(&self) -> bool {
         self.forwarded.is_some() || self.fresh.is_some()
     }
@@ -449,6 +461,65 @@ struct ForwardRequest {
     ingress: ForwardIngress,
     remaining_ms: u32,
     hop: u8,
+    /// The receiver's Start refusal affirmation (`stage-v1`), carried to an
+    /// owner that advertises
+    /// [`plurx_core::store::sharing_source_sessions::SOURCE_START_REFUSAL_STAGE_CAPABILITY`].
+    /// Absent from an older ingress; never sent to an older owner, whose
+    /// strict decoder would refuse the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receiver_start_refusal: Option<String>,
+}
+/// The forward wire's value for the receiver's `stage-v1` affirmation: sent
+/// only when the receiver affirmed it and the owner's current heartbeat says
+/// it decodes the field.
+fn forward_start_refusal(receiver_affirmed: bool, owner_capable: bool) -> Option<String> {
+    (receiver_affirmed && owner_capable)
+        .then(|| super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE.to_owned())
+}
+/// The field for a forwarded Start to `owner`, read at most once per Start
+/// (`known` keeps the answer for the next hop to the same owner). The owner's
+/// capability is an advisory read of the local replica, bounded by the
+/// Start's deadline; a slow or failed read sends no field, so this optional
+/// diagnostic can neither fail nor delay the Start beyond its own budget.
+async fn start_refusal_field(
+    state: &AppState,
+    headers: &HeaderMap,
+    op: Operation,
+    owner: &str,
+    deadline: Instant,
+    known: &mut Option<(String, Option<String>)>,
+) -> Option<String> {
+    if op != Operation::Start
+        || !super::receiver_presentation::authenticated_receiver_start_refusal_stage(headers)
+    {
+        return None;
+    }
+    if let Some((_, field)) = known.as_ref().filter(|(node, _)| node == owner) {
+        return field.clone();
+    }
+    let capable = match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        state.store.source_start_refusal_stage_capable(owner),
+    )
+    .await
+    {
+        Ok(Ok(capable)) => capable,
+        Ok(Err(error)) => {
+            tracing::debug!(target: "plurx::sharing", owner, error = %error, "Start refusal stage capability unread; forwarding without it");
+            false
+        }
+        Err(_) => {
+            tracing::debug!(target: "plurx::sharing", owner, "Start refusal stage capability read reached the Start deadline; forwarding without it");
+            false
+        }
+    };
+    let field = forward_start_refusal(true, capable);
+    *known = Some((owner.to_owned(), field.clone()));
+    field
+}
+/// What a forwarded owner takes from that field: only the exact affirmation.
+fn forwarded_start_refusal(field: Option<&str>) -> bool {
+    field == Some(super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE)
 }
 impl ForwardRequest {
     fn valid_transport(&self, node: &str, ingress: &str, path: &str, parsed: Operation) -> bool {
@@ -477,6 +548,10 @@ struct FreshRequest {
     authority: FreshAuthority,
     remaining_ms: u32,
     hop: u8,
+    /// As [`ForwardRequest::receiver_start_refusal`], for a refusal the
+    /// owner answers while preparing, before any assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receiver_start_refusal: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1351,6 +1426,8 @@ async fn route(
     trace.at("ingress.credit");
     let permit = credit(op)?;
     let deadline = began + op.budget();
+    // One capability read per Start, reused by PREPARE and CONTROL.
+    let mut start_refusal_known: Option<(String, Option<String>)> = None;
     let headers = SourceHeaders::from(parts.headers.clone());
     trace.at("ingress.connection");
     let connection = parts
@@ -1473,6 +1550,15 @@ async fn route(
                 let driver =
                     capture_driver(&state, &connection, &fresh.candidate_node_id, deadline).await?;
                 trace.at("ingress.prepare");
+                let receiver_start_refusal = start_refusal_field(
+                    &state,
+                    &parts.headers,
+                    op,
+                    &fresh.candidate_node_id,
+                    deadline,
+                    &mut start_refusal_known,
+                )
+                .await;
                 let prepare = FreshRequest {
                     path: path.clone(),
                     canonical_body: canonical_body.clone(),
@@ -1485,6 +1571,7 @@ async fn route(
                     authority: (*fresh).clone(),
                     remaining_ms: remaining(deadline)?,
                     hop: 1,
+                    receiver_start_refusal,
                 };
                 let prepared = bounded(
                     &state,
@@ -1592,6 +1679,17 @@ async fn route(
         #[cfg(test)]
         eprintln!("Source forwarding ingress registered; dispatching owner operation");
         trace.at("ingress.owner_dispatch");
+        // A Start's refusal names its stage only for a receiver that asked,
+        // and only through an owner that decodes the field.
+        let receiver_start_refusal = start_refusal_field(
+            &state,
+            &parts.headers,
+            op,
+            &authority.owner_node_id,
+            deadline,
+            &mut start_refusal_known,
+        )
+        .await;
         let wire = ForwardRequest {
             path: path.clone(),
             canonical_body,
@@ -1600,6 +1698,7 @@ async fn route(
             ingress,
             remaining_ms: remaining(deadline)?,
             hop: 1,
+            receiver_start_refusal,
         };
         if op.media() {
             let response = state
@@ -1858,11 +1957,14 @@ async fn receive_at(
         .uri(&wire.path)
         .body(Body::from(wire.canonical_body))
         .map_err(|_| invalid())?;
+    let receiver_start_refusal_stage =
+        forwarded_start_refusal(wire.receiver_start_refusal.as_deref());
     request.extensions_mut().insert(ForwardAuthentication {
         authority: wire.authority,
         ingress: wire.ingress,
         deadline,
         receiver_range,
+        receiver_start_refusal_stage,
     });
     // The parent separately captures/registers this actual internal writer.
     // Its closure cannot substitute for the outer accepted driver's closure.
@@ -2008,6 +2110,7 @@ async fn prepare_inner(
             wire.canonical_body.as_bytes(),
             deadline,
             receiver_range,
+            forwarded_start_refusal(wire.receiver_start_refusal.as_deref()),
         ),
     )
     .await
@@ -2344,6 +2447,150 @@ mod tests {
             assert!(value.get(forbidden).is_none());
         }
     }
+    fn start_wire(receiver_start_refusal: Option<String>) -> ForwardRequest {
+        let fresh = fresh();
+        ForwardRequest {
+            path: "not parsed by serde test".into(),
+            canonical_body: "{}".into(),
+            operation: Operation::Start,
+            authority: ForwardAuthority {
+                credential_hash: fresh.credential_hash,
+                principal: fresh.principal,
+                owner_node_id: fresh.candidate_node_id,
+                incarnation_id: Uuid::new_v4(),
+                dispatch_generation: 1,
+                expected_registry_boot: Uuid::new_v4(),
+                reference: fresh.reference,
+                request_id: fresh.request_id,
+                request_fingerprint: "d".repeat(64),
+                playback_id: "player".into(),
+                owner_identity: "e".repeat(64),
+                cleanup_only: false,
+            },
+            ingress: ingress(),
+            remaining_ms: 5000,
+            hop: 1,
+            receiver_start_refusal,
+        }
+    }
+    /// Today's (pre-capability) forward wire, decoded as strictly as an older
+    /// owner decodes it.
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OlderForwardRequest {
+        path: String,
+        canonical_body: String,
+        operation: Operation,
+        authority: ForwardAuthority,
+        ingress: ForwardIngress,
+        remaining_ms: u32,
+        hop: u8,
+    }
+    /// Today's (pre-capability) PREPARE wire, decoded as an older owner does.
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OlderFreshRequest {
+        path: String,
+        canonical_body: String,
+        operation: Operation,
+        ingress: ForwardIngress,
+        authority: FreshAuthority,
+        remaining_ms: u32,
+        hop: u8,
+    }
+    /// The same rule on the PREPARE wire, which carries a refusal the owner
+    /// answers before any assignment.
+    #[test]
+    fn the_refusal_stage_affirmation_crosses_prepare_only_between_capable_nodes() {
+        let prepare = |receiver_start_refusal| FreshRequest {
+            path: "not parsed by serde test".into(),
+            canonical_body: "{}".into(),
+            operation: Operation::Start,
+            authority: fresh(),
+            ingress: ingress(),
+            remaining_ms: 5000,
+            hop: 1,
+            receiver_start_refusal,
+        };
+        // New ingress, older owner: nothing sent, the older decoder accepts it.
+        let bytes = serde_json::to_vec(&prepare(forward_start_refusal(true, false))).expect("wire");
+        serde_json::from_slice::<OlderFreshRequest>(&bytes).expect("an older owner decodes it");
+        let forced = serde_json::to_vec(&prepare(forward_start_refusal(true, true))).expect("wire");
+        assert!(serde_json::from_slice::<OlderFreshRequest>(&forced).is_err());
+        // Older ingress, new owner: read as no affirmation.
+        let older = serde_json::from_slice::<FreshRequest>(&bytes).expect("new owner decodes");
+        assert!(!forwarded_start_refusal(
+            older.receiver_start_refusal.as_deref()
+        ));
+        // Both new.
+        let both = serde_json::from_slice::<FreshRequest>(&forced).expect("new owner decodes");
+        assert!(forwarded_start_refusal(
+            both.receiver_start_refusal.as_deref()
+        ));
+    }
+    /// AC-7 across the forward, in a mixed cluster. A new ingress sends the
+    /// `stage-v1` affirmation only to an owner that advertises it; an older
+    /// owner, which would refuse the field, never sees it; a new owner reads
+    /// an older ingress's wire as "no affirmation".
+    #[test]
+    fn the_refusal_stage_affirmation_crosses_the_forward_only_between_capable_nodes() {
+        use super::super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE as STAGE_V1;
+        // New ingress, older owner: the owner's heartbeat lacks the
+        // capability, so no field is sent, and the older decoder accepts the
+        // wire. Had the field been sent, that decoder would refuse it.
+        let to_older = start_wire(forward_start_refusal(true, false));
+        let bytes = serde_json::to_vec(&to_older).expect("wire");
+        assert!(!String::from_utf8_lossy(&bytes).contains("receiver_start_refusal"));
+        serde_json::from_slice::<OlderForwardRequest>(&bytes).expect("an older owner decodes it");
+        let forced = serde_json::to_vec(&start_wire(Some(STAGE_V1.into()))).expect("wire");
+        assert!(
+            serde_json::from_slice::<OlderForwardRequest>(&forced).is_err(),
+            "the field must never reach an older owner"
+        );
+        // A receiver that did not affirm gets nothing, even from a capable owner.
+        assert_eq!(forward_start_refusal(false, true), None);
+
+        // Older ingress, new owner: no field, read as no affirmation.
+        let older = serde_json::from_slice::<ForwardRequest>(&bytes).expect("new owner decodes");
+        assert_eq!(older.receiver_start_refusal, None);
+        assert!(!forwarded_start_refusal(
+            older.receiver_start_refusal.as_deref()
+        ));
+
+        // Both new: the affirmation crosses and the owner trusts only its
+        // exact value.
+        let both = start_wire(forward_start_refusal(true, true));
+        let bytes = serde_json::to_vec(&both).expect("wire");
+        let received = serde_json::from_slice::<ForwardRequest>(&bytes).expect("decoded");
+        assert!(forwarded_start_refusal(
+            received.receiver_start_refusal.as_deref()
+        ));
+        assert!(!forwarded_start_refusal(Some("stage-v2")));
+
+        // The owner's Start handler reads the forwarded value, not the
+        // (absent) receiver headers its rebuilt request carries.
+        let wire = start_wire(None);
+        let forwarded = |stage| SourceHeaders {
+            headers: HeaderMap::new(),
+            forwarded: Some(ForwardAuthentication {
+                authority: wire.authority.clone(),
+                ingress: wire.ingress.clone(),
+                deadline: Instant::now() + Duration::from_secs(5),
+                receiver_range: false,
+                receiver_start_refusal_stage: stage,
+            }),
+            fresh: None,
+            receiver_range: None,
+        };
+        assert!(forwarded(true).receiver_start_refusal_stage());
+        assert!(!forwarded(false).receiver_start_refusal_stage());
+        let mut direct = HeaderMap::new();
+        direct.insert(
+            super::super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER,
+            STAGE_V1.parse().expect("header"),
+        );
+        assert!(SourceHeaders::from(direct).receiver_start_refusal_stage());
+    }
     #[test]
     fn retained_forward_refuses_second_hop_and_end_new_custody() {
         let fresh = fresh();
@@ -2369,6 +2616,7 @@ mod tests {
             ingress: ingress(),
             remaining_ms: 5000,
             hop: 1,
+            receiver_start_refusal: None,
         };
         assert!(request.valid_transport("worker-a", "ingress", FORWARD_PATH, Operation::Resources));
         request.hop = 2;
@@ -2573,6 +2821,7 @@ mod tests {
             ingress: ingress(),
             remaining_ms: 5000,
             hop: 1,
+            receiver_start_refusal: None,
         };
         let mut value = serde_json::to_value(request).expect("valid envelope");
         assert!(serde_json::from_value::<FreshRequest>(value.clone()).is_ok());
