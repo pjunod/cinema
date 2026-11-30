@@ -24,6 +24,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, Permissions};
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -115,7 +116,6 @@ impl Daemon {
         command
             .args(["--config", config.to_str().expect("config path"), "run"])
             .env("NO_COLOR", "1")
-            .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             .env("PLURX_NODE_HOSTNAME", hostname)
             .env("PLURX_HWACCEL", "software")
             .env(
@@ -129,6 +129,11 @@ impl Daemon {
             .stdin(Stdio::null())
             .stdout(Stdio::from(output))
             .stderr(Stdio::from(errors));
+        if std::env::var_os("PLURX_QUAL_KEEP_PRODUCTION_SCHEDULER").is_some() {
+            command.env_remove("PLURX_TEST_SCHEDULER_TICK_MS");
+        } else {
+            command.env("PLURX_TEST_SCHEDULER_TICK_MS", "250");
+        }
         configure(&mut command);
         let child = command.spawn().expect("spawn plurxd");
         Self { child, log }
@@ -139,6 +144,43 @@ impl Daemon {
             let log = std::fs::read_to_string(&self.log).unwrap_or_default();
             panic!("{context}: daemon exited {status}: {log}");
         }
+    }
+
+    /// Wait outside the viewer budget. The fixture starts its first cold
+    /// route with the boot-time Live TV graph self-test already joined.
+    async fn wait_for_boot_caption_probe(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(360);
+        loop {
+            self.assert_running("waiting for the boot caption probe");
+            if let Ok(file) = File::open(&self.log) {
+                for line in BufReader::new(file).lines().map_while(Result::ok) {
+                    if line.contains("caption graph probe complete") {
+                        return;
+                    }
+                    assert!(
+                        !line.contains("caption graph probe unavailable"),
+                        "boot caption probe did not complete: {line}"
+                    );
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "boot caption probe did not settle before the playback control{}",
+                self.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    fn has_built_fragment_index(&self, file_id: i64) -> bool {
+        self.diagnostics().lines().any(|line| {
+            line.contains("fragment indexing pass finished")
+                && line
+                    .split_once("built_files=")
+                    .and_then(|(_, tail)| tail.split_once(']'))
+                    .and_then(|(ids, _)| serde_json::from_str::<Vec<i64>>(&format!("{ids}]")).ok())
+                    .is_some_and(|ids| ids.contains(&file_id))
+        })
     }
 
     fn diagnostics(&self) -> String {
@@ -657,7 +699,10 @@ impl Cluster {
             .as_array()
             .and_then(|nodes| nodes.iter().find(|node| node["node_id"] == self.b_id.as_str()))
             .map(|node| json!({"quote": node["adaptive_worker_quote"], "protocol": node["protocol_version"]}));
-        format!("\nA offers at {height}: {offers}\nA view of B: {b:?}\nA directory: remote_placement_ready={}", directory["remote_placement_ready"])
+        format!(
+            "\nA offers at {height}: {offers}\nA view of B: {b:?}\nA directory: remote_placement_ready={}",
+            directory["remote_placement_ready"]
+        )
     }
 
     /// Wait for a fresh quote and real eligibility for the next unused rung.
@@ -1078,18 +1123,7 @@ async fn scan_fixture(
     loop {
         let indexed = std::iter::once(&*node)
             .chain(peer.map(|(peer, _)| peer))
-            .any(|daemon| {
-                daemon.diagnostics().lines().any(|line| {
-                    line.contains("fragment indexing pass finished")
-                        && line
-                            .split_once("built_files=")
-                            .and_then(|(_, tail)| tail.split_once(']'))
-                            .and_then(|(ids, _)| {
-                                serde_json::from_str::<Vec<i64>>(&format!("{ids}]")).ok()
-                            })
-                            .is_some_and(|ids| ids.contains(&file_id))
-                })
-            });
+            .any(|daemon| daemon.has_built_fragment_index(file_id));
         if indexed {
             return file_id;
         }
@@ -1119,6 +1153,8 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
         "48",
     );
     let mut cluster = Cluster::start(root).await;
+    cluster.node_a.wait_for_boot_caption_probe().await;
+    cluster.node_b.wait_for_boot_caption_probe().await;
 
     let enabled = cluster
         .client

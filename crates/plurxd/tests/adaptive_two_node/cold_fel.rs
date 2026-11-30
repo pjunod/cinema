@@ -507,6 +507,8 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
     let verifier = root.path().join("profile81-verifier");
     let composition = root.path().join("composition-verifier");
     let mut cluster = Cluster::start_with_encoder(root, &encoder, false).await;
+    cluster.node_a.wait_for_boot_caption_probe().await;
+    cluster.node_b.wait_for_boot_caption_probe().await;
     let (a, b) = (cluster.a_base.clone(), cluster.b_base.clone());
     let settings = cluster
         .client
@@ -553,6 +555,19 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
             assert!(Instant::now() < deadline, "{quality}{}", cluster.logs());
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+    }
+    // The initial HEVC remux strips parameter sets and needs the origin's
+    // own source-object proof. The peer's index completion cannot supply it.
+    // Wait before any viewer opens so the actual startup and FEL deadlines
+    // still apply, and leave the peer's processed rendition cold.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !cluster.node_a.has_built_fragment_index(file) {
+        assert!(
+            Instant::now() < deadline,
+            "origin never built the ordinary HEVC fragment index{}",
+            cluster.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let occupied = start(&cluster, file, "fel-original-slot").await;
     let ordinary = start(&cluster, file, "fel-cold-origin").await;
