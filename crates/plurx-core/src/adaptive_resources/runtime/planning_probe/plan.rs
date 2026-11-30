@@ -349,7 +349,19 @@ fn prepare_with_refinement(
                 let (bytes, handles) =
                     crate::process::fixed_probe::version_containment_projection(version.limits)
                         .ok_or_else(invalid)?;
-                (bytes, handles, u64::from(version.limits.tasks() - 1))
+                let tasks = u64::from(version.limits.tasks() - 1);
+                if let Some(document) = version.document_limits {
+                    let (source_bytes, source_handles) =
+                        crate::process::fixed_probe::document_containment_projection(document)
+                            .ok_or_else(invalid)?;
+                    (
+                        add([bytes, source_bytes])?,
+                        add([handles, source_handles])?,
+                        add([tasks, u64::from(document.tasks() - 1)])?,
+                    )
+                } else {
+                    (bytes, handles, tasks)
+                }
             }
             None => (0, 0, 0),
         };

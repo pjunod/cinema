@@ -198,7 +198,7 @@ async fn original_hevc_planning_settles_both_source_aliases_and_keeps_report_cha
 #[cfg(target_arch = "x86_64")]
 #[tokio::test]
 #[ignore = "requires the isolated capped cgroup and packaged HEVC control media"]
-async fn adaptive_planning_version_retires_its_original_contained_root() {
+async fn adaptive_planning_retires_its_original_contained_probe_roots() {
     use std::os::unix::fs::MetadataExt;
     let root = tempfile::tempdir().expect("original durable runtime");
     let mut runtime = fixture_runtime(root.path());
@@ -214,6 +214,10 @@ async fn adaptive_planning_version_retires_its_original_contained_root() {
         .adaptive_planning_version_limits()
         .expect("original version leaf caps");
     assert_eq!(limits.tasks(), 8);
+    let document_limits = setup
+        .adaptive_planning_document_limits()
+        .expect("original document leaf caps");
+    assert_eq!(document_limits.tasks(), 16);
     let child_count = || {
         std::fs::read_dir(&cgroup)
             .expect("owned cgroup directory")
@@ -245,13 +249,13 @@ async fn adaptive_planning_version_retires_its_original_contained_root() {
     let full_charge = runtime.accounting().expect("original charge");
     assert_eq!(
         full_charge.used.processes,
-        5 + u64::from(limits.tasks() - 1)
+        5 + u64::from(limits.tasks() - 1) + u64::from(document_limits.tasks() - 1)
     );
     assert_eq!(full_charge.unknown_peak_producers, 1);
     assert_eq!(
         child_count(),
         initial_children,
-        "no version leaf during preparation"
+        "no probe leaves during preparation"
     );
     owner.prepare_inputs(deadline).await.expect("retain source");
     let report = owner
@@ -265,7 +269,7 @@ async fn adaptive_planning_version_retires_its_original_contained_root() {
     assert_eq!(
         child_count(),
         initial_children,
-        "exact version leaf removed before completion"
+        "both exact probe leaves removed before completion"
     );
     owner
         .finish_native(deadline)

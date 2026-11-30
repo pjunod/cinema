@@ -192,6 +192,16 @@ impl NodeResourceRuntime {
         Some(limits)
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn adaptive_planning_document_limits(&self) -> Option<NativeDomainLimits> {
+        let parent = self.native_root.as_ref()?;
+        // Original held-source document fixture with enforced task and
+        // memory ceilings. The selected HEVC refinement is a separate root.
+        let limits = NativeDomainLimits::new(96 * 1024 * 1024, 16).ok()?;
+        NativeDomainRoot::verify_finite_leaf_limits(parent.limits, limits).ok()?;
+        Some(limits)
+    }
+
     /// Explicit actual preparation. Serialize the process-wide constructor
     /// before checking capacity or reserving support. There is no await from
     /// original prepayment through recording activation and exact result.

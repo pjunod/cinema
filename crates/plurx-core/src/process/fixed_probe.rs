@@ -30,7 +30,9 @@ mod macos_wasm;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod native_version;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use native_version::{version_containment_projection, VersionNativeLaunch};
+pub(crate) use native_version::{
+    document_containment_projection, version_containment_projection, VersionNativeLaunch,
+};
 #[cfg(target_os = "linux")]
 mod pi_namespace;
 mod source_service;
@@ -1297,7 +1299,11 @@ impl ProbeOriginalOwners {
 
     async fn retry_cleanup(&mut self, deadline: std::time::Instant) -> std::io::Result<()> {
         #[cfg(target_arch = "x86_64")]
-        self.native_version.retry_cleanup(deadline).await?;
+        if let Some((supervisor, reaped)) = self.native_version.retry_cleanup(deadline).await? {
+            self.supervisor = Some(supervisor);
+            self.reaped_status = reaped;
+            self.original_group_absent = reaped.is_some();
+        }
         // A child the failed collector already killed and reaped (its deadline
         // path ran `terminate_probe_session`) reports no pid. Its process group
         // is gone and its number may be reused, so it must not be signalled
@@ -1761,7 +1767,10 @@ impl FixedProbeRootClosed {
                 ProbeSessionClosed::OriginalNativeLeafRemoved(domain) => {
                     domain.inode != 0
                         && domain.cgroup_namespace_inode != 0
-                        && matches!(self.stdout_projection, FixedProbeRootOutput::Version)
+                        && matches!(
+                            self.stdout_projection,
+                            FixedProbeRootOutput::Version | FixedProbeRootOutput::SourceDocument
+                        )
                 }
             }
             && match self.stdout_projection {
@@ -1950,6 +1959,13 @@ impl AdmittedProbeImage {
             configured_locator,
             version_root,
         } = self;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let native_document_required = custody
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .native_version
+            .as_ref()
+            .is_some_and(|native| native.document_limits.is_some());
         let held_source = Arc::clone(&source.handle);
         let collected = cache
             .admitted_source_document_and_refine(
@@ -1975,6 +1991,21 @@ impl AdmittedProbeImage {
                 ))
             }
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if native_document_required
+            != matches!(
+                document_root.session_closed,
+                ProbeSessionClosed::OriginalNativeLeafRemoved(_)
+            )
+        {
+            return Err(AdmittedProbeNativeFailure::with_custody(
+                DecodeFactError::CacheInvariant,
+                custody,
+                Some(version_root),
+                Some(document_root),
+            )
+            .retaining_refinement(refinement));
+        }
         let source_metadata = match held_source.metadata() {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -4675,7 +4706,6 @@ impl NativeFixedProbe {
         )
     }
 
-    #[cfg(test)]
     fn source_document(
         probe: &DecodeProbeIdentity,
         held_source: &std::fs::File,
@@ -8092,6 +8122,47 @@ async fn collect_platform(
         };
         drop(source_offset);
         return projection.finish(facts, &output.stdout, &probe.reporter);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some((selected, limits)) = probe
+        .admitted_custody
+        .as_ref()
+        .filter(|_| projection == ProbeProjection::SourceDocument && admitted_original_collector)
+        .map(|custody| {
+            custody
+                .lock()
+                .map_err(|_| DecodeFactError::CacheInvariant)
+                .map(|held| held.native_version.clone())
+        })
+        .transpose()?
+        .flatten()
+        .and_then(|selected| selected.document_limits.map(|limits| (selected, limits)))
+    {
+        let close_operation_id =
+            admitted_document_close_operation_id.ok_or(DecodeFactError::CacheInvariant)?;
+        let (stdout, root) = native_version::collect_document(
+            selected.factory,
+            limits,
+            probe,
+            &handle,
+            source_offset,
+            work,
+            launch_deadline,
+            cancelled,
+            close_operation_id,
+        )
+        .await?;
+        let facts = parse_collected_facts(&stdout, observation.identity, catalog, selected_stream);
+        let mut collected = projection
+            .finish(facts, &stdout, &probe.reporter)
+            .unwrap_or_else(|error| CollectedProbe {
+                facts: Err(error),
+                document: None,
+                key: None,
+                original_root: None,
+            });
+        collected.original_root = Some(root);
+        return Ok(collected);
     }
     let executable_fd = probe.executable_snapshot.as_file().as_raw_fd();
     let mut arguments = projection

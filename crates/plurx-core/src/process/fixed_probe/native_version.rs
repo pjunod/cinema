@@ -1,16 +1,17 @@
-//! The admitted FFprobe version command's original cgroup and launch owners.
+//! Original cgroup and launch owners for the admitted fixed FFprobe commands.
 
 use super::{
-    read_bounded, register_probe_command_slot, spawned_probe_identity, BoundProbePipe,
+    enlist_probe_source, probe_source_deadline, read_bounded, register_probe_command_slot,
+    run_probe_process, spawned_probe_identity, wait_for_cancellation, BoundProbePipe,
     CapturedProbeOwner, DecodeFactError, ExecutableSnapshot, FixedProbeRootClosed,
     FixedProbeRootOutput, LinuxProbeReceiver, NativeFixedProbe, ProbeAdmittedCustody,
     ProbeEntryCutoff, ProbeExecutionSupervisor, ProbeExitAnchor, ProbeLaunchMode,
-    ProbeOriginalOwners, ProbeSessionClosed, MAX_VERSION_BYTES,
-    NATIVE_VERSION_SUPERVISOR_STACK_BYTES,
+    ProbeOriginalOwners, ProbeSessionClosed, ProbeSourceOffset, MAX_PROBE_STDERR_BYTES,
+    MAX_SOURCE_DOCUMENT_BYTES, MAX_VERSION_BYTES, NATIVE_VERSION_SUPERVISOR_STACK_BYTES,
 };
 use crate::adaptive_resources::runtime::finite_native::NativeFactoryRef;
 use crate::process::contained_launch::{
-    install_native_stdout, ExecReport, LaunchFailure, OwnedContainedChild,
+    install_native_stderr, install_native_stdout, ExecReport, LaunchFailure, OwnedContainedChild,
 };
 use crate::process::containment::{
     NativeDomainCreateFailure, NativeDomainIdentity, NativeDomainLimits, OwnedNativeDomain,
@@ -25,6 +26,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct VersionNativeLaunch {
     pub(crate) factory: NativeFactoryRef,
     pub(crate) limits: NativeDomainLimits,
+    pub(crate) document_limits: Option<NativeDomainLimits>,
 }
 
 pub(crate) fn version_containment_projection(limits: NativeDomainLimits) -> Option<(u64, u64)> {
@@ -48,6 +50,20 @@ pub(crate) fn version_containment_projection(limits: NativeDomainLimits) -> Opti
     Some((bytes, handles))
 }
 
+pub(crate) fn document_containment_projection(limits: NativeDomainLimits) -> Option<(u64, u64)> {
+    let (bytes, handles) = version_containment_projection(limits)?;
+    // The document maps the original source, opens the stderr pipe, and
+    // retains an offset and pause guard through native closure.
+    let storage = std::mem::size_of::<(
+        super::ProbeSourceOffset,
+        crate::process::bounded::ChildPauseGuard,
+    )>();
+    Some((
+        bytes.checked_add(storage as u64)?,
+        handles.checked_add(1 + 2 + 1)?,
+    ))
+}
+
 #[derive(Default)]
 pub(super) struct VersionOwners {
     original_domain: Option<OwnedNativeDomain>,
@@ -56,7 +72,10 @@ pub(super) struct VersionOwners {
     child: Option<OwnedContainedChild>,
     supervisor: Option<ProbeExecutionSupervisor>,
     stdout: Option<BoundProbePipe<tokio::process::ChildStdout>>,
+    stderr: Option<BoundProbePipe<tokio::process::ChildStderr>>,
     anchor: Option<ProbeExitAnchor>,
+    document: bool,
+    reaped_status: Option<std::process::ExitStatus>,
     uncertain_close: bool,
 }
 
@@ -71,6 +90,7 @@ impl VersionOwners {
             || self.child.is_some()
             || self.supervisor.is_some()
             || self.stdout.is_some()
+            || self.stderr.is_some()
             || self.anchor.is_some()
             || self.uncertain_close
     }
@@ -84,61 +104,103 @@ impl VersionOwners {
     ) -> (Self, Result<NativeDomainIdentity, DecodeFactError>) {
         let mut owners = Self::default();
         let result = (|| {
-            check_entry(cutoff, deadline)?;
-            selected
-                .factory
-                .verify_finite_limits()
-                .map_err(spawn_error)?;
-            check_entry(cutoff, deadline)?;
-            match selected
-                .factory
-                .root()
-                .map_err(spawn_error)?
-                .create_domain(selected.limits)
-            {
-                Ok(domain) => owners.original_domain = Some(domain),
-                Err(failure) => {
-                    let error = spawn_error(&failure);
-                    owners.failed_domain = Some(failure);
-                    return Err(error);
-                }
-            }
+            owners.open_domain(&selected.factory, selected.limits, cutoff, deadline)?;
             let (probe, supervisor) =
                 NativeFixedProbe::version(executable, path, ProbeLaunchMode::Production, deadline)?;
             owners.supervisor = Some(supervisor);
-            check_entry(cutoff, deadline)?;
-            let domain = owners
-                .original_domain
-                .take()
-                .expect("original version leaf");
-            let identity = domain.identity();
-            let supervisor = owners
-                .supervisor
-                .take()
-                .expect("original version supervisor");
-            let (child, supervisor) = probe.launch_original(domain, supervisor);
-            owners.supervisor = Some(supervisor);
-            match child {
-                Ok(child) => {
-                    owners.child = Some(child);
-                    Ok(identity)
-                }
-                Err(failure) => {
-                    let error = spawn_error(format!("{:?}", failure.reason));
-                    owners.failed_launch = Some(failure);
-                    Err(error)
-                }
-            }
+            owners.launch_prepared(probe, cutoff, deadline)
         })();
         (owners, result)
     }
 
-    pub(super) async fn retry_cleanup(&mut self, deadline: Instant) -> io::Result<()> {
+    fn open_domain(
+        &mut self,
+        factory: &NativeFactoryRef,
+        limits: NativeDomainLimits,
+        cutoff: &ProbeEntryCutoff,
+        deadline: Instant,
+    ) -> Result<(), DecodeFactError> {
+        check_entry(cutoff, deadline)?;
+        factory.verify_finite_limits().map_err(spawn_error)?;
+        check_entry(cutoff, deadline)?;
+        match factory.root().map_err(spawn_error)?.create_domain(limits) {
+            Ok(domain) => {
+                self.original_domain = Some(domain);
+                Ok(())
+            }
+            Err(failure) => {
+                let error = spawn_error(&failure);
+                self.failed_domain = Some(failure);
+                Err(error)
+            }
+        }
+    }
+
+    fn launch_prepared(
+        &mut self,
+        probe: NativeFixedProbe,
+        cutoff: &ProbeEntryCutoff,
+        deadline: Instant,
+    ) -> Result<NativeDomainIdentity, DecodeFactError> {
+        check_entry(cutoff, deadline)?;
+        let domain = self
+            .original_domain
+            .take()
+            .expect("original native probe leaf");
+        let identity = domain.identity();
+        let supervisor = self
+            .supervisor
+            .take()
+            .expect("original native probe supervisor");
+        let (child, supervisor) = probe.launch_original(domain, supervisor);
+        self.supervisor = Some(supervisor);
+        match child {
+            Ok(child) => {
+                self.child = Some(child);
+                Ok(identity)
+            }
+            Err(failure) => {
+                let error = spawn_error(format!("{:?}", failure.reason));
+                self.failed_launch = Some(failure);
+                Err(error)
+            }
+        }
+    }
+
+    fn enter_document(
+        factory: NativeFactoryRef,
+        limits: NativeDomainLimits,
+        probe: NativeFixedProbe,
+        supervisor: ProbeExecutionSupervisor,
+        cutoff: &ProbeEntryCutoff,
+        deadline: Instant,
+    ) -> (Self, Result<NativeDomainIdentity, DecodeFactError>) {
+        let mut owners = Self {
+            supervisor: Some(supervisor),
+            document: true,
+            ..Self::default()
+        };
+        let result = owners
+            .open_domain(&factory, limits, cutoff, deadline)
+            .and_then(|()| owners.launch_prepared(probe, cutoff, deadline));
+        (owners, result)
+    }
+
+    pub(super) async fn retry_cleanup(
+        &mut self,
+        deadline: Instant,
+    ) -> io::Result<Option<(ProbeExecutionSupervisor, Option<std::process::ExitStatus>)>> {
         if let Some(child) = self.child.as_mut() {
             child.request_kill()?;
         }
         if let Some(stdout) = self.stdout.take() {
             if let Err(error) = stdout.checked_close() {
+                self.uncertain_close = true;
+                return Err(error);
+            }
+        }
+        if let Some(stderr) = self.stderr.take() {
+            if let Err(error) = stderr.checked_close() {
                 self.uncertain_close = true;
                 return Err(error);
             }
@@ -151,8 +213,11 @@ impl VersionOwners {
         }
         loop {
             if let Some(child) = self.child.as_mut() {
-                if child.reap_refused_native()? {
-                    self.child = None;
+                if let Some(status) = child.try_wait()? {
+                    self.reaped_status = Some(std::process::ExitStatus::from_raw(status));
+                    if child.reap_refused_native()? {
+                        self.child = None;
+                    }
                 }
             }
             if let Some(domain) = self.original_domain.as_mut() {
@@ -173,23 +238,35 @@ impl VersionOwners {
             }
             if let Some(supervisor) = self.supervisor.as_mut() {
                 match supervisor.try_finish_nonblocking() {
-                    Ok(()) => self.supervisor = None,
+                    Ok(()) if !self.document => self.supervisor = None,
+                    Ok(()) => {
+                        if !self.uncertain_close
+                            && self.child.is_none()
+                            && self.original_domain.is_none()
+                            && self.failed_domain.is_none()
+                            && self.failed_launch.is_none()
+                        {
+                            let original =
+                                self.supervisor.take().expect("original source supervisor");
+                            return Ok(Some((original, self.reaped_status)));
+                        }
+                    }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Err(error) => return Err(error),
                 }
             }
             if self.uncertain_close {
                 return Err(io::Error::other(
-                    "original native version descriptor close uncertain",
+                    "original native probe descriptor close uncertain",
                 ));
             }
             if !self.occupied() {
-                return Ok(());
+                return Ok(None);
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "original native version cleanup",
+                    "original native probe cleanup",
                 ));
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -402,6 +479,213 @@ pub(super) async fn collect(
     });
     original.release();
     Ok(output)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The selected limits, original source, cutoff and close operation reach the same registered native owner."
+)]
+pub(super) async fn collect_document(
+    factory: NativeFactoryRef,
+    limits: NativeDomainLimits,
+    probe: &super::DecodeProbeIdentity,
+    source: &std::fs::File,
+    source_offset: ProbeSourceOffset,
+    work: crate::process::ChildWork,
+    deadline: Instant,
+    cancelled: Option<&tokio_util::sync::CancellationToken>,
+    close_operation_id: uuid::Uuid,
+) -> Result<(Vec<u8>, FixedProbeRootClosed), DecodeFactError> {
+    let slot = register_probe_command_slot(probe.admitted_custody.as_ref())?
+        .ok_or(DecodeFactError::CacheInvariant)?;
+    let mut offset =
+        CapturedProbeOwner::new(source_offset, Some(Arc::clone(&slot)), |owners, offset| {
+            owners.source_offset = Some(offset)
+        });
+    let pause = enlist_probe_source(cancelled).await?;
+    let mut pause = CapturedProbeOwner::new(pause, Some(Arc::clone(&slot)), |owners, pause| {
+        owners.pause = pause
+    });
+    let cutoff = slot
+        .lock()
+        .map_err(|_| DecodeFactError::CacheInvariant)?
+        .cutoff
+        .clone();
+    check_entry(&cutoff, deadline)?;
+    // The original async task still has the source's authorization and
+    // pause scope. Prepare here, and hand the exact launch owners to the
+    // already registered blocking operation.
+    let (prepared, supervisor) =
+        NativeFixedProbe::source_document(probe, source, probe_source_deadline(deadline), work)?;
+    let pending = tokio::task::spawn_blocking(move || {
+        VersionOwners::enter_document(factory, limits, prepared, supervisor, &cutoff, deadline)
+    });
+    let (owners, domain) = join_pending(&slot, pending, deadline).await?;
+    let mut owners = CapturedProbeOwner::new(owners, Some(Arc::clone(&slot)), retain_owners);
+    let domain = domain?;
+    let child = owners
+        .child
+        .as_mut()
+        .ok_or(DecodeFactError::CacheInvariant)?;
+    let identity = spawned_probe_identity(child.id()).ok_or(DecodeFactError::CacheInvariant)?;
+    let group = libc::pid_t::try_from(identity.pid).map_err(spawn_error)?;
+    let pidfd = child.original_pidfd_copy().map_err(spawn_error)?;
+    owners.anchor = Some(
+        ProbeExitAnchor::bind_original_pidfd(
+            pidfd,
+            probe.launch_mode,
+            close_operation_id,
+            Some(&slot),
+        )
+        .map_err(spawn_error)?,
+    );
+    let stdout = owners
+        .child
+        .as_mut()
+        .expect("original source probe")
+        .take_stdout();
+    let mut reader = None;
+    install_native_stdout(stdout, &mut reader, &mut owners.uncertain_close).map_err(read_error)?;
+    owners.stdout = Some(BoundProbePipe {
+        reader: reader.ok_or(DecodeFactError::MissingPipe)?,
+        bound_root_close_operation_id: close_operation_id,
+        output_limit: MAX_SOURCE_DOCUMENT_BYTES,
+    });
+    let stderr = owners
+        .child
+        .as_mut()
+        .expect("original source probe")
+        .take_stderr();
+    let mut reader = None;
+    install_native_stderr(stderr, &mut reader, &mut owners.uncertain_close).map_err(read_error)?;
+    owners.stderr = Some(BoundProbePipe {
+        reader: reader.ok_or(DecodeFactError::MissingPipe)?,
+        bound_root_close_operation_id: close_operation_id,
+        output_limit: MAX_PROBE_STDERR_BYTES,
+    });
+    let remaining = probe_source_deadline(deadline).saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(DecodeFactError::Deadline);
+    }
+    let (stdout, stderr, exited) = {
+        let original = &mut *owners;
+        let stdout = original.stdout.as_mut().expect("retained source stdout");
+        let stderr = original.stderr.as_mut().expect("retained source stderr");
+        let anchor = original.anchor.as_mut().expect("retained source pidfd");
+        let child = original.child.as_mut().expect("retained source probe");
+        tokio::select! {
+            biased;
+            _ = wait_for_cancellation(cancelled) => return Err(DecodeFactError::Cancelled),
+            outcome = run_probe_process(pause.as_ref(), Some(group), remaining, async {
+                tokio::join!(
+                    read_bounded(&mut stdout.reader, MAX_SOURCE_DOCUMENT_BYTES),
+                    read_bounded(&mut stderr.reader, MAX_PROBE_STDERR_BYTES),
+                    async {
+                        anchor.wait_until_exit().await?;
+                        child.request_kill()
+                    },
+                )
+            }) => outcome.map_err(|_| DecodeFactError::Deadline)?,
+        }
+    };
+    exited.map_err(read_error)?;
+    let (stdout, stdout_truncated) = stdout?;
+    let (stderr, stderr_truncated) = stderr?;
+    let child = owners.child.as_mut().expect("original source probe");
+    let exit_status = std::process::ExitStatus::from_raw(
+        child
+            .try_wait()
+            .map_err(read_error)?
+            .ok_or(DecodeFactError::CacheInvariant)?,
+    );
+    owners.reaped_status = Some(exit_status);
+    if stdout_truncated || stderr_truncated {
+        return Err(DecodeFactError::OversizedOutput);
+    }
+    if owners
+        .child
+        .as_mut()
+        .expect("original source probe")
+        .poll_exec_report()
+        .map_err(read_error)?
+        != ExecReport::ClosedWithoutReportedError
+        || !exit_status.success()
+    {
+        let reason = String::from_utf8_lossy(&stderr)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("FFprobe gave no reason")
+            .chars()
+            .take(512)
+            .collect();
+        return Err(DecodeFactError::Failed(exit_status.code(), reason));
+    }
+    let stdout_closed = owners
+        .stdout
+        .take()
+        .expect("original source stdout")
+        .checked_close()
+        .inspect_err(|_| owners.uncertain_close = true)
+        .map_err(read_error)?;
+    let stderr_closed = owners
+        .stderr
+        .take()
+        .expect("original source stderr")
+        .checked_close()
+        .inspect_err(|_| owners.uncertain_close = true)
+        .map_err(read_error)?;
+    let pidfd_closed = owners
+        .anchor
+        .take()
+        .expect("original source pidfd")
+        .checked_close()
+        .inspect_err(|_| owners.uncertain_close = true)
+        .map_err(read_error)?;
+    while !owners
+        .child
+        .as_mut()
+        .expect("original source probe")
+        .try_close_native()
+        .map_err(read_error)?
+    {
+        if Instant::now() >= probe_source_deadline(deadline) {
+            return Err(DecodeFactError::Deadline);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    owners.child = None;
+    let supervisor = owners
+        .supervisor
+        .as_mut()
+        .expect("original source supervisor");
+    supervisor.finish_joined()?;
+    offset
+        .restore()
+        .map_err(|error| DecodeFactError::SourceMetadata(error.to_string()))?;
+    supervisor.mark_original_source_joined();
+    owners.supervisor = None;
+    pause.release();
+    offset.release();
+    owners.release();
+
+    let stdout_len = stdout.len();
+    Ok((
+        stdout,
+        FixedProbeRootClosed {
+            stdout_projection: FixedProbeRootOutput::SourceDocument,
+            identity,
+            inherited_source: true,
+            close_operation_id,
+            exit_status,
+            session_closed: ProbeSessionClosed::OriginalNativeLeafRemoved(domain),
+            drained_stdout_bytes: stdout_len,
+            drained_stderr_bytes: stderr.len(),
+            stdout_closed,
+            stderr_closed: Some(stderr_closed),
+            pidfd_closed,
+        },
+    ))
 }
 
 #[cfg(test)]

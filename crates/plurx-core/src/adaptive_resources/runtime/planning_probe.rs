@@ -670,7 +670,11 @@ impl NodeResourceRuntime {
                         super::operations::PreReservationRefusal::Admission(error),
                     )
                 })?;
-            let selected = crate::process::fixed_probe::VersionNativeLaunch { factory, limits };
+            let selected = crate::process::fixed_probe::VersionNativeLaunch {
+                factory,
+                limits,
+                document_limits: self.adaptive_planning_document_limits(),
+            };
             return plan::prepare_selected(self, request, deadline, Some(selected))
                 .map_err(Into::into);
         }
