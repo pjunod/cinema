@@ -485,6 +485,27 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(in crate::adaptive_resources::runtime) async fn fixture_joined_probe_identities(
+        &self,
+        original: &OwnedPreparation,
+    ) -> Option<[crate::process::observation::ProcessIdentity; 3]> {
+        self.validate_preparation(original).ok()?;
+        let bundle = original.state.lock().await;
+        let closure = bundle
+            .roles
+            .first()?
+            .planning_tasks
+            .as_ref()?
+            .probe_closed
+            .as_ref()?;
+        Some([
+            closure.version_identity(),
+            closure.document_identity(),
+            closure.refinement_identity()?.1,
+        ])
+    }
+
     pub(in crate::adaptive_resources::runtime) fn read_planning_ownership_diagnostics(
         &self,
     ) -> Option<super::super::PlanningOwnershipDiagnostics> {

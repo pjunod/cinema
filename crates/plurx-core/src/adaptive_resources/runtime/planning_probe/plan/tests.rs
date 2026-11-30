@@ -266,6 +266,14 @@ async fn adaptive_planning_retires_its_original_contained_probe_roots() {
         report.facts().scan_type(),
         crate::domain::ScanType::Progressive
     );
+    let identities = runtime
+        .fixture_joined_probe_identities(&original_preparation_for_test(&owner))
+        .await
+        .expect("version, document and the separately armed HEVC root each joined");
+    assert_ne!(identities[0], identities[1]);
+    assert_ne!(identities[0], identities[2]);
+    assert_ne!(identities[1], identities[2]);
+    println!("Verified three distinct original probe roots and their retained close receipts");
     assert_eq!(
         child_count(),
         initial_children,
