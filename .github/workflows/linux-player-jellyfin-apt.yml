@@ -6,6 +6,7 @@ on:
       staging_id:
         description: Private staging draft release ID
         required: true
+        type: string
 
 concurrency:
   group: linux-player-jellyfin-apt-release
