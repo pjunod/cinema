@@ -28,6 +28,7 @@ test = "tests/operations/test_playback_surface_fence.py"
 test_anchor = "def test_the_android_player_carries_no_pre_contract_surface_write"
 
 # Queued enhancement jobs expose Prioritize only through the admin job view.
+# The landing description carries the Android and Apple regression tests.
 [[fixes]]
 id = "android.enhancement-work-prioritize"
 commits = ["d932fc9eda45e920eb6d8b39da7080dfb3cef932"]
@@ -35,11 +36,3 @@ source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Enhanceme
 source_anchor = "if (shown.admin?.prioritizable == true)"
 test = "clients/android/app/src/test/java/tv/plurx/app/data/ModelContractTest.kt"
 test_anchor = "fun enhancementWorkDecodesTheViewerSafeJobRead()"
-
-[[fixes]]
-id = "apple.enhancement-work-prioritize"
-commits = ["d932fc9eda45e920eb6d8b39da7080dfb3cef932"]
-source = "clients/apple/Sources/EnhancementWorkView.swift"
-source_anchor = "if admin.prioritizable == true"
-test = "clients/apple/Tests/EnhancementVisibilityTests.swift"
-test_anchor = "func testEnhancementWorkDecodesTheViewerAndAdminShapes() throws {"
