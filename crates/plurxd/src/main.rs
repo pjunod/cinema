@@ -107,6 +107,7 @@ mod source_custody;
 mod source_generation;
 mod source_input;
 mod source_probe;
+mod startup_store;
 mod state;
 mod store_result;
 mod storeprobe;
@@ -148,9 +149,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as ConnectionBuilder;
 use hyper_util::service::TowerToHyperService;
 use plurx_core::cluster::coordination::StoreCoordinator;
-use plurx_core::cluster::migration::{
-    connect_activated_store, select_daemon_store_observing, SelectedBackend,
-};
+use plurx_core::cluster::migration::connect_activated_store;
 use plurx_core::config::{Config, StorageConfig};
 use plurx_core::domain::LibraryKind;
 use plurx_core::metadata::{self, AniListClient, TmdbClient};
@@ -516,7 +515,7 @@ enum Command {
         #[command(subcommand)]
         command: ClusterCommand,
     },
-    /// Verify or restore a portable cluster archive while the daemon is stopped.
+    /// Verify or restore a portable backup while the daemon is stopped.
     Restore {
         /// Existing portable backup directory.
         #[arg(long)]
@@ -714,13 +713,19 @@ async fn daemon_run() -> anyhow::Result<anyhow::Result<()>> {
         println!("{}", crate::version::SOURCE_COMMIT);
         return Ok(Ok(()));
     }
-    let config = Config::load(cli.config.as_deref()).context("loading configuration")?;
-    Ok(dispatch(
-        cli.command.unwrap_or(Command::Run),
-        config,
-        cli.config.as_deref(),
-    )
-    .await)
+    let command = cli.command.unwrap_or(Command::Run);
+    let config = Config::load_base(cli.config.as_deref()).context("loading configuration")?;
+    match &command {
+        Command::Run => {}
+        #[cfg(windows)]
+        Command::Service {
+            command: WindowsServiceCommand::Run,
+        } => {}
+        _ => config
+            .validate_cluster_runtime()
+            .context("loading configuration")?,
+    }
+    Ok(dispatch(command, config, cli.config.as_deref()).await)
 }
 
 /// The deliberate panic behind `plurxd diagnostic-panic`. Its own function, and
@@ -742,9 +747,7 @@ async fn dispatch(
     #[cfg(not(windows))]
     let _ = config_path;
     match &command {
-        Command::Run => {
-            canonicalize_storage_roots(&mut config)?;
-        }
+        Command::Run => {}
         #[cfg(windows)]
         Command::Service { .. } => {}
         Command::ResetPassword { .. } => {
@@ -833,6 +836,44 @@ async fn dispatch(
             credential_key,
             advertise_host,
         } => {
+            use plurx_core::storage::backup::{
+                is_native_backup_artifact, restore_native_backup_artifact,
+                verify_native_backup_artifact,
+            };
+            if is_native_backup_artifact(&archive)? {
+                anyhow::ensure!(remap.is_empty() && advertise_host.is_none() && credential_key.is_none(),
+                    "native restore uses the archived key and does not accept --remap, --advertise-host, or --credential-key");
+                if verify {
+                    anyhow::ensure!(
+                        data_dir.is_none(),
+                        "--verify cannot be combined with --data-dir"
+                    );
+                    let report = verify_native_backup_artifact(&archive)?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    config.storage.data_dir =
+                        data_dir.context("--data-dir is required unless --verify is used")?;
+                    anyhow::ensure!(
+                        !config.cluster.requests_cluster(),
+                        "native backup restore requires standalone configuration"
+                    );
+                    let configured_key = &config.cluster.credential_key_file;
+                    let key_target = (!configured_key.as_os_str().is_empty())
+                        .then_some(configured_key.as_path());
+                    let report = restore_native_backup_artifact(
+                        &archive,
+                        &config.storage.data_dir,
+                        key_target,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                return Ok(());
+            }
+            anyhow::ensure!(
+                cfg!(feature = "cluster"),
+                startup_store::CLUSTER_BUILD_REQUIRED
+            );
             if verify {
                 if data_dir.is_some() || !remap.is_empty() || advertise_host.is_some() {
                     anyhow::bail!(
@@ -1947,7 +1988,9 @@ async fn reset_password(
     anyhow::bail!(RESET_PASSWORD_REQUIRES_DAEMON_CONTROL)
 }
 
-async fn run(config: Config) -> anyhow::Result<()> {
+async fn run(mut config: Config) -> anyhow::Result<()> {
+    startup_store::validate_runtime_config(&config)?;
+    canonicalize_storage_roots(&mut config)?;
     let logs = init_logging();
     // After the subscriber and before the first task: a panic reported before
     // there is anywhere to report it to reaches only stderr.
@@ -1964,8 +2007,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let desktop = desktop_control::DesktopControl::from_environment()?;
 
     let observation = Arc::new(StartupObservationHttp::new(config.server.bind));
-    let clock_observer = cluster::StartupClockAdapter(observation.as_ref());
-    let mut selected = match select_daemon_store_observing(&config, Some(&clock_observer)).await {
+    let mut selected = match startup_store::StartupStore::open(&config, &observation).await {
         Ok(selected) => selected,
         Err(error) => {
             observation.stop_and_drain().await;
@@ -1974,19 +2016,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
             });
         }
     };
-    // Which backend is serving is not otherwise observable. A recovery boot
-    // binds and serves normally on unreplicated SQLite, so a persistently
-    // failing activation otherwise looks only like a flapping container, with
-    // nothing saying which boots were replicated and which were not.
-    match selected.backend {
-        SelectedBackend::Replicated => {
-            tracing::info!(target: "plurx::cluster", "durable state: replicated store");
-        }
-        SelectedBackend::SqliteRecovery => tracing::warn!(target: "plurx::cluster",
-            "durable state: unreplicated SQLite, recovering from an interrupted activation; \
-             this boot is not replicated and the next restart retries the import"
-        ),
-    }
+    selected.log_backend();
     trigger_shutdown_registration_failpoint("after-store-activation");
 
     let serving = async {
@@ -1999,16 +2029,21 @@ async fn run(config: Config) -> anyhow::Result<()> {
             tracing::info!("shutdown signal received during store activation; not serving");
             return Ok(());
         }
-        let source_layout_ready = Box::pin(selected.prepare_source_schema_before_serving())
+        let startup_store::PreparedStore {
+            source_layout_ready,
+            store,
+            cluster_parts,
+            catalogue,
+            applied,
+            identity,
+            credential_key,
+            backup_source,
+        } = Box::pin(selected.prepare())
             .await
-            .context("qualifying Source schema before serving")?;
+            .context("preparing storage for serving")?;
         if !source_layout_ready {
-            tracing::info!(target:"plurx::sharing","Source schema readiness pending; Local serving continues");
+            tracing::info!(target:"plurx::sharing","Source schema readiness pending");
         }
-        let store = Arc::clone(&selected.store);
-        let cluster_parts = cluster::ClusterParts::of(&selected);
-        let catalogue = selected.catalogue_reader();
-        let applied = selected.applied_view();
         let dirs = create_dirs_for_config(&config)?;
         if let Err(error) = crate::source_custody::configure_access_roots(&config, &dirs).await {
             tracing::warn!(%error, "source-access roots unavailable; launches remain unverified");
@@ -2020,7 +2055,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         let probed = tokio::select! {
             biased;
             () = shutdown.clone().signalled() => None,
-            probed = probe_system(&config, &store, &selected.identity.node_id, &dirs.transcode, &dirs.runtime_cache) => Some(probed?),
+            probed = probe_system(&config, &store, &identity.node_id, &dirs.transcode, &dirs.runtime_cache) => Some(probed?),
         };
         let Some((encoder_caps, system)) = probed else {
             tracing::info!("shutdown signal received during system probing; not serving");
@@ -2032,9 +2067,9 @@ async fn run(config: Config) -> anyhow::Result<()> {
             cluster_parts,
             catalogue,
             applied,
-            identity: selected.identity.clone(),
-            credential_key: Arc::clone(&selected.credential_key),
-            backup_source: crate::cluster::backup_source(&selected),
+            identity,
+            credential_key,
+            backup_source,
             dirs,
             encoder_caps,
             system,
@@ -2065,16 +2100,16 @@ async fn run(config: Config) -> anyhow::Result<()> {
     // bounded: neither may hold the process open past 30 s.
     let shutdown = if native_commit || drained_a_dead_core(&result) {
         match tokio::time::timeout(Duration::from_secs(30), selected.shutdown()).await {
-            Ok(result) => result.context("stopping local Hiqlite voter"),
+            Ok(result) => result.context("closing the selected store"),
             Err(_) => Err(anyhow::anyhow!(
-                "local Hiqlite store close timed out after 30 s during a bounded shutdown"
+                "store close timed out after 30 s during a bounded shutdown"
             )),
         }
     } else {
         selected
             .shutdown()
             .await
-            .context("stopping local Hiqlite voter")
+            .context("closing the selected store")
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(desktop) = desktop {
@@ -2090,11 +2125,11 @@ struct Boot {
     catalogue: plurx_core::store::CatalogueReader,
     applied: plurx_core::store::AppliedView,
     cluster_parts: cluster::ClusterParts,
-    identity: plurx_core::cluster::ClusterIdentity,
+    identity: plurx_core::storage::LocalIdentity,
     /// Resolved before the store is handed on, so a node that cannot open its
     /// existing Trakt rows fails here rather than at the first sync.
     credential_key: Arc<plurx_core::secrets::CredentialKey>,
-    backup_source: Option<crate::cluster::BackupSource>,
+    backup_source: Option<crate::backup::BackupSource>,
     dirs: crate::state::Dirs,
     encoder_caps: plurx_core::transcode::EncoderCaps,
     system: SystemInfo,
@@ -2480,7 +2515,7 @@ async fn boot_observing(
     log_startup(&config, &identity);
 
     let purpose_master = Arc::clone(&credential_key);
-    let instance_id = identity.cluster_id;
+    let instance_id = identity.instance_id;
     let node_id = identity.node_id;
     let mut state = build_state(
         &config,
@@ -2975,12 +3010,12 @@ fn console_target(metadata: &tracing::Metadata<'_>) -> bool {
 /// Both identities are named because they are different things that a cluster
 /// makes it possible to confuse: `instance_id` is the logical server clients
 /// bind to, `node_id` is the process that owns the local bytes.
-fn log_startup(config: &Config, identity: &plurx_core::cluster::ClusterIdentity) {
+fn log_startup(config: &Config, identity: &plurx_core::storage::LocalIdentity) {
     tracing::info!(
         version = crate::version::SEMVER,
         build = crate::version::BUILD,
         server_name = %config.server.name,
-        instance_id = %identity.cluster_id,
+        instance_id = %identity.instance_id,
         node_id = %identity.node_id,
         data_dir = %config.storage.data_dir.display(),
         "plurxd starting"
@@ -3642,7 +3677,7 @@ fn build_state(
     node_id: String,
     cluster_id: String,
     credential_key: Arc<plurx_core::secrets::CredentialKey>,
-    backup_source: Option<crate::cluster::BackupSource>,
+    backup_source: Option<crate::backup::BackupSource>,
     cluster_parts: cluster::ClusterParts,
     catalogue: plurx_core::store::CatalogueReader,
     applied: plurx_core::store::AppliedView,

@@ -2677,7 +2677,7 @@ async fn https_prepared_socket_is_released_when_later_http_boot_binding_fails() 
                 plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
                 plurx_core::cluster::membership::MembershipManager::unavailable(),
             ),
-            identity: handle.identity,
+            identity: crate::startup_store::application_identity(&handle.identity),
             credential_key: handle.credential_key,
             backup_source: None,
             dirs: create_dirs(root.path()).expect("dirs"),
@@ -3348,10 +3348,9 @@ fn startup_names_the_server_and_the_node_separately() {
     let tmp = crate::test_tempdir().expect("tempdir");
     log_startup(
         &config_in(tmp.path()),
-        &plurx_core::cluster::ClusterIdentity {
-            cluster_id: "instance-1".to_owned(),
+        &plurx_core::storage::LocalIdentity {
+            instance_id: "instance-1".to_owned(),
             node_id: "node-2".to_owned(),
-            raft_id: 1,
         },
     );
 }
@@ -3561,7 +3560,7 @@ async fn boot_serve_and_drain_in_runtime(
                 plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
                 plurx_core::cluster::membership::MembershipManager::unavailable(),
             ),
-            identity: handle.identity,
+            identity: crate::startup_store::application_identity(&handle.identity),
             credential_key: handle.credential_key,
             backup_source: None,
             dirs: create_dirs(root).expect("dirs"),
@@ -4462,10 +4461,9 @@ async fn a_gdm_port_that_cannot_be_bound_is_a_warning_not_a_failure() {
 fn the_startup_line_names_both_identities_and_the_data_dir() {
     let tmp = crate::test_tempdir().expect("tempdir");
     let config = config_in(tmp.path());
-    let identity = plurx_core::cluster::ClusterIdentity {
-        cluster_id: "cluster-abc".to_owned(),
+    let identity = plurx_core::storage::LocalIdentity {
+        instance_id: "cluster-abc".to_owned(),
         node_id: "node-2".to_owned(),
-        raft_id: 1,
     };
 
     let logs = captured(|| log_startup(&config, &identity));

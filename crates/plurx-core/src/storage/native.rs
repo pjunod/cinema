@@ -339,6 +339,68 @@ fn validate_native_authority(data_dir: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// Legacy installations may have durable cluster admission even when the
+/// current configuration uses defaults. Read only the bounded ownership
+/// records under the directory lock; the database remains unopened.
+pub fn has_cluster_admission(lock: &NativeDirectoryLock) -> Result<bool, StoreError> {
+    use super::mode::{owned_path, read_record};
+
+    #[derive(serde::Deserialize)]
+    struct Admission {
+        admitted_role: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Peer {
+        raft_address: String,
+        api_address: String,
+    }
+    impl Peer {
+        fn is_private_loopback(&self) -> bool {
+            [&self.raft_address, &self.api_address]
+                .into_iter()
+                .all(|address| {
+                    address
+                        .parse::<std::net::SocketAddr>()
+                        .is_ok_and(|address| address.ip().is_loopback())
+                })
+        }
+    }
+    #[derive(serde::Deserialize)]
+    struct Membership {
+        local: Peer,
+        bootstrap: Vec<Peer>,
+        join_token_digest: Option<String>,
+        role: Option<String>,
+    }
+
+    let root = lock.data_dir();
+    let readdress = owned_path(root, Path::new("hiqlite-readdress.json"))?;
+    if readdress
+        .try_exists()
+        .map_err(|error| io("inspecting", &readdress, error))?
+    {
+        return Ok(true);
+    }
+    for name in [
+        "hiqlite/activation.json",
+        "hiqlite.incoming/activation.json",
+    ] {
+        let marker = owned_path(root, Path::new(name))?;
+        if read_record::<Admission>(&marker)?.is_some_and(|row| row.admitted_role.is_some()) {
+            return Ok(true);
+        }
+    }
+    let membership: Option<Membership> = read_record(&root.join("membership.json"))?;
+    Ok(membership.is_some_and(|row| {
+        row.join_token_digest.is_some()
+            || row.role.as_deref().is_some_and(|role| role != "voter")
+            || !row.local.is_private_loopback()
+            || row.bootstrap.len() > 1
+            || row.bootstrap.iter().any(|peer| !peer.is_private_loopback())
+    }))
+}
+
 /// Move a single-node replicated root aside. Returns where it went, or `None`
 /// when the directory holds no such root.
 fn retire_legacy_cluster_root(data_dir: &Path) -> Result<Option<PathBuf>, StoreError> {

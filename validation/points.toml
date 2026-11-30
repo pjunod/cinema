@@ -2044,6 +2044,8 @@ paths = [
   "crates/plurx-core/src/store/sqlite/lifecycle.rs",
   "crates/plurx-core/src/store/sqlite/lifecycle/**",
   "crates/plurx-core/src/store/sqlite/native_*.rs",
+  "crates/plurxd/src/startup_store.rs",
+  "crates/plurxd/tests/standalone_startup.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "unit-core"]
 depends_on = ["core.media"]

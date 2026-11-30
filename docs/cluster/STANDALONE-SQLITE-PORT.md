@@ -1,6 +1,6 @@
 # Standalone SQLite — port onto the cluster facade
 
-**Status:** open — slices 1, 1b and 2 merged. Slice 1c implements native Source authority.
+**Status:** open — slices 1, 1b, 1c and 2 merged. Slice 3 wires daemon startup.
 **Effort:** `E-0E89B1BBA5`, superseding [PR #1397](http://forge.lan:3000/noirr/plurx/pulls/1397).
 **Integration branch:** `effort/standalone-sqlite-v2`, cut from main `957e0cd8b`.
 
@@ -67,9 +67,15 @@ and redoes the daemon wiring at the facade.
   `ServingFence`, `MembershipManager`, replication and `hiqlite::` field moves
   into the `Raft` arm behind `cfg(feature = "cluster")`. The census stays at
   zero and additionally forbids cluster-mechanism types outside the backend.
-- **Store selection (plurxd bootstrap).** Standalone opens the native store;
-  a configured cluster opens `SelectedStore`. The decision is made once,
-  before producers and listeners exist.
+- **Store selection (plurxd bootstrap).** A daemon with default cluster
+  settings opens native SQLite. A custom credential-key path works with both
+  backends. Explicit cluster settings or durable cluster admission select
+  `SelectedStore`, including its interrupted-activation SQLite recovery
+  path. Standalone builds reject explicit cluster configuration before
+  creating storage directories. Startup holds the same directory lock from
+  backend selection through shutdown. The native backup provider uses the
+  running SQLite Store, and the existing restore command recognizes native
+  archives by their manifest.
 - **Cargo.** plurxd `default = []`, `cluster = ["plurx-core/hiqlite-store",
   "dep:hiqlite", "dep:hiqlite-wal"]`. CI builds both. A check proves the
   default normal/build graph names no `hiqlite`, `hiqlite-wal` or `openraft`.

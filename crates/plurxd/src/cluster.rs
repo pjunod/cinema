@@ -59,11 +59,17 @@
 
 #[cfg(feature = "cluster")]
 use plurx_core::cluster::membership::directory::{
-    roster_now, AppliedStanding, DirectoryReadCounts, RosterDirectory, RosterSnapshot,
+    roster_now, AppliedStanding, RosterDirectory, RosterSnapshot,
 };
 #[cfg(feature = "cluster")]
 use plurx_core::cluster::membership::MembershipManager;
-use plurx_core::cluster::membership_types::{ActivityPeer, LocalServingRole, MembershipError};
+use plurx_core::cluster::membership_types::{
+    ActivityPeer, LocalServingRole, MembershipError, PeerDirectoryReadCounts,
+};
+use plurx_core::cluster::replication_status::{
+    AppendTimingSnapshot, PassiveRaftMetricsView, SnapshotTransportStatus, WalStatusSnapshot,
+    DB_READ_POOL_WAIT_BOUNDS_NANOS,
+};
 
 use crate::serving_fence::{ServingAuthority, ServingFence};
 
@@ -1822,12 +1828,11 @@ impl Artwork {
 }
 
 /// Plain histogram values, paired with the exact producer bucket bounds.
-#[cfg(feature = "cluster")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReadPoolWait {
     pub(crate) count: u64,
     pub(crate) sum_nanos: u64,
-    pub(crate) buckets: [(u64, u64); hiqlite::DB_READ_POOL_WAIT_BOUNDS_NANOS.len()],
+    pub(crate) buckets: [(u64, u64); DB_READ_POOL_WAIT_BOUNDS_NANOS.len()],
 }
 #[cfg(feature = "cluster")]
 impl From<hiqlite::DbReadPoolWait> for ReadPoolWait {
@@ -1846,7 +1851,6 @@ impl From<hiqlite::DbReadPoolWait> for ReadPoolWait {
 }
 
 /// An already-observed writer reply outcome, with the producer's fixed label.
-#[cfg(feature = "cluster")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WriterReplyObservation {
     pub(crate) request: &'static str,
@@ -1873,62 +1877,56 @@ pub(crate) struct Observations {
     cluster: Cluster,
 }
 impl Observations {
-    #[cfg(feature = "cluster")]
-    pub(crate) fn append_timing(&self) -> hiqlite::AppendTimingSnapshot {
-        hiqlite::append_timing_observations()
+    pub(crate) fn append_timing(&self) -> Option<AppendTimingSnapshot> {
+        by_backend!(&self.cluster.backend,
+            raft(_) => Some(hiqlite::append_timing_observations()),
+            local(_) => None)
     }
+
     pub(crate) fn monitor_wake(&self) -> crate::serving_fence::MonitorWakeObservation {
         self.cluster.fence.monitor_wake_observation()
     }
 
     /// Process-wide atomics copied at scrape time, with no Store query.
-    #[cfg(feature = "cluster")]
-    pub(crate) fn read_pool_wait(&self) -> ReadPoolWait {
-        hiqlite::db_read_pool_wait().into()
+    pub(crate) fn read_pool_wait(&self) -> Option<ReadPoolWait> {
+        by_backend!(&self.cluster.backend,
+            raft(_) => Some(hiqlite::db_read_pool_wait().into()),
+            local(_) => None)
     }
 
-    /// Fixed-label writer counters; the underlying fixed array stays on stack.
-    #[cfg(feature = "cluster")]
-    pub(crate) fn writer_replies(&self) -> impl ExactSizeIterator<Item = WriterReplyObservation> {
-        hiqlite::db_writer_abandoned_replies()
-            .map(WriterReplyObservation::from)
-            .into_iter()
+    /// Fixed-label writer counters.
+    pub(crate) fn writer_replies(&self) -> Vec<WriterReplyObservation> {
+        by_backend!(&self.cluster.backend,
+            raft(_) => hiqlite::db_writer_abandoned_replies()
+                .into_iter().map(WriterReplyObservation::from).collect(),
+            local(_) => Vec::new())
     }
 
-    #[cfg(feature = "cluster")]
-    pub(crate) fn live_wal(
-        &self,
-    ) -> Option<plurx_core::cluster::migration::status::WalStatusSnapshot> {
+    pub(crate) fn live_wal(&self) -> Option<WalStatusSnapshot> {
         by_backend!(&self.cluster.backend,
             raft(raft) => raft.replication.wal_status_snapshot(),
             local(_) => None)
     }
-    #[cfg(feature = "cluster")]
-    pub(crate) fn local_transport(
-        &self,
-    ) -> Option<plurx_core::cluster::migration::status::SnapshotTransportStatus> {
+
+    pub(crate) fn local_transport(&self) -> Option<SnapshotTransportStatus> {
         by_backend!(&self.cluster.backend,
             raft(raft) => raft.replication.transport_status_snapshot(),
             local(_) => None)
     }
-    #[cfg(feature = "cluster")]
+
     pub(crate) async fn private_transport(
         &self,
-        raft_id: u64,
-    ) -> Result<Option<plurx_core::cluster::migration::status::SnapshotTransportStatus>, String>
-    {
+        _raft_id: u64,
+    ) -> Result<Option<SnapshotTransportStatus>, String> {
         by_backend!(&self.cluster.backend,
-            raft(raft) => raft.replication.peer_transport_status(raft_id).await,
+            raft(raft) => raft.replication.peer_transport_status(_raft_id).await,
             local(_) => Err("peer transport status requires replicated storage".to_owned()))
     }
 
-    #[cfg(feature = "cluster")]
-    pub(crate) fn raft(&self) -> plurx_core::cluster::migration::status::PassiveRaftMetricsView {
+    pub(crate) fn raft(&self) -> PassiveRaftMetricsView {
         by_backend!(&self.cluster.backend,
             raft(raft) => raft.replication.metrics_handle().snapshot(),
-            local(_) => plurx_core::cluster::migration::status::ReplicationMonitor::sqlite()
-                .metrics_handle()
-                .snapshot())
+            local(_) => PassiveRaftMetricsView::default())
     }
     pub(crate) fn members(
         &self,
@@ -2147,12 +2145,12 @@ impl Directory {
         })
     }
 
-    #[cfg(feature = "cluster")]
-    pub(crate) fn reads(&self) -> DirectoryReadCounts {
-        self.inner
-            .as_ref()
-            .map(RosterDirectory::reads)
-            .unwrap_or_default()
+    pub(crate) fn reads(&self) -> PeerDirectoryReadCounts {
+        #[cfg(feature = "cluster")]
+        if let Some(inner) = &self.inner {
+            return inner.reads();
+        }
+        PeerDirectoryReadCounts::default()
     }
 }
 
@@ -4342,11 +4340,12 @@ mod local_backend_tests {
 
     #[tokio::test]
     async fn sqlite_recovery_composes_local_backend_with_restart_drain() {
-        use plurx_core::cluster::migration::{select_daemon_store, HIQLITE_INCOMING_DIRNAME};
+        use plurx_core::cluster::migration::HIQLITE_INCOMING_DIRNAME;
 
         let data_dir = tempfile::tempdir().expect("recovery data directory");
         let mut config = plurx_core::config::Config::default();
         config.storage.data_dir = data_dir.path().to_owned();
+        config.cluster.advertise_host = "127.0.0.1".into();
         drop(
             plurx_core::cluster::open_store(&config)
                 .await
@@ -4355,11 +4354,29 @@ mod local_backend_tests {
         std::fs::create_dir(data_dir.path().join(HIQLITE_INCOMING_DIRNAME))
             .expect("mark an interrupted activation");
 
-        let selected = select_daemon_store(&config)
+        let observation = crate::StartupObservationHttp::new(config.server.bind);
+        let mut selected = crate::startup_store::StartupStore::open(&config, &observation)
             .await
-            .expect("select the SQLite recovery store");
-        let cluster = Cluster::compose(ClusterParts::of(&selected), &selected.applied_view());
+            .expect("select through daemon startup");
+        let prepared = selected.prepare().await.expect("prepare recovery store");
+        assert!(!prepared.source_layout_ready);
+        assert!(!data_dir.path().join(HIQLITE_INCOMING_DIRNAME).exists());
+        assert!(!data_dir
+            .path()
+            .join(plurx_core::storage::mode::MANIFEST_FILENAME)
+            .exists());
+        assert!(!std::fs::read_dir(data_dir.path())
+            .expect("list recovery directory")
+            .any(|entry| {
+                entry
+                    .expect("list recovery directory")
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(plurx_core::storage::native::RETIRED_CLUSTER_PREFIX)
+            }));
+        let cluster = Cluster::compose(prepared.cluster_parts, &prepared.applied);
         assert!(matches!(cluster.backend, Backend::Local(_)));
+        assert!(cluster.native_source_boot().is_none());
         assert!(cluster.try_restart_admission().await.is_some());
 
         let deadline = std::time::SystemTime::now() + Duration::from_secs(30);

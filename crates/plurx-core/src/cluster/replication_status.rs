@@ -6,6 +6,13 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "hiqlite-store")]
+pub use super::migration::status::{
+    PassiveRaftMetricsView, SnapshotTransportStatus, WalStatusSnapshot,
+};
+#[cfg(feature = "hiqlite-store")]
+pub use hiqlite::{AppendTimingSnapshot, DB_READ_POOL_WAIT_BOUNDS_NANOS};
+
 /// The durable backend serving this daemon process.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
