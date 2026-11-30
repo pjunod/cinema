@@ -112,6 +112,30 @@ class ServerEnhancement(unittest.TestCase):
         self.assertEqual(server_enhancement(session)["details"][0]["text"], "FEL: not used because processing is off")
 
 
+class PendingEnhancement(unittest.TestCase):
+    def session(self, **status):
+        return {"control": {"generation": GENERATION},
+                "enhancement_status": {"generation": GENERATION, **status}}
+
+    def test_a_pending_stage_is_one_pill_for_this_generation(self):
+        pending = badges.pending_enhancement(self.session(
+            stage="qualifying", blocking={"type": "job", "kind": "dv_title_scan", "file_id": 9}))
+        self.assertEqual(pending, {"stage": "qualifying", "label": "Enhancement · qualifying",
+                                   "waits": "waiting for the title scan"})
+        trial = badges.pending_enhancement(self.session(stage="preparing", blocking={"type": "slot_trial"}))
+        self.assertIn("not a job", trial["waits"])
+
+    def test_a_stale_declined_or_active_upgrade_shows_nothing(self):
+        stale = self.session(stage="qualifying")
+        stale["enhancement_status"]["generation"] = "other"
+        self.assertIsNone(badges.pending_enhancement(stale))
+        self.assertIsNone(badges.pending_enhancement(self.session(stage="declined", reason="no GPU")))
+        active = self.session(stage="preparing")
+        active["effective_processing"] = {"hdr10_enhanced": True}
+        self.assertIsNone(badges.pending_enhancement(active))
+        self.assertIsNone(badges.pending_enhancement({}))
+
+
 class RendererFacts(unittest.TestCase):
     def test_mapper_lines_classify(self):
         self.assertEqual(renderer_facts("shared native Dolby renderer", 998.6),

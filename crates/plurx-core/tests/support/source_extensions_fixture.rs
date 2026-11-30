@@ -1291,6 +1291,40 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
+/// Rewind the v151 Prepare request column to the v3 title extension, keeping
+/// every demand row and the AUTOINCREMENT sequence. A standing request would
+/// be lost, so the fixture must hold none.
+fn rewind_title_v4_to_v150(conn: &rusqlite::Connection) {
+    use title_extension_fixture::{
+        assert_title_fixture_generation, published_title_v3_restore_plan,
+    };
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("title prepare ordinal");
+    if version != 151 {
+        return;
+    }
+    assert_title_fixture_generation(conn, 4);
+    let requested: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM dv_title_jobs_demand WHERE prepare_until_ms IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("standing prepare requests");
+    assert_eq!(
+        requested, 0,
+        "historical fixture must not discard a Prepare request"
+    );
+    let mut plan = published_title_v3_restore_plan();
+    plan.push("PRAGMA user_version=150;".into());
+    within_fixture_savepoint(conn, || {
+        conn.execute_batch(&plan.join("\n"))
+            .expect("restore v3 title extension");
+        assert_title_fixture_generation(conn, 3);
+    });
+}
+
 /// Restore the historical title extension without dropping revisions or
 /// changing SQLite's AUTOINCREMENT sequence.
 fn rewind_title_v3_to_v138(conn: &rusqlite::Connection) {
@@ -1491,6 +1525,9 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
+    // Rewind appended extensions in reverse order: the title Prepare request
+    // (v151) is the newest, then the AI authority overlay and older ones.
+    rewind_title_v4_to_v150(conn);
     within_fixture_savepoint(conn, || {
         // The lease rewind also removes the v148 AI overlay. Keep the
         // intermediate ordinals inside this transaction.

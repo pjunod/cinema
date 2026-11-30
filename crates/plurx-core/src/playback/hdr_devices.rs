@@ -1,18 +1,15 @@
-//! What each signed-in playback device decodes, and how a version will play
-//! on it (Curator ADR 0031 §5 and §7).
+//! What each signed-in playback device decodes (Curator ADR 0031 §5), and a
+//! version's Dolby Vision facts line.
 //!
 //! Clients already send their capabilities with every playback decision
 //! ([`DeviceCaps`]); nothing kept them. This module is the record of the last
-//! document each device sent, the HDR summary Curator reads to derive a
-//! quality-profile order, and the one-line outcome the title page shows per
-//! device. The outcome is a readout of [`super::decide`] — the same verdict
-//! Play would reach — never a second opinion.
+//! document each device sent and the HDR summary Curator reads to derive a
+//! quality-profile order. How a version plays on the device that is asking
+//! is the decision's Picture row ([`super::picture`]), not a per-device list.
 
 use serde::Serialize;
 
 use super::caps::{DeviceCaps, LearnedLimit, Transfer};
-use super::{Decision, PlaybackMethod};
-use crate::domain::MediaFile;
 use crate::scan::dv_title::TitleElKind;
 use crate::store::playback_device_caps::MAX_STORED_DEVICE_CAPS_BYTES;
 
@@ -95,62 +92,6 @@ pub fn device_hdr(caps: &DeviceCaps) -> DeviceHdr {
         hlg: presents(Transfer::Hlg),
         hdr10plus: None,
         dv_profiles,
-    }
-}
-
-/// How one version plays on one device, in the title page's words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PlaysOn {
-    /// "Full FEL", "DV P8", "EL dropped · plays as 8.1", "HDR10 base layer".
-    pub label: String,
-    /// `direct_play`, `remux` or `transcode`.
-    pub method: &'static str,
-    /// The source has an enhancement layer this delivery does not carry.
-    pub el_dropped: bool,
-    /// The delivered picture is the version's own grade; false when it is a
-    /// fallback (a base layer, a tone-map), which the page shows as a caution.
-    pub full_quality: bool,
-}
-
-/// Describe a decision for a version. `el_kind` is what the complete-title
-/// scan found (FEL or MEL), when it has run.
-pub fn plays_on(file: &MediaFile, el_kind: Option<TitleElKind>, d: &Decision) -> PlaysOn {
-    let method = match d.method {
-        PlaybackMethod::DirectPlay => "direct_play",
-        PlaybackMethod::Remux => "remux",
-        PlaybackMethod::Transcode => "transcode",
-    };
-    let source_dv = file.dolby_vision.profile;
-    let source_el = file.dolby_vision.el_present == Some(true);
-    let (label, el_dropped, full) = match d.delivered_dynamic_range {
-        "dolby_vision" => match (d.delivered_dolby_vision_profile, source_el) {
-            (Some(7), true) => match el_kind {
-                Some(TitleElKind::Fel) => ("Full FEL".to_owned(), false, true),
-                Some(TitleElKind::Mel) => ("DV P7 MEL".to_owned(), false, true),
-                None => ("DV P7, both layers".to_owned(), false, true),
-            },
-            (_, true) => (
-                "EL dropped · plays as 8.1".to_owned(),
-                true,
-                el_kind != Some(TitleElKind::Fel),
-            ),
-            (Some(p), false) => (format!("DV P{p}"), false, true),
-            (None, false) => ("Dolby Vision".to_owned(), false, true),
-        },
-        "hdr10" if source_dv.is_some() => ("HDR10 base layer".to_owned(), source_el, false),
-        "hdr10" => ("HDR10".to_owned(), false, true),
-        "hlg" if source_dv.is_some() => ("HLG base layer".to_owned(), source_el, false),
-        "hlg" => ("HLG".to_owned(), false, true),
-        _ if file.hdr.as_deref().is_some_and(|h| h != "sdr") => {
-            ("SDR, tone-mapped".to_owned(), source_el, false)
-        }
-        _ => ("SDR".to_owned(), false, true),
-    };
-    PlaysOn {
-        label,
-        method,
-        el_dropped,
-        full_quality: full,
     }
 }
 
