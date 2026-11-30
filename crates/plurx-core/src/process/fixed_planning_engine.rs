@@ -1657,11 +1657,12 @@ mod tests {
                 .map(|arg| CString::new(*arg).expect("fixed engine argument"))
                 .collect()
         };
+        let empty = tempfile::NamedTempFile::new().expect("private empty standard input");
         let mut version = SealedLaunchSpec::test_executable(
             producer
                 .try_clone()
                 .expect("duplicate the held FFmpeg image"),
-            File::open("/dev/null").expect("empty standard input"),
+            File::open(empty.path()).expect("read-only empty standard input"),
             strings(&["ffmpeg", "-version"]),
             strings(&["LC_ALL=C"]),
         )
