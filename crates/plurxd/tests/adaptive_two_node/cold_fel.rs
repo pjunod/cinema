@@ -403,7 +403,15 @@ async fn control(
             "capabilities":{
                 "platform":"web", "max_height":2160, "codecs":["hevc"],
                 "dynamic_ranges":["sdr","hdr10","dolby_vision"],
-                "dual_player_preparation":true
+                "dual_player_preparation":true,
+                "decoder_caps":{
+                    "revision":1,
+                    "video":[{
+                        "codec":"hevc","profiles":["main10"],"available":true,
+                        "dynamic_ranges":["sdr","hdr10","dolby_vision"],
+                        "dv_profiles":[8],"max_height":2160
+                    }]
+                }
             },
             "acknowledgement":ack,
             "supported_actions":["hold","retry_resource","terminal","prepare_replacement"]
