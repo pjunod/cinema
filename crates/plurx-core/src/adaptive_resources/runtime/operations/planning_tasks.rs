@@ -686,6 +686,7 @@ impl NodeResourceRuntime {
         if !bundle.installed || bundle.roles.len() != 2 {
             return Err(OperationError::State);
         }
+        tracing::debug!("original planning joined its installed reservation");
         // Epoch/drain/overage gates new entry, never the join of tasks that
         // this SAME original P already registered and may have released.
         let registered = bundle.roles[0]
@@ -737,7 +738,14 @@ impl NodeResourceRuntime {
                 {
                     return Err(OperationError::State);
                 }
-                self.finish_transition(bundle_id, role).await?;
+                self.finish_transition(bundle_id, role)
+                    .await
+                    .inspect_err(|_| {
+                        tracing::debug!(
+                            armed_members = role.armed.len(),
+                            "original planning root arm did not settle"
+                        );
+                    })?;
             }
         }
         let binding = role.binding;
@@ -746,6 +754,7 @@ impl NodeResourceRuntime {
         // either latch, so a closed window settles RegisteredNeverEntered
         // instead of reaching the tasks and becoming retained uncertainty.
         if super::entry_window_closed(task.continuous_entry_deadline.as_ref(), deadline) {
+            tracing::debug!("original planning cutoff closed before native entry");
             return Err(OperationError::Deadline);
         }
         if !task.entered {
@@ -820,6 +829,11 @@ impl NodeResourceRuntime {
                     engine_start,
                 )
                 .is_ok();
+            tracing::debug!(
+                probe_released,
+                engine_released,
+                "original planning native latches resolved"
+            );
             if !probe_released || !engine_released {
                 // Each failed release drops only its own unopened sender.
                 // An earlier sibling may already own native work: retain and
@@ -834,7 +848,10 @@ impl NodeResourceRuntime {
         if let Some(original) = task.probe.as_mut() {
             let joined = tokio::time::timeout_at(deadline.into(), original)
                 .await
-                .map_err(|_| OperationError::Deadline)?;
+                .map_err(|_| {
+                    tracing::debug!("original planning probe join timed out");
+                    OperationError::Deadline
+                })?;
             task.probe = None;
             let native = match joined {
                 Ok(ProbeTaskOutcome::Native(Ok(native))) => Some(native),
@@ -882,6 +899,7 @@ impl NodeResourceRuntime {
                         .ok_or(OperationError::State)?,
                 )
                 .inspect_err(|error| {
+                    tracing::debug!("original planning probe closure did not verify");
                     #[cfg(all(test, feature = "fixtures"))]
                     eprintln!("original planning probe completion proof refused: {error:?}");
                     #[cfg(not(all(test, feature = "fixtures")))]
@@ -907,7 +925,10 @@ impl NodeResourceRuntime {
             let plan_sha256 = v2::engine_task_plan_sha256(&task.engine_plan)?;
             let joined = tokio::time::timeout_at(deadline.into(), original)
                 .await
-                .map_err(|_| OperationError::Deadline)?;
+                .map_err(|_| {
+                    tracing::debug!("original planning engine join timed out");
+                    OperationError::Deadline
+                })?;
             task.engine = None;
             let native = match joined {
                 Ok(EngineTaskOutcome::Native(Ok(native))) => Some(native),
@@ -920,6 +941,11 @@ impl NodeResourceRuntime {
                     None
                 }
                 Ok(EngineTaskOutcome::Native(Err(failure))) => {
+                    tracing::debug!(
+                        phase = ?failure.phase,
+                        kind = ?failure.error.kind(),
+                        "original planning engine failed; retaining native owners for cleanup"
+                    );
                     #[cfg(all(test, feature = "fixtures"))]
                     eprintln!(
                         "original planning engine native failure: phase={:?}, error={:?}",
@@ -944,7 +970,10 @@ impl NodeResourceRuntime {
             };
             if let Some(native) = native {
                 let known =
-                    FixedEngineKnownClosed::from_joined_original(native, task.engine_plan.clone())?;
+                    FixedEngineKnownClosed::from_joined_original(native, task.engine_plan.clone())
+                        .inspect_err(|_| {
+                            tracing::debug!("original planning engine closure did not verify");
+                        })?;
                 let (report, closure) = known.split();
                 task.engine_observed = Some(v2::FixedPlanningEngineTaskObservedV2 {
                     member_id: task.engine_plan.member_id,

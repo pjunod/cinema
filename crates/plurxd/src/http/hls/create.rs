@@ -1176,6 +1176,7 @@ async fn prepare_claimed_adaptive_origin(
             key: claim.key.clone(),
             worker: prepared.worker.clone(),
         };
+        let selection_started = std::time::Instant::now();
         match state
             .store
             .select_adaptive_winner(&selection)
@@ -1184,7 +1185,14 @@ async fn prepare_claimed_adaptive_origin(
         {
             AttemptMutation::Applied(known) | AttemptMutation::Replay(known)
                 if known.binding == claim.binding
-                    && known.winner_attempt_id == Some(claim.key.attempt_id) => {}
+                    && known.winner_attempt_id == Some(claim.key.attempt_id) =>
+            {
+                tracing::debug!(
+                    attempt_id = %claim.key.attempt_id,
+                    elapsed_ms = selection_started.elapsed().as_millis(),
+                    "selected the original adaptive Winner"
+                );
+            }
             _ => {
                 return Err(ApiError::ServiceUnavailable(
                     "adaptive Winner selection is uncertain".into(),
@@ -5743,11 +5751,9 @@ async fn create_with_purpose_attempt(
                 if continuous.is_some() {
                     return Err(continuous_handoff_pending(&route.session_id));
                 }
-                return Err(ApiError::typed(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "media_session_handoff_pending",
-                    "the predecessor owner has not completed session handoff yet; retry shortly",
-                ));
+                // The original request owns a durable session whose
+                // publication is pending. Replay the same Create to join it.
+                return Err(create_still_starting("this session is still being published"));
             }
             MediaSessionRequestClaim::Resolved(_) => {
                 return Err(ApiError::typed(

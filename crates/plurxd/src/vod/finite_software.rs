@@ -344,6 +344,10 @@ impl FiniteSoftwareProducer {
         self.trial.as_ref().map(|trial| trial.allocation.cleanup_by)
     }
 
+    pub(super) fn trial_stop_cutoff(&self) -> Option<Instant> {
+        self.trial.as_ref().map(|trial| trial.allocation.stop_by)
+    }
+
     pub(super) fn begin_trial_adoption(&self) -> Result<(), String> {
         let Some(trial) = self.trial.as_ref() else {
             return Ok(());

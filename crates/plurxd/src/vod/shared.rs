@@ -769,6 +769,26 @@ impl PreparedAttemptRendition {
             .trial_cleanup_cutoff()
     }
 
+    pub(crate) fn trace_trial_stop(&self, phase: &'static str) {
+        if !tracing::enabled!(target: "plurxd::vodserve", tracing::Level::DEBUG) {
+            return;
+        }
+        if let Some(cutoff) = self
+            .rendition()
+            .dir
+            .finite_producer()
+            .and_then(|producer| producer.trial_stop_cutoff())
+        {
+            tracing::debug!(
+                target: "plurxd::vodserve",
+                rendition = %self.rendition().key,
+                phase,
+                stop_remaining_ms = cutoff.saturating_duration_since(Instant::now()).as_millis(),
+                "original finite trial adoption cutoff"
+            );
+        }
+    }
+
     pub(crate) fn begin_trial_adoption(&self) -> Result<(), String> {
         self.rendition()
             .dir

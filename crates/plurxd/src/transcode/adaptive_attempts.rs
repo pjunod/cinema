@@ -2975,12 +2975,18 @@ impl super::TranscodeManager {
             .principal
             .local_user_id()
             .ok_or("adaptive selected worker requires a local user")?;
+        if let PreparedWorkerProduct::Finite(pending) = &rich.pending {
+            pending.trace_trial_stop("before_viewer_lookup");
+        }
         let user = self
             .store
             .get_user(user_id)
             .await
             .map_err(|error| format!("reading adaptive viewer: {error}"))?
             .ok_or("adaptive viewer disappeared before Adopt")?;
+        if let PreparedWorkerProduct::Finite(pending) = &rich.pending {
+            pending.trace_trial_stop("after_viewer_lookup");
+        }
         if adopted_terminal_requested_bytes(&adoption.binding, &adoption.key, &adoption.worker)
             .is_none_or(|bytes| bytes > attempt_root::FENCE_BYTES)
         {
@@ -4149,6 +4155,10 @@ impl super::TranscodeManager {
         {
             return Err("adaptive attempt changed before Prepared".into());
         }
+        // The selected recipe is already frozen. Hash it before waking
+        // the original trial so this work cannot consume its stop budget.
+        let recipe_digest = selected_recipe_digest(&rich.selected_recipe_json)
+            .map_err(|error| format!("adaptive route digest: {error}"))?;
         let (prepared_handle_digest, output_digest) = match &mut rich.pending {
             PreparedWorkerProduct::Finite(pending) => {
                 let cleanup_by = pending.trial_cleanup_cutoff();
@@ -4173,8 +4183,6 @@ impl super::TranscodeManager {
             }
             PreparedWorkerProduct::ProcessedFel(pending) => pending.binding()?,
         };
-        let recipe_digest = selected_recipe_digest(&rich.selected_recipe_json)
-            .map_err(|error| format!("adaptive route digest: {error}"))?;
         let held_source_version = match (&rich.claim.binding.source_scope, &rich.pending) {
             (Some(_), PreparedWorkerProduct::Finite(pending)) => {
                 Some(pending.held_source_version()?)
@@ -4234,6 +4242,9 @@ impl super::TranscodeManager {
                             && attempt.phase == AttemptPhase::Prepared
                     }) =>
             {
+                if let PreparedWorkerProduct::Finite(pending) = &rich.pending {
+                    pending.trace_trial_stop("prepared_committed");
+                }
                 let preview = rich
                     .preview_json
                     .as_ref()

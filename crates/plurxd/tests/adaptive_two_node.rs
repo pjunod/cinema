@@ -120,7 +120,11 @@ impl Daemon {
             .env("PLURX_HWACCEL", "software")
             .env(
                 "PLURX_LOG",
-                "info,plurxd::http::hls=debug,plurxd::transcode=debug,plurxd::media_sessions=debug",
+                concat!(
+                    "info,plurxd::http::hls=debug,plurxd::transcode=debug,",
+                    "plurxd::media_sessions=debug,",
+                    "plurx_core::adaptive_resources::runtime::operations::planning_tasks=debug"
+                ),
             )
             .stdin(Stdio::null())
             .stdout(Stdio::from(output))
