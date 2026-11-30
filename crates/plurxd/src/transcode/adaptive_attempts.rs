@@ -1765,6 +1765,10 @@ impl super::TranscodeManager {
                 handoff_planning_cleanup(&mut planning);
                 return Err(error);
             }
+            tracing::debug!(
+                attempt_id = %entry.attempt_id(),
+                "adaptive planning retained the original remote grant"
+            );
         } else if let Some(local) = entry.local_cutoff.clone() {
             // A local create retains its own original cutoff on the SAME
             // charged P owner before source entry, exactly as a grant does.
@@ -1788,6 +1792,10 @@ impl super::TranscodeManager {
             handoff_planning_cleanup(&mut planning);
             return Err(format!("acquiring adaptive fixed planning inputs: {error}"));
         }
+        tracing::debug!(
+            attempt_id = %entry.attempt_id(),
+            "adaptive planning acquired the original probe inputs"
+        );
         let report = match owner.collect_and_refine(deadline).await {
             Ok(report) => report,
             Err(error) => {
@@ -1809,6 +1817,10 @@ impl super::TranscodeManager {
         }
         // Keep the original P owner and Unknown peak active while the fresh
         // report is parsed and the pure recipe's actual capacity is checked.
+        tracing::debug!(
+            attempt_id = %entry.attempt_id(),
+            "adaptive planning collected the original probe report"
+        );
         Ok((report, application_metadata_bytes))
     }
 
@@ -2600,6 +2612,10 @@ impl super::TranscodeManager {
                 .map_err(|error| error.to_string())?,
         );
         entry.finish_adaptive_fixed_planning(deadline).await?;
+        tracing::debug!(
+            attempt_id = %entry.attempt_id(),
+            "adaptive FEL completed fixed planning"
+        );
         let unsettled_window = std::sync::atomic::AtomicBool::new(false);
         let prepared = self
             .prepare_adaptive_fel(
@@ -2639,16 +2655,22 @@ impl super::TranscodeManager {
         {
             return Err("processed preparation lost its serving generation".into());
         }
-        self.record_adaptive_product(
-            entry,
-            request.claim.clone(),
-            selected_recipe_json,
-            PreparedWorkerProduct::ProcessedFel(Box::new(pending)),
-            settings,
-            deadline,
-            requested_bytes,
-        )
-        .await
+        let recorded = self
+            .record_adaptive_product(
+                entry,
+                request.claim.clone(),
+                selected_recipe_json,
+                PreparedWorkerProduct::ProcessedFel(Box::new(pending)),
+                settings,
+                deadline,
+                requested_bytes,
+            )
+            .await?;
+        tracing::debug!(
+            attempt_id = %entry.attempt_id(),
+            "adaptive FEL recorded the prepared worker"
+        );
+        Ok(recorded)
     }
 
     pub(crate) fn begin_adaptive_adopt(
