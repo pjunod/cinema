@@ -273,11 +273,23 @@ FIRECRACKER_RUST_GATE_WORKFLOW_SHA256 = '2e26c8d0a20fa08ed306e4d9c37128d8c0ead22
 
 # Reviewed recovery recipe after the standard mirror guard projection. The
 # preflight producer, workspace commands and container bounds are unchanged.
-# The workspace check requires
-# the compile runner label for the daemon and unpartitioned paths. The real
+# The workspace check requires the compile runner label for the daemon and
+# unpartitioned paths. The real
 # daemon fixture's separate job checks its private scratch filesystem.
 DAEMON_RECOVERY_WORKFLOW_SHA256 = '096127dbddb832908ef1e86116c22b4f5a627c47384fa4ec7f70b7a03de5cc84'
 DAEMON_RECOVERY_OFFICIAL_RUST_CHECK_SHA256 = '12b6286a455dad847a9e26e49a5dd67a2aafe6a4a72315a59a788abc03e2dae0'
+
+# Each exact coverage overlay projects to its own verified coverage-off recipe.
+COVERAGE_WORKFLOW_SHA256 = '909be43410fb057993044306d6a2d9663539823c33ff17d72be98dc0fdb554c1'
+COVERAGE_WORKFLOW_BASE = 'eb67b9d33aed92403168c6c3f9b541d1f8b4ad3f'
+DAEMON_RECOVERY_COVERAGE_WORKFLOW_SHA256 = '80e1bc8b14852e14904cc573e369b2ae03cd0dedc6b71fd9a5b9a4ec793088cb'
+DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
+COVERAGE_WORKFLOW_BASES = {
+    COVERAGE_WORKFLOW_SHA256: (COVERAGE_WORKFLOW_BASE, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256),
+    DAEMON_RECOVERY_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+}
 
 
 def continuation_preflight_recipe(raw):
@@ -286,6 +298,12 @@ def continuation_preflight_recipe(raw):
     import hashlib
     from validation import source_gate_repair as continuation
     workflow_digest = hashlib.sha256(raw).hexdigest()
+    if workflow_digest in COVERAGE_WORKFLOW_BASES:
+        baseline, baseline_digest = COVERAGE_WORKFLOW_BASES[workflow_digest]
+        raw = retention.git_bytes(baseline, '.github/workflows/ci.yml')
+        receipts.require(raw is not None and hashlib.sha256(raw).hexdigest() == baseline_digest,
+                         'Reviewed uninstrumented coverage baseline is missing')
+        workflow_digest = baseline_digest
     receipts.require(workflow_digest in (
         continuation.WORKFLOW_SHA256, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256,
         DAEMON_RECOVERY_WORKFLOW_SHA256,
@@ -365,6 +383,8 @@ def require_native_inputs(inputs):
 
 
 def authenticate_native_inputs(api, inputs, binding, repository, prior):
+    receipts.require(inputs.get('measure_coverage') in (None, '', False, 'false'),
+                     'Coverage qualification is not a native workspace-test producer')
     digest = inputs.get('retained_units_sha256')
     attachment = inputs.get('retained_units_attachment_id')
     uuid = inputs.get('retained_units_attachment_uuid')

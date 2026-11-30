@@ -178,7 +178,7 @@ ORDER BY job.id
 "#;
 
 /// Closed metric labels: persisted unknown kinds never become labels.
-pub const JOB_METRIC_KINDS: [&str; 23] = [
+pub const JOB_METRIC_KINDS: [&str; 24] = [
     "transcode_prepare",
     "fragment_index_build",
     "artifact_hydrate",
@@ -202,6 +202,7 @@ pub const JOB_METRIC_KINDS: [&str; 23] = [
     "subtitle_text_translate_artifact",
     "fragment_index_publish",
     "dv_refit",
+    "split_true_hd_prepare",
 ];
 pub const JOB_METRIC_STATES: [&str; 6] = [
     "queued",

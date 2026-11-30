@@ -3154,6 +3154,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/backup.rs" = 1
 "crates/plurxd/src/cachekeep.rs" = 4
 "crates/plurxd/src/cluster.rs" = 7
+# Two awaited blocking owners scan the held spool and materialize verified fragments.
+"crates/plurxd/src/copy_analysis/truehd_artifact.rs" = 2
 "crates/plurxd/src/copy_analysis/work.rs" = 3
 "crates/plurxd/src/copyrange/observed.rs" = 2
 "crates/plurxd/src/copyrange/pipes.rs" = 2
@@ -3273,11 +3275,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/live_tv/dvr.rs" = 3
 "crates/plurxd/src/live_tv/dvr/capture_owner.rs" = 5
 "crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs" = 5
-"crates/plurxd/src/live_tv/dvr/tests.rs" = 12
+"crates/plurxd/src/live_tv/dvr/tests.rs" = 13
 "crates/plurxd/src/live_tv/tests.rs" = 31
 "crates/plurxd/src/macos_video.rs" = 4
 # Startup owns the superseded direct-source reconciliation loop.
-"crates/plurxd/src/main.rs" = 70
+"crates/plurxd/src/main.rs" = 69
 "crates/plurxd/src/media_pool.rs" = 6
 "crates/plurxd/src/media_sessions.rs" = 10
 "crates/plurxd/src/media_sessions/route_view_tests.rs" = 4
@@ -3328,7 +3330,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/source_probe/refit_work_tests.rs" = 2
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 5
 "crates/plurxd/src/startup_tests.rs" = 27
-"crates/plurxd/src/state.rs" = 23
+# The node starts one split TrueHD worker at a time under its working guard.
+"crates/plurxd/src/state.rs" = 24
 "crates/plurxd/src/state/tests.rs" = 21
 "crates/plurxd/src/storeprobe.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work.rs" = 1
@@ -5046,6 +5049,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/cluster.rs" = 10
 "crates/plurxd/src/copy_analysis/gap_fill_tests.rs" = 1
 "crates/plurxd/src/copy_analysis/physical.rs" = 3
+# The worker pressure interval cancels and awaits its held-source work before returning.
+"crates/plurxd/src/copy_analysis/truehd_work.rs" = 1
 "crates/plurxd/src/copyrange/census.rs" = 1
 "crates/plurxd/src/copyrange/meter.rs" = 5
 "crates/plurxd/src/copyrange/observed.rs" = 5
@@ -5199,7 +5204,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/live_tv/dvr.rs" = 15
 "crates/plurxd/src/live_tv/dvr/capture_owner.rs" = 6
 "crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs" = 13
-"crates/plurxd/src/live_tv/dvr/tests.rs" = 11
+"crates/plurxd/src/live_tv/dvr/tests.rs" = 13
 "crates/plurxd/src/live_tv/resource.rs" = 6
 "crates/plurxd/src/live_tv/tests.rs" = 89
 "crates/plurxd/src/live_tv/videotoolbox_tests.rs" = 4
@@ -5349,9 +5354,12 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/vod/serve/end.rs" = 4
 "crates/plurxd/src/vod/serve/quality.rs" = 3
 "crates/plurxd/src/vod/serve/serve.rs" = 4
+# Opening the prepared soundtrack shares the request deadline.
+"crates/plurxd/src/vod/serve/split.rs" = 1
 "crates/plurxd/src/vod/shared.rs" = 6
 "crates/plurxd/src/vod/startup_prediction.rs" = 3
-"crates/plurxd/src/vod/tests/chunk_01.rs" = 5
+# The cold hardware test waits for the live waiter before releasing indexing.
+"crates/plurxd/src/vod/tests/chunk_01.rs" = 7
 "crates/plurxd/src/vod/tests/chunk_02.rs" = 22
 "crates/plurxd/src/vod/tests/chunk_03.rs" = 45
 "crates/plurxd/src/vod/tests/copy_preparation.rs" = 12
@@ -5362,7 +5370,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/vod/tests/preparation_storage.rs" = 4
 "crates/plurxd/src/vod/tests/retained_durable.rs" = 3
 "crates/plurxd/src/vod/tests/source_lifetime.rs" = 8
-"crates/plurxd/src/vodencode.rs" = 15
+# The cold hardware owner polls for background yield within its placement deadline.
+"crates/plurxd/src/vodencode.rs" = 16
 # run 9504 A1 fallback test bounds the live wait and the admitted create (+3).
 "crates/plurxd/src/vodencode_manager_tests.rs" = 13
 # run 9504: ordinary_auto/explicit_vod bound the Live attach after background yields (+1).
@@ -7653,7 +7662,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/fragindex.rs" = 3
 "crates/plurxd/src/fragindex/refit_acceptance_tests.rs" = 1
 "crates/plurxd/src/fragindex/tests.rs" = 12
-"crates/plurxd/src/hevc_census.rs" = 6
+"crates/plurxd/src/hevc_census.rs" = 7
 "crates/plurxd/src/http/chapter_thumbs.rs" = 1
 "crates/plurxd/src/http/images.rs" = 1
 "crates/plurxd/src/http/images/tests.rs" = 2
@@ -7806,7 +7815,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/fragindex.rs" = 1
 "crates/plurxd/src/fragindex/refit_acceptance_tests.rs" = 1
 "crates/plurxd/src/fragindex/tests.rs" = 5
-"crates/plurxd/src/hevc_census.rs" = 5
+# The brokered census test re-executes the test image (#2049).
+"crates/plurxd/src/hevc_census.rs" = 6
 "crates/plurxd/src/http/activity_starts/tests.rs" = 3
 "crates/plurxd/src/http/browse.rs" = 2
 "crates/plurxd/src/http/cluster_operations.rs" = 1
@@ -9517,6 +9527,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd/src/dv_runtime.rs" = 2
 "crates/plurxd/src/ffmpeg.rs" = 11
 "crates/plurxd/src/fragindex.rs" = 1
+"crates/plurxd/src/hevc_census.rs" = 1
 "crates/plurxd/src/http/jellyfin/tests.rs" = 1
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd/src/http/stream.rs" = 1

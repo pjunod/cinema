@@ -1501,15 +1501,10 @@ impl VodServe {
             } else {
                 None
             };
-            let playlist = if let Some(audio) = encoding.shared_audio.as_ref() {
-                plurx_core::transcode::VodSharedAudioRendition::from_verified_init(
-                    &encoding.plan,
-                    audio,
-                    &init,
-                    &found.rendition.key,
-                    &encoding.source_object_version,
-                )
-                .and_then(|audio| audio.media_playlist(&found.rendition.plan))
+            let playlist = if encoding.shared_audio.is_some() {
+                encoding
+                    .verified_soundtrack(&init, &found.rendition.key)
+                    .and_then(|audio| audio.media_playlist(&found.rendition.plan))
             } else {
                 plurx_core::transcode::VodVideoRung::from_verified_init(
                     &found.rendition.recipe.file,

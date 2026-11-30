@@ -35,6 +35,7 @@ mod pipeline;
 pub mod progress;
 mod recipe;
 pub mod split_master;
+pub mod truehd;
 mod vod;
 mod vod_copy_layout;
 

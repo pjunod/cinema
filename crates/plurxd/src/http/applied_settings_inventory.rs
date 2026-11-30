@@ -870,6 +870,9 @@ const PLAN_CALLS: &[(&str, &str, &str, &str)] = &[
     ("transcode/manager/create.rs", "prepare_processed_upgrade_with_source", "prepare_vod_encoding_with_source", "None"),
     ("transcode/manager/create.rs", "prepare_source_vod_encoding", "prepare_vod_encoding_with_source", "None"),
     ("transcode/manager/create.rs", "prepare_source_vod_encoding", "refuse_unadmittable_encoding", "None"),
+    // The split copy's soundtrack is prepared independently of the video
+    // start plan. Fresh and resurrected sessions both use this child planner.
+    ("transcode/manager/create.rs", "prepare_vod_split_soundtracks", "prepare_vod_encoding_with_source", "None"),
     ("transcode/manager/create.rs", "prepare_vod_encoding_noting", "prepare_vod_encoding_with_source", "plan"),
     ("transcode/manager/create.rs", "prepare_vod_encoding_noting", "refuse_unadmittable_encoding", "plan"),
     ("transcode/manager/create.rs", "prepare_vod_encoding_with_preference", "prepare_vod_encoding_noting", "None"),

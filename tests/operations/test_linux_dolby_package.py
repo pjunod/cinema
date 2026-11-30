@@ -715,6 +715,25 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             with self.assertRaisesRegex(ValueError, "shipping TrueHD MAT patch changed"):
                 module.validate_shipping_package(package)
 
+    def test_shipping_runtime_binds_hls_seek_source_offer(self):
+        module = recipe()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            with self.assertRaisesRegex(ValueError, "shipping HLS seek patch is missing or changed"):
+                module.validate_shipping_package(package, require_hls_seek=True)
+            source = (Path(__file__).resolve().parents[2] / "scripts/linux-video-ffmpeg-patches"
+                      / "0003-anchor-hls-seeks-to-first-output-packet.patch")
+            facts["source"]["hls_seek_patch_sha256"] = module.sha(source)
+            (package / "provenance/linux-dolby-package.json").write_text(json.dumps(facts))
+            offered = package / "provenance/source-offer" / source.name
+            offered.parent.mkdir()
+            offered.write_bytes(source.read_bytes())
+            self.assertEqual(module.validate_shipping_package(package, require_hls_seek=True), facts)
+            offered.write_bytes(b"replacement patch")
+            with self.assertRaisesRegex(ValueError, "shipping HLS seek patch is missing or changed"):
+                module.validate_shipping_package(package)
+
     def test_installed_runtime_verification_refuses_missing_changed_or_ambiguous_provider_manifests(self):
         module = recipe()
         with tempfile.TemporaryDirectory() as directory:

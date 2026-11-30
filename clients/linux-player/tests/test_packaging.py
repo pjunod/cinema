@@ -7,6 +7,8 @@ capabilities of the selected system mpv.
 import configparser
 import glob
 import hashlib
+import importlib.util
+import io
 import os
 import re
 import shutil
@@ -22,6 +24,70 @@ ROOT = support.PACKAGE_ROOT
 
 
 class Packaging(unittest.TestCase):
+    def test_companion_assets_use_scoped_attachment_ids(self):
+        path = os.path.join(ROOT, "packaging/attach-apt-release.py")
+        spec = importlib.util.spec_from_file_location("attach_apt_release", path)
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        origin = "https://forge.invalid"
+        attachment = "01234567-89ab-cdef-0123-456789abcdef"
+        asset = {
+            "name": "SHA256SUMS",
+            "uuid": attachment,
+            "browser_download_url": "https://different.invalid/draft-download",
+        }
+        self.assertEqual(
+            release.companion_assets([asset], origin),
+            {"SHA256SUMS": f"{origin}/attachments/{attachment}"},
+        )
+        with self.assertRaises(ValueError):
+            release.companion_assets([asset, asset], origin)
+        with self.assertRaises(ValueError):
+            release.companion_assets([{**asset, "uuid": "../wrong"}], origin)
+
+    def test_companion_oidc_reads_only_scoped_attachments(self):
+        path = os.path.join(ROOT, "packaging/attach-apt-release.py")
+        spec = importlib.util.spec_from_file_location("attach_apt_release", path)
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        origin = "https://forge.invalid"
+        endpoint = f"{origin}/api/actions/_apis/pipelines/workflows/41/idtoken"
+        attachment = f"{origin}/attachments/01234567-89ab-cdef-0123-456789abcdef"
+        environment = {
+            "CINEMA_RELEASE_ATTACHMENT_AUDIENCE": "u:1:01234567-89ab-cdef-0123-456789abcdef",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": f"{endpoint}?placeholder=true",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc-request-test-token",
+        }
+        opener = mock.Mock()
+        opener.open.side_effect = [io.BytesIO(b'{"value":"test.read.token"}'),
+                                   io.BytesIO(b"staged manifest")]
+        with mock.patch.dict(os.environ, environment):
+            read_attachment = release.oidc_attachment_reader(opener, origin)
+            with read_attachment(attachment) as response:
+                self.assertEqual(response.read(), b"staged manifest")
+            for invalid in (attachment.replace(origin, "https://other.invalid"),
+                            f"{origin}/api/v1/repos/o/r/releases", attachment + "?foo=bar"):
+                with self.assertRaisesRegex(ValueError, "protected byte route"):
+                    read_attachment(invalid)
+
+        mint, download = [call.args[0] for call in opener.open.call_args_list]
+        self.assertEqual(
+            mint.full_url,
+            f"{endpoint}?placeholder=true&audience=u%3A1%3A01234567-89ab-cdef-0123-456789abcdef",
+        )
+        self.assertEqual(mint.get_header("Authorization"), "Bearer oidc-request-test-token")
+        self.assertEqual(download.full_url, attachment)
+        self.assertEqual(download.get_header("Authorization"), "Bearer test.read.token")
+        self.assertEqual(download.get_method(), "GET")
+
+        opener.reset_mock()
+        for invalid in (f"https://other.invalid{endpoint.removeprefix(origin)}",
+                        f"{origin}/other/path", f"{endpoint}?audience=already-set"):
+            with mock.patch.dict(os.environ, environment | {"ACTIONS_ID_TOKEN_REQUEST_URL": invalid}):
+                with self.assertRaisesRegex(ValueError, "Unexpected Forgejo Actions OIDC endpoint"):
+                    release.oidc_attachment_reader(opener, origin)
+        opener.open.assert_not_called()
+
     def test_desktop_entry_handles_the_scheme(self):
         entry = configparser.ConfigParser(interpolation=None)
         entry.optionxform = str
