@@ -1,3 +1,11 @@
+static FRESH_FOREGROUND_ADMISSION: crate::vodencode::FiniteAdmissionRequest =
+    crate::vodencode::FiniteAdmissionRequest {
+        priority: crate::admission::Priority::Live,
+        prepared: None,
+        start_seconds: 0.0,
+        successor: None,
+    };
+
 // Qualification fixture: Linux, a real selected local store, and a real
 // FFmpeg/FFprobe installation with libx264 and physical headroom for one
 // retained S plus one additional unknown-peak producer. Missing tools or
@@ -576,6 +584,7 @@ async fn ordinary_selected_finite_vod_retains_s_reuses_producer_claim_and_refund
         rendition.recipe.clone(),
         rendition.plan.clone(),
         &vod_settings,
+        &FRESH_FOREGROUND_ADMISSION,
     )
     .await
     .expect("new finite R admission while S is retained");
@@ -1021,6 +1030,7 @@ async fn ordinary_collector_installed_dormant_r_joins_original_driver_and_refund
         fixture.recipe.clone(),
         fixture.plan.clone(),
         &fixture.settings,
+        &FRESH_FOREGROUND_ADMISSION,
     )
     .await
     .expect("same-key real R restart while incoming guard owns the original mutex");
@@ -1267,6 +1277,7 @@ async fn finite_metadata_wait_abandonment(exhaust_deadline: bool, collected: boo
         fixture.recipe.clone(),
         fixture.plan.clone(),
         &fixture.settings,
+        &FRESH_FOREGROUND_ADMISSION,
     )
     .await;
     let error = match refused {
@@ -1316,7 +1327,16 @@ async fn finite_metadata_wait_abandonment(exhaust_deadline: bool, collected: boo
         let plan = fixture.plan.clone();
         let settings = fixture.settings.clone();
         tokio::spawn(async move {
-            finite_software::build(&shared, &key, None, recipe, plan, &settings).await
+            finite_software::build(
+                &shared,
+                &key,
+                None,
+                recipe,
+                plan,
+                &settings,
+                &FRESH_FOREGROUND_ADMISSION,
+            )
+            .await
         })
     };
     let held = pause.reached().await;
@@ -1512,6 +1532,7 @@ async fn dropped_finite_build_before_publication_keeps_its_original_cleanup_arm(
         fixture.recipe.clone(),
         fixture.plan.clone(),
         &fixture.settings,
+        &FRESH_FOREGROUND_ADMISSION,
     )
     .await
     .expect("accepted dormant finite build");
@@ -1669,6 +1690,7 @@ async fn finite_operator_zero_cache_budget_refuses_before_original_r_entry() {
         fixture.recipe.clone(),
         fixture.plan.clone(),
         &fixture.settings,
+        &FRESH_FOREGROUND_ADMISSION,
     )
     .await;
     let error = result
@@ -2618,6 +2640,7 @@ async fn finite_vod_reclaim_fixture(exhaust_deadline: bool) {
         recipe,
         fixture.plan.clone(),
         &fixture.settings,
+        &FRESH_FOREGROUND_ADMISSION,
     ));
     let close = tokio::select! {
         held = closed.reached() => held,
