@@ -24,6 +24,7 @@ mod sharing_fixture_clock;
 #[cfg(test)]
 mod test_runtime;
 
+mod ai_subtitles;
 mod artifact_integrity;
 mod background_jobs;
 mod backup;
@@ -3462,6 +3463,11 @@ async fn probe_system(
     let hwaccel_pref = hwaccel_override.clone().unwrap_or(hwaccel_pref);
     seed_switch_settings(store).await?;
     seed_always_on_playback_settings(store).await?;
+    // Admission reads only `subtitles.ai.v1`; derive it from the older
+    // switches once per cluster before any worker claims.
+    crate::ai_subtitles::settings::seed(store.as_ref())
+        .await
+        .map_err(|error| anyhow::anyhow!("seed AI subtitle settings: {error:?}"))?;
     // Representative comparisons run only on an explicit idle-node request.
     // A saved receipt is reusable only for this executable/fixture/driver set.
     let optimization = match transcoder_optimization::load(store, node_id, &ffmpeg, &encoder_caps)
@@ -3919,6 +3925,10 @@ fn spawn_background_loops(
         background_shutdown.clone(),
     ));
     tokio::spawn(subtitle_transcription::run(
+        state.clone(),
+        background_shutdown.clone(),
+    ));
+    tokio::spawn(subtitle_translation::schedule::run(
         state.clone(),
         background_shutdown.clone(),
     ));

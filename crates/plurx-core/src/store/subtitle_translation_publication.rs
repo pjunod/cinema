@@ -12,6 +12,8 @@ pub struct BindTranslationSource {
     pub source: JobPayload,
     pub source_sha256: String,
     pub local_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_language: Option<String>,
     pub now_ms: i64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,9 +40,12 @@ const OWNS: &str = r#"job.id=json_extract($1,'$.token.job_id') AND job.state='ru
    AND held.fence=job.fence AND held.resource_key=required.resource_key AND held.expires_at_ms>=job.lease_expires_ms))
  AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=job.id AND w.state='pending'
   AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms')))"#;
-const CURRENT: &str = r#"op.id=json_extract($1,'$.recipe.operation_id')
+const CURRENT: &str = concat!(
+    r#"op.id=json_extract($1,'$.recipe.operation_id')
  AND op.operation_epoch=json_extract($1,'$.recipe.operation_epoch') AND op.stopped=0
  AND op.state NOT IN ('stopped','failed')
+ AND EXISTS(SELECT 1 FROM settings cfg WHERE cfg.key='subtitles.ai.v1'
+ AND CASE WHEN json_valid(cfg.value) THEN json_extract(cfg.value,'$.version')=1 AND json_type(cfg.value,'$.from_audio')='true' ELSE 0 END)
  AND op.target_node_id=json_extract($1,'$.token.node_id')
  AND op.target_node_id=json_extract($1,'$.source.target_node_id')
  AND (json_extract($1,'$.source.kind')='subtitle_translation_prepare'
@@ -52,9 +57,13 @@ const CURRENT: &str = r#"op.id=json_extract($1,'$.recipe.operation_id')
  AND op.duration_ms=json_extract($1,'$.recipe.duration_ms')
  AND EXISTS(SELECT 1 FROM files f WHERE f.id=op.file_id AND f.size=json_extract($1,'$.recipe.source.source_size')
   AND f.mtime=json_extract($1,'$.recipe.source.source_mtime') AND f.probe_json IS NOT NULL)
- AND EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id
+ AND (EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND "#,
+    super::subtitle_translation_read::finish_has_slot!(settlement),
+    r#")
+ OR EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id
   WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.released=0
-  AND d.expires_at_ms>json_extract($1,'$.now_ms') AND u.is_admin=1)"#;
+  AND d.expires_at_ms>json_extract($1,'$.now_ms') AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END))))"#
+);
 // Unique (asset,core) rows with valid bounds and accepted snapshot revisions
 // prove every expected core is readable. A range control row or cached count
 // alone does not: neither establishes immutable bytes in the visible manifest.
@@ -146,6 +155,24 @@ pub(super) async fn bind<T: QueueSql>(
     {
         return Err(StoreError::Task("invalid translation source proof".into()));
     }
+    let (resolved_language, resolved_profile) =
+        match (spoken_language.as_str(), input.resolved_language) {
+            ("auto", Some(language))
+                if super::background_jobs_transcription::whisper_language(&language) =>
+            {
+                let mut resolved = profile.clone();
+                if language == "en" {
+                    resolved.task = super::subtitle_translation::SpeechTask::Transcribe;
+                }
+                (language, resolved)
+            }
+            ("auto", _) | (_, Some(_)) => {
+                return Err(StoreError::Task(
+                    "invalid automatic subtitle language proof".into(),
+                ))
+            }
+            (_, None) => (spoken_language.clone(), profile.clone()),
+        };
     let mut recipe = RangeRecipe {
         asset_id: String::new(),
         operation_id: operation_id.clone(),
@@ -156,29 +183,45 @@ pub(super) async fn bind<T: QueueSql>(
             source_mtime: *source_mtime,
         },
         source_sha256: input.source_sha256.clone(),
-        profile: profile.clone(),
+        profile: resolved_profile,
         audio_index: *audio_index,
-        spoken_language: spoken_language.clone(),
+        spoken_language: resolved_language,
         duration_ms: *duration_ms,
         core_index: 0,
     };
     recipe.asset_id = recipe.expected_asset_id()?;
     recipe.validate()?;
     let body = encode(
-        &json!({"token":input.token,"source":input.source,"recipe":recipe,"local_identity":input.local_identity,"profile_id":profile.id()?,"core_count":recipe.core_count(),"result_ref":recipe.asset_id,"now_ms":input.now_ms}),
+        &json!({"token":input.token,"source":input.source,"recipe":recipe,"local_identity":input.local_identity,"profile_id":recipe.profile.id()?,"core_count":recipe.core_count(),"result_ref":recipe.asset_id,"now_ms":input.now_ms}),
     )?;
     body_size(&body)?;
     let progress = operation_progress();
-    let guard=format!("EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS}) AND EXISTS(SELECT 1 FROM subtitle_translation_operations op WHERE {CURRENT} AND op.preparation_job_id=json_extract($1,'$.token.job_id') AND op.view_revision<9223372036854775807 AND (op.asset_id IS NULL OR op.asset_id=json_extract($1,'$.recipe.asset_id')) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.source_sha256!=json_extract($1,'$.recipe.source_sha256')))");
+    let before = CURRENT
+        .replace(
+            "op.profile_json=json(json_extract($1,'$.recipe.profile'))",
+            "op.profile_json=json(json_extract($1,'$.source.profile'))",
+        )
+        .replace(
+            "op.spoken_language=json_extract($1,'$.recipe.spoken_language')",
+            "op.spoken_language=json_extract($1,'$.source.spoken_language')",
+        );
+    let guard=format!("EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS}) AND EXISTS(SELECT 1 FROM subtitle_translation_operations op WHERE {before} AND op.preparation_job_id=json_extract($1,'$.token.job_id') AND op.view_revision<9223372036854775807 AND (op.asset_id IS NULL OR op.asset_id=json_extract($1,'$.recipe.asset_id')) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.source_sha256!=json_extract($1,'$.recipe.source_sha256')))");
     store.queue_transaction(vec![
  (format!(r#"INSERT INTO subtitle_translation_assets(id,operation_id,file_id,source_json,source_sha256,profile_json,profile_id,audio_index,spoken_language,duration_ms,core_count,created_at_ms,last_read_at_ms)
- SELECT json_extract($1,'$.recipe.asset_id'),json_extract($1,'$.recipe.operation_id'),json_extract($1,'$.recipe.source.file_id'),json(json_extract($1,'$.recipe.source')),json_extract($1,'$.recipe.source_sha256'),json(json_extract($1,'$.recipe.profile')),json_extract($1,'$.profile_id'),json_extract($1,'$.recipe.audio_index'),json_extract($1,'$.recipe.spoken_language'),json_extract($1,'$.recipe.duration_ms'),json_extract($1,'$.core_count'),json_extract($1,'$.now_ms'),json_extract($1,'$.now_ms') WHERE {guard} AND (SELECT count(*) FROM subtitle_translation_assets WHERE retired_at_ms IS NULL)<128 ON CONFLICT(id) DO UPDATE SET retired_at_ms=NULL,last_read_at_ms=excluded.last_read_at_ms WHERE subtitle_translation_assets.retired_at_ms IS NOT NULL AND subtitle_translation_assets.operation_id=excluded.operation_id AND subtitle_translation_assets.source_json=excluded.source_json AND subtitle_translation_assets.source_sha256=excluded.source_sha256 AND subtitle_translation_assets.profile_json=excluded.profile_json"#),body.clone()),
+ SELECT json_extract($1,'$.recipe.asset_id'),json_extract($1,'$.recipe.operation_id'),json_extract($1,'$.recipe.source.file_id'),json(json_extract($1,'$.recipe.source')),json_extract($1,'$.recipe.source_sha256'),json(json_extract($1,'$.recipe.profile')),json_extract($1,'$.profile_id'),json_extract($1,'$.recipe.audio_index'),json_extract($1,'$.recipe.spoken_language'),json_extract($1,'$.recipe.duration_ms'),json_extract($1,'$.core_count'),json_extract($1,'$.now_ms'),json_extract($1,'$.now_ms') WHERE {guard} AND (SELECT count(*) FROM subtitle_translation_assets working
+ JOIN subtitle_translation_operations operation ON operation.id=working.operation_id
+ WHERE working.retired_at_ms IS NULL AND operation.state!='complete'
+ AND NOT EXISTS(SELECT 1 FROM subtitle_translation_stored_tracks stored WHERE stored.asset_id=working.id))<128 ON CONFLICT(id) DO UPDATE SET retired_at_ms=NULL,last_read_at_ms=excluded.last_read_at_ms WHERE subtitle_translation_assets.retired_at_ms IS NOT NULL AND subtitle_translation_assets.operation_id=excluded.operation_id AND subtitle_translation_assets.source_json=excluded.source_json AND subtitle_translation_assets.source_sha256=excluded.source_sha256 AND subtitle_translation_assets.profile_json=excluded.profile_json"#),body.clone()),
  (format!(r#"INSERT INTO subtitle_translation_source_bindings(operation_id,operation_epoch,node_id,boot_id,local_identity,source_sha256,verified_at_ms)
  SELECT json_extract($1,'$.recipe.operation_id'),json_extract($1,'$.recipe.operation_epoch'),json_extract($1,'$.token.node_id'),json_extract($1,'$.token.boot_id'),json_extract($1,'$.local_identity'),json_extract($1,'$.recipe.source_sha256'),json_extract($1,'$.now_ms') WHERE {guard} AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE a.id=json_extract($1,'$.recipe.asset_id') AND a.operation_id=json_extract($1,'$.recipe.operation_id') AND a.retired_at_ms IS NULL AND a.source_sha256=json_extract($1,'$.recipe.source_sha256'))
  ON CONFLICT(operation_id,operation_epoch,node_id) DO UPDATE SET boot_id=excluded.boot_id,local_identity=excluded.local_identity,source_sha256=excluded.source_sha256,verified_at_ms=excluded.verified_at_ms"#),body.clone()),
- (format!(r#"UPDATE subtitle_translation_operations AS op SET asset_id=json_extract($1,'$.recipe.asset_id'),{progress},view_revision=view_revision+1,updated_at_ms=json_extract($1,'$.now_ms')
- WHERE {CURRENT} AND op.view_revision<9223372036854775807 AND (op.asset_id IS NULL OR op.asset_id=json_extract($1,'$.recipe.asset_id')) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.source_sha256!=json_extract($1,'$.recipe.source_sha256')) AND op.preparation_job_id=json_extract($1,'$.token.job_id') AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE a.id=json_extract($1,'$.recipe.asset_id') AND a.operation_id=json_extract($1,'$.recipe.operation_id') AND a.retired_at_ms IS NULL) AND EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS})"#),body.clone()),
- (success_sql(),body.clone()),(SETTLE_WAITERS.into(),body.clone())]).await?;
+ (format!(r#"UPDATE subtitle_translation_operations AS op SET asset_id=json_extract($1,'$.recipe.asset_id'),
+ profile_json=json(json_extract($1,'$.recipe.profile')),spoken_language=json_extract($1,'$.recipe.spoken_language'),
+ {progress},view_revision=view_revision+1,updated_at_ms=json_extract($1,'$.now_ms')
+ WHERE {before} AND op.view_revision<9223372036854775807 AND (op.asset_id IS NULL OR op.asset_id=json_extract($1,'$.recipe.asset_id')) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.source_sha256!=json_extract($1,'$.recipe.source_sha256')) AND op.preparation_job_id=json_extract($1,'$.token.job_id') AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE a.id=json_extract($1,'$.recipe.asset_id') AND a.operation_id=json_extract($1,'$.recipe.operation_id') AND a.retired_at_ms IS NULL) AND EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS})"#),body.clone()),
+ (success_sql(),body.clone()),(SETTLE_WAITERS.into(),body.clone()),
+ (super::subtitle_translation_tracks::store_inline(),body.clone()),
+ (super::subtitle_translation_tracks::store_asset_reference(),body.clone())]).await?;
     settled(store, body).await
 }
 
@@ -212,14 +255,14 @@ pub(super) async fn publish<T: QueueSql>(
  AND op.view_revision<9223372036854775807 AND op.asset_id=json_extract($1,'$.recipe.asset_id') AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b
  WHERE b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.node_id=json_extract($1,'$.token.node_id')
  AND b.boot_id=json_extract($1,'$.token.boot_id') AND b.source_sha256=json_extract($1,'$.recipe.source_sha256'))
- AND EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch
- AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms') AND u.is_admin=1))"#
+)"#
     );
     store.queue_transaction(vec![
  (format!(r#"INSERT INTO subtitle_translation_segments(asset_id,core_index,segment_id,publication_id,digest,body,start_ms,end_ms,accepted_revision,created_at_ms)
  SELECT a.id,json_extract($1,'$.recipe.core_index'),json_extract($1,'$.segment_id'),json_extract($1,'$.publication_id'),json_extract($1,'$.segment_digest'),json_extract($1,'$.segment_body'),json_extract(json_extract($1,'$.segment_body'),'$.start_ms'),json_extract(json_extract($1,'$.segment_body'),'$.end_ms'),a.manifest_revision+1,json_extract($1,'$.now_ms')
  FROM subtitle_translation_assets a WHERE a.id=json_extract($1,'$.recipe.asset_id') AND a.operation_id=json_extract($1,'$.recipe.operation_id') AND a.retired_at_ms IS NULL AND a.manifest_revision<9223372036854775807
- AND (SELECT COALESCE(sum(accepted_bytes),0) FROM subtitle_translation_assets)+length(CAST(json_extract($1,'$.segment_body') AS BLOB))<=134217728 AND a.accepted_bytes+length(CAST(json_extract($1,'$.segment_body') AS BLOB))<=16777216 AND {guard}
+ AND (SELECT COALESCE(sum(accepted_bytes),0) FROM subtitle_translation_assets working
+ WHERE NOT EXISTS(SELECT 1 FROM subtitle_translation_stored_tracks stored WHERE stored.asset_id=working.id))+length(CAST(json_extract($1,'$.segment_body') AS BLOB))<=134217728 AND a.accepted_bytes+length(CAST(json_extract($1,'$.segment_body') AS BLOB))<=16777216 AND {guard}
  ON CONFLICT(asset_id,core_index) DO NOTHING"#),body.clone()),
  (r#"UPDATE subtitle_translation_assets SET manifest_revision=manifest_revision+1,
  accepted_bytes=accepted_bytes+length(CAST(json_extract($1,'$.segment_body') AS BLOB))
@@ -227,6 +270,8 @@ pub(super) async fn publish<T: QueueSql>(
  AND s.core_index=json_extract($1,'$.recipe.core_index') AND s.publication_id=json_extract($1,'$.publication_id') AND s.accepted_revision=subtitle_translation_assets.manifest_revision+1)"#.into(),body.clone()),
  (format!(r#"UPDATE subtitle_translation_operations AS op SET view_revision=view_revision+1,{progress},updated_at_ms=json_extract($1,'$.now_ms')
  WHERE {CURRENT} AND {continuation} AND EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS}) AND EXISTS(SELECT 1 FROM subtitle_translation_segments s WHERE s.asset_id=op.asset_id AND s.core_index=json_extract($1,'$.recipe.core_index') AND s.publication_id=json_extract($1,'$.publication_id'))"#),body.clone()),
- (success_sql(),body.clone()),(SETTLE_WAITERS.into(),body.clone())]).await?;
+ (success_sql(),body.clone()),(SETTLE_WAITERS.into(),body.clone()),
+ (super::subtitle_translation_tracks::store_inline(),body.clone()),
+ (super::subtitle_translation_tracks::store_asset_reference(),body.clone())]).await?;
     settled(store, body).await
 }

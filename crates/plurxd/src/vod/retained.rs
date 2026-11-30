@@ -3177,6 +3177,7 @@ mod tests {
                 .expect("verified incoming cached attachment")
         };
         let session = Session {
+            original_subtitle_catalog: true,
             adopted_reader: None,
             requested_audio_index: None,
             vod_copy_layout: None,

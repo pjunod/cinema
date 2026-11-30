@@ -611,6 +611,7 @@ impl DisposableBackground {
         !self.cleanup_unknown.swap(true, Ordering::AcqRel)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn cleanup_unknown(&self) -> bool {
         self.cleanup_unknown.load(Ordering::Acquire)
     }

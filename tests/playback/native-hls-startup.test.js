@@ -75,6 +75,9 @@ test('native readiness waits for master and selected child before assigning src'
 test('native readiness waits for the audio child and confirms selections on the attached element',async()=>{
  const h=harness();await flush();
  const audioEvents=new Map();
+ const captionRetirements=[];
+ h.ctx.aiCaptionRetirePlayback=()=>captionRetirements.push('generated');
+ h.ctx.translationRetire=()=>captionRetirements.push('translated');
  h.video.audioTracks=[
   {id:'a0',label:'Original',enabled:false},
   {id:'a1',label:'Commentary',enabled:true},
@@ -98,9 +101,11 @@ test('native readiness waits for the audio child and confirms selections on the 
  assert.equal(h.player.selectedAudioRendition,'a0');
  assert.equal(h.ctx.selectNativeAudio(h.video,h.player,1),true);
  assert.equal(h.player.curAudio,0,'requested track is not confirmed yet');
+ assert.deepEqual(captionRetirements,[]);
  audioEvents.get('change')();
  assert.equal(h.player.curAudio,1);assert.equal(h.player.selectedAudioRendition,'a1');
  assert.equal(h.player.mediaAttachment.audioOrdinal,1);
+ assert.deepEqual(captionRetirements,['generated','translated']);
  const stale=audioEvents.get('change');
  h.player.hlsStartup.state='presenting';
  h.stop();
@@ -108,6 +113,7 @@ test('native readiness waits for the audio child and confirms selections on the 
  h.player.mediaAttachment={};
  h.video.audioTracks[0].enabled=true;h.video.audioTracks[1].enabled=false;stale();
  assert.equal(h.player.curAudio,1,'a retired attachment cannot confirm audio');
+ assert.deepEqual(captionRetirements,['generated','translated']);
 });
 test('native split startup refusal retries muxed once with the existing recipe',async()=>{
  const h=harness();await flush();
