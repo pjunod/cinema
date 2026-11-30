@@ -771,20 +771,22 @@ mod tests {
         let different = major_access_unit(80, [0, 0, 0, 2]);
         let unchanged = [first, same].concat();
         let changed = [first, same, different].concat();
-        let scanned = scan_intervals(unchanged.as_slice(), &[40], 0, 120, 128).unwrap();
+        let scanned = scan_intervals(unchanged.as_slice(), &[40], 0, 120, 128)
+            .expect("unchanged major sync configuration");
         assert_eq!(
             (scanned.intervals.len(), scanned.format_info),
             (2, [0, 0, 0, 1])
         );
-        let error = scan_intervals(changed.as_slice(), &[40], 0, 120, 128).unwrap_err();
+        let error = scan_intervals(changed.as_slice(), &[40], 0, 120, 128)
+            .expect_err("changed major sync configuration");
         assert!(error.to_string().contains("configuration changes"));
     }
 
     #[test]
     fn native_clock_drift_cannot_shift_a_cut_on_the_decoded_timeline() {
         let access_units = [0, 80, 160].map(|tick| major_access_unit(tick, [0, 0, 0, 1]));
-        let intervals =
-            truehd_intervals(access_units.concat().as_slice(), &[80], 0, 120, 128).unwrap();
+        let intervals = truehd_intervals(access_units.concat().as_slice(), &[80], 0, 120, 128)
+            .expect("decoded cut follows the sample clock");
         assert_eq!(intervals[0].decoded_ticks, 80);
         assert_eq!(intervals[1].decoded_start_ticks, 80);
         assert_eq!(intervals[1].native_start_ticks, 160);
@@ -794,8 +796,8 @@ mod tests {
     #[test]
     fn variable_native_ticks_can_wrap_at_an_exact_decoded_cut() {
         let access_units = [65_520, 23, 63, 120].map(|tick| major_access_unit(tick, [0, 0, 0, 1]));
-        let intervals =
-            truehd_intervals(access_units.concat().as_slice(), &[40], 0, 160, 128).unwrap();
+        let intervals = truehd_intervals(access_units.concat().as_slice(), &[40], 0, 160, 128)
+            .expect("native clock wraps at the decoded cut");
         assert_eq!(intervals[0].decoded_ticks, 40);
         assert_eq!(intervals[1].decoded_start_ticks, 40);
         assert_eq!(intervals[1].native_start_ticks, 39);
@@ -808,7 +810,7 @@ mod tests {
             #codec_id 0: truehd\n#sample_rate 0: 48000\n#channel_layout_name 0: 5.1(side)\n\
             0, -126, -125, 1, 520, 0xf0c6f673\n";
         assert_eq!(
-            TrackHeadPts::from_truehd_framecrc(prefix).unwrap(),
+            TrackHeadPts::from_truehd_framecrc(prefix).expect("selected audio head timestamp"),
             TrackHeadPts {
                 pts: -125,
                 time_base_num: 1,
@@ -827,13 +829,15 @@ mod tests {
     #[test]
     fn truehd_packet_clock_rejects_gap_after_a_quantized_prefix() {
         let mut clock = TrueHdPacketClock::default();
-        clock.observe("#tb 0: 1/1000").unwrap();
+        clock.observe("#tb 0: 1/1000").expect("audio time base");
         for pts in [0, 1, 2] {
             clock
                 .observe(&format!("0, {pts}, {pts}, 1, 520, 0x0"))
-                .unwrap();
+                .expect("contiguous quantized timestamp");
         }
-        let error = clock.observe("0, 5, 5, 1, 520, 0x0").unwrap_err();
+        let error = clock
+            .observe("0, 5, 5, 1, 520, 0x0")
+            .expect_err("discontinuous timestamp");
         assert!(error.to_string().contains("clock has a discontinuity"));
     }
 
@@ -846,8 +850,18 @@ mod tests {
             "1, -42, 125, 41, 16, 0x226404bd, F=0x0\n",
             "0, -1, 6, 1, 520, 0xf0c6f673\n",
         );
-        assert_eq!(TrackHeadPts::video_from_framecrc(prefix).unwrap().pts, 0);
-        assert_eq!(TrackHeadPts::from_truehd_framecrc(prefix).unwrap().pts, 6);
+        assert_eq!(
+            TrackHeadPts::video_from_framecrc(prefix)
+                .expect("selected video head timestamp")
+                .pts,
+            0
+        );
+        assert_eq!(
+            TrackHeadPts::from_truehd_framecrc(prefix)
+                .expect("selected audio head timestamp")
+                .pts,
+            6
+        );
     }
 
     #[test]
@@ -893,7 +907,7 @@ mod tests {
             time_base_den: 1_000,
         };
         assert_eq!(
-            align_truehd_to_video(&index, &plan, origin, origin).unwrap(),
+            align_truehd_to_video(&index, &plan, origin, origin).expect("shared timestamp origin"),
             TrueHdVideoTiming {
                 audio_start_ticks: 3_984,
                 audio_leads_video: false,
@@ -905,7 +919,8 @@ mod tests {
             ..origin
         };
         assert_eq!(
-            align_truehd_to_video(&index, &plan, origin, early_audio).unwrap(),
+            align_truehd_to_video(&index, &plan, origin, early_audio)
+                .expect("audio-leading timestamp origin"),
             TrueHdVideoTiming {
                 audio_start_ticks: -2_016,
                 audio_leads_video: true,

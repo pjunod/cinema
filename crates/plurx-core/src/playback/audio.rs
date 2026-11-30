@@ -670,14 +670,18 @@ mod tests {
             }],
             ..DeviceCaps::default()
         };
-        let legacy = AudioClaim::from_caps(&caps).unwrap().unwrap();
+        let legacy = AudioClaim::from_caps(&caps)
+            .expect("valid legacy capability")
+            .expect("legacy audio claim");
         assert_eq!(legacy.decoders, ["aac"]);
         assert!(serde_json::to_value(&legacy)
-            .unwrap()
+            .expect("serialize the legacy claim")
             .get("hls_truehd_sample_entry")
             .is_none());
         caps.hls_truehd_sample_entry = Some("mlpa".into());
-        let claimed = AudioClaim::from_caps(&caps).unwrap().unwrap();
+        let claimed = AudioClaim::from_caps(&caps)
+            .expect("valid split capability")
+            .expect("split audio claim");
         assert_eq!(claimed.decoders, legacy.decoders);
         assert_eq!(claimed.hls_truehd_sample_entry.as_deref(), Some("mlpa"));
     }
