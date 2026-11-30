@@ -5352,7 +5352,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/vod/serve/serve.rs" = 4
 "crates/plurxd/src/vod/shared.rs" = 6
 "crates/plurxd/src/vod/startup_prediction.rs" = 3
-"crates/plurxd/src/vod/tests/chunk_01.rs" = 5
+# The cold hardware test waits for the live waiter before releasing indexing.
+"crates/plurxd/src/vod/tests/chunk_01.rs" = 7
 "crates/plurxd/src/vod/tests/chunk_02.rs" = 22
 "crates/plurxd/src/vod/tests/chunk_03.rs" = 45
 "crates/plurxd/src/vod/tests/copy_preparation.rs" = 12
@@ -5363,7 +5364,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/vod/tests/preparation_storage.rs" = 4
 "crates/plurxd/src/vod/tests/retained_durable.rs" = 3
 "crates/plurxd/src/vod/tests/source_lifetime.rs" = 8
-"crates/plurxd/src/vodencode.rs" = 15
+# The cold hardware owner polls for background yield within its placement deadline.
+"crates/plurxd/src/vodencode.rs" = 16
 # run 9504 A1 fallback test bounds the live wait and the admitted create (+3).
 "crates/plurxd/src/vodencode_manager_tests.rs" = 13
 # run 9504: ordinary_auto/explicit_vod bound the Live attach after background yields (+1).

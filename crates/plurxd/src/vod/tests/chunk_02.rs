@@ -1923,6 +1923,35 @@ fn a_v3_recipe_serves_only_the_init_contract_its_index_was_sealed_with() {
     };
     assert_eq!(sealed_init_refusal(&recipe, Some(&index), &muxer), None);
 
+    // FFmpeg adds dby1 when the playback mux carries Dolby audio. The seal
+    // describes video alone, and normalization rewrites the added brand to
+    // an iso6 repeat. All other parts of the video contract still match.
+    assert!(
+        muxer
+            .tracks
+            .iter()
+            .any(|track| track.kind == plurx_core::fmp4::TrackKind::Audio)
+    );
+    let mut av_muxer = muxer.clone();
+    assert_eq!(&av_muxer.bytes[4..8], b"ftyp");
+    let ftyp_size = u32::from_be_bytes(av_muxer.bytes[..4].try_into().expect("ftyp size"));
+    let brand_at = ftyp_size as usize;
+    av_muxer.bytes.splice(brand_at..brand_at, *b"dby1");
+    av_muxer.bytes[..4].copy_from_slice(&(ftyp_size + 4).to_be_bytes());
+    let av_digest = crate::copy_normalization::served_init_contract_sha256(
+        &av_muxer,
+        &index.promotion,
+    )
+    .expect("muxed init contract");
+    assert_ne!(av_digest, sealed);
+    assert_eq!(sealed_init_refusal(&recipe, Some(&index), &av_muxer), None);
+    recipe.audio_excluded = true;
+    assert!(matches!(
+        sealed_init_refusal(&recipe, Some(&index), &av_muxer),
+        Some(SealedInitRefusal::Mismatch(_))
+    ));
+    recipe.audio_excluded = false;
+
     // The publisher's engine sealed another init than this one emits.
     let other = "0".repeat(64);
     recipe.copy_index_init_contract = Some(other.clone());

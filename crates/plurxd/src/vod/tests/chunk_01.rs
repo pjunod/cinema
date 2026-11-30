@@ -2952,6 +2952,38 @@ async fn ordinary_cold_hardware_admission_is_owned_by_the_first_original_reader(
     assert_eq!(encoding.admissions.snapshot().hardware_used, 1);
     drop(active);
 
+    let background = encoding
+        .admissions
+        .try_admit_bundle(
+            1,
+            64,
+            &crate::admission::TranscodeResourceEstimate {
+                hardware_slot: false,
+                cpu_threads: 64,
+                decoder_threads: None,
+            },
+            crate::admission::Priority::Background,
+        )
+        .expect("index work holds the idle CPU budget");
+    let (attachment, ()) = tokio::join!(build("background-yield", recipe.clone()), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !encoding.admissions.live_capacity_is_waiting() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the live wait is visible to index work");
+        assert_eq!(encoding.admissions.snapshot().hardware_used, 0);
+        drop(background);
+    });
+    let attachment = attachment
+        .expect("background work yielded")
+        .expect("cold rendition");
+    assert!(attachment.initial_hardware.is_some());
+    assert!(!encoding.admissions.live_is_waiting());
+    drop(attachment);
+    assert_eq!(encoding.admissions.snapshot().hardware_used, 0);
+
     let mut attachment = build("accepted-cold", recipe.clone())
         .await
         .expect("actual key owner can admit")
