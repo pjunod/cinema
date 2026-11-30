@@ -55,6 +55,52 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     release.verify(directory)
 
+    def test_daemon_runs_the_exact_cargo_target_under_private_checkout_scratch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / "target/validation/official-rust"
+            plan = output / "plan.json"
+            binary = root / "plurxd"
+            binary.touch()
+            target = "plurxd@src/main.rs"
+            identity = {"run": "123", "sha": "4" * 40}
+            seen = {}
+
+            def run(command, *, env, check, cwd=None):
+                self.assertTrue(check)
+                if command[0] == "cargo":
+                    self.assertEqual(command, ["cargo", "test", *release.workspace.WORKSPACE,
+                                               "--no-fail-fast", "--lib", "--bins", "--tests"])
+                    self.assertEqual(cwd, root)
+                    self.assertIn(release.workspace.RUNNER_VARIABLE, env)
+                    seen["scratch"] = scratch = Path(env["TMPDIR"])
+                    self.assertEqual(scratch.parent, output)
+                    self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
+                    disk.assert_called_once_with(str(scratch))
+                    with patch.dict("os.environ", env, clear=True):
+                        release.run_target(str(binary))
+                else:
+                    self.assertEqual(command, [str(binary)])
+                    self.assertEqual(Path(env["TMPDIR"]), seen["scratch"])
+                    self.assertEqual(env["RUST_TEST_THREADS"], "2")
+                    self.assertNotIn(release.workspace.RUNNER_VARIABLE, env)
+                    seen["scratch"].joinpath("fixture").touch()
+
+            with patch.object(release.workspace, "ROOT", root), \
+                    patch.object(release.workspace, "compiled_targets",
+                                 return_value={str(binary): target}), \
+                    patch.object(release, "identity", return_value=identity), \
+                    patch.object(release, "OUTPUT", output), patch.object(release, "PLAN", plan), \
+                    patch.object(release.rust_units, "require_test_disk") as disk, \
+                    patch.object(release.subprocess, "run", side_effect=run), \
+                    patch.dict("os.environ", {"TMPDIR": str(root), "RUST_TEST_THREADS": "2"}):
+                release.run_partition("daemon")
+
+            self.assertFalse(seen["scratch"].exists())
+            receipt = json.loads((output / "official-rust-daemon.json").read_text())
+            self.assertEqual(receipt, {**identity, "partition": "daemon",
+                                       "inventory": [target], "passed": [target]})
+
     def test_runner_only_executes_assigned_binary_and_rejects_a_failed_target(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
