@@ -252,21 +252,32 @@ pub(crate) struct PreparedAttemptRendition {
 pub(crate) struct AdoptedFiniteTerminal {
     slot: Option<OrdinarySlot>,
     producer: std::sync::Weak<super::finite_software::FiniteSoftwareProducer>,
-    rendition: Weak<Rendition>,
+    rendition_key: Option<[u8; 64]>,
     reader: Arc<AdoptedReaderTerminal>,
 }
 
 /// The original rendition may still have users or retainable output.
 #[cfg(target_os = "linux")]
-pub(crate) struct UnattachedAdoptedRendition(Weak<Rendition>);
+pub(crate) struct UnattachedAdoptedRendition {
+    key: [u8; 64],
+    producer: std::sync::Weak<super::finite_software::FiniteSoftwareProducer>,
+}
 
 #[cfg(target_os = "linux")]
 impl UnattachedAdoptedRendition {
     pub(crate) async fn retire_if_dormant(self, vod: &VodServe) {
-        let Some(key) = self.0.upgrade().map(|rendition| rendition.key.clone()) else {
-            return;
+        let key = std::str::from_utf8(&self.key).expect("original rendition key was UTF-8");
+        let original = {
+            let registry = vod.shared.renditions.lock().await;
+            registry.get(key).and_then(|rendition| {
+                let producer = rendition.dir.finite_producer()?;
+                std::ptr::eq(Arc::as_ptr(&producer), self.producer.as_ptr())
+                    .then(|| Arc::downgrade(rendition))
+            })
         };
-        vod.shared.retire_stopped_finite(&key, self.0).await;
+        if let Some(original) = original {
+            vod.shared.retire_stopped_finite(key, original).await;
+        }
     }
 }
 
@@ -293,9 +304,13 @@ impl AdoptedFiniteTerminal {
     }
 
     pub(crate) fn unattached_rendition(&self) -> Option<UnattachedAdoptedRendition> {
-        self.reader
-            .ended_without_attachment()
-            .then(|| UnattachedAdoptedRendition(self.rendition.clone()))
+        if !self.reader.ended_without_attachment() {
+            return None;
+        }
+        Some(UnattachedAdoptedRendition {
+            key: self.rendition_key?,
+            producer: self.producer.clone(),
+        })
     }
 
     pub(crate) async fn positively_closed(
@@ -596,7 +611,7 @@ impl PreparedAttemptRendition {
             self.adopted_terminal = Some(AdoptedFiniteTerminal {
                 slot,
                 producer: Arc::downgrade(&producer),
-                rendition: Arc::downgrade(self.rendition()),
+                rendition_key: self.rendition().key.as_bytes().try_into().ok(),
                 reader: Arc::new(AdoptedReaderTerminal::default()),
             });
         }

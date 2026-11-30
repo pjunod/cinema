@@ -185,7 +185,6 @@ pub(super) struct AdaptiveOriginPrepared {
 enum OriginalRemoteAdoptReply {
     Completed(crate::http::peer_transport::PeerResponse),
     Pending,
-    ReconcileOnly,
 }
 
 #[cfg(target_os = "linux")]
@@ -214,8 +213,10 @@ fn original_remote_adopt_reply(
             Ok(OriginalRemoteAdoptReply::Pending)
         }
         Ok((answer, _)) if replay && answer.status == StatusCode::CONFLICT => {
-            // A legacy worker may still own the original control slot.
-            Ok(OriginalRemoteAdoptReply::ReconcileOnly)
+            // The exact control slot can still be occupied by the original
+            // attempt. Poll its status, then replay only the same DTO until
+            // completion is known or the original allowance expires.
+            Ok(OriginalRemoteAdoptReply::Pending)
         }
         Err(PeerTransportError::TimedOut | PeerTransportError::Unreachable) => {
             Ok(OriginalRemoteAdoptReply::Pending)
@@ -279,9 +280,33 @@ fn original_adopt_only_retries_an_authenticated_authority_loss() {
     }
     assert!(matches!(
         original_remote_adopt_reply(response(StatusCode::CONFLICT, "", false), true),
-        Ok(OriginalRemoteAdoptReply::ReconcileOnly)
+        Ok(OriginalRemoteAdoptReply::Pending)
     ));
     assert!(original_remote_adopt_reply(response(StatusCode::CONFLICT, "", false), false).is_err());
+    // The original task may release its slot after its transient Store
+    // failure. A legacy conflict must leave the exact original replay able
+    // to observe the late successful response.
+    let replies = [
+        response(StatusCode::CONFLICT, "", false),
+        response(
+            StatusCode::OK,
+            r#"{"version":1,"session_id":"original"}"#,
+            false,
+        ),
+    ];
+    let mut pending = true;
+    for reply in replies {
+        assert!(pending, "the original mutation was no longer replayable");
+        pending = match original_remote_adopt_reply(reply, true) {
+            Ok(OriginalRemoteAdoptReply::Pending) => true,
+            Ok(OriginalRemoteAdoptReply::Completed(answer)) => {
+                assert_eq!(answer.status, StatusCode::OK);
+                false
+            }
+            Err(error) => panic!("the known original reply was refused: {error:?}"),
+        };
+    }
+    assert!(!pending, "successful replay must end mutation retries");
 }
 
 /// Store Winner only selects the dormant original worker. The exact Adopt
