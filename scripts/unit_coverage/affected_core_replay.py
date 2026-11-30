@@ -50,15 +50,15 @@ def cargo_features(path):
     return packages
 
 
-def audit_feature_delta(default_messages, augmented_messages, workspace_metadata):
+def audit_feature_delta(default_messages, augmented_messages, workspace_metadata, *, selected_only=False):
     before = cargo_features(default_messages)
     after = cargo_features(augmented_messages)
-    if before.keys() != after.keys():
+    if after.keys() - before.keys() or (not selected_only and before.keys() != after.keys()):
         raise ValueError('package graph changed outside the reviewed feature-only boundary')
     named = {p['id']: p['name'] for p in workspace_metadata['packages']}
     changes = []
     observed = set()
-    for package in sorted(before):
+    for package in sorted(after):
         first, second = before[package], after[package]
         if first['manifest'] != second['manifest']:
             raise ValueError('source manifest changed: ' + package)
@@ -74,12 +74,14 @@ def audit_feature_delta(default_messages, augmented_messages, workspace_metadata
         expected_sets = {features | additions for features in first['sets']}
         # Compare corresponding target/profile artifacts too; a package-wide
         # union must not hide feature redistribution between existing variants.
-        if first['variants'].keys() - second['variants'].keys():
+        if not selected_only and first['variants'].keys() - second['variants'].keys():
             raise ValueError('existing Cargo target/profile disappeared: ' + package)
-        for variant, features in first['variants'].items():
-            if second['variants'][variant] != {values | additions for values in features}:
+        for variant in first['variants'].keys() & second['variants'].keys():
+            features = {values | additions for values in first['variants'][variant]}
+            actual = second['variants'][variant]
+            if actual - features or (not selected_only and actual != features):
                 raise ValueError('unreviewed feature change for Cargo target/profile: ' + package)
-        if second['sets'] != expected_sets:
+        if second['sets'] - expected_sets or (not selected_only and second['sets'] != expected_sets):
             raise ValueError('unreviewed feature change for ' + package + ': ' + repr({
                 'default': sorted(map(sorted, first['sets'])),
                 'augmented': sorted(map(sorted, second['sets'])),
@@ -148,7 +150,7 @@ def choose_names(default, augmented):
     return selected, added
 
 
-def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None):
+def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None, *, selected_only=False):
     campaign, expanded = Path(campaign), Path(expanded)
     if (campaign / 'test-exit-status.txt').read_text().strip() != '0':
         raise ValueError('affected replay requires the full default suite to have passed')
@@ -157,7 +159,8 @@ def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None):
     if not default_receipt.get('source_sha256') or default_receipt['source_sha256'] != augmented_receipt.get('source_sha256'):
         raise ValueError('default and augmented harnesses must have identical frozen source')
     feature_delta = audit_feature_delta(campaign / 'artifacts.jsonl',
-                                       expanded / 'artifacts.jsonl', metadata)
+                                       expanded / 'artifacts.jsonl', metadata,
+                                       selected_only=selected_only)
     default_binary, default_hash = core_object(default_receipt)
     augmented_binary, augmented_hash = core_object(augmented_receipt)
     cwd = next(str(Path(p['manifest_path']).parent) for p in metadata['packages'] if p['name'] == 'plurx-core')
@@ -196,7 +199,7 @@ def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None):
         'selected_runnable_names': sorted(selected - augmented_ignored),
         'selected_ignored_names': sorted(selected & augmented_ignored),
         'omitted_unaffected_names': sorted(augmented - selected),
-        'object_scope': 'all default and augmented Cargo objects retained by unchanged exporter',
+        'object_scope': 'the captured default and selected augmented Cargo objects',
     }
     path = expanded / 'core-replay-selection.json'
     with path.open('x') as handle:
