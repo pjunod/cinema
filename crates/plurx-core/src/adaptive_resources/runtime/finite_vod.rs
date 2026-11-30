@@ -1284,7 +1284,7 @@ impl FiniteOutput {
             .await?;
         self.finish(&publication, deadline).await?;
         let sync = self
-            .queue_sync_one_wait(FiniteFile::CompleteArtifactManifest, deadline)
+            .queue_sync_wait([FiniteFile::CompleteArtifactManifest], deadline)
             .await?;
         self.finish(&sync, deadline).await?;
         self.validate_sources().await
@@ -1353,14 +1353,15 @@ impl FiniteOutput {
             kind: TicketKind::Publication,
         })
     }
-    async fn queue_sync_one_wait(
+    async fn queue_sync_wait<const N: usize>(
         &self,
-        file: FiniteFile,
+        files: [FiniteFile; N],
         deadline: Instant,
     ) -> Result<PublicationTicket, FiniteVodError> {
+        let keys = files.map(FiniteFile::key);
         let id = self
             .runtime
-            .queue_scratch_sync_wait(&self.preparation, 0, self.member, &[file.key()], deadline)
+            .queue_scratch_sync_wait(&self.preparation, 0, self.member, &keys, deadline)
             .await?;
         Ok(PublicationTicket {
             id,

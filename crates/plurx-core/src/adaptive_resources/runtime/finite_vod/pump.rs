@@ -459,13 +459,21 @@ impl SoftwarePump {
         let mut marker = Vec::with_capacity(self.plan.encoded_process.len() + 1);
         marker.extend_from_slice(self.plan.encoded_process.as_bytes());
         marker.push(b'\n');
-        publish(
+        self.output
+            .validate_sources()
+            .await
+            .map_err(io::Error::other)?;
+        publish_file(
             &self.output,
             FiniteFile::EncodedProcessMetadata,
             &mut marker,
-            None,
+            deadline()?,
         )
         .await?;
+        self.output
+            .validate_sources()
+            .await
+            .map_err(io::Error::other)?;
         let mut metadata = BoundedBytes::new(self.plan.metadata_bytes)?;
         #[derive(serde::Serialize)]
         struct Identity<'a> {
@@ -482,14 +490,45 @@ impl SoftwarePump {
             },
         )
         .map_err(io::Error::other)?;
-        publish(
+        publish_file(
             &self.output,
             FiniteFile::IdentityMetadata,
             &mut metadata.bytes,
-            None,
+            deadline()?,
         )
         .await?;
-        publish(&self.output, FiniteFile::Init, &mut served.bytes, None).await?;
+        self.output
+            .validate_sources()
+            .await
+            .map_err(io::Error::other)?;
+        let init_deadline = deadline()?;
+        publish_file(
+            &self.output,
+            FiniteFile::Init,
+            &mut served.bytes,
+            init_deadline,
+        )
+        .await?;
+        self.output
+            .validate_sources()
+            .await
+            .map_err(io::Error::other)?;
+        // The Initialized event exposes all three files together. Use the
+        // same charged I/O slot to sync their exact IDs before that event.
+        sync_files(
+            &self.output,
+            [
+                FiniteFile::EncodedProcessMetadata,
+                FiniteFile::IdentityMetadata,
+                FiniteFile::Init,
+            ],
+            init_deadline,
+        )
+        .await?;
+        self.output
+            .validate_sources()
+            .await
+            .map_err(io::Error::other)?;
         tracing::debug!(
             target: "plurx_core::adaptive_resources::finite_startup",
             phase = "init_published",
@@ -634,6 +673,18 @@ async fn publish(
     output.validate_sources().await.map_err(io::Error::other)?;
     stopping(stop)?;
     let deadline = deadline()?;
+    publish_file(output, file, bytes, deadline).await?;
+    stopping(stop)?;
+    sync_files(output, [file], deadline).await?;
+    output.validate_sources().await.map_err(io::Error::other)
+}
+
+async fn publish_file(
+    output: &FiniteOutput,
+    file: FiniteFile,
+    bytes: &mut Vec<u8>,
+    deadline: Instant,
+) -> io::Result<()> {
     let ticket = output
         .queue_file_wait(file, bytes, deadline)
         .await
@@ -641,17 +692,22 @@ async fn publish(
     output
         .finish(&ticket, deadline)
         .await
-        .map_err(|error| error.into_io_error())?;
-    stopping(stop)?;
+        .map_err(|error| error.into_io_error())
+}
+
+async fn sync_files<const N: usize>(
+    output: &FiniteOutput,
+    files: [FiniteFile; N],
+    deadline: Instant,
+) -> io::Result<()> {
     let ticket = output
-        .queue_sync_one_wait(file, deadline)
+        .queue_sync_wait(files, deadline)
         .await
         .map_err(|error| error.into_io_error())?;
     output
         .finish(&ticket, deadline)
         .await
-        .map_err(|error| error.into_io_error())?;
-    output.validate_sources().await.map_err(io::Error::other)
+        .map_err(|error| error.into_io_error())
 }
 /// The producer's stdout as the writer reads it. Time the writer is blocked
 /// waiting for the encoder's output is reported to the trial startup witness,
