@@ -1496,6 +1496,185 @@ mod tests {
         assert!(original.pidfd_checked_closed);
         assert!(original.uncertain_native_fds.is_empty());
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    #[ignore = "requires a private delegated cgroup, real dynamic FFmpeg and the host ldd script"]
+    async fn native_engine_roots_execute_held_ffmpeg_and_report_its_dynamic_dependencies() {
+        use crate::process::contained_launch::SealedLaunchSpec;
+        use crate::process::containment::NativeDomainRoot;
+        use crate::resource_custody::codec_v2::{FixedPlanningEngineFileSlotV1, Id};
+        use std::ffi::CString;
+        use std::fs::File;
+
+        let fixture_path = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .expect("explicit fixture path")
+                .canonicalize()
+                .expect("resolve the trusted lab object")
+        };
+        let producer = fixture_path("PLURX_TEST_DYNAMIC_FFMPEG");
+        let bash = fixture_path("PLURX_TEST_LDD_SHELL");
+        let ldd = fixture_path("PLURX_TEST_LDD");
+        let parent = fixture_path("PLURX_TEST_CGROUP_ROOT");
+        let files = tempfile::tempdir().expect("private executable fixture");
+        let locator = files.path().join("ffmpeg");
+        std::fs::copy(producer, &locator).expect("copy the original dynamic executable");
+        let producer = BoundEngineFile::open(
+            locator.clone(),
+            &FixedPlanningEngineFileSlotV1 {
+                owner_id: Id::new(Uuid::new_v4()).expect("owner identity"),
+                close_operation_id: Id::new(Uuid::new_v4()).expect("close identity"),
+            },
+        )
+        .expect("hold the original executable");
+        std::fs::rename(&locator, files.path().join("original")).expect("move owned locator");
+        std::fs::write(&locator, b"replacement cannot execute").expect("replace owned locator");
+        let original = engine_object_version(&producer.file.metadata().expect("held metadata"));
+        let root = NativeDomainRoot::open(&parent).expect("open original private cgroup");
+        let empty_input = files.path().join("empty");
+        std::fs::write(&empty_input, []).expect("empty fixture standard input");
+        let arguments = |args: &[&str]| {
+            args.iter()
+                .map(|arg| CString::new(*arg).expect("fixed argument"))
+                .collect()
+        };
+
+        let version = SealedLaunchSpec::test_executable(
+            producer
+                .file
+                .try_clone()
+                .expect("original engine descriptor"),
+            File::open(empty_input).expect("open empty fixture standard input"),
+            arguments(&["ffmpeg", "-version"]),
+            Vec::new(),
+        )
+        .expect("prepare the original version command");
+        let version = run_native_engine_fixture(&root, &parent, version).await;
+        assert!(
+            version.starts_with(b"ffmpeg version "),
+            "the original dynamic FFmpeg produced its build line"
+        );
+
+        // The lab's ldd is a Bash script. Execute its held image with the
+        // same held FFmpeg object as its sole dependency-scan argument.
+        let dependency = SealedLaunchSpec::test_finite_executable(
+            File::open(bash).expect("open the lab interpreter"),
+            vec![
+                File::open(ldd).expect("open the lab dependency tool"),
+                producer
+                    .file
+                    .try_clone()
+                    .expect("original engine descriptor"),
+            ],
+            arguments(&["bash", "/proc/self/fd/3", "/proc/self/fd/4"]),
+            arguments(&["LC_ALL=C", "PATH=/usr/bin:/bin"]),
+        )
+        .expect("prepare the actual dynamic dependency scan");
+        let report = run_native_engine_fixture(&root, &parent, dependency).await;
+        let dependencies =
+            dependency_paths_from_report(&report).expect("original dependency report");
+        assert!(dependencies.len() < FIXED_PLANNING_ENGINE_MAX_OBJECTS);
+        assert!(
+            dependencies.iter().any(|path| path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("libavcodec"))),
+            "a real dynamic dependency is required"
+        );
+        assert_eq!(
+            engine_object_version(&producer.file.metadata().expect("same held metadata")),
+            original
+        );
+        checked_close_owned_fd(producer.file.into()).expect("close the held executable");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    async fn run_native_engine_fixture(
+        root: &crate::process::containment::NativeDomainRoot,
+        parent: &Path,
+        spec: crate::process::contained_launch::SealedLaunchSpec,
+    ) -> Vec<u8> {
+        use crate::process::containment::NativeDomainLimits;
+        use std::os::unix::fs::MetadataExt;
+        use tokio::net::unix::pipe::Receiver;
+
+        let limits = NativeDomainLimits::new(128 * 1024 * 1024, 16).expect("finite fixture limits");
+        let domain = root
+            .create_domain(limits)
+            .expect("create original native leaf");
+        let inode = domain.identity().inode;
+        let leaf = std::fs::read_dir(parent)
+            .expect("read delegated root")
+            .map(|entry| entry.expect("delegated entry").path())
+            .find(|path| {
+                path.metadata()
+                    .is_ok_and(|metadata| metadata.ino() == inode)
+            })
+            .expect("find exact native leaf");
+        for (name, expected) in [
+            ("memory.max", limits.memory_bytes()),
+            ("pids.max", u64::from(limits.tasks())),
+        ] {
+            let actual = std::fs::read_to_string(leaf.join(name)).expect("read kernel ceiling");
+            assert_eq!(actual.trim().parse::<u64>(), Ok(expected));
+        }
+
+        let mut child = crate::process::contained_launch::launch(domain, spec)
+            .unwrap_or_else(|_| panic!("original engine launch failed"));
+        let pipe = |file: std::fs::File| {
+            BoundPipeReader::new(
+                Receiver::from_owned_fd(file.into()).expect("original async pipe"),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+            )
+        };
+        let mut stdout = pipe(child.take_stdout().expect("root stdout"));
+        let mut stderr = pipe(child.take_stderr().expect("root stderr"));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (output, diagnostics) = tokio::time::timeout_at(deadline.into(), async {
+            tokio::try_join!(read_bounded(&mut stdout), read_bounded(&mut stderr))
+        })
+        .await
+        .expect("both original pipes close within the deadline")
+        .expect("both original pipes stay within the engine output bound");
+        for pipe in [stdout, stderr] {
+            let fd = pipe
+                .reader
+                .into_nonblocking_fd()
+                .expect("retain the exact pipe");
+            checked_close_owned_fd(fd).expect("close original drained pipe");
+        }
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("reap the original engine root") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the original engine root did not exit"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "{}",
+            String::from_utf8_lossy(&diagnostics)
+        );
+        let peak = std::fs::read_to_string(leaf.join("pids.peak")).expect("kernel task peak");
+        assert!((1..=limits.tasks()).contains(&peak.trim().parse::<u32>().expect("task count")));
+        while !child
+            .try_close_native()
+            .expect("close original engine leaf")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "original leaf did not become extinct"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!leaf.exists(), "original engine leaf was removed");
+        output
+    }
 }
 
 #[cfg(test)]

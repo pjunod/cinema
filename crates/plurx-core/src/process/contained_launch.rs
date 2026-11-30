@@ -47,7 +47,7 @@ pub(super) struct SealedLaunchSpec {
 
 impl SealedLaunchSpec {
     #[cfg(test)]
-    fn test_executable(
+    pub(super) fn test_executable(
         executable: File,
         input: File,
         arguments: Vec<CString>,
@@ -84,7 +84,7 @@ impl SealedLaunchSpec {
     }
 
     #[cfg(test)]
-    fn test_finite_executable(
+    pub(super) fn test_finite_executable(
         executable: File,
         inputs: Vec<File>,
         arguments: Vec<CString>,
