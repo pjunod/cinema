@@ -1,8 +1,9 @@
 //! One owned FFmpeg input, AV stdout, canonical MP4 and source packet clock.
 //! Every pipe task is bounded and joined before the registered writer ack.
-//! The generation's owner is typed: Source playback, an Analysis phase, or a
-//! start rehearsal that serves and records nothing.
+//! The generation's typed owner can be Source playback, an Analysis phase,
+//! a background job, or a start rehearsal that serves and records nothing.
 use crate::{
+    background_jobs::JobFence,
     prodrun::{ProducerRegistration, ProducerSlot, ProducerWriters},
     source_generation::{SourceGenerationDispatch, SourceRenditionOwners},
     source_input::SourceInput,
@@ -31,12 +32,23 @@ pub(crate) enum CopyGenerationOwner<'a> {
     /// the node's background turn for the whole title, and its Input reads
     /// under that turn's in-memory budget. Nothing it produces is kept.
     Rehearsal,
+    /// The common JobManager owns source custody. The held input must carry
+    /// the byte budget of the exact job fence that owns this generation.
+    BackgroundJob { fence: &'a JobFence },
 }
 impl CopyGenerationOwner<'_> {
     /// Refusals that need no child. The Input is the caller's to close.
     fn validate_before_spawn(&self, input: &SourceInput) -> Result<(), String> {
         match self {
             Self::Source { authority, .. } => authority.validate_before_spawn(),
+            Self::BackgroundJob { fence } => {
+                if input.foreground_observer().is_some()
+                    || !input.has_background_budget(fence.source_budget())
+                {
+                    return Err("copy_job_owner_invalid".into());
+                }
+                Ok(())
+            }
             Self::Analysis { phase } => {
                 // A foreground Input carries a viewer's custody and observer;
                 // an Analysis phase may only read under its own budget.
@@ -256,7 +268,7 @@ pub(crate) async fn spawn_source_generation(
                 return Err("copy_source_admission_missing".into());
             }
         },
-        CopyGenerationOwner::Analysis { .. } => (
+        CopyGenerationOwner::Analysis { .. } | CopyGenerationOwner::BackgroundJob { .. } => (
             None,
             crate::process_control::ChildWork::background("Analysis observed copy"),
         ),

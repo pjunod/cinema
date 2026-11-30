@@ -4,6 +4,8 @@
 #[cfg(unix)]
 mod census;
 #[cfg(unix)]
+pub(crate) mod truehd;
+#[cfg(unix)]
 pub(crate) use census::{run_source_census, CopyClockCensus};
 #[cfg(unix)]
 pub(crate) mod pipes;

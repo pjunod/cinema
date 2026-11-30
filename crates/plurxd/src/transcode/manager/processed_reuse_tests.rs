@@ -1923,6 +1923,8 @@ printf '%s\n' '{}'
         source_object_version: source.object_version().to_owned(),
         source_clock: runtime.source_clock,
         shared_audio: None,
+        #[cfg(unix)]
+        prepared_truehd: None,
         dv_processing: DvSelection::Selected(Box::new(selected_plan)),
         dv_runtime: Some(runtime),
         plan,

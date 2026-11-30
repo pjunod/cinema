@@ -30,11 +30,17 @@ pub(super) struct Recipe {
     /// this recipe serves only when its promoted muxer init has this
     /// contract. None for every other index.
     pub(super) copy_index_init_contract: Option<String>,
+    pub(super) split_video_index_artifact: Option<Arc<plurx_core::store::CopyIndexV3Artifact>>,
     /// A frozen encoded strategy; None is the indexed compressed-copy path.
     pub(super) encoding: Option<Arc<crate::vodencode::Encoding>>,
 }
 
 impl Recipe {
+    #[cfg(unix)]
+    pub(super) fn prepared_truehd(&self) -> Option<&crate::vodencode::PreparedTrueHdPlayback> {
+        self.encoding.as_ref()?.prepared_truehd.as_deref()
+    }
+
     /// Report only the gain belonging to this attached rendition's actual
     /// digest. An incoming request may be superseded or share another recipe.
     pub(super) fn fitted_refit_report(&self) -> Option<crate::transcode::RefitPlaybackReport> {

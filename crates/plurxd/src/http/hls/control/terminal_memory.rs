@@ -165,6 +165,7 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
         transports: _,
         progressive_hevc_sample_entries: _,
         hls_hevc_sample_entries: _,
+        hls_truehd_sample_entry: _,
         subtitle_overlays: _,
         dv_transport: _,
         display: _,
@@ -172,7 +173,10 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
         legacy_blanket_dolby_vision: _,
         max_height: _,
     } = v;
-    let mut n = opt_string(&v.decoder_compaction);
+    let mut n = add(
+        opt_string(&v.decoder_compaction),
+        opt_string(&v.hls_truehd_sample_entry),
+    )?;
     if let Some(client) = &v.client {
         // Exhaustive inventory: an added field must force accounting review.
         let plurx_core::playback::caps::ClientInfo {
