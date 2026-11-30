@@ -35,6 +35,19 @@ pub(super) async fn prepare_init_head(
 ) -> Result<(), String> {
     #[cfg(unix)]
     if let Some(prepared) = rendition.recipe.prepared_truehd() {
+        if rendition.dir.has_init().await {
+            // A retained finite init already belongs to its existing writer.
+            // Match the stored identity to the witness before the split
+            // reader verifies the cached bytes against that identity.
+            let state = rendition.identity.lock().await;
+            return state
+                .identity
+                .as_ref()
+                .ok_or_else(|| "cached TrueHD init has no stored identity".to_owned())?
+                .served_init_for(prepared.reader.init())
+                .map(drop)
+                .map_err(|error| error.to_string());
+        }
         return super::generation::establish_or_verify(
             shared,
             rendition,
