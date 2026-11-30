@@ -6,6 +6,8 @@ use super::{
 
 // Frozen installed Source family layout remains71; custody is an adjunct.
 pub(crate) const SOURCE_LAYOUT_VERSION: i64 = 71;
+
+pub(crate) use super::sharing_source_sessions::layout_statements;
 pub(crate) const SOURCE_SCHEMA_VERSION: i64 = 82;
 pub(crate) const SOURCE_SCHEMA_PREDECESSOR: i64 = 81;
 /// Additive, wire-compatible dispatch assertion. Never retains successful rows.
@@ -291,27 +293,6 @@ pub(crate) fn predecessor_guard(now_parameter: usize) -> String {
     )
 }
 
-/// Frozen statement order preserves child authority rows and then seeds the
-/// allocator before order-maintenance triggers can observe ordinary inserts.
-pub(crate) fn layout_statements() -> Vec<String> {
-    let mut statements = super::media_session_principal_rebuild_schema()
-        .split("-- next statement\n")
-        .map(|part| {
-            part.lines()
-                .skip_while(|line| line.trim().is_empty() || line.trim_start().starts_with("--"))
-                .collect::<Vec<_>>()
-                .join("\n")
-                .trim()
-                .trim_end_matches(';')
-                .to_owned()
-        })
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    statements.extend(sharing_catalogue_source::candidate_item_identity_statements());
-    statements.extend(sharing_catalogue_source::candidate_statements());
-    statements.extend(sharing_source_sessions::candidate_statements());
-    statements
-}
 #[cfg(test)]
 mod tests {
     use super::*;

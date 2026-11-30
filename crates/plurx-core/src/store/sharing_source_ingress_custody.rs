@@ -7,7 +7,7 @@ use crate::{
     sharing::invalid,
     sharing_ingress_custody::{CustodyMutation, IngressRegistration},
     sharing_source_sessions::{
-        SourceAdmissionMembers, SourceDispatchAssignment, SourceIngressAdmissionPermission,
+        SourceAuthority, SourceDispatchAssignment, SourceIngressAdmissionPermission,
     },
 };
 use async_trait::async_trait;
@@ -52,9 +52,12 @@ pub enum SourceCustodyWrite {
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
-// Bare Core has no replicated Source installation or admission authority.
-// Keep its SQL guard closed without importing the Hiqlite-only schema module.
-fn installed_source_guard() -> String {
+fn installed_source_guard(
+    local: Option<&crate::sharing_source_sessions::LocalSourceAuthority>,
+) -> String {
+    if let Some(local) = local {
+        return super::sharing_source_sessions::local_scope(local);
+    }
     #[cfg(feature = "hiqlite-store")]
     {
         super::sharing_source_schema::installed_guard()
@@ -82,7 +85,7 @@ fn source_guard(assignment: &SourceDispatchAssignment) -> String {
     );
     format!(
         "({}) AND EXISTS(SELECT 1 FROM sharing_source_session_bindings b JOIN media_session_requests r ON r.incarnation_id=b.incarnation_id AND r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.request_fingerprint=b.request_fingerprint AND r.playback_id=b.playback_id AND r.principal_kind='sharing' AND r.user_id IS NULL AND r.share_grant_id=b.share_grant_id AND r.share_viewer_key=b.share_viewer_key JOIN sharing_identity s ON s.singleton=1 AND s.server_id=b.source_server_id AND s.catalogue_epoch=b.catalogue_epoch WHERE {exact} AND r.owner_node_id={} AND r.state IN('starting','resolved','failed'))",
-        installed_source_guard(),
+        installed_source_guard(assignment.members.local()),
         quote(assignment.owner_node_id())
     )
 }
@@ -334,7 +337,7 @@ async fn replace_closed<T: Backend>(
 fn admission_guard(
     assignment: &SourceDispatchAssignment,
     boot: Uuid,
-    members: &SourceAdmissionMembers,
+    members: &SourceAuthority,
 ) -> Result<(String, Vec<super::sharing::Value>), StoreError> {
     if boot.is_nil() || boot.get_version_num() != 4 {
         return Err(invalid());
@@ -342,6 +345,12 @@ fn admission_guard(
     let now = super::sharing::wall_clock_ms()?;
     let (guard, roster, cutoff, observed) =
         members.write_guard(now, 1, 2, 3).map_err(|_| invalid())?;
+    if let Some(local) = members.local() {
+        if local.boot_id != boot || local.node_id != assignment.owner_node_id() {
+            return Err(invalid());
+        }
+        return Ok((guard, vec![roster.into(), cutoff.into(), observed.into()]));
+    }
     #[cfg(feature = "hiqlite-store")]
     let floor = crate::cluster::membership::sharing_member_guard_predicate(
         crate::cluster::membership::SharingMemberFloor::IngressCustody,
@@ -364,7 +373,21 @@ fn admission_guard(
 /// The slot's node is a live member whose latest heartbeat published a
 /// registry boot other than the slot's. The heartbeat replaces every prior
 /// boot marker in the same write, so this proves the slot's boot is gone.
-fn superseded_boot_guard(registration: &IngressRegistration) -> Result<String, StoreError> {
+fn superseded_boot_guard(
+    assignment: &SourceDispatchAssignment,
+    registration: &IngressRegistration,
+) -> Result<String, StoreError> {
+    if let Some(local) = assignment.members.local() {
+        // The exact local authority is rechecked by source_guard in the CAS.
+        return Ok(
+            if local.node_id == registration.node_id && local.boot_id != registration.boot_id {
+                "1"
+            } else {
+                "0"
+            }
+            .to_owned(),
+        );
+    }
     #[cfg(feature = "hiqlite-store")]
     {
         use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
@@ -392,9 +415,15 @@ async fn ingress_admission<T: Backend>(
     store: &T,
     assignment: &SourceDispatchAssignment,
     boot: Uuid,
-    members: &SourceAdmissionMembers,
+    members: &SourceAuthority,
     fresh_factory: bool,
 ) -> Result<Option<Box<SourceIngressAdmissionPermission>>, StoreError> {
+    if !assignment.members.compatible_retained_authority(members)
+        || store.local_source_authority() != members.local()
+        || members.local().is_some_and(|local| local.boot_id != boot)
+    {
+        return Ok(None);
+    }
     let Some(snapshot) = snapshot(store, assignment).await? else {
         return Ok(None);
     };
@@ -446,13 +475,13 @@ pub trait SharingSourceIngressCustodyStore: Send + Sync {
     async fn refresh_source_ingress_admission(
         &self,
         retained: &SourceIngressAdmissionPermission,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<Option<Box<SourceIngressAdmissionPermission>>, StoreError>;
     async fn prepare_source_ingress_admission(
         &self,
         assignment: &SourceDispatchAssignment,
         registry_boot: Uuid,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<Option<Box<SourceIngressAdmissionPermission>>, StoreError>;
     async fn initialize_source_ingress_custody(
         &self,
@@ -466,7 +495,7 @@ pub trait SharingSourceIngressCustodyStore: Send + Sync {
         &self,
         assignment: &SourceDispatchAssignment,
         registration: &IngressRegistration,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourceCustodyWrite, StoreError>;
     async fn seal_source_ingress_custody(
         &self,
@@ -520,7 +549,7 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
     async fn refresh_source_ingress_admission(
         &self,
         retained: &SourceIngressAdmissionPermission,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<Option<Box<SourceIngressAdmissionPermission>>, StoreError> {
         ingress_admission(
             self,
@@ -535,7 +564,7 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
         &self,
         assignment: &SourceDispatchAssignment,
         registry_boot: Uuid,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<Option<Box<SourceIngressAdmissionPermission>>, StoreError> {
         ingress_admission(self, assignment, registry_boot, members, true).await
     }
@@ -555,8 +584,18 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
         &self,
         assignment: &SourceDispatchAssignment,
         registration: &IngressRegistration,
-        fresh_members: &SourceAdmissionMembers,
+        fresh_members: &SourceAuthority,
     ) -> Result<SourceCustodyWrite, StoreError> {
+        if !assignment
+            .members
+            .compatible_retained_authority(fresh_members)
+            || self.local_source_authority() != fresh_members.local()
+            || fresh_members.local().is_some_and(|local| {
+                local.boot_id != registration.boot_id || local.node_id != registration.node_id
+            })
+        {
+            return Ok(SourceCustodyWrite::Refused);
+        }
         if !registration.valid() || registration.closed_confirmation.is_some() {
             return Err(invalid());
         }
@@ -580,33 +619,9 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
             CustodyMutation::Refused => Ok(SourceCustodyWrite::Refused),
             CustodyMutation::Replay => Ok(SourceCustodyWrite::ExactReplay),
             CustodyMutation::Applied => {
-                let now = chrono::Utc::now().timestamp_millis();
-                let (members, roster, cutoff, observed) = fresh_members
-                    .write_guard(now, 1, 2, 3)
-                    .map_err(|_| invalid())?;
-                #[cfg(feature = "hiqlite-store")]
-                let floor = crate::cluster::membership::sharing_member_guard_predicate(
-                    crate::cluster::membership::SharingMemberFloor::IngressCustody,
-                    1,
-                    2,
-                    3,
-                );
-                #[cfg(not(feature = "hiqlite-store"))]
-                let floor = "0".to_owned();
-                let boot = format!(
-                    "EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id={} AND n.removed_at IS NULL AND c.capability={})",
-                    quote(&registration.node_id),
-                    quote(&format!("sharing_ingress_boot_v1:{}", registration.boot_id))
-                );
-                replace(
-                    self,
-                    assignment,
-                    &snapshot,
-                    &next,
-                    &format!("{members} AND {floor} AND {boot}"),
-                    vec![roster.into(), cutoff.into(), observed.into()],
-                )
-                .await
+                let (guard, values) =
+                    admission_guard(assignment, registration.boot_id, fresh_members)?;
+                replace(self, assignment, &snapshot, &next, &guard, values).await
             }
         }
     }
@@ -714,7 +729,7 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
                 CustodyMutation::Replay => return Ok(SourceCustodyWrite::ExactReplay),
                 CustodyMutation::Applied => {}
             }
-            let guard = superseded_boot_guard(registration)?;
+            let guard = superseded_boot_guard(assignment, registration)?;
             let mut write = ledger::compare_and_swap(&observed, &next)?;
             // A still-current ingress boot is an ordinary refusal. Keep
             // both authority checks in the exact update so a false predicate
@@ -757,7 +772,7 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
         }
         let sql = format!(
             "SELECT json_quote(count(*)) AS payload FROM sharing_source_session_bindings b JOIN media_session_requests r ON r.incarnation_id=b.incarnation_id AND r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.request_fingerprint=b.request_fingerprint AND r.playback_id=b.playback_id AND r.principal_kind='sharing' AND r.user_id IS NULL AND r.share_grant_id=b.share_grant_id AND r.share_viewer_key=b.share_viewer_key JOIN sharing_ingress_custody c ON c.principal_kind='source' AND c.incarnation_id=b.incarnation_id JOIN sharing_identity s ON s.singleton=1 AND s.server_id=b.source_server_id AND s.catalogue_epoch=b.catalogue_epoch WHERE b.incarnation_id=$1 AND b.dispatch_generation=1 AND b.reservation_state='held' AND r.owner_node_id=$2 AND c.owner_identity=$3 AND ({})",
-            installed_source_guard()
+            installed_source_guard(self.local_source_authority())
         );
         Ok(self
             .sharing_read(

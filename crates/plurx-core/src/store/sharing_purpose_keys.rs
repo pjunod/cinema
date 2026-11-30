@@ -147,9 +147,8 @@ pub(crate) fn archive_rows(rows: Vec<String>) -> Result<Vec<ArchivedPurposeKey>,
     Ok(parsed)
 }
 
-#[cfg(feature = "hiqlite-store")]
-use super::sharing::Value;
-use super::sharing::{Backend, SharingStore};
+use super::sharing::{Backend, SharingStore, Value};
+use crate::sharing_source_sessions::{LocalSourceAuthority, SourceAuthority};
 use async_trait::async_trait;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -804,143 +803,231 @@ impl<T: Backend + SharingStore + ?Sized> SharingPurposeKeyStore for T {
         if now_ms <= 0 || members.actual_local_raft_id() == 0 || !members.matches_master(master) {
             return Err(invalid());
         }
-        let state = installation_state(self).await?;
-        if let InstallationState::Installed(ref row) = state {
-            verify_installed(self, master, row).await?;
-            if row.state == "ready" {
-                return Ok(PurposeKeyInstallation::Ready);
-            }
-            if row.generation == i64::MAX {
-                return Err(invalid());
-            }
-        }
-        let expected_installation = match &state {
-            InstallationState::Fresh=>"NOT EXISTS(SELECT 1 FROM sharing_purpose_key_installation) AND NOT EXISTS(SELECT 1 FROM sharing_purpose_key_archive)".to_owned(),
-            InstallationState::Installed(row)=>format!("EXISTS(SELECT 1 FROM sharing_purpose_key_installation WHERE singleton=1 AND state='restore_pending' AND generation={}) AND (SELECT count(*) FROM sharing_purpose_key_archive WHERE server_id='{}' AND catalogue_epoch='{}')=2",row.generation,row.server_id,row.catalogue_epoch),
-        };
-        let watermark = self.sharing_read("SELECT json_array(type) AS payload FROM sqlite_master WHERE name='item_identity_watermark'",vec![]).await?;
-        let import_guard = if watermark.is_empty() {
-            "NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='item_identity_watermark')"
-        } else {
-            if watermark.as_slice() != ["[\"table\"]"] {
-                return Err(invalid());
-            }
-            let columns=self.sharing_read("SELECT json_array(name,type,\"notnull\",pk) AS payload FROM pragma_table_info('item_identity_watermark') ORDER BY cid",vec![]).await?;
-            let expected = [
-                "[\"singleton\",\"INTEGER\",1,1]",
-                "[\"high_water\",\"INTEGER\",1,0]",
-                "[\"importing\",\"INTEGER\",1,0]",
-            ];
-            if columns.as_slice() != expected {
-                return Err(invalid());
-            }
-            "(SELECT count(*) FROM item_identity_watermark)=1 AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND high_water>=0 AND importing=0)"
-        };
-        let identity = self.sharing_identity(now_ms).await?;
-        let revision = crate::sharing_catalogue_details::CatalogueRevisionKey::generate_sealed(
-            master,
-            identity.clone(),
-        )?;
-        let locator =
-            crate::sharing_file_locators::FileLocatorKey::generate_sealed(master, &identity)?;
-        let (guard, roster, cutoff, observed) = members
+        let observation = members
             .write_guard(now_ms, 1, 2, 3)
             .map_err(|_| invalid())?;
-        let mut statements = Vec::new();
-        for schema in [
-            SHARING_PURPOSE_KEYS_SCHEMA,
-            super::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA,
-            super::sharing_file_locators::CANDIDATE_FILE_LOCATOR_KEY_SCHEMA,
-        ] {
-            let without_comments = schema
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("--"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            for statement in without_comments
-                .split(';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if matches!(state, InstallationState::Fresh) {
-                    // The census table is the sole qualified pre-factory
-                    // table. Every key/marker table must still be absent in
-                    // this write; a competing complete winner is reopened.
-                    let ddl =
-                        if statement.starts_with("CREATE TABLE sharing_purpose_census_intents") {
-                            statement.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ")
-                        } else {
-                            statement.to_owned()
-                        };
-                    statements.push((ddl, vec![]));
-                }
+        install_purpose_keys(self, master, now_ms, observation, false).await
+    }
+}
+
+/// Native boot publishes the owned boot/master row before calling the factory.
+/// Both a fresh installation and a restore re-pair must keep that exact row
+/// through the key transaction.
+pub(crate) async fn install_native_purpose_keys<T: Backend + SharingStore + ?Sized>(
+    store: &T,
+    master: &CredentialKey,
+    authority: &LocalSourceAuthority,
+) -> Result<PurposeKeyInstallation, StoreError> {
+    if store.local_source_authority() != Some(authority) || !authority.matches_master(master) {
+        return Err(invalid());
+    }
+    let now_ms = super::sharing::wall_clock_ms()?;
+    let observation = SourceAuthority::Local(authority.clone())
+        .write_guard(now_ms, 1, 2, 3)
+        .map_err(|_| invalid())?;
+    install_purpose_keys(store, master, now_ms, observation, true).await
+}
+
+async fn install_purpose_keys<T: Backend + SharingStore + ?Sized>(
+    store: &T,
+    master: &CredentialKey,
+    now_ms: i64,
+    (guard, roster, cutoff, observed): (String, String, i64, i64),
+    local: bool,
+) -> Result<PurposeKeyInstallation, StoreError> {
+    if local
+        && store
+            .sharing_read(
+                &format!("SELECT json_quote(CASE WHEN ({guard}) THEN 1 ELSE 0 END) AS payload"),
+                vec![roster.clone().into(), cutoff.into(), observed.into()],
+            )
+            .await?
+            .as_slice()
+            != ["1"]
+    {
+        return Ok(PurposeKeyInstallation::NotReady);
+    }
+    let state = installation_state(store).await?;
+    if let InstallationState::Installed(ref row) = state {
+        verify_installed(store, master, row).await?;
+        if row.state == "ready" {
+            return Ok(PurposeKeyInstallation::Ready);
+        }
+        if row.generation == i64::MAX {
+            return Err(invalid());
+        }
+    }
+    let expected_installation = match &state {
+        InstallationState::Fresh=>"NOT EXISTS(SELECT 1 FROM sharing_purpose_key_installation) AND NOT EXISTS(SELECT 1 FROM sharing_purpose_key_archive)".to_owned(),
+        InstallationState::Installed(row)=>format!("EXISTS(SELECT 1 FROM sharing_purpose_key_installation WHERE singleton=1 AND state='restore_pending' AND generation={}) AND (SELECT count(*) FROM sharing_purpose_key_archive WHERE server_id='{}' AND catalogue_epoch='{}')=2",row.generation,row.server_id,row.catalogue_epoch),
+    };
+    let watermark = store.sharing_read("SELECT json_array(type) AS payload FROM sqlite_master WHERE name='item_identity_watermark'",vec![]).await?;
+    let import_guard = if watermark.is_empty() {
+        "NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='item_identity_watermark')"
+    } else {
+        if watermark.as_slice() != ["[\"table\"]"] {
+            return Err(invalid());
+        }
+        let columns=store.sharing_read("SELECT json_array(name,type,\"notnull\",pk) AS payload FROM pragma_table_info('item_identity_watermark') ORDER BY cid",vec![]).await?;
+        // SQLite's INTEGER PRIMARY KEY rowid alias reports notnull=0
+        // unless declared explicitly, and still cannot store a NULL identity.
+        let singleton = if local {
+            "[\"singleton\",\"INTEGER\",0,1]"
+        } else {
+            "[\"singleton\",\"INTEGER\",1,1]"
+        };
+        let expected = [
+            singleton,
+            "[\"high_water\",\"INTEGER\",1,0]",
+            "[\"importing\",\"INTEGER\",1,0]",
+        ];
+        if columns.as_slice() != expected {
+            return Err(invalid());
+        }
+        "(SELECT count(*) FROM item_identity_watermark)=1 AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND high_water>=0 AND importing=0)"
+    };
+    let identity = if local {
+        let rows = store.sharing_read(
+            "SELECT json_object('server_id',server_id,'catalogue_epoch',catalogue_epoch,'created_at_ms',created_at_ms) AS payload FROM sharing_identity WHERE singleton=1",
+            vec![],
+        ).await?;
+        match rows.as_slice() {
+            [] => crate::sharing::SharingIdentity {
+                server_id: Uuid::new_v4(),
+                catalogue_epoch: Uuid::new_v4(),
+                created_at_ms: now_ms,
+            },
+            [row] => serde_json::from_str(row).map_err(|_| invalid())?,
+            _ => return Err(invalid()),
+        }
+    } else {
+        store.sharing_identity(now_ms).await?
+    };
+    let revision = crate::sharing_catalogue_details::CatalogueRevisionKey::generate_sealed(
+        master,
+        identity.clone(),
+    )?;
+    let locator = crate::sharing_file_locators::FileLocatorKey::generate_sealed(master, &identity)?;
+    let mut statements = Vec::new();
+    let roster_for_commit = roster.clone();
+    if local {
+        statements.push((
+            format!(
+                "INSERT INTO sharing_identity(singleton,server_id,catalogue_epoch,created_at_ms)
+                SELECT 1,$4,$5,$6 WHERE ({guard}) ON CONFLICT(singleton) DO NOTHING"
+            ),
+            vec![
+                roster.clone().into(),
+                cutoff.into(),
+                observed.into(),
+                identity.server_id.into(),
+                identity.catalogue_epoch.into(),
+                identity.created_at_ms.into(),
+            ],
+        ));
+    }
+    for schema in [
+        SHARING_PURPOSE_KEYS_SCHEMA,
+        super::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA,
+        super::sharing_file_locators::CANDIDATE_FILE_LOCATOR_KEY_SCHEMA,
+    ] {
+        let without_comments = schema
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for statement in without_comments
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if matches!(state, InstallationState::Fresh) {
+                // The census table is the sole qualified pre-factory
+                // table. Every key/marker table must still be absent in
+                // this write; a competing complete winner is reopened.
+                let ddl = if statement.starts_with("CREATE TABLE sharing_purpose_census_intents") {
+                    statement.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ")
+                } else {
+                    statement.to_owned()
+                };
+                statements.push((ddl, vec![]));
             }
         }
-        statements.push((CENSUS_REMOVAL_TRIGGER.to_owned(), vec![]));
-        statements.push((
-            "DELETE FROM sharing_purpose_transaction_guard".into(),
-            vec![],
-        ));
-        statements.push((format!("INSERT INTO sharing_purpose_transaction_guard VALUES(1,CASE WHEN ({guard}) AND NOT EXISTS(SELECT 1 FROM sharing_purpose_census_intents) AND ({expected_installation}) AND NOT EXISTS(SELECT 1 FROM sharing_catalogue_keys) AND NOT EXISTS(SELECT 1 FROM sharing_file_locator_keys) AND EXISTS(SELECT 1 FROM sharing_identity WHERE singleton=1 AND server_id=$4 AND catalogue_epoch=$5) AND ({import_guard}) THEN 1 ELSE 0 END)"),vec![Value::Text(roster),Value::Integer(cutoff),Value::Integer(observed),Value::Text(identity.server_id.to_string()),Value::Text(identity.catalogue_epoch.to_string())]));
-        statements.push((
-            "INSERT INTO sharing_catalogue_keys VALUES(1,$1,$2,$3)".into(),
-            vec![
-                identity.server_id.into(),
-                identity.catalogue_epoch.into(),
-                revision.as_stored().to_owned().into(),
-            ],
-        ));
-        statements.push((
-            "INSERT INTO sharing_file_locator_keys VALUES(1,$1,$2,$3)".into(),
-            vec![
-                identity.server_id.into(),
-                identity.catalogue_epoch.into(),
-                locator.as_stored().to_owned().into(),
-            ],
-        ));
-        let marker_sql = match state {
-            InstallationState::Fresh=>"INSERT INTO sharing_purpose_key_installation VALUES(1,$1,$2,$3,'ready',1,$4)".to_owned(),
-            InstallationState::Installed(row)=>format!("UPDATE sharing_purpose_key_installation SET server_id=$1,catalogue_epoch=$2,master_key_id=$3,state='ready',generation=generation+1,updated_at_ms=$4 WHERE singleton=1 AND state='restore_pending' AND generation={}",row.generation),
-        };
-        statements.push((
-            marker_sql,
-            vec![
-                identity.server_id.into(),
-                identity.catalogue_epoch.into(),
-                master.id().to_owned().into(),
-                now_ms.into(),
-            ],
-        ));
-        statements.push(("UPDATE sharing_purpose_transaction_guard SET passed=CASE WHEN (SELECT count(*) FROM sharing_catalogue_keys)=1 AND (SELECT count(*) FROM sharing_file_locator_keys)=1 AND EXISTS(SELECT 1 FROM sharing_catalogue_keys WHERE singleton=1 AND server_id=$1 AND catalogue_epoch=$2 AND revision_envelope=$3) AND EXISTS(SELECT 1 FROM sharing_file_locator_keys WHERE singleton=1 AND server_id=$1 AND catalogue_epoch=$2 AND locator_envelope=$4) AND EXISTS(SELECT 1 FROM sharing_purpose_key_installation WHERE singleton=1 AND state='ready' AND server_id=$1 AND catalogue_epoch=$2 AND master_key_id=$5) THEN 1 ELSE 0 END WHERE singleton=1".to_owned(),vec![identity.server_id.into(),identity.catalogue_epoch.into(),revision.as_stored().to_owned().into(),locator.as_stored().to_owned().into(),master.id().to_owned().into()]));
-        if let Err(error) = self.sharing_txn(statements).await {
-            return match installation_state(self).await? {
-                InstallationState::Fresh
-                    if error
-                        .to_string()
-                        .contains("CHECK constraint failed: passed=1")
-                        || error
-                            .to_string()
-                            .contains("CHECK constraint failed: passed = 1") =>
-                {
-                    Ok(PurposeKeyInstallation::NotReady)
-                }
-                InstallationState::Fresh => Err(error),
-                InstallationState::Installed(row) => {
-                    verify_installed(self, master, &row).await?;
-                    Ok(if row.state == "ready" {
-                        PurposeKeyInstallation::Ready
-                    } else {
-                        PurposeKeyInstallation::NotReady
-                    })
-                }
-            };
-        }
-        let InstallationState::Installed(row) = installation_state(self).await? else {
-            return Err(invalid());
-        };
-        verify_installed(self, master, &row).await?;
-        Ok(PurposeKeyInstallation::Ready)
     }
+    #[cfg(feature = "hiqlite-store")]
+    if !local {
+        statements.push((CENSUS_REMOVAL_TRIGGER.to_owned(), vec![]));
+    }
+    statements.push((
+        "DELETE FROM sharing_purpose_transaction_guard".into(),
+        vec![],
+    ));
+    statements.push((format!("INSERT INTO sharing_purpose_transaction_guard VALUES(1,CASE WHEN ({guard}) AND NOT EXISTS(SELECT 1 FROM sharing_purpose_census_intents) AND ({expected_installation}) AND NOT EXISTS(SELECT 1 FROM sharing_catalogue_keys) AND NOT EXISTS(SELECT 1 FROM sharing_file_locator_keys) AND EXISTS(SELECT 1 FROM sharing_identity WHERE singleton=1 AND server_id=$4 AND catalogue_epoch=$5) AND ({import_guard}) THEN 1 ELSE 0 END)"),vec![Value::Text(roster),Value::Integer(cutoff),Value::Integer(observed),Value::Text(identity.server_id.to_string()),Value::Text(identity.catalogue_epoch.to_string())]));
+    statements.push((
+        "INSERT INTO sharing_catalogue_keys VALUES(1,$1,$2,$3)".into(),
+        vec![
+            identity.server_id.into(),
+            identity.catalogue_epoch.into(),
+            revision.as_stored().to_owned().into(),
+        ],
+    ));
+    statements.push((
+        "INSERT INTO sharing_file_locator_keys VALUES(1,$1,$2,$3)".into(),
+        vec![
+            identity.server_id.into(),
+            identity.catalogue_epoch.into(),
+            locator.as_stored().to_owned().into(),
+        ],
+    ));
+    let marker_sql = match state {
+        InstallationState::Fresh=>"INSERT INTO sharing_purpose_key_installation VALUES(1,$1,$2,$3,'ready',1,$4)".to_owned(),
+        InstallationState::Installed(row)=>format!("UPDATE sharing_purpose_key_installation SET server_id=$1,catalogue_epoch=$2,master_key_id=$3,state='ready',generation=generation+1,updated_at_ms=$4 WHERE singleton=1 AND state='restore_pending' AND generation={}",row.generation),
+    };
+    statements.push((
+        marker_sql,
+        vec![
+            identity.server_id.into(),
+            identity.catalogue_epoch.into(),
+            master.id().to_owned().into(),
+            now_ms.into(),
+        ],
+    ));
+    statements.push(("UPDATE sharing_purpose_transaction_guard SET passed=CASE WHEN (SELECT count(*) FROM sharing_catalogue_keys)=1 AND (SELECT count(*) FROM sharing_file_locator_keys)=1 AND EXISTS(SELECT 1 FROM sharing_catalogue_keys WHERE singleton=1 AND server_id=$1 AND catalogue_epoch=$2 AND revision_envelope=$3) AND EXISTS(SELECT 1 FROM sharing_file_locator_keys WHERE singleton=1 AND server_id=$1 AND catalogue_epoch=$2 AND locator_envelope=$4) AND EXISTS(SELECT 1 FROM sharing_purpose_key_installation WHERE singleton=1 AND state='ready' AND server_id=$1 AND catalogue_epoch=$2 AND master_key_id=$5) THEN 1 ELSE 0 END WHERE singleton=1".to_owned(),vec![identity.server_id.into(),identity.catalogue_epoch.into(),revision.as_stored().to_owned().into(),locator.as_stored().to_owned().into(),master.id().to_owned().into()]));
+    if local {
+        // Recheck after the factory's writes too, before its transaction commits.
+        statements.push((
+            format!("UPDATE sharing_purpose_transaction_guard SET passed=CASE WHEN ({guard}) THEN 1 ELSE 0 END WHERE singleton=1"),
+            vec![roster_for_commit.into(), cutoff.into(), observed.into()],
+        ));
+    }
+    if let Err(error) = store.sharing_txn(statements).await {
+        return match installation_state(store).await? {
+            InstallationState::Fresh
+                if error
+                    .to_string()
+                    .contains("CHECK constraint failed: passed=1")
+                    || error
+                        .to_string()
+                        .contains("CHECK constraint failed: passed = 1") =>
+            {
+                Ok(PurposeKeyInstallation::NotReady)
+            }
+            InstallationState::Fresh => Err(error),
+            InstallationState::Installed(row) => {
+                verify_installed(store, master, &row).await?;
+                Ok(if row.state == "ready" {
+                    PurposeKeyInstallation::Ready
+                } else {
+                    PurposeKeyInstallation::NotReady
+                })
+            }
+        };
+    }
+    let InstallationState::Installed(row) = installation_state(store).await? else {
+        return Err(invalid());
+    };
+    verify_installed(store, master, &row).await?;
+    Ok(PurposeKeyInstallation::Ready)
 }
 
 #[cfg(all(test, feature = "hiqlite-store"))]

@@ -2,9 +2,8 @@
 use super::*;
 use plurx_core::{
     cluster::membership::{
-        observe_source_admission_members_for_contract, SourceAdmissionMembers,
-        SHARING_CATALOGUE_ITEM_IDENTITY_CAPABILITY, SHARING_PURPOSE_KEYS_CAPABILITY,
-        SHARING_SESSION_PRINCIPAL_CAPABILITY,
+        observe_source_admission_members_for_contract, SHARING_CATALOGUE_ITEM_IDENTITY_CAPABILITY,
+        SHARING_PURPOSE_KEYS_CAPABILITY, SHARING_SESSION_PRINCIPAL_CAPABILITY,
     },
     playback_principal::PlaybackPrincipal,
     secrets::CredentialKey,
@@ -53,15 +52,13 @@ async fn seal_owned_empty_ingress(store: &HiqliteAuthStore, assignment: &SourceD
         .expect("same ledger");
     assert!(sealed.state.settled());
 }
-async fn observation(
-    client: &Client,
-    credential: &CredentialKey,
-    raft_id: u64,
-) -> SourceAdmissionMembers {
-    observe_source_admission_members_for_contract(client, raft_id, credential)
-        .await
-        .expect("actual quorum factory")
-        .expect("both floors ready")
+async fn observation(client: &Client, credential: &CredentialKey, raft_id: u64) -> SourceAuthority {
+    SourceAuthority::Replicated(
+        observe_source_admission_members_for_contract(client, raft_id, credential)
+            .await
+            .expect("actual quorum factory")
+            .expect("both floors ready"),
+    )
 }
 async fn intent_hash(
     store: &HiqliteAuthStore,
@@ -781,7 +778,11 @@ async fn installed_source_lifecycle(cluster: &source_contract::SourceContractClu
             .expect("second worker full floor")
             .expect("second actual voter");
     assert!(store
-        .assign_source_dispatch(&second_binding, &credential, &other_worker)
+        .assign_source_dispatch(
+            &second_binding,
+            &credential,
+            &SourceAuthority::Replicated(other_worker),
+        )
         .await
         .expect("foreign worker refusal")
         .is_none());

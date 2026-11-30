@@ -156,6 +156,7 @@ pub struct NativeStoreHandle {
     pub credential_key: Arc<CredentialKey>,
     pub data_dir: PathBuf,
     pub directory_lock: NativeDirectoryLock,
+    pub source_authority: crate::sharing_source_sessions::LocalSourceAuthority,
 }
 
 pub(crate) struct NativeStoreParts {
@@ -196,6 +197,52 @@ pub async fn open_native_store_at_locked(
     credential_key_path: &Path,
     directory_lock: NativeDirectoryLock,
 ) -> Result<NativeStoreHandle, StoreError> {
+    let (canonical, generation, parts) =
+        open_validated_native_parts(data_dir, credential_key_path, &directory_lock).await?;
+    let source_authority = parts
+        .sqlite
+        .publish_native_source_authority(
+            &parts.identity.node_id,
+            &generation,
+            &parts.credential_key,
+        )
+        .await?;
+    use crate::store::sharing_purpose_keys::PurposeKeyInstallation;
+    if crate::store::sharing_purpose_keys::install_native_purpose_keys(
+        parts.sqlite.as_ref(),
+        &parts.credential_key,
+        &source_authority,
+    )
+    .await?
+        != PurposeKeyInstallation::Ready
+    {
+        return Err(StoreError::Identity(
+            "native Source purpose key installation did not retain the boot authority".into(),
+        ));
+    }
+    if !crate::store::sharing_source_sessions::native_layout_ready(parts.sqlite.as_ref()).await? {
+        return Err(StoreError::Migration(
+            "native Source layout is incomplete".into(),
+        ));
+    }
+    Ok(NativeStoreHandle {
+        sqlite: parts.sqlite,
+        store: parts.store,
+        identity: parts.identity,
+        credential_key: parts.credential_key,
+        data_dir: canonical,
+        directory_lock,
+        source_authority,
+    })
+}
+
+/// Validate the image under its directory lease. Offline restore uses this
+/// boundary before issuing any new runtime Source or purpose-key authority.
+pub(super) async fn open_validated_native_parts(
+    data_dir: &Path,
+    credential_key_path: &Path,
+    directory_lock: &NativeDirectoryLock,
+) -> Result<(PathBuf, String, NativeStoreParts), StoreError> {
     let canonical = std::fs::canonicalize(data_dir)
         .map_err(|error| io("resolving data directory", data_dir, error))?;
     if canonical != directory_lock.data_dir {
@@ -213,14 +260,7 @@ pub async fn open_native_store_at_locked(
     )
     .await?;
     super::mode::finish_native_adoption(data_dir, &parts.identity, &generation)?;
-    Ok(NativeStoreHandle {
-        sqlite: parts.sqlite,
-        store: parts.store,
-        identity: parts.identity,
-        credential_key: parts.credential_key,
-        data_dir: canonical,
-        directory_lock,
-    })
+    Ok((canonical, generation, parts))
 }
 
 /// Entries a single-node replicated (Hiqlite) installation leaves in its data

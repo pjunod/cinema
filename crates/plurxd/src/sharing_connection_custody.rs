@@ -327,16 +327,21 @@ pub(crate) struct AcceptedDriverRegistry {
 }
 impl Default for AcceptedDriverRegistry {
     fn default() -> Self {
+        Self::with_boot(Uuid::new_v4())
+    }
+}
+
+impl AcceptedDriverRegistry {
+    pub(crate) fn with_boot(boot_id: Uuid) -> Self {
         Self {
-            boot_id: Uuid::new_v4(),
+            boot_id,
             next_sequence: AtomicU64::new(1),
             next_registration: Arc::new(AtomicU64::new(1)),
             registration_gate: Arc::new(Mutex::new(RegistrationGateState::default())),
             entries: Mutex::new(Vec::new()),
         }
     }
-}
-impl AcceptedDriverRegistry {
+
     /// Read-only self-wait detection. It neither captures a new connection nor
     /// mints a principal ordinal for an End response.
     pub(crate) fn connection_owes_principal(

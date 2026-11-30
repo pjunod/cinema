@@ -10,8 +10,8 @@
 //!
 //! The new process proves the old one is gone from durable facts only: the
 //! binding's request names this node, the ledger routes to this node under a
-//! registry boot, and this node's live membership now publishes a different
-//! boot (the data-directory lock admits one process per node, and each boot
+//! registry boot, and the native directory owner or live membership now
+//! publishes a different boot (the data-directory lock admits one process per node, and each boot
 //! is one process lifetime). From that it may do exactly what the dead
 //! process's End would have done, through the same guarded store writes:
 //! seal the ledger, take real closure receipts from ingress drivers that are
@@ -425,10 +425,26 @@ pub(crate) async fn reconcile_loop(
     state: crate::state::AppState,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
+    if state.cluster.native_source_boot().is_some() {
+        // The native boot stays fixed for the life of the directory lock.
+        // Retry only a failed startup scan, since no membership event can wake it.
+        loop {
+            let recovered = tokio::select! {
+                () = shutdown.cancelled() => return,
+                result = reconcile_boots(&state) => result.is_ok(),
+            };
+            if recovered {
+                return;
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
     let mut observed = None;
     loop {
         let Some(watch) = state.cluster.ingress_boot_watch() else {
-            // A production Source owner is an admitted, embedded member.
             return;
         };
         if let Ok(boots) = state.cluster.local_source_ingress_boots().await {

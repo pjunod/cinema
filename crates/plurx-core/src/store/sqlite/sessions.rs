@@ -14,6 +14,7 @@ use crate::domain::{
     MEDIA_SESSION_PUBLICATION_BLOCKED,
 };
 use crate::error::StoreError;
+use crate::playback_principal::PlaybackPrincipal;
 use crate::store::MediaSessionStore;
 
 const MAX_IN_FLIGHT_PER_USER: i64 = 32;
@@ -4490,6 +4491,7 @@ impl MediaSessionStore for SqliteStore {
             ));
         }
         let end = end.clone();
+        let native_source = self.source_authority.get().cloned();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let rebuilt = route_projection(&tx)? == PRINCIPAL_ROUTE_COLS;
@@ -4512,6 +4514,15 @@ impl MediaSessionStore for SqliteStore {
                 tx.commit()?;
                 return Ok(None);
             };
+            if let (Some(authority), PlaybackPrincipal::Sharing { .. }) =
+                (&native_source, &current_route.principal)
+            {
+                let guard = authority.literal_predicate();
+                let current: bool = tx.query_row(&format!("SELECT {guard}"), [], |row| row.get(0))?;
+                if !current {
+                    return Ok(None);
+                }
+            }
             if current_route.state != "ended" {
                 let changed = tx.execute(
                     "UPDATE media_sessions SET state = 'ended', terminal_reason = ?2, lease_expires_at_ms = ?1,

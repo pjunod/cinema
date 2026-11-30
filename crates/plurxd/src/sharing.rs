@@ -462,6 +462,14 @@ impl SharingManager {
         Ok(viewer)
     }
 
+    pub(crate) fn with_native_source_boot(mut self, boot: Option<uuid::Uuid>) -> Self {
+        if let Some(boot) = boot {
+            self.accepted_drivers =
+                crate::sharing_connection_custody::AcceptedDriverRegistry::with_boot(boot);
+        }
+        self
+    }
+
     pub fn new(
         key: Arc<CredentialKey>,
         key_directory: PathBuf,

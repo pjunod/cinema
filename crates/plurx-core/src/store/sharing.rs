@@ -139,6 +139,11 @@ pub(crate) fn ordered(sql: &str, values: Vec<Value>) -> Result<Statement, StoreE
 pub(crate) trait Backend: Send + Sync {
     /// Actual selected backend, independent of compiled optional features.
     fn sharing_is_replicated(&self) -> bool;
+    fn local_source_authority(
+        &self,
+    ) -> Option<&crate::sharing_source_sessions::LocalSourceAuthority> {
+        None
+    }
     async fn sharing_read(&self, sql: &str, values: Vec<Value>) -> Result<Vec<String>, StoreError>;
     async fn sharing_txn(&self, statements: Vec<Statement>) -> Result<Vec<usize>, StoreError>;
     /// Optional candidate table. SQLite reads its shape and rows in one

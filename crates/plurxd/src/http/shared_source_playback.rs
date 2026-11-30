@@ -2980,7 +2980,7 @@ impl RealSourceStartFixture {
             .await
             .expect("publish the real fixture roster");
         assert!(membership
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("read the fresh fixture roster")
             .is_some());
