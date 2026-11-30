@@ -1,11 +1,11 @@
-name: ci diagnostic - web recovery after title admission stack fix
+name: ci diagnostic - web recovery with integrated TrueHD startup
 
 on:
   workflow_dispatch:
 
 jobs:
   web_recovery_boot:
-    name: web recovery after title admission stack fix (diagnostic)
+    name: web recovery with integrated TrueHD startup (diagnostic)
     if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/codex/ai-subtitles-queue-stack-proof'
     runs-on: [ci-nonvoter-heavy-amd64, ci-nonvoter-compile-amd64]
     container:
@@ -100,7 +100,7 @@ jobs:
           echo 'PLURX_WORKSPACE_MODE=persistent-bind' >> "$GITHUB_ENV"
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: d224581bcf2587bd811f46e6e927ae32fd4d448f
+          ref: 08ada68afa2da7d978c84d84920bd02f1c918242
           persist-credentials: false
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5
       - id: cargo-cache
@@ -151,7 +151,7 @@ jobs:
         run: |
           set -eu
           source_sha="$(git rev-parse HEAD)"
-          test "$source_sha" = d224581bcf2587bd811f46e6e927ae32fd4d448f
+          test "$source_sha" = 08ada68afa2da7d978c84d84920bd02f1c918242
           mkdir -p target/web-recovery-diagnostic
           {
             printf 'source_sha=%s\n' "$source_sha"
