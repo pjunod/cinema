@@ -100,7 +100,7 @@ jobs:
           echo 'PLURX_WORKSPACE_MODE=persistent-bind' >> "$GITHUB_ENV"
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 48a66d4746c131b9505b425257de8a5fb64b5ed8
+          ref: cc0983bdcb4a7bba6545d567e5555221a8a659d8
           persist-credentials: false
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5
       - id: cargo-cache
@@ -151,7 +151,7 @@ jobs:
         run: |
           set -eu
           source_sha="$(git rev-parse HEAD)"
-          test "$source_sha" = 48a66d4746c131b9505b425257de8a5fb64b5ed8
+          test "$source_sha" = cc0983bdcb4a7bba6545d567e5555221a8a659d8
           mkdir -p target/web-recovery-diagnostic
           {
             printf 'source_sha=%s\n' "$source_sha"
