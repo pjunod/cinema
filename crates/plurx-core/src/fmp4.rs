@@ -276,6 +276,39 @@ fn only_audio_box(
     Ok(at.start + header.header_len..at.start + header.size)
 }
 
+/// The fixed-width decoder configuration carried by a 48 kHz TrueHD init.
+pub(crate) fn truehd_sample_entry_config(init: &Init) -> Result<&[u8], Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    // The mlpa entry stores its sampling rate as an integer.
+    if kind != *b"mlpa"
+        || sample_rate != 48_000
+        || init.tracks[0].timescale != 48_000
+        || init.tracks[0].has_edit_list
+    {
+        return malformed("split TrueHD requires one 48 kHz mlpa track without edits");
+    }
+    let dmlp = only_audio_box(&init.bytes, config, b"dmlp")?;
+    let record = &init.bytes[dmlp];
+    if record.len() != 10 || record[0] >> 4 != 0 || record[6..] != [0; 4] {
+        return malformed("invalid 48 kHz TrueHD decoder configuration");
+    }
+    Ok(record)
+}
+
+pub(crate) fn truehd_audio_channels(init: &Init) -> Result<u16, Fmp4Error> {
+    truehd_sample_entry_config(init)?;
+    let (_, _, boxes) = audio_sample_entry(init)?;
+    let channels = u16::from_be_bytes(
+        init.bytes[boxes.start - 12..boxes.start - 10]
+            .try_into()
+            .expect("sample entry channel field"),
+    );
+    if !(1..=16).contains(&channels) {
+        return malformed("invalid TrueHD sample entry channel count");
+    }
+    Ok(channels)
+}
+
 pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp4Error> {
     let (kind, sample_rate, config) = audio_sample_entry(init)?;
     if kind != *b"mp4a" || sample_rate != 48_000 << 16 || init.tracks[0].timescale != 48_000 {

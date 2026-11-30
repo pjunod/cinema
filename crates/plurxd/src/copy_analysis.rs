@@ -8,6 +8,10 @@ mod gap_fill_tests;
 mod physical;
 #[cfg(test)]
 mod quarantine_tests;
+#[cfg(unix)]
+pub(crate) mod truehd_artifact;
+#[cfg(unix)]
+pub(crate) mod truehd_work;
 mod work;
 
 pub(crate) use work::{

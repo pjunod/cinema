@@ -289,6 +289,9 @@ pub struct DeviceCaps {
     /// is independent of original progressive-file decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hls_hevc_sample_entries: Option<Vec<String>>,
+    /// TrueHD sample entry proved on this client's split fMP4 HLS route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hls_truehd_sample_entry: Option<String>,
     /// Bitmap-subtitle overlay protocols this client can draw, by name —
     /// `pgs-v1` today.
     ///
@@ -447,6 +450,7 @@ impl DeviceCaps {
             transports: Vec::new(),
             progressive_hevc_sample_entries: None,
             hls_hevc_sample_entries: None,
+            hls_truehd_sample_entry: None,
             dv_transport: legacy.dvhls.then(|| "hls".to_owned()),
             display: Some(DisplayCaps {
                 hdr: legacy.hdr,
@@ -489,6 +493,7 @@ impl DeviceCaps {
             && self.containers.is_empty()
             && self.progressive_hevc_sample_entries.is_none()
             && self.hls_hevc_sample_entries.is_none()
+            && self.hls_truehd_sample_entry.is_none()
     }
 
     /// Validate bounded HEVC packaging claims at the common admission seam.
@@ -539,6 +544,13 @@ impl DeviceCaps {
     /// Validate the bounded, unambiguous audio-sink vocabulary before it can
     /// influence a playback decision.
     pub fn validate_audio_sinks(&self) -> Result<(), &'static str> {
+        if self
+            .hls_truehd_sample_entry
+            .as_deref()
+            .is_some_and(|entry| entry != "mlpa")
+        {
+            return Err("hls_truehd_sample_entry must be mlpa when present");
+        }
         if self.audio_sinks.len() > 16 {
             return Err("audio_sinks must contain at most 16 entries");
         }

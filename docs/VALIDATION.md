@@ -233,16 +233,23 @@ release-build, and container checks run as parallel jobs only when the diff can
 affect their contracts. Ready pull requests run the unit suite in the fast Rust
 lane. After the current-head and base gate passes, it publishes the PR gate
 badge; the PR lint badge updates when that PR also ran the Rust lane. Coverage
-runs independently through [coverage.yml](../.github/workflows/coverage.yml)
-on every push to `main`, with a manual dispatch option on `main` for retries.
-It runs on the general high-CPU pool inside Ubuntu 24.04, which supplies the
-pinned FFmpeg 6 even when the host has FFmpeg 8; the retired FFmpeg 6 runner
-labels are not required. It measures Rust workspace line coverage, excluding
-`plurx-cluster-check`, and publishes the percentage with its UTC measurement
-date. Runs are serialized and check out current `main` when they start so retries cannot publish an older
-event snapshot. A failed measurement or publication fails the workflow and
-leaves the last successful badge in place; its date makes that age visible.
-This diagnostic is separate from the current PR verdict and full CI sweep.
+comes from an explicitly enrolled full Forgejo promotion. Set
+`measure_coverage=true` when dispatching [ci.yml](../.github/workflows/ci.yml)
+on the promotion head with its PR, head and base fields. The bounded coverage
+job replaces the usual workspace unit invocation and VOD restart tests in
+that run and covers the ignored sharing and remaining augmented suites. The
+existing Store shards, schema lineage and daemon test jobs contribute their
+own profiles. The final job unions executable and hit lines across those
+reports. Formatting, Clippy, doctests and ordinary requested PR tests keep
+their normal build flags.
+
+The coverage job retains its line report and receipt as Forgejo artifacts.
+After merge, [coverage.yml](../.github/workflows/coverage.yml) checks the
+qualification run, the artifact's originating job and the landed Git tree.
+Only a complete matching report updates Forgejo's dated badge. Both READMEs
+use the mirrored GitHub SVG. A merge without matching evidence keeps the
+previous measurement date. Manually dispatch `coverage.yml` on current
+`main` to retry publication without running Rust tests.
 [CI_TEST_OVERHAUL_PLAN.md](ci/CI_TEST_OVERHAUL_PLAN.md)
 records the measured failure history and the remaining suite-splitting,
 invalidation, rebase-evidence, and telemetry milestones.

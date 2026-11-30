@@ -1997,6 +1997,7 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         transports,
         progressive_hevc_sample_entries,
         hls_hevc_sample_entries,
+        hls_truehd_sample_entry,
         subtitle_overlays,
         dv_transport,
         display,
@@ -2004,7 +2005,10 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         legacy_blanket_dolby_vision: _,
         max_height: _,
     } = caps;
-    let mut bytes = decoder_compaction.as_ref().map_or(0, String::capacity);
+    let mut bytes = decoder_compaction
+        .as_ref()
+        .map_or(0, String::capacity)
+        .checked_add(hls_truehd_sample_entry.as_ref().map_or(0, String::capacity))?;
     if let Some(client) = client {
         let plurx_core::playback::caps::ClientInfo { kind, build, ua } = client;
         bytes = bytes

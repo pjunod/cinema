@@ -3148,6 +3148,7 @@ fn split_vod_worker_seals_the_owner_layout_and_legacy_recipes_keep_their_shape()
                 rendition_id: format!("{source_index:064x}"),
                 init_id: "c".repeat(64),
                 source_copy: source_index != 0,
+                prepared_truehd: None,
             })
             .collect(),
     };

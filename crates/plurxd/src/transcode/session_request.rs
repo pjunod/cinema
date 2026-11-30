@@ -1750,8 +1750,12 @@ pub(crate) fn vod_copy_layout_heap_bytes(layout: &VodCopyLayout) -> Option<usize
             rendition_id,
             init_id,
             source_copy: _,
+            prepared_truehd,
         } = soundtrack;
-        rendition_id.capacity().checked_add(init_id.capacity())
+        rendition_id
+            .capacity()
+            .checked_add(init_id.capacity())?
+            .checked_add(prepared_truehd.as_ref().map_or(0, String::capacity))
     }
 
     match layout {
@@ -2407,6 +2411,7 @@ mod requested_heap_tests {
             rendition_id: String::with_capacity(16),
             init_id: String::with_capacity(24),
             source_copy: false,
+            prepared_truehd: None,
         });
         request.vod_copy_layout = Some(VodCopyLayout::SplitV1 {
             video: VodSplitVideoIdentity {

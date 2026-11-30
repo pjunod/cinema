@@ -37,6 +37,7 @@ pub mod progress;
 mod recipe;
 pub mod rolling_hdr10plus;
 pub mod split_master;
+pub mod truehd;
 mod vod;
 mod vod_copy_layout;
 pub mod vod_hdr10plus;

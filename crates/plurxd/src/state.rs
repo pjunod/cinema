@@ -1518,6 +1518,13 @@ impl AppState {
             Arc::clone(&store),
             node_id.clone(),
         );
+        #[cfg(unix)]
+        crate::copy_analysis::truehd_artifact::register_playback_cache(
+            &playback_cache,
+            &runtime_cache,
+            Arc::clone(&store),
+            node_id.clone(),
+        );
         transcode.attach_copy_analysis(Arc::clone(&jobs.copy_analysis));
         crate::http::chapter_thumbs::register_playback_cache(&playback_cache, &runtime_cache);
         crate::subtitle_source::register_playback_cache(
@@ -2053,6 +2060,8 @@ pub struct JobManager {
     /// minute scheduler ticks from stacking drain loops on the same node.
     cluster_index_working: std::sync::atomic::AtomicBool,
     cluster_analysis_working: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    split_truehd_working: std::sync::atomic::AtomicBool,
     playback_chapter_admissions: std::sync::Mutex<BTreeSet<(i64, i64, i64)>>,
     background_upkeep_running: std::sync::atomic::AtomicBool,
     /// Permanent-media conversion is a bounded queue, but one slow disc may
@@ -3287,6 +3296,16 @@ impl Drop for ClusterIndexWorkingGuard {
     }
 }
 
+#[cfg(unix)]
+struct SplitTrueHdWorkingGuard(Arc<JobManager>);
+
+#[cfg(unix)]
+impl Drop for SplitTrueHdWorkingGuard {
+    fn drop(&mut self) {
+        self.0.split_truehd_working.store(false, Ordering::Release);
+    }
+}
+
 struct ClusterAnalysisWorkingGuard(Arc<JobManager>);
 
 impl Drop for ClusterAnalysisWorkingGuard {
@@ -4462,6 +4481,8 @@ impl JobManager {
             indexing: std::sync::atomic::AtomicBool::new(false),
             cluster_index_working: std::sync::atomic::AtomicBool::new(false),
             cluster_analysis_working: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(unix)]
+            split_truehd_working: std::sync::atomic::AtomicBool::new(false),
             playback_chapter_admissions: Default::default(),
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
@@ -7498,8 +7519,32 @@ impl JobManager {
                 let _ = ready.send(());
             }
             loop {
-                let kinds = [JobKind::FragmentIndexBuild, JobKind::ArtifactHydrate];
+                let kinds = [
+                    JobKind::FragmentIndexBuild,
+                    JobKind::ArtifactHydrate,
+                    JobKind::SplitTrueHdPrepare,
+                ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
+                #[cfg(unix)]
+                if transcode.fragment_worker_may_start()
+                    && !self.split_truehd_working.swap(true, Ordering::AcqRel)
+                {
+                    let jobs = Arc::clone(&self);
+                    let transcode = Arc::clone(&transcode);
+                    tokio::spawn(async move {
+                        let _guard = SplitTrueHdWorkingGuard(Arc::clone(&jobs));
+                        if let Err(error) = crate::copy_analysis::truehd_work::work_one(
+                            Arc::clone(&jobs.store),
+                            Arc::clone(&jobs.job_authority),
+                            &transcode,
+                            jobs.coordinator.node_id(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "claiming split TrueHD preparation");
+                        }
+                    });
+                }
                 // Copy-range observations are metadata-owned Analysis work of
                 // their own, independent of the optional cluster cache build.
                 if self

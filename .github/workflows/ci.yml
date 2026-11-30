@@ -8,6 +8,11 @@ name: ci
 on:
   workflow_dispatch:
     inputs:
+      measure_coverage:
+        type: boolean
+        description: Measure Rust coverage during a fresh full promotion qualification
+        required: false
+        default: false
       retained_units_sha256:
         type: string
         description: "Authenticated digest-addressed retained unit proof; no suite replay"
@@ -114,6 +119,7 @@ jobs:
       qualification: ${{ steps.scope.outputs.qualification }}
       execution_mode: ${{ steps.execution_mode.outputs.mode }}
       store_shard_timeout: ${{ steps.execution_mode.outputs.store_shard_timeout }}
+      measure_coverage: ${{ steps.coverage.outputs.measure }}
       rust_matrix: ${{ steps.execution_mode.outputs.rust_matrix }}
       promotion_binding: ${{ steps.promotion.outputs.promotion_binding }}
       promotion_pr: ${{ steps.promotion.outputs.promotion_pr }}
@@ -192,6 +198,31 @@ jobs:
           python3 -m validation.ci_scope \
             --event "$scope_event" --base "$VALIDATION_BASE" >> "$GITHUB_OUTPUT"
           echo "qualification=$qualification" >> "$GITHUB_OUTPUT"
+      - name: Enroll a fresh full Rust coverage qualification
+        id: coverage
+        env:
+          REQUESTED: ${{ inputs.measure_coverage }}
+          BINDING: ${{ steps.promotion.outputs.promotion_binding }}
+          RETAINED_RUST: ${{ steps.retention.outputs.retain_rust }}
+          RETAINED_UNITS: ${{ inputs.retained_units_sha256 }}
+          WORKSPACE_EVIDENCE: ${{ inputs.workspace_rust_evidence }}
+          PREDECESSOR: ${{ inputs.predecessor_run }}
+          RUST_REQUIRED: ${{ steps.scope.outputs.rust }}
+          CLUSTER_REQUIRED: ${{ steps.scope.outputs.cluster_auth }}
+        run: |
+          set -euo pipefail
+          if [ "$REQUESTED" != true ]; then
+            echo 'measure=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [ "$RUST_REQUIRED" != true ] ||
+             [ "$CLUSTER_REQUIRED" != true ] ||
+             [ "$RETAINED_RUST" = true ] || [ -n "$RETAINED_UNITS$WORKSPACE_EVIDENCE$PREDECESSOR" ] ||
+             [ "$(jq -r '.schema' <<< "$BINDING")" != 1 ]; then
+            echo 'Coverage needs a fresh full promotion with an authenticated PR, head and base.' >&2
+            exit 1
+          fi
+          echo 'measure=true' >> "$GITHUB_OUTPUT"
       - name: Resolve the fail-safe execution rollout mode
         id: execution_mode
         env:
@@ -680,8 +711,13 @@ jobs:
           WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}
         run: python3 -m validation.workspace_rust_continuation
       - name: Run format, Clippy, unit, and SQLite contracts
-        if: ${{ !matrix.partition && inputs.workspace_rust_evidence == '' }}
+        if: ${{ !matrix.partition && inputs.workspace_rust_evidence == '' && needs.scope.outputs.measure_coverage != 'true' }}
         run: make ci-rust-gate
+      - name: Run the non-coverage Rust qualification checks
+        if: needs.scope.outputs.measure_coverage == 'true'
+        run: |
+          make fmt-check spike-lock-check lint test-socket-permission-check
+          cargo test --doc --workspace --locked --exclude plurx-cluster-check --no-fail-fast
       - name: Run an official Rust partition
         if: matrix.partition
         env:
@@ -809,6 +845,7 @@ jobs:
     uses: ./.github/workflows/store-shards.yml
     with:
       execution-mode: ${{ needs.scope.outputs.execution_mode }}
+      measure-coverage: ${{ needs.scope.outputs.measure_coverage == 'true' }}
       shard-timeout-minutes: ${{ fromJSON(needs.scope.outputs.store_shard_timeout) }}
     secrets:
       CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -1512,7 +1549,29 @@ jobs:
           command -v ffmpeg
           ffmpeg -version
       - name: Run real-daemon activation and activity contracts
+        if: needs.scope.outputs.measure_coverage != 'true'
         run: make cluster-daemon-check
+      - name: Run real-daemon contracts with coverage
+        if: needs.scope.outputs.measure_coverage == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          coverage_work="$(mktemp -d "$RUNNER_TEMP/daemon-coverage.XXXXXX")"
+          trap 'rm -rf -- "$coverage_work"' EXIT
+          make cluster-daemon-check CARGO="python3 -m validation.coverage_profiles capture --work '$coverage_work' --"
+          python3 -m validation.coverage_profiles export --work "$coverage_work"             --output target/validation/daemon-coverage/coverage.lcov
+          python3 -m validation.coverage_report stamp target/validation/daemon-coverage/coverage.lcov daemon
+      - name: Retain coverage from real-daemon contracts
+        if: needs.scope.outputs.measure_coverage == 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-coverage-daemon
+          path: |
+            target/validation/daemon-coverage/coverage.lcov
+            target/validation/daemon-coverage/profile.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
@@ -2651,6 +2710,7 @@ jobs:
       - mobile_version
       - preflight
       - check
+      - rust_coverage_report
       - cluster_store
       - cluster_topology
       - cluster_transport_recovery
@@ -2681,6 +2741,8 @@ jobs:
           MOBILE_VERSION_RESULT: ${{ needs.mobile_version.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          MEASURE_COVERAGE: ${{ needs.scope.outputs.measure_coverage }}
+          COVERAGE_RESULT: ${{ needs.rust_coverage_report.result }}
           CLUSTER_STORE_RESULT: ${{ needs.cluster_store.result }}
           CLUSTER_TOPOLOGY_RESULT: ${{ needs.cluster_topology.result }}
           CLUSTER_TRANSPORT_RECOVERY_RESULT: ${{ needs.cluster_transport_recovery.result }}
@@ -2693,6 +2755,10 @@ jobs:
           ANDROID_DEVICE_RESULT: ${{ needs.android_device.result }}
           PACKAGE_SMOKE_RESULT: ${{ needs.package_smoke.result }}
         run: |
+          if [ "$MEASURE_COVERAGE" = true ] && { [ "$CHECK_RESULT" != success ] || [ "$COVERAGE_RESULT" != success ]; }; then
+            echo "Enrolled Rust qualification did not finish: checks=$CHECK_RESULT coverage=$COVERAGE_RESULT" >&2
+            exit 1
+          fi
           for result in \
             "$SCOPE_RESULT" "$MOBILE_VERSION_RESULT" \
             "$PREFLIGHT_RESULT" "$CHECK_RESULT" \
@@ -2781,6 +2847,121 @@ jobs:
           path: target/validation/qualification-receipt.json
           if-no-files-found: error
           retention-days: 14
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  rust_coverage:
+    name: Rust workspace coverage evidence
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
+    runs-on: [ci-nonvoter-heavy-amd64]
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: coverage
+      - name: Pull the same pinned image as the Rust qualification
+        env:
+          REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          IMAGE: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+          PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! docker image inspect "$IMAGE" > /dev/null 2>&1; then
+            export DOCKER_CONFIG
+            DOCKER_CONFIG="$(mktemp -d)"
+            trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+            printf '%s' "$PULL_TOKEN" | docker login --username noirr --password-stdin "$REGISTRY"
+            docker pull "$IMAGE"
+          fi
+      - name: Run the instrumented workspace, sharing and replicated tests
+        env:
+          IMAGE: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+          CACHE_ROOT: ${{ steps.cargo-cache.outputs.cache-root }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          output="$GITHUB_WORKSPACE/target/qualification-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          scripts/unit-coverage --qualification --image "$IMAGE" --cache-root "$CACHE_ROOT" --output "$output"
+          python3 -m validation.coverage_report stamp "$output/coverage.lcov" workspace
+      - name: Keep the workspace profile and its receipt
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-coverage-workspace
+          path: |
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/coverage.lcov
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/profile.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+
+  rust_coverage_report:
+    name: Rust coverage report
+    needs: [scope, rust_coverage, cluster_store, cluster_daemon]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Download the contributing job profiles
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          pattern: rust-coverage-*
+          path: target/coverage-parts
+      - name: Download this run's verified Store shard census
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cluster-store-shard-aggregate
+          path: target/coverage-store
+      - name: Merge line profiles
+        run: >-
+          python3 -m validation.coverage_report target/coverage-parts
+          target/coverage-report target/coverage-store/cluster-store-shard-aggregate.json
+      - name: Keep the complete coverage receipt
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/coverage-report/receipt.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Keep the detailed Rust line coverage report
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-qualification-coverage-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/coverage-report/cov.json
+          if-no-files-found: error
+          retention-days: 90
       - name: Restore persistent runner workspace ownership
         if: always()
         run: |
