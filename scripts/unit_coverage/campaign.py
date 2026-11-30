@@ -29,7 +29,9 @@ FEATURES = ('plurx-core/cluster-read-cost-validation,'
 EXCLUDED = 'plurx-cluster-check'
 BASE_CORPUS = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
                'augmented-full-integrations']
-QUALIFICATION_CORPUS = [*BASE_CORPUS, 'vodencode-restart-check']
+QUALIFICATION_WORKSPACE = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
+                           'augmented-remaining-integrations', 'vodencode-restart-check']
+QUALIFIED_ELSEWHERE = {'store_contract', 'schema_lineage_upgrade', 'cluster_activation', 'cluster_activity'}
 HERE = Path(__file__).resolve().parent
 AUGMENTED = (
     ('plurx-core', 'plurx_core', 'lib', 2),
@@ -498,6 +500,10 @@ class Campaign:
                 if executable.resolve() != Path('/usr/lib/jellyfin-ffmpeg') / name:
                     raise ValueError(f'qualification requires the CI image Jellyfin {name}')
                 self.env['PLURX_' + name.upper()] = str(executable.resolve())
+            bound = Path('/usr/local/lib/plurx/ffprobe')
+            if not bound.is_file() or not os.access(bound, os.X_OK):
+                raise ValueError('qualification requires the CI image descriptor-bound ffprobe')
+            self.env['PLURX_BOUND_FFPROBE'] = str(bound)
         self.tools = {'rustc': rustc, 'cargo': cargo, 'cargo_llvm_cov': version,
                       'ffmpeg': ffmpeg, 'llvm_cov_sha256': digest(self.llvm / 'llvm-cov'),
                       'llvm_profdata_sha256': digest(self.llvm / 'llvm-profdata'),
@@ -610,6 +616,8 @@ class Campaign:
             raise ValueError('replicated fixtures require the ordinary RFC1918 Docker route')
         failed = False
         for package, target, kind, threads in AUGMENTED:
+            if self.qualification and target in QUALIFIED_ELSEWHERE:
+                continue
             binary = self.artifact(receipt, package, target, kind)
             command = [binary, '--test-threads=' + str(threads)]
             if target == 'plurx_core':
@@ -691,18 +699,24 @@ class Campaign:
                  '--objects', self.output / 'objects-default/objects.json',
                  '--objects', expanded / 'objects/objects.json',
                  '--profiles', self.output / 'profiles', '--llvm-profdata', self.llvm / 'llvm-profdata',
-                 '--llvm-cov', self.llvm / 'llvm-cov', '--output', self.output / 'report'])
+                 '--llvm-cov', self.llvm / 'llvm-cov', '--output', self.output / 'report',
+                 *(['--lcov'] if self.qualification else [])])
         report = self.output / 'report/coverage.json'
         lines = validated_lines(json.loads(report.read_text()))
         # These publication inputs appear only after every required phase passes.
         with (self.output / 'cov.json').open('xb') as destination, report.open('rb') as stream:
             shutil.copyfileobj(stream, destination)
+        lcov_fields = {}
+        if self.qualification:
+            lcov = self.output / 'coverage.lcov'
+            shutil.copyfile(self.output / 'report/coverage.lcov', lcov)
+            lcov_fields['profile_sha256'] = digest(lcov)
         write_json(self.output / 'receipt.json', {
-            'schema': 1, 'status': 'passed', **source,
+            'schema': 1, 'status': 'passed', **source, **lcov_fields,
             'measured_at_utc': datetime.now(timezone.utc).isoformat(),
             'source_epoch': self.args.source_epoch, 'toolchain': self.tools,
             'core_execution_scope': core_scope,
-            'corpus': QUALIFICATION_CORPUS if self.qualification else
+            'corpus': QUALIFICATION_WORKSPACE if self.qualification else
                       BASE_CORPUS + (['native-software-12'] if self.args.native else []),
             'native_tests': [name for _, name, _ in NATIVE] if self.args.native else [],
             'line_coverage': lines, 'report_sha256': digest(self.output / 'cov.json'),

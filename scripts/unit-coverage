@@ -82,10 +82,17 @@ def publish_result(root, output, commit, archive_sha256):
         or measured.get("report_sha256") != file_sha256(report)
     ):
         raise ValueError("campaign success/source/report digest validation failed")
+    sources = {report: measured["report_sha256"]}
+    if "profile_sha256" in measured:
+        profile = root / "campaign/coverage.lcov"
+        if profile.is_symlink() or not profile.is_file():
+            raise ValueError("campaign line report must be a regular owned file")
+        sources[profile] = measured["profile_sha256"]
+    sources[receipt] = hashlib.sha256(receipt_bytes).hexdigest()
     staged = []
     published = []
     try:
-        for source in (report, receipt):
+        for source, expected in sources.items():
             descriptor, name = tempfile.mkstemp(prefix=".unit-coverage-publish-", dir=output)
             staging = Path(name)
             staged.append(staging)
@@ -93,7 +100,6 @@ def publish_result(root, output, commit, archive_sha256):
                 shutil.copyfileobj(original, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
-            expected = measured["report_sha256"] if source == report else hashlib.sha256(receipt_bytes).hexdigest()
             if file_sha256(staging) != expected:
                 raise ValueError("coverage publication bytes changed after validation")
             target = output / source.name
@@ -243,7 +249,7 @@ def execute(args):
     if output == cache or output.is_relative_to(cache) or cache.is_relative_to(output):
         raise ValueError("--output must be separate from the compiler cache")
     output.mkdir(parents=True, exist_ok=True)
-    if any((output / name).exists() or (output / name).is_symlink() for name in ("cov.json", "receipt.json")):
+    if any((output / name).exists() or (output / name).is_symlink() for name in ("cov.json", "coverage.lcov", "receipt.json")):
         raise ValueError("--output already has published coverage; use a fresh run-attempt output")
     for path in (cache, output):
         if any(character in str(path) for character in (",", "\n", "\r", "\0")):
@@ -407,7 +413,8 @@ def execute(args):
                 record.update(status="failed", error=f"coverage publication: {caught}")
                 write_receipt(receipt, record)
                 raise
-            record["published"] = [str(output / name) for name in ("cov.json", "receipt.json")]
+            record["published"] = [str(output / name) for name in ("cov.json", "coverage.lcov", "receipt.json")
+                               if (output / name).is_file()]
             write_receipt(receipt, record)
         print(f"unit-coverage: complete; {receipt}", flush=True)
     finally:

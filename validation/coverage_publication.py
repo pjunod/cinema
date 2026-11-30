@@ -1,25 +1,26 @@
 """Publish the coverage measured by a complete, landed Forgejo qualification."""
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import zipfile
 
-from validation import landing
+from validation import coverage_report, landing
 from validation import python_unit_receipts as receipts
 from validation import qualification
 from validation import source_gate_landing
 
 
-COVERAGE_JOB = "Rust coverage evidence"
-COVERAGE_CORPUS = [
-    "default-workspace", "ignored-cgnat-sharing", "augmented-core",
-    "augmented-full-integrations", "vodencode-restart-check",
-]
+COVERAGE_JOB = "Rust coverage report"
+COVERAGE_CORPUS = coverage_report.COMPLETE_CORPUS
 
 
 def commit_fields(repository, sha):
@@ -44,6 +45,7 @@ def eligible_runs(api, repo_id, number, base, head, branch):
         if not (run["id"] == run_id and run["commit_sha"] == head
                 and run["workflow_id"] == "ci.yml" and run["status"] == "success"
                 and run["trigger_event"] == "workflow_dispatch"
+                and run["prettyref"] == branch
                 and run["repository"]["id"] == repo_id):
             continue
         event = receipts.bounded_json(run["event_payload"].encode())
@@ -54,6 +56,29 @@ def eligible_runs(api, repo_id, number, base, head, branch):
                 and inputs.get("promotion_head_sha") == head
                 and inputs.get("promotion_base_sha") == base):
             yield run_id
+
+
+def coverage_artifact(api, artifacts, name, producer, member):
+    item, path, digest = source_gate_landing.uploaded_identity(
+        api, artifacts, name, producer, "rust_coverage_report", receipts.MAX_BYTES,
+    )
+    raw = api.bytes(path)
+    receipts.require(len(raw) == item["size_in_bytes"] and hashlib.sha256(raw).hexdigest() == digest,
+                     "Coverage archive differs from the producer's upload")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = archive.infolist()
+        receipts.require(len(entries) == 1 and entries[0].filename == member
+                         and not entries[0].is_dir() and 0 < entries[0].file_size <= receipts.MAX_BYTES,
+                         "Unknown or oversized coverage archive contents")
+        payload = archive.read(entries[0])
+    return receipts.positive(item["id"]), hashlib.sha256(payload).hexdigest(), receipts.bounded_json(payload)
+
+
+def line_counts(lines):
+    count, covered = lines["count"], lines["covered"]
+    receipts.require(type(count) is int and type(covered) is int and 0 <= covered <= count and count > 0,
+                     "Invalid coverage line counters")
+    return count, covered
 
 
 def coverage_record(api, repo_id, run_id, head):
@@ -69,23 +94,61 @@ def coverage_record(api, repo_id, run_id, head):
                          and job["status"] == "success" and job["attempt"] == attempt,
                          "The successful coverage job and promotion gate must belong to one attempt")
     artifacts = api.pages(f"/actions/runs/{run_id}/artifacts")
-    record = source_gate_landing.uploaded(
+    receipt_id, receipt_digest, record = coverage_artifact(
         api, artifacts, f"rust-qualification-coverage-{run_id}-{attempt}",
-        producer, "rust_coverage", {"receipt.json"},
-    )["receipt.json"]
-    receipts.require(record["schema"] == 1 and record["status"] == "passed"
+        producer, "receipt.json",
+    )
+    receipts.require(type(record["schema"]) is int and record["schema"] == 1 and record["status"] == "passed"
                      and record["source_commit"] == head and record["corpus"] == COVERAGE_CORPUS,
                      "Coverage receipt is incomplete or for another candidate")
     for field in ("source_sha256", "report_sha256"):
         receipts.require(isinstance(record[field], str) and re.fullmatch("[0-9a-f]{64}", record[field]),
                          f"Invalid coverage {field}")
-    lines = record["line_coverage"]
-    count, covered = lines["count"], lines["covered"]
-    receipts.require(type(count) is int and type(covered) is int and 0 <= covered <= count and count > 0,
-                     "Invalid coverage line counters")
+    count, covered = line_counts(record["line_coverage"])
     timestamp = datetime.fromisoformat(record["measured_at_utc"])
     receipts.require(timestamp.utcoffset() is not None, "Coverage measurement time has no timezone")
-    return record, 100 * covered / count, timestamp.astimezone(timezone.utc).date().isoformat()
+    report_id, report_digest, report = coverage_artifact(
+        api, artifacts, f"rust-qualification-coverage-report-{run_id}-{attempt}",
+        producer, "cov.json",
+    )
+    receipts.require(report_digest == record["report_sha256"] and len(report["data"]) == 1
+                     and line_counts(report["data"][0]["totals"]["lines"]) == (count, covered),
+                     "Coverage report digest or totals differ from the receipt")
+    provenance = {
+        "run": run_id, "attempt": attempt, "gate_job": receipts.positive(gate["id"]),
+        "producer_job": receipts.positive(producer["id"]), "receipt_artifact": receipt_id,
+        "receipt_sha256": receipt_digest, "report_artifact": report_id, "report_sha256": report_digest,
+    }
+    return record, 100 * covered / count, timestamp.astimezone(timezone.utc).date().isoformat(), provenance
+
+
+def on_first_parent(repository, ancestor, tip):
+    if ancestor == tip:
+        return True
+    history = subprocess.check_output(
+        ["git", "rev-list", "--first-parent", tip, "--"], cwd=repository, text=True, timeout=30,
+    )
+    return ancestor in history.splitlines()
+
+
+def landing_on_main(api, env, repository, sha):
+    current = main_tip(api)
+    if current != sha:
+        qualification._ensure_task_history_tips(env, repository, (sha, current))
+    return on_first_parent(repository, sha, current)
+
+
+def previous_landing(api):
+    try:
+        content = api.get("/contents/coverage-receipt.json", {"ref": "badges"})
+    except receipts.ReceiptHTTPError as error:
+        if error.status == 404:
+            return None
+        raise
+    receipts.require(content["encoding"] == "base64", "Unknown public coverage receipt encoding")
+    record = receipts.bounded_json(base64.b64decode("".join(content["content"].split()), validate=True))
+    previous = record.get("landing_commit")
+    return receipts.sha(previous) if previous is not None else None
 
 
 def find_record(api, env, repository):
@@ -95,8 +158,6 @@ def find_record(api, env, repository):
                      and env["GITHUB_EVENT_NAME"] in ("push", "workflow_dispatch")
                      and qualification.git_object(repository, "HEAD") == sha,
                      "Coverage publisher must check out the triggered main SHA")
-    if main_tip(api) != sha:
-        return None
     subject, parents, tree = commit_fields(repository, sha)
     landed = landing.landing_commit_title(subject)
     if not landed or len(parents) != 2:
@@ -109,7 +170,7 @@ def find_record(api, env, repository):
     repo_id = receipts.positive(repo["id"])
     pull = api.get(f"/pulls/{number}")
     if not (repo["full_name"] == env["GITHUB_REPOSITORY"] and pull["number"] == number
-            and pull["merged"] is True and pull["merge_commit_sha"] == sha
+            and pull["state"] == "closed" and pull["merged"] is True and pull["merge_commit_sha"] == sha
             and pull["head"]["sha"] == head and pull["base"]["ref"] == "main"
             and pull["head"]["repo"]["id"] == pull["base"]["repo"]["id"] == repo_id):
         return None
@@ -130,10 +191,16 @@ def find_record(api, env, repository):
 def publish(env, repository=Path(".")):
     api = receipts.API(env["GITHUB_API_URL"], env["GITHUB_REPOSITORY"], env["GITHUB_TOKEN"])
     result = find_record(api, env, repository)
-    if result is None or main_tip(api) != env["GITHUB_SHA"]:
-        print("No complete matching coverage for current main. The previous badge stays in place.")
+    sha = receipts.sha(env["GITHUB_SHA"])
+    if result is None or not landing_on_main(api, env, repository, sha):
+        print("No complete matching coverage for this main landing. The previous badge stays in place.")
         return
-    record, percent, measured_on = result
+    previous = previous_landing(api)
+    if previous is not None and not on_first_parent(repository, previous, sha):
+        print(f"Preserving coverage already published for landing {previous}.")
+        return
+    record, percent, measured_on, provenance = result
+    record["landing_commit"] = sha
     for floor, color, fill in (
         (90, "brightgreen", "#4c1"), (75, "green", "#97ca00"), (55, "yellowgreen", "#a4a61d"),
         (40, "yellow", "#dfb317"), (20, "orange", "#fe7d37"), (0, "red", "#e05d44"),
@@ -149,6 +216,9 @@ def publish(env, repository=Path(".")):
             "--message", f"{percent:.1f}% · {measured_on} UTC", "--fill", fill,
             "--json-color", color, "--label-width", "91", "--message-width", "188",
         ], cwd=repository, env=env, check=True)
+    print("COVERAGE_PUBLICATION=" + json.dumps({
+        **provenance, "landing_commit": sha, "source_commit": record["source_commit"],
+    }, sort_keys=True, separators=(",", ":")))
 
 
 if __name__ == "__main__":

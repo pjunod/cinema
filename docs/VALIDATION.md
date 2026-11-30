@@ -237,9 +237,11 @@ comes from an explicitly enrolled full Forgejo promotion. Set
 `measure_coverage=true` when dispatching [ci.yml](../.github/workflows/ci.yml)
 on the promotion head with its PR, head and base fields. The bounded coverage
 job replaces the usual workspace unit invocation and VOD restart tests in
-that run. It also covers the fixed ignored sharing and augmented replicated
-suites. Formatting, Clippy, doctests and ordinary requested PR tests keep their
-normal build flags.
+that run and covers the ignored sharing and remaining augmented suites. The
+existing Store shards, schema lineage and daemon test jobs contribute their
+own profiles. The final job unions executable and hit lines across those
+reports. Formatting, Clippy, doctests and ordinary requested PR tests keep
+their normal build flags.
 
 The coverage job retains its line report and receipt as Forgejo artifacts.
 After merge, [coverage.yml](../.github/workflows/coverage.yml) checks the

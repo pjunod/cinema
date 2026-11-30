@@ -151,6 +151,8 @@ try:
         "report_sha256": identity(receipt, "report_sha256", 64),
         "line_coverage": {"count": count, "covered": covered, "percent": 100 * covered / count},
     }
+    if "landing_commit" in receipt:
+        sanitized["landing_commit"] = identity(receipt, "landing_commit", 40)
     if "measured_at_utc" in receipt:
         value = receipt["measured_at_utc"]
         if not isinstance(value, str) or len(value) > 64:

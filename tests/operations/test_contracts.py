@@ -2459,7 +2459,14 @@ assert.equal(context.ACT_TIMER, null);
         image_digest = re.search(r"plurx-ci@sha256:[0-9a-f]{64}", jobs["check"])[0]
         self.assertIn(image_digest, measure)
         self.assertIn("if-no-files-found: error", measure)
-        self.assertIn("rust-qualification-coverage-report-", measure)
+        self.assertIn("rust-coverage-workspace", measure)
+        report = jobs["rust_coverage_report"]
+        self.assertEqual(workflow_job_needs(report), ("scope", "rust_coverage", "cluster_store", "cluster_daemon"))
+        self.assertIn("rust-qualification-coverage-report-", report)
+        self.assertIn("validation.coverage_report", report)
+        self.assertNotIn("cargo test", report)
+        self.assertIn("measure-coverage: ${{ needs.scope.outputs.measure_coverage == 'true' }}",
+                      jobs["cluster_store_shards"])
         default = workflow_step_blocks(jobs["check"])["Run format, Clippy, unit, and SQLite contracts"]
         self.assertIn("needs.scope.outputs.measure_coverage != 'true'", default)
         self.assertIn("make ci-rust-gate", default)
@@ -2467,8 +2474,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("needs.scope.outputs.measure_coverage == 'true'", other)
         self.assertIn("cargo test --doc", other)
         self.assertNotIn("instrument-coverage", other)
-        self.assertIn("needs.rust_coverage.result", jobs["pr_gate"])
-        self.assertIn("rust_coverage", workflow_job_needs(jobs["pr_gate"]))
+        self.assertIn("needs.rust_coverage_report.result", jobs["pr_gate"])
+        self.assertIn("rust_coverage_report", workflow_job_needs(jobs["pr_gate"]))
         for workflow in ("main-fast-lane.yml", "rust-units.yml"):
             self.assertNotIn("scripts/unit-coverage", read(".github/workflows/" + workflow))
             self.assertNotIn("instrument-coverage", read(".github/workflows/" + workflow))

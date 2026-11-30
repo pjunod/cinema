@@ -208,6 +208,7 @@ jobs:
           WORKSPACE_EVIDENCE: ${{ inputs.workspace_rust_evidence }}
           PREDECESSOR: ${{ inputs.predecessor_run }}
           RUST_REQUIRED: ${{ steps.scope.outputs.rust }}
+          CLUSTER_REQUIRED: ${{ steps.scope.outputs.cluster_auth }}
         run: |
           set -euo pipefail
           if [ "$REQUESTED" != true ]; then
@@ -215,6 +216,7 @@ jobs:
             exit 0
           fi
           if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [ "$RUST_REQUIRED" != true ] ||
+             [ "$CLUSTER_REQUIRED" != true ] ||
              [ "$RETAINED_RUST" = true ] || [ -n "$RETAINED_UNITS$WORKSPACE_EVIDENCE$PREDECESSOR" ] ||
              [ "$(jq -r '.schema' <<< "$BINDING")" != 1 ]; then
             echo 'Coverage needs a fresh full promotion with an authenticated PR, head and base.' >&2
@@ -843,6 +845,7 @@ jobs:
     uses: ./.github/workflows/store-shards.yml
     with:
       execution-mode: ${{ needs.scope.outputs.execution_mode }}
+      measure-coverage: ${{ needs.scope.outputs.measure_coverage == 'true' }}
       shard-timeout-minutes: ${{ fromJSON(needs.scope.outputs.store_shard_timeout) }}
     secrets:
       CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -1546,7 +1549,26 @@ jobs:
           command -v ffmpeg
           ffmpeg -version
       - name: Run real-daemon activation and activity contracts
+        if: needs.scope.outputs.measure_coverage != 'true'
         run: make cluster-daemon-check
+      - name: Run real-daemon contracts with coverage
+        if: needs.scope.outputs.measure_coverage == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          coverage_work="$(mktemp -d "$RUNNER_TEMP/daemon-coverage.XXXXXX")"
+          trap 'rm -rf -- "$coverage_work"' EXIT
+          make cluster-daemon-check CARGO="python3 -m validation.coverage_profiles capture --work '$coverage_work' --"
+          python3 -m validation.coverage_profiles export --work "$coverage_work"             --output target/validation/daemon-coverage/coverage.lcov
+      - name: Retain coverage from real-daemon contracts
+        if: needs.scope.outputs.measure_coverage == 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-coverage-daemon
+          path: target/validation/daemon-coverage/coverage.lcov
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
@@ -2685,7 +2707,7 @@ jobs:
       - mobile_version
       - preflight
       - check
-      - rust_coverage
+      - rust_coverage_report
       - cluster_store
       - cluster_topology
       - cluster_transport_recovery
@@ -2717,7 +2739,7 @@ jobs:
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           CHECK_RESULT: ${{ needs.check.result }}
           MEASURE_COVERAGE: ${{ needs.scope.outputs.measure_coverage }}
-          COVERAGE_RESULT: ${{ needs.rust_coverage.result }}
+          COVERAGE_RESULT: ${{ needs.rust_coverage_report.result }}
           CLUSTER_STORE_RESULT: ${{ needs.cluster_store.result }}
           CLUSTER_TOPOLOGY_RESULT: ${{ needs.cluster_topology.result }}
           CLUSTER_TRANSPORT_RECOVERY_RESULT: ${{ needs.cluster_transport_recovery.result }}
@@ -2829,7 +2851,7 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   rust_coverage:
-    name: Rust coverage evidence
+    name: Rust workspace coverage evidence
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && needs.scope.outputs.measure_coverage == 'true'
     runs-on: [ci-nonvoter-heavy-amd64]
@@ -2869,20 +2891,16 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           scripts/unit-coverage --qualification --image "$IMAGE" --cache-root "$CACHE_ROOT" \
             --output "$GITHUB_WORKSPACE/target/qualification-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-      - name: Keep the complete coverage receipt
+      - name: Keep the workspace profile and its receipt
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
-          name: rust-qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}
-          path: target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json
+          name: rust-coverage-workspace
+          path: |
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/coverage.lcov
           if-no-files-found: error
-          retention-days: 90
-      - name: Keep the detailed Rust line coverage report
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: rust-qualification-coverage-report-${{ github.run_id }}-${{ github.run_attempt }}
-          path: target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/cov.json
-          if-no-files-found: error
-          retention-days: 90
+          overwrite: true
+          retention-days: 14
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
@@ -2890,6 +2908,57 @@ jobs:
           cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
           budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
           last-used: ${{ steps.cargo-cache.outputs.last-used }}
+
+  rust_coverage_report:
+    name: Rust coverage report
+    needs: [scope, rust_coverage, cluster_store, cluster_daemon]
+    if: github.server_url != 'https://github.com' && needs.scope.outputs.measure_coverage == 'true'
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Download the contributing job profiles
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          pattern: rust-coverage-*
+          path: target/coverage-parts
+      - name: Download this run's verified Store shard census
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cluster-store-shard-aggregate
+          path: target/coverage-store
+      - name: Merge line profiles
+        run: >-
+          python3 -m validation.coverage_report target/coverage-parts
+          target/coverage-report target/coverage-store/cluster-store-shard-aggregate.json
+      - name: Keep the complete coverage receipt
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/coverage-report/receipt.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Keep the detailed Rust line coverage report
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-qualification-coverage-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/coverage-report/cov.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   badge:
     name: publish CI badge

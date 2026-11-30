@@ -19,7 +19,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
           ref: ${{ github.sha }}
       - name: Publish the coverage for this exact landing
         env:

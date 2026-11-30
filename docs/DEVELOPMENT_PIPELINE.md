@@ -55,8 +55,9 @@
 > **Coverage amendment, 2026-11-30:** An authenticated full promotion can
 > enroll Rust coverage with the `measure_coverage` input in
 > [ci.yml](../.github/workflows/ci.yml). The coverage job supplies that run's
-> workspace unit and VOD restart results. Other jobs use their existing
-> build flags. After landing, [coverage.yml](../.github/workflows/coverage.yml)
+> workspace unit and VOD restart results. Only the contributing Store,
+> lineage and daemon test invocations also collect profiles. After landing,
+> [coverage.yml](../.github/workflows/coverage.yml)
 > publishes a matching complete artifact to the existing Forgejo badge branch.
 > See [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for the test scope.
 

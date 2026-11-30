@@ -196,7 +196,11 @@ cannot qualify the corrected source or update the badge.
 An enrolled full promotion uses `scripts/unit-coverage --qualification` on
 the heavy nonvoter host pool with the same CI image and Jellyfin FFmpeg 8 as
 the uninstrumented qualification. It replaces the default workspace unit
-and VOD restart executions in that run. The standalone command retains its
+and VOD restart executions in that run. Existing replicated Store shards,
+schema lineage and daemon tests contribute separately, so the workspace
+collector leaves those four augmented harnesses to their qualification jobs.
+The report job unions executable and hit line identities from all contributors,
+using the Store shard census to require the complete set. The standalone command retains its
 Ubuntu 24.04 and FFmpeg 6 recipe for diagnostics. Both archive committed
 source without Git
 metadata, creates one bounded standard Docker child, and uses an isolated CGNAT
