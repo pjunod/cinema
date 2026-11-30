@@ -2200,6 +2200,59 @@ impl JobFence {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn publish_split_truehd(
+        &self,
+        source_object_version: &str,
+        demand_key: &str,
+        manifest_sha256: &str,
+    ) -> Result<bool, StoreError> {
+        use plurx_core::store::background_jobs::JobKind;
+        let mut state = self.0.state.lock().await;
+        let kind = self.0.kind;
+        if kind != JobKind::SplitTrueHdPrepare
+            || !self.0.authority.may_execute_job(kind).await
+            || !self.may_publish()
+        {
+            metrics::event(kind, Event::FencedPublication);
+            return Ok(false);
+        }
+        let Some(token) = state.token.clone() else {
+            return Ok(false);
+        };
+        let publish = || async {
+            self.0
+                .store
+                .publish_split_truehd(
+                    &token,
+                    source_object_version,
+                    demand_key,
+                    manifest_sha256,
+                    unix_ms()?,
+                )
+                .await
+        };
+        let published = match publish().await {
+            Ok(published) => published,
+            Err(_) if self.0.authority.may_execute_job(kind).await && self.may_publish() => {
+                publish().await?
+            }
+            Err(error) => return Err(error),
+        };
+        if published {
+            state.token = None;
+        }
+        metrics::event(
+            kind,
+            if published {
+                Event::Published
+            } else {
+                Event::FencedPublication
+            },
+        );
+        Ok(published)
+    }
+
     pub(crate) async fn publish_probe(
         &self,
         output: plurx_core::store::background_jobs_probe::ProbeOutput,

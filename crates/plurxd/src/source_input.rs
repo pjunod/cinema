@@ -717,7 +717,7 @@ impl SourceInput {
     pub(crate) fn source_len(&self) -> u64 {
         self.state.len
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn source_object_version(&self) -> Option<String> {
         // The fence's lock is held across each positioned read of the source
         // (`read_source`), so on a hung mount it is held for as long as the
@@ -779,6 +779,18 @@ impl SourceInput {
         self.observer_publication = Some(publication);
         Some(update)
     }
+    #[cfg(unix)]
+    pub(crate) fn has_background_budget(
+        &self,
+        expected: Arc<crate::background_jobs::SourceReadBudget>,
+    ) -> bool {
+        let expected: Arc<dyn SourceInputByteBudget> = expected;
+        self.state
+            .background_budget
+            .as_ref()
+            .is_some_and(|budget| Arc::ptr_eq(budget, &expected))
+    }
+
     pub(crate) fn foreground_observer(&self) -> Option<SourceObserver> {
         self.state.observer.clone()
     }
