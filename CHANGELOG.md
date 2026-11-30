@@ -12,6 +12,23 @@ bump may break compatibility and a **patch** bump never does.
 `Changelog:` field (validation/changelog_field.py); scripts/release-cut collects them
 from the landing commits into the dated section below. -->
 
+## [0.10.1] — 2026-11-30
+<!-- changelog-through: 71119ab35c512942ab3a82577b1126a769cdc6a1 -->
+
+This is the first 0.10 release with GitHub downloads and includes the [0.10.0 changes](https://github.com/pjunod/cinema/blob/v0.10.0/CHANGELOG.md).
+
+### Added
+- Install Cinema and its server from a signed Apple Silicon disk image in Finder.
+- Provide an opt-in Jellyfin FFmpeg runtime for Linux Cinema TrueHD playback.
+
+### Fixed
+- Restore the Windows server release build and limit release compilation concurrency on hosted Linux and Windows runners.
+- Preserve the last TrueHD MAT burst at EOF in the pinned Jellyfin Linux media runtime.
+- Ship the Linux Cinema output-route and PCM fallback fixes in the Debian package.
+- Make macOS upgrade recovery safe to retry and report identity and readiness failures precisely.
+- Live TV startup no longer drops a viewer when small tuner fragments fill the queue before FFmpeg finishes its first write.
+- Preserve backward seek alignment when split HLS audio starts after video.
+
 ## [0.10.0] — 2026-11-29
 <!-- changelog-through: 27b9f428e8fba577a6957daaf562ac4afef41653 -->
 
@@ -4672,7 +4689,8 @@ a hundred commits of history.
   binary is stamped with the git commit it was built from, and `/api/v1/server`
   reports both. See [docs/RELEASING.md](docs/RELEASING.md).
 
-[Unreleased]: https://github.com/pjunod/plurx/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/pjunod/plurx/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/pjunod/plurx/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/pjunod/plurx/compare/v0.9.3...v0.10.0
 [0.9.3]: https://github.com/pjunod/plurx/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/pjunod/plurx/compare/v0.9.1...v0.9.2
