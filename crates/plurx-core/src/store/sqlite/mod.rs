@@ -31,6 +31,7 @@ mod library_channels;
 mod lifecycle;
 mod live_tv_resource;
 mod media;
+mod native_backup;
 mod offline;
 mod outbox;
 mod playback_handoffs;

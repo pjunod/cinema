@@ -335,7 +335,7 @@ fn retire_legacy_cluster_root(data_dir: &Path) -> Result<Option<PathBuf>, StoreE
     Ok(Some(retired))
 }
 
-async fn open_parts_at_retaining(
+pub(super) async fn open_parts_at_retaining(
     data_dir: &Path,
     credential_key_path: &Path,
     lifetime_guard: Option<Arc<dyn Send + Sync>>,
