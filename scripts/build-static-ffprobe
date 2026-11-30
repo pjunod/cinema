@@ -99,6 +99,9 @@ facts = {
         "archive_sha256": source["source_sha256"],
         "commit": source["source_commit"],
         "local_patch_sha256": source["local_patch_sha256"],
+        "mat_eof_patch_sha256": source["mat_eof_patch_sha256"],
+        **({"hls_seek_patch_sha256": source["hls_seek_patch_sha256"]}
+           if "hls_seek_patch_sha256" in source else {}),
         "quilt_digest": hashlib.sha256(json.dumps(quilt, sort_keys=True,
             separators=(",", ":")).encode()).hexdigest(),
     },
