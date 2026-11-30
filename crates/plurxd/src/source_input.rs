@@ -330,7 +330,15 @@ impl SourceInput {
         request: SourceRequest,
         attempt: impl ToString,
     ) -> Result<Self, String> {
-        Self::open_purposed(request, attempt, None).await
+        Self::open_purposed(request, attempt, None, None).await
+    }
+
+    pub(crate) async fn open_versioned(
+        request: SourceRequest,
+        attempt: impl ToString,
+        expected_version: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::open_purposed(request, attempt, expected_version, None).await
     }
     pub(crate) async fn open_companion(
         request: SourceRequest,
@@ -338,15 +346,19 @@ impl SourceInput {
         store: Arc<dyn Store>,
         required: SourceRequired,
     ) -> Result<Self, String> {
-        Self::open_purposed(request, attempt, Some((store, required))).await
+        Self::open_purposed(request, attempt, None, Some((store, required))).await
     }
     async fn open_purposed(
         request: SourceRequest,
         attempt: impl ToString,
+        expected_version: Option<&str>,
         companion: Option<(Arc<dyn Store>, SourceRequired)>,
     ) -> Result<Self, String> {
-        let source =
-            crate::fragment_index_cluster::open_source_playback_fence(request.file(), None).await?;
+        let source = crate::fragment_index_cluster::open_source_playback_fence(
+            request.file(),
+            expected_version,
+        )
+        .await?;
         let len = plurx_core::media_io::fstat(&source.handle)
             .map_err(|error| error.to_string())?
             .len();

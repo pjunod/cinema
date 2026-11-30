@@ -385,8 +385,19 @@ async fn spawn_generation_with_input(
                 )
                 .await
             } else {
-                crate::source_input::SourceInput::open(request, format!("vod-{}", generation_epoch))
-                    .await
+                // The encoder reads the bridge's original descriptor. A
+                // later check on a separate descriptor cannot attest it.
+                let expected_version = rendition
+                    .source
+                    .as_ref()
+                    .filter(|_| rendition.key.starts_with("source-") && recipe.encoding.is_some())
+                    .map(|source| source.object_version());
+                crate::source_input::SourceInput::open_versioned(
+                    request,
+                    format!("vod-{}", generation_epoch),
+                    expected_version,
+                )
+                .await
             } {
                 Ok(custody) => Some(custody),
                 Err(cause) => {
