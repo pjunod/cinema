@@ -351,6 +351,7 @@ impl VodServe {
                             && stream.channels.is_some_and(|channels| {
                                 claim.sinks.iter().any(|sink| {
                                     sink.codec == "truehd"
+                                        && sink.passthrough
                                         && sink.sample_rates_hz.contains(&48_000)
                                         && (1..=i64::from(sink.max_channels)).contains(&channels)
                                 })

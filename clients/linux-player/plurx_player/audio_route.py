@@ -91,9 +91,10 @@ def route_from_dump(objects):
         encoded = []
         encoded_rates = []
         for fmt in ((obj.get("info") or {}).get("params") or {}).get("EnumFormat") or []:
-            if fmt.get("mediaSubtype") == "raw" and channels is None:
-                counts = [c for c in _choices(fmt.get("channels")) if isinstance(c, int)]
-                channels = max(counts) if counts else None
+            if fmt.get("mediaSubtype") == "raw":
+                counts = [c for c in _choices(fmt.get("channels")) if type(c) is int and c > 0]
+                if counts:
+                    channels = max(channels or 0, max(counts))
             elif fmt.get("mediaSubtype") == "iec958":
                 formats = [codec for codec in _choices(fmt.get("iec958Codec")) if codec in CODECS]
                 encoded += [codec for codec in formats if codec not in encoded]

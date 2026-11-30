@@ -10,8 +10,8 @@ where docs/clients/LINUX-PLAYER-PLAN.md section 3.2 says otherwise:
 * ``display`` carries no ``max_nits``: on the preserved route the player maps
   locally at the compositor's target, so the server never display-targets
   this client, and a guessed peak would be an over-claim.
-* Audio claims describe mpv's decoders. PipeWire route changes affect only
-  local output, so these claims remain stable for the playback session.
+* Audio decoders describe mpv. Scoped Cinema also snapshots the active
+  PipeWire output route when it requests a playback session.
 * no subtitle overlays in v1; text subtitles load as sidecar tracks.
 """
 
@@ -37,12 +37,18 @@ def control_capabilities(native_dovi=False):
 
 
 def device_caps(build, native_dovi=False, split_truehd=False, route=None):
-    # A local decoder capability survives route changes. Report passthrough
-    # only for the rate and codec actually advertised at this session's start.
-    encoded_48k = {codec for codec, rate in route.encoded_rates if rate == 48000} if route else set()
+    # Report only encoded formats advertised at the session's start.
+    carrier_rates = route.encoded_rates if route else ()
+    encoded_48k = {codec for codec, rate in carrier_rates if rate == 48000}
+    pcm_channels = 8
     transports = ["progressive", "hls"]
     if split_truehd:
         transports.append("hls-split-av-v1")
+        pcm_channels = min(16, route.pcm_channels or 2) if route else 2
+        # mpv sends 48 kHz TrueHD in an eight-channel IEC carrier at 192 kHz.
+        encoded_48k.discard("truehd")
+        if ("truehd", 192000) in carrier_rates:
+            encoded_48k.add("truehd")
     return {
         "v": 2,
         "client": {"kind": "linux-player", "build": build[:48],
@@ -55,7 +61,8 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
         ],
         "audio": list(AUDIO_CODECS),
         "audio_sinks": [
-            {"codec": codec, "max_channels": 8, "passthrough": codec in encoded_48k,
+            {"codec": codec, "max_channels": 8 if codec in encoded_48k else pcm_channels,
+             "passthrough": codec in encoded_48k,
              "sample_rates_hz": [48000] if codec in encoded_48k else list(SAMPLE_RATES_HZ)}
             for codec in AUDIO_CODECS
         ],

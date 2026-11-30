@@ -56,7 +56,9 @@ pub(crate) async fn soundtrack_ready(
                     io::ErrorKind::NotFound | io::ErrorKind::InvalidData
                 ) =>
             {
-                artifact::discard_corrupt(runtime, &key, result).await?;
+                if !artifact::discard_corrupt(runtime, &key, result).await? {
+                    return Ok(None);
+                }
             }
             Err(error) => return Err(error),
         }
@@ -77,7 +79,9 @@ pub(crate) async fn soundtrack_ready(
                                 io::ErrorKind::NotFound | io::ErrorKind::InvalidData
                             ) =>
                         {
-                            artifact::discard_corrupt(runtime, &key, result).await?;
+                            if !artifact::discard_corrupt(runtime, &key, result).await? {
+                                return Ok(None);
+                            }
                         }
                         Err(error) => return Err(error),
                     }

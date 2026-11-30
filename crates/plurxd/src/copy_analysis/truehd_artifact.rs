@@ -4,14 +4,14 @@ use plurx_core::{
     fs_secure::SecureDirectory,
     segplan::{FragmentIndex, SegmentPlan},
     store::{background_jobs::JobState, CopyIndexV3Artifact, Store},
-    transcode::truehd::{PreparedTrueHdTimeline, TrueHdCutBounds},
+    transcode::truehd::{PreparedTrueHdTimeline, TrueHdCutBounds, TrueHdIntervalDigestMismatch},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, BufReader, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -37,20 +37,24 @@ pub(super) fn manifest_digest<'a>(demand: &str, result: &'a str) -> io::Result<&
     Ok(manifest)
 }
 
-/// Remove only an invalid, unpinned derived copy. A deterministic rebuild
-/// can then install the same proof digest without changing the issued layout.
-pub(super) async fn discard_corrupt(runtime: &Path, key: &str, result: &str) -> io::Result<()> {
+/// Remove only an invalid, unpinned derived copy. Return true when it is
+/// gone and a deterministic rebuild can install the same proof digest.
+pub(super) async fn discard_corrupt(runtime: &Path, key: &str, result: &str) -> io::Result<bool> {
     let digest = manifest_digest(key, result)?;
     let parent = root(runtime).join("results");
     let path = parent.join(digest);
-    let _eviction = crate::playback_cache::begin_eviction(&path)?;
+    let _eviction = match crate::playback_cache::begin_eviction(&path) {
+        Ok(eviction) => eviction,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+        Err(error) => return Err(error),
+    };
     let directory = match SecureDirectory::open(&path).await {
         Ok(directory) => directory,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(error) => return Err(error),
     };
     match ReadyTrueHdReader::open(directory, key, result).await {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(false),
         Err(error)
             if matches!(
                 error.kind(),
@@ -60,7 +64,8 @@ pub(super) async fn discard_corrupt(runtime: &Path, key: &str, result: &str) -> 
             SecureDirectory::open(&parent)
                 .await?
                 .remove_child_tree(digest, 12, 2)
-                .await
+                .await?;
+            Ok(true)
         }
         Err(error) => Err(error),
     }
@@ -204,7 +209,7 @@ pub(crate) fn demand_key(
     let plan = serde_json::to_vec(plan)?;
     let mut hash = Sha256::new();
     for value in [
-        b"split-truehd-prepare-v1".as_slice(),
+        b"split-truehd-prepare-v2".as_slice(),
         source_object_version.as_bytes(),
         video.contract_key.as_bytes(),
         video.output_contract_sha256.as_bytes(),
@@ -450,13 +455,18 @@ fn parse_init(bytes: &[u8]) -> io::Result<Init> {
     Ok(init)
 }
 
-/// A verified snapshot. The attached rendition retains the cache pin while
-/// readers are alive. Each request opens an independent spool cursor.
+enum ReadyTrueHdReaderState {
+    Ready(Option<Arc<crate::playback_cache::CachePin>>),
+    Invalidated,
+}
+
+/// A verified snapshot. The attached rendition retains the cache pin until
+/// the reader is invalidated or dropped. Each request opens its own cursor.
 pub(crate) struct ReadyTrueHdReader {
     directory: SecureDirectory,
     init: Init,
     timeline: PreparedTrueHdTimeline,
-    _pin: Option<crate::playback_cache::CachePin>,
+    state: Mutex<ReadyTrueHdReaderState>,
 }
 
 impl ReadyTrueHdReader {
@@ -473,7 +483,7 @@ impl ReadyTrueHdReader {
             directory,
             init,
             timeline,
-            _pin: None,
+            state: Mutex::new(ReadyTrueHdReaderState::Ready(None)),
         })
     }
 
@@ -487,7 +497,8 @@ impl ReadyTrueHdReader {
             .join(manifest_digest(key, result)?);
         let pin = crate::playback_cache::pin(&path)?;
         let mut reader = Self::open(SecureDirectory::open(&path).await?, key, result).await?;
-        reader._pin = pin;
+        *reader.state.get_mut().expect("TrueHD reader state") =
+            ReadyTrueHdReaderState::Ready(pin.map(Arc::new));
         Ok(reader)
     }
 
@@ -505,22 +516,44 @@ impl ReadyTrueHdReader {
         shared_shift_ticks: u64,
         max_segment_bytes: usize,
     ) -> io::Result<Segment> {
+        let _pin = match &*self.state.lock().expect("TrueHD reader state") {
+            ReadyTrueHdReaderState::Ready(pin) => pin.clone(),
+            ReadyTrueHdReaderState::Invalidated => {
+                return Err(invalid("TrueHD ready proof was invalidated"));
+            }
+        };
         let spool = self
             .directory
             .open_read_child(SPOOL)
             .await?
             .into_std()
             .await;
-        tokio::task::spawn_blocking(move || {
-            self.timeline.materialize(
+        let reader = Arc::clone(&self);
+        let result = tokio::task::spawn_blocking(move || {
+            reader.timeline.materialize(
                 index,
                 spool,
-                &self.init,
+                &reader.init,
                 shared_shift_ticks,
                 max_segment_bytes,
             )
         })
         .await
-        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+        if result.as_ref().err().is_some_and(|error| {
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<TrueHdIntervalDigestMismatch>())
+        }) {
+            // A held directory cannot revoke another instance of this proof.
+            // Drop our persistent pin after removing the readiness fence.
+            match self.directory.unlink_child(READY).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            *self.state.lock().expect("TrueHD reader state") = ReadyTrueHdReaderState::Invalidated;
+        }
+        result
     }
 }

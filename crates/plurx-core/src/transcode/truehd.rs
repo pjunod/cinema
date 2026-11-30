@@ -1,8 +1,8 @@
 //! Streaming proof of independent cut points in a held 48 kHz TrueHD track.
 //!
-//! Native access-unit timing chooses the cut. The decoded sample clock is
-//! retained separately because the two clocks can move by different amounts
-//! within a major-sync interval.
+//! Major sync identifies a legal cut. The verified decoded sample clock
+//! chooses its position and timestamps the output. Native increments are
+//! retained separately because they can differ within a major-sync interval.
 
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -15,6 +15,10 @@ use crate::segplan::{FragmentIndex, PlanCut, PlanEntry, PlanEntryKind, SegmentPl
 const TRUEHD_SYNC: [u8; 4] = [0xf8, 0x72, 0x6f, 0xba];
 const SAMPLES_PER_UNIT: u64 = 40;
 const MAX_UNIT_BYTES: usize = 0x0fff * 2;
+
+#[derive(Debug, thiserror::Error)]
+#[error("TrueHD interval differs from its frozen source")]
+pub struct TrueHdIntervalDigestMismatch;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueHdInterval {
@@ -42,7 +46,10 @@ impl TrueHdInterval {
         let mut bytes = vec![0_u8; length];
         spool.read_exact(&mut bytes)?;
         if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.encoded_sha256 {
-            return Err(invalid("TrueHD interval differs from its frozen source"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                TrueHdIntervalDigestMismatch,
+            ));
         }
         Ok(bytes)
     }
@@ -681,12 +688,12 @@ fn scan_intervals(
 
         if let Some(&target) = requested_ticks
             .get(intervals.len())
-            .filter(|&&target| sync && native_tick >= target)
+            .filter(|&&target| sync && decoded_tick >= target)
         {
-            if native_tick - target > max_cut_delay_ticks
+            if decoded_tick - target > max_cut_delay_ticks
                 || requested_ticks
                     .get(intervals.len() + 1)
-                    .is_some_and(|&next| next <= native_tick)
+                    .is_some_and(|&next| next <= decoded_tick)
             {
                 return Err(invalid(
                     "TrueHD major sync lies outside the requested cut window",
@@ -771,6 +778,28 @@ mod tests {
         );
         let error = scan_intervals(changed.as_slice(), &[40], 0, 120, 128).unwrap_err();
         assert!(error.to_string().contains("configuration changes"));
+    }
+
+    #[test]
+    fn native_clock_drift_cannot_shift_a_cut_on_the_decoded_timeline() {
+        let access_units = [0, 80, 160].map(|tick| major_access_unit(tick, [0, 0, 0, 1]));
+        let intervals =
+            truehd_intervals(access_units.concat().as_slice(), &[80], 0, 120, 128).unwrap();
+        assert_eq!(intervals[0].decoded_ticks, 80);
+        assert_eq!(intervals[1].decoded_start_ticks, 80);
+        assert_eq!(intervals[1].native_start_ticks, 160);
+        assert_eq!(intervals[1].first_byte, 64);
+    }
+
+    #[test]
+    fn variable_native_ticks_can_wrap_at_an_exact_decoded_cut() {
+        let access_units = [65_520, 23, 63, 120].map(|tick| major_access_unit(tick, [0, 0, 0, 1]));
+        let intervals =
+            truehd_intervals(access_units.concat().as_slice(), &[40], 0, 160, 128).unwrap();
+        assert_eq!(intervals[0].decoded_ticks, 40);
+        assert_eq!(intervals[1].decoded_start_ticks, 40);
+        assert_eq!(intervals[1].native_start_ticks, 39);
+        assert_eq!(intervals[1].first_byte, 32);
     }
 
     #[test]
