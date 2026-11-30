@@ -739,6 +739,25 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
         adopts + 1,
         "viewer commit reuses the original staged worker attachment"
     );
+    // The captured relay bytes suffice for the independent composition
+    // proof. Finish the live viewer and worker before authoring its control.
+    let worker_session = action["session_id"]
+        .as_str()
+        .expect("staged worker session");
+    let ended = cluster
+        .client
+        .delete(format!("{b}/api/v1/hls/{worker_session}"))
+        .bearer_auth(&cluster.token)
+        .send()
+        .await
+        .expect("end the original winning worker session");
+    assert_eq!(ended.status(), StatusCode::NO_CONTENT, "{}", cluster.logs());
+    assert_eq!(
+        status(&cluster, &b, &action).await,
+        StatusCode::GONE,
+        "the winning worker route closes after the viewer ends it"
+    );
+
     let probe = run_tool(
         Command::new(ffprobe)
             .args([
@@ -792,28 +811,23 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
         .expect("peer window clock"),
     )
     .expect("write peer window clock");
+    if let Some(path) = std::env::var_os("PLURX_DV_WINDOW_DUMP") {
+        let path = PathBuf::from(path);
+        std::fs::create_dir(&path).expect("create a fresh FEL evidence directory");
+        std::fs::copy(&source, path.join("source.mkv")).expect("retain authored source");
+        std::fs::copy(&peer_dump, path.join("window-000.mp4"))
+            .expect("retain packet-verified peer window");
+        std::fs::copy(
+            peer_window.join("window-000.json"),
+            path.join("window-000.json"),
+        )
+        .expect("retain exact peer window clock");
+    }
     run_tool(
         Command::new("python3")
             .arg(controls().join("fel_composition_proof.py"))
             .arg(composition)
             .arg(source)
             .arg(peer_window),
-    );
-
-    let worker_session = action["session_id"]
-        .as_str()
-        .expect("staged worker session");
-    let ended = cluster
-        .client
-        .delete(format!("{b}/api/v1/hls/{worker_session}"))
-        .bearer_auth(&cluster.token)
-        .send()
-        .await
-        .expect("end the original winning worker session");
-    assert_eq!(ended.status(), StatusCode::NO_CONTENT, "{}", cluster.logs());
-    assert_eq!(
-        status(&cluster, &b, &action).await,
-        StatusCode::GONE,
-        "the winning worker route closes after the viewer ends it"
     );
 }

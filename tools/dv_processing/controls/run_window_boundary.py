@@ -21,12 +21,19 @@ def control_ffmpeg(binary, *args):
                     *map(str, args)], check=True, timeout=60)
 
 
-def author_gops(root, work, ffmpeg, cases, raster='64x64'):
+def author_gops(root, work, ffmpeg, cases, raster='64x64', *, bt2020_pq=False):
+    color_tags = ('-color_primaries', 'bt2020', '-colorspace', 'bt2020nc',
+                  '-color_trc', 'smpte2084') if bt2020_pq else ()
+    encoder_params = 'pools=none:frame-threads=1:bframes=0:keyint=18:log-level=error'
+    if bt2020_pq:
+        # The EL-dropped Annex B remux infers Profile 8 compatibility
+        # from the coded base-layer SPS, independently of container tags.
+        encoder_params += ':colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc'
     for layer, color in [('bl', 'gray'), ('el', 'black')]:
         ffmpeg('-f', 'lavfi', '-i', f'color=c={color}:s={raster}:r=24',
                '-frames:v', '18', '-pix_fmt', 'yuv420p10le', '-c:v', 'libx265',
-               '-x265-params',
-               'pools=none:frame-threads=1:bframes=0:keyint=18:log-level=error',
+               '-x265-params', encoder_params,
+               *color_tags,
                work / f'{layer}.mkv')
     for case in cases:
         subprocess.run([str(root / 'make_movie'), str(work / 'bl.mkv'),
@@ -42,7 +49,7 @@ def author_valid_source(root, work, ffmpeg_binary, ffprobe, mkvmerge):
         control_ffmpeg(ffmpeg_binary, *args)
 
     # The playback fixture must offer a real Auto encode rung.
-    author_gops(root, work, ffmpeg, ['valid'], raster='640x360')
+    author_gops(root, work, ffmpeg, ['valid'], raster='640x360', bt2020_pq=True)
     # Append complete GOPs without losing the Matroska Profile 7 mapping.
     # The clip retains an exclusive boundary after the last 48-picture window.
     source = work / 'source.mkv'
