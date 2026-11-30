@@ -6,9 +6,9 @@ test("real browser owned preplay choices fence changed options and restore the e
   const browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_EXECUTABLE});
   try{
     const page=await browser.newPage(),errors=[];page.on("pageerror",error=>errors.push(error.message));
-    await page.setContent('<div id="app"><input id="q"><main id="main"><select id="pp-a-11"><option value="">Default</option><option value="1">English</option><option value="2">French</option></select></main></div><div id="modal" style="display:none"><div id="player"></div></div>');
+    await page.setContent('<div id="app"><input id="q"><main id="main"><select id="pp-a-11"><option value="">Default</option><option value="1">English</option><option value="2">French</option></select><select id="pp-s-11"><option value="-1">Off</option><option value="3" data-track-id="provider:42">Spanish</option></select></main></div><div id="modal" style="display:none"><div id="player"></div></div>');
     await page.addScriptTag({content:`let TOKEN="synthetic",ME={id:1},PLAYER=null,WATCH=null,WATCH_ITEM_PAGE={id:"7",item:{id:"7",title:"Fixture"},shape:"versions",files:[{id:11,available:true}],playable:null},LIVE_TV={serial:1,pendingChannel:null},LIVE_TV_LEASE={current:null},LIB_PAGE_AT=0,LIB_VIEW=null,LIB_PER="all",AUTOPLAY=null;
-      const selected=[];function liveTvHost(){return null;}function setPrePlay(file,kind,value){selected.push({file,kind,value});}function exactWireId(value){return value.id;}`});
+      const selected=[];function liveTvHost(){return null;}function setPrePlay(file,kind,value,trackId){selected.push(trackId?{file,kind,value,trackId}:{file,kind,value});}function exactWireId(value){return value.id;}`});
     await page.addScriptTag({content:fs.readFileSync(path.join(web,"core/remote-navigation.js"),"utf8")});await page.addScriptTag({content:fs.readFileSync(path.join(web,"core/remote-router.js"),"utf8")});
     await page.evaluate(()=>{location.hash="#/item/7";CinemaRemote.snapshot();});
     await page.locator("#remote-preplay-audio-11").click();assert.equal(await page.locator('dialog[open]').count(),1);
@@ -18,6 +18,14 @@ test("real browser owned preplay choices fence changed options and restore the e
     await page.locator("#remote-preplay-audio-11").click();await page.evaluate(()=>{CinemaRemote.focusById("choice:1");globalThis.oldChoiceContext=CinemaRemote.snapshot();document.getElementById("pp-a-11").options[1].value="9";});
     assert.notEqual(await page.evaluate(()=>CinemaRemote.dispatch({type:"select"},oldChoiceContext)),"applied");assert.equal(await page.evaluate(()=>selected.length),1);assert.equal(await page.locator('dialog[open]').count(),0);
     await page.locator("#remote-preplay-audio-11").click();assert.equal(await page.evaluate(()=>CinemaRemote.dispatch({type:"back"},CinemaRemote.snapshot())),"applied");assert.equal(await page.evaluate(()=>document.activeElement.id),"remote-preplay-audio-11");
+    await page.locator("#remote-preplay-subtitle-11").click();
+    await page.evaluate(()=>{CinemaRemote.focusById("choice:1");globalThis.oldChoiceContext=CinemaRemote.snapshot();document.getElementById("pp-s-11").options[1].dataset.trackId="provider:77";});
+    assert.notEqual(await page.evaluate(()=>CinemaRemote.dispatch({type:"select"},oldChoiceContext)),"applied");
+    assert.equal(await page.evaluate(()=>selected.length),1);
+    await page.locator("#remote-preplay-subtitle-11").click();
+    assert.equal(await page.evaluate(()=>CinemaRemote.focusById("choice:1")),"applied");
+    assert.equal(await page.evaluate(()=>CinemaRemote.dispatch({type:"select"},CinemaRemote.snapshot())),"applied");
+    assert.deepEqual(await page.evaluate(()=>selected[1]),{file:11,kind:"subtitle",value:"3",trackId:"provider:77"});
     assert.deepEqual(errors,[]);
   }finally{await browser.close();}
 });

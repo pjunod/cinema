@@ -1552,7 +1552,8 @@ assert.equal(context.ACT_TIMER, null);
         dockerfile = read("Dockerfile")
         build = dockerfile.split(" AS build\n", 1)[1].split("\nFROM ", 1)[0]
         copy_toolchain = build.index("COPY rust-toolchain.toml ./")
-        install = build.index("RUN rustup toolchain install --profile minimal")
+        toolchain_install = "RUN rustup toolchain install --profile minimal --no-self-update"
+        install = build.index(toolchain_install)
         no_auto = build.index("ENV RUSTUP_AUTO_INSTALL=0")
         copy_source = build.index("\nCOPY . .\n")
         self.assertLess(copy_toolchain, install)
@@ -1587,6 +1588,7 @@ assert.equal(context.ACT_TIMER, null);
             derived = output.read_text()
         self.assertIn("RUSTUP_AUTO_INSTALL=0", derived)
         self.assertIn("COPY rust-toolchain.toml ./", derived)
+        self.assertIn(toolchain_install, derived)
 
     def test_base_image_pin_drift_is_reported_weekly_and_gates_nothing(self):
         # A pin nobody looks at is a stale pin. The weekly dependency audit is
@@ -3687,6 +3689,11 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_full_runtime_job_allowances_preserve_the_existing_suites(self):
         jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        package = jobs["package_smoke"]
+        self.assertIn("timeout-minutes: ${{ matrix.timeout_minutes }}", package)
+        self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +concurrency_group: [^\n]+\n +timeout_minutes: 90$")
+        self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +concurrency_group: [^\n]+\n +timeout_minutes: 150$")
+        self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["90", "150"])
         for name, minutes in (("preflight", 30), ("check", 180), ("cluster_store_legacy", 150), ("cluster_wal", 60)):
             with self.subTest(job=name):
                 self.assertRegex(jobs[name], rf"(?m)^    timeout-minutes: {minutes}$")
@@ -3728,11 +3735,27 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(workflow_step_scalar(steps["Run an official Rust partition"], "if"),
                          "matrix.partition")
 
-    def test_official_store_verdict_requires_shard_union_and_full_lineage(self):
+    def test_full_store_verdict_requires_exact_shard_union_and_lineage(self):
         jobs = workflow_job_blocks(".github/workflows/ci.yml")
         shard_jobs = workflow_job_blocks(".github/workflows/store-shards.yml")
         scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
         self.assertIn("mode=official-image", scope)
+        self.assertIn("mode=promotion", scope)
+        self.assertIn('if [ "$binding_schema" = 1 ]', scope)
+        self.assertIn('[ -z "$PREDECESSOR_RUN" ]', scope)
+        self.assertIn('[ "$RETAIN_STORE_UNITS" != true ]', scope)
+        self.assertIn("official-image|promotion) echo \"store_shard_timeout=175\"", scope)
+        self.assertIn("execution_mode != 'promotion'", jobs["cluster_store_legacy"])
+        self.assertIn("execution_mode == 'promotion'", jobs["cluster_store_shards"])
+        self.assertIn("shard-timeout-minutes: ${{ fromJSON(needs.scope.outputs.store_shard_timeout) }}",
+                      jobs["cluster_store_shards"])
+        call = read(".github/workflows/store-shards.yml").split("  workflow_call:\n", 1)[1]
+        call = call.split("  workflow_dispatch:", 1)[0]
+        self.assertNotRegex(call, r"(?m)^    secrets:")
+        self.assertIn("shard-timeout-minutes:\n        type: number", call)
+        self.assertIn("timeout-minutes: ${{ inputs.shard-timeout-minutes }}", shard_jobs["shard"])
+        self.assertIn("tested_sha: ${{ steps.validate_store_shards.outputs.tested_sha }}",
+                      shard_jobs["aggregate"])
         for condition in (
             "github.event_name == 'workflow_dispatch'",
             "github.ref == 'refs/heads/main'",
@@ -3746,7 +3769,10 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("needs: shard", lineage)
         self.assertIn("inputs.execution-mode == 'official-image'", lineage)
         self.assertEqual(self_hosted_label_sets(lineage), [("ci-nonvoter-store",)])
-        self.assertIn("RUST_MIN_STACK=8388608 cargo test --locked -p plurx-core", lineage)
+        self.assertIn("inputs.execution-mode == 'promotion'", lineage)
+        self.assertIn('RUST_MIN_STACK: "8388608"', lineage)
+        self.assertIn("PLURX_EXPECT_TEST_NAMES: narrow_schema_lineage_bridge_preserves_and_refuses", lineage)
+        self.assertIn("scripts/require-test-count cargo test --locked -p plurx-core", lineage)
         self.assertIn("--features cluster-read-cost-validation,hiqlite-contract-tests", lineage)
         self.assertIn("--test schema_lineage_upgrade -- --test-threads=1", lineage)
         aggregate = workflow_step_blocks(shard_jobs["aggregate"])
@@ -3761,19 +3787,24 @@ assert.equal(context.ACT_TIMER, null);
         verdict = workflow_step_blocks(jobs["cluster_store"])["Select the required Store graph"]
         self.assertIn("OFFICIAL_VERIFIED: ${{ needs.cluster_store_shards.outputs.official_verified }}", verdict)
         script = "\n".join(workflow_step_literal(verdict, "run"))
-        for legacy, shards, verified, accepted in (
-            ("skipped", "success", "true", True),
-            ("skipped", "success", "", False),
-            ("skipped", "skipped", "true", False),
-            ("skipped", "failure", "true", False),
-            ("success", "success", "true", False),
-        ):
-            with self.subTest(legacy=legacy, shards=shards, verified=verified):
-                result = subprocess.run(["bash", "-c", script], capture_output=True, env={
-                    **os.environ, "EXECUTION_MODE": "official-image", "LEGACY_RESULT": legacy,
-                    "SHARD_RESULT": shards, "OFFICIAL_VERIFIED": verified,
-                })
-                self.assertEqual(result.returncode == 0, accepted)
+        exact_sha = "a" * 40
+        for mode in ("official-image", "promotion"):
+            for legacy, shards, verified, tested_sha, accepted in (
+                ("skipped", "success", "true", exact_sha, True),
+                ("skipped", "success", "", exact_sha, False),
+                ("skipped", "success", "true", "", False),
+                ("skipped", "success", "true", "b" * 40, False),
+                ("skipped", "skipped", "true", exact_sha, False),
+                ("skipped", "failure", "true", exact_sha, False),
+                ("success", "success", "true", exact_sha, False),
+            ):
+                with self.subTest(mode=mode, legacy=legacy, shards=shards, verified=verified, tested_sha=tested_sha):
+                    result = subprocess.run(["bash", "-c", script], capture_output=True, env={
+                        **os.environ, "EXECUTION_MODE": mode, "LEGACY_RESULT": legacy,
+                        "SHARD_RESULT": shards, "OFFICIAL_VERIFIED": verified,
+                        "GITHUB_SHA": exact_sha, "TESTED_SHA": tested_sha,
+                    })
+                    self.assertEqual(result.returncode == 0, accepted)
 
     def test_store_shards_are_dynamic_disjoint_and_roll_out_behind_one_verdict(self):
         workflow = read(".github/workflows/ci.yml")
@@ -5174,33 +5205,15 @@ assert.equal(context.ACT_TIMER, null);
                 f"rust-audit:{name} does not provision the pinned Cargo toolchain",
             )
 
-    def test_linux_rust_compilers_use_native_bootstrap_on_the_shared_pool(self):
-        checksums = {
-            "amd64": ("x64", "1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce"),
-            "arm64": ("arm64", "6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b"),
-        }
-        for workflow in ("effort-ci", "main-fast-lane"):
-            job = workflow_job_blocks(f".github/workflows/{workflow}.yml")["rust_compile"]
-            self.assertEqual(self_hosted_label_sets(job), [("ci-nonvoter-compile-amd64",)])
-            self.assertNotIn("Install Rust gate prerequisites", workflow_step_blocks(job))
+    def test_linux_rust_compilers_use_the_pinned_image_on_the_shared_pool(self):
+        for workflow in ("ci", "effort-ci", "main-fast-lane"):
+            with self.subTest(workflow=workflow):
+                job = workflow_job_blocks(f".github/workflows/{workflow}.yml")["rust_compile"]
+                self.assertEqual(self_hosted_label_sets(job), [("ci-nonvoter-compile-amd64",)])
+                self.assertNotIn("Install Rust gate prerequisites", workflow_step_blocks(job))
         image = read("Dockerfile.rust-gate")
-        self.assertIn(f"node-v22.23.4-linux-x64.tar.xz", image)
-        self.assertIn(checksums["amd64"][1], image)
-        for workflow in ("ci",):
-            job = workflow_job_blocks(f".github/workflows/{workflow}.yml")["rust_compile"]
-            self.assertEqual(self_hosted_label_sets(job), [("ci-nonvoter-compile-amd64",)])
-            bootstrap = workflow_step_blocks(job)["Install Rust gate prerequisites"]
-            selector = re.search(r'(?ms)^          case "\$\(dpkg --print-architecture\)" in.*?^          esac$', bootstrap)
-            self.assertIsNotNone(selector)
-            for arch, (node_arch, digest) in checksums.items():
-                with self.subTest(workflow=workflow, architecture=arch):
-                    command = ('dpkg() { echo "$DEB_ARCH"; }\n' + selector.group(0)
-                               + '\nprintf "%s %s" "$node_arch" "$node_sha"')
-                    selected = subprocess.check_output(["bash", "-ec", command], text=True,
-                                                       env={**os.environ, "DEB_ARCH": arch})
-                    self.assertEqual(selected, f"{node_arch} {digest}")
-            self.assertIn('node-v22.23.4-linux-${node_arch}.tar.xz', bootstrap)
-            self.assertIn('echo "$node_sha  $node_tmp/node.tar.xz" | sha256sum --check --strict', bootstrap)
+        self.assertIn("node-v22.23.4-linux-x64.tar.xz", image)
+        self.assertIn("1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce", image)
 
     def test_native_arm_release_and_ci_have_separate_rostered_eligibility(self):
         # Recovering the release VM must not silently admit it to CI packaging.
@@ -5962,14 +5975,8 @@ assert.equal(context.ACT_TIMER, null);
             with self.subTest(workflow=path):
                 job = workflow_job_blocks(path)["rust_compile"]
                 steps = workflow_step_blocks(job)
-                if path == ".github/workflows/ci.yml":
-                    self.assertIn("      image: ubuntu:24.04", job)
-                    setup = steps["Install Rust gate prerequisites"]
-                    self.assertIn("libgtk-4-dev libdbus-1-dev", setup)
-                    self.assertLess(job.index(setup), job.index("make effort-rust-check"))
-                else:
-                    self.assertIn("/noirr/plurx-rust-gate@sha256:", job)
-                    self.assertIn("Require the gate image built from this tree", steps)
+                self.assertIn("/noirr/plurx-rust-gate@sha256:", job)
+                self.assertIn("Require the gate image built from this tree", steps)
                 restore = steps["Restore persistent runner workspace ownership"]
                 self.assertIn("if: always()", restore)
                 self.assertIn('chown -R "$owner" "$GITHUB_WORKSPACE"', restore)
@@ -6118,7 +6125,17 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--user 0:0", smoke)
         self.assertIn("-c 'chmod -R a+rwX /scratch'", smoke)
         self.assertEqual(len(re.findall(r'docker port "\$name" 32400/tcp', smoke)), 2)
-        self.assertIn('curl -fsS "$base/readyz"', smoke)
+        self.assertIn('PLURX_CONTAINER_READY_TIMEOUT_SECONDS:-60', smoke)
+        self.assertIn('curl -fsS --max-time 2 "$base/readyz"', smoke)
+        self.assertIn("wait_ready 'on startup'", smoke)
+        self.assertIn("wait_ready 'after stop/start'", smoke)
+        package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        matrix = package.split("          - arch:", 2)
+        self.assertIn("ready_timeout_seconds: 60", matrix[1])
+        self.assertIn("ready_timeout_seconds: 120", matrix[2])
+        steps = workflow_step_blocks(package)
+        self.assertIn("PLURX_CONTAINER_READY_TIMEOUT_SECONDS: ${{ matrix.ready_timeout_seconds }}",
+                      steps["Verify architecture, identity, and stop/start runtime"])
         self.assertIn('curl -fsS "$base/metrics"', smoke)
         self.assertNotRegex(smoke, r"curl [^\n]+\| grep -q")
         self.assertIn('test "$instance_before" = "$instance_after"', smoke)

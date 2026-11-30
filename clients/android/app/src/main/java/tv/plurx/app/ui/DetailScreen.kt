@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import tv.plurx.app.data.Session
 import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemDetail
@@ -327,7 +328,8 @@ private fun DetailContent(
                         ChoicePicker(label = "Version", value = best, options = detail.files, optionLabel = { it.filename }, onSelect = { selectedVersion = it.id }, optionDetail = { it.dv_facts })
                     }
                     (if (item.isPlayableVideo && best != null) listOf(best) else detail.files).forEachIndexed { index, file ->
-                        val chosen = trackChoices[file.id] ?: PreplayTracks.NONE
+                        val chosen = (trackChoices[file.id] ?: PreplayTracks.NONE)
+                            .withCurrentSubtitles(file.subtitle_streams)
                         VersionCard(
                             vm = vm,
                             file = file,
@@ -351,6 +353,7 @@ private fun DetailContent(
                             // or a book has nothing here worth a picker.
                             showTracks = item.isPlayableVideo,
                             tracks = chosen,
+                            onSubtitlesChanged = onWatchedChanged,
                             onTracks = { picked ->
                                 trackChoices = trackChoices + (file.id to picked)
                             },
@@ -830,6 +833,7 @@ private fun VersionCard(
     showTracks: Boolean,
     tracks: PreplayTracks,
     onTracks: (PreplayTracks) -> Unit,
+    onSubtitlesChanged: () -> Unit,
 ) {
     Column(
         Modifier.fillMaxWidth().background(SurfaceHi, MaterialTheme.shapes.medium)
@@ -874,6 +878,7 @@ private fun VersionCard(
                 enabled = file.available,
                 tracks = tracks,
                 onTracks = onTracks,
+                onSubtitlesChanged = onSubtitlesChanged,
             )
         }
         if (showTracks) {
@@ -923,6 +928,7 @@ private fun TrackFactsCard(
     enabled: Boolean,
     tracks: PreplayTracks,
     onTracks: (PreplayTracks) -> Unit,
+    onSubtitlesChanged: () -> Unit,
 ) {
     // Pricing a subtitle is the server's answer too. Ask `/decision` with the
     // pending selection and read `selection`; a newer choice supersedes the
@@ -943,13 +949,22 @@ private fun TrackFactsCard(
             }
         }
     }
+    val aiSelection = remember(file.id, Session.playbackAuthorization().generation) { ItemSubtitleSelection() }
     TrackFactsSection(
         file = file,
         enabled = enabled,
         tracks = tracks,
         subtitleNotice = preplaySubtitleNotice(cost),
-        onTracks = onTracks,
+        onTracks = { picked ->
+            aiSelection.cancel()
+            onTracks(picked)
+        },
     )
+    if (file.video_codec != null) {
+        AISubtitleItemSection(vm, file, enabled, tracks, aiSelection, onSubtitlesChanged) { choice ->
+            onTracks(tracks.copy(subtitle = choice))
+        }
+    }
 }
 
 @Composable
@@ -1012,7 +1027,7 @@ internal fun TrackFactsSection(
             TrackChoiceRow("Off", chosenSubtitle == null, defaults != null && defaults.subtitle.selected_index == null, enabled, { onTracks(tracks.copy(subtitle = SubtitleChoice(null))) })
             subMatches.take(if (subAll) subMatches.size else 6).forEach { stream ->
                 val index = stream.index
-                TrackChoiceRow(subtitleStreamLabel(stream), index != null && index == chosenSubtitle, index != null && index == defaults?.subtitle?.selected_index, enabled && index != null, { if (index != null) onTracks(tracks.copy(subtitle = SubtitleChoice(index))) })
+                TrackChoiceRow(subtitleStreamLabel(stream), index != null && index == chosenSubtitle, index != null && index == defaults?.subtitle?.selected_index, enabled && index != null, { if (index != null) onTracks(tracks.copy(subtitle = SubtitleChoice(index, stream.track_id))) })
             }
             if (subMatches.size > 6) TvTextButton(onClick = { subAll = !subAll }) { Text(if (subAll) "Show fewer tracks" else "Show all ${subMatches.size} tracks") }
             if (subMatches.isEmpty()) Text("No matching tracks", color = Muted)

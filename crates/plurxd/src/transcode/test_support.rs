@@ -22,7 +22,7 @@ enum DeliveryFixtureKind {
     Unhooked,
     ProcessFree,
     NativeSplit,
-    WriterNativeSplit,
+    WriterNativeSplit(Vec<plurx_core::domain::DownloadedSubtitle>),
 }
 
 #[cfg(test)]
@@ -214,6 +214,7 @@ impl HlsDeliveryFixture {
     pub(crate) async fn publish_writer_native_split_actor_managed(
         dir: &std::path::Path,
         session_id: &str,
+        subtitles: Vec<plurx_core::domain::DownloadedSubtitle>,
     ) -> (Self, crate::copyseg::NativeSplitInitIds) {
         let fixture = Self::publish_with_takeover_and_state_root(
             dir,
@@ -222,7 +223,7 @@ impl HlsDeliveryFixture {
             None,
             true,
             true,
-            DeliveryFixtureKind::WriterNativeSplit,
+            DeliveryFixtureKind::WriterNativeSplit(subtitles),
         )
         .await;
         let ids = crate::copyseg::write_native_fel_opening_for_http_test(
@@ -332,7 +333,7 @@ impl HlsDeliveryFixture {
         takeover: Option<SessionTakeoverStart>,
         copy: bool,
         actor_managed: bool,
-        fixture_kind: DeliveryFixtureKind,
+        mut fixture_kind: DeliveryFixtureKind,
     ) -> Self {
         use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
         use plurx_core::store::SqliteStore;
@@ -373,13 +374,29 @@ impl HlsDeliveryFixture {
                 stamp.mtime,
                 &ProbeResult {
                     duration_ms: Some(6_000_000),
-                    video_codec: matches!(fixture_kind, DeliveryFixtureKind::WriterNativeSplit)
+                    video_codec: matches!(fixture_kind, DeliveryFixtureKind::WriterNativeSplit(_))
                         .then(|| "hevc".into()),
+                    raw_json: matches!(&fixture_kind, DeliveryFixtureKind::WriterNativeSplit(tracks) if !tracks.is_empty())
+                        .then(|| r#"{"streams":[]}"#.into()),
                     ..ProbeResult::default()
                 },
             )
             .await
             .expect("file");
+        if let DeliveryFixtureKind::WriterNativeSplit(subtitles) = &mut fixture_kind {
+            for track in subtitles {
+                track.source_size = stamp.size as i64;
+                track.source_mtime = stamp.mtime;
+                assert!(
+                    store
+                        .add_downloaded_subtitle(file_id, track)
+                        .await
+                        .expect("seed stored subtitle before freezing the writer presentation"),
+                    "Store declined fixture subtitle {}",
+                    track.stable_id()
+                );
+            }
+        }
 
         let (control, mut executor_registration) = if actor_managed {
             let (control, registration) = if copy {
@@ -408,7 +425,7 @@ impl HlsDeliveryFixture {
             DeliveryFixtureKind::NativeSplit => {
                 Some(Arc::new(crate::copyseg::NativeSplitInventory::default()))
             }
-            DeliveryFixtureKind::WriterNativeSplit => Some(Arc::new(
+            DeliveryFixtureKind::WriterNativeSplit(_) => Some(Arc::new(
                 crate::copyseg::NativeSplitInventory::with_budget(0, u64::MAX).with_writer_layout(),
             )),
             _ => None,
@@ -438,7 +455,8 @@ impl HlsDeliveryFixture {
                 start_seconds: 0.0,
                 media_origin_seconds: 0.0,
                 codecs: match fixture_kind {
-                    DeliveryFixtureKind::NativeSplit | DeliveryFixtureKind::WriterNativeSplit => {
+                    DeliveryFixtureKind::NativeSplit
+                    | DeliveryFixtureKind::WriterNativeSplit(_) => {
                         "hvc1.2.4.L153.B0,mp4a.40.2".into()
                     }
                     _ => "avc1.640034,mp4a.40.2".into(),

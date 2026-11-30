@@ -904,6 +904,9 @@ struct CaptionServiceError: LocalizedError {
     let code: String
     var operationId: String? = nil
     var ambiguous: Bool { status == 408 || status >= 500 }
+    var endsAISubtitleOperation: Bool {
+        [401, 403, 404].contains(status) || (status == 409 && code == "source_changed")
+    }
     var errorDescription: String? { Self.message(code) }
     static func message(_ code: String?) -> String {
         switch code {
@@ -952,6 +955,18 @@ extension PlurxAPI {
                                          headers: headers, maximumBytes: maximumBytes)
         return CaptionHTTPReply(value: try Self.decoder.decode(T.self, from: raw.value),
                                 response: raw.response, elapsedMs: raw.elapsedMs)
+    }
+
+    /// HLS uses the session capability in the asset URL. A response from a
+    /// redirect, cache, or different session cannot attest its rendition names.
+    func attachedSubtitleMaster(at url: URL) async throws -> String {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        request.setValue("application/vnd.apple.mpegurl", forHTTPHeaderField: "Accept")
+        let (bytes, response) = try await ReadAfterHTTP.shared.boundedData(
+            for: request, using: session, maximumBytes: 256 * 1024)
+        guard let http = response as? HTTPURLResponse, http.url == url, http.statusCode == 200,
+              let master = String(data: bytes, encoding: .utf8) else { throw CaptionProtocolError.invalid }
+        return master
     }
 
     func captionBytes(_ path: String, method: String = "GET",

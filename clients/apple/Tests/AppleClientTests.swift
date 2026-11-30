@@ -12606,6 +12606,33 @@ final class AppleClientTests: XCTestCase {
     /// Criterion 3: the choice reaches `/decision` as `audio=` and `subtitle=`,
     /// with `-1` for Off — and an unmade choice adds nothing at all, so an
     /// ordinary play still sends the request it always sent.
+    func testDeletingAnEarlierAISubtitleRebindsDetailPlayToTheSavedProviderIdentity() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        func row(_ index: Int, _ language: String, id: String?, ai: Bool = false) throws -> SubtitleStream {
+            var wire: [String: Any] = ["index": index, "codec": "webvtt", "language": language,
+                                       "default": false, "forced": false]
+            if let id { wire["track_id"] = id }
+            if ai { wire["ai"] = true }
+            return try decoder.decode(SubtitleStream.self, from: JSONSerialization.data(withJSONObject: wire))
+        }
+        let ai = String(repeating: "a", count: 64)
+        let source = try row(1, "en", id: nil)
+        let before = try [source, row(3, "en", id: ai, ai: true), row(4, "es", id: "provider:73")]
+        let after = try [source, row(3, "es", id: "provider:73"), row(4, "es", id: "provider:99")]
+        let deletion = ItemSubtitleChange.removed(trackId: ai, index: 3)
+        XCTAssertEqual(deletion.selectedIndex(4, before: before, after: nil), PrePlaySelection.subtitleOff)
+        let selected = PrePlaySelection(audioIndex: 2, subtitleIndex: deletion.selectedIndex(4, before: before, after: after))
+        XCTAssertEqual(selected.subtitleIndex, 3)
+        XCTAssertTrue(selected.queryItems.contains(URLQueryItem(name: "subtitle", value: "3")))
+        XCTAssertEqual(deletion.selectedIndex(3, before: before, after: after), PrePlaySelection.subtitleOff)
+        XCTAssertEqual(deletion.selectedIndex(1, before: before, after: after), 1)
+        XCTAssertNil(deletion.selectedIndex(nil, before: before, after: after))
+        XCTAssertEqual(deletion.selectedIndex(PrePlaySelection.subtitleOff, before: before, after: after), PrePlaySelection.subtitleOff)
+        let legacy = try [source, row(3, "en", id: ai, ai: true), row(4, "es", id: nil)]
+        XCTAssertEqual(deletion.selectedIndex(4, before: legacy, after: after), PrePlaySelection.subtitleOff)
+    }
+
     func testPrePlaySelectionTravelsAsDecisionQueryParameters() {
         XCTAssertTrue(PrePlaySelection.none.queryItems.isEmpty)
         XCTAssertTrue(PrePlaySelection.none.isEmpty)

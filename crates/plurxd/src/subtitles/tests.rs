@@ -229,13 +229,13 @@ async fn cached_readiness_revision_delivers_exact_window_without_whole_extractio
         .await
         .expect("window");
     assert_eq!(
-        read_cached_revision(dir.path(), &file, 0, &window)
+        read_cached_revision(dir.path(), &file, 0, &window, None)
             .await
             .expect("read"),
         Some((vtt.to_vec(), false))
     );
     let whole = vtt_name(file.id, 0, file.size, file.mtime);
-    assert!(read_cached_revision(dir.path(), &file, 0, &whole)
+    assert!(read_cached_revision(dir.path(), &file, 0, &whole, None)
         .await
         .expect("read")
         .is_none());
@@ -249,26 +249,28 @@ async fn cached_readiness_revision_delivers_exact_window_without_whole_extractio
         window.replace("-w200-", "-w0200-"),
         vtt_window_name(file.id, 0, file.size, file.mtime, 200, 0),
     ] {
-        assert!(read_cached_revision(dir.path(), &file, 0, &invalid)
+        assert!(read_cached_revision(dir.path(), &file, 0, &invalid, None)
             .await
             .expect("read")
             .is_none());
     }
-    assert!(read_cached_revision(dir.path(), &file, 1, &window)
+    assert!(read_cached_revision(dir.path(), &file, 1, &window, None)
         .await
         .expect("other track")
         .is_none());
     let mut replaced = file.clone();
     replaced.mtime += 1;
-    assert!(read_cached_revision(dir.path(), &replaced, 0, &window)
-        .await
-        .expect("other source")
-        .is_none());
+    assert!(
+        read_cached_revision(dir.path(), &replaced, 0, &window, None)
+            .await
+            .expect("other source")
+            .is_none()
+    );
     tokio::fs::write(vtt_path(dir.path(), &file, 0), vtt)
         .await
         .expect("whole");
     assert_eq!(
-        read_cached_revision(dir.path(), &file, 0, &whole)
+        read_cached_revision(dir.path(), &file, 0, &whole, None)
             .await
             .expect("whole read"),
         Some((vtt.to_vec(), true))
@@ -412,6 +414,45 @@ async fn downloaded_captions_rebuild_cache_without_embedded_streams_or_provider(
             .expect("downloaded caption fixture"),
         vtt.as_bytes(),
         "absolute cues are never shifted to a later seek window"
+    );
+
+    // Keep the old sidecar on disk while a different saved track reuses its
+    // ordinal. The path API is what burn-in and offline production consume.
+    let previous_path = vtt_path(dir.path(), &file, 0);
+    let previous_revision = vtt_filename(&file, 0);
+    let new_vtt = vtt.replace("First", "Replacement");
+    file.downloaded_subtitles[0].provider_file_id = 2;
+    file.downloaded_subtitles[0].vtt.clone_from(&new_vtt);
+    let mut current = ensure_vtt_file_with_store(
+        dir.path(),
+        &file,
+        0,
+        &crate::subtitle_source::StoreAccess::off(),
+        TEST_TRACK,
+    )
+    .await
+    .expect("selected stored subtitle");
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut current, &mut bytes).expect("read selected stored subtitle");
+    assert_eq!(bytes, new_vtt.as_bytes());
+    assert_eq!(
+        tokio::fs::read(previous_path)
+            .await
+            .expect("read previous revision from disk"),
+        vtt.as_bytes()
+    );
+    assert!(
+        read_cached_revision(dir.path(), &file, 0, &previous_revision, None)
+            .await
+            .expect("look up stale subtitle revision")
+            .is_none()
+    );
+    let revision = vtt_filename(&file, 0);
+    assert_eq!(
+        read_cached_revision(dir.path(), &file, 0, &revision, None)
+            .await
+            .expect("read current subtitle revision"),
+        Some((new_vtt.into_bytes(), true)),
     );
 }
 

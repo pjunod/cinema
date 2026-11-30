@@ -406,31 +406,69 @@ impl ActivityProxy {
 }
 
 async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(90);
-    // Keep the last answer. A daemon that is running but never ready is
-    // answering `/readyz` the whole time, and what it answers is the diagnosis;
-    // discarding it left a ninety-second wait that reported only that it had
-    // waited.
+    let started = Instant::now();
+    let ordinary_deadline = started + Duration::from_secs(90);
+    let mut deadline = ordinary_deadline;
+    let probe_timeout = Duration::from_secs(2);
     let mut last = String::from("<no answer yet>");
+    let mut last_starting: Option<Instant> = None;
     loop {
         daemon.assert_running("waiting for readiness");
-        if let Ok(response) = client
-            .get(format!("http://127.0.0.1:{port}/readyz"))
-            .send()
-            .await
-        {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            if status.is_success() {
-                return;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // The startup listener reports this exact answer before the
+            // application router is installed. Busy CI runners can still be
+            // completing runtime probes after the ordinary harness deadline.
+            if deadline == ordinary_deadline
+                && last_starting.is_some_and(|at| at.elapsed() <= probe_timeout)
+            {
+                deadline = started + Duration::from_secs(120);
+                continue;
             }
-            last = format!("{status} {}", body.trim());
+            panic!(
+                "daemon readiness timed out at port {port}; last /readyz answer was {last}\n{}",
+                daemon.diagnostics(),
+            );
         }
-        assert!(
-            Instant::now() < deadline,
-            "daemon readiness timed out; last /readyz answer was {last}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let response = tokio::time::timeout(remaining.min(probe_timeout), async {
+            let response = client
+                .get(format!("http://127.0.0.1:{port}/readyz"))
+                .send()
+                .await?;
+            let status = response.status();
+            Ok::<_, reqwest::Error>((status, response.text().await?))
+        })
+        .await;
+        match response {
+            Ok(Ok((status, body))) => {
+                if status.is_success() {
+                    return;
+                }
+                let body = body.trim();
+                last_starting = (status == StatusCode::SERVICE_UNAVAILABLE && body == "starting")
+                    .then(Instant::now);
+                last = format!("{status} {body}");
+            }
+            Ok(Err(error)) => {
+                last_starting = None;
+                last = format!("readiness request failed: {error}");
+            }
+            Err(_) if remaining >= probe_timeout => {
+                last_starting = None;
+                last = "readiness request timed out".to_owned();
+            }
+            // The harness cut this probe short to meet its own deadline.
+            // A fresh startup answer may still justify the one grace period.
+            Err(_) => {}
+        }
+        if deadline != ordinary_deadline && last_starting.is_none() {
+            deadline = ordinary_deadline;
+        }
+        tokio::time::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
     }
 }
 
@@ -683,7 +721,14 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
     let fixture = media.join("Cluster Activity Proof.mp4");
-    write_av_fixture(&fixture);
+    // At 2 fps, four frames are a two-second GOP. The fixture can go
+    // through rolling copy if the other voter built the fragment index.
+    write_av_fixture_sized(
+        &fixture,
+        30,
+        "96x64",
+        &["libx264", "-preset", "ultrafast", "-g", "4"],
+    );
 
     // Keep the whole set reserved at once so it contains no duplicates. The
     // proxy takes ownership of its listener; each daemon's three reservations
@@ -1085,8 +1130,6 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // guard. Fixed code performs one authenticated request; the exact physical
     // request count proves coalescing without delaying that request inside the
     // real two-second peer deadline.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let before_burst = proxy.request_count();
     let auth_refusals_before = metric_value(
         &client,
         &b_base,
@@ -1099,14 +1142,67 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         "plurx_cluster_activity_key_lookup_refusals_total",
     )
     .await;
-    let burst =
-        futures_util::future::join_all((0..8).map(|_| activity_detail(&client, &a_base, &token)))
-            .await;
-    assert_eq!(
-        proxy.request_count() - before_burst,
-        1,
-        "eight public callers created more than one physical peer request"
-    );
+    let mut zero_request_waves = Vec::new();
+    let burst = loop {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let before_burst = proxy.request_count();
+        let burst = futures_util::future::join_all(
+            (0..8).map(|_| activity_detail(&client, &a_base, &token)),
+        )
+        .await;
+        let requests = proxy.request_count() - before_burst;
+        if requests == 1 {
+            break burst;
+        }
+        let peer_views = burst
+            .iter()
+            .map(|detail| &detail["activity_nodes"])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            requests,
+            0,
+            "eight public callers generated duplicate peer requests: {peer_views:?}\n\
+             node A log:\n{}\nnode B log:\n{}",
+            node_a.diagnostics(),
+            node_b.diagnostics(),
+        );
+        let temporarily_unavailable = burst.iter().all(|detail| {
+            let remote = detail["activity_nodes"]
+                .as_array()
+                .expect("activity nodes")
+                .iter()
+                .find(|node| node["node_id"] == remote_node);
+            let unavailable = remote.is_none_or(|node| {
+                matches!(
+                    node["status"].as_str(),
+                    Some("unhealthy" | "unreachable" | "timed_out" | "local_unavailable")
+                )
+            });
+            unavailable
+                && !detail["deliveries"]
+                    .as_array()
+                    .expect("deliveries")
+                    .iter()
+                    .any(|delivery| delivery["node_id"] == remote_node)
+        });
+        assert!(
+            temporarily_unavailable,
+            "a zero-request burst reported a non-transient peer result: {peer_views:?}\n\
+             node A log:\n{}\nnode B log:\n{}",
+            node_a.diagnostics(),
+            node_b.diagnostics(),
+        );
+        // The peer was temporarily unavailable before the proxy observed a
+        // request. Only a fresh wave with a healthy peer can pass the test.
+        zero_request_waves.push(peer_views.into_iter().cloned().collect::<Vec<_>>());
+        assert!(
+            zero_request_waves.len() < 3,
+            "no fresh burst reached node B's proxy: {zero_request_waves:?}\n\
+             node A log:\n{}\nnode B log:\n{}",
+            node_a.diagnostics(),
+            node_b.diagnostics(),
+        );
+    };
     for (reader, detail) in burst.iter().enumerate() {
         assert!(
             detail["activity_nodes"]
