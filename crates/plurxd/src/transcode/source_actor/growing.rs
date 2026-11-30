@@ -628,13 +628,39 @@ impl TranscodeManager {
         };
         *stage = "growing.preparation_authority";
         let authority = owner.gate.current_preparation(&owner.assignment).await?;
+        // The held object and the start's own foreground request come first:
+        // every read this start makes, the census's included, is registered
+        // as the start's, so background readers yield before its first byte.
+        // Neither holds anything until an input opens on it, so a start that
+        // then waits for memory or a copy slot holds no lease while it waits.
+        let file = Arc::new(prepared.file().clone());
+        *stage = "growing.playback_fence";
+        let source = crate::fragment_index_cluster::open_source_playback_fence(&file, None)
+            .await
+            .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
+        *stage = "growing.source_request";
+        let request = self
+            .foreground_source_request(
+                &file,
+                &owner.assignment.binding().incarnation_id().to_string(),
+                owner.assignment.binding().incarnation_id(),
+                plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling,
+            )
+            .ok_or_else(|| {
+                *reason = Some("no foreground Source request for this file".to_owned());
+                SourceWorkerError::Unavailable
+            })?;
         // The copy's argv keeps or deletes the in-band parameter sets from
         // this probe's census; a Source-first play measures it here, under
         // this owner, without moving the witnessed revision.
         *stage = "growing.census";
         Box::pin(crate::hevc_census::ensure_source_census(
             self.store.as_ref(),
-            prepared.file(),
+            &file,
+            crate::hevc_census::CensusRead::Foreground {
+                request: &request,
+                fence: &source,
+            },
         ))
         .await
         .map_err(refused_because(reason, SourceWorkerError::Unresolved))?;
@@ -729,23 +755,6 @@ impl TranscodeManager {
             }
             current.backing = SourceBacking::PreparingRange(Arc::clone(&preparing));
         }
-        let file = Arc::new(prepared.file().clone());
-        *stage = "growing.playback_fence";
-        let source = crate::fragment_index_cluster::open_source_playback_fence(&file, None)
-            .await
-            .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
-        *stage = "growing.source_request";
-        let request = self
-            .foreground_source_request(
-                &file,
-                &owner.assignment.binding().incarnation_id().to_string(),
-                owner.assignment.binding().incarnation_id(),
-                plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling,
-            )
-            .ok_or_else(|| {
-                *reason = Some("no foreground Source request for this file".to_owned());
-                SourceWorkerError::Unavailable
-            })?;
         *stage = "growing.head_dispatch";
         // The stage alone cannot tell a dispatch capacity refusal from an
         // authority that could not be proven current; each names its reason.
