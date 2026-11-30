@@ -5791,6 +5791,7 @@ fn validated_control_relay_response(
         .map_err(|_| PeerTransportError::InvalidResponse)?;
     let mut processing_header = None;
     let mut skip_header = None;
+    let mut status_header = None;
     let body = if status.is_success() {
         let parsed =
             serde_json::from_slice::<crate::playback_control::ControlResponseV1>(&response.body)
@@ -5818,6 +5819,16 @@ fn validated_control_relay_response(
                 )
             })
             .and_then(|report| report.owner_header());
+        status_header = response
+            .enhancement_status_header
+            .as_ref()
+            .and_then(|header| {
+                crate::http::hls::processed_upgrade::EnhancementStatus::from_owner_wire(
+                    header.as_bytes(),
+                    &request.generation,
+                )
+            })
+            .and_then(|status| status.owner_header());
         serde_json::to_vec(&parsed).map_err(|_| PeerTransportError::InvalidResponse)?
     } else {
         let parsed =
@@ -5836,6 +5847,12 @@ fn validated_control_relay_response(
     }
     if let Some(report) = skip_header {
         builder = builder.header("x-plurx-processing-skip", report);
+    }
+    if let Some(status) = status_header {
+        builder = builder.header(
+            crate::http::hls::processed_upgrade::ENHANCEMENT_STATUS_HEADER,
+            status,
+        );
     }
     builder
         .body(Body::from(body))

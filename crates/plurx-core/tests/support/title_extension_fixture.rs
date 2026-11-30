@@ -29,10 +29,12 @@ pub(crate) fn validated_empty_title_rewind(
     let v1 = title_fixture_shape(1);
     let v2 = title_fixture_shape(2);
     let v3 = title_fixture_shape(3);
+    let v4 = title_fixture_shape(4);
     assert!(
         (marker_version == 1 && actual == v1)
             || (marker_version == 2 && actual == v2)
-            || (marker_version == 3 && actual == v3),
+            || (marker_version == 3 && actual == v3)
+            || (marker_version == 4 && actual == v4),
         "exact published title shape and matching generation required"
     );
     assert_eq!(marker, 1, "current title marker required");
@@ -52,7 +54,7 @@ pub(crate) fn validated_empty_title_rewind(
 
 pub(crate) fn title_fixture_shape(version: i64) -> Vec<(String, String)> {
     assert!(
-        matches!(version, 1..=3),
+        matches!(version, 1..=4),
         "published title generation required"
     );
     let expected = rusqlite::Connection::open_in_memory().expect("title generation witness");
@@ -69,6 +71,11 @@ pub(crate) fn title_fixture_shape(version: i64) -> Vec<(String, String)> {
         expected
             .execute_batch(include_str!("../../src/store/dv_title_jobs_v3.sql"))
             .expect("published title v3");
+    }
+    if version >= 4 {
+        expected
+            .execute_batch(include_str!("../../src/store/dv_title_jobs_v4.sql"))
+            .expect("published title v4");
     }
     title_fixture_objects(&expected)
 }
@@ -90,6 +97,34 @@ pub(crate) fn assert_title_fixture_generation(connection: &rusqlite::Connection,
         "exact historical title topology required"
     );
     require_fixture_marker(connection, "dv_title_jobs_schema", version);
+}
+
+/// Restore v3 title objects from v4 and keep the demand rows and sequence.
+/// Prepare requests are dispatch hints with an expiry; the caller requires
+/// none to stand before it drops their column.
+pub(crate) fn published_title_v3_restore_plan() -> Vec<String> {
+    let source = title_fixture_shape(3);
+    let mut plan = vec![
+        "DROP TRIGGER dv_title_jobs_prepare_settled;".to_owned(),
+        "DROP INDEX dv_title_jobs_prepare;".to_owned(),
+        "DROP TRIGGER dv_title_jobs_bind;".to_owned(),
+        "DROP TRIGGER dv_title_jobs_publish;".to_owned(),
+        "ALTER TABLE dv_title_jobs_demand DROP COLUMN prepare_until_ms;".to_owned(),
+        "DROP TABLE dv_title_jobs_schema;".to_owned(),
+    ];
+    for name in [
+        "dv_title_jobs_bind",
+        "dv_title_jobs_publish",
+        "dv_title_jobs_schema",
+    ] {
+        let (_, sql) = source
+            .iter()
+            .find(|(object, _)| object == name)
+            .expect("v3 witness");
+        plan.push(format!("{};", sql.trim_end_matches(';')));
+    }
+    plan.push("INSERT INTO dv_title_jobs_schema VALUES(1,3);".into());
+    plan
 }
 
 /// Restore v2 title authority and keep the demand rows and sequence.

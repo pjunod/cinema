@@ -119,6 +119,13 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "http/stream.rs",
         "local_decision",
     ),
+    // Picture presents the applied playback settings in a read-only response.
+    (
+        "http/stream.rs",
+        "decision_for_file",
+        "http/stream.rs",
+        "picture_post",
+    ),
     (
         "http/stream.rs",
         "decision_for_file",

@@ -645,3 +645,162 @@ struct CalmTrackList: View {
         }
     }
 }
+
+// MARK: - Labelled media facts
+
+/// The item window's Video, Dolby Vision and File rows as labelled values
+/// (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md): each fact is a value over a
+/// small label, never a dot-separated string. A fact whose value is unknown is
+/// left out rather than shown as a dash. The web client's `videoFactCells`,
+/// `dvFactCells` and `fileFactCells` are the model; keep the three in step.
+extension TrackFacts {
+    struct Fact: Equatable, Identifiable {
+        enum Emphasis: Equatable {
+            case normal
+            /// The Dolby Vision profile, in the Dolby Vision gold.
+            case dolbyVision
+            /// A long value (the filename) that takes a line of its own.
+            case wide
+        }
+
+        let value: String
+        let label: String
+        var emphasis: Emphasis = .normal
+
+        var id: String { "\(label)|\(value)" }
+    }
+
+    /// One labelled row: its own heading and the cells that follow it.
+    struct FactRow: Equatable, Identifiable {
+        let label: String
+        let facts: [Fact]
+
+        var id: String { label }
+    }
+
+    /// Video, Dolby Vision (only for a Dolby Vision source) and File.
+    static func mediaFactRows(_ file: MediaFile) -> [FactRow] {
+        var rows: [FactRow] = []
+        let video = videoFacts(file)
+        if !video.isEmpty { rows.append(FactRow(label: "Video", facts: video)) }
+        if let dv = dolbyVisionFacts(file) { rows.append(FactRow(label: "Dolby Vision", facts: dv)) }
+        let stored = fileFacts(file)
+        if !stored.isEmpty { rows.append(FactRow(label: "File", facts: stored)) }
+        return rows
+    }
+
+    /// Codec, `WxH` with its resolution label, dynamic range (a Dolby Vision
+    /// source says so in its own row, so only another HDR source names its
+    /// range here), bit depth and bitrate.
+    static func videoFacts(_ file: MediaFile) -> [Fact] {
+        var facts: [Fact] = []
+        if let codec = trimmed(file.videoCodec) {
+            facts.append(Fact(value: videoCodecName(codec), label: "codec"))
+        }
+        if let width = file.width, width > 0, let height = file.height, height > 0 {
+            facts.append(Fact(value: "\(width)×\(height)",
+                              label: resolutionLabel(width: width, height: height) ?? "resolution"))
+        }
+        if file.dvProfile == nil, let range = nonDolbyVisionRange(file) {
+            facts.append(Fact(value: range, label: "dynamic range"))
+        }
+        if let depth = file.bitDepth, depth > 0 {
+            facts.append(Fact(value: "\(depth)-bit", label: "depth"))
+        }
+        if let bitrate = bitrateLabel(file.bitrate) {
+            facts.append(Fact(value: bitrate, label: "bitrate"))
+        }
+        return facts
+    }
+
+    /// Profile, layers, enhancement-layer kind, base layer and level; nil for
+    /// a file with no Dolby Vision record.
+    static func dolbyVisionFacts(_ file: MediaFile) -> [Fact]? {
+        guard let profile = file.dvProfile else { return nil }
+        let dual = file.dvElPresent == true
+        var facts = [
+            Fact(value: "Profile \(profile)", label: "profile", emphasis: .dolbyVision),
+            Fact(value: dual ? "Dual layer" : "Single layer", label: "layers"),
+        ]
+        if dual {
+            switch file.dvElKind {
+            case "fel": facts.append(Fact(value: "FEL", label: "full enhancement"))
+            case "mel": facts.append(Fact(value: "MEL", label: "minimal enhancement"))
+            default: facts.append(Fact(value: "Not yet scanned", label: "enhancement layer"))
+            }
+        }
+        if let base = file.dvBlCompatId.flatMap({ dolbyVisionBaseLayerNames[$0] }) {
+            facts.append(Fact(value: base, label: "base layer"))
+        }
+        if let level = file.dvLevel {
+            facts.append(Fact(value: String(level), label: "level"))
+        }
+        return facts
+    }
+
+    /// Container, size, duration and filename.
+    static func fileFacts(_ file: MediaFile) -> [Fact] {
+        var facts: [Fact] = []
+        if let container = trimmed(file.container) {
+            facts.append(Fact(value: container.uppercased(), label: "container"))
+        }
+        if let size = fileSizeLabel(file.size) { facts.append(Fact(value: size, label: "size")) }
+        if let duration = durationLabel(file.durationMs) {
+            facts.append(Fact(value: duration, label: "duration"))
+        }
+        if let name = trimmed(file.filename) {
+            facts.append(Fact(value: name, label: "filename", emphasis: .wide))
+        }
+        return facts
+    }
+
+    private static let dolbyVisionBaseLayerNames: [Int: String] = [
+        0: "None", 1: "HDR10", 2: "SDR", 4: "HLG", 6: "HDR10",
+    ]
+
+    private static func nonDolbyVisionRange(_ file: MediaFile) -> String? {
+        guard let grade = trimmed(file.hdr)?.lowercased(), grade != "sdr" else { return nil }
+        switch grade {
+        case "hdr10": return "HDR10"
+        case "hdr10plus": return "HDR10+"
+        case "hlg": return "HLG"
+        // A server that sends no `dv_profile` still says the source is Dolby
+        // Vision; name the grade, not its dot-separated label.
+        case "dolby_vision": return "Dolby Vision"
+        default: return trimmed(file.hdrFormat) ?? grade.uppercased()
+        }
+    }
+
+    static func videoCodecName(_ codec: String) -> String {
+        switch codec.lowercased().replacingOccurrences(of: "-", with: "") {
+        case "h264", "avc": return "H.264"
+        case "h265", "hevc": return "HEVC"
+        case "av1": return "AV1"
+        default: return codec.uppercased()
+        }
+    }
+
+    static func bitrateLabel(_ bitsPerSecond: Int?) -> String? {
+        guard let bitsPerSecond, bitsPerSecond > 0 else { return nil }
+        if bitsPerSecond >= 1_000_000 {
+            let megabits = Double(bitsPerSecond) / 1_000_000
+            return bitsPerSecond >= 10_000_000
+                ? String(format: "%.0f Mb/s", megabits)
+                : String(format: "%.1f Mb/s", megabits)
+        }
+        return "\(Int((Double(bitsPerSecond) / 1_000).rounded())) kb/s"
+    }
+
+    static func fileSizeLabel(_ bytes: Int?) -> String? {
+        guard let bytes, bytes > 0 else { return nil }
+        let gibibytes = Double(bytes) / 1_073_741_824
+        if gibibytes >= 1 { return String(format: "%.1f GB", gibibytes) }
+        return String(format: "%.1f MB", Double(bytes) / 1_048_576)
+    }
+
+    static func durationLabel(_ milliseconds: Int?) -> String? {
+        guard let milliseconds, milliseconds > 0 else { return nil }
+        let minutes = Int((Double(milliseconds) / 60_000).rounded())
+        return minutes >= 60 ? "\(minutes / 60)h \(minutes % 60)m" : "\(max(minutes, 1))m"
+    }
+}

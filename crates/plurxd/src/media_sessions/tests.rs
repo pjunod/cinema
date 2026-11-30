@@ -699,6 +699,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let created = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::CREATED,
         body: body.clone(),
@@ -713,6 +714,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let recovered = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::ALREADY_REPORTED,
         body: body.clone(),
@@ -730,6 +732,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let legacy = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::OK,
         body: serde_json::to_vec(&legacy_info).expect("legacy start response JSON"),
@@ -3433,6 +3436,7 @@ fn owner_answer(status: u16, body: &[u8]) -> PeerResponse {
     PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::from_u16(status).expect("status"),
         body: body.to_vec(),
@@ -4767,6 +4771,7 @@ async fn terminal_control_relay_accepts_and_replays_the_exact_ended_response() {
             PeerResponse {
                 dv_processing_header: None,
                 processing_skip_header: None,
+                enhancement_status_header: None,
                 clock_timing: None,
                 status: reqwest::StatusCode::OK,
                 body: body.clone(),
@@ -4798,6 +4803,7 @@ async fn processing_owner_header_preserves_old_control_body_and_refuses_wrong_in
             PeerResponse {
                 dv_processing_header: Some(header),
                 processing_skip_header: None,
+                enhancement_status_header: None,
                 clock_timing: None,
                 status: reqwest::StatusCode::OK,
                 body: body.clone(),
@@ -5131,6 +5137,11 @@ async fn skipped_processing_owner_reason_survives_relay_only_for_its_generation(
                 "reason": "the title is being measured"})
                     .to_string(),
                 ),
+                enhancement_status_header: Some(
+                    serde_json::json!({"generation": generation, "stage": "qualifying",
+                "blocking": {"type": "job", "kind": "dv_title_scan", "file_id": 7}})
+                    .to_string(),
+                ),
                 clock_timing: None,
                 status: reqwest::StatusCode::OK,
                 body: serde_json::to_vec(&expected).expect("legacy body"),
@@ -5140,6 +5151,12 @@ async fn skipped_processing_owner_reason_survives_relay_only_for_its_generation(
         .expect("compatible relay");
         assert_eq!(
             response.headers().contains_key("x-plurx-processing-skip"),
+            generation == &request.generation
+        );
+        assert_eq!(
+            response
+                .headers()
+                .contains_key(crate::http::hls::processed_upgrade::ENHANCEMENT_STATUS_HEADER),
             generation == &request.generation
         );
         let bytes = axum::body::to_bytes(response.into_body(), 65536)
