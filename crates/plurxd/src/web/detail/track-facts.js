@@ -202,13 +202,18 @@ async function viewEnhancementWork(jobId,generation=PAGE_RENDER_GENERATION){
   if(await paint()) setPageTimer(paint,DV_PROGRESS_POLL_MS,generation);
 }
 async function changeEnhancementWork(jobId,action,button){
+  const prioritize=action==="prioritize";
+  if(!prioritize&&action!=="cancel") return;
   button.disabled=true;
   try{
-    await api(`/cluster/jobs/${encodeURIComponent(jobId)}/${action}`,{method:"POST",body:{}});
-    toast(action==="prioritize"?"Job prioritized":"Job cancelled");
+    const id=encodeURIComponent(jobId);
+    const request={method:"POST",body:{}};
+    if(prioritize) await api(`/cluster/jobs/${id}/prioritize`,request);
+    else await api(`/cluster/jobs/${id}/cancel`,request);
+    toast(prioritize?"Job prioritized":"Job cancelled");
     if(location.hash===`#/enhancement-work/${jobId}`) render();
   } catch(error){
-    toast(error.message||(action==="prioritize"?"Couldn’t prioritize the job":"Couldn’t cancel the job"));
+    toast(error.message||(prioritize?"Couldn’t prioritize the job":"Couldn’t cancel the job"));
     button.disabled=false;
   }
 }

@@ -76,3 +76,20 @@ test("the job view shows stages and renders only the server-authorized admin act
   const queued=c.enhancementWorkHtml({...work,state:"queued",admin:{cancellable:true,prioritizable:true}});
   assert.match(queued,/>Prioritize<\/button>/);
 });
+
+test("admin job actions use their registered endpoints",async()=>{
+  const c=ctx();
+  const calls=[];
+  c.api=async (route,request)=>calls.push([route,request.method]);
+  c.toast=()=>{};
+  c.location={hash:"#/activity"};
+  await c.changeEnhancementWork("job/42","prioritize",{disabled:false});
+  await c.changeEnhancementWork("job/42","cancel",{disabled:false});
+  const unsupported={disabled:false};
+  await c.changeEnhancementWork("job/42","retry",unsupported);
+  assert.deepEqual(calls,[
+    ["/cluster/jobs/job%2F42/prioritize","POST"],
+    ["/cluster/jobs/job%2F42/cancel","POST"],
+  ]);
+  assert.equal(unsupported.disabled,false);
+});
