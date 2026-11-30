@@ -5753,7 +5753,9 @@ async fn create_with_purpose_attempt(
                 }
                 // The original request owns a durable session whose
                 // publication is pending. Replay the same Create to join it.
-                return Err(create_still_starting("this session is still being published"));
+                return Err(create_still_starting(
+                    "this session is still being published",
+                ));
             }
             MediaSessionRequestClaim::Resolved(_) => {
                 return Err(ApiError::typed(
