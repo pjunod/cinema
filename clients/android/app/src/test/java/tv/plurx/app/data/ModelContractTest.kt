@@ -167,7 +167,7 @@ class ModelContractTest {
             {"id": "running", "label": "Running", "state": "current", "detail": "On a node"},
             {"id": "recorded", "label": "Recorded", "state": "todo"}],
           "unlocks": "Full FEL", "fallback": "Plays as 8.1",
-          "admin": {"node_id": "nuc3", "last_error_code": null, "cancellable": true}
+          "admin": {"node_id": "lab3", "last_error_code": null, "cancellable": true}
         }""")
         assertEquals("running", work.state)
         assertEquals("The Movie", work.item.title)

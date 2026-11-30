@@ -69,7 +69,7 @@ test("the job view shows the job's stages and only an admin gets Cancel",()=>{
   assert.match(viewer,/<li class="stg current">.*Running<span class="d">Attempt 1 of 3<\/span>/);
   assert.match(viewer,/<dt>If it fails<\/dt><dd>Playback keeps the ordinary picture<\/dd>/);
   assert.doesNotMatch(viewer,/Cancel job|<dt>Node/);
-  const admin=c.enhancementWorkHtml({...work,admin:{node_id:"nuc2",cancellable:true}});
-  assert.match(admin,/<dt>Node<\/dt><dd>nuc2<\/dd>/);
+  const admin=c.enhancementWorkHtml({...work,admin:{node_id:"lab2",cancellable:true}});
+  assert.match(admin,/<dt>Node<\/dt><dd>lab2<\/dd>/);
   assert.match(admin,/Cancel job/);
 });
