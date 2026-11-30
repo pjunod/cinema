@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import retrofit2.HttpException
 import java.net.URI
 import tv.plurx.app.data.ItemAnnotations
+import tv.plurx.app.data.Picture
 import tv.plurx.app.data.OffloadAnswer
 import tv.plurx.app.data.RetainOutputReq
 import tv.plurx.app.data.offloadAnswerOrThrow
@@ -954,7 +955,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * scan request). 200 and 202 are both acceptance; the Picture row is then
      * re-asked rather than guessed.
      */
-    suspend fun prepareEnhancements(fileId: Long): Boolean = api().prepareEnhancements(fileId).isSuccessful
+    internal suspend fun prepareEnhancements(fileId: Long): tv.plurx.app.ui.components.PrepareOutcome {
+        val response = api().prepareEnhancements(fileId)
+        return if (response.isSuccessful) tv.plurx.app.ui.components.PrepareOutcome(true, null)
+        else tv.plurx.app.ui.components.PrepareOutcome(false, tv.plurx.app.ui.components.prepareRefusalMessage(
+            runCatching { response.errorBody()?.string() }.getOrNull()))
+    }
+
+    /**
+     * This device's Picture row, planned by the server from stored evidence
+     * (nothing is probed by opening an item). Null for a file without video.
+     */
+    suspend fun picture(fileId: Long): Picture? =
+        api().picture(fileId, DecisionCapsReq(Caps.snapshot(getApplication<Application>()).document)).picture
 
     suspend fun enhancementWork(jobId: String): tv.plurx.app.data.EnhancementWork = api().enhancementWork(jobId)
 

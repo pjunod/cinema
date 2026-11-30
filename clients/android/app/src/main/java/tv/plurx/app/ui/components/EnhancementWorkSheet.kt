@@ -109,3 +109,15 @@ internal fun EnhancementWorkSheet(
         }
     }
 }
+
+/** Whether Prepare was accepted, or the server's own sentence for why not (for example `prepare_rate_limited`). */
+internal data class PrepareOutcome(val accepted: Boolean, val message: String?)
+
+/** The `message` of a typed error body, flat or under `error`; null when there is none. */
+internal fun prepareRefusalMessage(body: String?): String? {
+    val root = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(body ?: return null) }.getOrNull()
+        as? kotlinx.serialization.json.JsonObject ?: return null
+    fun message(o: kotlinx.serialization.json.JsonObject?) =
+        (o?.get("message") as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+    return message(root) ?: message(root["error"] as? kotlinx.serialization.json.JsonObject)
+}

@@ -865,9 +865,9 @@ private fun VersionCard(
                     onDismiss = { jobSheet = null; asked += 1 },
                 )
             }
-            LaunchedEffect(file.id, tracks, asked) {
+            LaunchedEffect(file.id, asked) {
                 picture = try {
-                    vm.decision(file.id, tracks).picture
+                    vm.picture(file.id)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -881,16 +881,18 @@ private fun VersionCard(
                     onPrepare = {
                         scope.launch {
                             preparing = true
-                            val accepted = try {
+                            val outcome = try {
                                 vm.prepareEnhancements(file.id)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Exception) {
-                                false
+                                tv.plurx.app.ui.components.PrepareOutcome(false, null)
                             }
+                            val accepted = outcome.accepted
                             android.widget.Toast.makeText(
                                 context,
-                                if (accepted) "Preparing enhancements" else "Couldn\u2019t prepare enhancements",
+                                if (accepted) "Preparing enhancements"
+                                else outcome.message ?: "Couldn\u2019t prepare enhancements",
                                 android.widget.Toast.LENGTH_SHORT,
                             ).show()
                             preparing = false

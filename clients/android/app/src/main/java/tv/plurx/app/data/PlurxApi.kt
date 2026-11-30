@@ -277,6 +277,10 @@ interface PlurxApi {
     @POST("files/{id}/enhancements/prepare")
     suspend fun prepareEnhancements(@Path("id") id: Long, @Body body: PrepareEnhancementsBody = PrepareEnhancementsBody()): Response<ResponseBody>
 
+    /** The Picture row for the device whose capabilities are in the body (the decision body). */
+    @POST("files/{id}/picture")
+    suspend fun picture(@Path("id") id: Long, @Body body: DecisionCapsReq): PictureResponse
+
     @GET("enhancement-work/{id}")
     suspend fun enhancementWork(@Path("id") id: String): EnhancementWork
 

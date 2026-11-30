@@ -763,15 +763,14 @@ data class Decision(
     val delivered_dolby_vision_profile: Int? = null,
     /** Enhancement carried by this direct delivery; session responses replace it. */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
-    /**
-     * The item window's Picture row for the device that sent these
-     * capabilities; absent for a file without video and on older servers.
-     */
-    val picture: Picture? = null,
 )
 
+/** `POST /files/{id}/picture`: [picture] is null for a file without video. */
+@Serializable
+data class PictureResponse(val file_id: Long? = null, val picture: Picture? = null)
+
 /**
- * `picture` on `POST /files/{id}/decision` (docs/API.md §7.2): what plays on
+ * `picture` in `POST /files/{id}/picture`'s answer (docs/API.md §7.2): what plays on
  * this device now and what an enhancement would add. [state] stays a string so
  * a state a newer server sends renders as a row without a dot, never a failure.
  */

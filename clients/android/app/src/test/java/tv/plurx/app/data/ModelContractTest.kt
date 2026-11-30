@@ -22,6 +22,7 @@ private data class NativeApiContractFixture(
     val audiobook_detail: ItemDetail,
     val page: Page,
     val decision: Decision,
+    val picture_response: PictureResponse,
 )
 
 class ModelContractTest {
@@ -116,7 +117,8 @@ class ModelContractTest {
         assertEquals("Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base", file.dv_facts)
 
         // The Picture row for the asking device, and the player's pending stage.
-        val picture = checkNotNull(fixture.decision.picture)
+        assertEquals(9L, fixture.picture_response.file_id)
+        val picture = checkNotNull(fixture.picture_response.picture)
         assertEquals("Dolby Vision 8.1", picture.now)
         assertEquals("Full FEL after a title scan", picture.next)
         assertEquals("can_prepare", picture.state)
@@ -180,9 +182,15 @@ class ModelContractTest {
     }
 
     @Test
-    fun aDecisionWithoutAPictureLeavesTheRowHidden() {
-        val old = json.decodeFromString<Decision>("""{"file_id":1,"method":"direct","play_url":"/x"}""")
-        assertNull(old.picture)
+    fun aFileWithoutVideoAnswersANullPictureAndPrepareRefusalsKeepTheirSentence() {
+        assertNull(json.decodeFromString<PictureResponse>("""{"file_id":1,"picture":null}""").picture)
+        assertEquals(
+            "You have prepared several titles recently; try again later",
+            tv.plurx.app.ui.components.prepareRefusalMessage(
+                """{"code":"prepare_rate_limited","message":"You have prepared several titles recently; try again later"}"""),
+        )
+        assertEquals("x", tv.plurx.app.ui.components.prepareRefusalMessage("""{"error":{"message":"x"}}"""))
+        assertNull(tv.plurx.app.ui.components.prepareRefusalMessage("not json"))
     }
 
     @Test
