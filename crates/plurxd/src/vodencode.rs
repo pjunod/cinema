@@ -1715,9 +1715,10 @@ impl Encoding {
         }
     }
 
-    /// One real frozen admission before a cold rendition has any reader or
-    /// producer. Return this call's decision without consulting shared
-    /// last-refusal diagnostics that a different consumer can overwrite.
+    /// Admit the frozen recipe before a cold rendition has a reader or producer.
+    /// A background owner can observe foreground demand and yield while this
+    /// call keeps its waiter registered. Genuine live contention still returns
+    /// Busy to the placement owner.
     pub(crate) async fn try_initial_hardware_permit(
         &self,
         start: &crate::vodserve::InitialHardwareStart,
@@ -1735,27 +1736,43 @@ impl Encoding {
         .and_then(Result::ok)
         .ok_or(InitialHardwareRefusal::Unavailable)?;
         let (hardware_limit, software_budget) = Self::admission_limits(hardware, software);
+        let resources = self.resources();
+        let yield_until = start
+            .deadline()
+            .min(tokio::time::Instant::now() + crate::transcode::INITIAL_HARDWARE_BACKGROUND_YIELD);
         if !start.entry_is_live() {
             return Err(InitialHardwareRefusal::Unavailable);
         }
-        let _wait = self.admissions.queue_for_slot();
-        try_admit_frozen_bundle(
-            &self.admissions,
-            hardware_limit,
-            software_budget,
-            &self.resources(),
-            self.admission_software_threads(),
-            Priority::Live,
-            None,
-        )
-        .map(EncodePermit::from)
-        .map_err(|over_budget| {
-            if over_budget {
-                InitialHardwareRefusal::Unavailable
-            } else {
-                InitialHardwareRefusal::Busy
+        let mut waiting = self.admissions.queue_for_slot();
+        loop {
+            if !start.entry_is_live() {
+                return Err(InitialHardwareRefusal::Unavailable);
             }
-        })
+            // No new background permit can enter while this waiter is held.
+            // Observe the holder first so a concurrent release between the
+            // failed attempt and the next poll does not turn into Busy.
+            let background_active = self.admissions.background_is_active();
+            match try_admit_frozen_bundle(
+                &self.admissions,
+                hardware_limit,
+                software_budget,
+                &resources,
+                self.admission_software_threads(),
+                Priority::Live,
+                None,
+            ) {
+                Ok(permit) => return Ok(EncodePermit::from(permit)),
+                Err(true) => return Err(InitialHardwareRefusal::Unavailable),
+                Err(false) if !background_active => return Err(InitialHardwareRefusal::Busy),
+                Err(false) => {}
+            }
+            let now = tokio::time::Instant::now();
+            if now >= yield_until {
+                return Err(InitialHardwareRefusal::Busy);
+            }
+            waiting.mark_capacity_blocked();
+            tokio::time::sleep(crate::transcode::ADMISSION_POLL.min(yield_until - now)).await;
+        }
     }
 
     fn admission_limits(hardware: Option<String>, software: Option<String>) -> (usize, usize) {
