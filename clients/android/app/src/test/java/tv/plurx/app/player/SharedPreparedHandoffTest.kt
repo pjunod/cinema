@@ -40,14 +40,15 @@ class SharedPreparedHandoffTest {
                 firstFrameUnixMs = if (switched) frame else null)
         }
         override fun parkSuccessor(positionMs: Long) { log += "park"; successorAt = positionMs }
-        override fun switchToSuccessor() { log += "switch"; switched = true }
+        var onSwitch: () -> Unit = {}
+        override fun switchToSuccessor() { log += "switch"; switched = true; onSwitch() }
         override fun restorePredecessor() { log += "restore predecessor"; switched = false; successorAt = null }
         override fun releasePredecessor() { log += "release predecessor"; successorAt = null }
         override fun releaseSuccessor() { log += "release successor"; successorAt = null }
     }
 
     private val actionId = "a1a1a1a1-a1a1-41a1-81a1-a1a1a1a1a1a1"
-    private fun offer(f: SharedFixture, body: JsonObject, preparation: String = "offered", originMs: Long = 0) = buildJsonObject {
+    private fun offer(f: SharedFixture, body: JsonObject, preparation: String = "offered", originMs: Long = 0, expiresInMs: Long? = null) = buildJsonObject {
         val session = f.session(9)
         put("protocol", "plurx-playback-control-v1"); put("generation", body.getValue("generation")); put("control_epoch", body.getValue("control_epoch"))
         put("accepted_sequence", body.getValue("sequence"))
@@ -56,6 +57,7 @@ class SharedPreparedHandoffTest {
             put("control", buildJsonObject { put("protocol", "plurx-playback-control-v1"); put("url", "/api/v1/hls/$session/control"); put("generation", f.generation(9))
                 put("control_epoch", 1); put("next_exchange_ms", 5_000); put("lease_timeout_ms", 300_000) })
             put("media_origin_ms", originMs)
+            expiresInMs?.let { put("expires_in_ms", it) }
             put("effective_selection", buildJsonObject { put("quality_auto", false); put("height", 720); put("audio_offset_ms", 0); put("codec", "server_selected") })
         })
         put("delivery", buildJsonObject { put("preparation", preparation) })
@@ -63,8 +65,8 @@ class SharedPreparedHandoffTest {
     private fun ack(body: JsonObject) = body["acknowledgement"]?.jsonObject
     private val manual720 = SharedSelection(PlaybackQuality.Q720)
 
-    private fun owner(scope: kotlinx.coroutines.CoroutineScope, f: SharedFixture, renderer: Renderer) =
-        SharedPlaybackOwner(scope, { SharedDecisionClient.forTest(f.transport()) }, renderer, preparedHandoff = true)
+    private fun owner(scope: kotlinx.coroutines.CoroutineScope, f: SharedFixture, renderer: Renderer, deadlineClock: (() -> Long)? = null) =
+        SharedPlaybackOwner(scope, { SharedDecisionClient.forTest(f.transport()) }, renderer, preparedHandoff = true, deadlineClock = deadlineClock)
 
     private suspend fun until(what: String, condition: () -> Boolean) {
         withTimeout(15_000) { while (!condition()) delay(20) }
@@ -229,6 +231,93 @@ class SharedPreparedHandoffTest {
         owner.seek(60_000)
         assertEquals(listOf("decision?force=transcode", "start", "attach hls https://b.test/api/v1/hls/${f.session(2)}/master.m3u8 @60000", "delete ${f.session(1)}"), f.log.drop(before))
         assertEquals(720, f.body("start", 1).getValue("height").jsonPrimitive.int)
+        owner.stop()
+    }
+
+    /**
+     * Review F-7: only the first offer reaches the ledger from `beginSuccessor`;
+     * a later accepted exchange for the same action with less time left must
+     * still tighten the bound while priming, and priming past it withdraws.
+     * The deadline clock is driven by hand, standing in for `elapsedRealtime`.
+     */
+    @Test fun aSameActionExchangeWithLessTimeDuringPrimingTightensTheDeadlineAndWithdraws(): Unit = runBlocking {
+        val f = SharedFixture("406"); f.login()
+        val renderer = Renderer(f.log).apply { successorReady = false }
+        var elapsed = 7_000_000L
+        val owner = owner(this, f, renderer) { elapsed }
+        owner.start(f.plan(f.context()))
+        f.decisionWire = { f.decision("transcode") }
+        var ttl = 300_000L
+        f.control = { _, body -> when {
+            body.getValue("sequence").jsonPrimitive.long == 1L -> 200 to f.accepted(body, "staging")
+            else -> 200 to offer(f, body, expiresInMs = ttl)
+        } }
+        owner.change(manual720)
+        until("the successor primes") { f.log.any { it.startsWith("prepare successor") } }
+        fun states() = f.bodies.filter { it.first == "control ${f.session(1)}" }
+            .mapNotNull { ack(Json.parseToJsonElement(it.second).jsonObject)?.getValue("state")?.jsonPrimitive?.content }
+        // B re-renders the same action with 5 s left on a cadence exchange.
+        ttl = 5_000
+        owner.tickNow(progress = false)
+        // One millisecond short of send + 5 s - the 3 s reserve: still priming.
+        elapsed += 1_999
+        delay(400)
+        assertEquals(emptyList<String>(), states())
+        assertEquals(1, f.starts)
+        // The tightened bound passes; the original 300 s would not have.
+        elapsed += 1
+        until("the change reopens") { f.starts == 2 }
+        assertEquals(listOf("failed"), states())
+        assertTrue(f.log.contains("release successor"))
+        assertFalse("the incumbent was never switched away from", f.log.contains("switch"))
+        assertTrue(f.log.indexOf("release successor") < f.log.lastIndexOf("start"))
+        owner.stop()
+    }
+
+    /** The first offer alone, across a simulated sleep: the reversible phase withdraws. */
+    @Test fun theFirstOffersDeadlineLapsingBeforeTheSwitchWithdrawsWithFailed(): Unit = runBlocking {
+        val f = SharedFixture("407"); f.login()
+        val renderer = Renderer(f.log).apply { successorReady = false }
+        var elapsed = 1_000L
+        val owner = owner(this, f, renderer) { elapsed }
+        owner.start(f.plan(f.context()))
+        f.decisionWire = { f.decision("transcode") }
+        f.control = { _, body -> when {
+            body.getValue("sequence").jsonPrimitive.long == 1L -> 200 to f.accepted(body, "staging")
+            else -> 200 to offer(f, body, expiresInMs = 60_000)
+        } }
+        owner.change(manual720)
+        until("the successor primes") { f.log.any { it.startsWith("prepare successor") } }
+        // Deep sleep: the sleep-inclusive clock runs on, nothing else does.
+        elapsed += 600_000
+        until("the change reopens") { f.starts == 2 }
+        val states = f.bodies.filter { it.first == "control ${f.session(1)}" }
+            .mapNotNull { ack(Json.parseToJsonElement(it.second).jsonObject)?.getValue("state")?.jsonPrimitive?.content }
+        assertEquals(listOf("failed"), states)
+        assertFalse(f.log.contains("switch"))
+        owner.stop()
+    }
+
+    /** Once the switch is recorded, the deadline passing changes nothing: settlement decides. */
+    @Test fun theDeadlineLapsingAfterTheSwitchLeavesTheCommitToSettlement(): Unit = runBlocking {
+        val f = SharedFixture("408"); f.login()
+        val renderer = Renderer(f.log)
+        var elapsed = 1_000L
+        renderer.onSwitch = { elapsed += 10_000_000 }
+        val owner = owner(this, f, renderer) { elapsed }
+        owner.start(f.plan(f.context()))
+        f.decisionWire = { f.decision("transcode") }
+        f.control = { _, body -> when {
+            body.getValue("sequence").jsonPrimitive.long == 1L -> 200 to f.accepted(body, "staging")
+            ack(body)?.get("state")?.jsonPrimitive?.content == "committed" -> 200 to f.accepted(body, "none")
+            else -> 200 to offer(f, body, expiresInMs = 60_000)
+        } }
+        owner.change(manual720)
+        until("the handoff settles") { owner.currentSession?.sessionId == f.session(9) }
+        val states = f.bodies.filter { it.first == "control ${f.session(1)}" }
+            .mapNotNull { ack(Json.parseToJsonElement(it.second).jsonObject)?.getValue("state")?.jsonPrimitive?.content }
+        assertEquals(listOf("metadata_ready", "buffer_ready", "committed"), states)
+        assertEquals(1, f.starts)
         owner.stop()
     }
 }

@@ -228,6 +228,38 @@ class PlaybackControlExchangeTest {
     }
 
     @Test
+    fun `each exchange carries the deadline clock at its send, not at its arrival`() = runTest {
+        val harness = Harness(this)
+        // A stand-in for elapsedRealtime that the send itself advances, so a
+        // stamp taken after the response would read differently.
+        var elapsedRealtime = 40_000L
+        val subject = assertNotNull(
+            PlaybackControlReporter.create(
+                bootstrap = bootstrap(),
+                clientInstanceId = CLIENT_ID,
+                owner = harness.owner,
+                capture = harness.captureOf,
+                send = { path, request -> elapsedRealtime += 750; harness.send(path, request) },
+                pace = harness.pace,
+                now = harness.now,
+                onExchange = harness.onExchange,
+                deadlineClock = { elapsedRealtime },
+            ),
+        )
+        subject.start(backgroundScope)
+        runCurrent()
+        subject.stop()
+        assertEquals(40_000L, harness.exchanges.first().requestSentAtMs)
+        // Unstamped by default: no clock, no deadline.
+        val plain = Harness(this)
+        val unstamped = assertNotNull(reporter(plain))
+        unstamped.start(backgroundScope)
+        runCurrent()
+        unstamped.stop()
+        assertNull(plain.exchanges.first().requestSentAtMs)
+    }
+
+    @Test
     fun `unchanged capabilities are sent once and a change resends them`() = runTest {
         val harness = Harness(this)
         val subject = assertNotNull(reporter(harness))

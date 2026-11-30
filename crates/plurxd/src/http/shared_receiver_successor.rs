@@ -826,6 +826,11 @@ impl ReceiverStartActor {
                             &slot.successor.intent.recipe.request_json,
                             &start,
                         ),
+                        // Rendered from the receiver's own slot deadline for
+                        // this response only (the slot is live, so it is
+                        // positive). Stored acknowledgement bodies drop it
+                        // before they are kept for replay.
+                        expires_in_ms: u64::try_from(slot.deadline_ms.saturating_sub(now_ms)).ok(),
                     };
                     "offered"
                 }

@@ -382,10 +382,13 @@ struct SharedPreparedOffer: Equatable {
     let control: ControlBootstrap
 
     /// The same `prepare` in the Local vocabulary, for the reused offer wait.
+    /// It carries this answer's `expires_in_ms` too: a projection that copied
+    /// selected fields and dropped it would silently remove the deadline.
     var controlAction: ControlAction {
         ControlAction(type: PlaybackControl.prepareActionType, actionId: action.actionId, sessionId: action.sessionId,
                       playlistUrl: action.playlistUrl, mediaOriginMs: action.mediaOriginMs,
-                      effectiveSelection: action.effectiveSelection, enhancement: action.enhancement)
+                      effectiveSelection: action.effectiveSelection, enhancement: action.enhancement,
+                      expiresInMs: action.expiresInMs)
     }
 
     /// The whole offer, or a protocol error. The successor must be another
@@ -419,6 +422,20 @@ enum SharedPreparedHandoff {
         case .ended, .retry, .refused:
             return nil
         }
+    }
+
+    /// A progress acknowledgement's answer, routed back to the coordinator
+    /// with the instant its request was sent (review F-10). B re-renders the
+    /// live staging's `prepare` on that answer with a fresh `expires_in_ms`;
+    /// dropping it would leave the first offer's deadline as the only one,
+    /// and the same-action shortening rule would never apply on Shared. The
+    /// coordinator itself refuses another `action_id`, a staging already
+    /// switching, and an answer without the field.
+    @MainActor
+    static func routeProgressAnswer(_ outcome: SharedControlOutcome, sentAt: ContinuousClock.Instant,
+                                    to coordinator: PreparedReplacementCoordinator) {
+        guard case .offered(let later, _) = outcome else { return }
+        coordinator.noteOfferDeadline(later.action, sentAt: sentAt)
     }
 
     /// Whether an acknowledgement exchange's answer settled it: B accepted

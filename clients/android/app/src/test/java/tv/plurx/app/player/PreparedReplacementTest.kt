@@ -1006,3 +1006,155 @@ class PreparedFailureDiagnosticTest {
         assertFalse(detail.contains("retained_current"))
     }
 }
+
+/**
+ * The preparation deadline on the wire (AC-5), at the ledger: the server's
+ * `expires_in_ms`, anchored on the send of the request it answered and held
+ * on a sleep-inclusive clock, bounds only the reversible phase.
+ * `docs/playback-control/PREPARATION-DEADLINE-ON-THE-WIRE.md`.
+ */
+class PreparationDeadlineTest {
+    private val other = "55555555-5555-4555-8555-555555555555"
+
+    private fun timed(expiresInMs: Long?, actionId: String = ACTION_ID) =
+        prepare(actionId = actionId).copy(expiresInMs = expiresInMs)
+
+    /**
+     * Two clocks, as on a device: the uptime clock `System.nanoTime` follows
+     * stops in deep sleep, and `elapsedRealtime` does not. The deadline must be
+     * read on the second.
+     */
+    private class DeviceClocks(var uptimeMs: Long = 50_000, var elapsedRealtimeMs: Long = 90_000) {
+        fun run(ms: Long) { uptimeMs += ms; elapsedRealtimeMs += ms }
+        fun deepSleep(ms: Long) { elapsedRealtimeMs += ms }
+    }
+
+    @Test
+    fun `expires_in_ms decodes and is absent on an older server`() {
+        val withField = json.decodeFromString(ControlAction.serializer(),
+            """{"type":"prepare","action_id":"$ACTION_ID","expires_in_ms":329500}""")
+        assertEquals(329_500L, withField.expiresInMs)
+        val without = json.decodeFromString(ControlAction.serializer(), """{"type":"prepare"}""")
+        assertNull(without.expiresInMs)
+    }
+
+    @Test
+    fun `the local deadline is the send instant plus the budget less the commit reserve`() {
+        assertEquals(3_000L, PREPARATION_COMMIT_RESERVE_MS)
+        assertEquals(1_000L + 60_000 - 3_000, preparationLocalDeadlineMs(1_000, 60_000))
+        assertNull(preparationLocalDeadlineMs(null, 60_000))
+        assertNull(preparationLocalDeadlineMs(1_000, null))
+        // A spent budget is a deadline already behind the send.
+        assertEquals(1_000L - 3_000, preparationLocalDeadlineMs(1_000, 0))
+        assertEquals(Long.MAX_VALUE, preparationLocalDeadlineMs(Long.MAX_VALUE - 10, Long.MAX_VALUE))
+    }
+
+    @Test
+    fun `no expires_in_ms means no deadline, exactly as before`() {
+        val ledger = PreparedReplacementLedger()
+        ledger.offer(timed(null), sentAtMs = 1_000)
+        assertNull(ledger.deadlineMs)
+        assertFalse(ledger.reversibleDeadlinePassed(Long.MAX_VALUE))
+        assertNull(ledger.reversibleRemainingMs(1_000))
+        // An unstamped offer carries none either, whatever the server sent.
+        val unstamped = PreparedReplacementLedger()
+        unstamped.offer(timed(60_000), sentAtMs = null)
+        assertNull(unstamped.deadlineMs)
+    }
+
+    @Test
+    fun `the deadline lapses in the reversible phase and the withdrawal is the ordinary failed`() {
+        val ledger = PreparedReplacementLedger()
+        val clocks = DeviceClocks()
+        val sent = clocks.elapsedRealtimeMs
+        assertTrue(ledger.offer(timed(10_000), sentAtMs = sent) is PreparationOffer.Start)
+        assertNotNull(ledger.metadataReady())
+        clocks.run(6_999)
+        assertFalse(ledger.reversibleDeadlinePassed(clocks.elapsedRealtimeMs))
+        assertEquals(1L, ledger.reversibleRemainingMs(clocks.elapsedRealtimeMs))
+        clocks.run(1)
+        assertTrue(ledger.reversibleDeadlinePassed(clocks.elapsedRealtimeMs))
+        val owed = assertNotNull(ledger.failed())
+        assertEquals(AcknowledgementState.FAILED, owed.state)
+        assertEquals(ACTION_ID, owed.actionId)
+        // Nothing new on the wire: the acknowledgement is the existing shape.
+        assertNull(owed.bufferedThroughMs)
+        assertNull(owed.firstFrameUnixMs)
+        // Settled, so a timer that fires again does nothing.
+        assertFalse(ledger.reversibleDeadlinePassed(clocks.elapsedRealtimeMs))
+    }
+
+    @Test
+    fun `a replay carrying zero withdraws at once`() {
+        val ledger = PreparedReplacementLedger()
+        ledger.offer(timed(0), sentAtMs = 5_000)
+        assertTrue(ledger.reversibleDeadlinePassed(5_000))
+    }
+
+    @Test
+    fun `the exposure and settlement phases ignore the deadline`() {
+        val ledger = PreparedReplacementLedger()
+        ledger.offer(timed(10_000), sentAtMs = 0)
+        assertTrue(ledger.switched())
+        assertFalse(ledger.reversibleDeadlinePassed(1_000_000))
+        assertNull(ledger.reversibleRemainingMs(1_000_000))
+        // A same-id offer during the switch is refused and cannot shorten.
+        assertEquals(PreparationOffer.Refuse, ledger.offer(timed(0), sentAtMs = 1_000_000))
+        assertFalse(ledger.tighten(timed(0), 1_000_000))
+        assertNotNull(ledger.committed(firstFrameUnixMs = 1_800_000_000_000))
+        // Committing (queued, in flight, or lost and retried) is settlement's.
+        assertFalse(ledger.reversibleDeadlinePassed(Long.MAX_VALUE))
+    }
+
+    @Test
+    fun `a duplicate offer with a smaller value shortens the running deadline, never lengthens it`() {
+        val ledger = PreparedReplacementLedger()
+        ledger.offer(timed(300_000), sentAtMs = 1_000)
+        assertEquals(298_000L, ledger.deadlineMs)
+        // The same id, re-rendered later with less left: the earlier wins.
+        assertEquals(PreparationOffer.Same, ledger.offer(timed(20_000), sentAtMs = 2_000))
+        assertEquals(19_000L, ledger.deadlineMs)
+        // More time, or no time field (a replayed stored body), changes nothing.
+        assertEquals(PreparationOffer.Same, ledger.offer(timed(300_000), sentAtMs = 3_000))
+        assertEquals(PreparationOffer.Same, ledger.offer(timed(null), sentAtMs = 4_000))
+        assertEquals(19_000L, ledger.deadlineMs)
+        // Another action's time is not this staging's.
+        assertFalse(ledger.tighten(timed(1, actionId = other), 5_000))
+        assertEquals(19_000L, ledger.deadlineMs)
+    }
+
+    @Test
+    fun `a late reply whose budget is already spent withdraws on arrival`() {
+        val ledger = PreparedReplacementLedger()
+        ledger.offer(timed(300_000), sentAtMs = 1_000)
+        // Sent at 10 000 with 4 s left: the local deadline is 11 000, already
+        // behind its delivery at 12 000.
+        ledger.offer(timed(4_000), sentAtMs = 10_000)
+        assertTrue(ledger.reversibleDeadlinePassed(12_000))
+    }
+
+    @Test
+    fun `elapsedRealtime advancing through deep sleep expires the budget the uptime clock still sees`() {
+        val ledger = PreparedReplacementLedger()
+        val clocks = DeviceClocks()
+        ledger.offer(timed(30_000), sentAtMs = clocks.elapsedRealtimeMs)
+        val uptimeDeadline = assertNotNull(preparationLocalDeadlineMs(clocks.uptimeMs, 30_000))
+        clocks.run(1_000)
+        clocks.deepSleep(60_000)
+        // The paused clock would still see budget; the server has reaped.
+        assertFalse(clocks.uptimeMs >= uptimeDeadline)
+        assertTrue(ledger.reversibleDeadlinePassed(clocks.elapsedRealtimeMs))
+    }
+
+    @Test
+    fun `a stale timer for a replaced staging does nothing`() {
+        val ledger = PreparedReplacementLedger()
+        ledger.offer(timed(5_000), sentAtMs = 0)
+        val superseded = ledger.offer(timed(300_000, actionId = other), sentAtMs = 1_000)
+        assertTrue(superseded is PreparationOffer.Start)
+        assertEquals(AcknowledgementState.ABORTED, superseded.supersedes?.state)
+        // The first staging's timer, firing late, names the old id.
+        assertFalse(ledger.reversibleDeadlinePassed(1_000_000, forActionId = ACTION_ID))
+        assertEquals(1_000L + 297_000, ledger.deadlineMs)
+    }
+}

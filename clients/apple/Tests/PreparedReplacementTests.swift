@@ -220,6 +220,12 @@ private final class RecordingHost: PreparedSuccessorHost {
     }
 
     func recordPreparedFallbackInterruption(ms: Int) { interruptions.append(ms) }
+
+    /// The local-only expiry trace; the wire sees only `failed`.
+    var expired: [String] = []
+    func notePreparedDeadlineExpired(_ action: PreparedReplacementAction, overdueMs: Int) {
+        expired.append(action.actionId)
+    }
 }
 
 // MARK: - The wire
@@ -1451,5 +1457,200 @@ final class PreparedSuccessorBootstrapTests: XCTestCase {
         XCTAssertNil(PreparedReplacementAction(action))
         action.control = nil
         XCTAssertNotNil(PreparedReplacementAction(action), "legacy payloads remain readable without inventing an owner")
+    }
+}
+
+
+// MARK: - The offer deadline (AC-5)
+
+/// A sleep-inclusive clock a test moves by hand, next to an uptime clock it
+/// can hold still — the pair a sleeping device presents.
+private final class DeadlineClocks {
+    let origin = ContinuousClock.now
+    var continuousMs: Int64 = 0
+    var uptimeMs = 0
+    var continuous: ContinuousClock.Instant { origin.advanced(by: .milliseconds(continuousMs)) }
+    func at(_ ms: Int64) -> ContinuousClock.Instant { origin.advanced(by: .milliseconds(ms)) }
+}
+
+private func preparedAction(expiresInMs: UInt64?) -> PreparedReplacementAction {
+    var action = prepareAction()
+    action.expiresInMs = expiresInMs
+    return PreparedReplacementAction(action)!
+}
+
+final class PreparedDeadlineWireTests: XCTestCase {
+    func testExpiresInMsDecodesFromTheWireAndAbsenceMeansNoDeadline() throws {
+        let body = #"{"type":"prepare","action_id":"\#(stagingId)","session_id":"\#(successorSessionId)","playlist_url":"/api/v1/hls/\#(successorSessionId)/index.m3u8","media_origin_ms":0,"effective_selection":{"quality_auto":true,"height":1080,"audio_offset_ms":0,"codec":"server_selected"},"expires_in_ms":312345}"#
+        let decoded = try PlaybackControl.decoder.decode(ControlAction.self, from: Data(body.utf8))
+        XCTAssertEqual(decoded.expiresInMs, 312_345)
+        XCTAssertEqual(PreparedReplacementAction(decoded)?.expiresInMs, 312_345)
+        XCTAssertNil(PreparedReplacementAction(prepareAction())?.expiresInMs, "an older server sends no field")
+        XCTAssertNil(PreparedReversibleDeadline.localDeadline(sentAt: .now, expiresInMs: nil))
+    }
+
+    func testTheLocalDeadlineStartsAtTheSendInstantLessTheCommitReserve() {
+        let sent = ContinuousClock.now
+        XCTAssertEqual(PreparedReversibleDeadline.localDeadline(sentAt: sent, expiresInMs: 10_000),
+                       sent.advanced(by: .milliseconds(10_000 - Int64(PreparedReversibleDeadline.commitReserveMs))))
+        XCTAssertEqual(PreparedReversibleDeadline.localDeadline(sentAt: sent, expiresInMs: 0),
+                       sent.advanced(by: .milliseconds(-Int64(PreparedReversibleDeadline.commitReserveMs))),
+                       "a replay of a reaped staging is already exhausted")
+        XCTAssertNotNil(PreparedReversibleDeadline.localDeadline(sentAt: sent, expiresInMs: .max), "no overflow")
+    }
+}
+
+@MainActor
+final class PreparedDeadlineCoordinatorTests: XCTestCase {
+    private func coordinator(_ host: RecordingHost, _ clocks: DeadlineClocks) -> PreparedReplacementCoordinator {
+        PreparedReplacementCoordinator(host: host, now: { clocks.uptimeMs }, deadlineNow: { clocks.continuous })
+    }
+
+    func testAnOfferWithoutTheFieldBehavesExactlyAsBefore() {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let coordinator = coordinator(host, clocks)
+        coordinator.offer(preparedAction(expiresInMs: nil), filmPositionMs: 1_000, sentAt: clocks.continuous)
+        clocks.continuousMs = 10_000_000
+        XCTAssertNil(coordinator.reversibleDeadline)
+        XCTAssertFalse(coordinator.expireIfDeadlineElapsed())
+        XCTAssertTrue(coordinator.hasActivePreparation)
+    }
+
+    func testReversiblePhaseExpirySendsFailedAndKeepsTheIncumbent() {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let coordinator = coordinator(host, clocks)
+        let action = preparedAction(expiresInMs: 10_000)
+        XCTAssertEqual(coordinator.offer(action, filmPositionMs: 1_000, sentAt: clocks.continuous), .build(action))
+        coordinator.successorIsMetadataReady()
+        clocks.continuousMs = 6_999
+        XCTAssertFalse(coordinator.expireIfDeadlineElapsed(), "the commit reserve is still unspent")
+        XCTAssertEqual(coordinator.reversibleDeadlineRemainingMs(), 1)
+        clocks.continuousMs = 7_000
+        XCTAssertTrue(coordinator.expireIfDeadlineElapsed())
+        XCTAssertEqual(coordinator.pendingAcknowledgement, ActionAcknowledgement(actionId: action.actionId, state: .failed),
+                       "the ordinary `failed`, unchanged on the wire")
+        XCTAssertEqual(host.expired, [action.actionId])
+        XCTAssertEqual(host.abandonments, [.failed])
+        XCTAssertEqual(host.alive, 0, "the successor is freed")
+        XCTAssertTrue(host.commits.isEmpty, "nothing was switched: the incumbent stays")
+        XCTAssertFalse(coordinator.hasActivePreparation)
+        XCTAssertFalse(coordinator.expireIfDeadlineElapsed(), "a stale recheck after settlement does nothing")
+        XCTAssertEqual(host.abandonments, [.failed])
+    }
+
+    func testAnExhaustedOfferBuildsNothing() {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let coordinator = coordinator(host, clocks)
+        coordinator.offer(preparedAction(expiresInMs: 0), filmPositionMs: 1_000, sentAt: clocks.continuous)
+        XCTAssertTrue(host.started.isEmpty)
+        XCTAssertEqual(coordinator.pendingAcknowledgement?.state, .failed)
+        XCTAssertEqual(host.expired.count, 1)
+    }
+
+    func testAResponseThatArrivesLateIsChargedFromItsSendInstant() {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let coordinator = coordinator(host, clocks)
+        // Sent at 0, answered at 8 s: 10 s - 3 s reserve is already spent.
+        clocks.continuousMs = 8_000
+        coordinator.offer(preparedAction(expiresInMs: 10_000), filmPositionMs: 1_000, sentAt: clocks.at(0))
+        XCTAssertTrue(host.started.isEmpty)
+        XCTAssertEqual(coordinator.pendingAcknowledgement?.state, .failed)
+    }
+
+    func testASmallerSameActionValueShortensAndNeverLengthens() {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let coordinator = coordinator(host, clocks)
+        coordinator.offer(preparedAction(expiresInMs: 60_000), filmPositionMs: 1_000, sentAt: clocks.at(0))
+        XCTAssertEqual(coordinator.reversibleDeadline, clocks.at(57_000))
+        clocks.continuousMs = 1_000
+        XCTAssertEqual(coordinator.offer(preparedAction(expiresInMs: 20_000), filmPositionMs: 1_000, sentAt: clocks.at(1_000)),
+                       .alreadyOpen)
+        XCTAssertEqual(coordinator.reversibleDeadline, clocks.at(18_000), "the replay shortened the running deadline")
+        coordinator.offer(preparedAction(expiresInMs: 300_000), filmPositionMs: 1_000, sentAt: clocks.at(2_000))
+        XCTAssertEqual(coordinator.reversibleDeadline, clocks.at(18_000), "a larger value never lengthens it")
+        coordinator.offer(preparedAction(expiresInMs: nil), filmPositionMs: 1_000, sentAt: clocks.at(3_000))
+        XCTAssertEqual(coordinator.reversibleDeadline, clocks.at(18_000), "a replay without the field keeps it")
+        coordinator.offer(preparedAction(expiresInMs: 20_000), filmPositionMs: 1_000)
+        XCTAssertEqual(coordinator.reversibleDeadline, clocks.at(18_000), "no send instant, no change")
+        XCTAssertEqual(host.started.count, 1)
+        clocks.continuousMs = 18_000
+        XCTAssertTrue(coordinator.expireIfDeadlineElapsed())
+    }
+
+    func testADeadlineForAnotherActionIsNotThisOnesToMove() {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let coordinator = coordinator(host, clocks)
+        coordinator.offer(preparedAction(expiresInMs: 60_000), filmPositionMs: 1_000, sentAt: clocks.at(0))
+        var other = prepareAction(actionId: "7a2e3b55-3c8f-4b2d-8a4f-3d6b8c9e0f12")
+        other.expiresInMs = 4_000
+        coordinator.noteOfferDeadline(PreparedReplacementAction(other)!, sentAt: clocks.at(0))
+        XCTAssertEqual(coordinator.reversibleDeadline, clocks.at(57_000))
+    }
+
+    func testTheDeadlineClockKeepsCountingWhileUptimeIsFrozen() {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let coordinator = coordinator(host, clocks)
+        coordinator.offer(preparedAction(expiresInMs: 330_000), filmPositionMs: 1_000, sentAt: clocks.continuous)
+        // The device sleeps for ten minutes: uptime stands still, the
+        // continuous clock and the server's deadline do not.
+        clocks.continuousMs = 600_000
+        XCTAssertFalse(coordinator.readinessBoundElapsed(), "the uptime bounds cannot see the sleep")
+        XCTAssertTrue(coordinator.expireIfDeadlineElapsed(), "the offer deadline can, on resume")
+        XCTAssertEqual(coordinator.pendingAcknowledgement?.state, .failed)
+    }
+
+    func testExposureAndCommitIgnoreTheDeadline() async {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let gate = CommitGate()
+        host.commitGate = gate
+        let coordinator = coordinator(host, clocks)
+        let action = preparedAction(expiresInMs: 10_000)
+        coordinator.offer(action, filmPositionMs: 1_000, sentAt: clocks.continuous)
+        coordinator.successorIsMetadataReady()
+        coordinator.successorIsBuffered(throughMs: 40_000)
+        let commit = Task { await coordinator.commit() }
+        while host.commits.isEmpty { await Task.yield() }
+        XCTAssertEqual(coordinator.phase, .switching)
+        clocks.continuousMs = 60_000
+        // A stale check queued before the switch began: the phase has moved on.
+        XCTAssertFalse(coordinator.reversibleDeadlineElapsed())
+        XCTAssertFalse(coordinator.expireIfDeadlineElapsed())
+        coordinator.noteOfferDeadline(preparedAction(expiresInMs: 0), sentAt: clocks.continuous)
+        gate.open()
+        await commit.value
+        XCTAssertEqual(coordinator.pendingAcknowledgement?.state, .committed, "settlement decides, not the deadline")
+        XCTAssertTrue(host.abandonments.isEmpty)
+        XCTAssertTrue(host.expired.isEmpty)
+    }
+
+    func testTheLastReversiblePointBeforeExposureSettlesFailed() async {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        host.outcome = .expiredBeforeExposure
+        let coordinator = coordinator(host, clocks)
+        let action = preparedAction(expiresInMs: 10_000)
+        coordinator.offer(action, filmPositionMs: 1_000, sentAt: clocks.continuous)
+        coordinator.successorIsMetadataReady()
+        coordinator.successorIsBuffered(throughMs: 40_000)
+        clocks.continuousMs = 6_000
+        XCTAssertFalse(coordinator.reversibleDeadlineElapsed(for: action))
+        await coordinator.commit()
+        XCTAssertEqual(coordinator.pendingAcknowledgement, ActionAcknowledgement(actionId: action.actionId, state: .failed))
+        XCTAssertEqual(host.abandonments, [.failed])
+        XCTAssertEqual(host.expired, [action.actionId])
+        XCTAssertEqual(host.fallbacks.count, 1, "nothing was switched, so the ordinary fallback runs")
+    }
+
+    func testCommitRechecksTheDeadlineBeforeSwitching() async {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let coordinator = coordinator(host, clocks)
+        let action = preparedAction(expiresInMs: 10_000)
+        coordinator.offer(action, filmPositionMs: 1_000, sentAt: clocks.continuous)
+        coordinator.successorIsMetadataReady()
+        coordinator.successorIsBuffered(throughMs: 40_000)
+        clocks.continuousMs = 7_000
+        XCTAssertTrue(coordinator.reversibleDeadlineElapsed(for: action))
+        await coordinator.commit()
+        XCTAssertTrue(host.commits.isEmpty, "no switch is started past the deadline")
+        XCTAssertEqual(coordinator.pendingAcknowledgement?.state, .failed)
     }
 }

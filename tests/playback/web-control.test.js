@@ -10,6 +10,7 @@ require("./native-hls-startup.test.js");
 require("./native-source-ownership.test.js");
 require("./paused-hls-resume.test.js");
 require("./prepared-frame-rendezvous.test.js");
+require("./prepared-deadline.test.js");
 require("./resume-quality-boundary.test.js");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -2829,6 +2830,7 @@ async function main() {
         shippedSource("flushPreparedSettlement"), shippedSource("cancelPreparedFirstFrame"),
         shippedSource("stopPlaybackControl"),
         shippedSource("startPlaybackControl"),
+        shippedSource("notePreparedDeadlineReply"),
         shippedSource("persistentWaitEvidence"),
         shippedSource("endWait"),
         shippedSource("stallRecoverySnapshot"),
@@ -3856,6 +3858,7 @@ async function main() {
         shippedSource("clearPlaybackControlWaiters"),
         shippedSource("stopPlaybackControl"),
         shippedSource("startPlaybackControl"),
+        shippedSource("notePreparedDeadlineReply"),
         // The control send attaches the Auto link receipt; the ended-stream
         // verdicts this harness drives carry none.
         "function candidateLinkReceipt(){return null;}",
@@ -7802,7 +7805,7 @@ test("late control terminal and typed 410 preserve authority retirement before n
       "class Reporter{constructor(config){this.config=config;this.bootstrap=config.bootstrap;}start(){}notify(){return null;}} const PlurxPlaybackControl={Reporter,capture:(snapshot,intentGeneration,owner)=>({intentGeneration,owner})};",
       "function stopPlaybackControl(){}function continueStoppingPlaybackControl(){return false;}function playbackOwnsAttachedMedia(p){return p===PLAYER;}function playbackControlSnapshot(){return {};}function sendPlaybackControl(){}function settlePlaybackControlWaiters(){}function settlePlaybackControlAcknowledgement(){}",
       "function notifyPlaybackControl(){return null;}function clearStall(){}function pbTick(){}function pbSyncPlayIcon(){}function endWait(){}function clientLog(){}function playbackContext(){return {};}function playbackSurfaceGeneration(){return null;}",
-      "function positionForPlaybackIntent(){return 42;}function stallRecoverySnapshot(p,v,facts){return facts;}function seekTo(...args){reopens.push(args);}function raisePlaybackSurface(){}function showStallRecoveryFailure(){throw Error('unexpected exhausted recovery');}function startTranscodeFallback(){rescues.push(true);}function finishStallRecovery(){return false;}function playbackIsReal(){return false;}function streamRejectionFacts(){return {};}",
+      "function positionForPlaybackIntent(){return 42;}function stallRecoverySnapshot(p,v,facts){return facts;}function seekTo(...args){reopens.push(args);}function raisePlaybackSurface(){}function showStallRecoveryFailure(){throw Error('unexpected exhausted recovery');}function notePreparedDeadlineReply(){}function startTranscodeFallback(){rescues.push(true);}function finishStallRecovery(){return false;}function playbackIsReal(){return false;}function streamRejectionFacts(){return {};}",
       shippedSource('noteStreamFailure'),shippedSource('currentStreamFailureOverlay'),shippedSource('startPlaybackControl'),
       shippedSource('recoverServingFencedAttachment'),shippedSource('wirePlayerMedia'),shippedSource('effectiveHdrProcessing'),shippedSource('processingSkipFromWire'),shippedSource('clearEffectiveProcessing'),
       "const v={error:{code:3},currentSrc:'/retired',getAttribute:()=>'/retired',addEventListener:(name,fn)=>callbacks[name]=fn};",

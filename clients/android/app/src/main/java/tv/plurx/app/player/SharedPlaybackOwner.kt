@@ -130,6 +130,12 @@ internal class SharedPlaybackOwner(
     private val renderer: SharedRenderer,
     private val preparedHandoff: Boolean = false,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    /**
+     * The sleep-inclusive clock (`SystemClock.elapsedRealtime`) a `prepare`'s
+     * `expires_in_ms` is anchored on. Null stamps nothing, so no offer carries
+     * a local deadline and the handoff behaves as it did before the field.
+     */
+    private val deadlineClock: (() -> Long)? = null,
 ) {
     /** Captured at the first Start, under the login that opened the player. */
     private val client by lazy(LazyThreadSafetyMode.NONE, clientFactory)
@@ -418,10 +424,13 @@ internal class SharedPlaybackOwner(
 
     /** The offer arrived: bind B's successor and prime a second pipeline on it. */
     private suspend fun beginSuccessor(h: Handoff) {
-        val action = (h.step as PreparedOfferWait.Step.Offered).action
+        val offered = h.step as PreparedOfferWait.Step.Offered
         val current = session as? SharedStartedPlayback
-        val offer = h.ledger.offer(action)
+        val offer = h.ledger.offer(offered.action, offered.requestSentAtMs)
         if (offer !is PreparationOffer.Start || current == null) { fallBack(h); return }
+        // An offer whose budget is already spent builds nothing: `failed`, and
+        // the change takes its one reopen, as any other unprimable offer does.
+        if (deadlinePassed(h)) { acknowledge(h.ledger.failed()); fallBack(h); return }
         val view = renderer.snapshot()
         try {
             val plan = successorPlan(h, view.positionMs)
@@ -443,7 +452,8 @@ internal class SharedPlaybackOwner(
     /** One look at the successor: readiness, the park, the rendezvous. */
     private suspend fun primeStep(h: Handoff) {
         val ready = renderer.successorSnapshot()
-        if (ready == null || ready.failed || h.withdrawn || sessionEnded || clock() - h.preparedAtMs > PREPARED_READINESS_BOUND_MS) {
+        if (ready == null || ready.failed || h.withdrawn || sessionEnded || clock() - h.preparedAtMs > PREPARED_READINESS_BOUND_MS ||
+            deadlinePassed(h)) {
             abandon(h, failed = true); fallBack(h); return
         }
         if (!ready.ready) return
@@ -464,7 +474,10 @@ internal class SharedPlaybackOwner(
         }
         val view = renderer.snapshot()
         when (val step = hold.fire(clock(), view.positionMs, ready.positionMs, hold.isReady, if (view.playing) view.playbackRate else 0.0)) {
-            is RendezvousHold.Step.Commit -> switchAndSettle(h)
+            // The last reversible point: the acknowledgements above may have
+            // suspended, and once the switch is recorded the deadline no longer
+            // applies.
+            is RendezvousHold.Step.Commit -> if (deadlinePassed(h)) { abandon(h, failed = true); fallBack(h) } else switchAndSettle(h)
             is RendezvousHold.Step.Wait -> Unit
             is RendezvousHold.Step.Repark -> renderer.parkSuccessor(step.park.rendezvousFilmMs)
             is RendezvousHold.Step.Abandon -> { abandon(h, failed = true); fallBack(h) }
@@ -522,6 +535,16 @@ internal class SharedPlaybackOwner(
             is SharedControlOutcome.Refused -> { renderer.restorePredecessor(); fallBack(h) }
             else -> settleUnknown(h, successor)
         }
+    }
+
+    /**
+     * The server's staging deadline, less the commit reserve, has passed while
+     * this handoff is still reversible. Always false once switched: exposure
+     * and settlement are never withdrawn on the deadline.
+     */
+    private fun deadlinePassed(h: Handoff): Boolean {
+        val now = deadlineClock ?: return false
+        return h.ledger.reversibleDeadlinePassed(now())
     }
 
     /** Drop an unswitched preparation and owe B its terminal acknowledgement. */
@@ -604,16 +627,25 @@ internal class SharedPlaybackOwner(
                                  selection: JsonObject? = null): SharedControlOutcome? {
         val control = channel ?: return null
         if (sessionEnded) return SharedControlOutcome.Ended(null)
+        // Stamped before the channel sends. A resend inside the channel only
+        // makes this earlier than the true send, which shortens, never lengthens.
+        val sentAtMs = deadlineClock?.invoke()
         val outcome = control.exchange(state, selection ?: desiredSelection(), acknowledgement)
         if (outcome is SharedControlOutcome.Ended) sessionEnded = true
         val h = handoff
         if (h != null && outcome is SharedControlOutcome.Accepted) {
             if (h.successor == null && h.step is PreparedOfferWait.Step.KeepWaiting) {
-                val step = h.wait.observe(ControlAnswer(outcome.sequence, outcome.action, outcome.preparation), clock())
+                val step = h.wait.observe(ControlAnswer(outcome.sequence, outcome.action, outcome.preparation, sentAtMs), clock())
                 if (step is PreparedOfferWait.Step.Offered) h.offer = outcome.actionWire
                 h.step = step
-            } else if (h.successor != null && outcome.preparation == PREPARATION_NONE && !h.ledger.isSwitched) {
-                h.withdrawn = true
+            } else if (h.successor != null && !h.ledger.isSwitched) {
+                if (outcome.preparation == PREPARATION_NONE) h.withdrawn = true
+                // Review F-7: only the first offer reaches the ledger through
+                // `beginSuccessor`. Every later accepted exchange for the same
+                // handoff (readiness acknowledgements, cadence renewals during
+                // priming) lands here, and may carry the same `action_id` with
+                // less time left; the ledger keeps the earlier deadline.
+                outcome.action?.let { h.ledger.tighten(it, sentAtMs) }
             }
         }
         return outcome

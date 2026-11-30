@@ -73,6 +73,11 @@ const PREPARED_SETTLED_MEMORY=8;
 // server's durable deadline owns cleanup after this; the browser must not keep
 // a player closure and retry timers alive forever after the viewer leaves.
 const PREPARED_FINALIZATION_MS=3000;
+// Time held back from the server's preparation deadline for the switch itself:
+// alignment, frame proof and the `committed` exchange must land before the
+// server reaps the offer. A tunable heuristic, not a measured bound; the
+// server's refusal of a late commit and its 410 remain the backstop.
+const PREPARED_COMMIT_RESERVE_MS=3000;
 // Whether this browser will offer preparation for the current explicit ask.
 // A failed action settles once; it never becomes a hidden session-wide gate.
 function preparedHandoffOffered(p){
@@ -302,7 +307,11 @@ function preparedState(p){
 // second pipeline. A different `action_id` while one is live aborts the old
 // one first: the server allows one preparation per session, and a client that
 // silently dropped the first would hold its slot until the 330 s deadline.
-function handlePreparedReplacementAction(p,action){
+//
+// `exchange` is the reply's control exchange ({clock,sent,reporter}); without
+// one, or for an offer with no `expires_in_ms`, there is no deadline and the
+// staging behaves exactly as it did before the field existed.
+function handlePreparedReplacementAction(p,action,exchange){
   if(!p||!action) return null;
   if(!window.PlurxPlaybackControl||!PlurxPlaybackControl.validPreparation(action)) return null;
   // A staging this client has already settled is replayed until the server
@@ -313,11 +322,202 @@ function handlePreparedReplacementAction(p,action){
   // the viewer is now watching.
   if(preparedSettlementDone(p,action.action_id)) return null;
   const existing=preparedState(p);
-  if(existing&&existing.actionId===action.action_id) return existing;
+  // An offer answering a request sent before the latest clock discontinuity
+  // says nothing about how long it has left now: it neither starts nor
+  // continues staging. The next exchange, sent in this epoch, re-renders it.
+  if(exchange&&!preparedExchangeCurrent(exchange)){
+    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"stale_offer",
+      message:`offer ${String(action.action_id).slice(0,36)} answers a request sent before a clock discontinuity; `+
+        `waiting for a fresh one`},playbackContext()));
+    exchange.reporter?.notify();
+    return existing;
+  }
+  // Shorten before the same-ID return, or a duplicate offer with less time
+  // left could never tighten a running staging.
+  if(existing&&existing.actionId===action.action_id){
+    if(exchange) notePreparedDeadline(p,existing,action,exchange);
+    return existing;
+  }
   if(existing) abandonPreparedReplacement(p,"aborted","superseded by a newer preparation");
+  const deadline=exchange?preparedOfferDeadline(action,exchange):null;
+  if(deadline!=null&&exchange.clock.sample()>=deadline){
+    // Already past the local deadline on arrival: never fetch a byte of it.
+    markPreparedSettlement(p,action.action_id);
+    queuePlaybackControlAcknowledgement(p,action.action_id,"failed");
+    clientLog(Object.assign({level:"warn",event:"prepared_replacement",detail:"failed",
+      message:`preparation of ${String(action.session_id).slice(0,36)} failed: expired before staging `+
+        `(expires_in_ms=${action.expires_in_ms})`},playbackContext()));
+    raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
+    fallBackDirectedChange(p,p.directedChange,"failed");
+    return null;
+  }
   const shared=preparedSharedSuccessor(p,action);
   if(shared===false) return null;
-  return beginPreparedReplacement(p,action,shared);
+  const state=beginPreparedReplacement(p,action,shared);
+  if(state&&exchange) notePreparedDeadline(p,state,action,exchange);
+  return state;
+}
+// ---- the preparation deadline (docs/playback-control/PREPARATION-DEADLINE-ON-THE-WIRE.md)
+//
+// It governs only the reversible phase: while `p.prepared` is this staging,
+// the incumbent is still the picture. From `exposePreparedReplacement` on,
+// cleanup belongs to the reveal/rollback owner and then to commit settlement,
+// and every callback below re-checks that before it acts.
+function preparedExchangeCurrent(exchange){
+  if(!exchange.clock||!exchange.sent) return true;
+  // Sampling first catches a sleep that happened while the reply was in flight.
+  exchange.clock.sample();
+  return exchange.sent.epoch===exchange.clock.epoch;
+}
+// The local deadline, on the exchange clock's elapsed timeline: the request's
+// send, plus what the server said was left, less the commit reserve. Null when
+// the offer carries no deadline.
+function preparedOfferDeadline(action,exchange){
+  const ttl=action&&action.expires_in_ms;
+  if(ttl==null||!exchange||!exchange.clock||!exchange.sent) return null;
+  return exchange.sent.elapsed+Number(ttl)-PREPARED_COMMIT_RESERVE_MS;
+}
+// Record a current-epoch offer's deadline for its staging. Later responses
+// for the same action only ever shorten it; one without the field keeps the
+// earlier deadline. A revalidating staging needs a fresh, non-zero one: an
+// explicit zero withdraws it, and a reply without the field (an older relay,
+// or a replayed answer that never stores it) leaves it held and asks again.
+// Holding is safe: the high-water deadline keeps running, and exposure
+// withdraws a staging that is still revalidating.
+function notePreparedDeadline(p,state,action,exchange){
+  if(preparedState(p)!==state||state.actionId!==action.action_id) return;
+  const deadline=preparedOfferDeadline(action,exchange);
+  let d=state.deadline;
+  const revalidated=!!(d&&d.revalidating);
+  if(revalidated){
+    if(action.expires_in_ms!=null&&!(Number(action.expires_in_ms)>0)){
+      expirePreparedReplacement(p,state,"revalidation reply reports the preparation expired");
+      return;
+    }
+    if(deadline==null){
+      if(p.controlReporter&&p.controlReporter.clock===d.clock) p.controlReporter.notify();
+      return;
+    }
+    d.revalidating=false;
+    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"revalidated",
+      message:`prepared ${state.sessionId} revalidated: expires_in_ms=${action.expires_in_ms}`},playbackContext()));
+  }
+  if(deadline==null) return;
+  if(!d){
+    d=state.deadline={clock:exchange.clock,atElapsed:deadline,revalidating:false,timer:null,frame:null,serial:0};
+  }else{
+    // A newer attachment's clock: carry the remaining budget across.
+    if(d.clock!==exchange.clock){
+      d.atElapsed=exchange.clock.sample()+(d.atElapsed-d.clock.sample());
+      d.clock=exchange.clock;
+    }
+    d.atElapsed=Math.min(d.atElapsed,deadline);
+  }
+  armPreparedDeadline(p,state);
+  // A staging held at its commit point while it revalidated resumes here.
+  if(revalidated&&preparedState(p)===state&&!d.revalidating&&state.state!=="committing")
+    notePreparedBuffer(p,state);
+}
+function preparedDeadlineLive(p,state,actionId){
+  return PLAYER===p&&preparedState(p)===state&&state.actionId===actionId
+    &&!!state.deadline&&!PREPARED_TERMINAL_STATES.includes(state.state);
+}
+// True when the deadline has lapsed, in which case the staging is withdrawn.
+function preparedDeadlineLapsed(p,state){
+  const d=state&&state.deadline;
+  if(!d||!preparedDeadlineLive(p,state,state.actionId)) return false;
+  const elapsed=d.clock.sample();
+  // The sample can itself report a discontinuity whose handler settles this.
+  if(!preparedDeadlineLive(p,state,state.actionId)) return true;
+  if(elapsed<d.atElapsed) return false;
+  expirePreparedReplacement(p,state,`deadline passed ${Math.round(elapsed-d.atElapsed)} ms ago`);
+  return true;
+}
+// Withdraw a reversible staging: stop fetching, free the successor, send the
+// ordinary `failed`. `expired` is this client's own word, in its log only;
+// the acknowledgement carries no reason.
+function expirePreparedReplacement(p,state,detail){
+  failPreparedReplacement(p,state,`expired: ${detail}`);
+}
+// One timer for the remaining budget, re-armed from elapsed time after every
+// firing, and a per-frame clock check while the page is painting. A queued
+// callback from an older arming, another action, or a staging that is no
+// longer reversible does nothing.
+function armPreparedDeadline(p,state){
+  const d=state.deadline;
+  clearPreparedDeadline(state);
+  // The lapse check samples the clock, and a discontinuity it reports re-arms
+  // from inside; only the innermost arming survives.
+  const serial=d.serial;
+  if(preparedDeadlineLapsed(p,state)||d.serial!==serial||!preparedDeadlineLive(p,state,state.actionId)) return;
+  const actionId=state.actionId;
+  const ms=Math.min(0x7fffffff,Math.max(0,d.atElapsed-d.clock.elapsed));
+  const armed=d.clock.arm(ms);
+  d.timer=setTimeout(()=>{
+    if(d.serial!==serial||!preparedDeadlineLive(p,state,actionId)) return;
+    d.timer=null;
+    // Late is a discontinuity, never a fresh relative timer.
+    d.clock.fired(armed);
+    if(d.serial===serial&&!preparedDeadlineLapsed(p,state)&&preparedDeadlineLive(p,state,actionId))
+      armPreparedDeadline(p,state);
+  },ms);
+  if(typeof requestAnimationFrame==="function"){
+    const frame=()=>{
+      if(d.serial!==serial||!preparedDeadlineLive(p,state,actionId)) return;
+      if(preparedDeadlineLapsed(p,state)||d.serial!==serial) return;
+      d.frame=requestAnimationFrame(frame);
+    };
+    d.frame=requestAnimationFrame(frame);
+  }
+}
+function clearPreparedDeadline(state){
+  const d=state&&state.deadline;
+  if(!d) return;
+  d.serial++;
+  if(d.timer!=null){ clearTimeout(d.timer); d.timer=null; }
+  if(d.frame!=null&&typeof cancelAnimationFrame==="function"){
+    try{ cancelAnimationFrame(d.frame); }catch(e){}
+  }
+  d.frame=null;
+}
+// Whether the staging may take its next reversible step. A lapsed deadline
+// withdraws it; one awaiting revalidation holds it where it is.
+function preparedDeadlineAllows(p,state){
+  if(!state||!state.deadline) return true;
+  if(preparedDeadlineLapsed(p,state)) return false;
+  return preparedState(p)===state&&!state.deadline.revalidating;
+}
+// A clock discontinuity on the attachment's control clock. Elapsed time across
+// it is unknown, so a staging with a deadline may continue only after a
+// current-epoch reply re-renders its offer; ask for that reply now.
+function notePreparedClockDiscontinuity(p,clock,reason){
+  const state=preparedState(p), d=state&&state.deadline;
+  if(!d||d.clock!==clock||!preparedDeadlineLive(p,state,state.actionId)) return;
+  d.revalidating=true;
+  clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"revalidate",
+    message:`prepared ${state.sessionId} revalidating after a clock discontinuity (${reason})`},playbackContext()));
+  // Re-armed from elapsed time, which may just have jumped.
+  armPreparedDeadline(p,state);
+  if(!preparedDeadlineLive(p,state,state.actionId)) return;
+  if(p.controlReporter&&p.controlReporter.clock===clock) p.controlReporter.notify();
+}
+// Page lifecycle events that may hide elapsed time. Bound once per page.
+function notePlaybackClockDiscontinuity(reason){
+  const clock=PLAYER&&PLAYER.controlReporter&&PLAYER.controlReporter.clock;
+  if(clock) clock.discontinuity(reason);
+}
+// Every current-intent reply. A current-epoch reply that does not carry a
+// revalidating staging's offer is not evidence either way: the server leaves
+// the action out of replies for reasons other than withdrawal (withdrawal by
+// absence is deliberately not inferred; see the design's F-4). The staging
+// stays held and the next exchange is requested; its own deadline still
+// bounds it, and exposure withdraws it if it never revalidates.
+function notePreparedDeadlineReply(p,exchange,offer){
+  const state=preparedState(p), d=state&&state.deadline;
+  if(!d||!d.revalidating||!exchange||exchange.clock!==d.clock) return;
+  if(!preparedExchangeCurrent(exchange)) return;
+  if(offer&&offer.action_id===state.actionId) return;
+  if(p.controlReporter&&p.controlReporter.clock===d.clock) p.controlReporter.notify();
 }
 // A Shared session's successor is B's own second B session. Its offer binds
 // whole through B's Shared Start grammar, under the accepted login, before a
@@ -907,6 +1107,9 @@ function commitPreparedReplacement(p,state){
   if(!v||!spare||PLAYER!==p||preparedState(p)!==state) return false;
   if(state.state==="committing"||state.state==="committed") return false;
   if(!playbackOwnsAttachedMedia(p)) return false;
+  // The switch begins here: not past the deadline, and not while revalidating
+  // after a clock discontinuity (revalidation resumes it).
+  if(state.deadline&&!preparedDeadlineAllows(p,state)) return false;
   detachPreparedOverlapListeners(state);
   state.state="committing";
   const filmMs=playbackFilmPositionMs(v,p);
@@ -1402,6 +1605,17 @@ function exposePreparedReplacementAfterDecodedFrames(p,state,v,spare){
 // the predecessor stays alive and hidden until a real successor frame proves
 // rollback is no longer needed.
 function exposePreparedReplacement(p,state,v,spare,filmMs){
+  // The last reversible point. Past the deadline, or with a discontinuity not
+  // yet revalidated, the staging is withdrawn rather than shown. After this
+  // the deadline no longer applies: its timers are cleared, and any already
+  // queued find the staging no longer reversible.
+  if(state.deadline){
+    if(!preparedDeadlineAllows(p,state)){
+      if(preparedState(p)===state) expirePreparedReplacement(p,state,"clock discontinuity not revalidated before exposure");
+      return false;
+    }
+    clearPreparedDeadline(state);
+  }
   const predecessor=p.hls, retired=v;
   // The timer is only for a still-authoritative incumbent. Keep the paused
   // state for rollback, which explicitly restarts this pipeline if exposure

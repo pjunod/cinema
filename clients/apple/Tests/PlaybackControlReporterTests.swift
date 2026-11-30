@@ -2332,3 +2332,44 @@ final class AutoTransferPressureEvidenceTests: XCTestCase {
         XCTAssertEqual(evidence.mildSamples(nowMs: 1_000), 0)
     }
 }
+
+// MARK: - Send instant (AC-5)
+
+/// A sleep-inclusive clock that moves a second every time it is read, and
+/// remembers what it answered.
+private final class SendInstants: @unchecked Sendable {
+    private let lock = NSLock()
+    private let origin = ContinuousClock.now
+    private var _read: [ContinuousClock.Instant] = []
+    var read: [ContinuousClock.Instant] { lock.withLock { _read } }
+    var now: @Sendable () -> ContinuousClock.Instant {
+        { [self] in lock.withLock {
+            let value = origin.advanced(by: .seconds(_read.count))
+            _read.append(value)
+            return value
+        } }
+    }
+}
+
+final class PlaybackControlReporterSendInstantTests: XCTestCase {
+    /// The offer deadline is measured from the instant the answered request
+    /// went out, on the clock the reporter was given — never from arrival.
+    func testEveryExchangeCarriesTheInstantItsRequestWasSent() async throws {
+        let harness = Harness()
+        let instants = SendInstants()
+        let reporter = try XCTUnwrap(PlaybackControlReporter(
+            bootstrap: bootstrap(), clientInstanceId: clientId,
+            owner: PlaybackControlCaptureOwner(lifecycleId: clientId, attachmentGeneration: 1),
+            capture: harness.takeCapture, send: harness.send, sleep: harness.sleep, now: harness.now,
+            deadlineNow: instants.now, onExchange: harness.onExchange))
+        harness.enqueue([.failure(ControlTransportError(status: nil, code: nil))])
+        await reporter.start()
+        assertAsyncResult(await harness.awaitExchanges(2))
+        await reporter.stop()
+        let exchanges = harness.exchanges
+        XCTAssertNotNil(exchanges[0].failure)
+        XCTAssertNotNil(exchanges[1].response, "the retry was answered")
+        XCTAssertEqual(exchanges.prefix(2).map(\.sentAt), Array(instants.read.prefix(2)),
+                       "a retried request is charged from its own send, not the lost one's")
+    }
+}

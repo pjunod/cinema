@@ -883,6 +883,16 @@ function wirePlayer(){
     try{ hidden=document.hidden; }catch(e){}
     playbackSurfaceStep({hidden});
   });
+  // Coming back may hide elapsed time from the preparation deadline's clock.
+  // Bound before the control notification below, so the exchange it starts is
+  // sent in the new epoch.
+  document.addEventListener("visibilitychange",()=>{
+    let hidden=false;
+    try{ hidden=document.hidden; }catch(e){}
+    if(!hidden) notePlaybackClockDiscontinuity("visible");
+  });
+  window.addEventListener("pageshow",event=>{ if(event&&event.persisted) notePlaybackClockDiscontinuity("pageshow"); });
+  document.addEventListener("resume",()=>notePlaybackClockDiscontinuity("resume"));
   document.addEventListener("visibilitychange",notifyPlaybackControl);
   pbWireSeek();
   if(document.pictureInPictureEnabled){ const pip=document.getElementById("pbpip"); if(pip) pip.style.display=""; }

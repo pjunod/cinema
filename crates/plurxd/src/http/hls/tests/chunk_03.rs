@@ -312,7 +312,10 @@ async fn a_staged_successor_is_announced_without_moving_the_pointer_and_replays_
     assert_eq!(status, StatusCode::OK);
     let replay = serde_json::from_value::<crate::playback_control::ControlResponseV1>(replay_body)
         .expect("exact replay response");
-    assert_eq!(replay.action, first.action);
+    assert_eq!(
+        replay.action.without_advisory_deadline(),
+        first.action.without_advisory_deadline()
+    );
     assert_eq!(replay.accepted_sequence, first.accepted_sequence);
 
     let mut replay_request = request;
@@ -509,7 +512,10 @@ async fn a_transient_staged_read_failure_does_not_advance_or_rotate_the_action()
     let replay = serde_json::from_value::<crate::playback_control::ControlResponseV1>(body)
         .expect("cached exact replay");
     assert_eq!(replay.accepted_sequence, first.accepted_sequence);
-    assert_eq!(replay.action, first.action);
+    assert_eq!(
+        replay.action.without_advisory_deadline(),
+        first.action.without_advisory_deadline()
+    );
 
     tokio::time::sleep(std::time::Duration::from_millis(260)).await;
     request.sequence = 2;
@@ -541,7 +547,10 @@ async fn a_transient_staged_read_failure_does_not_advance_or_rotate_the_action()
     let recovered = serde_json::from_value::<crate::playback_control::ControlResponseV1>(body)
         .expect("recovered response");
     assert_eq!(recovered.accepted_sequence, 2);
-    assert_eq!(recovered.action, first.action);
+    assert_eq!(
+        recovered.action.without_advisory_deadline(),
+        first.action.without_advisory_deadline()
+    );
 }
 
 #[tokio::test]

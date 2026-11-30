@@ -3895,6 +3895,15 @@ fn arm_preparation_deadline(active: ActivePreparedSuccessor) {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(deadline_ms.max(0) as u64)).await;
         if let Some(active) = take_active_preparation(&staged_incarnation_id) {
+            // The one place a reap is visible in the log: correlate it with a
+            // client that withdrew on its own `expires_in_ms` deadline.
+            tracing::info!(
+                target: "plurxd::http::hls",
+                session = %crate::transcode::session_log_id(&active.preparation.session_id),
+                playback = %active.preparation.playback_id,
+                staged_ms = unix_ms().saturating_sub(active.preparation.now_ms),
+                "prepared successor reached its deadline uncommitted; reaping it"
+            );
             settle_cancelled_preparation(active, "prepared successor expired").await;
         }
     });

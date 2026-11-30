@@ -424,6 +424,7 @@ function freePreparedReplacement(p,state){
   resumePreparedIncumbentLoad(p,state);
   p.prepared=null;
   markPreparedSettlement(p,state.actionId);
+  if(state.deadline) clearPreparedDeadline(state);
   const spare=preparedVideoElement();
   restorePreparedOverlap(state);
   if(state.frameTimer!=null){ clearTimeout(state.frameTimer); state.frameTimer=null; }

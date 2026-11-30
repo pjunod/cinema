@@ -487,14 +487,24 @@ final class SharedPlayerController: ObservableObject {
     /// One exchange, replayed once with identical bytes when B asks for it.
     private func exchange(_ request: SharedControlRequest, playback: SharedStartedPlayback,
                           channel: SharedControlChannel, client: SharedDecisionClient, permit: (() -> Bool)? = nil) async throws -> SharedControlOutcome {
+        try await timedExchange(request, playback: playback, channel: channel, client: client, permit: permit).outcome
+    }
+
+    /// The same exchange, and the sleep-inclusive instant the send that was
+    /// answered went out: a `prepare`'s offer deadline is measured from it.
+    private func timedExchange(_ request: SharedControlRequest, playback: SharedStartedPlayback,
+                               channel: SharedControlChannel, client: SharedDecisionClient,
+                               permit: (() -> Bool)? = nil) async throws -> (outcome: SharedControlOutcome, sentAt: ContinuousClock.Instant) {
         if let permit, !permit() || Task.isCancelled || closing { throw CancellationError() }
+        var sentAt = ContinuousClock.now
         let first = try await client.control(playback: playback, channel: channel, request: request)
         lastExchangeMs = PlaybackControlSession.monotonicMs()
-        guard case .retry(let delay) = first else { return first }
+        guard case .retry(let delay) = first else { return (first, sentAt) }
         try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
         defer { lastExchangeMs = PlaybackControlSession.monotonicMs() }
         if let permit, !permit() || Task.isCancelled || closing { throw CancellationError() }
-        return try await client.control(playback: playback, channel: channel, request: request)
+        sentAt = ContinuousClock.now
+        return (try await client.control(playback: playback, channel: channel, request: request), sentAt)
     }
 
     private func applyRenderer(_ intent: SharedControlIntent) async {
@@ -744,10 +754,10 @@ extension SharedPlayerController {
         // and stages only a different one, so a silent session states its own
         // ask before the change.
         if channel?.sequence == 0 {
-            let (_, first) = try await send(selection: frozen, playback: started, client: client)
+            let (_, first, _) = try await send(selection: frozen, playback: started, client: client)
             if case .ended = first { await reopen(at: currentPositionMs(), change: change, play: playing); return }
         }
-        var (sequence, outcome) = try await send(selection: selection, playback: started, client: client)
+        var (sequence, outcome, sentAt) = try await send(selection: selection, playback: started, client: client)
         var wait = PreparedOfferWait(tappedAtMs: PlaybackControlSession.monotonicMs(), floorSequence: sequence)
         while true {
             // A newer viewer action carries the frozen ask, which withdraws
@@ -762,10 +772,10 @@ extension SharedPlayerController {
             case .keepWaiting(let delay):
                 try await Task.sleep(nanoseconds: UInt64(max(1, delay)) * 1_000_000)
                 if preemptRequested { continue }
-                (sequence, outcome) = try await send(selection: selection, playback: started, client: client)
+                (sequence, outcome, sentAt) = try await send(selection: selection, playback: started, client: client)
             case .offered:
                 guard case .offered(let offer, _) = outcome else { return }
-                do { try await prime(offer, change: change, selection: selection, playback: started, client: client) }
+                do { try await prime(offer, sentAt: sentAt, change: change, selection: selection, playback: started, client: client) }
                 catch is CancellationError { throw CancellationError() }
                 catch {
                     // The viewer may already be on the successor's item while
@@ -779,14 +789,16 @@ extension SharedPlayerController {
         }
     }
 
-    /// One ordinary exchange on the current channel with no viewer intent.
+    /// One ordinary exchange on the current channel with no viewer intent,
+    /// with the instant the answered send went out.
     private func send(selection: SharedPlaybackJSON, playback: SharedStartedPlayback,
-                      client: SharedDecisionClient) async throws -> (Int, SharedControlOutcome) {
+                      client: SharedDecisionClient) async throws -> (Int, SharedControlOutcome, ContinuousClock.Instant) {
         guard var channel else { throw APIError.badURL }
         await paceExchange()
         let request = try channel.request(nil, sample: sample(), selection: selection)
         self.channel = channel
-        return (request.sequence, try await exchange(request, playback: playback, channel: channel, client: client))
+        let answered = try await timedExchange(request, playback: playback, channel: channel, client: client)
+        return (request.sequence, answered.outcome, answered.sentAt)
     }
 
     /// B refuses exchanges closer than 250 ms; a preparation's own sequence of
@@ -802,18 +814,30 @@ extension SharedPlayerController {
     /// three sends in all.
     private func acknowledge(_ acknowledgement: ActionAcknowledgement, selection: SharedPlaybackJSON,
                              playback: SharedStartedPlayback, client: SharedDecisionClient) async throws -> SharedControlOutcome {
-        guard var channel else { return .refused }
+        try await timedAcknowledge(acknowledgement, selection: selection, playback: playback, client: client).outcome
+    }
+
+    /// The same, with the instant the answered send went out. A progress
+    /// report's answer can carry the live staging's `prepare` again with a
+    /// freshly rendered `expires_in_ms`; the coordinator needs both to apply
+    /// the same-action shortening rule.
+    private func timedAcknowledge(_ acknowledgement: ActionAcknowledgement, selection: SharedPlaybackJSON,
+                                  playback: SharedStartedPlayback,
+                                  client: SharedDecisionClient) async throws -> (outcome: SharedControlOutcome, sentAt: ContinuousClock.Instant) {
+        var sentAt = ContinuousClock.now
+        guard var channel else { return (.refused, sentAt) }
         await paceExchange()
         let request = try channel.request(nil, sample: sample(), selection: selection, acknowledgement: acknowledgement)
         self.channel = channel
         var outcome = SharedControlOutcome.refused
         for attempt in 0..<3 {
             if attempt > 0, case .retry(let delay) = outcome { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
+            sentAt = ContinuousClock.now
             outcome = try await client.control(playback: playback, channel: channel, request: request)
             lastExchangeMs = PlaybackControlSession.monotonicMs()
             guard case .retry = outcome else { break }
         }
-        return outcome
+        return (outcome, sentAt)
     }
 
     /// B offered a successor this player did not ask for. It is settled
@@ -825,7 +849,8 @@ extension SharedPlayerController {
                                    selection: selection, playback: playback, client: client)
     }
 
-    private func prime(_ offer: SharedPreparedOffer, change: SharedDirectedChange, selection: SharedPlaybackJSON,
+    private func prime(_ offer: SharedPreparedOffer, sentAt: ContinuousClock.Instant, change: SharedDirectedChange,
+                       selection: SharedPlaybackJSON,
                        playback started: SharedStartedPlayback, client: SharedDecisionClient) async throws {
         guard let plan else { return }
         let position = currentPositionMs()
@@ -840,13 +865,16 @@ extension SharedPlayerController {
             return
         }
         preparedAdoption = adoption
-        let coordinator = PreparedReplacementCoordinator(host: self)
+        let coordinator = PreparedReplacementCoordinator(host: self, deadlineNow: { ContinuousClock.now })
         preparation = coordinator
         defer { preparation = nil; discardPreparedSuccessor() }
-        coordinator.offer(offer.action, filmPositionMs: position)
+        coordinator.offer(offer.action, filmPositionMs: position, sentAt: sentAt)
         var lastProgressMs = PlaybackControlSession.monotonicMs()
         while coordinator.hasActivePreparation, !coordinator.ledger.isSwitching {
             if preemptRequested || closing || Task.isCancelled { coordinator.abandonWithoutFallback(.aborted); break }
+            // Each step rechecks the offer deadline on the sleep-inclusive
+            // clock before it is dispatched, including the first after a wake.
+            if coordinator.expireIfDeadlineElapsed() { break }
             guard let item = preparedItem else { coordinator.abandon(.failed); break }
             if item.status == .failed || coordinator.readinessBoundElapsed() { coordinator.abandon(.failed); break }
             if item.status == .readyToPlay {
@@ -854,11 +882,12 @@ extension SharedPlayerController {
                 if preparedSeekPending {
                     // Issued once, and only once the item can honour it.
                     preparedSeekPending = false
-                    let remaining = min(PreparedReplacementBounds.alignmentMs, coordinator.readinessRemainingMs() ?? 0)
+                    let remaining = min(PreparedReplacementBounds.alignmentMs, coordinator.readinessRemainingMs() ?? 0,
+                                        coordinator.reversibleDeadlineRemainingMs() ?? .max)
                     guard await alignPrepared(item, to: preparedTimeline.itemPositionMs(filmPositionMs: preparedFilmPositionMs), boundMs: remaining) else {
                         if preemptRequested || closing || Task.isCancelled {
                             coordinator.abandonWithoutFallback(.aborted)
-                        } else {
+                        } else if !coordinator.expireIfDeadlineElapsed() {
                             coordinator.abandon(.failed)
                         }
                         break
@@ -877,8 +906,9 @@ extension SharedPlayerController {
             // one a second, and a lost one is not resent.
             if let ack = coordinator.pendingAcknowledgement, !ack.state.isTerminal,
                PlaybackControlSession.monotonicMs() - lastProgressMs >= 1_000 {
-                _ = try await acknowledge(ack, selection: selection, playback: started, client: client)
+                let answered = try await timedAcknowledge(ack, selection: selection, playback: started, client: client)
                 coordinator.acknowledgementDelivered(ack)
+                SharedPreparedHandoff.routeProgressAnswer(answered.outcome, sentAt: answered.sentAt, to: coordinator)
                 lastProgressMs = PlaybackControlSession.monotonicMs()
             }
             try await Task.sleep(nanoseconds: UInt64(PreparedReplacementBounds.pollMs) * 1_000_000)
@@ -1079,6 +1109,12 @@ extension SharedPlayerController: PreparedSuccessorHost {
               !closing, playing, preparedItem === item, preparedPlayer === successor else {
             discardPreparedSuccessor()
             return PreparedCommitRendezvous.outcomeWhenAlignmentCannotLand
+        }
+        // The last reversible point: the incumbent is still the picture. Past
+        // the offer deadline nothing is exposed and the staging is `failed`.
+        if preparation?.reversibleDeadlineElapsed(for: action) == true {
+            discardPreparedSuccessor()
+            return .expiredBeforeExposure
         }
         successor.replaceCurrentItem(with: nil)
         guard successor.currentItem == nil else { discardPreparedSuccessor(); return .refused }

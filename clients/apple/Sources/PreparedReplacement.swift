@@ -274,6 +274,11 @@ enum PreparedCommitOutcome: Equatable {
     /// A voluntary trial failed; its retained incumbent was restored, or a
     /// newer owner already superseded it. Never reopen for the abandoned trial.
     case failedWithoutReopen
+    /// **Nothing was switched**: the server's offer deadline lapsed at the
+    /// last reversible point before exposure. Settled exactly as a lapse
+    /// earlier in the reversible phase is — `failed`, the successor freed,
+    /// the ordinary fallback — because that is what it is.
+    case expiredBeforeExposure
 }
 
 /// One preparation at a time, and everything owed about it.
@@ -507,6 +512,59 @@ enum PreparedReplacementBounds {
     static let alignmentMs = 4_000
     /// How often the readiness and first-frame monitors look.
     static let pollMs = 100
+}
+
+/// The server's deadline for an offered staging, as a local bound on the
+/// reversible phase (`PREPARATION-DEADLINE-ON-THE-WIRE.md`, "Client deadline").
+///
+/// `local = sent_at(request this response answered) + expires_in_ms - commitReserve`
+///
+/// On `ContinuousClock`, which keeps counting while the device sleeps. The
+/// uptime clock every other bound in this file uses pauses in sleep, and the
+/// server's deadline does not: a paused clock would still see budget after the
+/// server had reaped the successor.
+enum PreparedReversibleDeadline {
+    /// Kept back from the server's remaining time for the commit itself: the
+    /// alignment, the exposure and the `committed` exchange all have to land
+    /// before the server's compare-and-swap refuses an expired preparation.
+    /// A tunable heuristic — one alignment bound's worth of slack less a
+    /// second — not a protocol constant; the server subtracts nothing.
+    static let commitReserveMs: UInt64 = 3_000
+    /// A defensive ceiling, so a hostile or corrupt value cannot overflow the
+    /// clock arithmetic. Far past the server's own 330-second deadline.
+    static let maximumExpiresInMs: UInt64 = 86_400_000
+
+    /// Nil when the response carried no deadline, which never lengthens or
+    /// clears one already held. A value at or below the reserve yields an
+    /// instant at or before `sentAt`, which is already exhausted.
+    static func localDeadline(
+        sentAt: ContinuousClock.Instant, expiresInMs: UInt64?
+    ) -> ContinuousClock.Instant? {
+        guard let expiresInMs else { return nil }
+        let budget = Int64(min(expiresInMs, maximumExpiresInMs)) - Int64(commitReserveMs)
+        return sentAt.advanced(by: .milliseconds(budget))
+    }
+
+    /// Shorten, never lengthen.
+    static func earlier(
+        _ held: ContinuousClock.Instant?, _ offered: ContinuousClock.Instant?
+    ) -> ContinuousClock.Instant? {
+        switch (held, offered) {
+        case let (held?, offered?): return min(held, offered)
+        case let (held?, nil): return held
+        case let (nil, offered): return offered
+        }
+    }
+
+    /// Whole milliseconds left, floored at zero.
+    static func remainingMs(
+        until deadline: ContinuousClock.Instant, now: ContinuousClock.Instant
+    ) -> Int {
+        let left = now.duration(to: deadline)
+        guard left > .zero else { return 0 }
+        let (seconds, attoseconds) = left.components
+        return Int(min(seconds, Int64(Int.max / 1_000 - 1))) * 1_000 + Int(attoseconds / 1_000_000_000_000_000)
+    }
 }
 
 // MARK: - The commit's rendezvous
@@ -956,11 +1014,19 @@ protocol PreparedSuccessorHost: AnyObject {
     /// How the commit ended at its seam, for the `prepared_seam` report. Only
     /// an observation: nothing reads it back.
     func reportPreparedSeam(_ outcome: PreparedCommitOutcome)
+
+    /// The offer deadline lapsed in the reversible phase, and the staging is
+    /// about to be withdrawn as `failed`. Called before the abandonment.
+    func notePreparedDeadlineExpired(_ action: PreparedReplacementAction, overdueMs: Int)
 }
 
 extension PreparedSuccessorHost {
     /// A host without seam instruments reports nothing.
     func reportPreparedSeam(_ outcome: PreparedCommitOutcome) {}
+    /// The staging named here is being withdrawn because its offer deadline
+    /// lapsed in the reversible phase. Local trace only: the wire carries the
+    /// ordinary `failed`, because `ActionAcknowledgement` has no reason field.
+    func notePreparedDeadlineExpired(_ action: PreparedReplacementAction, overdueMs: Int) {}
 }
 
 extension PreparedSuccessorHost {
@@ -980,14 +1046,24 @@ final class PreparedReplacementCoordinator {
     private weak var host: PreparedSuccessorHost?
     private(set) var ledger = PreparedReplacementLedger()
     private let now: () -> Int
+    /// Sleep-inclusive, and separate from `now` on purpose: `now` is the
+    /// uptime clock the readiness bounds use, which pauses while the device
+    /// sleeps. The server's offer deadline does not pause, so neither may the
+    /// clock it is measured on.
+    private let deadlineNow: () -> ContinuousClock.Instant
     /// The wall clock at which the live staging was opened, for the readiness
     /// bounds.
     private(set) var openedAtMs: Int?
+    /// The live staging's local offer deadline, or nil when no response for it
+    /// carried one. Only ever moves earlier while the same staging is live,
+    /// and governs only the reversible phase.
+    private(set) var reversibleDeadline: ContinuousClock.Instant?
     init(host: PreparedSuccessorHost?, now: @escaping () -> Int = {
         Int(Date().timeIntervalSince1970 * 1_000)
-    }) {
+    }, deadlineNow: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
         self.host = host
         self.now = now
+        self.deadlineNow = deadlineNow
     }
 
     var pendingAcknowledgement: ActionAcknowledgement? { ledger.pendingAcknowledgement }
@@ -1007,10 +1083,17 @@ final class PreparedReplacementCoordinator {
     ///
     /// `filmPositionMs` is read lazily because the four branches that do not
     /// build must not ask the player anything.
+    ///
+    /// `sentAt` is the sleep-inclusive instant the request this response
+    /// answers was sent. With the action's `expiresInMs` it sets the staging's
+    /// reversible deadline, and on a replay of the live staging it shortens
+    /// it — before the replay returns `.alreadyOpen`. Nil (a caller that does
+    /// not know the send instant) never sets or moves a deadline.
     @discardableResult
     func offer(
         _ action: PreparedReplacementAction,
-        filmPositionMs: @autoclosure () -> Int
+        filmPositionMs: @autoclosure () -> Int,
+        sentAt: ContinuousClock.Instant? = nil
     ) -> PreparedReplacementOffer {
         let offer = ledger.offer(action, canPrepare: true)
         switch offer {
@@ -1022,8 +1105,14 @@ final class PreparedReplacementCoordinator {
             }
         default: break
         }
+        let deadline = sentAt.flatMap {
+            PreparedReversibleDeadline.localDeadline(sentAt: $0, expiresInMs: action.expiresInMs)
+        }
         switch offer {
-        case .alreadyOpen, .alreadySettled, .busy:
+        case .alreadyOpen:
+            noteOfferDeadline(action, deadline: deadline)
+            return offer
+        case .alreadySettled, .busy:
             return offer
         case .declined:
             // Nothing is built, and the staging is settled at once rather than
@@ -1036,16 +1125,77 @@ final class PreparedReplacementCoordinator {
         case .supersede(let previous, let next):
             host?.discardPreparedSuccessor()
             ledger.noteAbandoned(previous, .aborted)
-            start(next, filmPositionMs: filmPositionMs())
+            start(next, filmPositionMs: filmPositionMs(), deadline: deadline)
         case .build(let next):
-            start(next, filmPositionMs: filmPositionMs())
+            start(next, filmPositionMs: filmPositionMs(), deadline: deadline)
         }
         return offer
     }
 
-    private func start(_ action: PreparedReplacementAction, filmPositionMs: Int) {
+    /// A later answer for the live staging, carrying its own rendered
+    /// `expires_in_ms`, and the instant its request was sent. Shortens the
+    /// deadline, never lengthens it; an answer without one changes nothing.
+    /// For a host whose later answers do not come back through `offer` — the
+    /// Shared progress acknowledgements — so the same rule applies there.
+    func noteOfferDeadline(_ action: PreparedReplacementAction, sentAt: ContinuousClock.Instant) {
+        noteOfferDeadline(action, deadline: PreparedReversibleDeadline.localDeadline(
+            sentAt: sentAt, expiresInMs: action.expiresInMs))
+    }
+
+    private func noteOfferDeadline(_ action: PreparedReplacementAction, deadline: ContinuousClock.Instant?) {
+        // Same staging, still reversible. A deadline for another `action_id`
+        // or for a staging already switching is not this one's to move.
+        guard let deadline, ledger.active?.actionId == action.actionId, !ledger.isSwitching else { return }
+        reversibleDeadline = PreparedReversibleDeadline.earlier(reversibleDeadline, deadline)
+    }
+
+    /// Whether the live staging's offer deadline has lapsed while it is still
+    /// reversible. Pure: the caller decides what to do.
+    func reversibleDeadlineElapsed() -> Bool {
+        guard ledger.hasActivePreparation, !ledger.isSwitching, let reversibleDeadline else { return false }
+        return deadlineNow() >= reversibleDeadline
+    }
+
+    /// The same question for a named staging whose commit is running but has
+    /// not yet exposed anything — the host's last reversible point. Keyed by
+    /// `action_id`, so a stale check for an older staging answers false.
+    func reversibleDeadlineElapsed(for action: PreparedReplacementAction) -> Bool {
+        guard ledger.active?.actionId == action.actionId, let reversibleDeadline else { return false }
+        return deadlineNow() >= reversibleDeadline
+    }
+
+    /// Milliseconds left on the live staging's offer deadline, or nil when it
+    /// has none or is no longer reversible. A wait in the reversible phase is
+    /// bounded by this as well as by its own bound.
+    func reversibleDeadlineRemainingMs() -> Int? {
+        guard ledger.hasActivePreparation, !ledger.isSwitching, let reversibleDeadline else { return nil }
+        return PreparedReversibleDeadline.remainingMs(until: reversibleDeadline, now: deadlineNow())
+    }
+
+    /// The recheck every staging step makes before it is dispatched, and the
+    /// one a resume makes: if the offer deadline has lapsed while the staging
+    /// is still reversible, withdraw it as `failed` and take the ordinary
+    /// fallback, exactly as a readiness bound does. Re-reads the phase and the
+    /// active staging when it runs, so a check queued before a switch began,
+    /// or for a staging since replaced, does nothing.
+    @discardableResult
+    func expireIfDeadlineElapsed() -> Bool {
+        guard let action = ledger.active, reversibleDeadlineElapsed(), let reversibleDeadline else { return false }
+        host?.notePreparedDeadlineExpired(action, overdueMs: PreparedReversibleDeadline.remainingMs(
+            until: deadlineNow(), now: reversibleDeadline))
+        abandon(.failed, settling: action)
+        return true
+    }
+
+    private func start(_ action: PreparedReplacementAction, filmPositionMs: Int,
+                       deadline: ContinuousClock.Instant?) {
         ledger.open(action)
         openedAtMs = now()
+        reversibleDeadline = deadline
+        // An offer whose budget is already spent — `expires_in_ms: 0` on the
+        // replay of a reaped staging, or an answer that arrived late — builds
+        // nothing. It is settled `failed` at once.
+        if expireIfDeadlineElapsed() { return }
         guard host?.startPreparedSuccessor(action, filmPositionMs: filmPositionMs) == true else {
             // Not being able to start one is the ordinary one-slot outcome, so
             // it takes the ordinary path: settle, free, and change in place.
@@ -1113,6 +1263,7 @@ final class PreparedReplacementCoordinator {
         host?.discardPreparedSuccessor()
         ledger.noteAbandoned(action, reason)
         openedAtMs = nil
+        reversibleDeadline = nil
         host?.preparedSuccessorOwesAnExchange()
     }
 
@@ -1124,6 +1275,7 @@ final class PreparedReplacementCoordinator {
         host?.discardPreparedSuccessor()
         ledger.noteAbandoned(action, reason)
         openedAtMs = nil
+        reversibleDeadline = nil
         host?.preparedSuccessorOwesAnExchange()
         host?.fallBackToInPlaceReplacement(action)
     }
@@ -1148,11 +1300,19 @@ final class PreparedReplacementCoordinator {
     /// The staging is named through every branch. `ledger.active` cannot be
     /// trusted across the await — `.switching` stops anything else opening
     /// one, but the ledger is settled by id either way.
+    ///
+    /// The offer deadline is checked once more before `.switching` begins —
+    /// the coordinator's last reversible point. Past it, the host's own
+    /// pre-exposure check may answer `.expiredBeforeExposure`; past exposure,
+    /// the deadline no longer applies and settlement decides.
     func commit() async {
+        if expireIfDeadlineElapsed() { return }
         guard let action = ledger.active, ledger.noteSwitching(action) else { return }
         let startedAt = now()
         let outcome = await host?.commitPreparedSuccessor(action) ?? .refused
         openedAtMs = nil
+        let expiredDeadline = reversibleDeadline
+        reversibleDeadline = nil
         host?.reportPreparedSeam(outcome)
         switch outcome {
         case .committed(let firstFrameUnixMs):
@@ -1169,6 +1329,15 @@ final class PreparedReplacementCoordinator {
             host?.discardPreparedSuccessor()
             ledger.noteAbandoned(action, .failed)
             host?.preparedSuccessorOwesAnExchange()
+        case .expiredBeforeExposure:
+            host?.notePreparedDeadlineExpired(action, overdueMs: expiredDeadline.map {
+                PreparedReversibleDeadline.remainingMs(until: deadlineNow(), now: $0)
+            } ?? 0)
+            host?.notePreparedSuccessorAbandoned(.failed)
+            host?.discardPreparedSuccessor()
+            ledger.noteAbandoned(action, .failed)
+            host?.preparedSuccessorOwesAnExchange()
+            host?.fallBackToInPlaceReplacement(action)
         case .switchedWithoutAFrame:
             host?.recordPreparedFallbackInterruption(ms: max(0, now() - startedAt))
             host?.notePreparedSuccessorAbandoned(.failed)
@@ -1190,6 +1359,7 @@ final class PreparedReplacementCoordinator {
         guard ledger.hasActivePreparation else { return }
         ledger.noteAbandoned(.aborted)
         openedAtMs = nil
+        reversibleDeadline = nil
         host?.preparedSuccessorOwesAnExchange()
     }
 }

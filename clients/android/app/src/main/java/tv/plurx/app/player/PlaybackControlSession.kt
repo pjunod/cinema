@@ -134,6 +134,14 @@ class PlaybackControlTransport(
  */
 class PlaybackControlSession(
     private val scope: CoroutineScope,
+    /**
+     * The sleep-inclusive clock that stamps each control request's send, so a
+     * `prepare`'s `expires_in_ms` can be anchored on it. [Controller] passes
+     * `SystemClock.elapsedRealtime`; null (the JVM tests' default) stamps
+     * nothing, and an unstamped offer carries no local deadline. Before
+     * [dispatchSubtitleReady] so that a trailing lambda still means the latter.
+     */
+    private val deadlineClock: (() -> Long)? = null,
     private val dispatchSubtitleReady: (() -> Unit) -> Unit = { callback ->
         scope.launch { callback() }
     },
@@ -196,6 +204,8 @@ class PlaybackControlSession(
      * value here — an older server sends no such field.
      */
     private var answerPreparation: String? = null
+    /** When the request [answerAction] answered was sent, on [deadlineClock]. */
+    private var answerSentAtMs: Long? = null
     private var answersSeen = 0L
     private var ownerChangesSeen = 0L
     /**
@@ -351,7 +361,7 @@ class PlaybackControlSession(
             val answer = synchronized(answerLock) {
                 if (answersSeen > seen) {
                     seen = answersSeen
-                    ControlAnswer(answerRequestSequence, answerAction, answerPreparation)
+                    ControlAnswer(answerRequestSequence, answerAction, answerPreparation, answerSentAtMs)
                 } else {
                     null
                 }
@@ -426,7 +436,8 @@ class PlaybackControlSession(
         onProcessingGeneration: (String?, tv.plurx.app.data.EffectiveProcessingReport?, tv.plurx.app.data.ProcessingSkip?) -> Unit = { _, _, _ -> },
         /** The server has given up on the selected track, not merely not got to it. */
         onSubtitleUnavailable: () -> Unit = {},
-        onPrepare: (ControlAction) -> Unit = {},
+        /** A `prepare`, with the [deadlineClock] send instant of the request it answered (null when unstamped). */
+        onPrepare: (ControlAction, Long?) -> Unit = { _, _ -> },
         onAcknowledged: (ActionAcknowledgement, ControlResponse) -> Unit = { _, _ -> },
         onEffectiveSelection: (EffectiveSelection) -> Unit = {},
         /** The reporter stopped for good. A fact to record, never a surface. */
@@ -449,6 +460,7 @@ class PlaybackControlSession(
             answerAction = null
             answerRequestSequence = 0
             answerPreparation = null
+            answerSentAtMs = null
             answersSeen = 0
             ownerChangesSeen = 0
         }
@@ -494,6 +506,7 @@ class PlaybackControlSession(
                         answerAction = exchange.response?.action
                         answerRequestSequence = exchange.request.sequence
                         answerPreparation = exchange.response?.delivery?.preparation
+                        answerSentAtMs = exchange.requestSentAtMs
                     }
                 }
                 exchange.response?.effectiveSelection?.let { effective ->
@@ -570,7 +583,7 @@ class PlaybackControlSession(
                     generation == answerGeneration &&
                     dispatching
                 ) {
-                    onPrepare(action)
+                    onPrepare(action, exchange.requestSentAtMs)
                 }
                 if (action != null &&
                     action.type == "terminal" &&
@@ -594,6 +607,7 @@ class PlaybackControlSession(
                 // its give-up is not news about the session running now.
                 if (generation == verdictGeneration) onGaveUp(reason)
             },
+            deadlineClock = deadlineClock,
         ) ?: return
         reporter = subject
         orderingSource = subject

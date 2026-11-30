@@ -314,6 +314,9 @@ struct PreparedSeamBeacon: Encodable {
         case .switchedWithoutAFrame: name = "switched_without_a_frame"
         // Nothing was switched and nothing reopens: not a seam outcome.
         case .failedWithoutReopen: return nil
+        // Nothing was switched: a reversible withdrawal, traced by the
+        // player's own expiry line rather than as a seam.
+        case .expiredBeforeExposure: return nil
         }
         let committed = name == "committed"
         return Seam(

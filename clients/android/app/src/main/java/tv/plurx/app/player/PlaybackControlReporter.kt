@@ -728,6 +728,16 @@ data class ControlAction(
      * malformed or newer value can never invalidate the prepare action.
      */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /**
+     * `prepare` only, and optional: how many milliseconds the staged successor
+     * had left when the server built *this* response. Relative, like
+     * [revisitAfterMs], because the two clocks are not synchronised; rendered
+     * per response, so a later exchange for the same `action_id` may carry a
+     * smaller value. Absent (an older server or relay) means no deadline is
+     * known and the client behaves exactly as before.
+     * `docs/playback-control/PREPARATION-DEADLINE-ON-THE-WIRE.md`.
+     */
+    @SerialName("expires_in_ms") val expiresInMs: Long? = null,
 ) {
     /**
      * `prepared_payload_is_valid` (`playback_control.rs:1776`), client side.
@@ -879,12 +889,24 @@ class PlaybackControlReporter private constructor(
      * keeps its item either way, because control reporting is not playback.
      */
     private val onGaveUp: (String) -> Unit = {},
+    /**
+     * The sleep-inclusive clock a `prepare`'s `expires_in_ms` is anchored on
+     * (`SystemClock.elapsedRealtime` in production). Null stamps nothing, and
+     * an unstamped exchange yields no local deadline.
+     */
+    private val deadlineClock: (() -> Long)? = null,
 ) {
     data class Exchange(
         val request: ControlRequest,
         val response: ControlResponse?,
         val failure: String?,
         val capture: PlaybackControlCapture,
+        /**
+         * [deadlineClock] when this request was handed to the transport. The
+         * deadline is charged from the send, not the arrival, so transit and
+         * relay queueing come out of the client's budget, never the server's.
+         */
+        val requestSentAtMs: Long? = null,
     ) {
         val intentGeneration: Long get() = capture.intentGeneration
     }
@@ -955,10 +977,11 @@ class PlaybackControlReporter private constructor(
             now: () -> Long,
             onExchange: (Exchange) -> Unit = {},
             onGaveUp: (String) -> Unit = {},
+            deadlineClock: (() -> Long)? = null,
         ): PlaybackControlReporter? {
             if (!bootstrap.isValid || !PlaybackControl.isUuid(clientInstanceId)) return null
             return PlaybackControlReporter(
-                bootstrap, clientInstanceId, owner, capture, send, pace, now, onExchange, onGaveUp,
+                bootstrap, clientInstanceId, owner, capture, send, pace, now, onExchange, onGaveUp, deadlineClock,
             )
         }
     }
@@ -1236,6 +1259,7 @@ class PlaybackControlReporter private constructor(
             inFlight = true
             bootstrap.url
         }
+        val sentAtMs = deadlineClock?.invoke()
         val outcome = try {
             Result.success(withExchangeDeadline { send(url, request) })
         } catch (cancelled: CancellationException) {
@@ -1295,7 +1319,7 @@ class PlaybackControlReporter private constructor(
                 settlementFollowUp = null
             }
         }
-        onExchange(Exchange(request, response, null, pendingRequest.capture))
+        onExchange(Exchange(request, response, null, pendingRequest.capture, sentAtMs))
         if (request.demand == PlaybackDemand.END) stop()
         else if (response.action.type == "terminal") stopForTerminal(pendingRequest.capture)
     }

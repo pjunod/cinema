@@ -971,10 +971,19 @@ class Controller internal constructor(
         private set
 
     /**
+     * The clock a prepared successor's server deadline is measured on. It
+     * must keep counting through deep sleep, because the server's staging
+     * deadline does: [monotonicNowMs] (`System.nanoTime`) pauses, and would
+     * still see budget after the successor was reaped. Declared before
+     * [playbackControl], which stamps every request's send with it.
+     */
+    private val preparationDeadlineClock: () -> Long = android.os.SystemClock::elapsedRealtime
+
+    /**
      * This player's passive control reporting. Nothing about playback depends
      * on it: a server that offers no bootstrap leaves it silent.
      */
-    private val playbackControl = PlaybackControlSession(scope)
+    private val playbackControl = PlaybackControlSession(scope, deadlineClock = preparationDeadlineClock)
     private val playbackControlBootstrapFence = PlaybackControlBootstrapFence()
     private val displayModeOwner = displayModeMatcher?.claimOwner()
     private var displayModeStartRequested = false
@@ -2099,7 +2108,7 @@ class Controller internal constructor(
                 // The same entry point the reporter's push uses, and idempotent
                 // with it: the ledger answers `Same` for an id it has seen, so
                 // whichever of the two arrives first builds the one pipeline.
-                is PreparedOfferWait.Step.Offered -> onPrepareAction(step.action)
+                is PreparedOfferWait.Step.Offered -> onPrepareAction(step.action, step.requestSentAtMs)
                 is PreparedOfferWait.Step.Reopen -> fallBackDirectedChange(change, step.reason)
                 is PreparedOfferWait.Step.KeepWaiting ->
                     error("awaitPreparedOffer returned a non-terminal step")
@@ -4181,7 +4190,7 @@ class Controller internal constructor(
                     if (mediaMutationEpoch == epoch && player === incumbent &&
                         autoExecuting() &&
                         step.action.effectiveSelection?.candidateId == chosen.id) {
-                        onPrepareAction(step.action)
+                        onPrepareAction(step.action, step.requestSentAtMs)
                     } else failAutoPreparation(attempt)
                 }
                 else -> failAutoPreparation(attempt)
@@ -4363,7 +4372,7 @@ class Controller internal constructor(
             val step = playbackControl.awaitPreparedOffer(now)
             if (step is PreparedOfferWait.Step.Offered && autoBoundaryIsCurrent(boundary) &&
                 step.action.effectiveSelection?.candidateId == chosen.id) {
-                onPrepareAction(step.action)
+                onPrepareAction(step.action, step.requestSentAtMs)
                 // The offer can build nothing: refused, a replay of a staging
                 // that already settled, a closed controller, or an action
                 // without a playlist or media origin. No prepared event will
@@ -4500,6 +4509,10 @@ class Controller internal constructor(
         val visibilityChanged = presentationForeground != visible
         if (visibilityChanged) stallGuard.invalidateObservation()
         presentationForeground = visible
+        // Resuming from the background or a sleep: the deadline timer is an
+        // uptime delay and may not have fired yet, so read the sleep-inclusive
+        // clock before any reversible work continues.
+        if (visible) expirePreparationIfDue()
         val lifecycle = lifecyclePlaybackTransition(
             ownerPaused = lifecyclePaused,
             foreground = foreground,
@@ -5103,6 +5116,42 @@ class Controller internal constructor(
     private var preparedListener: Player.Listener? = null
     private var preparedStartedAtMs = 0L
     private var preparedReadinessDeadlineJob: Job? = null
+
+    /** Fires at the ledger's reversible-phase deadline; it re-checks phase and id when it runs. */
+    private var preparationDeadlineJob: Job? = null
+
+    /**
+     * Withdraw a preparation whose server deadline, less the commit reserve,
+     * has passed while it is still reversible: free the successor and send the
+     * ordinary `failed` through [abandonPreparedReplacement], with `EXPIRED`
+     * recorded only in the client log. [forActionId] is the staging the caller
+     * was armed for, so a stale callback for a replaced or settled staging,
+     * or one that runs after the switch, does nothing.
+     */
+    private fun expirePreparationIfDue(forActionId: String? = preparedLedger.actionId): Boolean {
+        if (!preparedLedger.reversibleDeadlinePassed(preparationDeadlineClock(), forActionId)) return false
+        abandonPreparedReplacement(failed = true, reason = PreparedFailureReason.EXPIRED)
+        return true
+    }
+
+    /**
+     * (Re)arm the timer on the ledger's current deadline. The delay is an
+     * uptime timer and may run late across a deep sleep; that is harmless,
+     * because the check it triggers reads the sleep-inclusive clock, as do
+     * the staging steps and the resume path. It never starts a fresh relative
+     * budget: the remaining time is always recomputed from the absolute bound.
+     */
+    private fun armPreparationDeadline() {
+        preparationDeadlineJob?.cancel()
+        preparationDeadlineJob = null
+        val actionId = preparedLedger.actionId ?: return
+        val remaining = preparedLedger.reversibleRemainingMs(preparationDeadlineClock()) ?: return
+        preparationDeadlineJob = scope.launch {
+            delay(remaining.coerceAtLeast(1))
+            if (preparedLedger.actionId != actionId) return@launch
+            if (!expirePreparationIfDue(actionId)) armPreparationDeadline()
+        }
+    }
     private data class AutoStagedObservation(val player: ExoPlayer, val meter: AutoTransferEvidence,
         val sessionId: String, val candidateId: String, val recipeDigest: List<Int>,
         val startedAtMs: Long, val deadlineMs: Long, val credentialOrigin: String, val credentialToken: String?,
@@ -5388,17 +5437,22 @@ class Controller internal constructor(
      * readiness bound — is read by [pollPreparedReplacement] on the tick that
      * already runs every second.
      */
-    private fun onPrepareAction(action: ControlAction) {
+    private fun onPrepareAction(action: ControlAction, sentAtMs: Long? = null) {
         // The session fences this too, and this is the second lock on the same
         // door: an action that reached a released controller would read the
         // playhead off a released ExoPlayer and stand up a pipeline nothing is
         // left running to release.
         if (controlObservationIsClosed) return
-        when (val offer = preparedLedger.offer(action)) {
+        when (val offer = preparedLedger.offer(action, sentAtMs)) {
             // The server replays a staging byte-identically until it settles,
             // so this is what most exchanges carrying a `prepare` are. Building
-            // again would put a third pipeline on the device.
-            is PreparationOffer.Same -> Unit
+            // again would put a third pipeline on the device. The ledger has
+            // already applied this response's (possibly shorter) deadline, so
+            // a late reply whose budget is gone withdraws now, and a live
+            // successor's timer is re-armed on the earlier bound.
+            is PreparationOffer.Same -> {
+                if (!expirePreparationIfDue()) armPreparationDeadline()
+            }
             is PreparationOffer.Refuse -> Unit
             is PreparationOffer.Start -> {
                 offer.supersedes?.let(::publishAcknowledgement)
@@ -5419,6 +5473,10 @@ class Controller internal constructor(
         val playlist = action.playlistUrl ?: return
         val originMs = action.mediaOriginMs ?: return
         preparedStartedAtMs = monotonicNowMs()
+        // An offer whose budget is already spent (a replay carrying
+        // `expires_in_ms: 0`, a reply delivered after a sleep) builds nothing:
+        // it is withdrawn with the ordinary `failed` before any pipeline exists.
+        if (expirePreparationIfDue()) return
         val built = try {
             buildSuccessorPlayer(context, vm, plan.isAudioOnly)
         } catch (_: Exception) {
@@ -5434,6 +5492,7 @@ class Controller internal constructor(
         preparedPlayer = built.player
         preparedAcquisition = null
         preparedInitialLocalMs = null
+        armPreparationDeadline()
         if (monotonicNowMs() - preparedStartedAtMs >= PREPARED_OVERLAP_BOUND_MS) {
             abandonPreparedReplacement(failed = true, reason = PreparedFailureReason.CONSTRUCTION_OVERLAP)
             return
@@ -5576,6 +5635,9 @@ class Controller internal constructor(
         }
         val successor = preparedPlayer ?: return
         if (!preparedLedger.isLive) return
+        // Each staging step re-reads the sleep-inclusive clock: a timer that
+        // a suspension made late is not the only thing that may notice.
+        if (expirePreparationIfDue()) return
         // A boundary preparation whose owner moved on (backgrounded, another
         // selection, a different rung) is withdrawn, not failed.
         autoBoundaryAttempt?.let { boundary ->
@@ -5685,6 +5747,7 @@ class Controller internal constructor(
                 if (rendezvous !== hold) return@launch
                 val successor = preparedPlayer ?: return@launch
                 if (!preparedLedger.isLive) return@launch
+                if (expirePreparationIfDue()) return@launch
                 if (monotonicNowMs() - preparedStartedAtMs >= PREPARED_OVERLAP_BOUND_MS) {
                     abandonPreparedReplacement(failed = true, reason = PreparedFailureReason.RENDEZVOUS_OVERLAP)
                     return@launch
@@ -5848,7 +5911,12 @@ class Controller internal constructor(
         // [enqueueSeek] holds it, and it runs once on the first frame (or on
         // the predecessor an Auto rollback restored), while a rollback reopen
         // goes to its destination.
+        // The last reversible point. Past `switched()` the deadline no longer
+        // applies: cleanup belongs to the reveal/rollback and settlement owners.
+        if (expirePreparationIfDue()) return false
         if (!preparedLedger.switched()) return false
+        preparationDeadlineJob?.cancel()
+        preparationDeadlineJob = null
         // Armed here rather than at the end of this function. `switched()` is
         // what makes an abandon settle instead of abort, and the settle is
         // gated on this clock — so any window where one is set and the other is
@@ -6280,6 +6348,8 @@ class Controller internal constructor(
     private fun releaseSuccessor() {
         preparedReadinessDeadlineJob?.cancel()
         preparedReadinessDeadlineJob = null
+        preparationDeadlineJob?.cancel()
+        preparationDeadlineJob = null
         // The preparation a boundary asked for is gone with its pipeline.
         if (!preparedLedger.isSwitched) autoBoundaryAttempt = null
         autoStagedPlaylistJob?.cancel()
@@ -7664,7 +7734,8 @@ internal class SharedPlayerController(private val context: android.content.Conte
     }
 
     val owner: SharedPlaybackOwner = SharedPlaybackOwner(scope, { tv.plurx.app.data.SharedDecisionClient.create() }, renderer,
-        preparedHandoff = vm.preferences.value.preparedReplacement)
+        preparedHandoff = vm.preferences.value.preparedReplacement,
+        deadlineClock = android.os.SystemClock::elapsedRealtime)
 
     val sharedCaptions = SharedProgressiveCaptions(api = { vm.api() }, scope = scope,
         currentBinding = { owner.captionReadBinding.value }, player = { active }, mediaOriginMs = { activeOriginMs })

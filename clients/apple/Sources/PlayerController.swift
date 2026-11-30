@@ -799,8 +799,14 @@ final class PlayerController: ObservableObject {
     /// The whole client-side transaction: which staging is live, what is owed
     /// about it, and whether an offered one is a replay. `lazy` because it
     /// holds this controller as its host.
+    ///
+    /// Two clocks, deliberately: the readiness bounds run on the uptime clock
+    /// every other control bound uses, and the server's offer deadline runs on
+    /// `ContinuousClock`, which keeps counting while the device sleeps — as
+    /// the server's own deadline does.
     private(set) lazy var preparedReplacement = PreparedReplacementCoordinator(
-        host: self, now: PlaybackControlSession.monotonicMs)
+        host: self, now: PlaybackControlSession.monotonicMs,
+        deadlineNow: { ContinuousClock.now })
     /// A completed media-segment transaction, never an access-log average.
     struct AutoCompletedTransfer: Sendable {
         let bodyBytes: Int64
@@ -3383,7 +3389,9 @@ final class PlayerController: ObservableObject {
         case .offered(let prepared):
             // Idempotent against the reporter's own return path, which offers
             // the same staging from `onPreparedReplacement`: whichever arrives
-            // second is a replay and builds nothing. The offer decides whether
+            // second is a replay and builds nothing. That path also carries
+            // the answer's send instant, so it is the one that sets the offer
+            // deadline whichever of the two opens the staging. The offer decides whether
             // the prepared path actually took the change — a staging this
             // client has already settled, or one offered while a switch is in
             // flight, changes nothing, and returning true for those would drop
@@ -9696,10 +9704,15 @@ extension PlayerController {
             // viewer-initiated path cannot disagree. A refusal here still
             // settles the staging: an unanswered one holds the server's only
             // preparation slot for 330 seconds.
-            onPreparedReplacement: { [weak self] action in
+            //
+            // Every answer carrying a `prepare` comes through here, replays
+            // included, with its request's send instant: this is where the
+            // offer deadline is set, and where a replay's smaller value
+            // shortens it before the replay is recognised as `.alreadyOpen`.
+            onPreparedReplacement: { [weak self] action, sentAt in
                 guard let self else { return }
                 self.preparedReplacement.offer(
-                    action, filmPositionMs: self.positionForPlaybackIntent()
+                    action, filmPositionMs: self.positionForPlaybackIntent(), sentAt: sentAt
                 )
             },
             onAcknowledgementDelivered: { [weak self] acknowledgement in
@@ -10544,6 +10557,17 @@ extension PlayerController: PreparedSuccessorHost {
                     MainActor.assumeIsolated {
                         self?.preparedReplacement.abandonWithoutFallback(.aborted)
                     }
+                },
+            // An interruption that never backgrounds (a lock that only went
+            // inactive, a system sheet) still lets the offer deadline run on.
+            // Recheck it the moment the app is active again, before the
+            // monitor's next step.
+            NotificationCenter.default
+                .publisher(for: UIApplication.didBecomeActiveNotification)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        _ = self?.preparedReplacement.expireIfDeadlineElapsed()
+                    }
                 }
         ]
     }
@@ -10583,7 +10607,8 @@ extension PlayerController: PreparedSuccessorHost {
             let elapsed = preparedOverlapStartedAtMs.map {
                 max(0, Int(ProcessInfo.processInfo.systemUptime * 1_000) - $0)
             }.map(String.init) ?? "unknown"
-            let cause = preparedItem?.status == .failed ? "item_failed"
+            let cause = preparedReplacement.reversibleDeadlineElapsed() ? "offer_deadline"
+                : preparedItem?.status == .failed ? "item_failed"
                 : preparedOverlapStartedAtMs != nil && preparedOverlapRemainingMs == 0 ? "overlap_deadline"
                 : remaining == 0 ? (preparedReplacement.phase == .building ? "metadata_deadline" : "readiness_deadline")
                 : "unclassified"
@@ -10652,9 +10677,11 @@ extension PlayerController: PreparedSuccessorHost {
             defer { observer.cancel() }
             // Subscribe before the initial status read. The timer uses the
             // coordinator's original open clock, not a fresh six seconds.
+            if self.preparedReplacement.expireIfDeadlineElapsed() { return }
             if item.status == .unknown {
                 let remaining = min(self.preparedReplacement.readinessRemainingMs() ?? 0,
-                                    self.preparedOverlapRemainingMs)
+                                    self.preparedOverlapRemainingMs,
+                                    self.preparedReplacement.reversibleDeadlineRemainingMs() ?? .max)
                 let ready = await withTaskGroup(of: Bool.self) { group in
                     group.addTask { @MainActor in
                         for await event in observer.events {
@@ -10673,6 +10700,7 @@ extension PlayerController: PreparedSuccessorHost {
                 }
                 guard !Task.isCancelled, self.preparedItem === item,
                       self.preparedPlayer === successor else { return }
+                if self.preparedReplacement.expireIfDeadlineElapsed() { return }
                 if !ready {
                     self.preparedReplacement.abandon(.failed)
                     return
@@ -10682,6 +10710,11 @@ extension PlayerController: PreparedSuccessorHost {
                 self.restorePreparedIncumbentBufferPreferenceIfOwnerMoved()
                 guard self.preparedItem === item,
                       self.preparedPlayer === successor else { return }
+                // Each staging step rechecks the server's offer deadline
+                // before it is dispatched, on the sleep-inclusive clock, so a
+                // wake after suspension withdraws at once rather than starting
+                // fresh work on a successor the server may have reaped.
+                if self.preparedReplacement.expireIfDeadlineElapsed() { return }
                 // A boundary preparation whose owner moved on is withdrawn,
                 // not failed.
                 if let boundary = self.autoBoundaryAttempt, !self.autoBoundaryIsCurrent(boundary) {
@@ -10772,7 +10805,8 @@ extension PlayerController: PreparedSuccessorHost {
                 }
                 let delayMs = min(
                     PreparedReplacementBounds.pollMs,
-                    self.preparedReplacement.readinessRemainingMs() ?? PreparedReplacementBounds.pollMs
+                    self.preparedReplacement.readinessRemainingMs() ?? PreparedReplacementBounds.pollMs,
+                    self.preparedReplacement.reversibleDeadlineRemainingMs() ?? PreparedReplacementBounds.pollMs
                 )
                 if delayMs > 0 {
                     try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
@@ -11158,6 +11192,14 @@ extension PlayerController: PreparedSuccessorHost {
         }
         guard Double(abs(realPositionMs() - rendezvous.filmPositionMs)) <= frameDurationSeconds * 1_000 else {
             return preparedCommitFailure(at: "boundary", deltaMs: realPositionMs() - rendezvous.filmPositionMs)
+        }
+        // The last reversible point: the incumbent is still the picture. Past
+        // the server's offer deadline nothing is exposed; the coordinator
+        // settles `failed`. From the promotion below, the deadline no longer
+        // applies and the reveal and settlement owners decide.
+        if preparedReplacement.reversibleDeadlineElapsed(for: action) {
+            noteSurfaceLogOnly("prepared_commit_failed:checkpoint=offer-deadline:delta_ms=unknown")
+            return .expiredBeforeExposure
         }
         restorePreparedIncumbentBufferPreference()
         let incumbentPlayer = player
@@ -11715,6 +11757,14 @@ extension PlayerController: PreparedSuccessorHost {
 
     func preparedSuccessorOwesAnExchange() {
         playbackControl.reportEvidence()
+    }
+
+    /// Local trace only. The server receives the ordinary `failed`; this line
+    /// is what tells a client-side expiry from any other failure in the log.
+    func notePreparedDeadlineExpired(_ action: PreparedReplacementAction, overdueMs: Int) {
+        let phase = String(describing: preparedReplacement.phase)
+        noteSurfaceLogOnly("prepared_successor_expired:reason=expired:stage=\(phase):overdue_ms=\(overdueMs)"
+            + ":automatic=\(autoPreparing)")
     }
 
     /// How long the viewer's picture was interrupted by a fallback.

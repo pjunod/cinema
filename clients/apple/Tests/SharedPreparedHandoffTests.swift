@@ -268,4 +268,78 @@ final class SharedPreparedHandoffTests: XCTestCase {
         await controller.stop()
     }
 
+    // MARK: Offer deadline (AC-5)
+
+    private func offerAction(expiresInMs: UInt64?) -> ControlAction {
+        ControlAction(type: "prepare", actionId: actionId, sessionId: successor,
+            playlistUrl: "/api/v1/hls/\(successor)/index.m3u8", mediaOriginMs: 0,
+            effectiveSelection: EffectiveSelection(qualityAuto: false, height: 720, audioTrack: 1, audioOffsetMs: 0, codec: "server_selected"),
+            expiresInMs: expiresInMs)
+    }
+
+    func testSharedProjectionCarriesTheOfferDeadline() throws {
+        let offer = try SharedPreparedOffer.decode(offerAction(expiresInMs: 287_000),
+            raw: answer(sequence: 3, preparation: "offered", action: prepare(control: control())), predecessor: predecessor)
+        XCTAssertEqual(offer.action.expiresInMs, 287_000)
+        XCTAssertEqual(offer.controlAction.expiresInMs, 287_000, "the Local projection must not drop it")
+        let answered = try XCTUnwrap(SharedPreparedHandoff.answer(.offered(offer, preparation: "offered"), sequence: 3))
+        XCTAssertEqual(answered.action.flatMap(PreparedReplacementAction.init)?.expiresInMs, 287_000)
+        let legacy = try SharedPreparedOffer.decode(offerAction(expiresInMs: nil),
+            raw: answer(sequence: 3, preparation: "offered", action: prepare(control: control())), predecessor: predecessor)
+        XCTAssertNil(legacy.controlAction.expiresInMs)
+    }
+
+    func testProgressAcknowledgementAnswerWithASmallerValueReachesTheCoordinator() async throws {
+        let (playback, plan, client) = try await started()
+        let frozen = try plan.frozenControlSelection()
+        var first = prepare(control: control()); first["expires_in_ms"] = 300_000
+        var later = prepare(control: control()); later["expires_in_ms"] = 20_000
+        let host = DeadlineHost()
+        let origin = ContinuousClock.now
+        var nowMs: Int64 = 0
+        let coordinator = PreparedReplacementCoordinator(host: host, deadlineNow: { origin.advanced(by: .milliseconds(nowMs)) })
+        // The first offer, as the directed change saw it.
+        var offerLane = try channel(playback)
+        let ask = try offerLane.request(nil, sample: sample, selection: frozen)
+        let offerBytes = try answer(sequence: ask.sequence, preparation: "offered", action: first)
+        PreparedHTTP.answer = { _, _ in (200, offerBytes) }
+        guard case .offered(let offer, _) = try await client.control(playback: playback, channel: offerLane, request: ask) else {
+            return XCTFail("first offer not bound")
+        }
+        coordinator.offer(offer.action, filmPositionMs: 0, sentAt: origin)
+        XCTAssertEqual(coordinator.reversibleDeadline, origin.advanced(by: .milliseconds(297_000)))
+        // A `metadata_ready` progress report on the predecessor channel; B's
+        // answer re-renders the live staging with less time left.
+        let progress = try offerLane.request(nil, sample: sample, selection: frozen,
+            acknowledgement: ActionAcknowledgement(actionId: actionId, state: .metadataReady))
+        let progressBytes = try answer(sequence: progress.sequence, preparation: "offered", action: later)
+        PreparedHTTP.answer = { _, _ in (200, progressBytes) }
+        nowMs = 5_000
+        let sentAt = origin.advanced(by: .milliseconds(5_000))
+        let outcome = try await client.control(playback: playback, channel: offerLane, request: progress)
+        SharedPreparedHandoff.routeProgressAnswer(outcome, sentAt: sentAt, to: coordinator)
+        XCTAssertEqual(coordinator.reversibleDeadline, origin.advanced(by: .milliseconds(22_000)),
+                       "send instant + 20 s - 3 s reserve, earlier than the first offer's")
+        // A replayed answer whose stored bytes carry no TTL keeps the earlier one.
+        let replay = try answer(sequence: progress.sequence, preparation: "offered", action: prepare(control: control()))
+        PreparedHTTP.answer = { _, _ in (200, replay) }
+        let replayed = try await client.control(playback: playback, channel: offerLane, request: progress)
+        SharedPreparedHandoff.routeProgressAnswer(replayed, sentAt: origin.advanced(by: .milliseconds(6_000)), to: coordinator)
+        XCTAssertEqual(coordinator.reversibleDeadline, origin.advanced(by: .milliseconds(22_000)))
+        nowMs = 22_000
+        XCTAssertTrue(coordinator.expireIfDeadlineElapsed())
+        XCTAssertEqual(coordinator.pendingAcknowledgement?.state, .failed)
+    }
+}
+
+/// The smallest host the coordinator needs: it builds nothing real.
+@MainActor
+private final class DeadlineHost: PreparedSuccessorHost {
+    func startPreparedSuccessor(_ action: PreparedReplacementAction, filmPositionMs: Int) -> Bool { true }
+    func discardPreparedSuccessor() {}
+    func commitPreparedSuccessor(_ action: PreparedReplacementAction) async -> PreparedCommitOutcome { .refused }
+    func fallBackToInPlaceReplacement(_ action: PreparedReplacementAction) {}
+    func preparedSuccessorOwesAnExchange() {}
+    func notePreparedSuccessorAbandoned(_ reason: PreparedReplacementAbandonment) {}
+    func recordPreparedFallbackInterruption(ms: Int) {}
 }

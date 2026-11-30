@@ -247,9 +247,12 @@ final class PlaybackControlSession {
         // The prepared-handoff return path. A `prepare` reaches the player
         // already proven whole — the reporter refuses a malformed one as a
         // protocol violation before this is called — so the player never has
-        // to ask whether a field is present.
-        onPreparedReplacement: @escaping @MainActor @Sendable (PreparedReplacementAction)
-            -> Void = { _ in },
+        // to ask whether a field is present. Every response carrying one
+        // arrives here, replays included, with the sleep-inclusive instant its
+        // request was sent at: that is the origin of the offer's deadline, and
+        // a replay's smaller `expires_in_ms` is how that deadline shortens.
+        onPreparedReplacement: @escaping @MainActor @Sendable (PreparedReplacementAction, ContinuousClock.Instant)
+            -> Void = { _, _ in },
         // An exchange carrying this settlement came back. Until it does, the
         // player keeps the same acknowledgement on every snapshot, which is
         // what makes a commit impossible to lose to coalescing.
@@ -385,7 +388,7 @@ final class PlaybackControlSession {
                         guard self?.activeGeneration == generation,
                               exchange.capture.hasSameIntent(as: latest.load())
                         else { return }
-                        onPreparedReplacement(prepared)
+                        onPreparedReplacement(prepared, exchange.sentAt)
                     }
                 }
                 guard let action = exchange.response?.action,

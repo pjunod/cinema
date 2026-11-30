@@ -135,10 +135,15 @@ Revised after Astra review R-3B9AA7CB round 1 (findings F-1 to F-6).
         counts, even for the same action: `directed-change.js:778-835` matches
         replies by attachment and intent generation, which a sleep does not change,
         so the request's send epoch is checked as well.
-      - Revalidation **withdraws** if the matching response carries no
-        `expires_in_ms`, carries zero, or no longer carries the action. A second
-        discontinuity before it completes invalidates that attempt and starts
-        another.
+      - Revalidation **withdraws** only when the matching response carries
+        `expires_in_ms: 0`. A current reply that leaves the field out, or leaves
+        the action out, does not complete revalidation and does not withdraw:
+        the staging stays held and the client asks for another exchange.
+        Absence is not evidence of withdrawal (F-4), and replies without the
+        field are expected from an older relay or a replayed answer (F-8).
+        Holding is safe because the high-water deadline keeps running and
+        exposure withdraws a staging still revalidating. A second discontinuity
+        before revalidation completes starts it again.
       - **Limits.** This is best-effort. A browser can still suspend a tab in a way
         no event or clock reveals. The server's own deadline, its refusal of a late
         commit and the 410 on reaped segments remain the backstop. These web checks
@@ -253,7 +258,8 @@ change.
   - **Web revalidation:**
     - a response built before a sleep and delivered after the wake never counts
       as revalidation;
-    - revalidation whose response has no `expires_in_ms` withdraws;
+    - revalidation whose response has no `expires_in_ms`, or no offer, holds the
+      staging and asks again; an explicit zero withdraws;
     - a frozen `performance.now()` plus a backwards `Date.now()` step never gives
       elapsed time back, and forces revalidation;
     - a second discontinuity during revalidation restarts it.

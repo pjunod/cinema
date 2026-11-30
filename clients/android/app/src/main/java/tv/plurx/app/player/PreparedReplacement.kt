@@ -86,7 +86,40 @@ internal data class ControlAnswer(
     val action: ControlAction?,
     /** `delivery.preparation`, null on a server or relay that never sends it. */
     val preparation: String?,
+    /** Sleep-inclusive send instant of the request this answered; null when unstamped. */
+    val requestSentAtMs: Long? = null,
 )
+
+/**
+ * Held back from the server's `expires_in_ms` so the client stops reversible
+ * work while there is still time for a `committed` to reach the owner and win
+ * its compare-and-swap before the staging is reaped.
+ *
+ * A tunable heuristic, not a measurement: it covers one control round trip
+ * plus the switch's own first-frame proof on the slow measured devices, and is
+ * tiny beside the server's 330 s staging life. The server subtracts nothing
+ * (`PREPARATION-DEADLINE-ON-THE-WIRE.md`, resolved question 1).
+ */
+internal const val PREPARATION_COMMIT_RESERVE_MS = 3_000L
+
+/**
+ * The local reversible-phase deadline for one response carrying a `prepare`:
+ * the send instant of the request it answered, plus the server's remaining
+ * time, less [reserveMs]. Both instants are on the same sleep-inclusive clock
+ * (`SystemClock.elapsedRealtime`), because the server's deadline keeps running
+ * while the device sleeps. Null when either is unknown — no deadline, today's
+ * behaviour.
+ */
+internal fun preparationLocalDeadlineMs(
+    sentAtMs: Long?,
+    expiresInMs: Long?,
+    reserveMs: Long = PREPARATION_COMMIT_RESERVE_MS,
+): Long? {
+    if (sentAtMs == null || expiresInMs == null) return null
+    val budget = expiresInMs.coerceAtLeast(0) - reserveMs
+    // Saturate rather than wrap: a u64 on the wire can exceed what fits.
+    return if (budget > 0 && sentAtMs > Long.MAX_VALUE - budget) Long.MAX_VALUE else sentAtMs + budget
+}
 
 /**
  * The viewer tapped a different rung; wait for the server to offer a successor.
@@ -117,8 +150,11 @@ internal class PreparedOfferWait(
         /** Nothing decided yet. [nextExchangeMs] is how long to wait before looking again. */
         data class KeepWaiting(val nextExchangeMs: Long) : Step
 
-        /** The server named a successor. */
-        data class Offered(val action: ControlAction) : Step
+        /**
+         * The server named a successor. [requestSentAtMs] is the send instant
+         * of the request whose response carried it, the deadline's anchor.
+         */
+        data class Offered(val action: ControlAction, val requestSentAtMs: Long? = null) : Step
 
         /** Take the ordinary reopen. [reason] is `declined` or `timed_out`. */
         data class Reopen(val reason: String) : Step
@@ -154,7 +190,7 @@ internal class PreparedOfferWait(
         // advice about a decision; a `prepare` action *is* the decision.
         if (action != null && action.type == PlaybackControl.PREPARE_ACTION_TYPE) {
             lastPreparation = answer.preparation ?: PREPARATION_OFFERED
-            return Step.Offered(action)
+            return Step.Offered(action, answer.requestSentAtMs)
         }
         lastPreparation = answer.preparation
         val first = !sawAcceptedAnswer
@@ -514,6 +550,13 @@ internal enum class PreparedFailureReason {
     UNSPECIFIED, CONSTRUCTION_OVERLAP, OVERLAP_WATCHDOG, PLAYER_ERROR,
     AUTO_READINESS_REVOKED, READINESS_OVERLAP, RENDEZVOUS_OVERLAP,
     RENDEZVOUS_EXHAUSTED, COMMIT_OVERLAP, AUTO_COMMIT_REVOKED,
+
+    /**
+     * The server's preparation deadline (less the commit reserve) passed while
+     * the handoff was still reversible. Local only: the wire carries the
+     * ordinary `failed`, and this name reaches only the client log.
+     */
+    EXPIRED,
 }
 
 /** A failure snapshot describes the observed wait gate, not an inferred decoder fault. */
@@ -642,7 +685,57 @@ internal class PreparedReplacementLedger {
     val isSwitched: Boolean
         get() = phase == PreparationPhase.SWITCHED
 
-    fun offer(inbound: ControlAction): PreparationOffer {
+    /**
+     * The live preparation's local reversible-phase deadline, on the caller's
+     * sleep-inclusive clock, or null when the server sent no `expires_in_ms`
+     * (or the offer was not stamped). Only ever shortened while reversible.
+     */
+    var deadlineMs: Long? = null
+        private set
+
+    /**
+     * Whether the reversible phase of [forActionId] has run out of server
+     * budget at [nowMs]. False once the preparation is switched or terminal:
+     * the deadline governs only staging, never exposure or settlement, so a
+     * stale timer that asks after the switch is told no.
+     */
+    fun reversibleDeadlinePassed(nowMs: Long, forActionId: String? = actionId): Boolean {
+        if (forActionId == null || forActionId != actionId) return false
+        if (!isLive || isSwitched) return false
+        val deadline = deadlineMs ?: return false
+        return nowMs >= deadline
+    }
+
+    /** Time left before [deadlineMs] while reversible; null when there is none to keep. */
+    fun reversibleRemainingMs(nowMs: Long): Long? {
+        if (!isLive || isSwitched) return null
+        val deadline = deadlineMs ?: return null
+        return (deadline - nowMs).coerceAtLeast(0)
+    }
+
+    /**
+     * A later response for the live preparation's own `action_id` recomputes
+     * the deadline and keeps the earlier one: shorten, never lengthen. A
+     * response without `expires_in_ms` (a replayed stored body, an older
+     * relay) changes nothing. Returns whether the deadline moved.
+     */
+    fun tighten(inbound: ControlAction, sentAtMs: Long?): Boolean {
+        if (inbound.type != PlaybackControl.PREPARE_ACTION_TYPE) return false
+        if (inbound.actionId == null || inbound.actionId != actionId) return false
+        if (!isLive || isSwitched) return false
+        val candidate = preparationLocalDeadlineMs(sentAtMs, inbound.expiresInMs) ?: return false
+        val current = deadlineMs
+        if (current != null && current <= candidate) return false
+        deadlineMs = candidate
+        return true
+    }
+
+    /**
+     * [sentAtMs] is the sleep-inclusive send instant of the request whose
+     * response carried [inbound]; with its `expires_in_ms` it sets (for a new
+     * preparation) or shortens (for the same one) [deadlineMs].
+     */
+    fun offer(inbound: ControlAction, sentAtMs: Long? = null): PreparationOffer {
         if (!inbound.preparedPayloadIsValid) return PreparationOffer.Refuse
         // Nothing replaces a preparation the viewer is already watching. Without
         // this the switched-but-unsettled window takes the "supersedes" branch,
@@ -657,7 +750,14 @@ internal class PreparedReplacementLedger {
         // preparation and builds a third pipeline over the one the viewer is
         // watching. A repeat of an id this ledger has seen is the same
         // preparation whatever became of it.
-        if (inbound.actionId == actionId) return PreparationOffer.Same
+        //
+        // The same id still shortens a running deadline before returning:
+        // otherwise a duplicate offer with less time left would be dropped
+        // here and the timer would outlive the server's staging.
+        if (inbound.actionId == actionId) {
+            tighten(inbound, sentAtMs)
+            return PreparationOffer.Same
+        }
         // A live preparation the viewer never got is abandoned explicitly.
         // Leaving it to the 330 s deadline holds this session's one preparation
         // slot for the rest of the session, so it gets exactly one, ever.
@@ -665,6 +765,7 @@ internal class PreparedReplacementLedger {
         actionId = inbound.actionId
         action = inbound
         phase = PreparationPhase.STAGED
+        deadlineMs = preparationLocalDeadlineMs(sentAtMs, inbound.expiresInMs)
         return PreparationOffer.Start(inbound, owed)
     }
 
