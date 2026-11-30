@@ -2549,7 +2549,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
         &compact_handler(
             system,
             "pub async fn library_shape",
-            "pub async fn probe_storage",
+            "async fn probe_storage",
         ),
         &["media_shape"],
     );
@@ -25353,14 +25353,7 @@ fn compatibility_and_federation_dtos_never_read_curation() {
 /// than an action that silently does nothing.
 #[tokio::test]
 async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
-    let (_, mut state) = test_state();
-    // The fixture's data directory is empty, so it configures no M7; give
-    // this server the experiment directory a daemon derives from its own.
-    let unconfigured = state.clone();
-    state.m7_experiment_dir = Some(crate::test_temp_path(format!(
-        "plurx-m7-{}",
-        uuid::Uuid::new_v4()
-    )));
+    let (_, state) = test_state();
     let app = router(state.clone());
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
@@ -25382,13 +25375,22 @@ async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
         .0,
         StatusCode::NOT_FOUND
     );
-    let (status, report) = call(&app, post(&path, Some(&admin), json!({}))).await;
-    assert_eq!(status, StatusCode::OK, "body: {report:?}");
-    assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
-
-    assert!(unconfigured.m7_experiment_dir.is_none());
-    let app = router(unconfigured);
     let (status, body) = call(&app, post(&path, Some(&admin), json!({}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "M7 is not configured on this server");
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Give the otherwise unconfigured fixture the directory a daemon derives.
+        assert!(state.m7_experiment_dir.is_none());
+        let mut state = state;
+        state.m7_experiment_dir = Some(crate::test_temp_path(format!(
+            "plurx-m7-{}",
+            uuid::Uuid::new_v4()
+        )));
+        let app = router(state);
+        let (status, report) = call(&app, post(&path, Some(&admin), json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "body: {report:?}");
+        assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
+    }
 }

@@ -1,6 +1,6 @@
 //! Durable transaction state machine. All mutations require a held native coordination lock.
 use crate::{
-    installation::InstallationV1,
+    installation::{InstallMethod, InstallationV1, RECOVERY},
     ipc::BoundDaemon,
     process,
     protocol::*,
@@ -151,18 +151,37 @@ impl JournalV1 {
     }
 }
 /// Shared read-only refusal for preflight and transaction creation.
-pub fn ensure_resolved(active: Option<&JournalV1>) -> Result<()> {
+pub fn ensure_resolved(i: &InstallationV1, active: Option<&JournalV1>) -> Result<()> {
     if let Some(j) = active.filter(|j| !j.terminal()) {
         return Err(Error::new(
             ErrorCode::Busy,
-            format!(
-                "installation has unresolved transaction {} at {:?}; run plurx-recovery --transaction {}",
-                j.transaction_id, j.phase, j.transaction_id
+            recovery_message(
+                i,
+                j,
+                format!(
+                    "installation has unresolved transaction {} at {:?}",
+                    j.transaction_id, j.phase
+                ),
             ),
         ));
     }
     Ok(())
 }
+fn recovery_message(i: &InstallationV1, j: &JournalV1, mut message: String) -> String {
+    if matches!(i.method, InstallMethod::LinuxDeb | InstallMethod::LinuxRpm)
+        && matches!(
+            j.phase,
+            Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop
+        )
+    {
+        message.push_str(&format!(
+            "; run sudo {RECOVERY} --transaction {}",
+            j.transaction_id
+        ));
+    }
+    message
+}
+
 pub struct TransactionStore {
     pub root: SecureDir,
     pub transactions: SecureDir,
@@ -198,6 +217,26 @@ impl TransactionStore {
         }
         Ok(j)
     }
+    pub fn recovery_target(&self, i: &InstallationV1, id: &str) -> Result<JournalV1> {
+        let journal = self.load(id)?;
+        if journal.installation_id != i.installation_id {
+            return Err(Error::new(
+                ErrorCode::RecoveryRequired,
+                "requested transaction belongs to another installation",
+            ));
+        }
+        // A printed command can outlive the active pointer. A terminal journal
+        // is a read-only success, even after another operation has begun.
+        if !journal.terminal()
+            && self.active()?.as_ref().map(|j| j.transaction_id.as_str()) != Some(id)
+        {
+            return Err(Error::new(
+                ErrorCode::RecoveryRequired,
+                "requested transaction is unresolved and is no longer active for this installation",
+            ));
+        }
+        Ok(journal)
+    }
     pub fn save(&self, journal: &JournalV1) -> Result<()> {
         journal.validate_identity()?;
         self.dir(&journal.transaction_id)?
@@ -210,7 +249,7 @@ impl TransactionStore {
         operation: Operation,
         candidate: Option<&VerifiedManifest>,
     ) -> Result<JournalV1> {
-        ensure_resolved(self.active()?.as_ref())?;
+        ensure_resolved(i, self.active()?.as_ref())?;
         let observed = supervisor::observe(i)?;
         if !observed.stopped() && observed.process.is_none() {
             return Err(Error::new(
@@ -460,9 +499,13 @@ pub fn guard(i: &InstallationV1) -> Result<()> {
         }
         _ => Err(Error::new(
             ErrorCode::RecoveryRequired,
-            format!(
-                "transaction {} at {:?} holds daemon startup; run plurx-recovery --transaction {}",
-                j.transaction_id, j.phase, j.transaction_id
+            recovery_message(
+                i,
+                &j,
+                format!(
+                    "transaction {} at {:?} holds daemon startup",
+                    j.transaction_id, j.phase
+                ),
             ),
         )),
     }

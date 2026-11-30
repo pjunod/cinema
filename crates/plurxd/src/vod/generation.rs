@@ -1673,8 +1673,8 @@ async fn run_generation(
 
 /// Why this generation's muxer init cannot serve a recipe planned from a v3
 /// copy index, or `None` when it can (or the recipe has no sealed contract).
-/// The served init is `promote_from(muxer, index.promotion)`; the seal
-/// published the contract of that same promotion.
+/// The seal published a video-only init. A muxed generation may add
+/// compatible file-type brands when it includes audio.
 pub(super) fn sealed_init_refusal(
     recipe: &Recipe,
     index: Option<&FragmentIndex>,
@@ -1686,15 +1686,39 @@ pub(super) fn sealed_init_refusal(
             "the recipe names a sealed init contract but carries no index".to_owned(),
         ));
     };
-    match crate::copy_normalization::served_init_contract_sha256(muxer, &index.promotion) {
-        Ok(served) if served == sealed => None,
-        Ok(served) => Some(SealedInitRefusal::Mismatch(format!(
-            "this engine's promoted init has contract {served}, and the index was sealed with {sealed}"
-        ))),
-        Err(error) => Some(SealedInitRefusal::Unverifiable(format!(
+    let mut served = muxer.clone();
+    if let Err(error) = crate::copy_normalization::normalize_init(&mut served, &index.promotion) {
+        return Some(SealedInitRefusal::Unverifiable(format!(
             "this engine's init cannot be promoted with the sealed inputs: {error}"
-        ))),
+        )));
     }
+    let exact = match plurx_core::fmp4::copy_video_init_contract_sha256(&served) {
+        Ok(digest) => digest,
+        Err(error) => {
+            return Some(SealedInitRefusal::Unverifiable(format!(
+                "this engine's promoted init does not have a valid video contract: {error}"
+            )));
+        }
+    };
+    if exact == sealed {
+        return None;
+    }
+    // Keep the persisted digest byte-exact. Only the muxed output can use
+    // the companion digest, which removes audio-added brands and still
+    // checks the same video sample descriptions, track defaults and timing.
+    if !recipe.audio_excluded
+        && served
+            .tracks
+            .iter()
+            .any(|track| track.kind == plurx_core::fmp4::TrackKind::Audio)
+        && plurx_core::fmp4::copy_video_companion_init_sha256(&served)
+            .is_ok_and(|digest| digest == sealed)
+    {
+        return None;
+    }
+    Some(SealedInitRefusal::Mismatch(format!(
+        "this engine's promoted init has contract {exact}, and the index was sealed with {sealed}"
+    )))
 }
 
 /// Why a generation does not serve its v3 recipe. Either way the generation
