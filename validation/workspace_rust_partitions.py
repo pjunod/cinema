@@ -1,15 +1,18 @@
 """Run and verify every exact Cargo target in the official release matrix."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
+import tempfile
 
 # Cargo launches the runner from each member's directory.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from validation import rust_units
 from validation import workspace_rust_execute as workspace
 
 
@@ -63,7 +66,17 @@ def run_partition(name: str) -> None:
     runner = shlex.join([sys.executable, str(Path(__file__).resolve()), "--target"])
     env = {**os.environ, workspace.RUNNER_VARIABLE: runner}
     command = ["cargo", "test", *workspace.WORKSPACE, "--no-fail-fast"]
-    subprocess.run([*command, "--lib", "--bins", "--tests"], cwd=workspace.ROOT, env=env, check=True)
+    # Like ordinary Rust shards, daemon custody fixtures need the checkout's
+    # local filesystem. The container's default /tmp is on the overlay.
+    scratch = (
+        tempfile.TemporaryDirectory(prefix="daemon-tmp-", dir=OUTPUT)
+        if name == "daemon" else nullcontext()
+    )
+    with scratch as directory:
+        if directory is not None:
+            rust_units.require_test_disk(directory)
+            env["TMPDIR"] = directory
+        subprocess.run([*command, "--lib", "--bins", "--tests"], cwd=workspace.ROOT, env=env, check=True)
 
     assigned = {key for key in targets.values() if partition(key) == name}
     passed = {marker.read_text() for marker in OUTPUT.glob("passed-*")}
