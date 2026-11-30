@@ -146,11 +146,15 @@ fn caps() -> Value {
 }
 
 async fn start(cluster: &Cluster, file: i64, playback: &str) -> Value {
+    // The web viewer gives decision and all Create attempts one 20 s
+    // preparation lifetime. Every retry joins the original durable request.
+    let deadline = Instant::now() + Duration::from_secs(20);
     let decision = cluster
         .client
         .post(format!("{}/api/v1/files/{file}/decision", cluster.a_base))
         .bearer_auth(&cluster.token)
         .json(&json!({"caps": caps()}))
+        .timeout(deadline.saturating_duration_since(Instant::now()))
         .send()
         .await
         .expect("negotiate the ordinary Dolby Vision starter");
@@ -178,37 +182,85 @@ async fn start(cluster: &Cluster, file: i64, playback: &str) -> Value {
     let sessions = delivery["sessions_url"]
         .as_str()
         .expect("negotiated sessions URL");
-    let response = cluster
-        .client
-        .post(wire_url(&cluster.a_base, sessions))
-        .bearer_auth(&cluster.token)
-        .json(&json!({
-            "playback_id": playback,
-            "copy": true,
-            "aac": delivery["aac"],
-            "preserve_dolby_vision": delivery["preserve_dolby_vision"],
-            "quality_auto": true,
-            "caps": caps(),
-            "intent": {
-                "lifetime_id": uuid::Uuid::new_v4(),
-                "recipe_revision": 1,
-                "destination_revision": 1,
-                "transport_revision": 1,
-                "selection": {
-                    "quality": {"mode":"auto", "height":height, "candidate_id":candidate_id},
-                    "codec":"hevc", "dynamic_range":"dolby_vision",
-                    "audio_track":null, "audio_offset_ms":0,
-                    "subtitles":{"mode":"off"}
-                }
+    let url = wire_url(&cluster.a_base, sessions);
+    let request = json!({
+        "request_id": uuid::Uuid::new_v4(),
+        "playback_id": playback,
+        "copy": true,
+        "aac": delivery["aac"],
+        "preserve_dolby_vision": delivery["preserve_dolby_vision"],
+        "quality_auto": true,
+        "caps": caps(),
+        "intent": {
+            "lifetime_id": uuid::Uuid::new_v4(),
+            "recipe_revision": 1,
+            "destination_revision": 1,
+            "transport_revision": 1,
+            "selection": {
+                "quality": {"mode":"auto", "height":height, "candidate_id":candidate_id},
+                "codec":"hevc", "dynamic_range":"dolby_vision",
+                "audio_track":null, "audio_offset_ms":0,
+                "subtitles":{"mode":"off"}
             }
-        }))
-        .send()
-        .await
-        .expect("ordinary FEL source start");
-    let status = response.status();
-    let body = response.text().await.expect("start body");
-    assert_eq!(status, StatusCode::OK, "{body}{}", cluster.logs());
-    let response: Value = serde_json::from_str(&body).expect("start response");
+        }
+    });
+    let response: Value = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "FEL preparation deadline expired{}",
+            cluster.logs()
+        );
+        let response = cluster
+            .client
+            .post(url.clone())
+            .bearer_auth(&cluster.token)
+            .header(
+                "x-plurx-startup-remaining-ms",
+                remaining.as_millis().to_string(),
+            )
+            .json(&request)
+            .timeout(remaining)
+            .send()
+            .await
+            .expect("ordinary FEL source start");
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs);
+        let body = response.text().await.expect("start body");
+        let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| {
+            panic!(
+                "invalid FEL Create response ({status}): {body}{}",
+                cluster.logs()
+            )
+        });
+        if status == StatusCode::OK {
+            break payload;
+        }
+        let code = payload["code"].as_str();
+        assert!(
+            status == StatusCode::SERVICE_UNAVAILABLE
+                && matches!(code, Some("media_owner_transition" | "startup_timeout")),
+            "FEL Create returned {status}: {body}{}",
+            cluster.logs()
+        );
+        let delay = retry_after.expect("a retryable Create must supply Retry-After");
+        assert!(
+            delay < deadline.saturating_duration_since(Instant::now()),
+            "FEL Create exhausted its deadline: {body}{}",
+            cluster.logs()
+        );
+        println!(
+            "Replaying original FEL Create after {}",
+            code.unwrap_or("unknown")
+        );
+        tokio::time::sleep(delay).await;
+    };
     assert_eq!(response["quality_candidate_id"], candidate_id, "{response}");
     assert_eq!(
         response["enhancement"]["active"],
