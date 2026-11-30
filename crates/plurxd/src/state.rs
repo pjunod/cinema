@@ -62,10 +62,10 @@ static FRAGMENT_INDEX_REFUSED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_GONE: AtomicU64 = AtomicU64::new(0);
 
 // Construct each future outside its caller's poll frame. In debug builds,
-// storing the worker futures by value makes the joined task's stack demand
-// depend on the sum of its branches, even during idle startup.
+// constructing worker futures by value can use stack space even on paths
+// that return before reaching the construction.
 #[inline(never)]
-fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+pub(crate) fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
     Box::pin(make())
 }
 
