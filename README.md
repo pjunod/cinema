@@ -1,7 +1,7 @@
 # noirr cinema
 
-[![PR gate](../badges-pr-ci/ci.svg)](docs/DEVELOPMENT_PIPELINE.md)
-[![PR lint](../badges-pr-lint/lint.svg)](docs/VALIDATION.md)
+[![PR gate](https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-pr-ci/ci.svg)](docs/DEVELOPMENT_PIPELINE.md)
+[![PR lint](https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-pr-lint/lint.svg)](docs/VALIDATION.md)
 [![unit coverage](https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges/coverage.svg)](docs/VALIDATION.md)
 
 A self-hosted media server for movies, TV, anime, ebooks, audiobooks, home

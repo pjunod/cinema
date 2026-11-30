@@ -2225,8 +2225,8 @@ assert.equal(context.ACT_TIMER, null);
 
         readme = read("README.md")
         for badge in (
-            "../badges-pr-ci/ci.svg",
-            "../badges-pr-lint/lint.svg",
+            "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-pr-ci/ci.svg",
+            "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-pr-lint/lint.svg",
             "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges/coverage.svg",
         ):
             self.assertIn(badge, readme)
