@@ -140,8 +140,8 @@ const CACHE_SUSPECT_BPS: f64 = 64e9;
 /// and mean "could not measure", never "zero".
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StorageReport {
-    /// False before the probe has run — which is its state for the first few
-    /// seconds of every boot, and forever if it was never asked to.
+    /// False until an admin asks for a measurement. Nothing measures at
+    /// start, so this is every daemon's state until then.
     pub ran: bool,
     pub mounts: Vec<MountSample>,
     /// Unix seconds. A NAS reachable over a contended link is not the same

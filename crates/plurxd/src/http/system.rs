@@ -769,11 +769,12 @@ pub async fn library_shape(
 
 /// Measure every library's storage and record the result on `state`.
 ///
-/// Shared by the boot task and the admin re-run so there is one definition of
-/// what "the storage numbers" are. Roots come from the library table rather
+/// Runs only when an admin asks (`remeasure_storage`), never at start: it
+/// reads media from every root without a source lease, so it must not run
+/// unattended beside playback. Roots come from the library table rather
 /// than from a config path: what matters is the storage plurx will actually
 /// read media from, which is exactly the set of paths libraries point at.
-pub async fn probe_storage(state: AppState, sustained_secs: f64) {
+async fn probe_storage(state: AppState, sustained_secs: f64) {
     let roots: Vec<std::path::PathBuf> = match state.store.list_libraries().await {
         Ok(libs) => libs.into_iter().flat_map(|l| l.paths).collect(),
         Err(e) => {
@@ -806,8 +807,7 @@ pub async fn probe_storage(state: AppState, sustained_secs: f64) {
 pub struct StorageQuery {
     /// Seconds of continuous reading, per mount, on top of the quick probe.
     /// Absent or `0` is the quick probe alone. This costs real I/O — seconds
-    /// × the read rate × the number of mounts — so it is opt-in and never
-    /// happens at boot.
+    /// × the read rate × the number of mounts — so it is opt-in.
     #[serde(default)]
     pub sustained: Option<f64>,
 }
