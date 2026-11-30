@@ -576,6 +576,10 @@ impl Sink for FiniteSink<'_> {
         )
         .await?;
         if entry == self.first_entry {
+            #[cfg(target_os = "linux")]
+            self.stop.update_trial_startup(
+                super::super::finite_policy::TrialStartupWork::first_segment_published,
+            );
             tracing::debug!(
                 target: "plurx_core::adaptive_resources::finite_startup",
                 phase = "first_segment_published",
@@ -667,17 +671,31 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ProducerWaitTimed
         let this = &mut *self;
         let before = buf.filled().len();
         let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
-        if poll.is_pending() {
-            if this.blocked_since.is_none() && !this.first_output_seen {
-                tracing::debug!(
-                    target: "plurx_core::adaptive_resources::finite_startup",
-                    phase = "first_pipe_wait",
-                    "original finite producer startup"
-                );
+        // Tokio can also return Pending to yield a task that has exhausted
+        // its cooperative budget. That yield is not a wait on the encoder.
+        if poll.is_pending() && tokio::task::coop::has_budget_remaining() {
+            if this.blocked_since.is_none() {
+                let now = Instant::now();
+                this.blocked_since = Some(now);
+                #[cfg(target_os = "linux")]
+                this.control
+                    .update_trial_startup(|work| work.begin_pipe_wait(now));
+                if !this.first_output_seen {
+                    tracing::debug!(
+                        target: "plurx_core::adaptive_resources::finite_startup",
+                        phase = "first_pipe_wait",
+                        "original finite producer startup"
+                    );
+                }
             }
-            this.blocked_since.get_or_insert_with(Instant::now);
         } else {
-            let blocked = this.blocked_since.take().map(|since| since.elapsed());
+            let blocked = this.blocked_since.take().map(|since| {
+                let now = Instant::now();
+                #[cfg(target_os = "linux")]
+                this.control
+                    .update_trial_startup(|work| work.end_pipe_wait(now));
+                now.saturating_duration_since(since)
+            });
             if let Some(wait) = blocked {
                 this.control.producer_waited(wait);
             }

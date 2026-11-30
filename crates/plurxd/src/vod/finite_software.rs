@@ -1957,6 +1957,29 @@ async fn run_body(
     }
 }
 
+/// Follow the writer's measured clock while keeping a wall deadline for
+/// leaving the full useful window before stop.
+async fn wait_trial_startup_expiry(owner: &SoftwareVodOwner, first_output_by: Instant) {
+    loop {
+        let Some(changed) = owner.trial_startup_work_changed() else {
+            return;
+        };
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let Ok(work_by) = owner.trial_startup_work_deadline() else {
+            return;
+        };
+        if Instant::now() >= first_output_by {
+            return;
+        }
+        let deadline = work_by.map_or(first_output_by, |by| by.min(first_output_by));
+        tokio::select! {
+            () = &mut changed => {}
+            () = tokio::time::sleep_until(deadline.into()) => {}
+        }
+    }
+}
+
 /// This is the existing driver, before its original Adopt publication. No
 /// new worker/readers may enter while the owned idle lane is held.
 async fn observe_prepared_trial(
@@ -1976,7 +1999,9 @@ async fn observe_prepared_trial(
     };
     let stopped_at = tokio::time::Instant::from_std(trial.allocation.stop_by);
     let adopt_at = tokio::time::Instant::from_std(trial.allocation.adopt_by);
-    let startup_at = tokio::time::Instant::from_std(trial.startup_by);
+    let Some(first_output_by) = trial.allocation.first_verified_output_by() else {
+        return false;
+    };
     let mut started = false;
     let mut next_pressure_at = tokio::time::Instant::now();
     // Fail closed until the first actual sample; every later candidate
@@ -1987,14 +2012,15 @@ async fn observe_prepared_trial(
             biased;
             () = trial.stop.cancelled() => return false,
             () = tokio::time::sleep_until(stopped_at) => return false,
-            () = tokio::time::sleep_until(startup_at), if !started => return false,
+            () = wait_trial_startup_expiry(owner, first_output_by), if !started => return false,
             () = tokio::time::sleep_until(next_pressure_at) => {
-                let cutoff = if started { stopped_at } else { startup_at.min(stopped_at) };
+                let cutoff = if started { stopped_at.into_std() } else { first_output_by };
                 pressured = tokio::select! {
                     biased;
                     () = trial.stop.cancelled() => return false,
-                    () = tokio::time::sleep_until(cutoff) => return false,
-                    result = owner.trial_hard_pressure(cutoff.into_std()) => result,
+                    () = tokio::time::sleep_until(stopped_at) => return false,
+                    () = wait_trial_startup_expiry(owner, first_output_by), if !started => return false,
+                    result = owner.trial_hard_pressure(cutoff) => result,
                 };
                 next_pressure_at = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
                 monitor.poll(Instant::now(), pressured)
@@ -2010,10 +2036,17 @@ async fn observe_prepared_trial(
                     return false;
                 }
                 if !materialized { continue; }
-                if !started && Instant::now() >= trial.startup_by {
-                    return false;
+                if !started {
+                    if !owner.trial_startup_work_verified() || Instant::now() >= first_output_by {
+                        return false;
+                    }
+                    started = true;
+                    tracing::debug!(
+                        target: "plurxd::vodserve",
+                        rendition = %rendition.key,
+                        "original finite trial verified its first segment"
+                    );
                 }
-                started = true;
                 let now = Instant::now();
                 if let TrialProgress::Abort(_) = monitor.poll(now, pressured) {
                     return false;

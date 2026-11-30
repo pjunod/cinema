@@ -317,6 +317,7 @@ pub struct FiniteTrialPermit {
     key: super::finite_policy::FiniteTrialKey,
     memory: FiniteTrialMemoryEnvelope,
     allocation: crate::resource_policy::TrialAllocation,
+    issued_at: Instant,
     startup_by: Instant,
     original: crate::cluster::clock::ContinuousDeadline,
 }
@@ -447,6 +448,7 @@ impl NodeResourceRuntime {
             key,
             memory,
             allocation,
+            issued_at: now,
             startup_by: now
                 .checked_add(startup)
                 .ok_or(TrialRefusal::DeadlineBudget)?,
@@ -464,7 +466,16 @@ pub(in crate::adaptive_resources::runtime) struct FiniteControl {
     task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     #[cfg(target_os = "linux")]
     timing: std::sync::Mutex<super::finite_policy::FiniteTimingWitness>,
+    #[cfg(target_os = "linux")]
+    trial_startup: Option<TrialStartupControl>,
 }
+
+#[cfg(target_os = "linux")]
+struct TrialStartupControl {
+    work: std::sync::Mutex<super::finite_policy::TrialStartupWork>,
+    changed: tokio::sync::Notify,
+}
+
 impl FiniteControl {
     fn new() -> Self {
         Self {
@@ -474,8 +485,25 @@ impl FiniteControl {
             task: std::sync::Mutex::new(None),
             #[cfg(target_os = "linux")]
             timing: std::sync::Mutex::new(super::finite_policy::FiniteTimingWitness::default()),
+            #[cfg(target_os = "linux")]
+            trial_startup: None,
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn update_trial_startup(
+        &self,
+        update: impl FnOnce(&mut super::finite_policy::TrialStartupWork) -> bool,
+    ) {
+        let Some(startup) = &self.trial_startup else {
+            return;
+        };
+        let changed = startup.work.lock().is_ok_and(|mut work| update(&mut work));
+        if changed {
+            startup.changed.notify_waiters();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(in crate::adaptive_resources::runtime) fn outside_supported_trial_io(&self) {
         if let Ok(mut timing) = self.timing.lock() {
@@ -1458,6 +1486,34 @@ impl SoftwareVodOwner {
         }
     }
 
+    /// Subscribe before reading the chargeable deadline so a pipe
+    /// transition racing with the read cannot strand the verifier.
+    #[cfg(target_os = "linux")]
+    pub fn trial_startup_work_changed(&self) -> Option<tokio::sync::futures::Notified<'_>> {
+        Some(self.control.trial_startup.as_ref()?.changed.notified())
+    }
+
+    /// An absent deadline means the original writer has a pending pipe read.
+    /// Missing, poisoned or expired evidence fails closed.
+    #[cfg(target_os = "linux")]
+    pub fn trial_startup_work_deadline(&self) -> Result<Option<Instant>, FiniteVodError> {
+        self.control
+            .trial_startup
+            .as_ref()
+            .and_then(|startup| startup.work.lock().ok())
+            .and_then(|work| work.deadline(Instant::now()))
+            .ok_or_else(|| OperationError::Deadline.into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn trial_startup_work_verified(&self) -> bool {
+        self.control
+            .trial_startup
+            .as_ref()
+            .and_then(|startup| startup.work.lock().ok())
+            .is_some_and(|work| work.verified(Instant::now()))
+    }
+
     /// Fail closed if the original hard admission observations are no
     /// longer sufficient for this still charged trial owner.
     #[cfg(target_os = "linux")]
@@ -1977,7 +2033,8 @@ impl NodeResourceRuntime {
                 deadline,
                 false,
                 collector,
-                false,
+                #[cfg(target_os = "linux")]
+                None,
                 |_| Ok(()),
             )
             .map(|(owner, ())| owner);
@@ -2045,7 +2102,9 @@ impl NodeResourceRuntime {
                 permit.startup_by,
                 false,
                 Some(slot),
-                true,
+                Some(super::finite_policy::TrialStartupWork::new(
+                    permit.issued_at,
+                )),
                 |_| Ok(()),
             )
             .map(|(owner, ())| owner);
@@ -2089,11 +2148,19 @@ impl NodeResourceRuntime {
             .peak_memory_bytes
             .checked_add(manifest_workspace_bytes)
             .ok_or_else(invalid)?;
-        self.prepare_software_vod_with_naming(request, deadline, true, None, false, |state| {
-            state
-                .take_application_lease(application_owner_bytes)
-                .ok_or_else(invalid)
-        })
+        self.prepare_software_vod_with_naming(
+            request,
+            deadline,
+            true,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            |state| {
+                state
+                    .take_application_lease(application_owner_bytes)
+                    .ok_or_else(invalid)
+            },
+        )
     }
 
     fn prepare_software_vod_with_naming<T>(
@@ -2102,7 +2169,7 @@ impl NodeResourceRuntime {
         deadline: Instant,
         static_artifact: bool,
         collector: Option<&super::ordinary_finite_collector::OrdinarySlot>,
-        contained_trial: bool,
+        #[cfg(target_os = "linux")] trial_startup: Option<super::finite_policy::TrialStartupWork>,
         application: impl FnOnce(
             &Arc<super::finite_lifetime::FiniteAppState>,
         ) -> Result<T, FiniteVodError>,
@@ -2119,6 +2186,10 @@ impl NodeResourceRuntime {
         let timing_key = (!request.demand.trial && !static_artifact)
             .then(|| self.finite_trial_key(&request))
             .flatten();
+        #[cfg(target_os = "linux")]
+        let contained_trial = trial_startup.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let contained_trial = false;
         let continuous_entry_deadline = request.continuous_entry_deadline.clone();
         let start_entry = request.producer.start_entry();
         if request.generation_epoch == 0 {
@@ -2554,7 +2625,16 @@ impl NodeResourceRuntime {
             Some(grant) => grant.family,
             None => self.new_family()?,
         };
-        let control = Arc::new(FiniteControl::new());
+        let control = FiniteControl::new();
+        #[cfg(target_os = "linux")]
+        let control = FiniteControl {
+            trial_startup: trial_startup.map(|work| TrialStartupControl {
+                work: std::sync::Mutex::new(work),
+                changed: tokio::sync::Notify::new(),
+            }),
+            ..control
+        };
+        let control = Arc::new(control);
         #[cfg(target_os = "linux")]
         if let Ok(mut timing) = control.timing.lock() {
             *timing = super::finite_policy::FiniteTimingWitness::new(timing_key);

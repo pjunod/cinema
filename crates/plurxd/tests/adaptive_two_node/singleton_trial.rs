@@ -9,6 +9,7 @@ const TRIAL_ENTERED: &str = "original finite trial entered its native producer";
 const PROTECTED_WAIT: &str = "protected playback registered behind the original finite trial";
 const TRIAL_VERIFIED: &str =
     "original finite trial verified a sustained output window before Winner";
+const TRIAL_WINNER: &str = "original finite trial published its durable Winner";
 const VIEWER_PREPARATION_BUDGET: Duration = Duration::from_secs(20);
 
 fn required_path(name: &str) -> PathBuf {
@@ -728,6 +729,17 @@ async fn trial_beside_incumbent(
         diagnostics.matches(TRIAL_VERIFIED).count(),
         1,
         "second Create never verified a native trial beside the incumbent\n{diagnostics}"
+    );
+    let mut winners = diagnostics
+        .lines()
+        .filter(|line| line.contains(TRIAL_WINNER));
+    let session = trial["session_id"].as_str().expect("trial session id");
+    assert!(
+        winners
+            .next()
+            .is_some_and(|winner| winner.contains(session))
+            && winners.next().is_none(),
+        "the returned trial session must be the one durable Winner\n{diagnostics}"
     );
     assert!(
         populated(&incumbent_leaf),

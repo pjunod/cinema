@@ -3082,7 +3082,17 @@ impl super::TranscodeManager {
         // `adopted` before the route is publishable.
         self.publish_adopted_route(entry, original, &publication_authority, deadline)
             .await?;
+        let finite_trial = matches!(&rich.pending, PreparedWorkerProduct::Finite(pending)
+            if pending.trial_cleanup_cutoff().is_some());
         Self::retain_adopted_terminal(entry, &mut state)?;
+        if finite_trial {
+            tracing::debug!(
+                target: "plurxd::vodserve",
+                session_id = %start.session_id,
+                attempt_id = %entry.attempt_id(),
+                "original finite trial published its durable Winner"
+            );
+        }
         Ok(start)
     }
 
