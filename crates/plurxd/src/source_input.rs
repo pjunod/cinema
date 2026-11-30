@@ -295,6 +295,20 @@ struct InputState {
     read_gate: Option<Arc<tests::ReadGate>>,
 }
 impl InputState {
+    fn check_output_authority(&self) -> std::io::Result<()> {
+        if self.close.is_cancelled() {
+            return Err(std::io::Error::other("source input closed"));
+        }
+        if self
+            .observer
+            .as_ref()
+            .is_some_and(|observer| !observer.has_authority())
+        {
+            return Err(std::io::Error::other("source authority lost"));
+        }
+        Ok(())
+    }
+
     /// Record a storage-side failure. `input_body` still sets `read_failed`
     /// when the error reaches the consumer; this only classifies it.
     fn mark_physical_read_failure(&self) {
@@ -994,19 +1008,14 @@ async fn read_source(
         budget=state.budget.lock()=>budget,
     };
     let budget_locked_at = std::time::Instant::now();
-    if state
-        .observer
-        .as_ref()
-        .is_some_and(|observer| !observer.has_authority())
-    {
-        return Err(std::io::Error::other("source authority lost"));
-    }
+    state.check_output_authority()?;
     if budget.window.next == offset && budget.window.cursor < budget.window.bytes.len() {
         let source = Arc::clone(state);
-        let permit = Arc::clone(&state.read_slot)
-            .acquire_owned()
-            .await
-            .map_err(std::io::Error::other)?;
+        let permit = tokio::select! {
+            biased;
+            () = state.close.cancelled() => return Err(std::io::Error::other("source input closed")),
+            permit = Arc::clone(&state.read_slot).acquire_owned() => permit.map_err(std::io::Error::other)?,
+        };
         let valid = plurx_core::media_io::blocking(move || {
             let _permit = permit;
             source
@@ -1021,6 +1030,7 @@ async fn read_source(
         if !valid {
             return Err(std::io::Error::other("source input changed"));
         }
+        state.check_output_authority()?;
         let count = (remaining.min(SOURCE_HTTP_CHUNK as u64) as usize)
             .min(budget.window.bytes.len() - budget.window.cursor);
         let bytes =
@@ -1332,6 +1342,7 @@ async fn read_source(
             );
         }
     }
+    state.check_output_authority()?;
     state
         .cached_bytes
         .store(bytes.len(), std::sync::atomic::Ordering::SeqCst);

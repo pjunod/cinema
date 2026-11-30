@@ -266,6 +266,32 @@ async fn bounded_sequential_window_charges_once_and_seek_replaces_it() {
 }
 
 #[tokio::test]
+async fn closing_source_cancels_a_cached_read_waiting_for_its_original_slot() {
+    let bytes = vec![7; 2 * SOURCE_HTTP_CHUNK];
+    let (input, _file, _) = input(&bytes, bytes.len(), None).await;
+    let chunk = SOURCE_HTTP_CHUNK as u64;
+    let first = read_source(&input.state, 0, 2 * chunk)
+        .await
+        .expect("fill read window");
+    assert_eq!(first.len() as u64, chunk);
+    let slot = Arc::clone(&input.state.read_slot)
+        .acquire_owned()
+        .await
+        .expect("hold read slot");
+    let mut pending = Box::pin(read_source(&input.state, chunk, chunk));
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    input.close.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(1), pending)
+        .await
+        .expect("cached read should cancel despite the held slot")
+        .expect_err("closed Source must not expose cached bytes");
+    assert_eq!(error.to_string(), "source input closed");
+    assert_eq!(input.observation().cache_hits, 0);
+    drop(slot);
+    input.close_and_wait().await.expect("join original source");
+}
+
+#[tokio::test]
 async fn qualification_control_caps_window_and_cache_refuses_source_change() {
     let bytes = vec![7; 2 * 1024 * 1024];
     let (input, file, _) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
