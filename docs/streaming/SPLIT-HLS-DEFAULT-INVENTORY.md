@@ -34,9 +34,11 @@ baseline. The qualification and support matrix describe the default rollout.
 | Jellyfin | The typed grammar verifies owner-authorized video and audio URLs and rejects cross-rendition paths. The device profile controls split negotiation. |
 | Physical players | Apple TV advanced for 41 seconds on one split 1080p HDR10 attachment with a PQ stream grade. It also played split SDR and native Profile 5 muxed Dolby Vision. On the Pixel 10 Pro Fold, the muted instrumented test rendered split 720p and held one attachment through a 45-second seek. The iPhone 17 Pro Max played 51 seconds on one split attachment. A real mpv run switched AAC tracks in place. |
 
-Default activation requires the paired production Safari checks for the
-split child start hint. Cold start must present the beginning and Resume
-must present the saved film position on the same active producer attempt.
+Production Safari verified the split startup position after #2072. On the
+cold start, the first film frame was at 0.190 seconds. On a later split
+Resume requested at 449.023 seconds, the first film frame was approximately
+449.143 seconds on the same active copy attempt. A separate open-GOP
+Resume used the muxed fallback before any layout was issued.
 
 The [45-second copy comparison](../performance/evidence/split-hls-copy-qualification-20261128.json)
 records the request count, bytes, first-frame time, producer generations,
@@ -71,6 +73,16 @@ largest cold-start shift, from 0.78–0.81 seconds muxed to 2.40–2.55
 seconds split. The distinct runs used two source titles across the
 attachments. These results establish equivalent playback capacity
 at the tested load on this lab profile.
+
+The [release shared-copy repeat](../performance/evidence/split-hls-release-shared-copy-20261129.json)
+qualified the subtitle-aware shipping-profile daemon at the default
+thread stack. All four viewers played normally for 60 seconds in the
+muxed run and both split runs, with zero stalls, hitches or dropped
+frames. Split first frames took 1.88–2.51 seconds versus 1.48–1.51
+seconds muxed. Split used 154 MiB of peak scratch versus 296 MiB
+muxed. It made 188 requests versus 92, transferred 0.39% more bytes,
+and used more sampled CPU. An earlier release split startup failed
+and its cause remains unknown.
 
 The [isolated three-voter rollout](../performance/evidence/split-hls-mixed-protocol-20261128.json)
 reported remote placement ineligible with protocol 12 and 16 peers. The
