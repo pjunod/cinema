@@ -1,0 +1,18 @@
+# The item window's Picture row read `picture` from /decision, which shared
+# libraries refused and which ran Play's probes on item open; it now asks its
+# own read-only route, and a null answer hides the row.
+[[fixes]]
+id = "android.picture-row-own-route"
+commits = ["f8396b1f94601a2d7840d582f13bc08573317d21"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt"
+source_anchor = "suspend fun picture(fileId: Long): Picture? ="
+test = "clients/android/app/src/test/java/tv/plurx/app/data/ModelContractTest.kt"
+test_anchor = "fun aFileWithoutVideoAnswersANullPictureAndPrepareRefusalsKeepTheirSentence()"
+
+[[fixes]]
+id = "apple.picture-row-own-route"
+commits = ["78ce5f5be3fd33ea37e67167696401225af139b1"]
+source = "clients/apple/Sources/PlurxAPI.swift"
+source_anchor = "func picture(fileId: Int, caps: DeviceCaps) async throws -> PictureOutlook? {"
+test = "clients/apple/Tests/EnhancementVisibilityTests.swift"
+test_anchor = "func testPictureHidesWhenNullAndNeverFailsTheResponse() throws {"
