@@ -332,6 +332,57 @@ async fn a_failed_served_read_is_recorded_for_the_consumer() {
 }
 
 #[tokio::test]
+async fn source_response_slots_follow_retained_frames_across_bodies() {
+    use futures_util::StreamExt;
+
+    let (input, _file, _) = input(b"0123456789abcdef", SOURCE_WINDOW_CONTROL, None).await;
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let http = SourceHttpState {
+        source: Arc::clone(&input.state),
+        response_frames: Arc::clone(&slots),
+    };
+    let mut first = input_body(http.clone(), 0, 4).into_data_stream();
+    let frame = first
+        .next()
+        .await
+        .expect("first frame")
+        .expect("media bytes");
+    assert_eq!(frame.as_ref(), b"0123");
+    let retained = frame.clone();
+    drop(frame);
+    drop(first);
+    assert_eq!(slots.available_permits(), 0);
+
+    let mut second = input_body(http.clone(), 4, 4).into_data_stream();
+    let next = second.next();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(retained);
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), &mut next)
+        .await
+        .expect("original frame release wakes the next source response")
+        .expect("second frame")
+        .expect("media bytes");
+    assert_eq!(frame.as_ref(), b"4567");
+
+    let mut third = input_body(http, 8, 4).into_data_stream();
+    let next = third.next();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    input.close.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), &mut next)
+        .await
+        .expect("source cancellation wakes the blocked response")
+        .expect("body error")
+        .expect_err("closed source cannot read another frame");
+    assert!(error.to_string().contains("source input closed"));
+    assert_eq!(slots.available_permits(), 0);
+    drop(frame);
+    assert_eq!(slots.available_permits(), 1);
+    input.close_and_wait().await.expect("close original source");
+}
+
+#[tokio::test]
 async fn loopback_capability_preserves_ranges_head_and_refuses_other_path() {
     let bytes = b"0123456789abcdef";
     let (input, _file, _) = input(bytes, SOURCE_WINDOW_CONTROL, None).await;

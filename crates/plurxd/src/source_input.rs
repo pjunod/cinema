@@ -18,6 +18,23 @@ const SOURCE_WINDOW_MAX: usize = 4 * 1024 * 1024;
 const SOURCE_WINDOW_CONTROL: usize = 256 * 1024;
 const SOURCE_HTTP_CHUNK: usize = 256 * 1024;
 
+#[derive(Clone)]
+struct SourceHttpState {
+    source: Arc<InputState>,
+    response_frames: Arc<tokio::sync::Semaphore>,
+}
+
+struct SourceResponseFrame {
+    bytes: Vec<u8>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for SourceResponseFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// One-way allowance for ONE already-authorized primary Input operation.
 /// This token cannot reset a census ceiling or address any other Input URL.
 #[derive(Clone)]
@@ -568,7 +585,12 @@ impl SourceInput {
         )));
         let router = Router::new()
             .route(&route, any(serve_input))
-            .with_state(Arc::clone(&state));
+            .with_state(SourceHttpState {
+                source: Arc::clone(&state),
+                response_frames: Arc::new(tokio::sync::Semaphore::new(
+                    SOURCE_WINDOW_MAX / SOURCE_HTTP_CHUNK,
+                )),
+            });
         let close = state.close.clone();
         if let Some(observer) = state.observer.clone() {
             let source_close = close.clone();
@@ -893,11 +915,12 @@ pub(crate) fn source_args(
     result
 }
 async fn serve_input(
-    State(state): State<Arc<InputState>>,
+    State(http): State<SourceHttpState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    let state = &http.source;
     if !peer.ip().is_loopback() || state.close.is_cancelled() {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -907,13 +930,12 @@ async fn serve_input(
     use crate::http::stream::FileRangePlan;
     let plan = crate::http::stream::plan_file_range(&headers, &method, state.len);
     let (status, fields) = crate::http::stream::file_range_head(plan, state.len, state.mime);
+    let source_len = state.len;
     let body = match plan {
         FileRangePlan::Unsatisfiable => Body::empty(),
         _ if method == Method::HEAD => Body::empty(),
-        FileRangePlan::Partial { start, end } => {
-            input_body(Arc::clone(&state), start, end - start + 1)
-        }
-        FileRangePlan::Full => input_body(Arc::clone(&state), 0, state.len),
+        FileRangePlan::Partial { start, end } => input_body(http, start, end - start + 1),
+        FileRangePlan::Full => input_body(http, 0, source_len),
     };
     let mut response = (status, body).into_response();
     for (name, value) in fields {
@@ -923,24 +945,39 @@ async fn serve_input(
     }
     response
 }
-fn input_body(state: Arc<InputState>, offset: u64, remaining: u64) -> Body {
+fn input_body(http: SourceHttpState, offset: u64, remaining: u64) -> Body {
     let stream = futures_util::stream::try_unfold(
-        (state, offset, remaining),
-        |(state, offset, remaining)| async move {
+        (http, offset, remaining),
+        |(http, offset, remaining)| async move {
             if remaining == 0 {
                 return Ok::<_, std::io::Error>(None);
             }
-            let bytes = read_source(&state, offset, remaining)
-                .await
-                .inspect_err(|_| {
-                    state
-                        .read_failed
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                })?;
-            let count = bytes.len() as u64;
+            // Pay for a full transport chunk before allocating or reading
+            // it. Hyper and its consumers may retain or clone the Bytes
+            // after the body has advanced, so the frame carries the permit.
+            let frame = async {
+                let slot = tokio::select! {
+                    biased;
+                    () = http.source.close.cancelled() => {
+                        return Err(std::io::Error::other("source input closed"));
+                    }
+                    slot = Arc::clone(&http.response_frames).acquire_owned() => {
+                        slot.map_err(std::io::Error::other)?
+                    }
+                };
+                let bytes = read_source(&http.source, offset, remaining).await?;
+                Ok(SourceResponseFrame { bytes, _slot: slot })
+            }
+            .await
+            .inspect_err(|_| {
+                http.source
+                    .read_failed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            })?;
+            let count = frame.bytes.len() as u64;
             Ok(Some((
-                bytes::Bytes::from(bytes),
-                (state, offset + count, remaining - count),
+                bytes::Bytes::from_owner(frame),
+                (http, offset + count, remaining - count),
             )))
         },
     );
