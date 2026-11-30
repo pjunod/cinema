@@ -1560,12 +1560,15 @@ jobs:
           trap 'rm -rf -- "$coverage_work"' EXIT
           make cluster-daemon-check CARGO="python3 -m validation.coverage_profiles capture --work '$coverage_work' --"
           python3 -m validation.coverage_profiles export --work "$coverage_work"             --output target/validation/daemon-coverage/coverage.lcov
+          python3 -m validation.coverage_report stamp target/validation/daemon-coverage/coverage.lcov daemon
       - name: Retain coverage from real-daemon contracts
         if: needs.scope.outputs.measure_coverage == 'true'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-coverage-daemon
-          path: target/validation/daemon-coverage/coverage.lcov
+          path: |
+            target/validation/daemon-coverage/coverage.lcov
+            target/validation/daemon-coverage/profile.json
           if-no-files-found: error
           overwrite: true
           retention-days: 14
@@ -2889,8 +2892,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          scripts/unit-coverage --qualification --image "$IMAGE" --cache-root "$CACHE_ROOT" \
-            --output "$GITHUB_WORKSPACE/target/qualification-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          output="$GITHUB_WORKSPACE/target/qualification-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          scripts/unit-coverage --qualification --image "$IMAGE" --cache-root "$CACHE_ROOT" --output "$output"
+          python3 -m validation.coverage_report stamp "$output/coverage.lcov" workspace
       - name: Keep the workspace profile and its receipt
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
@@ -2898,6 +2902,7 @@ jobs:
           path: |
             target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json
             target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/coverage.lcov
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/profile.json
           if-no-files-found: error
           overwrite: true
           retention-days: 14

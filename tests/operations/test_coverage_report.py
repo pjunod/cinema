@@ -53,10 +53,11 @@ class CoverageReportCase(unittest.TestCase):
         counters = "".join(f"DA:{index},{count}\n" for index, count in enumerate(hits, 1))
         path.write_text(f"SF:{file}\n{counters}LF:{len(hits)}\nLH:{sum(count > 0 for count in hits)}\nend_of_record\n",
                         encoding="utf-8")
+        coverage_report.stamp(path, part, self.head, 32, 1)
         return path
 
     def merge(self):
-        coverage_report.merge(self.parts, self.output, self.store, self.repository, self.head)
+        coverage_report.merge(self.parts, self.output, self.store, self.repository, self.head, 32, 2)
 
     def test_union_counts_source_lines_once_even_across_feature_builds(self):
         self.merge()
@@ -65,6 +66,7 @@ class CoverageReportCase(unittest.TestCase):
         self.assertEqual(receipt["line_coverage"], {"count": 2, "covered": 2, "percent": 100})
         self.assertEqual(receipt["report_sha256"], hashlib.sha256(raw).hexdigest())
         self.assertEqual(receipt["source_commit"], self.head)
+        self.assertEqual({entry["attempt"] for entry in receipt["profile_inputs"]}, {1})
 
     def test_does_not_publish_with_missing_or_untracked_contributor(self):
         missing = self.parts / "rust-coverage-store-1" / "coverage.lcov"
@@ -80,6 +82,7 @@ class CoverageReportCase(unittest.TestCase):
     def test_does_not_publish_with_incomplete_line_records(self):
         path = self.parts / "rust-coverage-daemon" / "coverage.lcov"
         path.write_text("SF:/workspace/noirr/plurx/main.rs\nDA:1,1\nLF:1\nLH:1\n", encoding="utf-8")
+        coverage_report.stamp(path, "daemon", self.head, 32, 1)
         with self.assertRaisesRegex(ReceiptError, "truncated line profile"):
             self.merge()
         self.assertFalse(self.output.exists())

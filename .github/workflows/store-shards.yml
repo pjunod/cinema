@@ -166,12 +166,19 @@ jobs:
           python3 -m validation.coverage_profiles export --work "$STORE_COVERAGE_WORK"
           --object store-contract-export/store_contract --rustc-vv store-contract-export/rustc-vv.txt
           --source-root /src --output "$STORE_COVERAGE_WORK/coverage.lcov"
+      - name: Bind the Store profile to this run and source
+        if: inputs.measure-coverage && steps.store_shard.outcome == 'success'
+        env:
+          COVERAGE_SHARD: ${{ matrix.shard_index }}
+        run: python3 -m validation.coverage_report stamp "$STORE_COVERAGE_WORK/coverage.lcov" "store-$COVERAGE_SHARD"
       - name: Retain the Store shard coverage
         if: inputs.measure-coverage && steps.store_shard.outcome == 'success'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-coverage-store-${{ matrix.shard_index }}
-          path: ${{ env.STORE_COVERAGE_WORK }}/coverage.lcov
+          path: |
+            ${{ env.STORE_COVERAGE_WORK }}/coverage.lcov
+            ${{ env.STORE_COVERAGE_WORK }}/profile.json
           if-no-files-found: error
           overwrite: true
           retention-days: 14
@@ -253,12 +260,17 @@ jobs:
         run: >-
           python3 -m validation.coverage_profiles export --work "$STORE_COVERAGE_WORK"
           --output "$STORE_COVERAGE_WORK/coverage.lcov"
+      - name: Bind the lineage profile to this run and source
+        if: inputs.measure-coverage
+        run: python3 -m validation.coverage_report stamp "$STORE_COVERAGE_WORK/coverage.lcov" lineage
       - name: Retain schema-lineage coverage
         if: inputs.measure-coverage
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-coverage-lineage
-          path: ${{ env.STORE_COVERAGE_WORK }}/coverage.lcov
+          path: |
+            ${{ env.STORE_COVERAGE_WORK }}/coverage.lcov
+            ${{ env.STORE_COVERAGE_WORK }}/profile.json
           if-no-files-found: error
           overwrite: true
           retention-days: 14

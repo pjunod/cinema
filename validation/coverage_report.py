@@ -67,7 +67,22 @@ def read_profile(path, allowed_files, roots, files):
     receipts.require(filename is None and records, f"Empty or truncated line profile: {path}")
 
 
-def merge(parts, output, store_aggregate, repository, head):
+def profile_digest(path):
+    receipts.require(path.is_file() and not path.is_symlink()
+                     and 0 < path.stat().st_size <= MAX_PROFILE_SIZE,
+                     f"Missing or oversized profile: {path}")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def stamp(profile, part, head, run, attempt):
+    receipts.atomic_json(profile.with_name("profile.json"), {
+        "part": part, "source_commit": head, "run": run, "attempt": attempt,
+        "sha256": profile_digest(profile),
+    })
+
+
+def merge(parts, output, store_aggregate, repository, head, run, attempt):
     tracked = subprocess.check_output(
         ["git", "ls-tree", "-rz", "--name-only", head], cwd=repository,
     ).decode("utf-8").split("\0")
@@ -89,22 +104,27 @@ def merge(parts, output, store_aggregate, repository, head):
     receipts.require(actual == expected, f"Missing or unexpected coverage jobs: {sorted(actual ^ expected)}")
     workspace = parts / "rust-coverage-workspace"
     source = receipts.bounded_json((workspace / "receipt.json").read_bytes())
-    workspace_profile = workspace / "coverage.lcov"
-    receipts.require(workspace_profile.is_file() and not workspace_profile.is_symlink()
-                     and 0 < workspace_profile.stat().st_size <= MAX_PROFILE_SIZE,
-                     "Missing or oversized workspace coverage profile")
-    with workspace_profile.open("rb") as stream:
-        measured_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     receipts.require(source["status"] == "passed" and source["source_commit"] == head
-                     and source["corpus"] == WORKSPACE_CORPUS
-                     and source["profile_sha256"] == measured_digest,
-                     "Workspace coverage receipt does not match the exact profile and source")
-
+                     and source["corpus"] == WORKSPACE_CORPUS,
+                     "Workspace coverage receipt does not match the qualification")
     files = {}
+    inputs = []
     allowed_files = set(tracked) - {""}
     for part in sorted(expected):
+        fragment = parts / f"rust-coverage-{part}"
+        profile = fragment / "coverage.lcov"
+        fragment_receipt = receipts.bounded_json((fragment / "profile.json").read_bytes())
+        digest = profile_digest(profile)
+        fragment_attempt = receipts.positive(fragment_receipt["attempt"])
+        receipts.require(fragment_receipt == {
+            "part": part, "source_commit": head, "run": run, "attempt": fragment_attempt,
+            "sha256": digest,
+        } and fragment_attempt <= attempt, f"Wrong profile or qualification identity for {part}")
+        if part == "workspace":
+            receipts.require(source["profile_sha256"] == digest, "Workspace coverage profile changed")
         roots = ("/src",) if part.startswith("store-") else (str(repository), "/workspace/noirr/plurx")
-        read_profile(parts / f"rust-coverage-{part}" / "coverage.lcov", allowed_files, roots, files)
+        read_profile(profile, allowed_files, roots, files)
+        inputs.append(fragment_receipt)
     by_file = [
         {"filename": filename, "summary": {"lines": {"count": len(lines), "covered": sum(lines.values())}}}
         for filename, lines in sorted(files.items()) if lines
@@ -122,11 +142,18 @@ def merge(parts, output, store_aggregate, repository, head):
         "source_sha256": source["source_sha256"], "source_epoch": source["source_epoch"],
         "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
         "measured_at_utc": datetime.now(timezone.utc).isoformat(), "corpus": COMPLETE_CORPUS,
-        "line_coverage": lines,
+        "line_coverage": lines, "profile_inputs": inputs,
     })
     print(f"Rust coverage: {covered} / {count} lines ({lines['percent']:.1f}%)")
 
 
 if __name__ == "__main__":
-    parts, output, store = map(Path, sys.argv[1:])
-    merge(parts, output, store, Path.cwd(), receipts.sha(os.environ["GITHUB_SHA"]))
+    sha = receipts.sha(os.environ["GITHUB_SHA"])
+    run = receipts.positive(int(os.environ["GITHUB_RUN_ID"]))
+    attempt = receipts.positive(int(os.environ["GITHUB_RUN_ATTEMPT"]))
+    if sys.argv[1] == "stamp":
+        _, _, profile, part = sys.argv
+        stamp(Path(profile), part, sha, run, attempt)
+    else:
+        parts, output, store = map(Path, sys.argv[1:])
+        merge(parts, output, store, Path.cwd(), sha, run, attempt)

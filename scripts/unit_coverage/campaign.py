@@ -521,17 +521,27 @@ class Campaign:
         directory.mkdir(parents=True, exist_ok=True)
         tag = 'augmented' if augmented else 'default'
         flags = ['--features', FEATURES] if augmented else []
+        cargo_targets = ['--workspace', '--tests', '--exclude', EXCLUDED]
+        selection = []
+        if augmented and self.qualification:
+            # The other augmented integration binaries already get built and
+            # executed by their Store and daemon qualification jobs.
+            cargo_targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
+            for _, target, kind, _ in AUGMENTED:
+                if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
+                    cargo_targets += ['--test', target]
+            selection = ['--package', 'plurx-core', '--package', 'plurxd']
         self.run(tag + '-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
                  '--format-version', '1', *flags], stdout=directory / 'metadata.json')
-        self.run(tag + '-build', ['cargo', 'test', '--offline', '--workspace', '--tests', '--locked',
-                 '--exclude', EXCLUDED, *flags, '--no-run', '--message-format=json'],
+        self.run(tag + '-build', ['cargo', 'test', '--offline', '--locked', *cargo_targets,
+                 *flags, '--no-run', '--message-format=json'],
                  stdout=directory / 'artifacts.jsonl')
         objects = directory / ('objects' if augmented else 'objects-default')
         self.run(tag + '-objects', [sys.executable, HERE / 'exact_coverage.py', 'select',
                  '--messages', directory / 'artifacts.jsonl', '--metadata', directory / 'metadata.json',
                  '--cargo-home', self.env['CARGO_HOME'], '--rustup-home', self.env['RUSTUP_HOME'],
                  '--hash-objects', '--snapshot-normal-bins', '--source-sha256', self.args.source_sha256,
-                 '--output', objects])
+                 *selection, '--output', objects])
         return json.loads((directory / 'metadata.json').read_text()), json.loads((objects / 'objects.json').read_text())
 
     def artifact(self, receipt, package, target, kind, test=True):
@@ -605,7 +615,8 @@ class Campaign:
     def augmented(self):
         expanded = self.output / 'expanded'
         metadata, receipt = self.build(expanded, augmented=True)
-        replay = prepare_selection(self.output, expanded, metadata, self.env, HERE / 'core_scope.json')
+        replay = prepare_selection(self.output, expanded, metadata, self.env, HERE / 'core_scope.json',
+                                   selected_only=self.qualification)
         directories = self.test_env(metadata)
         # The default Docker bridge supplies this route without extra privileges.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:

@@ -71,6 +71,11 @@ def select(args):
     packages = {p['id']: p for p in metadata['packages'] if p['id'] in workspace}
     excluded = {key for key, package in packages.items() if package['name'] in args.exclude}
     selected = workspace - excluded
+    requested = set(getattr(args, 'package', []))
+    if requested:
+        selected = {key for key in selected if packages[key]['name'] in requested}
+        if {packages[key]['name'] for key in selected} != requested:
+            raise ValueError('coverage selected an unknown workspace package')
     objects = {}
     targets = []
     finished = False
@@ -257,6 +262,7 @@ def main():
     choose.add_argument('--cargo-home', required=True)
     choose.add_argument('--rustup-home', required=True)
     choose.add_argument('--exclude', action='append', default=['plurx-cluster-check'], choices=['plurx-cluster-check'])
+    choose.add_argument('--package', action='append', default=[])
     choose.add_argument('--hash-objects', action='store_true')
     choose.add_argument('--snapshot-normal-bins', action='store_true')
     choose.add_argument('--source-sha256', help='SHA-256 of the exact frozen source archive shared by feature variants')
