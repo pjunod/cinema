@@ -88,22 +88,48 @@ Revised after Astra review R-3B9AA7CB round 1 (findings F-1 to F-6).
     - **Android:** `SystemClock.elapsedRealtime()` / `elapsedRealtimeNanos()`,
       which includes deep sleep.
     - **Web:** no browser guarantees that `performance.now()` advances through
-      sleep. The client counts elapsed time as the larger of the
-      `performance.now()` and `Date.now()` deltas, so a sleep or a frozen tab
-      always shortens the budget and never extends it. After any suspension it
-      cannot measure (`visibilitychange` to visible, `pageshow` from the cache, a
-      `resume` event, or a timer firing late by more than a second), it treats
-      elapsed time as unknown. It revalidates before resuming any reversible work:
-      it either receives a fresh response for the same `action_id`, which renders a
-      new remaining time, or it withdraws.
-  - `commit_reserve` is a fixed, tunable bound on the commit's own round trip
-    (initially 3 s). It is a heuristic, not a guarantee, and is named as such in
-    code.
+      sleep, and `Date.now()` can step backwards. The web client therefore keeps
+      a **nondecreasing elapsed high-water mark** for each staging: on every check,
+      `elapsed = max(previous elapsed, performance delta, wall delta)`, so neither
+      clock can give time back.
+      - **Discontinuities.** Any of these events counts as a clock discontinuity:
+        - `visibilitychange` to visible, `pageshow` from the cache, or a `resume`
+          event;
+        - a timer firing more than a second late;
+        - `Date.now()` stepping backwards;
+        - the performance and wall deltas diverging by more than a second.
+
+        The divergence check also runs at each frame callback during the
+        reversible phase, so a paused performance clock on a tab that stayed
+        visible is caught before the switch.
+      - **Revalidation after a discontinuity.** After a discontinuity, elapsed time
+        is unknown. The client may continue reversible work only after
+        revalidating, which takes a response to a control request **sent after the
+        latest discontinuity**. That response must match the same attachment and
+        the same reversible `action_id`, and carry a freshly rendered
+        `expires_in_ms`. A reply to a request sent before the discontinuity never
+        counts, even for the same action: `directed-change.js:778-835` matches
+        replies by attachment and intent generation, which a sleep does not change,
+        so the request's send epoch is checked as well.
+      - Revalidation **withdraws** if the matching response carries no
+        `expires_in_ms`, carries zero, or no longer carries the action. A second
+        discontinuity before it completes invalidates that attempt and starts
+        another.
+      - **Limits.** This is best-effort. A browser can still suspend a tab in a way
+        no event or clock reveals. The server's own deadline, its refusal of a late
+        commit and the 410 on reaped segments remain the backstop. These web checks
+        apply only in the reversible phase.
 - **Shorten, never lengthen.** Each later response for the same `action_id`
   recomputes the deadline and keeps the earlier one. The clients' same-ID early
   returns run this before returning: web `prepared-replacement.js:316`, Android
   `PreparedReplacement.kt:645` onward. Otherwise a duplicate offer could return
   before it shortens a running timer.
+- **Android Shared (review F-7).** The Shared owner hands only the first offer
+  to the ledger, from `beginSuccessor`. Later accepted exchanges for the same
+  handoff take a separate path, `SharedPlaybackOwner.exchange`
+  (`SharedPlaybackOwner.kt:609-617`). That path also applies the earlier deadline
+  while the same handoff is reversible, so readiness and cadence exchanges during
+  priming can tighten the bound.
 - **Carry and recheck.** The deadline travels with the staging through every
   queue. It is checked when each staging step is dispatched, when the client
   resumes from suspension or backgrounding, and at the last reversible point
@@ -193,6 +219,16 @@ change.
     frozen and `Date.now()` advanced, withdraws or revalidates before resuming.
   - A timer callback already queued does nothing after the phase moves on.
   - Apple's shared projection carries the field.
+  - **Web revalidation:**
+    - a response built before a sleep and delivered after the wake never counts
+      as revalidation;
+    - revalidation whose response has no `expires_in_ms` withdraws;
+    - a frozen `performance.now()` plus a backwards `Date.now()` step never gives
+      elapsed time back, and forces revalidation;
+    - a second discontinuity during revalidation restarts it.
+  - **Android Shared:** a same-action exchange carrying a smaller value during
+    priming tightens the deadline. Priming or switch work after that bound
+    withdraws.
 
 ## Rollout
 
