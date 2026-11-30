@@ -124,6 +124,9 @@ pub(crate) enum CopyMuxEvent {
         canonical_dts: u64,
         av_dts: u64,
         timescale: u32,
+        /// The first AV fragment's earliest decode time over its tracks, as
+        /// (ticks, that track's timescale).
+        av_start: (u64, u32),
     },
     Segment(ObservedCopySegment),
 }
@@ -782,6 +785,21 @@ impl ObservedCopyMux {
                 .ok_or("copy_video_missing")?
                 .base_decode_time;
             let timescale = av_video.timescale;
+            // Where a player puts its time zero: the earliest decode time
+            // over the fragment's tracks (an audio track may begin first).
+            let av_start = av
+                .tracks
+                .iter()
+                .filter(|track| track.sample_count() != 0)
+                .filter_map(|track| {
+                    let timescale = normalizers.av_init().track(track.track_id)?.timescale;
+                    (timescale != 0).then_some((track.base_decode_time, timescale))
+                })
+                .min_by(|(a, a_scale), (b, b_scale)| {
+                    (u128::from(*a) * u128::from(*b_scale))
+                        .cmp(&(u128::from(*b) * u128::from(*a_scale)))
+                })
+                .ok_or("copy_video_missing")?;
             let segments = self
                 .kernel
                 .as_mut()
@@ -809,6 +827,7 @@ impl ObservedCopyMux {
                     canonical_dts: clock.canonical_dts,
                     av_dts,
                     timescale,
+                    av_start,
                 });
             }
             self.outputs(segments, events)?;

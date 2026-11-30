@@ -346,6 +346,7 @@ impl SourceNativeTracks {
         video: &[u8],
         sequence: u64,
         origin: f64,
+        mpegts_zero: u64,
         custody: &SourceResourceReadCustody,
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, SourceWorkerError> {
@@ -364,7 +365,7 @@ impl SourceNativeTracks {
                 deadline,
             )
             .await?;
-        let out = crate::http::hls::source_native_slice(&bytes, origin, start, end);
+        let out = crate::http::hls::source_native_slice(&bytes, origin, start, end, mpegts_zero);
         if let Some(bytes) = out.as_ref() {
             validate_text(bytes).map_err(|_| SourceWorkerError::Unsupported)?;
         }
