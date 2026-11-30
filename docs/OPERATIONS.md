@@ -3374,6 +3374,10 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
+- 2026-11-30: protocol 17 — the strict split VOD soundtrack identity can
+  bind a prepared TrueHD proof. Keep an eligible owner for each protocol
+  during the rollout. Drain protocol 16 ingress and its sessions before
+  upgrading the last protocol 16 node.
 - 2026-11-28: protocol 16 — rolling HLS layout, child IDs and takeover
   sequence epochs. Drain by cohort.
 - 2026-11-28: protocol 15 — sealed encoded VOD layout and projected child IDs.

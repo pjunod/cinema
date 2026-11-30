@@ -1939,7 +1939,7 @@ async fn what_the_producer_makes_is_what_a_playback_finds() {
     // computing the recipe from its own inputs, finds it. A real client:
     // web, Apple and Android all send audio sinks, so the lookup is typed
     // (D1, main-merge defects 2026-10-04).
-    let web = plurx_core::playback::audio::AudioClaim {
+    let web = plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
         decoders: vec!["aac".into(), "mp3".into()],
         sinks: ["aac", "mp3"]
             .into_iter()
