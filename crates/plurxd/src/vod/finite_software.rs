@@ -55,6 +55,15 @@ impl FiniteTrialRun {
     const ADOPTING: u8 = 3;
     const PROMOTED: u8 = 4;
 
+    fn trace_startup(&self, phase: &'static str) {
+        tracing::debug!(
+            target: "plurxd::vodserve::finite_startup",
+            phase,
+            remaining_ms = self.startup_by.saturating_duration_since(Instant::now()).as_millis(),
+            "original finite trial startup"
+        );
+    }
+
     fn complete(&self, outcome: u8) {
         self.outcome.store(outcome, Release);
         self.changed.notify_waiters();
@@ -271,15 +280,18 @@ impl FiniteSoftwareProducer {
         &self,
         deadline: Instant,
     ) -> Result<([u8; 32], [u8; 32]), String> {
-        let deadline = self
-            .trial
-            .as_ref()
-            .map_or(deadline, |trial| deadline.min(trial.startup_by));
+        let deadline = self.trial.as_ref().map_or(deadline, |trial| {
+            trial.trace_startup("prepare_adaptive_inputs");
+            deadline.min(trial.startup_by)
+        });
         let mut owner = self.owner.lock().await;
         owner
             .prepare_inputs(deadline)
             .await
             .map_err(|error| format!("opening finite attempt inputs: {error}"))?;
+        if let Some(trial) = self.trial.as_ref() {
+            trial.trace_startup("adaptive_inputs_prepared");
+        }
         owner
             .prepared_worker_binding_digests(deadline)
             .await
@@ -336,6 +348,7 @@ impl FiniteSoftwareProducer {
         let Some(trial) = self.trial.as_ref() else {
             return false;
         };
+        trial.trace_startup("request_driver_start");
         trial.requested.store(true, Release);
         true
     }
@@ -1805,6 +1818,7 @@ async fn run_body(
         |trial| trial.startup_by,
     );
     let start_result = if let Some(trial) = producer.trial.as_ref() {
+        trial.trace_startup("driver_start");
         tokio::select! {
             biased;
             () = trial.stop.cancelled() => Err("protected playback arrived before local trial entry".into()),

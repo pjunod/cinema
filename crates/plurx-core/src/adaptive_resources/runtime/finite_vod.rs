@@ -1422,6 +1422,15 @@ impl NodeResourceRuntime {
     }
 }
 
+pub(super) fn trace_finite_startup(phase: &'static str, deadline: Instant) {
+    tracing::debug!(
+        target: "plurx_core::adaptive_resources::finite_startup",
+        phase,
+        remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis(),
+        "original finite producer startup"
+    );
+}
+
 impl SoftwareVodOwner {
     /// Original typed scratch/task epoch, fixed before admission. This is
     /// observation identity, not a session UUID or cleanup authority.
@@ -1707,8 +1716,11 @@ impl SoftwareVodOwner {
         if let Ok(mut timing) = self.control.timing.lock() {
             timing.start(Instant::now());
         }
+        trace_finite_startup("prepare_inputs", deadline);
         self.prepare_inputs(deadline).await?;
+        trace_finite_startup("open_output", deadline);
         self.open_output(deadline).await?;
+        trace_finite_startup("output_opened", deadline);
         self.runtime
             .start_finite_vod(&self.preparation, 0, deadline)
             .await?;

@@ -465,7 +465,10 @@ impl NodeResourceRuntime {
         index: usize,
         deadline: Instant,
     ) -> Result<(), OperationError> {
+        use crate::adaptive_resources::runtime::finite_vod::trace_finite_startup;
+
         self.validate_finite_engine_snapshot(owner, index).await?;
+        trace_finite_startup("engine_validated", deadline);
         self.validate_preparation(owner)?;
         let mut bundle = owner.state.lock().await;
         if !bundle.installed {
@@ -487,6 +490,7 @@ impl NodeResourceRuntime {
         #[cfg(target_os = "linux")]
         if finite.native_plan.is_some() && !finite.entered {
             self.refresh_admission_capacity(deadline).await?;
+            trace_finite_startup("capacity_refreshed", deadline);
         }
         #[cfg(target_os = "linux")]
         if !finite.entered {
@@ -627,18 +631,22 @@ impl NodeResourceRuntime {
             );
             // The original bundle lock holds the SAME source Files throughout
             // pre_exec and native spawn. No daemon source reopen or parent dup.
-            self.launch_root_role(
-                bundle_id,
-                role,
-                root_member,
-                &mut command,
-                crate::process::ChildWork::realtime("VOD transcode"),
-                deadline,
-                Some(acquisition_id),
-                #[cfg(target_os = "linux")]
-                Some(&descriptors[..source_members.len()]),
-            )
-            .await?
+            trace_finite_startup("launch_root", deadline);
+            let root = self
+                .launch_root_role(
+                    bundle_id,
+                    role,
+                    root_member,
+                    &mut command,
+                    crate::process::ChildWork::realtime("VOD transcode"),
+                    deadline,
+                    Some(acquisition_id),
+                    #[cfg(target_os = "linux")]
+                    Some(&descriptors[..source_members.len()]),
+                )
+                .await?;
+            trace_finite_startup("root_launched", deadline);
+            root
         };
         role.finite_vod
             .as_mut()
@@ -671,6 +679,7 @@ impl NodeResourceRuntime {
                 self.finish_transition(bundle_id, role).await?;
             }
         }
+        trace_finite_startup("start_output_task", deadline);
         self.start_finite_task(bundle_id, role, root, task_member, deadline)
             .await
     }
