@@ -768,6 +768,7 @@ impl NodeResourceRuntime {
                     readers: BTreeMap::new(),
                     #[cfg(unix)]
                     retirement: None,
+                    #[cfg(unix)]
                     prefix_removal: None,
                 },
             );

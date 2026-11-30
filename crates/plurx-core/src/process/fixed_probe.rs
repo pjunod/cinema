@@ -1705,13 +1705,7 @@ impl AdmittedProbeCompletion {
     }
 }
 
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        dead_code,
-        reason = "The original admitted planning collector is selected only on Linux; retain this shared native-owner contract without pretending other platforms have close authority."
-    )
-)]
+#[cfg(target_os = "linux")]
 impl AdmittedProbeImage {
     /// The original P task retains the image through both fresh document and
     /// decoder refinement. No identity or native File is exported afterward.
@@ -7878,7 +7872,8 @@ async fn collect_platform(
         return Err(DecodeFactError::OversizedOutput);
     }
     if !status.success() {
-        let safe_stderr = crate::scratch_put::redact(&String::from_utf8_lossy(&stderr.0));
+        let safe_stderr =
+            crate::process::redact_loopback_capabilities(&String::from_utf8_lossy(&stderr.0));
         let reason = safe_stderr
             .lines()
             .map(str::trim)
