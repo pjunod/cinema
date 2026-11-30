@@ -20,6 +20,11 @@ renderer=/usr/bin/mpv
 step() { printf '\n== %s\n' "$*"; }
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; exit 1; }
+install_from_snapshot() {
+  bash "$packaging/prefill-snapshot-archives.sh" install "$@" \
+    || echo "apt-snapshot: cache prefill unavailable; using snapshot"
+  apt-get install "$@"
+}
 
 cd /out
 deb=$(ls plurx-player_*_amd64.deb)
@@ -39,7 +44,7 @@ step "apt snapshot"
 bash "$packaging/apt-snapshot.sh" "$packaging/upstream.lock" > /tmp/apt.txt 2>&1 || { cat /tmp/apt.txt; fail "apt snapshot"; }
 tail -n1 /tmp/apt.txt
 # desktop-file-utils owns the update-desktop-database trigger, as on a desktop.
-apt-get install -y -q --no-install-recommends build-essential desktop-file-utils lintian binutils git lua5.2 >/dev/null || fail "install the tools"
+install_from_snapshot -y -q --no-install-recommends build-essential desktop-file-utils lintian binutils git lua5.2 || fail "install the tools"
 pass "tools installed"
 
 step "lintian $deb $dsc"
@@ -51,7 +56,7 @@ pass "lintian: no errors, $warnings warning(s)"
 
 step "dpkg -i (then apt-get -f install for the dependencies)"
 if ! dpkg -i "$deb"; then
-  apt-get -f install -y -q || fail "apt-get -f install"
+  install_from_snapshot -f -y -q || fail "apt-get -f install"
 fi
 status=$(dpkg-query -W -f='${Status} ${Version}' plurx-player) || fail "dpkg-query"
 case $status in "install ok installed "*) ;; *) fail "status: $status" ;; esac
@@ -87,7 +92,7 @@ resolved=$(python3 -I -c 'import sys; sys.path.insert(0, "/usr/lib/plurx-player"
 pass "launcher resolves mpv to $resolved"
 
 step "render a 10-bit PQ HEVC clip through vo=gpu-next on Vulkan (lavapipe, Xvfb)"
-apt-get install -y -q --no-install-recommends ffmpeg xvfb xauth mesa-vulkan-drivers vulkan-tools > /dev/null || fail "install the render tools"
+install_from_snapshot -y -q --no-install-recommends ffmpeg xvfb xauth mesa-vulkan-drivers vulkan-tools || fail "install the render tools"
 # libplacebo skips software devices unless one is named.
 device=$(vulkaninfo --summary 2>/dev/null | sed -n 's/^[[:space:]]*deviceName[[:space:]]*=[[:space:]]*//p' | head -n1)
 [ -n "$device" ] || fail "no Vulkan device"
