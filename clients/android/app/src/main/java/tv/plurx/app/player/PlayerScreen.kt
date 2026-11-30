@@ -1721,6 +1721,15 @@ private fun PlayerContent(
             ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
         }
 
+        var enhancementJob by remember { mutableStateOf<String?>(null) }
+        enhancementJob?.let { id ->
+            tv.plurx.app.ui.components.EnhancementWorkSheet(
+                jobId = id,
+                load = vm::enhancementWork,
+                cancel = vm::cancelEnhancementWork,
+                onDismiss = { enhancementJob = null },
+            )
+        }
         if (playbackTransportOnScreen(isInPip, controlsVisible, panel, statsMode, blockingFault != null)) {
             Controls(
                 diagnosticGeneration = controller.diagnosticAuthorizationGeneration,
@@ -1763,6 +1772,8 @@ private fun PlayerContent(
                     toneMapPeakNits = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_nits,
                     toneMapPeakSource = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_source,
                 ),
+                enhancementStatus = controller.enhancementStatus,
+                onViewJob = { enhancementJob = it },
                 onTransportHeight = { transportHeightPx = it },
                 // The arrow is the `close` control, not the BACK key: `Back`
                 // in `Transport` is `Hide`, so the arrow hid the chrome it was
@@ -1999,6 +2010,9 @@ internal fun Controls(
     initialFocus: PlayerControlId = PlayerControlId.PlayPause,
     focusRequestTicket: Int = 0,
     mediaFacts: List<MediaFact> = emptyList(),
+    /** The pending upgrade's stage; its one chip sits with the facts until active or declined. */
+    enhancementStatus: tv.plurx.app.data.EnhancementStatus? = null,
+    onViewJob: ((String) -> Unit)? = null,
     markerAvailable: Boolean = false,
     focus: PlayerControlFocus? = null,
     lastFocusedControl: PlayerControlId = PlayerControlId.PlayPause,
@@ -2127,12 +2141,13 @@ internal fun Controls(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (mediaFacts.isNotEmpty()) {
+            if (mediaFacts.isNotEmpty() || enhancementStatus != null) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     mediaFacts.forEach { fact -> MediaFactChip(fact) }
+                    enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
             }
 

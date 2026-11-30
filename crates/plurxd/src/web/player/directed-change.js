@@ -812,7 +812,13 @@ function startPlaybackControl(v,p,bootstrap){
           const skip=processingSkipFromWire(response?.processing_skip,reporter.bootstrap.generation);
           const skipChanged=JSON.stringify(p.processingSkip)!==JSON.stringify(skip);
           p.processingSkip=skip;
-          if((processingChanged||skipChanged)&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
+          // An active report ends the pending stage even before the owner
+          // drops it: the picture the chip promised is on screen.
+          const status=processing||typeof enhancementStatusFromWire!=="function"?null
+            :enhancementStatusFromWire(response?.enhancement_status,reporter.bootstrap.generation);
+          const statusChanged=JSON.stringify(p.enhancementStatus||null)!==JSON.stringify(status);
+          p.enhancementStatus=status;
+          if((processingChanged||skipChanged||statusChanged)&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
         }
         p.controlLastRequest=request;
         settlePlaybackControlWaiters(p,request,response,error);
@@ -1293,6 +1299,7 @@ function attachSession(v, t, info, wantSec){
   // A new session has no skipped upgrade yet. Without this, the first control
   // exchange saw undefined -> null as a change and repainted the panel.
   t.processingSkip=null;
+  t.enhancementStatus=null;
   if(t===PLAYER) renderPlayerInfo();
   markPlaybackControlSeekExecuted(t,wantSec||0);
   return into + (t.offset||0);

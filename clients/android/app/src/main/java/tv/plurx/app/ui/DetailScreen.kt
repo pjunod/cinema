@@ -77,6 +77,7 @@ import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.MediaFileDto
+import tv.plurx.app.data.Picture
 import tv.plurx.app.data.ReadingState
 import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.LoadingBox
@@ -92,7 +93,11 @@ import tv.plurx.app.ui.components.formatTime
 import tv.plurx.app.ui.components.imageUrl
 import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.components.detailMediaFacts
-import tv.plurx.app.ui.components.playsOnLines
+import tv.plurx.app.ui.components.FactSection
+import tv.plurx.app.ui.components.PictureRow
+import tv.plurx.app.ui.components.dolbyVisionFacts
+import tv.plurx.app.ui.components.fileFacts
+import tv.plurx.app.ui.components.videoFacts
 import tv.plurx.app.ui.components.audioPreferredLanguageLine
 import tv.plurx.app.ui.components.audioStreamLabel
 import tv.plurx.app.ui.components.subtitlePreferredLanguageLine
@@ -106,10 +111,8 @@ import tv.plurx.app.player.preplaySubtitleNotice
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
-import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.SurfaceHi
-import tv.plurx.app.ui.theme.Warning
 import tv.plurx.app.data.offline.OfflineBooks
 import tv.plurx.app.data.offline.OfflineDownloads
 import tv.plurx.app.data.offline.needsExplicitResume
@@ -841,20 +844,66 @@ private fun VersionCard(
             if (!file.available) SpecChip("Missing", MaterialTheme.colorScheme.error)
             if (showPlay) TvOutlinedButton(onClick = { onPlay(playStartMs) }) { Text("Play") }
         }
-        Text(detailMediaFacts(file).joinToString(" · ") { it.label }, style = MaterialTheme.typography.bodyMedium)
-        file.dv_facts?.let { Text("Dolby Vision · $it", style = MaterialTheme.typography.bodyMedium) }
-        val playsOn = playsOnLines(file)
-        if (playsOn.isNotEmpty()) {
-            Text("Plays on", style = MaterialTheme.typography.labelLarge)
-            playsOn.forEach { line ->
-                Row(Modifier.fillMaxWidth()) {
-                    Text(line.device, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                    Text(line.outcome, style = MaterialTheme.typography.bodyMedium, color = if (line.caution) Warning else OnBg)
+        // Flat labelled sections with hairlines, not dot-separated strings.
+        FactSection("Video", videoFacts(file))
+        FactSection("Dolby Vision", dolbyVisionFacts(file))
+        if (showTracks && file.video_codec != null && file.available) {
+            // What plays on THIS device, answered by `/decision` for its own
+            // capabilities. Hidden until it answers, and when the server
+            // returns no row; opening it never starts work, only Prepare does.
+            val scope = rememberCoroutineScope()
+            val context = androidx.compose.ui.platform.LocalContext.current
+            var picture by remember(file.id) { mutableStateOf<Picture?>(null) }
+            var asked by remember(file.id) { mutableIntStateOf(0) }
+            var preparing by remember(file.id) { mutableStateOf(false) }
+            var jobSheet by remember(file.id) { mutableStateOf<String?>(null) }
+            jobSheet?.let { id ->
+                tv.plurx.app.ui.components.EnhancementWorkSheet(
+                    jobId = id,
+                    load = vm::enhancementWork,
+                    cancel = vm::cancelEnhancementWork,
+                    onDismiss = { jobSheet = null; asked += 1 },
+                )
+            }
+            LaunchedEffect(file.id, asked) {
+                picture = try {
+                    vm.picture(file.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
                 }
             }
+            picture?.let { shown ->
+                PictureRow(
+                    picture = shown,
+                    preparing = preparing,
+                    onPrepare = {
+                        scope.launch {
+                            preparing = true
+                            val outcome = try {
+                                vm.prepareEnhancements(file.id)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                tv.plurx.app.ui.components.PrepareOutcome(false, null)
+                            }
+                            val accepted = outcome.accepted
+                            android.widget.Toast.makeText(
+                                context,
+                                if (accepted) "Preparing enhancements"
+                                else outcome.message ?: "Couldn\u2019t prepare enhancements",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                            preparing = false
+                            if (accepted) asked += 1
+                        }
+                    },
+                    onViewJob = { jobSheet = it },
+                )
+            }
         }
-        Text(file.filename, color = Muted, style = MaterialTheme.typography.labelMedium)
-        Text(fileSpecLine(file), color = Muted, style = MaterialTheme.typography.bodyMedium)
+        FactSection("File", fileFacts(file))
         if (!file.available) {
             Text(
                 file.missing_path ?: "This file is missing on the server and cannot be played.",
@@ -1122,16 +1171,6 @@ private fun SpecChip(text: String, color: Color = Accent) {
         style = MaterialTheme.typography.labelMedium,
         modifier = Modifier.border(1.dp, color, MaterialTheme.shapes.small).padding(horizontal = 8.dp, vertical = 4.dp),
     )
-}
-
-private fun fileSpecLine(file: MediaFileDto): String {
-    val bits = listOfNotNull(
-        file.duration_ms?.takeIf { it > 0 }?.let(::formatTime),
-        file.container?.uppercase(),
-        file.bitrate?.let { "%.1f Mbps".format(it / 1_000_000.0) },
-        file.size.takeIf { it > 0 }?.let { "%.1f GB".format(it / 1_073_741_824.0) },
-    )
-    return bits.joinToString("   ")
 }
 
 internal fun playbackFile(item: Item, files: List<MediaFileDto>, positionMs: Long): MediaFileDto? {

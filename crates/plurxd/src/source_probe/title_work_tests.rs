@@ -863,6 +863,135 @@ fn stored_title() -> TitleDemand {
     }
 }
 
+/// Prepare is maintenance-class work aimed at one title: it takes ordinary
+/// admission, never the viewer companion class, and leaves live and
+/// other-node FEL demands to their own turns.
+#[test]
+fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
+    assert!(TitleDispatch::Playback.viewer());
+    for dispatch in [
+        TitleDispatch::Prepared(9),
+        TitleDispatch::NativePrewarm(9),
+        TitleDispatch::Maintenance,
+    ] {
+        assert!(
+            !dispatch.viewer(),
+            "only live viewers take foreground admission"
+        );
+    }
+    assert!(ordinary_turn_may_take(&stored_title(), "node-a"));
+    let live = TitleDemand {
+        playback_requested: true,
+        ..stored_title()
+    };
+    assert!(!ordinary_turn_may_take(&live, "node-a"));
+    let elsewhere = TitleDemand {
+        fel_head_target: Some("node-b".into()),
+        ..stored_title()
+    };
+    assert!(!ordinary_turn_may_take(&elsewhere, "node-a"));
+    // The prepared arm is a targeted lookup with no native FEL head request.
+    let source = include_str!("title_work.rs");
+    let arm = source
+        .split("TitleDispatch::Prepared(file_id) => {")
+        .nth(1)
+        .and_then(|rest| rest.split("TitleDispatch::Maintenance =>").next())
+        .expect("prepared dispatch arm");
+    assert!(arm.contains("dv_title_demand_for_file"));
+    assert!(!arm.contains("queue_missing_native_fel_head"));
+}
+
+/// The dispatcher's read finds a standing request and backs off a title this
+/// node could not start, without forgetting the request.
+#[tokio::test]
+async fn prepared_cursor_reads_requests_and_backs_off_a_title_it_could_not_start() {
+    use plurx_core::store::dv_title_jobs::{PrepareTitleOutcome, PrepareTitleRequest};
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Prepared".into(),
+            kind: LibraryKind::Movies,
+            paths: vec!["/prepared".into()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Prepared".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let probe = ProbeResult {
+        container: Some("mkv".into()),
+        video_codec: Some("hevc".into()),
+        dolby_vision: DolbyVisionFacts {
+            profile: Some(7),
+            rpu_present: Some(true),
+            ..Default::default()
+        },
+        raw_json: Some(r#"{"streams":[]}"#.into()),
+        ..Default::default()
+    };
+    let file = store
+        .upsert_file(item, "/prepared/title.mkv", 100, 1, &probe)
+        .await
+        .expect("DV file");
+    // An ordinary probe publication of the same source.
+    store
+        .upsert_file(item, "/prepared/title.mkv", 100, 1, &probe)
+        .await
+        .expect("fresh probe");
+    let mut cursor = PreparedCursor::default();
+    assert_eq!(
+        cursor.next(store.as_ref(), 1_000).await.expect("read"),
+        None
+    );
+    let outcome = store
+        .request_dv_title_prepare(PrepareTitleRequest {
+            file_id: file,
+            source_size: 100,
+            source_mtime: 1,
+            now_ms: 1_000,
+            ttl_ms: 60_000,
+            limit: 4,
+        })
+        .await
+        .expect("prepare");
+    assert_eq!(outcome, PrepareTitleOutcome::Requested { until_ms: 61_000 });
+    assert_eq!(
+        cursor.next(store.as_ref(), 1_000).await.expect("read"),
+        Some(file)
+    );
+    cursor.defer(file);
+    for _ in 0..2 {
+        assert_eq!(
+            cursor.next(store.as_ref(), 1_000).await.expect("read"),
+            None,
+            "a deferred title waits out its backoff"
+        );
+    }
+    assert_eq!(
+        store
+            .dv_title_prepare_until(file, 1_000)
+            .await
+            .expect("lookup"),
+        Some(61_000),
+        "backing off keeps the request"
+    );
+    assert_eq!(
+        cursor.next(store.as_ref(), 61_000).await.expect("read"),
+        None,
+        "an expired request is not dispatched"
+    );
+}
+
 /// A job settles with a stored aggregate only when its bind left the
 /// generation where the document was read; a moved generation reads the file.
 #[test]
