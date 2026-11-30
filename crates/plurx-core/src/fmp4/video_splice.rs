@@ -984,72 +984,14 @@ mod tests {
         use crate::segplan::packet_clock::PictureClockParser;
         use crate::transcode::dv_processing::{DvSourceOrigin, DvTimestamp};
         use crate::transcode::{VodFrameGrid, VodSourceClock};
-        use std::process::Command;
 
-        let scratch = tempfile::tempdir().expect("open-GOP fixture scratch");
-        let copy_path = scratch.path().join("resume.mp4");
-        let witness = crate::testfixtures::run(
-            Command::new(crate::testfixtures::ffmpeg())
-                .args([
-                    "-copyts",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-noaccurate_seek",
-                    "-ss",
-                    "1.950",
-                    "-i",
-                ])
-                .arg(crate::testfixtures::source("open-gop"))
-                .args([
-                    "-map_chapters",
-                    "-1",
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a:0",
-                    "-sn",
-                    "-c:v",
-                    "copy",
-                    "-tag:v",
-                    "hvc1",
-                    "-c:a",
-                    "aac",
-                    "-avoid_negative_ts",
-                    "make_zero",
-                    "-movflags",
-                    "frag_keyframe+empty_moov+default_base_moof+delay_moov",
-                    "-use_editlist",
-                    "0",
-                    "-f",
-                    "mp4",
-                ])
-                .arg(&copy_path)
-                .args([
-                    "-map",
-                    "0:v:0",
-                    "-an",
-                    "-sn",
-                    "-c:v",
-                    "copy",
-                    "-bsf:v",
-                    "filter_units=pass_types=0-31",
-                    "-copytb",
-                    "1",
-                    "-avoid_negative_ts",
-                    "disabled",
-                    "-f",
-                    "framehash",
-                    "-hash",
-                    "sha256",
-                    "-frames:v",
-                    "512",
-                    "pipe:1",
-                ]),
-        );
-        let bytes = std::fs::read(copy_path).expect("ordinary Resume mux");
+        // Capture one ordinary Resume fragment and its same-child VCL
+        // witness. Newer FFmpeg releases can discard the opening RASL during
+        // seek, so a fresh remux would no longer exercise the dirty cut.
         let mut reader = FragmentReader::new();
-        reader.push(&bytes);
+        reader.push(include_bytes!(
+            "../../tests/fixtures/dv-runtime/native-cra-resume.mp4"
+        ));
         let Some(Unit::Init(init)) = reader.next_unit().expect("init") else {
             panic!("missing Resume init");
         };
@@ -1063,12 +1005,12 @@ mod tests {
             .expect("Resume samples")
             .sample_count();
         let mut parser = PictureClockParser::default();
-        let clock: Vec<_> = std::str::from_utf8(&witness)
-            .expect("framehash text")
-            .lines()
-            .filter_map(|line| parser.push_line(line).expect("framehash row"))
-            .take(count)
-            .collect();
+        let clock: Vec<_> =
+            include_str!("../../tests/fixtures/dv-runtime/native-cra-resume.framehash")
+                .lines()
+                .filter_map(|line| parser.push_line(line).expect("framehash row"))
+                .collect();
+        assert_eq!(clock.len(), count, "one witness per video sample");
         let observe =
             |clock: &[_]| observe_native_resume_copy_picture_clock(&fragment, &init, clock);
         assert!(observe_copy_picture_clock(&fragment, &init, &clock).is_err());
