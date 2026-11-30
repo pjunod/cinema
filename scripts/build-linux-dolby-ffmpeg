@@ -41,8 +41,9 @@ def validate_parser_union(source, binary, provenance):
     union = {"archive_sha256": source["source_sha256"], "commit": source["source_commit"],
              "local_patch_sha256": source["local_patch_sha256"],
              "quilt_digest": canonical_digest(source["upstream_quilt"])}
-    if "mat_eof_patch_sha256" in source:
-        union["mat_eof_patch_sha256"] = source["mat_eof_patch_sha256"]
+    for patch_digest in ("mat_eof_patch_sha256", "hls_seek_patch_sha256"):
+        if patch_digest in source:
+            union[patch_digest] = source[patch_digest]
     sealed = json.loads((provenance / "manifest.json").read_text())
     if (sealed["kind"] != "sealed-source-parser" or sealed["schema_version"] != 1
             or sealed["source"] != union or sealed["executable_sha256"] != sha(binary)
@@ -465,7 +466,7 @@ def verify_closure(package, seconds):
         raise
 
 
-def validate_shipping_package(package, *, require_mat=False):
+def validate_shipping_package(package, *, require_mat=False, require_hls_seek=False):
     package = package.resolve(strict=True)
     facts = json.loads((package / "provenance/linux-dolby-package.json").read_text())
     if facts.get("schema_version") != 1 or not facts.get("elf_closure"):
@@ -492,13 +493,20 @@ def validate_shipping_package(package, *, require_mat=False):
         if (mat.is_symlink() or not mat.is_file() or not mat.resolve().is_relative_to(package)
                 or sha(mat) != expected["mat_eof_patch_sha256"]):
             raise ValueError("shipping TrueHD MAT patch changed")
+    if require_hls_seek or "hls_seek_patch_sha256" in facts["source"]:
+        hls_seek = package / "provenance/source-offer/0003-anchor-hls-seeks-to-first-output-packet.patch"
+        expected["hls_seek_patch_sha256"] = "1620cd241f08212e78d819aa42ae992b72ac9668d58d5fc7c944459e15a708c4"
+        if (hls_seek.is_symlink() or not hls_seek.is_file()
+                or not hls_seek.resolve().is_relative_to(package)
+                or sha(hls_seek) != expected["hls_seek_patch_sha256"]):
+            raise ValueError("shipping HLS seek patch is missing or changed")
     if any(facts["source"].get(k) != v for k, v in expected.items()):
         raise ValueError("shipping source union differs from pinned producer")
     return facts
 
 
 def install_shipping_package(package, destination):
-    facts = validate_shipping_package(package, require_mat=True)
+    facts = validate_shipping_package(package, require_mat=True, require_hls_seek=True)
     system_objects = shipping_system_objects(package)
     destination.mkdir(parents=True, exist_ok=True)
     for name in ["ffmpeg", "ffprobe"]:

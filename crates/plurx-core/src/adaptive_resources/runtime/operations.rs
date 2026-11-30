@@ -38,8 +38,7 @@ mod finite_settlement;
 #[cfg(unix)]
 mod finite_terminal;
 #[cfg(unix)]
-pub use finite_terminal::FiniteCloseWorkspace;
-pub use finite_terminal::{FiniteSuccessorDemand, FiniteSuccessorGrant};
+pub use finite_terminal::{FiniteCloseWorkspace, FiniteSuccessorDemand, FiniteSuccessorGrant};
 #[cfg(unix)]
 mod finite_vod;
 mod inventory;
@@ -112,6 +111,7 @@ pub(crate) struct OwnedPreparation {
     state: Arc<AsyncMutex<Bundle>>,
 }
 impl OwnedPreparation {
+    #[cfg(unix)]
     pub(in crate::adaptive_resources::runtime) fn finite_identity(
         &self,
         role_index: usize,
@@ -521,9 +521,11 @@ impl NodeResourceRuntime {
             None,
             None,
             deadline,
+            #[cfg(unix)]
             None,
             false,
             None,
+            #[cfg(unix)]
             None,
             |_| (),
         )
@@ -588,9 +590,11 @@ impl NodeResourceRuntime {
             claims,
             continuous_entry_deadline,
             deadline,
+            #[cfg(unix)]
             None,
             false,
             None,
+            #[cfg(unix)]
             None,
             initialize,
         )
@@ -609,10 +613,10 @@ impl NodeResourceRuntime {
         claims: Option<&[MemoryClaim]>,
         continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
         deadline: Instant,
-        collector: Option<&super::ordinary_finite_collector::OrdinarySlot>,
+        #[cfg(unix)] collector: Option<&super::ordinary_finite_collector::OrdinarySlot>,
         contained_trial: bool,
         contained: Option<crate::adaptive_resources::ContainedProducerBound>,
-        rebound: Option<finite_terminal::FiniteSuccessorGrant>,
+        #[cfg(unix)] rebound: Option<finite_terminal::FiniteSuccessorGrant>,
         initialize: impl FnOnce(&OwnedPreparation) -> T,
     ) -> Result<(OwnedPreparation, T), OperationError> {
         self.prepare_plan_families(
@@ -633,9 +637,11 @@ impl NodeResourceRuntime {
             claims,
             continuous_entry_deadline,
             deadline,
+            #[cfg(unix)]
             collector,
             contained_trial,
             contained,
+            #[cfg(unix)]
             rebound,
             initialize,
         )
@@ -654,10 +660,10 @@ impl NodeResourceRuntime {
         claims: Option<&[MemoryClaim]>,
         continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
         deadline: Instant,
-        collector: Option<&super::ordinary_finite_collector::OrdinarySlot>,
+        #[cfg(unix)] collector: Option<&super::ordinary_finite_collector::OrdinarySlot>,
         contained_trial: bool,
         contained: Option<crate::adaptive_resources::ContainedProducerBound>,
-        rebound: Option<finite_terminal::FiniteSuccessorGrant>,
+        #[cfg(unix)] rebound: Option<finite_terminal::FiniteSuccessorGrant>,
         initialize: impl FnOnce(&OwnedPreparation) -> T,
     ) -> Result<(OwnedPreparation, T), OperationError> {
         if families.is_empty()
@@ -675,6 +681,7 @@ impl NodeResourceRuntime {
         self.affected_owners
             .with_runtime_mutation(|inventory| {
                 // Lock order: census -> original directory/slot -> book -> ledger.
+                #[cfg(unix)]
                 let mut grant =
                     collector
                         .map(|slot| slot.grant(self))
@@ -743,6 +750,21 @@ impl NodeResourceRuntime {
                             PreReservationRefusal::Admission(AdmissionRefusal::InvalidBundle),
                         ));
                     }
+                    let reserve_new = || {
+                        self.ledger
+                            .reserve_families_claiming_contained(
+                                families,
+                                claims,
+                                contained_trial,
+                                contained,
+                            )
+                            .map_err(|error| {
+                                OperationError::BeforeReservation(
+                                    PreReservationRefusal::Admission(error),
+                                )
+                            })
+                    };
+                    #[cfg(unix)]
                     let owned = match rebound {
                         // A successor generation's charge was already moved
                         // to this exact reservation at its predecessor's
@@ -827,20 +849,10 @@ impl NodeResourceRuntime {
                             }
                             vec![(grant.reservation, grant.cleanup)]
                         }
-                        None => self
-                            .ledger
-                            .reserve_families_claiming_contained(
-                                families,
-                                claims,
-                                contained_trial,
-                                contained,
-                            )
-                            .map_err(|error| {
-                                OperationError::BeforeReservation(
-                                    PreReservationRefusal::Admission(error),
-                                )
-                            })?,
+                        None => reserve_new()?,
                     };
+                    #[cfg(not(unix))]
+                    let owned = reserve_new()?;
                     let id = Uuid::new_v4();
                     let typed_obligation_ids: Vec<Uuid> = if typed {
                         (0..missing).map(|_| Uuid::new_v4()).collect()
@@ -1102,6 +1114,7 @@ impl NodeResourceRuntime {
                     };
                     // The book lock excludes maintenance, and the state has never been
                     // published. Install infallible fixed payloads before exposing it.
+                    #[cfg(unix)]
                     if let Some(grant) = grant.as_mut() {
                         grant.bind(&owner);
                     }
@@ -1119,6 +1132,7 @@ impl NodeResourceRuntime {
                     }
                     Ok((owner, initialized))
                 })();
+                #[cfg(unix)]
                 if matches!(&result, Err(OperationError::BeforeReservation(_))) {
                     if let Some(grant) = grant.as_mut() {
                         grant.no_grant();

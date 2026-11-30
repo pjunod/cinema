@@ -114,6 +114,7 @@ pub struct FiniteWaitFailure {
     message: String,
     body: Vec<u8>,
     // Destroy both payload allocations before releasing their original slot.
+    #[cfg(unix)]
     _slot: Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>,
 }
 
@@ -180,6 +181,7 @@ impl FiniteWaitFailure {
             reason = "The original client-slot-backed finite failure constructor is used by Linux native workers; preserve payload lifetime and portable HTTP diagnostic accessors."
         )
     )]
+    #[cfg(unix)]
     pub(crate) fn new(
         kind: FiniteFailureKind,
         message: String,

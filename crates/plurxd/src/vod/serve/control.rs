@@ -1000,7 +1000,7 @@ impl VodServe {
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
-                        None::<Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>>
+                        ()
                     }
                 },
                 pending_companion.map(|pending| *pending),

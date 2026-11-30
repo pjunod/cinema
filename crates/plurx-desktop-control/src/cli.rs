@@ -527,13 +527,38 @@ fn recovery_hint() -> Option<String> {
     let root = installation.state_dir().ok()?;
     let transactions = root.child("transactions", false).ok()?;
     let journal = transaction::read_active(&root, &transactions).ok()??;
-    if journal.terminal() || journal.installation_id != installation.installation_id {
+    if journal.installation_id != installation.installation_id || journal.terminal() {
         return None;
     }
-    Some(recovery_command(
-        &installation.paths.state.join("plurx-recovery"),
-        &journal.transaction_id,
+    if !supports_native_recovery(&installation, &journal) {
+        return Some(format!(
+            "Transaction {} at {:?} requires manual inspection before the upgrade can continue.",
+            journal.transaction_id, journal.phase
+        ));
+    }
+    Some(format!(
+        "Recovery command:\n{}",
+        recovery_command(
+            &installation.paths.state.join("plurx-recovery"),
+            &journal.transaction_id,
+        )
     ))
+}
+
+fn supports_native_recovery(
+    installation: &InstallationV1,
+    journal: &transaction::JournalV1,
+) -> bool {
+    use transaction::Phase;
+    match journal.phase {
+        Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop => true,
+        Phase::Restoring => {
+            journal.operation == Operation::Upgrade
+                && installation.last_transaction_id.as_deref() == Some(&journal.transaction_id)
+        }
+        Phase::Installing => journal.rollback == crate::update::Rollback::BinaryCompatible,
+        _ => false,
+    }
 }
 pub fn emit(result: Result<ControlResultV1>) -> i32 {
     emit_response(result, false)
@@ -564,8 +589,8 @@ fn emit_response(result: Result<ControlResultV1>, canonical_recovery: bool) -> i
             return 1;
         }
     }
-    if let Some(command) = recovery {
-        eprintln!("Recovery command:\n{command}");
+    if let Some(recovery) = recovery {
+        eprintln!("{recovery}");
     }
     if ok {
         0

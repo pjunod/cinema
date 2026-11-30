@@ -262,19 +262,48 @@ pub(super) fn before_spawn(command: &mut std::process::Command, purpose: &'stati
     }
     record_launch(purpose, declaration.access, verdict.is_ok());
     if let Err(refusal) = verdict {
-        if declaration.access != SourceAccess::Unknown {
-            tracing::error!(
+        match unverified_report(declaration.access, refusal.enforce) {
+            UnverifiedReport::Undeclared => {}
+            UnverifiedReport::Unqualified => tracing::debug!(
                 purpose,
                 check = refusal.check,
-                "source access declaration was not verified"
-            );
-            if refusal.enforce && cfg!(debug_assertions) {
-                panic!(
-                    "source access declaration failed: purpose={purpose}, check={}",
-                    refusal.check
+                "source access declaration is not yet qualified"
+            ),
+            UnverifiedReport::Miswired => {
+                tracing::error!(
+                    purpose,
+                    check = refusal.check,
+                    "source access declaration was not verified"
                 );
+                if cfg!(debug_assertions) {
+                    panic!(
+                        "source access declaration failed: purpose={purpose}, check={}",
+                        refusal.check
+                    );
+                }
             }
         }
+    }
+}
+
+/// How a launch that did not verify is reported. Every such launch is
+/// already counted by [`record_launch`], whatever this says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnverifiedReport {
+    /// No declaration was made: counted as unknown, nothing to say.
+    Undeclared,
+    /// The declaration is right and the policy has no positive profile for
+    /// it yet, which is the verdict of every brokered child today. It is the
+    /// expected state, not a fault, so it is not an error line.
+    Unqualified,
+    /// The launch contradicts its own declaration: a wiring error.
+    Miswired,
+}
+fn unverified_report(declared: SourceAccess, enforce: bool) -> UnverifiedReport {
+    match (declared, enforce) {
+        (SourceAccess::Unknown, _) => UnverifiedReport::Undeclared,
+        (_, false) => UnverifiedReport::Unqualified,
+        (_, true) => UnverifiedReport::Miswired,
     }
 }
 
@@ -291,4 +320,37 @@ pub(super) fn strip_descriptor_handoff(command: &mut std::process::Command) {
 }
 pub(super) fn restore_descriptor_handoff(command: &mut std::process::Command) {
     command.env(DESCRIPTOR_HANDOFF, "1");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A brokered child that is launched correctly ends at
+    /// `broker_confinement_unqualified`. Reported as an error, that one line
+    /// per census sample filled most of a node's log buffer.
+    #[test]
+    fn an_unqualified_launch_is_not_reported_as_an_error() {
+        for declared in [
+            SourceAccess::Brokered,
+            SourceAccess::NoSource,
+            SourceAccess::MetadataOnly,
+        ] {
+            assert_eq!(
+                unverified_report(declared, false),
+                UnverifiedReport::Unqualified
+            );
+            // A launch that contradicts its declaration still is.
+            assert_eq!(
+                unverified_report(declared, true),
+                UnverifiedReport::Miswired
+            );
+        }
+        for enforce in [false, true] {
+            assert_eq!(
+                unverified_report(SourceAccess::Unknown, enforce),
+                UnverifiedReport::Undeclared
+            );
+        }
+    }
 }
