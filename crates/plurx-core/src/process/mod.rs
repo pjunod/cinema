@@ -64,6 +64,38 @@ pub fn media_tool_bin(name: &str, override_value: Option<String>) -> String {
     resolve_media_tool(override_value, name, directory)
 }
 
+/// Remove source and scratch tokens from loopback URLs in media subprocess
+/// diagnostics before returning or logging them.
+pub fn redact_loopback_capabilities(text: &str) -> String {
+    const MARKER: &str = "http://127.0.0.1:";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(MARKER) {
+        let after = at + MARKER.len();
+        out.push_str(&rest[..after]);
+        rest = &rest[after..];
+        let port_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        out.push_str(&rest[..port_end]);
+        rest = &rest[port_end..];
+        if port_end > 0 {
+            if let Some(path) = rest.strip_prefix('/') {
+                // Both source input and scratch capabilities use exactly 32
+                // hex bytes. A diagnostic commonly adds quotes/punctuation
+                // directly after the URL; those are not part of the nonce.
+                if path.len() >= 32
+                    && path.as_bytes()[..32].iter().all(u8::is_ascii_hexdigit)
+                    && !path.as_bytes().get(32).is_some_and(u8::is_ascii_hexdigit)
+                {
+                    out.push_str("/REDACTED");
+                    rest = &path[32..];
+                }
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessSignal {
     Suspend,
