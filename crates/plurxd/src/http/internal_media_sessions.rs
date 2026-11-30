@@ -2459,7 +2459,7 @@ mod tests {
         assert!(!authority.is_current(first_generation));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn relayed_hls_read_waits_for_owner_recovery_before_resolving_the_route() {
         let (_app, state) = super::super::tests::test_app_with_state();
         let _owner = tokio::spawn(
@@ -2475,32 +2475,35 @@ mod tests {
             deadline_unix_ms: unix_ms().saturating_add(4_000),
             headers: Default::default(),
         };
-        let recovery_delay = Duration::from_millis(200);
-        let started = tokio::time::Instant::now();
-        let recovery = tokio::spawn({
-            let state = state.clone();
-            async move {
-                tokio::time::sleep_until(started + recovery_delay).await;
-                state.cluster.test_fence().validation_set_ready(true).await;
-            }
-        });
-        // An absent session is decided after readiness returns. The exact
-        // owner gate must still run before any handler can publish content.
-        let response = relay_authorized(&state, request()).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(started.elapsed(), recovery_delay);
-        recovery.await.expect("owner recovered");
+        {
+            let read = relay_authorized(&state, request());
+            tokio::pin!(read);
+            assert!(
+                futures_util::poll!(read.as_mut()).is_pending(),
+                "the relay must wait while its owner is fenced"
+            );
+            state.cluster.test_fence().validation_set_ready(true).await;
+            // The recovered owner must consult the real Store before reporting
+            // absence. The route deadline uses both standard and Tokio clocks.
+            assert_eq!(read.await.status(), StatusCode::NOT_FOUND);
+        }
 
         state.cluster.test_fence().validation_set_ready(false).await;
+        tokio::time::pause();
         let mut short_request = request();
         let allowance = plurx_core::cluster::timing::media::RELAY_DEADLINE_CLOCK_SKEW_ALLOWANCE;
-        let wire_budget = allowance + Duration::from_millis(100);
+        let held_budget = Duration::from_millis(250);
+        let wire_budget = allowance + held_budget;
         short_request.deadline_unix_ms = unix_ms().saturating_add(wire_budget.as_millis() as i64);
-        let started = tokio::time::Instant::now();
-        let response = relay_authorized(&state, short_request).await;
+        let held_read = relay_authorized(&state, short_request);
+        tokio::pin!(held_read);
+        assert!(futures_util::poll!(held_read.as_mut()).is_pending());
+        // Allow for Tokio's millisecond timer rounding without allowing the
+        // held read to wait for the five-second outage grace.
+        let response = tokio::time::timeout(held_budget + Duration::from_millis(2), held_read)
+            .await
+            .expect("held read must finish within its wire budget");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let elapsed = started.elapsed();
-        assert!(!elapsed.is_zero() && elapsed <= Duration::from_millis(100));
         assert_eq!(relay_error_body(response).await["code"], "serving_fenced");
     }
 
