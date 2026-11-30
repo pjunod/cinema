@@ -1631,14 +1631,23 @@ impl VodServe {
         } else {
             (video, None)
         };
-        let video = if prepared.encoding.is_none() {
-            generated_copy_video(
-                self.shared.store.as_ref(),
+        let issued_video = match (prepared.encoding.is_none(), req.vod_copy_layout.as_ref()) {
+            (true, Some(VodCopyLayout::SplitV1 { video, .. })) => Some(video),
+            _ => None,
+        };
+        let issued_index = issued_video.and_then(|video| video.index_key.as_deref());
+        let video = if prepared.encoding.is_none()
+            && crate::hdr10plus_copy_serving::wants_generated(req)
+            && issued_split_allows_generated_video(
+                issued_video,
                 file,
                 video,
-                crate::hdr10plus_copy_serving::wants_generated(req),
-            )
-            .await
+                prepared
+                    .split_soundtracks
+                    .first()
+                    .map(|(_, soundtrack)| soundtrack.source_object_version.as_str()),
+            ) {
+            generated_copy_video(self.shared.store.as_ref(), file, video, true).await
         } else {
             video
         };
@@ -1646,11 +1655,6 @@ impl VodServe {
             Some(encoding) => encoding.identity(file, duration_ms as f64 / 1_000.0),
             None => crate::fragindex::identity_for(file, video),
         };
-        let issued_video = match (prepared.encoding.is_none(), req.vod_copy_layout.as_ref()) {
-            (true, Some(VodCopyLayout::SplitV1 { video, .. })) => Some(video),
-            _ => None,
-        };
-        let issued_index = issued_video.and_then(|video| video.index_key.as_deref());
         let issued_v3 = issued_index.filter(|key| key.starts_with("copy-index-v3:"));
         let cluster_cache_enabled = prepared.encoding.is_none()
             && video.hdr10plus_generated().is_none()
@@ -5008,6 +5012,31 @@ impl VodServe {
         }
         self.maintain().await;
     }
+}
+
+pub(super) fn issued_split_allows_generated_video(
+    issued: Option<&VodSplitVideoIdentity>,
+    file: &MediaFile,
+    plain_video: CopyVideoOptions,
+    source_object_version: Option<&str>,
+) -> bool {
+    let Some(issued) = issued else {
+        return true;
+    };
+    // A shared index can only describe plain video. For a local index,
+    // preserve the issued plain rendition even if a carrying index is now
+    // ready. Recovery still checks the selected rendition's exact identity.
+    let Some(source_object_version) = source_object_version.filter(|_| issued.index_key.is_none())
+    else {
+        return false;
+    };
+    split_copy_rendition_key(
+        file,
+        plain_video,
+        &crate::fragindex::identity_for(file, plain_video),
+        Some(source_object_version),
+        None,
+    ) != issued.rendition_id
 }
 
 /// A stripped copy carrying the title's current generated HDR10+, when its
