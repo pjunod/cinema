@@ -2,8 +2,8 @@ use super::*;
 use serde_json::json;
 
 mod captions;
-mod resume;
 mod census_order;
+mod resume;
 
 /// The Source actor emits this worker result only for a validated pending
 /// title qualification. Its public reply has a closed retry contract.
