@@ -31,6 +31,37 @@ fn refused_requests_are_logged_without_credentials() {
 }
 use http_body_util::BodyExt;
 use tower::ServiceExt;
+
+async fn assert_retryable_encoded_segment(response: axum::response::Response) -> Value {
+    let retry_after = response.headers().get("retry-after").cloned();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("unavailable segment body")
+        .to_bytes();
+    let pending: Value = serde_json::from_slice(&body).unwrap_or_else(|error| {
+        panic!(
+            "untyped segment 503 ({error}): {}",
+            String::from_utf8_lossy(&body)
+        )
+    });
+    match pending["code"].as_str() {
+        Some("segment_pending") => {
+            assert_eq!(
+                retry_after.as_ref().and_then(|value| value.to_str().ok()),
+                Some("1"),
+                "{pending}"
+            );
+        }
+        // A response prepared against the old rendition can be fenced during
+        // the same session's generation transition. Retry the original URL.
+        Some("response_state_changed" | "response_owner_transition") => {}
+        _ => panic!("unexpected segment 503: {pending}"),
+    }
+    pending
+}
+
 fn request(method: &str, path: &str, token: Option<&str>, body: Value) -> Request<Body> {
     let mut r = Request::builder()
         .method(method)
@@ -504,6 +535,8 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         .await
         .expect("root-mounted child");
     assert_eq!(child.status(), StatusCode::OK, "{}", root_children[0]);
+    // Release the manifest response owner before asking the rendition to retire.
+    drop(child);
     if encoded {
         assert!(
             !master.contains("#EXT-X-MEDIA") && !master.contains("SUBTITLES="),
@@ -558,17 +591,22 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
     ))
     .await
     .expect("native init");
-    let init = init
-        .into_body()
-        .collect()
-        .await
-        .expect("init bytes")
-        .to_bytes();
+    let (init_len, init_suffix) = {
+        let init = init
+            .into_body()
+            .collect()
+            .await
+            .expect("init bytes")
+            .to_bytes();
+        let len = init.len();
+        let suffix: [u8; 3] = init[len - 3..].try_into().expect("init suffix");
+        (len, suffix)
+    };
     let crossing_range = || {
         let mut range = request("GET", segment_url, Some(&f.token), Value::Null);
         range.headers_mut().insert(
             "range",
-            format!("bytes={}-{}", init.len() - 3, init.len() + 4)
+            format!("bytes={}-{}", init_len - 3, init_len + 4)
                 .parse()
                 .expect("range"),
         );
@@ -582,21 +620,7 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         .await
         .expect("crossing range");
     while encoded && response.status() == StatusCode::SERVICE_UNAVAILABLE {
-        assert_eq!(
-            response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok()),
-            Some("1")
-        );
-        let pending = response
-            .into_body()
-            .collect()
-            .await
-            .expect("pending segment body")
-            .to_bytes();
-        let pending: Value = serde_json::from_slice(&pending).expect("typed pending segment");
-        assert_eq!(pending["code"], "segment_pending", "{pending}");
+        let pending = assert_retryable_encoded_segment(response).await;
         assert!(
             segment_started.elapsed() < std::time::Duration::from_secs(60),
             "native encoded segment never completed: {pending}"
@@ -623,7 +647,7 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         String::from_utf8_lossy(&bytes)
     );
     assert_eq!(bytes.len(), 8);
-    assert_eq!(&bytes[..3], &init[init.len() - 3..]);
+    assert_eq!(&bytes[..3], &init_suffix);
     let fresh = f
         .state
         .store
@@ -670,12 +694,9 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         StatusCode::OK,
         "the play survives a recovered authority loss"
     );
-    let recovered_bytes = recovered
-        .into_body()
-        .collect()
+    let recovered_bytes = streamed_body(recovered.into_body())
         .await
-        .expect("complete recovered fragment")
-        .to_bytes();
+        .expect("complete recovered fragment");
     assert!(!recovered_bytes.is_empty());
     if encoded {
         let response = f
@@ -685,12 +706,9 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
             .await
             .expect("whole encoded fragment");
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = response
-            .into_body()
-            .collect()
+        let bytes = streamed_body(response.into_body())
             .await
-            .expect("whole encoded body")
-            .to_bytes();
+            .expect("whole encoded body");
         let decoded_input = f.root.path().join("encoded-alias-get.mp4");
         tokio::fs::write(&decoded_input, &bytes)
             .await
@@ -769,22 +787,7 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         .await
         .expect("resume after idle reap");
     while encoded && resumed.status() == StatusCode::SERVICE_UNAVAILABLE {
-        assert_eq!(
-            resumed
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok()),
-            Some("1")
-        );
-        let pending = resumed
-            .into_body()
-            .collect()
-            .await
-            .expect("pending resumed segment body")
-            .to_bytes();
-        let pending: Value =
-            serde_json::from_slice(&pending).expect("typed pending resumed segment");
-        assert_eq!(pending["code"], "segment_pending", "{pending}");
+        let pending = assert_retryable_encoded_segment(resumed).await;
         assert!(
             resume_started.elapsed() < std::time::Duration::from_secs(60),
             "native encoded resume never completed: {pending}"
@@ -909,6 +912,9 @@ struct PlaybackFixture {
     item: String,
     source: String,
     native_item: i64,
+    // The node resource runtime the daemon's state holds; on Linux a direct
+    // play and an encoded start open through it. Dropped after the state.
+    _runtime: Option<crate::test_runtime::RealRuntime>,
 }
 async fn playback_fixture() -> PlaybackFixture {
     use plurx_core::domain::{
@@ -937,7 +943,8 @@ async fn playback_fixture() -> PlaybackFixture {
     ] {
         std::fs::create_dir_all(path).expect("fixture cache root");
     }
-    let state = AppState::new_unhooked(
+    let runtime = crate::test_runtime::for_finite_serving().await;
+    let state = AppState::new_unhooked_with_runtime(
         "playback-contract".into(),
         store,
         dirs,
@@ -945,6 +952,9 @@ async fn playback_fixture() -> PlaybackFixture {
         Default::default(),
         Default::default(),
         std::sync::Arc::new(crate::logbuf::LogBuffer::new(64)),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
     );
     let app = super::super::router(state.clone());
     setup(&app).await;
@@ -1016,6 +1026,7 @@ async fn playback_fixture() -> PlaybackFixture {
         item,
         source,
         native_item,
+        _runtime: runtime,
     }
 }
 async fn negotiate(f: &PlaybackFixture) -> Value {
@@ -3527,4 +3538,18 @@ async fn jellyfin_contract_routes_answer_their_minimum_semantics_and_are_counted
         assert!(text.contains(line), "{line} missing from:\n{text}");
     }
     assert!(!text.contains(&f.item) && !text.contains(&f.token) && !text.contains(&play));
+}
+
+/// Read a response body as a client socket does: copy each frame out and
+/// drop it before polling the next. A finite reader lends one response
+/// buffer at a time, so holding every frame (as `collect` does) would wait
+/// on its own buffer.
+async fn streamed_body(mut body: axum::body::Body) -> Result<Vec<u8>, axum::Error> {
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame?.into_data() {
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(bytes)
 }

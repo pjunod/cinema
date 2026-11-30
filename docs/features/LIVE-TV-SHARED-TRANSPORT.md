@@ -408,7 +408,7 @@ enum Consumer {
 struct ViewerConsumer {
     capability: String,
     cancel: CancellationToken,            // the session's own token, cloned
-    queue: SinkQueue,                     // the DVR plan's bounded byte queue
+    queue: Arc<ViewerQueue>,               // bounded input for this viewer
     /// Set when the consumer is evicted, read by the session's observe loop.
     evicted: StdMutex<Option<&'static str>>,
 }
@@ -417,13 +417,13 @@ struct ViewerConsumer {
 /// still full means the producer has stopped, and PRODUCER_PROGRESS_TIMEOUT
 /// would say so 30 s later — eviction says so now, per viewer.
 const VIEWER_QUEUE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_CONSUMERS_PER_TRANSPORT: usize = 16;   // 16 × 4 MiB is the memory bound
+const MAX_CONSUMERS_PER_TRANSPORT: usize = 16;
 ```
 
 The reader task is `pump_tuner_fanout` with the DVR window check applied
-only to `Recording` consumers; a `Viewer` receives every chunk from the
-moment it attached. Per chunk: serving-fence check, then `try_send` per
-live consumer, no awaits on any consumer.
+only to `Recording` consumers. A `Viewer` receives every byte from the
+moment it attached. The fan-out checks the serving fence and enqueues data
+without waiting for any consumer to drain its queue.
 
 Prefix and probe: the transport collects the prefix and probes it once
 (`source`) — **corrected (§2.4 D1): `run_transport` collects the prefix but
@@ -450,13 +450,17 @@ frame size and audio channel count); a contradiction ends that viewer with
 
 ### 3.2 Slow-consumer eviction and bounded queues
 
-Every consumer has its own `SinkQueue` (bytes and slots bounded). On
-overflow the fan-out drops the consumer's queue, sets `evicted` with a
-reason, and cancels nothing else:
+Each recording has its own `SinkQueue` with byte and slot limits. Each viewer
+has a byte-bounded queue that packs pending HTTP fragments into 16 KiB blocks.
+The pump takes the first ready block immediately, including a partial block.
+All pending blocks except the tail are full, so the byte limit also bounds the
+number of blocks. The limit includes bytes in the block being written to
+FFmpeg. On overflow the fan-out closes that consumer's queue, records an
+eviction reason, and continues feeding its siblings.
 
 | Consumer | Overflow means | What happens |
 |---|---|---|
-| `Viewer` | its FFmpeg stopped reading stdin (stalled encoder, blocked scratch write) | `evicted = "producer_backlog"`; the session's observe loop ends it with `StreamFailed("the live-TV producer stopped consuming tuner bytes")` on its next tick; the pump exits; the child is killed and reaped by the existing cleanup |
+| `Viewer` | FFmpeg input exceeded its byte budget | `evicted = "backlog"`; the session's observe loop ends it with `StreamFailed("the live-TV producer stopped consuming tuner bytes")` on its next tick; the pump exits; the child is killed and reaped by the existing cleanup |
 | `Recording` | disk stalled | the DVR plan's `disk_write_backlog`: the sink ends its attempt; recovery rolls the next |
 
 **Corrected in the review round of PR #482:** the queue bound is measured
@@ -466,7 +470,9 @@ about 3 s of a full-rate mux and more than the whole 4 MiB queue — so its
 bound is `VIEWER_QUEUE_BYTES` plus the prefix it was handed. As first built,
 the prefix was offered against 4 MiB alone and would have evicted the opener
 of every full-rate channel on its first chunk; no M1 test fed a prefix
-larger than the queue. The memory bound becomes 16 × (4 MiB + 8 MiB).
+larger than the queue. The payload limit is 16 × (4 MiB + the held input
+allowance). A viewer can allocate up to two partially used blocks, including
+the one in flight.
 
 The reader never waits on a consumer; the only thing that can stall the
 tuner GET is the tuner. `TUNER_READ_TIMEOUT` stays on the fan-out's tuner
@@ -484,13 +490,15 @@ found that consuming one cooperative budget unit per chunk still fails for
 expires. That second regression failed on the reviewed implementation on
 2026-10-15 UTC. The fan-out now explicitly yields once per iteration, giving
 runnable consumers a scheduling opportunity independently of chunk size.
-This does not guarantee which task or I/O driver runs next. It is not a wait on a
-consumer, fixed sleep, capacity increase or removal of the 512-slot bound.
-Both burst regressions receive every byte on the runnable reader while still
-evicting its non-reading sibling. Existing byte-backlog, slow-disk isolation
-and whole-opening-prefix regressions also pass on the corrected source.
-This proves the scheduling defect and its correction, not that it caused a
-particular fleet failure or that the physical caption matrix is complete.
+During the 2026-11-29 startup failures, the queue filled while the first
+write to FFmpeg was still in progress. Each
+fragment previously occupied a separate slot regardless of size. Packing
+fragments into blocks preserves the byte budget and makes overflow independent
+of how the tuner response was split.
+`a_fragmented_start_survives_an_in_flight_prefix_write` exercises the fan-out
+with 1,536 small fragments while the viewer holds its first block in flight.
+`a_stalled_viewer_is_evicted_and_its_sibling_continues` covers a viewer that
+exceeds the byte limit while its sibling keeps receiving data.
 
 Metric: `plurx_live_tv_consumer_evictions_total{kind,reason}` with `kind ∈
 {viewer, recording}`, `reason ∈ {backlog, fenced}` — four series.

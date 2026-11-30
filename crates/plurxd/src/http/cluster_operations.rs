@@ -23,6 +23,7 @@ use plurx_core::cluster::migration::status::{
     DbSnapshotMetricsSnapshot, SnapshotTransportPhase, SnapshotTransportStatus, WalRuntimeState,
     WalStatusSnapshot,
 };
+use plurx_core::store::adaptive_resource_attempts::AttemptInventoryQuery;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
@@ -37,7 +38,9 @@ use super::peer_transport::{
 use super::{ReadinessEvaluation, ReadinessFailure};
 use crate::cluster::Operations;
 use crate::redact::redact_operator_text;
-use crate::serving_fence::PlannedOutageFenceToken;
+use crate::serving_fence::{
+    OwnedWorkCounts, OwnedWorkInventory, OwnedWorkUnknown, PlannedOutageFenceToken,
+};
 use crate::state::AppState;
 
 pub(crate) const INTERNAL_PATH: &str = "/api/v1/internal/cluster/operations-status";
@@ -53,6 +56,7 @@ const TRANSPORT_FALLBACK_STALL_MS: u64 =
     plurx_core::cluster::timing::operations::TRANSPORT_FALLBACK_STALL_MS;
 const TRANSPORT_OBSERVATION_TTL_MS: u64 =
     plurx_core::cluster::timing::operations::TRANSPORT_OBSERVATION_TTL_MS;
+const ADAPTIVE_OUTAGE_INVENTORY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_FRESH_AGE_MS: u64 = plurx_core::cluster::timing::operations::MAX_FRESH_AGE_MS;
 
@@ -141,6 +145,8 @@ pub(crate) struct SnapshotStatus {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct MediaDrainStatus {
     pub local_active_sessions: usize,
+    #[serde(default)]
+    pub owned_work: OwnedWorkInventory,
     pub drained: bool,
     #[serde(default)]
     pub new_admissions_blocked: bool,
@@ -1074,6 +1080,86 @@ where
     Ok(response)
 }
 
+/// Require a fresh first-page zero under this caller's original outage owner.
+/// Store authority is checked separately from the Store-free admission mutex;
+/// neither an earlier empty page nor a local registry proves durable closure.
+/// Callers retain the original lease guard and local token across this await.
+pub(crate) async fn require_adaptive_outage_zero(
+    state: &AppState,
+    lease: &ClusterOperationLease,
+    token: PlannedOutageFenceToken,
+) -> Result<(), ApiError> {
+    let expired = || {
+        ApiError::typed(
+            StatusCode::CONFLICT,
+            "restart_preparation_expired",
+            "the exact planned-outage preparation is no longer current; prepare again",
+        )
+    };
+    if !state.cluster.operations().outage_is_current(token).await {
+        return Err(expired());
+    }
+    // Reassert only the original claim, including its original deadline.
+    // A release receipt prevents a cancelled or superseded claim returning.
+    state
+        .cluster
+        .operations()
+        .commit_outage_claim(lease)
+        .await
+        .map_err(api_error)?;
+    if !state.cluster.operations().outage_is_current(token).await {
+        return Err(expired());
+    }
+    let page = tokio::time::timeout(
+        ADAPTIVE_OUTAGE_INVENTORY_TIMEOUT,
+        state.store.unclosed_adaptive_attempts_under_outage(
+            lease,
+            &AttemptInventoryQuery {
+                worker_node_id: state.node_id.clone(),
+                after_attempt_id: None,
+                limit: 1,
+            },
+        ),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::typed(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "adaptive_outage_inventory_unavailable",
+            "the replicated adaptive cleanup inventory timed out; prepare again",
+        )
+    })?
+    .map_err(|_| {
+        ApiError::typed(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "adaptive_outage_inventory_unavailable",
+            "the exact replicated adaptive cleanup inventory is unavailable; prepare again",
+        )
+    })?;
+    // The Store read can outlive cancellation or expiry. Revalidate the same
+    // committed claim and timed token before this snapshot can authorize zero.
+    if !state.cluster.operations().outage_is_current(token).await {
+        return Err(expired());
+    }
+    state
+        .cluster
+        .operations()
+        .commit_outage_claim(lease)
+        .await
+        .map_err(api_error)?;
+    if !state.cluster.operations().outage_is_current(token).await {
+        return Err(expired());
+    }
+    if !page.entries.is_empty() || page.next_cursor.is_some() {
+        return Err(ApiError::typed(
+            StatusCode::CONFLICT,
+            "adaptive_outage_cleanup_pending",
+            "adaptive attempts retain durable cleanup debt; wait for their original owners to close them",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn prepare_restart(
     _admin: AdminUser,
     State(state): State<AppState>,
@@ -1140,9 +1226,14 @@ pub(crate) async fn prepare_restart(
                 "restart preparation expired before pre-existing admissions settled; run preflight again",
             ));
         }
-        let active_sessions = local_owned_media_sessions(&state).await;
-        let drain = state.cluster.operations().drain_status(active_sessions).await;
-        if !drain.new_admissions_blocked {
+        if let Err(error) = require_adaptive_outage_zero(&state, lease.claim(), local_fence).await {
+            lease.release().await;
+            return Err(error);
+        }
+        let (active_sessions, owned_work, drain) = local_media_drain_snapshot(&state).await;
+        if !drain.new_admissions_blocked
+            || !state.cluster.operations().outage_is_current(local_fence).await
+        {
             lease.release().await;
             return Err(ApiError::typed(
                 StatusCode::CONFLICT,
@@ -1154,6 +1245,7 @@ pub(crate) async fn prepare_restart(
         Ok(Json(restart_preparation_response(
             &state.node_id,
             active_sessions,
+            owned_work,
             drain,
         )))
     })
@@ -1194,14 +1286,16 @@ pub(crate) async fn cancel_restart(
             return Err(error);
         }
         let active_sessions = local_owned_media_sessions(&state).await;
-        let drain = state
+        state
             .cluster
             .operations()
             .cancel_restart_fence(cancellation, active_sessions)
             .await;
+        let (active_sessions, owned_work, drain) = local_media_drain_snapshot(&state).await;
         Ok(Json(restart_preparation_response(
             &state.node_id,
             active_sessions,
+            owned_work,
             drain,
         )))
     })
@@ -1211,15 +1305,16 @@ pub(crate) async fn cancel_restart(
 fn restart_preparation_response(
     node_id: &str,
     active_sessions: usize,
+    owned_work: OwnedWorkInventory,
     drain: crate::serving_fence::RestartDrainStatus,
 ) -> RestartPreparationResponse {
-    let restart_commands = (drain.new_admissions_blocked && drain.drained)
+    let restart_commands = (drain.new_admissions_blocked && drain.drained && owned_work.is_empty())
         .then(restart_commands)
         .unwrap_or_default();
     RestartPreparationResponse {
         schema_version: 1,
         node_id: node_id.to_owned(),
-        media: media_drain_status(active_sessions, drain),
+        media: media_drain_status(active_sessions, owned_work, drain),
         restart_commands,
     }
 }
@@ -1241,12 +1336,7 @@ async fn local_snapshot(state: &AppState) -> ClusterNodeOperationsStatus {
     let valid_watermark = view.watermark_valid.then_some(view.watermark).flatten();
     let mut snapshot = SnapshotStatus::from(view.snapshot_metrics);
     snapshot.db_bytes = view.state_machine_bytes.map(|bytes| bytes.db);
-    let active_sessions = local_owned_media_sessions(state).await;
-    let drain = state
-        .cluster
-        .operations()
-        .drain_status(active_sessions)
-        .await;
+    let (active_sessions, owned_work, drain) = local_media_drain_snapshot(state).await;
     let mut wal_snapshot = state.cluster.observations().live_wal();
     if let Some(error) = wal_snapshot
         .as_mut()
@@ -1290,7 +1380,7 @@ async fn local_snapshot(state: &AppState) -> ClusterNodeOperationsStatus {
         },
         snapshot,
         transport: state.cluster.observations().local_transport(),
-        media: media_drain_status(active_sessions, drain),
+        media: media_drain_status(active_sessions, owned_work, drain),
         workers: state.peer_status_cache.cached_local_workers().map(Box::new),
     }
 }
@@ -1338,14 +1428,78 @@ pub(crate) async fn local_owned_media_sessions(state: &AppState) -> usize {
         .saturating_add(state.live_tv.recording_activities().len())
 }
 
+/// These are original registered owners, not sampled CPU/RSS or a refund.
+fn local_owned_work_inventory(state: &AppState) -> OwnedWorkInventory {
+    let read = || -> Result<OwnedWorkCounts, OwnedWorkUnknown> {
+        #[cfg(target_os = "linux")]
+        let registered_adaptive_attempts = state.transcode.adaptive_attempt_drain_count()?;
+        // The adaptive attempt module cannot register on these platforms.
+        #[cfg(not(target_os = "linux"))]
+        let registered_adaptive_attempts = 0;
+        let (pool, background_heavy_held) = state.transcode.original_legacy_drain_counts();
+        let mut counts = OwnedWorkCounts {
+            registered_adaptive_attempts,
+            legacy_hardware_slots: pool.hardware_used,
+            legacy_software_threads: pool.software_used,
+            legacy_live_waiters: pool.live_waiting,
+            legacy_reservations: pool.reservations,
+            legacy_background_active: pool.background_active,
+            background_heavy_held,
+            ..OwnedWorkCounts::default()
+        };
+        if let Some(runtime) = state.resource_runtime.as_ref() {
+            let ledger = runtime
+                .accounting()
+                .map_err(|_| OwnedWorkUnknown::ResourceLedgerUnavailable)?;
+            counts.planning_metadata_roles = ledger.planning_metadata_held;
+            counts.native_producer_roles = ledger
+                .unknown_peak_producers
+                .checked_add(ledger.active_bounded_producers)
+                .ok_or(OwnedWorkUnknown::CounterOverflow)?;
+            counts.unknown_resource_roles = ledger.unknown_held;
+        }
+        Ok(counts)
+    };
+    match read() {
+        Ok(counts) => OwnedWorkInventory::Known { counts },
+        Err(reason) => OwnedWorkInventory::Unknown { reason },
+    }
+}
+
+/// Public session maps are resampled only after the in-flight admission
+/// barrier, under the same mutex that fences all newly admitted work. The
+/// first count is a compatibility diagnostic hint used ONLY on an Unknown
+/// busy result; it can never authorize a drained/ready verdict.
+pub(crate) async fn local_media_drain_snapshot(
+    state: &AppState,
+) -> (
+    usize,
+    OwnedWorkInventory,
+    crate::serving_fence::RestartDrainStatus,
+) {
+    let observed_public_sessions = local_owned_media_sessions(state).await;
+    state
+        .cluster
+        .operations()
+        .drain_status_with_owned_work(observed_public_sessions, || async {
+            let public_sessions = local_owned_media_sessions(state).await;
+            let owned = local_owned_work_inventory(state);
+            (public_sessions, owned)
+        })
+        .await
+}
+
 fn media_drain_status(
     active_sessions: usize,
+    owned_work: OwnedWorkInventory,
     drain: crate::serving_fence::RestartDrainStatus,
 ) -> MediaDrainStatus {
-    let ready_for_supervisor = drain.new_admissions_blocked && drain.drained;
+    let drained = drain.drained && owned_work.is_empty();
+    let ready_for_supervisor = drain.new_admissions_blocked && drained;
     MediaDrainStatus {
         local_active_sessions: active_sessions,
-        drained: drain.drained,
+        owned_work,
+        drained,
         new_admissions_blocked: drain.new_admissions_blocked,
         admissions_in_flight: drain.admissions_in_flight,
         preparation_expires_at_unix_ms: drain.expires_at_unix_ms,
@@ -2372,6 +2526,7 @@ fn rollout_verdict(
         };
         status.media.local_active_sessions == 0
             && status.media.drained
+            && status.media.owned_work.is_empty()
             && known_leader != Some(row.membership.raft_id)
             && status.serving.ready
             && wal_is_healthy(&status.wal)

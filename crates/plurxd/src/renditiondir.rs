@@ -31,142 +31,20 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use plurx_core::fmp4::{
-    collapse_equivalent_hevc_sample_entries, normalize_indexed_hdr10_metadata, promote_from,
-    segment_name, Fmp4Error, Init, PromotionInputs,
-};
+use plurx_core::fmp4::segment_name;
+pub use plurx_core::vod_generation::identity::{InitIdentity, InitRefused};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use crate::titlestore::{Manifest, ReaderWindow, SegState};
+#[cfg(unix)]
+mod finite_publication;
+#[cfg(unix)]
+mod native_publication;
+mod owned_publication;
 
 /// The initialization segment's name, as every other producer writes it.
 pub const INIT_NAME: &str = "init.mp4";
-
-/// The two digests plan §2.2's identity check compares, and the inputs that
-/// connect them.
-///
-/// Two, not one, because they detect different things and only one of them can
-/// be compared across generations at all.
-///
-/// - `muxer_init` is ffmpeg's `ftyp`+`moov`, after normalization: scene content-light levels use the
-///   stored title-wide values, and repeated decoder-equivalent HEVC descriptions collapse
-///   to one ([`collapse_equivalent_hevc_sample_entries`]) — ffmpeg 8 fills
-///   them from whichever keyframe led the generation. It is byte-identical across
-///   generations including `-ss`-started ones — M0-P0 clause (d), 9/9 — so a
-///   mismatch here is real pipeline drift: a different ffmpeg, a different
-///   argv, a re-fragmenting upgrade. That is the `producer_failed` case.
-/// - `served_init` is what is written to `init.mp4` and what a viewer holds.
-///   It is the muxer init plus [`PromotionInputs`], and because those inputs
-///   are captured once rather than read from whichever fragment a generation
-///   landed on, it is byte-identical across generations *by construction*.
-///   Checking it is an assertion, not a test — it cannot fire spuriously, and
-///   if it ever does, promotion stopped being a pure function of stored facts.
-///
-/// Re-promoting and rewriting a stored init is not an option this type offers,
-/// deliberately: viewers and already-materialized segments hold the old bytes,
-/// and quietly replacing them is the outcome §2.2 exists to prevent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InitIdentity {
-    pub muxer_init: String,
-    pub served_init: String,
-    pub promotion: PromotionInputs,
-}
-
-/// Why a generation's init was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InitRefused {
-    /// The muxer init differs from the rendition's. Real pipeline drift.
-    MuxerDrift { stored: String, found: String },
-    /// The muxer init matched and the served init did not, which means
-    /// promotion is no longer a pure function of the stored inputs. It is here
-    /// so that when something does cause it, it is a loud refusal rather than
-    /// a viewer receiving different bytes.
-    ///
-    /// One cause is ordinary and expected, and is worth knowing before an
-    /// operator goes hunting a pipeline bug: **version skew inside a
-    /// cluster.** [`plurx_core::fmp4::PromotionInputs`] gains fields over
-    /// time, each `#[serde(default)]` so a newer node reads an older
-    /// rendition correctly. The reverse does not hold — an older node
-    /// deserializing a newer rendition silently drops the field it does not
-    /// know, promotes without it, and lands here. `strip_dolby_vision` is the
-    /// first field with that property.
-    ///
-    /// The refusal is the right answer: the older node genuinely cannot build
-    /// the bytes the rendition promised, and serving what it can build would
-    /// hand a viewer holding one generation's playlist a different
-    /// generation's media. The remedy is to finish the rollout, not to relax
-    /// the check.
-    PromotionDrift { stored: String, found: String },
-}
-
-impl std::fmt::Display for InitRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            InitRefused::MuxerDrift { stored, found } => write!(
-                f,
-                "this generation's muxer init is {found}, and the rendition \
-                 was built against {stored} — the video pipeline changed under \
-                 a rendition a client already holds a playlist for"
-            ),
-            InitRefused::PromotionDrift { stored, found } => write!(
-                f,
-                "promoting the stored inputs produced {found} where the \
-                 rendition's served init is {stored}"
-            ),
-        }
-    }
-}
-
-impl InitIdentity {
-    /// Establish a rendition's identity from its first generation.
-    pub fn establish(muxer: &Init, promotion: PromotionInputs) -> Result<InitIdentity, Fmp4Error> {
-        let muxer = normalized_muxer(muxer, &promotion)?;
-        let mut served = muxer.clone();
-        promote_from(&mut served, &promotion)?;
-        Ok(InitIdentity {
-            muxer_init: digest(&muxer.bytes),
-            served_init: digest(&served.bytes),
-            promotion,
-        })
-    }
-
-    /// Build a later generation's served init, refusing rather than serving
-    /// bytes that do not match what the rendition promised.
-    ///
-    /// This is plan §2.2's check. It runs at generation start, against the
-    /// muxer init the pipe just emitted, before a single segment is written.
-    pub fn served_init_for(&self, muxer: &Init) -> Result<Init, InitRefused> {
-        let muxer =
-            &normalized_muxer(muxer, &self.promotion).map_err(|_| InitRefused::MuxerDrift {
-                stored: self.muxer_init.clone(),
-                found: "unreadable".to_owned(),
-            })?;
-        let found = digest(&muxer.bytes);
-        if found != self.muxer_init {
-            return Err(InitRefused::MuxerDrift {
-                stored: self.muxer_init.clone(),
-                found,
-            });
-        }
-        let mut served = muxer.clone();
-        // A promotion error here is the same class of answer as a digest
-        // mismatch: the stored inputs no longer apply to this init.
-        if promote_from(&mut served, &self.promotion).is_err() {
-            return Err(InitRefused::PromotionDrift {
-                stored: self.served_init.clone(),
-                found: "unpromotable".to_owned(),
-            });
-        }
-        let served_digest = digest(&served.bytes);
-        if served_digest != self.served_init {
-            return Err(InitRefused::PromotionDrift {
-                stored: self.served_init.clone(),
-                found: served_digest,
-            });
-        }
-        Ok(served)
-    }
-}
 
 /// The index a rendition-owned segment name carries, `None` for any other
 /// file. The inverse of [`plurx_core::fmp4::segment_name`], strict on
@@ -179,22 +57,12 @@ fn parse_segment_name(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// The muxer init as the identity digests it (see [`InitIdentity`]). A single
-/// description, or descriptions that differ, pass through unchanged, so every
-/// identity recorded before this normalization still matches.
-fn normalized_muxer(muxer: &Init, promotion: &PromotionInputs) -> Result<Init, Fmp4Error> {
-    let mut normalized = muxer.clone();
-    collapse_equivalent_hevc_sample_entries(&mut normalized)?;
-    if promotion.indexed_hdr10_metadata {
-        normalize_indexed_hdr10_metadata(&mut normalized, &promotion.hdr10_sei)?;
-    }
-    Ok(normalized)
-}
-
+#[cfg(test)]
 fn digest(bytes: &[u8]) -> String {
     hex(Sha256::digest(bytes))
 }
 
+#[cfg(test)]
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.as_ref().len() * 2);
@@ -208,15 +76,108 @@ fn hex(bytes: impl AsRef<[u8]>) -> String {
 #[derive(Debug)]
 pub struct RenditionDir {
     dir: PathBuf,
+    writes: std::sync::Arc<PendingWrites>,
+}
+
+/// One actual atomic publication, not a task ID or a boolean close assertion.
+/// Native acquisition/results remain owned independently of a cancelled join.
+#[derive(Debug, Default)]
+struct PendingWrites {
+    pending: tokio::sync::Mutex<Option<PendingWrite>>,
+    #[cfg(unix)]
+    native: std::sync::Mutex<
+        Option<std::sync::Arc<std::sync::Mutex<native_publication::PublicationIo>>>,
+    >,
+    #[cfg(unix)]
+    finite: Option<finite_publication::FinitePublication>,
+    #[cfg(target_os = "linux")]
+    finite_producer:
+        Option<std::sync::Arc<crate::vodserve::finite_software::FiniteSoftwareProducer>>,
+    /// The finite output is a retained S owned by the retained registry; this
+    /// directory only borrows its counted reads and never closes or evicts it.
+    #[cfg(target_os = "linux")]
+    retained_carrier: bool,
+    #[cfg(test)]
+    native_barrier: std::sync::Mutex<Option<NativePublicationBarrier>>,
+}
+#[cfg(test)]
+#[derive(Debug)]
+struct NativePublicationBarrier {
+    acquired: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+#[derive(Debug)]
+struct PendingWrite {
+    task: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+async fn join_pending_write(pending: &mut Option<PendingWrite>) -> io::Result<()> {
+    let Some(write) = pending.as_mut() else {
+        return Ok(());
+    };
+    // Cancellation drops only the borrow. Keep the exact handle in its owner,
+    // including a completed but unconsumed blocking task, until a real join.
+    let result = (&mut write.task).await.map_err(io::Error::other);
+    *pending = None;
+    result?
 }
 
 impl RenditionDir {
     pub fn new(dir: impl Into<PathBuf>) -> RenditionDir {
-        RenditionDir { dir: dir.into() }
+        RenditionDir {
+            dir: dir.into(),
+            writes: Default::default(),
+        }
+    }
+
+    pub(crate) fn is_finite(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.writes.finite.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.dir
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite application heap projection is consumed by Linux admission; preserve the portable renderer metadata interface."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let bytes = Self::projected_heap_bytes(self.dir.capacity())?;
+        #[cfg(unix)]
+        let bytes = match &self.writes.finite {
+            Some(finite) => bytes.checked_add(finite.requested_heap_bytes()?)?,
+            None => bytes,
+        };
+        #[cfg(target_os = "linux")]
+        let bytes = match &self.writes.finite_producer {
+            Some(producer) => bytes.checked_add(producer.requested_heap_bytes()?)?,
+            None => bytes,
+        };
+        Some(bytes)
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite application heap projection is consumed by Linux admission; preserve the portable renderer metadata interface."
+        )
+    )]
+    pub(crate) fn projected_heap_bytes(path_capacity: usize) -> Option<usize> {
+        path_capacity
+            .checked_add(std::mem::size_of::<PendingWrites>())?
+            .checked_add(2 * std::mem::size_of::<usize>())
     }
 
     pub async fn create(&self) -> io::Result<()> {
@@ -234,31 +195,22 @@ impl RenditionDir {
         bytes: &[u8],
         allow_init_eviction: bool,
     ) -> io::Result<()> {
-        // Segments reserve at the sink before its manifest lock. Init writes
-        // also enter here, and need their own exact physical reservation.
-        let reservation = match (name == INIT_NAME, allow_init_eviction) {
-            (true, true) => crate::playback_cache::reserve(self.path(), bytes.len() as u64).await?,
-            (true, false) => {
-                crate::playback_cache::reserve_without_eviction(self.path(), bytes.len() as u64)
-                    .await?
-            }
-            (false, _) => None,
-        };
-        let tmp = self.dir.join(format!("{name}.tmp"));
-        let published = async {
-            tokio::fs::write(&tmp, bytes).await?;
-            tokio::fs::rename(&tmp, self.dir.join(name)).await
+        self.publish_owned_with(name, bytes.to_vec(), allow_init_eviction)
+            .await
+    }
+
+    /// Drain actual publication work, independently of trailer/output success.
+    /// This does not close cached files/readers or issue a physical receipt.
+    pub(crate) async fn join_writes(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(finite) = &self.writes.finite {
+            finite.join().await?;
+            return Ok(());
         }
-        .await;
-        if let Err(error) = published {
-            // A write that ran out of space mid-file, or a refused rename,
-            // must not leave a temporary holding the very space that ran out.
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(error);
-        }
-        if let Some(reservation) = reservation {
-            reservation.commit(bytes.len() as u64);
-        }
+        let mut pending = self.writes.pending.lock().await;
+        join_pending_write(&mut pending).await?;
+        #[cfg(unix)]
+        self.writes.check_native_result()?;
         Ok(())
     }
 
@@ -283,12 +235,30 @@ impl RenditionDir {
     ///
     /// Refused for an index the plan does not contain, rather than writing a
     /// segment no playlist will ever name.
+    // Production moves its already owned output through materialize_owned on
+    // every platform. This borrowed-byte convenience only constructs fixtures.
+    #[cfg(test)]
     pub async fn materialize(
         &self,
         manifest: &mut Manifest,
         index: u32,
         bytes: &[u8],
         at_ms: i64,
+    ) -> io::Result<()> {
+        self.materialize_owned(manifest, index, bytes.to_vec(), at_ms, None)
+            .await
+    }
+
+    /// The ordinary VOD writer transfers its actual payload into native custody,
+    /// rather than cloning a potentially large segment into a hidden fs job.
+    /// This alone is not a finite-memory reservation or durable asset receipt.
+    pub(crate) async fn materialize_owned(
+        &self,
+        manifest: &mut Manifest,
+        index: u32,
+        bytes: Vec<u8>,
+        at_ms: i64,
+        reservation: Option<crate::playback_cache::CacheReservation>,
     ) -> io::Result<()> {
         if manifest.state(index).is_none() {
             return Err(io::Error::new(
@@ -300,9 +270,10 @@ impl RenditionDir {
                 ),
             ));
         }
-        self.publish_file(&segment_name(u64::from(index)), bytes, true)
+        let len = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        self.publish_reserved_owned(&segment_name(u64::from(index)), bytes, reservation)
             .await?;
-        manifest.materialize(index, bytes.len() as u64, at_ms);
+        manifest.materialize(index, len, at_ms);
         Ok(())
     }
 
@@ -313,6 +284,15 @@ impl RenditionDir {
     /// them is present. Nothing is unlinked in that case, so a refusal cannot
     /// take the bytes with it.
     pub async fn evict(&self, manifest: &mut Manifest, index: u32) -> io::Result<bool> {
+        #[cfg(unix)]
+        if self.is_finite() {
+            // This owner retires its exact closed inventory as one S asset.
+            // A path unlink would bypass that inventory and its durable charge.
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "finite output requires whole retained-asset eviction",
+            ));
+        }
         if crate::playback_cache::is_pinned(&self.segment_path(index)) {
             return Ok(false);
         }
@@ -470,6 +450,15 @@ impl RenditionDir {
     /// For a rendition being given up whole. Record-then-unlink is not needed
     /// here because nothing survives to be wrong.
     pub async fn purge(&self, manifest: &mut Manifest) -> Freed {
+        #[cfg(unix)]
+        if self.finite_output().is_some() {
+            return Freed {
+                bytes: 0,
+                error: Some(io::Error::other(
+                    "finite output needs its counted closing owner",
+                )),
+            };
+        }
         let mut freed = Freed::default();
         for index in 0..manifest.len() as u32 {
             let bytes = manifest
@@ -545,6 +534,10 @@ impl RenditionDir {
     ///
     /// Once per rendition, off the hot path, bounded by the member count.
     pub async fn make_durable(&self, manifest: &Manifest) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(finite) = &self.writes.finite {
+            return finite.sync(manifest).await;
+        }
         for index in 0..manifest.len() as u32 {
             if !manifest
                 .state(index)
@@ -604,11 +597,16 @@ impl Reconciled {
 }
 
 #[cfg(test)]
+#[path = "renditiondir/owned_writes_tests.rs"]
+mod owned_writes_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     use plurx_core::fmp4::CutClass;
     use plurx_core::fmp4::CutPolicy;
+    use plurx_core::fmp4::{Init, PromotionInputs};
     use plurx_core::segplan::{plan_copy, FragmentIndex, IndexRow, SourceIdentity, TrackDurations};
 
     use crate::titlestore::Budgets;
@@ -1172,6 +1170,7 @@ mod tests {
             dolby_vision: None,
             dvh1_parameter_sets: Vec::new(),
             dvh1_parameter_sets_malformed: false,
+            repair_dvh1_depth: false,
             parameter_sets: vec![vec![0x40, 0x01, 0x0c]],
             hdr10_sei: Vec::new(),
         };

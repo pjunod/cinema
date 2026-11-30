@@ -212,7 +212,7 @@ records setup, upgrades, ownership and hardware acceptance.
 |---|---|---|
 | Raspberry Pi 5 (server and HDMI Cinema) | `make pi-setup` | 64-bit Pi OS Trixie Desktop; provisions Docker/media tools and browser; native/systemd selectable |
 | Docker / Compose | `make install-docker`, then `make docker-up` | Docker with Compose; configured media and data mounts |
-| macOS (launchd, VideoToolbox) | `make install-macos` — [macOS guide](deploy/MACOS.md) | Installs missing Homebrew, rustup, pinned Rust and full Xcode for a cold media build; answer setup prompts in the terminal |
+| macOS (launchd, VideoToolbox) | [Download the DMG](https://github.com/pjunod/cinema/releases/latest) and open **Install Cinema** | Apple Silicon and macOS 13+. See the [macOS guide](deploy/MACOS.md) for source builds. |
 | Native service (systemd, launchd, or the Windows service) | `make install` | Repository-pinned Rust toolchain, or a prebuilt `plurxd` via `INSTALL_FLAGS=--binary` |
 | Core binaries and GUI tray | `make install-binary` | GUI hosts receive the companion with a fresh server stopped and automatic startup off; headless hosts receive the standalone core |
 | Build from source | `cargo run -p plurxd` | Repository-pinned Rust toolchain; `ffmpeg` and `ffprobe` |
@@ -235,6 +235,7 @@ Windows, systemd, launchd, Unraid, storage, GPU access, and ports. The
 | Find commands quickly | [Cheat sheet](docs/CHEATSHEET.md) |
 | Diagnose Linux Player live startup | [MPV startup admission](docs/streaming/MPV-LIVE-STARTUP.md) |
 | Understand playback decisions | [Playback](docs/PLAYBACK.md) |
+| Follow adaptive resource implementation and local custody limits | [Resource ledger](docs/performance/ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md) · [Custody operations](docs/performance/ADAPTIVE-RESOURCE-CUSTODY.md) |
 | Understand the architecture | [Architecture](docs/ARCHITECTURE.md) |
 | Connect an application | [API](docs/API.md) · [Integrations](docs/INTEGRATION.md) |
 | Understand authentication and exposure | [Security](docs/SECURITY.md) |

@@ -578,18 +578,17 @@ async fn measure_held(
         let mut failures = Vec::new();
         let mut timed_out = false;
         for at in hevc_census::sample_points(file.duration_ms) {
-            let remaining = deadline.map_or(SAMPLE_WALL_TIME, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
-            if remaining.is_zero() || bounded::check_cancellation().is_err() {
+            let Some(budget) = next_sample_budget(deadline, Instant::now())
+                .filter(|_| bounded::check_cancellation().is_ok())
+            else {
                 timed_out = true;
                 break;
-            }
+            };
             match sample_for_index(
                 &source.handle,
                 input.as_ref().map(|source| source.url()),
                 at,
-                remaining.min(SAMPLE_WALL_TIME),
+                budget,
                 cancel.as_ref(),
                 work,
             )
@@ -633,6 +632,34 @@ async fn measure_held(
     result
 }
 
+/// How long the next of a held census's serial samples may run, or `None`
+/// when the run is over.
+///
+/// A start's run has a deadline, [`CENSUS_BUDGET`] after it began, because a
+/// viewer waits on the answer; its samples share what is left. An index
+/// census has none: nobody waits on it, its reads are paced by source
+/// arbitration, and its claim's cancellation ends it when playback needs the
+/// disk. Every sample is also held to [`SAMPLE_WALL_TIME`], the ceiling for a
+/// stalled mount.
+fn next_sample_budget(deadline: Option<Instant>, now: Instant) -> Option<Duration> {
+    let remaining = deadline.map_or(SAMPLE_WALL_TIME, |deadline| {
+        deadline.saturating_duration_since(now)
+    });
+    (!remaining.is_zero()).then(|| remaining.min(SAMPLE_WALL_TIME))
+}
+
+/// One serial sample's ffmpeg. A child that reads through the source broker
+/// needs no directory of its own and runs in the daemon's, which is where
+/// the source-access policy requires a brokered child to be.
+fn serial_sample_command(path: &Path, at_seconds: f64, brokered: bool) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
+    command.args(hevc_census::sample_args(path, at_seconds));
+    if brokered {
+        plurx_core::process::source_lifetime::configure_brokered_cwd(command.as_std_mut());
+    }
+    command
+}
+
 async fn sample_for_index(
     mut file: &std::fs::File,
     input_url: Option<&str>,
@@ -659,8 +686,7 @@ async fn sample_for_index(
         raw_path.as_path()
     };
     let path = input_url.map_or(raw_input, Path::new);
-    let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
-    command.args(hevc_census::sample_args(path, at_seconds));
+    let command = serial_sample_command(path, at_seconds, input_url.is_some());
     #[cfg(unix)]
     let descriptors = crate::producer_spawn::Descriptors::from_files(
         input_url.is_none().then_some(file),
@@ -701,9 +727,22 @@ async fn sample_for_index(
 /// Sample the film and conclude.
 async fn measure(file: &MediaFile) -> Run {
     let mut samples = tokio::task::JoinSet::new();
+    let keeper = plurx_core::process::bounded::original_keeper();
+    let cancel = tokio_util::sync::CancellationToken::new();
     for at in hevc_census::sample_points(file.duration_ms) {
         let args = hevc_census::sample_args(&file.path, at);
-        samples.spawn(sample(args));
+        if let Some(keeper) = keeper.clone() {
+            let cancel = cancel.clone();
+            samples.spawn(async move {
+                plurx_core::process::bounded::with_original_work_keeper(
+                    keeper,
+                    plurx_core::process::bounded::cancellable(cancel, sample(args)),
+                )
+                .await
+            });
+        } else {
+            samples.spawn(sample(args));
+        }
     }
     let deadline = tokio::time::Instant::now() + CENSUS_BUDGET;
     let mut observations = Vec::new();
@@ -716,7 +755,14 @@ async fn measure(file: &MediaFile) -> Run {
             Ok(Some(Err(joined))) => failures.push(SampleFailure::Moment(joined.to_string())),
             Ok(None) => break,
             Err(_) => {
-                samples.abort_all();
+                if keeper.is_some() {
+                    // Keep the existing census answer deadline. Each original
+                    // bounded helper owns the same lane until its cleanup.
+                    cancel.cancel();
+                    samples.detach_all();
+                } else {
+                    samples.abort_all();
+                }
                 timed_out = true;
                 break;
             }
@@ -1269,6 +1315,73 @@ mod tests {
         );
         assert_eq!(seen.census.verdict, Verdict::Varying);
         assert!(seen.durable());
+    }
+
+    /// On 2026-11-28 one node recorded 6 of 140 index censuses and another
+    /// none of 69: serial samples that each succeeded in a second or two ran
+    /// out of the six seconds a viewer waits, with no viewer waiting. An
+    /// index census has no run deadline (`measure_for_index` passes none), so
+    /// every sample keeps the full per-sample bound; a start's census shares
+    /// what is left of [`CENSUS_BUDGET`].
+    #[test]
+    fn a_background_census_is_not_held_to_the_viewers_budget() {
+        let now = Instant::now();
+        // No run deadline: however long the run has gone, the next sample
+        // still gets its full time.
+        assert_eq!(next_sample_budget(None, now), Some(SAMPLE_WALL_TIME));
+        // A start's census keeps the budget a viewer waits on.
+        let started = now;
+        let deadline = Some(started + CENSUS_BUDGET);
+        assert_eq!(
+            next_sample_budget(deadline, started),
+            Some(SAMPLE_WALL_TIME)
+        );
+        assert_eq!(
+            next_sample_budget(deadline, started + CENSUS_BUDGET - Duration::from_secs(2)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(next_sample_budget(deadline, started + CENSUS_BUDGET), None);
+    }
+
+    /// Every mediated census child on three nodes was launched from the
+    /// daemon's inherited directory and refused by the source-access
+    /// policy as `cwd_outside_daemon_roots`. Roots are process-wide, so this
+    /// runs in its own test process.
+    #[tokio::test]
+    async fn a_brokered_census_sample_runs_in_the_daemons_directory() {
+        const CHILD: &str = "PLURX_CENSUS_BROKERED_CWD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().expect("test image"))
+                .args([
+                    "--exact",
+                    "hevc_census::tests::a_brokered_census_sample_runs_in_the_daemons_directory",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output()
+                .await
+                .expect("isolated policy test");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = crate::test_tempdir().expect("daemon root fixture");
+        let tools = root.path().join("tools");
+        std::fs::create_dir(&tools).expect("tool root");
+        plurx_core::process::source_lifetime::set_daemon_roots(&[root.path().to_owned()], &[tools])
+            .expect("roots");
+        let owned = root.path().canonicalize().expect("canonical daemon root");
+
+        let brokered =
+            serial_sample_command(Path::new("http://127.0.0.1:32123/source"), 12.0, true);
+        assert_eq!(brokered.as_std().get_current_dir(), Some(owned.as_path()));
+        // A held descriptor is not a brokered launch and keeps its directory.
+        let held = serial_sample_command(Path::new("/dev/fd/3"), 12.0, false);
+        assert_eq!(held.as_std().get_current_dir(), None);
     }
 
     /// An in-memory store holding one probed HEVC file at `path`, recorded

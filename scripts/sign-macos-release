@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -131,12 +132,7 @@ def sign_package(package, identity, team_id, key, key_id, issuer):
         archive = Path(temporary) / "submission.zip"
         subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", "--norsrc", str(package), str(archive)],
                        env=env, check=True, timeout=300)
-        result = subprocess.run(["/usr/bin/xcrun", "notarytool", "submit", str(archive), "--key", str(key),
-                                 "--key-id", key_id, "--issuer", issuer, "--wait", "--timeout", "30m", "--output-format", "json"],
-                                env=env, check=True, stdout=subprocess.PIPE, timeout=1900)
-        observation = json.loads(result.stdout)
-        if observation.get("status") != "Accepted":
-            raise ValueError(f"Apple notarization was not Accepted: {observation.get('status')}; submission {observation.get('id')}")
+        observation = notarize(archive, key, key_id, issuer, env)
     subprocess.run(["/usr/bin/xcrun", "stapler", "staple", str(app)], env=env, check=True, timeout=180)
     # Signing the app can replace its main executable's signature. Record the
     # final images only after outer signing and ticket stapling have finished.
@@ -150,6 +146,73 @@ def sign_package(package, identity, team_id, key, key_id, issuer):
     seal(package, release["version"])
     tool.verify_distribution(package, team_id)
     return receipt
+
+
+def notarize(archive, key, key_id, issuer, env):
+    result = subprocess.run(["/usr/bin/xcrun", "notarytool", "submit", str(archive), "--key", str(key),
+                             "--key-id", key_id, "--issuer", issuer, "--wait", "--timeout", "30m", "--output-format", "json"],
+                            env=env, check=True, stdout=subprocess.PIPE, timeout=1900)
+    observation = json.loads(result.stdout)
+    if observation.get("status") != "Accepted":
+        raise ValueError(f"Apple notarization was not Accepted: {observation.get('status')}; submission {observation.get('id')}")
+    return observation
+
+
+def build_installer_app(archive, app, version, identity, env):
+    contents = app / "Contents"
+    macos = contents / "MacOS"
+    resources = contents / "Resources"
+    macos.mkdir(parents=True)
+    resources.mkdir()
+    executable = "CinemaInstaller"
+    with (contents / "Info.plist").open("wb") as info:
+        plistlib.dump({
+            "CFBundleDisplayName": "Install Cinema",
+            "CFBundleName": "Install Cinema",
+            "CFBundleIdentifier": "tv.plurx.CinemaInstaller",
+            "CFBundleExecutable": executable,
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": version,
+            "LSMinimumSystemVersion": "13.0",
+            "NSHighResolutionCapable": True,
+        }, info)
+    source = Path(__file__).resolve().parent.parent / "deploy/macos/Installer.swift"
+    subprocess.run(["/usr/bin/xcrun", "swiftc", "-O", "-parse-as-library", "-target", "arm64-apple-macosx13.0",
+                    "-module-cache-path", str(app.parent / "swift-cache"), str(source), "-o", str(macos / executable)],
+                   env=env, check=True, timeout=180)
+    shutil.copyfile(archive, resources / "server.tar.gz")
+    sign = ["/usr/bin/codesign", "--sign", identity, "--options", "runtime"]
+    if identity != "-":
+        sign.append("--timestamp")
+    subprocess.run([*sign, str(app)], env=env, check=True, timeout=120)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(app)], env=env, check=True, timeout=120)
+
+
+def sign_installer_dmg(archive, output, version, identity, key, key_id, issuer):
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
+    with tempfile.TemporaryDirectory(prefix="cinema-installer-") as temporary:
+        work = Path(temporary)
+        volume = work / "volume"
+        volume.mkdir()
+        # Keep the compiler cache outside the disk image source directory.
+        app = work / "Install Cinema.app"
+        build_installer_app(archive, app, version, identity, env)
+        app.rename(volume / app.name)
+        image = work / "Cinema.dmg"
+        subprocess.run(["/usr/bin/hdiutil", "create", "-srcfolder", str(volume), "-volname", "Install Cinema",
+                        "-format", "UDZO", "-ov", str(image)], env=env, check=True, timeout=300)
+        subprocess.run(["/usr/bin/codesign", "--sign", identity, "--timestamp", "--identifier",
+                        "tv.plurx.CinemaInstaller.DiskImage", str(image)], env=env, check=True, timeout=120)
+        observation = notarize(image, key, key_id, issuer, env)
+        for action in ["staple", "validate"]:
+            subprocess.run(["/usr/bin/xcrun", "stapler", action, str(image)], env=env, check=True, timeout=180)
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(image)], env=env, check=True, timeout=120)
+        subprocess.run(["/usr/bin/hdiutil", "verify", str(image)], env=env, check=True, timeout=180)
+        subprocess.run(["/usr/sbin/spctl", "--assess", "--type", "open",
+                        "--context", "context:primary-signature", str(image)], env=env, check=True, timeout=120)
+        shutil.move(str(image), output)
+    return observation
 
 
 def extract_candidate(archive, destination, version, source_commit):
@@ -181,12 +244,18 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ["identity", "team-id", "key-id", "issuer", "version", "source-commit"]:
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--dmg", type=Path, help="produce the signed Finder installer disk image")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="macos-release-") as temporary:
         package = extract_candidate(args.archive, Path(temporary), args.version, args.source_commit)
         receipt = sign_package(package, args.identity, args.team_id, args.key, args.key_id, args.issuer)
         package_tool().archive_native(package, args.output, int(os.environ.get("SOURCE_DATE_EPOCH", "0")))
-    print(json.dumps({"status": "Accepted", "submission": receipt["notarization"]["id"], "archive": str(args.output)}))
+    result = {"status": "Accepted", "submission": receipt["notarization"]["id"], "archive": str(args.output)}
+    if args.dmg:
+        observation = sign_installer_dmg(args.output, args.dmg, args.version, args.identity,
+                                         args.key, args.key_id, args.issuer)
+        result.update(dmg=str(args.dmg), dmg_submission=observation["id"])
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

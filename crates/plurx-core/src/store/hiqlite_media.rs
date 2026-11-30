@@ -457,23 +457,15 @@ struct IdRow {
     id: i64,
 }
 
-const FILE_COLS: &str = "id, item_id, path, size, mtime, duration_ms, container, video_codec, \
+const FILE_COLS: &str = concat!(
+    "id, item_id, path, size, mtime, duration_ms, container, video_codec, \
      video_profile, width, height, bit_depth, hdr, bitrate, audio_streams, \
      subtitle_streams, scanned_at, hdr_format, audio_offset_ms, \
      dv_profile, dv_level, dv_bl_compat_id, dv_el_present, dv_rpu_present, \
      (probe_json IS NOT NULL) AS probed, video_codec_tag, field_order, \
-     max_cll, max_fall, mastering_max_luminance, luminance_source, downloaded_subtitles";
-
-/// The planning snapshot's one statement: the file row, its probe, the
-/// selected settings, `playback_input_generation` and the item title. The
-/// quorum read and the replica read run exactly this text.
-fn planning_snapshot_sql() -> String {
-    format!("WITH input AS (SELECT $1 AS file_id, $2 AS keys) SELECT {FILE_COLS}, probe_json AS planning_probe, \
-        (SELECT generation FROM playback_input_generation WHERE singleton = 1) AS planning_generation, \
-        (SELECT json_group_object(key, value) FROM settings WHERE key IN (SELECT value FROM json_each((SELECT keys FROM input)))) AS planning_settings, \
-        (SELECT title FROM items WHERE items.id = files.item_id) AS planning_item_title \
-        FROM files WHERE id = (SELECT file_id FROM input)")
-}
+     max_cll, max_fall, mastering_max_luminance, luminance_source, ",
+    super::downloaded_subtitles::file_track_projection!()
+);
 
 fn planning_snapshot_from_rows(
     rows: Vec<PlanningSnapshotRow>,
@@ -481,12 +473,19 @@ fn planning_snapshot_from_rows(
     rows.into_iter()
         .next()
         .map(|row| {
+            let settings = serde_json::from_str(&row.settings)
+                .map_err(|error| StoreError::Database(error.to_string()))?;
+            let capacity = super::PlanningCapacity::from_statement(
+                &settings,
+                &row.capacity_catalog,
+                row.capacity_marker.as_deref(),
+            );
             Ok(super::PlaybackPlanningSnapshot {
                 file: row.file.try_into()?,
                 probe_json: row.probe_json,
                 generation: row.generation,
-                settings: serde_json::from_str(&row.settings)
-                    .map_err(|error| StoreError::Database(error.to_string()))?,
+                settings,
+                capacity,
                 item_title: row.item_title,
             })
         })
@@ -499,6 +498,8 @@ struct PlanningSnapshotRow {
     generation: i64,
     settings: String,
     item_title: Option<String>,
+    capacity_catalog: String,
+    capacity_marker: Option<String>,
 }
 impl From<&mut Row<'_>> for PlanningSnapshotRow {
     fn from(row: &mut Row<'_>) -> Self {
@@ -508,6 +509,8 @@ impl From<&mut Row<'_>> for PlanningSnapshotRow {
             generation: row.get("planning_generation"),
             settings: row.get("planning_settings"),
             item_title: row.get("planning_item_title"),
+            capacity_catalog: row.get("planning_capacity_catalog"),
+            capacity_marker: row.get("planning_capacity_marker"),
         }
     }
 }
@@ -1511,16 +1514,17 @@ impl HiqliteAuthStore {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
-        let keys = super::selected_planning_keys_json(keys)?;
+        use super::planning_capacity as capacity;
+        let keys = capacity::selected_keys(keys)?;
         let rows = self
             .client()
-            .query_map::<PlanningSnapshotRow, _>(
+            .query_local_planning_map::<PlanningSnapshotRow>(
                 "local_playback_planning_snapshot",
-                planning_snapshot_sql(),
+                capacity::statement(FILE_COLS, false),
+                capacity::statement(FILE_COLS, true),
                 params!(file_id, keys),
             )
-            .await
-            .map_err(database_error)?;
+            .await?;
         planning_snapshot_from_rows(rows)
     }
 
@@ -3390,17 +3394,31 @@ impl MediaStore for HiqliteAuthStore {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
-        let keys = super::selected_planning_keys_json(keys)?;
-        let rows = self
+        use super::planning_capacity as capacity;
+        let keys = capacity::selected_keys(keys)?;
+        let rows = match self
             .client()
-            // authority: all planning inputs and generation share one committed read.
-            .query_consistent_map::<PlanningSnapshotRow, _>(
+            .query_planning_map::<PlanningSnapshotRow>(
                 "playback_planning_snapshot",
-                planning_snapshot_sql(),
-                params!(file_id, keys),
+                capacity::statement(FILE_COLS, false),
+                params!(file_id, keys.clone()),
             )
-            .await
-            .map_err(database_error)?;
+            .await?
+        {
+            Some(rows) => rows,
+            // Discard the entire failed optional-schema read. Never combine
+            // any setting or source data with the baseline statement.
+            None => {
+                self.client()
+                    // authority: make one fresh baseline snapshot after the optional shape was unavailable.
+                    .query_consistent_map::<PlanningSnapshotRow, _>(
+                        "playback_planning_snapshot",
+                        capacity::statement(FILE_COLS, true),
+                        params!(file_id, keys),
+                    )
+                    .await?
+            }
+        };
         planning_snapshot_from_rows(rows)
     }
 

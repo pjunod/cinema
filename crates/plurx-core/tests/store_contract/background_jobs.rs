@@ -5319,6 +5319,7 @@ async fn background_jobs_transcription_publication_is_atomic_namespaced_and_stop
                         "whisper.cpp"
                     }
                     .into(),
+                    progressive_asset_id: None,
                     execution: managed.then(|| plurx_core::domain::SubtitleExecution {
                         engine_sha256: "e".repeat(64),
                         platform: "macos-arm64".into(),
@@ -5724,7 +5725,6 @@ async fn managed_subtitle_model_operations_are_node_bounded_stop_fenced_and_not_
         assert!(
             !store
                 .publish_subtitle_model(PublishSubtitleModel {
-                    translation: None,
                     token,
                     source,
                     receipt,
@@ -5754,7 +5754,6 @@ async fn managed_subtitle_model_operations_are_node_bounded_stop_fenced_and_not_
             verified_at_ms: now + 2,
         };
         let publication = PublishSubtitleModel {
-            translation: None,
             token: token.clone(),
             source,
             receipt,
@@ -5997,6 +5996,7 @@ async fn managed_caption_execution_provenance_survives_publish_reopen_and_legacy
         pipeline_digest: "b".repeat(64),
         adapter: "whisper.cpp-1.9.2-cpu-v1".into(),
         generated_at_ms: 1001,
+        progressive_asset_id: None,
         execution: Some(SubtitleExecution {
             engine_sha256: "e".repeat(64),
             platform: "macos-arm64".into(),
@@ -6142,6 +6142,10 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
             })
             .await
             .expect("save unready");
+        store
+            .put_setting("subtitles.ai.v1", r#"{"version":1,"download_match":true,"translate_text":true,"from_audio":true,"ahead_of_time":false,"who":"admins","quality":"balanced"}"#)
+            .await
+            .expect("AI subtitles from audio on");
         assert_eq!(saved["outcome"], "saved", "{backend}");
         let profile = TranslationProfile {
             task: Default::default(),
@@ -6179,6 +6183,7 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
                 position_ms: 0,
                 playback_rate: 1.0,
                 paused: false,
+                finish: false,
                 continuity_id: Some(continuity.clone()),
             },
         };
@@ -6191,6 +6196,8 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
             .as_str()
             .expect("operation")
             .to_owned();
+        assert!(store.next_translation_finish_core(&op, 1, 1100).await
+            .expect("viewer-only operation has no finish authority").is_none());
         let prep = store
             .background_job(accepted["job_id"].as_str().expect("prep"))
             .await
@@ -6225,6 +6232,7 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
                     token: job.token.expect("token"),
                     source: prep.supported_payload().expect("payload"),
                     source_sha256: "b".repeat(64),
+                    resolved_language: None,
                     local_identity: "held-current-boot".into(),
                     now_ms: 1300
                 })

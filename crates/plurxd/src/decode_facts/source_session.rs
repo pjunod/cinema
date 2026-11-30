@@ -3,31 +3,8 @@
 use super::DecodeFactError;
 use plurx_core::process::bounded::{self, SourcePauseController, SourcePausePhase};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-
-struct Clock {
-    control: SourcePauseController,
-    paused_before: Duration,
-}
-tokio::task_local! {static CLOCK:Clock;}
-
-/// Legacy launch checks share this collection's verified-pause baseline.
-/// The outer active timer retains the finite owner wall and cancellation.
-pub(super) fn deadline(original: Instant) -> Instant {
-    CLOCK
-        .try_with(|clock| {
-            original
-                .checked_add(
-                    clock
-                        .control
-                        .paused_duration()
-                        .saturating_sub(clock.paused_before),
-                )
-                .unwrap_or(original)
-        })
-        .unwrap_or(original)
-}
 
 pub(super) async fn run<T>(
     control: SourcePauseController,
@@ -36,17 +13,16 @@ pub(super) async fn run<T>(
     cancel: CancellationToken,
     work: impl std::future::Future<Output = Result<T, DecodeFactError>>,
 ) -> Result<T, DecodeFactError> {
-    let clock = Clock {
-        paused_before: control.paused_duration(),
-        control: control.clone(),
-    };
-    CLOCK.scope(clock,bounded::pausable(control.clone(),async {
+    bounded::pausable(control.clone(), async {
         // The existing scanner/operation driver owns pause and its exact fence.
-        if inherited {return work.await;}
-        let (finished,completion)=tokio::sync::watch::channel(false);
-        let owner_budget=budget.clone();
-        let driving=drive(control,budget,cancel.clone(),completion);
-        tokio::pin!(work);tokio::pin!(driving);
+        if inherited {
+            return work.await;
+        }
+        let (finished, completion) = tokio::sync::watch::channel(false);
+        let owner_budget = budget.clone();
+        let driving = drive(control, budget, cancel.clone(), completion);
+        tokio::pin!(work);
+        tokio::pin!(driving);
         tokio::select! {
             ()=cancel.cancelled()=>{
                 // A possibly committed pause command is fenced by cancelling
@@ -76,7 +52,8 @@ pub(super) async fn run<T>(
                 match result {Err(error)=>Err(error),Ok(())=>Err(DecodeFactError::Cancelled)}
             }
         }
-    })).await
+    })
+    .await
 }
 
 async fn drive(

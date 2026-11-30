@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-28, plurx has 451 routes declared by the ordinary listener's
+As of 2026-11-29, plurx has 450 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 451 routes across the registered routers.
+plurx has 450 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -496,11 +496,11 @@ of never storing it.
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| GET | `/api/v1/settings` | admin | Full settings snapshot, from one store read |
+| GET | `/api/v1/settings` | admin | Full settings snapshot; capacity provenance includes a separate atomic revision snapshot |
 | PUT | `/api/v1/settings` | admin | Partial update; returns the new full snapshot |
+| PUT | `/api/v1/settings/transcode-capacity` | admin | Explicit Automatic/limit choices in one revision-CAS transaction; returns settings, or 409 on stale form/unavailable schema |
+| GET | `/api/v1/system` | admin | Environment diagnostics, counters and `resource_ownership` (node-local selected playback accounting, explicit Unknown peaks, startup custody and optional bounded planning-owner/cleanup counts and `copy_cleanup` holds with original reservation vectors and typed reasons; null means unavailable, an empty array means no holds observed, and restart alone grants no refund; not whole-node coverage) |
 
-Source readers (source-lease plan step 4) are configured per library root. `source_readers_per_root` (1–16, default 2) is the cluster-wide default maintenance budget for each root, plus one separate slot for live demand; playback is not counted. `source_readers_root_overrides` maps canonical `library_id/UPPERCASE_HEX_UTF8_ROOT_PATH` IDs to 1–16 or null (restore default). Numeric overrides name configured roots; null can clear a removed root. `storage_domain_source_readers` maps domain IDs to optional aggregate limits (1–16 or null); unset is unlimited, so merely mapping roots to one NAS does not serialize them. Lowering a limit saves without stopping existing readers; new admissions wait. `GET /api/v1/analysis/summary` reports `source_capacity` with `per_root`, `roots` (root ID, library/name/path, effective readers, override flag, occupancy and waiting-to-apply), informational `nodes` occupancy, and optional `domains` caps. `source_io_holders` identifies each lease/key, node, priority and live demand; `counts_against` is `root`, `domain`, `unrooted` or `none`. Current-root projection keeps existing readers and playback visible after root edits while retaining admitted physical scopes until they close.
-| GET | `/api/v1/system` | admin | Environment diagnostics and counters |
 | PUT | `/api/v1/system/transcoder` | admin | Saves this node's backend preference for its next restart |
 | POST | `/api/v1/system/transcoder` | admin | Starts an idle-node capability check and benchmark |
 | POST | `/api/v1/system/video-processing/reprobe` | admin | Requests a new node-local video-processing compatibility generation (macOS processing graphs, or Linux strict Dolby graphs with their per-graph refusal reasons) and returns the current reports. Saved preferences and running plans are unchanged |
@@ -532,6 +532,14 @@ Source readers (source-lease plan step 4) are configured per library root. `sour
 | DELETE | `/api/v1/activity/retained/{nonce}` | admin | Releases one retained rolling output this node holds |
 | DELETE | `/api/v1/activity/processes/{pid}` | admin | Kills one child process the Activity page lists |
 
+Source readers (source-lease plan step 4) are configured per library root. `source_readers_per_root` (1–16, default 2) is the cluster-wide default maintenance budget for each root, plus one separate slot for live demand; playback is not counted. `source_readers_root_overrides` maps canonical `library_id/UPPERCASE_HEX_UTF8_ROOT_PATH` IDs to 1–16 or null (restore default). Numeric overrides name configured roots; null can clear a removed root. `storage_domain_source_readers` maps domain IDs to optional aggregate limits (1–16 or null); unset is unlimited, so merely mapping roots to one NAS does not serialize them. Lowering a limit saves without stopping existing readers; new admissions wait. `GET /api/v1/analysis/summary` reports `source_capacity` with `per_root`, `roots` (root ID, library/name/path, effective readers, override flag, occupancy and waiting-to-apply), informational `nodes` occupancy, and optional `domains` caps. `source_io_holders` identifies each lease/key, node, priority and live demand; `counts_against` is `root`, `domain`, `unrooted` or `none`. Current-root projection keeps existing readers and playback visible after root edits while retaining admitted physical scopes until they close.
+
+`GET /api/v1/system` may include `resource_ownership.local_direct_service`.
+It reports bytes emitted from verified ranges by active, admitted local Linux
+file bodies. Deadline slack refers to the original read deadline. `null` means
+observation is unavailable and `[]` means no active bodies were observed.
+Cleanup continues under the original owner independently of this diagnostic.
+
 ### 5.1 Settings
 
 `GET` builds its response from **one** snapshot read, not per-key reads: on
@@ -558,6 +566,31 @@ defaults. Every fallible field is validated and normalized *before* the first
 write, because settings are persisted one at a time and a later bad field must
 not leave an earlier policy change in force —
 `dv_disk_keep_original = false` is the destructive case that forced the rule.
+
+`transcode_capacity_settings` is a read-only stored-provenance report for
+`hardware_sessions` and `software_pool_threads`: `state` is `absent`,
+`legacy_ambiguous`, `explicit` or `automatic`; `stored_present`, nullable
+`stored_value` and `provenance_valid` distinguish storage from defaults and
+malformed/binding-mismatched records. `zero_means` preserves hardware-disabled
+versus software-serialized semantics. GET performs no initialization or write.
+`transcode_capacity_revision` is the atomic revision for that report (null if
+the provenance schema cannot be verified); unverified companions cannot report
+Automatic. The two legacy numeric DTO fields still report resolved old limits.
+An unchanged numeric GET→PUT echo preserves absence and mode.
+
+`PUT /api/v1/settings/transcode-capacity` accepts `expected_revision` and only
+dirty `hardware_sessions` / `software_pool_threads` choices, each either
+`{"mode":"automatic"}` or `{"mode":"explicit","value":0}` (a nonnegative
+signed-storage integer). Unknown fields, empty choices and corrupt rollback
+caches are refused. Automatic preserves the stored numeric rollback cache; it
+never persists this node's resolved core count. Numeric legacy writes, even
+same-value raw UPSERT/REPLACE, invalidate old provenance and advance the revision.
+This mode writer does not itself prove measured capacity or authorize expansion.
+Recognized SQLite→cluster imports validate bound companions and load them last;
+unversioned/mismatched companions are omitted, numeric ceilings retained. The
+import receipt records hardware/software `capacity_provenance_preserved` flags;
+parity digests describe this explicitly normalized import. Intact versioned
+full-image restore retains matching records; schema-less restore is conservative.
 
 `macos_video_processing_enabled` and `macos_hevc_output_enabled` are
 admin-writable booleans, both defaulting to `false`. They independently choose
@@ -644,6 +677,22 @@ minute and anything shorter would be a lie dressed as a setting.
 applied at startup; `encoder_selected` and `tone_map` report what its probes
 actually selected. `hwaccel_requested` is the saved node preference, and
 `hwaccel_restart_required` distinguishes a pending change from active state.
+
+`resource_limits` reports node-local `available_threads`, `cpu_ns_per_second`,
+`memory_ceiling_bytes`, `open_file_ceiling` and `age_ms`. Dimensioned values use
+`{"state":"known","value":123}` or `{"state":"unknown","value":"reason"}`;
+unknown is never zero, idle, or permission to expand. Thread width is not measured
+CPU demand. Linux cgroup-v2 constraints include visible ancestor ceilings;
+inaccessible, hidden, unsupported or unbounded containment stays Unknown rather
+than falling back to host RAM/core counts. The read-only snapshot is cached for
+one second and does not change admission or configure the host.
+
+`resource_graphs` contains at most 64 current managed graphs plus `truncated`.
+Each row reports its daemon-local `graph`, `managed_children`, sum of member CPU
+ns per second and RSS bytes, and explicitly Unknown complete-graph CPU coverage.
+Member RSS may count shared pages more than once; it is not a peak-allocation
+bound. Group IDs are scoped to this daemon lifetime, not stable workload IDs or
+metric labels. A child leaving this diagnostic inventory is not proof of reap.
 
 `ffmpeg_support` reports `executable`, optional `expected_executable`,
 `required_package`, `expected_version`, `executable_version`,
@@ -899,6 +948,16 @@ program, the requested and kernel-reported `nice` / I/O / `oom_score_adj`,
 whether the class was applied, and whether it can be stopped. It lists this
 node's children only, not its peers'.
 
+Each process also carries `resources`: tagged identity-bound cumulative leader
+CPU nanoseconds/resident bytes, CPU ns per wall second, sample age and explicit
+incomplete-tree Unknown. A readable leader counter is not a graph-total,
+playable-output or spare-capacity claim. Samples share a one-second per-child
+cache; unavailable counters, pid reuse and stale windows never become zero.
+Optional `resource_graph` associates actual managed helper/encoder registrations
+within this daemon. It is diagnostic-only, not a serialized permit, graph-total
+measurement, descendant-closure proof or release receipt. An absent grouping is
+unknown; task-local association does not implicitly propagate to spawned tasks.
+
 Analysis progress may include paired `durable_job_id` and `durable_fence`
 fields for an explicitly correlated execution attempt. Job summaries include
 `fence`, the monotonic attempt number, and `library_id` for library work,
@@ -919,6 +978,14 @@ instantaneous admission observation, not a guarantee for a particular job.
 Older or unavailable peers have no entry. The signed internal Activity
 snapshot carries this optional projection within its existing byte bound;
 ordinary household responses do not expose it.
+
+Detailed Activity and its signed peer snapshot can include
+`live_tv[].output_service`. The object carries `generation`, `phase`
+(`input_paced`), `committed_segment_bytes` and `sample_age_ms`. The
+original producer counts each complete, verified segment when it first
+enters an accepted playlist. The sample age includes time in the peer
+cache. Older peers and rows without a current sample can omit the object.
+Output follows the live input, so encoder capacity remains unknown.
 
 `GET /api/v1/cluster/jobs` additionally returns `active_jobs` independently of
 the selected queue filter: up to 100 running and 100 cancelling assignments,
@@ -1631,9 +1698,10 @@ format with no overlay route (VobSub, XSUB, DVB, PGS without the overlay), and
 ARIB, TTML, or any unclassified name). Such a track is left out of
 `subtitles`, whose `index` values may therefore skip it, because every client
 reads `text: false` as a burn and a burn of it can only be refused. Asked for
-by index anyway, `GET /files/{id}/subs/{i}.vtt` answers 400, the translation
-route answers `subtitle_not_text`, and a session that selects it is refused
-with `vod_subtitle_undeliverable` (422). The Jellyfin facade still lists it
+by index anyway, `GET /files/{id}/subs/{i}.vtt` answers 400 and a session that
+selects it is refused with `vod_subtitle_undeliverable` (422). An explicit
+text request to `POST /files/{id}/ai-subtitles` answers `subtitle_not_text`
+when the available subtitles are all images or undecodable. The Jellyfin facade still lists it
 (its stream indexes are global) as a non-text track, and no transcode output
 offers to deliver it. Every
 route reads one classification, `plurx_core::tracks::SubtitleKind`. It is
@@ -1946,10 +2014,11 @@ existing cache and source budgets. The hint creates no viewer session.
 | POST | `/files/{id}/hls/continuous-sessions` | bearer | Creates a continuous-quality family session; body ≤ 64 KiB (§9.6) |
 | GET | `/files/{id}/hls/start` | bearer | Deprecated bridge over the same handler |
 | GET | `/hls/{session}/master.m3u8` | **capability** | Multivariant playlist with subtitle renditions |
-| GET | `/hls/{session}/index.m3u8` | **capability** | Media playlist (the historical shape) |
+| GET | `/hls/{session}/index.m3u8` | **capability** | Media playlist or the prepared master named by the session action (§9.2) |
 | GET | `/hls/{session}/video.m3u8` | **capability** | The video rendition the master references |
+| GET | `/hls/{session}/prepared-video.m3u8` | **capability** | Scalar video child of a prepared subtitle master. Its required `acquisition_start_ms` follows the successor’s film timeline through local and relayed requests. |
 | GET | `/hls/{session}/subs/{index}/index.m3u8` | **capability** | One native WebVTT rendition's playlist |
-| GET | `/hls/{session}/subs/{index}/{segment}` | **capability** | One `segNNN.vtt` slice |
+| GET | `/hls/{session}/subs/{index}/{segment}` | **capability** | One `segNNN.vtt` slice. Prepared subtitle masters use the immutable catalog slot in this path and issue `prepared.m3u8` and `prepared-segNNN.vtt`. Both objects resolve the original track against the current attachment and return 404 if it is missing. |
 | GET | `/hls/{session}/{segment}` | **capability** | One media segment, or `init.mp4` |
 | GET | `/hls/{session}/status` | **capability** | Production and delivery telemetry |
 | POST | `/hls/{session}/control` | **capability** | One bounded control exchange; body ≤ 16 KiB |
@@ -2129,10 +2198,16 @@ has no subtitle group or codec declaration. Its optional `FRAME-RATE` is a
 conservative bound from the exact attachment's verified fitted-index sample
 cadence, rounded upward through the client's Float representation; source
 average FPS is not a substitute. Missing cadence leaves the rate absent.
-Other platforms and ordinary creation retain their existing URLs. Older
-local handlers return the bare media playlist for this query, while older
-relay owners reject the unsupported value; neither is evidence for the new
-timing contract.
+Older handlers may return a bare media playlist or reject this value. The
+single-variant timing contract requires an owner that serves the wrapper.
+
+A prepared successor carrying its predecessor’s native subtitle catalog uses
+`index.m3u8?native=2&acquisition_start_ms=…`. The durable session selects
+this master shape. Its subtitle names and order come from the predecessor,
+and each rendition URL resolves the same embedded stream or stored track on
+the current file revision. For scalar VOD, the video child carries the
+acquisition point. The owner refuses the request if a relay loses that
+point. Split presentations keep their existing video and audio child URLs.
 
 `master.m3u8` takes `?subtitle=` (initially selected rendition) and
 `?diagnostic=` (`video-only`, `video-only-codecs`, `video-only-range`,
@@ -2195,6 +2270,19 @@ presentation, and its arm carries `producer_state`, `producer_hold`,
 `fetched_end_ms`, `ahead_seconds`, `materialized_segments`/`_bytes`,
 `planned_segments`/`_bytes`, `working_set_bytes` and its budget, `admitted`,
 `delivered_bytes`, `delivered_bps`, `suspended`, `final`.
+
+Selected finite software producers also expose optional `resource_service`:
+`generation`, `phase`, `unit`, `completed`, `units_per_second`, `interval_ms`,
+`advancing_samples`, `deadline_slack_ms` and `queued_bytes`. Metrics are tagged
+`{"state":"known","value":...}` or `{"state":"unknown","value":"reason"}`.
+Only fresh durable output advances this observation. Startup, pacing and
+retained-cache reads do not establish encoder capacity; unknown speed is never
+zero. Media-millisecond rates divided by 1000 give realtime multiples. The web
+player's Producer row displays this diagnostic when present; older responses
+retain their existing display. It conveys no reservation or compatibility proof.
+Continuous VOD may also report `audio_resource_service` with the same shape.
+It comes from the attached shared AAC producer and uses that soundtrack's
+media clock and generation.
 
 `published_end_ms` and `ready_ahead_end_ms` answer different questions.
 `published_end_ms` is how much of the title exists, measured from segment 0;
@@ -2542,18 +2630,10 @@ No user credentials are forwarded and all discovery responses are uncacheable.
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | One subtitle stream as WebVTT; optional `revision` reads only the already-ready representation named by playback control |
+| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | Use a numeric track index with optional `.vtt` for WebVTT. Optional `revision` reads the ready representation named by playback control. Use `stored.vtt?track_id={downloaded_subtitle_id}` for a complete saved track by stable ID. This form returns 404 for a missing ID or a track absent from the current source revision, and 400 if combined with `revision`. |
 | GET | `/api/v1/subtitle-provider` | admin bearer | Configured flags, account username, automatic mode and language codes; never the API key or password |
 | PUT | `/api/v1/subtitle-provider` | admin bearer | Update optional `api_key`, `username`, `password`, `automatic` and `languages`; omitted fields are retained, empty secrets clear them |
-| GET | `/api/v1/subtitle-transcription` | admin bearer | Legacy Advanced command/path settings and local advisory readiness |
-| PUT | `/api/v1/subtitle-transcription` | admin bearer | Explicit last-writer-wins activation of Advanced mode using the legacy settings shape |
-| GET, PUT | `/api/v1/subtitle-transcription/managed` | admin bearer | Read authoritative mode/settings or atomically save version 1 with the opaque `expected_revision` |
-| GET | `/api/v1/subtitle-transcription/models` | admin bearer | Server-owned catalog, supported languages and bounded current worker observations |
-| POST | `/api/v1/subtitle-transcription/models/{id}/install` | admin bearer | Version 1 `{node_ids}`: bounded per-node Install jobs, including automatic verification |
-| POST | `/api/v1/subtitle-transcription/models/{id}/verify` | admin bearer | Version 1 `{node_ids}`: durable per-node verification jobs |
 | GET | `/api/v1/subtitle-transcription/jobs/{id}` | admin bearer | Safe exact-job stage, attempt, reason and successful result identity; no paths, raw payload or child stderr |
-| GET | `/api/v1/files/{id}/subtitles/transcribe` | admin bearer | Exact source revision, audio choices/languages and revision-bound published caption/track facts |
-| POST | `/api/v1/files/{id}/subtitles/transcribe` | admin bearer | Enqueue versioned exact-source/audio/language/model generation; return the enqueue outcome, exact job ID and artifact/source identity |
 | GET | `/api/v1/files/{id}/subtitles/search` | bearer | Required `language` query (for example `en`); movie/episode candidates with provider file ID, release, language, file match, translation and accessibility flags, plus downloaded IDs |
 | POST | `/api/v1/files/{id}/subtitles/download` | bearer | Accept `{language, provider_file_id}`, revalidate against search results, acquire and return `{subtitle_index, already_downloaded}` |
 | GET | `/api/v1/files/{id}/subs/{index}/overlay.json` | bearer | The `pgs-v1` overlay manifest |
@@ -2578,63 +2658,9 @@ defaults to false; `languages` accepts one to three language codes, default
 `["en"]`. A successful acquisition appends an ordinary `webvtt` subtitle
 ordinal. Caption bodies are not included in file metadata responses.
 
-Offline transcription is optional and disabled by default. Managed mode uses
-the packaged CPU engine and a server-owned model catalog; Install downloads
-and verifies the selected model on each accepted current worker. Its request
-is `{"version":1,"node_ids":["<current-worker-id>"]}`. One to sixteen distinct
-current identities are permitted. The response's `operations` array contains
-per-node outcomes and exact job IDs; partial refusal is not blanket success.
-Cached bytes alone are not an accepted installation or readiness. Model status
-`unverified_cache` requires a fresh explicit Install or Test. Automatic
-verification requires a prior successful receipt for the exact current model
-file identity; it cannot resurrect a cancelled first install or replacement.
-Its queued jobs retain boot/model/engine identity and retire when obsolete.
-Successful verification is bound to the current boot and held engine/model.
-Restart requalifies previously accepted unchanged installations before ready. The API exposes
-Install and Verify, not model removal or arbitrary download URLs/paths.
-
-The managed settings document has `version`, opaque `revision`, `mode`
-(`managed` or `advanced`), saved `enabled`, `interval_mins`, `language`,
-`model_id` and `advanced:{command,model_path}`. PUT sends version 1 and
-`expected_revision` instead of `revision`. Save does not require a ready worker.
-A stale revision or competing legacy write returns a conflict without changing
-either configuration. `effective_enabled`, `mode_status` and `reason` explain
-admission independently of the saved enable choice. Switching to Managed
-atomically pauses the legacy configuration while retaining its command/path.
-The legacy PUT explicitly activates Advanced mode with last-writer-wins
-semantics; unmodified older servers remain competing administrators. Their
-legacy writes can cause a visible configuration conflict and prevent new
-managed admission until reviewed. New admission is protected only when a
-current server observes the legacy write. Older binaries do not enforce the managed configuration; simultaneous
-old/new operation has these explicit limitations rather than global atomicity.
-
-A generation request is
-`{"version":1,"audio_index":0,"language":"en","model_id":"base.en","source_size":"…","source_mtime":"…"}`.
-Copy the exact decimal source strings and audio ordinal from GET options;
-Advanced uses `model_id:"advanced"`. Unknown versions/fields, stale sources,
-unsupported model languages and disagreement with a known audio-language tag
-are refused. Untagged audio requires an explicit spoken-language choice.
-The empty-object compatibility request uses the configured known language;
-Advanced retains its existing empty-object path. Accepted work keeps its
-selected identity when later defaults change or generation is disabled.
-
-Clients inspect `outcome` before announcing acceptance and poll the returned
-exact job. A succeeded state alone is not a selectable track: match its
-successful `result_ref`/artifact with the revision-bound `captions` and
-`subtitle_streams` from GET options. File IDs, source size and mtime are JSON
-strings; caption bodies are absent. Generated captions use the ordinary VTT
-route/picker and persist source/model provenance plus the actual managed
-engine digest/platform. They remain Off until the viewer explicitly selects
-them. Activity owns Stop for queued or running work.
-
-A zero-minute interval permits manual requests only. Positive intervals scan
-bounded pages for the configured known language; a configuration revision
-change starts a fresh sweep without rewriting existing requests. CPU inference
-uses two threads with GPU execution disabled. Finite probed sources and
-inference are bounded to four hours; audio conversion has a separate 30-minute
-limit. Managed output rejects wholly digital-zero decoded audio and intersects
-cue times with the exact decoded PCM duration. These checks do not establish
-recognition accuracy or translate foreign speech into English.
+AI subtitle generation and translation use the unified routes below. Older
+whole-file jobs are superseded at upgrade. Their status remains readable
+through the job endpoint and existing completed captions remain ordinary tracks.
 
 `{subtitle}` accepts **both** spellings: the handler strips a trailing `.vtt`
 if present and parses the remainder as an integer, so `/subs/0` (legacy) and
@@ -2684,27 +2710,17 @@ codeless 503 on `overlay.json` as a wait, for older servers.
 
 ### Progressive English translation
 
-The speech API exposes same-language transcription and English translation
-for the selected attached audio ordinal on web and native clients. Source
-clock normalization is independent of direct, remux or encoded delivery.
-The two registered Small profiles produce independent30second cores with5seconds
-of left/right context. Transcription and English translation each require their
-own qualification; saved Small choices and immutable profile identities remain
-valid. The optional `default_profile_id` discovery hint reflects the saved
-profile/task choice and defaults to Small English translation when unset.
-Discovery does not grant producer authority or override the saved enable choice.
+Progressive speech operations transcribe English audio or translate other
+speech into English. Existing operations and cached assets keep their read
+and lifecycle routes. The unified API below starts new operations.
 
 | Method | Path | Credential | Meaning |
 |---|---|---|---|
-| GET, PUT | `/api/v1/subtitle-translation` | admin bearer | Saved enable/model/profile/language preferences with opaque revision CAS. Readiness never rejects Save. |
-| GET | `/api/v1/subtitle-translation/models` | admin bearer | The two immutable Small task profiles, bounds, saved-choice hint and independent speech-task qualification. |
-| GET | `/api/v1/files/{id}/subtitle-translation/options` | bearer | Current source revision, supported profile and bounded cached asset list; no work. |
-| POST | `/api/v1/files/{id}/subtitle-translation` | admin bearer | Durable operation and expiring playback demand before source hashing; exact request replay. |
 | GET | `/api/v1/files/{id}/subtitle-translation/assets` | bearer | Explicit cursor page of cached assets. |
 | GET | `/api/v1/subtitle-translation/operations/{id}` | bearer | Closed live operation, source-check and current-job observation. |
-| PUT, DELETE | `/api/v1/subtitle-translation/operations/{id}/demands/{demand}` | admin bearer | Renew or release one viewer's versioned interest. |
-| POST | `/api/v1/subtitle-translation/operations/{id}/stop` | admin bearer | Durable global Stop advances the epoch and fences preparation, ranges and publication. |
-| POST | `/api/v1/subtitle-translation/operations/{id}/retry` | admin bearer | Explicit observed-state/epoch or failed-range revision CAS; heartbeats cannot undo Stop. |
+| PUT, DELETE | `/api/v1/subtitle-translation/operations/{id}/demands/{demand}` | bearer; `who` (see AI subtitles) | Renew or release one viewer's versioned interest. |
+| POST | `/api/v1/subtitle-translation/operations/{id}/stop` | bearer | Release this account’s playback demands. Other viewers retain their demands and the track can finish in the background. |
+| POST | `/api/v1/subtitle-translation/operations/{id}/retry` | bearer; `who` (see AI subtitles) | Explicit observed-state/epoch or failed-range revision CAS; heartbeats cannot undo Stop. |
 | GET | `/api/v1/subtitle-translation/operations/{id}/failed-ranges` | bearer | Bounded current-view failures under a read lease and scoped cursor. |
 | GET | `/api/v1/subtitle-translation/assets/{id}/manifest` | bearer | Windowed coverage/segment descriptors and a 30-second read lease. |
 | GET | `/api/v1/subtitle-translation/assets/{id}/segments` | bearer | Scoped cursor page inside the requested playback window. |
@@ -2717,24 +2733,73 @@ ordinary clock advancement, pause/rate changes and continuous attachment
 handoffs; an actual seek/discontinuous traversal replaces it. Range claims
 capture at most16 currently authorizing demand identities. A running range
 may finish while one captured live traversal continues, even after its core
-leaves the scheduling window. A new seek, expired/released demand, Stop,
-source/producer replacement or lost claim/resource authority revokes that
-support. New queued claims still require useful current-window demand.
-Omitted continuity uses the legacy current-window-only lifetime. Exact replay
+leaves the scheduling window. A seek or a released or expired playback demand
+revokes that traversal. A separate finish demand lets the operation complete
+at maintenance priority once no viewer needs the range. Source or producer
+replacement and lost claim or resource authority still fence publication.
+Exact replay
 includes the original UUID; a client resolves an uncertain renewal before
 sending the next generation with its new traversal identity.
 
-Existing model Install/Test routes also accept strict version 2 translation
-requests with request UUID, intent expiry, purpose, profile ID and named workers.
-Their version 2 responses identify `purpose: "translation"`, `model_id` and
-`profile_id` alongside per-worker `operations`, so setup can follow accepted jobs.
-Model job phases include `waiting_for_capacity` while a claimed test holds a
-FIFO place for the shared heavy-background slot; this consumes no CPU admission.
-Translation qualification does not imply that the ordinary generation self-test
-ran. Work mutations require current administrator authority and an unexpired
+Model self-tests count toward readiness only for the current boot and exact
+engine and model files. Multilingual models translate the German fixture
+into English. English-only models use the English fixture. Work mutations require AI subtitles authority (an admin, or any user while
+`who` is `everyone`) and an unexpired
 first-use intent; retained exact receipts replay without starting fresh work.
 Responses carry a fresh `X-Translation-Server-Now-Ms` even when receipt bodies
 retain their original clock.
+
+### AI subtitles settings
+
+One document, `subtitles.ai.v1`, controls AI subtitles. The queue's admission
+reads it whenever it admits AI subtitle work: `translate_text` admits text translation,
+`from_audio` admits speech translation, and `who` decides whether a non-admin's
+work is admitted (`everyone`) or only an admin's (`admins`). A non-admin holds
+at most two active AI subtitle operations or jobs at once; a further new start
+answers `429` with code `ai_subtitles_busy`, and a start refused by `who`
+answers `403` with code `ai_subtitles_admins_only`. Needed models install and
+verify automatically after an administrator enables the route.
+
+| Method | Path | Credential | Meaning |
+|---|---|---|---|
+| GET, PUT | `/api/v1/files/{id}/subtitles/{index}/timing` | bearer with `who` checked for PUT | Read or shift a stored AI track by `offset_ms` within ±15 seconds. The `track_id` query binds the action to the stable track. |
+| GET, PUT | `/api/v1/ai-subtitles/preferences` | bearer | Read or save the current account's subtitle `language` and `mode` (`auto`, `always`, or `off`). Accounts without a saved preference follow the server defaults. |
+| GET | `/api/v1/ai-subtitles/settings` | bearer | The document, its `revision` and each node's `readiness` for it. Before the first save the document is derived from the older text translation, speech translation and managed transcription switches. |
+| PUT | `/api/v1/ai-subtitles/settings` | admin bearer | Replace the document; the body is every field plus `expected_revision`. A stale revision is `409 configuration_conflict`. |
+| GET | `/api/v1/files/{id}/ai-subtitles` | bearer | Describe the existing English track or the available AI route for this file. The optional `target` defaults to `en`. Pass `audio_index` for the soundtrack in the player. |
+| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. |
+| GET | `/api/v1/ai-subtitles/operations/{id}` | bearer | Read the current account’s exact operation, including progress and stored-track identity. |
+| GET | `/api/v1/ai-subtitles/operations/{id}/cues` | bearer | Read up to 90 seconds of accepted cues and report the contiguous coverage around the requested position. |
+| PUT, DELETE | `/api/v1/ai-subtitles/operations/{id}/viewer` | bearer | Update or release this account's playback demand. PUT takes `position_ms`, `playback_rate`, and optional `playback_id`. DELETE takes optional `playback_id` as a query parameter. |
+| POST | `/api/v1/ai-subtitles/operations/{id}/stop` | bearer | Release the viewer's playback demand. Other viewers and the saved-track finish demand are independent. |
+| DELETE | `/api/v1/files/{id}/subtitles/{index}` | bearer; `who` | Delete the AI track at the displayed index when the required `track_id` query parameter matches its stable identity. Ahead-of-time processing skips that media revision after deletion. A new explicit request can recreate the track. |
+
+The document is `{"version":1,"download_match":bool,"translate_text":bool,
+"from_audio":bool,"ahead_of_time":bool,"who":"everyone"|"admins",
+"quality":"fast"|"balanced"|"best"}`; unknown fields are refused. For one
+release a save also rewrites `subtitles.translation.config.v1` (`enabled` from
+`from_audio`) and `subtitles.text_translation.config.v1` (`enabled` from
+`translate_text`, next revision) in the same transaction, so a node on the
+previous release admits the same work during a rolling upgrade.
+
+Every node installs, by itself, what the saved document needs: with
+`from_audio` installs Small and Silero speech detection. Best also installs
+Large v3 for background work. `translate_text` installs the pinned Marian
+bundle. Installation uses the same fenced job as repair. A node verifies
+the exact current model and engine before reporting ready. A failed attempt is retried after 15 minutes, then 1 hour, then
+every 6 hours.
+
+The GET response's `readiness` is `{"nodes":[{"node_id","label","cores",
+"gpu","state","reason","tested_at_ms"}],"summary":{"nodes","ready",
+"downloading","failed","unsupported","unknown"}}`. `state` is `ready`,
+`downloading` (`reason` `installing`, `verifying`, `waiting_for_worker` or
+`queue_busy`), `failed` (`reason` is the last attempt's error code),
+`unsupported` (`reason` `engine_unavailable`, `insufficient_memory`,
+`insufficient_disk`, `memory_unknown` or `disk_unknown`), or `unknown` when the
+node's worker observation is unavailable (`worker_observation_unavailable`) or
+does not report readiness (`readiness_unreported`). `tested_at_ms` is when the
+node last passed a needed model's test in its current boot; `gpu` is `null`
+for now. A node whose settings need nothing is `ready`.
 
 ### Text subtitle translation and shared captions
 
@@ -2745,14 +2810,8 @@ existing import grant; it does not start work on the Source.
 
 | Method | Path | Credential | Meaning |
 |---|---|---|---|
-| GET, PUT | `/api/v1/subtitle-text-translation/config` | bearer; admin for PUT | Saved enable/model preferences and revision. |
-| GET | `/api/v1/subtitle-text-translation/models` | bearer | Model catalog and worker availability. |
-| POST | `/api/v1/subtitle-text-translation/models/install` | admin bearer | Enqueue model installation. |
-| POST | `/api/v1/subtitle-text-translation/models/verify` | admin bearer | Enqueue model verification. |
-| GET | `/api/v1/files/{id}/subtitle-text-translation/options` | bearer | Current subtitle tracks, supported models and available results. |
-| POST | `/api/v1/files/{id}/subtitles/{index}/translation` | admin bearer | Create a durable text translation job. |
 | GET | `/api/v1/subtitle-text-translation/jobs/{id}` | bearer | Observe a translation job. |
-| POST | `/api/v1/subtitle-text-translation/jobs/{id}/retry` | admin bearer | Retry a failed job. |
+| POST | `/api/v1/subtitle-text-translation/jobs/{id}/retry` | bearer; `who` (see AI subtitles); admin for a model job | Retry a failed job. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions` | import grant | Cursor page of committed captions for shared playback. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions/{asset}/manifest` | import grant | Playback-window coverage and segment descriptors; requires `position_ms`. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions/{asset}/segments/{segment}` | import grant | Bounded caption segment; requires the manifest `lease` query value. |
@@ -3496,8 +3555,15 @@ Runtime observation expires after 20 seconds. `attempt_bytes_written` and
 `write_bps` count successful application writes in the current attempt; they
 are not decoded-video, filesystem-sync or playable-duration claims. A
 `total_bytes_written` value exists only when the owner knows the distinct
-prior-attempt baseline. Every response in this block is private and
-`no-store`.
+prior-attempt baseline. The optional `observation.capture_service` describes
+an input-paced sample from that attempt. `sample_age_ms` gives the age of
+its completed write and `acknowledged_bytes` gives the cumulative bytes at
+that sample. `write_deadline_slack_ms` measures the remaining time on the
+write timeout at completion. `queued_write_bytes` counts outstanding bytes
+reserved by that sink after the write. `null` means the corresponding fact
+is unavailable or older than 15 seconds. Older owners and attempts without
+a positive sample omit `capture_service`. Every response in this block is
+private and `no-store`.
 
 The session routes take no account bearer at all, and an `Authorization`
 header on them is ignored. Two consequences follow: their capability values
@@ -3931,6 +3997,25 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | POST | `/api/v1/cluster/learner/join/{redeem,finalize}` | **learner token digest** | The same on the learner path |
 | GET | `/api/v1/cluster/artwork/{filename}` | **cluster HMAC** | Serves node-local artwork to a peer |
 
+`POST /api/v1/cluster/media/offers` reports `shared_source_pressure` once for
+the requested file. `foreground_window_protected` means the storage arbiter
+is protecting a foreground reader's window. `background_reader_slots_held`
+means two distinct background holders use the same applied domain.
+`unknown` covers unavailable or incomplete evidence. These are advisory
+facts about existing commitments. The worker still checks source access and
+admission when it prepares playback.
+
+`GET /api/v1/cluster/media` can include `nodes[].io.relay_ingress`.
+`POST /api/v1/cluster/media/offers` reports the answering ingress's
+optional `local_relay_ingress` separately from the worker offers. Each
+object reports `downstream_queue` and `upstream_body`, with `waits`,
+`waited_micros` and `no_progress_deadlines` for each. The first measures
+waiting for space in the relay queue. The second measures waiting for the
+peer's response body. `body_bytes_handed_to_http` counts bytes handed to
+the local HTTP body in the same 30-second observation window. Network and
+egress capacity remain unknown, and
+`network_capacity_bytes_per_second` is `null`.
+
 A fragment job retry retains its exact copy-video variant. If the source or
 pipeline changed so that variant cannot be resolved, it returns conflict; use
 the media detail analysis action to request a new current generation.
@@ -4312,6 +4397,9 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | POST | `/_internal/v1/live-tv/retire`, `/_internal/v1/live-tv/resume`, `/_internal/v1/live-tv/start-state` | 1 KiB | Retires a viewer's public start id on the owner, hands back the session it still owns, or reports what became of it. Three paths rather than one with a mode flag: `resume` selects a session, cancels the others and fences an id it has never seen, and a status read may do none of that. New paths rather than new fields on the signed start bodies: an owner that predates them answers 404, which an ingress renders as a typed answer that proves nothing about the tuner |
 | POST | `/internal/cluster/media/sessions/start`, `/internal/cluster/media/sessions/activate` | 96 / 128 KiB | Starts and confirms a remote media session |
 | POST | `/internal/cluster/media/sessions/prepare` | 96 KiB | Validates an already-reserved successor identity, primes its durable recipe on the target owner, and returns only after the existing actor slot accepts it |
+| POST | `/internal/cluster/media/adaptive-attempts/status` | 256 KiB | Authenticated peer read of the exact durable adaptive attempt and its separately reported local owner state; this status is not native cleanup proof |
+| POST | `/internal/cluster/media/adaptive-attempts/prepare` | 256 KiB | Authenticated original-worker replay; private causal v2 registration/grant retains the same charged P/M before ACK, fixes its worker cutoff from the original registration anchor, checks strict cluster clock evidence only when the grant is derived and accepted, and then closes admitted P/R entry on local clock evidence only |
+| POST | `/internal/cluster/media/adaptive-attempts/adopt`, `/internal/cluster/media/adaptive-attempts/cancel` | 256 KiB | Authenticated exact-operation adoption or fencing of a registered finite worker; the Store row coordinates identity while the original local owner retains physical cleanup |
 | POST | `/internal/cluster/media/sessions/abort`, `/internal/cluster/media/sessions/relay` | 96 KiB | Settles an abort; relays one owned HLS resource |
 | POST | `/internal/cluster/media/sessions/control` | 20 KiB | Relays one playback-control exchange |
 | POST | `/internal/media-sessions/sharing-ingress-close` | 2 KiB | Exact-request member authentication and current durable ownership authorize closure of one registered Source/B ingress driver. Binds principal, incarnation, owner identity/epoch, ingress boot, physical driver and registration sequence. Returns an exact member-signed receipt bound to the request nonce and path only after actual accepted-driver closure; absence, restart and timeout remain unavailable. |

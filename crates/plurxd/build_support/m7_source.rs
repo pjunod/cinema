@@ -13,7 +13,7 @@
 //! ending `_tests.rs`, `tests.rs`, and anything under a `tests/` directory):
 //!
 //! - `crates/plurxd/src/source_probe/m7_*.rs` and every `m7_*/` subdirectory
-//! - `crates/plurxd/src/decode_facts/mastering.rs`
+//! - `crates/plurx-core/src/transcode/dv_processing/source_mastering.rs`
 //! - `crates/plurx-core/src/transcode/dv_m7_*.rs` and every `dv_m7_*/`
 //!   subdirectory (including `dv_m7_scoring/`)
 //! - `crates/plurx-core/src/store/dv_m7_*.rs`
@@ -39,7 +39,7 @@ const PREFIXED: &[(&str, &str)] = &[
 ];
 
 /// Single files that belong to M7.
-const FILES: &[&str] = &["crates/plurxd/src/decode_facts/mastering.rs"];
+const FILES: &[&str] = &["crates/plurx-core/src/transcode/dv_processing/source_mastering.rs"];
 
 /// What [`m7_source_digest`] read: the digest, and every file and directory
 /// it walked, for `cargo:rerun-if-changed`.
@@ -160,7 +160,7 @@ mod tests {
             "crates/plurxd/src/source_probe/m7_title.rs",
             "crates/plurxd/src/source_probe/m7_title/recovery.rs",
             "crates/plurxd/src/source_probe/title_work.rs",
-            "crates/plurxd/src/decode_facts/mastering.rs",
+            "crates/plurx-core/src/transcode/dv_processing/source_mastering.rs",
             "crates/plurx-core/src/transcode/dv_m7_scoring.rs",
             "crates/plurx-core/src/transcode/dv_m7_scoring/capture.rs",
             "crates/plurx-core/src/store/dv_m7_outcomes.rs",
@@ -192,7 +192,10 @@ mod tests {
         for (rel, moves) in [
             ("crates/plurxd/src/source_probe/m7_title.rs", true),
             ("crates/plurxd/src/source_probe/m7_title/recovery.rs", true),
-            ("crates/plurxd/src/decode_facts/mastering.rs", true),
+            (
+                "crates/plurx-core/src/transcode/dv_processing/source_mastering.rs",
+                true,
+            ),
             (
                 "crates/plurx-core/src/transcode/dv_m7_scoring/capture.rs",
                 true,

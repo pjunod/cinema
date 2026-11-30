@@ -34,6 +34,7 @@ impl VodServe {
             .values()
             .find(|rendition| {
                 rendition.recipe.file.id == file_id
+                    && is_legacy_candidate_cache_source(rendition)
                     && !rendition.closed.load(Relaxed)
                     && rendition.failure().is_none()
                     && rendition.recipe.encoding.as_ref().is_some_and(|encoding| {
@@ -138,9 +139,14 @@ impl VodServe {
         kind: SessionKind,
         cause: Terminal,
         terminal_commit: Option<Box<crate::playback_control::TerminalCommitReceipt>>,
+        #[cfg(target_os = "linux")] finite_cleanup_slot: Option<
+            Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>,
+        >,
     ) {
         let shared = Arc::clone(&self.shared);
         tokio::spawn(async move {
+            #[cfg(target_os = "linux")]
+            let _finite_cleanup_slot = finite_cleanup_slot;
             let _completion = TerminalCleanupGuard(Arc::clone(&cleanup));
             shared.hooks.get().before_terminal_detach().await;
             let (children, root_admission) = {
@@ -176,7 +182,7 @@ impl VodServe {
             rendition.detach_reader(&shared.pool, &session_id).await;
             drop(root_admission);
             rendition.kick();
-            let serve = VodServe { shared };
+            let serve = VodServe::callback_handle(shared);
             serve.emit_lifecycle(
                 &session_id,
                 file_id,
@@ -201,6 +207,7 @@ impl VodServe {
             // rendition/media/process graph. A resurrected replacement has a
             // different cleanup pointer and is left untouched.
             let mut sessions = serve.shared.sessions.lock().await;
+            let mut adopted_reader = None;
             if let Some(session) = sessions.get_mut(&session_id) {
                 let exact_cleanup = session
                     .terminal_cleanup
@@ -214,19 +221,45 @@ impl VodServe {
                     session.rendition = None;
                     session.retained_output = None;
                     session.encoded_projection = None;
+                    adopted_reader = session.adopted_reader.take();
                 }
             }
             drop(sessions);
-            if rendition.ephemeral_processing {
+            // A retained carrier borrows its S from the retained registry;
+            // unregister it with its last session so that S stays evictable.
+            #[cfg(target_os = "linux")]
+            let carrier = rendition.dir.borrows_retained_output();
+            #[cfg(not(target_os = "linux"))]
+            let carrier = false;
+            #[cfg(target_os = "linux")]
+            let stopped_finite = (cause == Terminal::AdminStop
+                && rendition.dir.finite_producer().is_some())
+            .then(|| (rendition.key.clone(), Arc::downgrade(&rendition)));
+            if rendition.ephemeral_processing || carrier {
                 serve
                     .shared
                     .purge_if_dormant(&rendition.key, Duration::ZERO)
                     .await;
             }
             // `TerminalCleanupGuard` publishes completion on drop. Release
-            // the task's own heavyweight captures first so a waiter that
-            // observes completion cannot still race this future's teardown.
+            // the task's own heavyweight captures before requesting physical
+            // retirement or letting a waiter observe cleanup completion.
             drop(rendition);
+            #[cfg(target_os = "linux")]
+            drop(_finite_cleanup_slot);
+            if let Some(reader) = adopted_reader {
+                reader.finish_detach();
+            }
+            // Cleanup is finished before the stopped role closes: the close
+            // releases this session's terminal record (and its finite client
+            // slots) only once its cleanup is finished, and drains only once
+            // that record is gone. Awaiting the close under the guard would
+            // hold the role's claim until the drain deadline.
+            drop(_completion);
+            #[cfg(target_os = "linux")]
+            if let Some((key, original)) = stopped_finite {
+                serve.shared.retire_stopped_finite(&key, original).await;
+            }
             drop(serve);
         });
     }
@@ -348,6 +381,8 @@ impl VodServe {
                 kind,
                 cause,
                 None,
+                #[cfg(target_os = "linux")]
+                None,
             );
         }
         Some(cleanup)
@@ -360,6 +395,34 @@ impl VodServe {
             .await
         {
             cleanup.wait().await;
+        }
+    }
+
+    /// Start terminal detach only for this exact original processed root.
+    /// The shared terminal task or an already detached owner still owns proof.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn begin_processed_end(
+        &self,
+        session_id: &str,
+        original: &super::OriginalProcessedRoot,
+    ) {
+        let owner = self
+            .shared
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .filter(|session| {
+                session
+                    .rendition
+                    .as_ref()
+                    .is_some_and(|rendition| original.owns_rendition(rendition))
+            })
+            .map(Session::response_owner);
+        if let Some(owner) = owner {
+            let _ = self
+                .begin_end_inner(session_id, Terminal::Replaced, Some(&owner))
+                .await;
         }
     }
 
@@ -552,6 +615,8 @@ impl VodServe {
                 kind,
                 Terminal::Superseded,
                 None,
+                #[cfg(target_os = "linux")]
+                None,
             );
         }
         drop(lifecycle_guards);
@@ -562,16 +627,33 @@ impl VodServe {
     /// the session. `false` means it does not, and the caller should ask the
     /// other one.
     pub(crate) async fn record_desired_persisted(&self, session_id: &str, digest: &str) -> bool {
-        let sessions = self.shared.sessions.lock().await;
-        let Some(session) = sessions.get(session_id) else {
+        let mut sessions = self.shared.sessions.lock().await;
+        let Some(session) = sessions.get_mut(session_id) else {
             return false;
         };
+        #[cfg(target_os = "linux")]
+        if session
+            .rendition
+            .as_ref()
+            .and_then(|rendition| rendition.finite_client_lease.as_ref())
+            .is_some()
+            && session.reserve_finite_control_growth(digest.len()).is_err()
+        {
+            return false;
+        }
         session
             .control
             .lock()
             .expect("control lock")
             .record_desired_persisted(digest);
         true
+    }
+
+    /// Signalled when a collected finite close waits for application owners
+    /// and when it retires.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finite_close_progress_signal(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.shared.finite_close_progress)
     }
 
     /// Blocked-GET admission counters for the operator surfaces.
@@ -665,7 +747,7 @@ impl VodServe {
         &self,
         session_id: &str,
     ) -> Option<VodPublication<VodSessionInfo>> {
-        let (rendition, target_height, owner, delivery, control_snapshot) = {
+        let (rendition, target_height, owner, delivery, control_snapshot, audio_resource_service) = {
             let sessions = self.shared.sessions.lock().await;
             let session = sessions.get(session_id)?;
             if session.tombstone.is_some() {
@@ -677,6 +759,17 @@ impl VodServe {
                 session.response_owner(),
                 Arc::clone(&session.delivery),
                 session.last_control_snapshot.clone(),
+                session.children.iter().find_map(|child| {
+                    let rendition = &child.rendition;
+                    let encoding = rendition.recipe.encoding.as_ref()?;
+                    encoding.shared_audio.as_ref()?;
+                    encoding
+                        .resource_service_observation()
+                        .filter(|observation| {
+                            !rendition.closed.load(Acquire)
+                                && observation.generation == rendition.gen_epoch.load(Acquire)
+                        })
+                }),
             )
         };
         let init_present = rendition.dir.has_init().await;
@@ -787,7 +880,7 @@ impl VodServe {
         };
         let wait = self.shared.pool.session_snapshot(session_id);
         let failed = rendition.failure();
-        let belief = rendition.slot.belief().await;
+        let belief = rendition.producer_belief().await;
         let complete = planned_segments > 0 && materialized_segments == planned_segments;
         let (producer_state, producer_hold, suspended) = if failed.is_some() {
             ("failed", None, false)
@@ -850,6 +943,12 @@ impl VodServe {
         let tone_map_peak = stream_format::tone_map_peak(&rendition);
         Some(VodPublication {
             result: Ok(VodSessionInfo {
+                resource_service: rendition
+                    .recipe
+                    .encoding
+                    .as_ref()
+                    .and_then(|encoding| encoding.resource_service_observation()),
+                audio_resource_service,
                 dolby_vision_refit: rendition.recipe.refit_report(),
                 dv_refit_digest: rendition.recipe.video.dolby_vision_refit().map(hex::encode),
                 dv_refit_identity_reason: (rendition.recipe.video.converts_dolby_vision()
@@ -922,5 +1021,22 @@ impl VodServe {
             }),
             owner,
         })
+    }
+}
+
+/// Only a legacy rendition's directory is read here, with plain file reads. A
+/// finite rendition's output is native-owned and read only under its finite
+/// custody; its completed output is offered as a complete cache through the
+/// retained registry's measured proof (`measured_candidate_cost`), never by
+/// reading its directory.
+fn is_legacy_candidate_cache_source(rendition: &Rendition) -> bool {
+    #[cfg(unix)]
+    {
+        !rendition.dir.is_finite()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = rendition;
+        true
     }
 }
