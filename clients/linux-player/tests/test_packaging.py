@@ -144,8 +144,9 @@ class BinarySelection(unittest.TestCase):
         which.assert_not_called()
 
     @mock.patch.dict(os.environ, {}, clear=True)
-    def test_system_mpv_is_used_without_the_companion(self):
-        with mock.patch.object(mpv.os, "access", side_effect=[False, True]) as access, \
+    def test_system_mpv_wins_even_when_legacy_bundle_is_executable(self):
+        with mock.patch.object(mpv.os, "access",
+                               side_effect=lambda path, mode: path != mpv.JELLYFIN_BINARY) as access, \
                 mock.patch.object(mpv.shutil, "which") as which:
             self.assertEqual(mpv.resolve_binary(), "/usr/bin/mpv")
         self.assertEqual(access.call_args_list, [
