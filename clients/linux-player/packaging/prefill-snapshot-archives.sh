@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fill the verifier cache from the ordinary Ubuntu pool when the exact
+# Fill the build or verifier cache from the ordinary Ubuntu pool when the exact
 # package selected by the pinned, signed snapshot is still available there.
 # Binding every download to the solver's SHA-512 preserves the snapshot.
 set -euo pipefail

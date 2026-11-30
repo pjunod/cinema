@@ -2549,7 +2549,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
         &compact_handler(
             system,
             "pub async fn library_shape",
-            "pub async fn probe_storage",
+            "async fn probe_storage",
         ),
         &["media_shape"],
     );

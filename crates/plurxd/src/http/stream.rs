@@ -3934,8 +3934,9 @@ async fn serve_stream_mp4(
 /// Log what this file's storage can deliver against what the file needs.
 ///
 /// Emitted once per remux start rather than sampled during one: the numbers
-/// come from the boot probe, so repeating them per chunk would add noise
-/// without adding a measurement. `warn` only when the margin is genuinely
+/// come from the last storage measurement an admin asked for (none until
+/// then, and then this says nothing), so repeating them per chunk would add
+/// noise without adding a measurement. `warn` only when the margin is genuinely
 /// thin, because a line that fires on every healthy 4K start is one people
 /// filter out before it ever matters.
 async fn log_source_headroom(state: &AppState, file: &MediaFile, readrate: f64) {

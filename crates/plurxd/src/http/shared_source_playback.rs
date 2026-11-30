@@ -329,6 +329,7 @@ pub(crate) const SOURCE_START_REFUSAL_CODES: &[&str] = &[
     "copy_range_input_limit",
     "copy_observation_skew",
     "hevc_configuration_unsupported",
+    "source_declaration_unsupported",
     "sharing_start_unsupported",
 ];
 pub(crate) const SHARING_START_DOLBY_VISION_UNSUPPORTED: &str =
@@ -346,6 +347,8 @@ enum SourceStartFailure {
     CopyOutputSkew,
     CopyHevcInspectionFailed,
     HevcConfigurationUnsupported,
+    /// The copy-head condition that found a declaration the copy cannot carry.
+    SourceDeclarationUnsupported(&'static str),
     Capacity,
     Conflict,
     Unresolved,
@@ -1422,6 +1425,9 @@ impl From<crate::transcode::source_actor::SourceWorkerError> for SourceStartFail
             E::CopyOutputSkew => Self::CopyOutputSkew,
             E::CopyHevcInspectionFailed => Self::CopyHevcInspectionFailed,
             E::HevcConfigurationUnsupported => Self::HevcConfigurationUnsupported,
+            E::SourceDeclarationUnsupported(condition) => {
+                Self::SourceDeclarationUnsupported(condition)
+            }
             E::Capacity => Self::Capacity,
             E::Conflict => Self::Conflict,
             E::Deadline => Self::Deadline,
@@ -1449,6 +1455,18 @@ impl SourceStartFailure {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "hevc_configuration_unsupported",
             ),
+            // The one refusal whose reply names its condition: a closed
+            // identifier, so the Source's answer says which declaration.
+            Self::SourceDeclarationUnsupported(condition) => {
+                let code = "source_declaration_unsupported";
+                #[cfg(test)]
+                eprintln!("actual Source Start refusal={code}");
+                return ApiError::typed(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    code,
+                    format!("The copy cannot carry this file's {condition} declaration"),
+                );
+            }
             Self::RetargetUnassigned => (StatusCode::CONFLICT, "sharing_start_relocate_unassigned"),
             Self::Capacity => (StatusCode::TOO_MANY_REQUESTS, "sharing_start_capacity"),
             Self::Unsupported => (
