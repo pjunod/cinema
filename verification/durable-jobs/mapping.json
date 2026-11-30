@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1255",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "68168732922a7c504d377cf2c762bf079fee3d032fc77791bf176c909ac9b116"
+        "item_sha256": "cc9541938b50e9995113c3b8cd0a77cfc24ad1dbcd65c37b07d884ebff460073"
       },
       {
         "anchor": "async fn insert_item_fenced(",
@@ -1211,7 +1211,7 @@
         "anchor": "async fn with_conn<T, F>(&self, f: F) -> Result<T, StoreError>",
         "scope": "item",
         "item": "impl SqliteStore > fn with_conn",
-        "item_sha256": "0fd553f59e60af4ea1daa37b56b4e28f9e92d96a40b14034521e4eb02feb7dd3"
+        "item_sha256": "87aefe517084ebbf1bd080e88091bec93e3f2c6c702f3aaeccf81021175bd4d3"
       },
       {
         "table": "same-file dependency of formal_publication_binding_survives_independent_renewals_and_rejects_exact_stale_tokens, formal_publication_queue_expiry: formal_publication.rs const JOB_LEASE_MS",
