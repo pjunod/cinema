@@ -158,7 +158,7 @@ async function hydratePicture(files,generation=PAGE_RENDER_GENERATION){
 async function preparePicture(fileId,btn){
   if(btn) btn.disabled=true;
   try{
-    await api(`/files/${fileId}/enhancements/prepare`,{method:"POST",body:{}});
+    await api(playbackFileApiPath(fileId,"enhancements/prepare"),{method:"POST",body:{}});
     toast("Preparing enhancements");
     await pollDvFileActions(DV_FILE_PAGE_FILES,PAGE_RENDER_GENERATION,true);
   }catch(error){ toast(error.message||"Couldn’t prepare enhancements"); }

@@ -84,6 +84,8 @@ function playbackFileSuffix(suffix){
 // exact routes never enter the Shared grammar or inherit a media session.
 function localPlaybackFileWorkSuffix(suffix){
   if(suffix==="subtitle-text-translation/options")return true;
+  // The item window's Prepare: a request on this server's own title scan.
+  if(suffix==="enhancements/prepare")return true;
   // JobPayload::SubtitleTextTranslate validates this source index at 0..=1023.
   const match=typeof suffix==="string"&&/^subtitles\/(0|[1-9][0-9]{0,3})\/translation$/.exec(suffix);
   return !!match&&Number(match[1])<=1023;

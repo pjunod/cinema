@@ -105,11 +105,14 @@ new key. `reason_code` is the closed `PROCESSED_UPGRADE_OUTCOMES` set plus
 
 ### Job view
 
-A viewer-safe `GET /files/{id}/enhancement-work` returns the file's
-enhancement jobs as stages derived from the job row (requested, queued,
-running, recorded / failed) plus what each unlocks and the fallback. Admin
-`/cluster/jobs` gains a `file_id` filter for the "Cluster jobs" link;
-Prioritize and Cancel reuse the admin job actions.
+View job opens `GET /enhancement-work/{job_id}`: one Dolby Vision title-scan
+or F+ refit job, for any viewer who can open its file, as stages derived from
+the job row (requested, queued, running, recorded / failed / cancelled) plus
+what it unlocks and the fallback. An admin also sees the owning node and last
+error, and Cancel uses the admin job route. The Picture row and the control
+status already carry the job id, so no file-scoped job listing is needed: the
+admin `file_id` filter first planned (T9) is dropped. Prioritize is not built
+— the job service has no priority-raise action — and stays a follow-up.
 
 ## Tasks
 
@@ -126,7 +129,7 @@ they integrate on `effort/enhancement-visibility` (AGENTS.md, Large efforts).
 | T6 | Android | `clients/android/…/ui/DetailScreen.kt`, `MediaFacts.kt`, player |
 | T7 | Apple (iOS, tvOS) | `clients/apple/Sources/DetailView.swift`, `TrackFacts.swift`, `PlayerView.swift` |
 | T8 | Linux player overlay chip | `clients/linux-player/` |
-| T9 | Admin jobs `file_id` filter | `http/background_jobs.rs`, `store/background_jobs.rs` `JobQuery` |
+| T9 | ~~Admin jobs `file_id` filter~~ — dropped; View job reads the job directly | — |
 
 ## Acceptance
 
