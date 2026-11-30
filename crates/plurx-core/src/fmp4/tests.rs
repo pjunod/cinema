@@ -3167,6 +3167,7 @@ fn captured_inputs_survive_a_round_trip_through_storage() {
         strip_dolby_vision: false,
         dvh1_parameter_sets: Vec::new(),
         dvh1_parameter_sets_malformed: false,
+        repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0c], vec![0x42, 0x01, 0x01]],
         hdr10_sei: vec![vec![0x4e, 0x01, 0x89]],
     };

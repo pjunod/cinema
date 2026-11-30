@@ -2986,6 +2986,50 @@ async fn the_server_answers_until_it_is_asked_to_stop_and_then_drains() {
     );
 }
 
+/// Starting the daemon does not measure library storage. The measurement
+/// reads media from every library root with no source lease; run at every
+/// start, it read a slow mount through the whole of a viewer's first segment
+/// on 2026-11-28. Only an admin's Measure now may run it.
+#[tokio::test]
+async fn starting_the_daemon_does_not_measure_library_storage() {
+    use plurx_core::domain::{LibraryKind, NewLibrary};
+
+    let tmp = crate::test_tempdir().expect("tempdir");
+    let state = booted_state(tmp.path());
+    let media = tmp.path().join("media");
+    std::fs::create_dir_all(&media).expect("media dir");
+    std::fs::write(media.join("title.mkv"), vec![0_u8; 1 << 20]).expect("media file");
+    state
+        .store
+        .create_library(&NewLibrary {
+            name: "Films".to_owned(),
+            kind: LibraryKind::Movies,
+            paths: vec![media.clone()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    state
+        .transcode
+        .initialize_rate_control()
+        .await
+        .expect("rate control");
+    let background_loops = BackgroundLoopGuard::new();
+    spawn_background_loops(&state, background_loops.token());
+
+    // The same root, measured here after the loops were spawned, completes:
+    // a measurement started with the loops has had as long and would have
+    // recorded its report by now.
+    let measured = crate::storeprobe::probe(vec![media], 0.0).await;
+    assert!(measured.ran, "the library's root can be measured");
+    tokio::task::yield_now().await;
+    let report = state.storage.read().await;
+    assert!(
+        !report.ran && report.mounts.is_empty() && report.measured_at.is_none(),
+        "nothing but an admin's request may measure library storage"
+    );
+}
+
 /// A served request carries its socket peer, because the network-priors
 /// handlers read one.
 ///

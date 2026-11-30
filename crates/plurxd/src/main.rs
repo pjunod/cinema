@@ -4103,13 +4103,10 @@ fn spawn_background_loops(
             .run(std::sync::Arc::new(state.cluster.jobs().clone())),
     );
 
-    // What the libraries' storage reads at. Deliberately after the listener
-    // would come up rather than inline with the encoder and tone-map probes:
-    // those measure local hardware in milliseconds, this one may be talking to
-    // a NAS that is asleep, on a link that is down, or behind a mount that
-    // will block for thirty seconds before admitting it. None of that should
-    // delay a server answering requests, and all of it is worth knowing.
-    tokio::spawn(crate::http::system::probe_storage(state.clone(), 0.0));
+    // Library storage is not measured at start. The measurement reads media
+    // from every root outside source arbitration, so a daemon that took it
+    // unasked competed with whatever a viewer started in the same seconds.
+    // An admin asks for it from System settings (`remeasure_storage`).
 
     // Scheduled jobs: library scans, metadata refreshes, probe retries, and
     // transcode-cache cleanup. Every interval defaults to off, so this loop

@@ -7928,9 +7928,9 @@ async fn run_live_session_inner(
                 // unchanged). Nothing was published from the first FFmpeg.
                 //
                 // The seat was reserved (above) before the pump goes. Aborting
-                // the pump drops this viewer's feed, the fan-out closes it at
-                // its next chunk, and a transport with no live consumer and no
-                // seat retires there and then. Reserved only after the reap, as
+                // the pump closes this viewer's feed. At the next chunk, a
+                // transport with no live consumer and no seat retires.
+                // Reserved only after the reap, as
                 // it once was, any reap slower than one tuner chunk — a loaded
                 // host — handed the restart a closed tuner connection.
                 pump.abort();
@@ -9266,7 +9266,7 @@ async fn pump_viewer_feed(
             let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok(()),
-                next = feed.rx.recv() => next,
+                next = feed.recv() => next,
             };
             // A closed feed is the transport's decision (an eviction, a fence,
             // its own end); the session's observer reads why.
@@ -9282,7 +9282,7 @@ async fn pump_viewer_feed(
                         .map_err(|error| LiveTvError::StreamFailed(format!("writing FFmpeg input: {error}")))?;
                 }
             }
-            feed.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            feed.written(bytes.len());
             // Counted after the write, so it means "reached the graph" rather
             // than "arrived in this process".
             delivered.fetch_add(len, Ordering::Release);

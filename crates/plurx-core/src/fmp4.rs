@@ -1704,6 +1704,10 @@ pub struct PromotionInputs {
     /// Malformed opening evidence must not become an absent later repetition.
     #[serde(default)]
     pub dvh1_parameter_sets_malformed: bool,
+    /// The exact opening init needed its stale Main 10 depth corrected.
+    /// Older observations and unrelated inits keep their established bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair_dvh1_depth: bool,
     /// Prefix-SEI NAL units carrying HDR10 static metadata.
     pub hdr10_sei: Vec<Vec<u8>>,
     /// The Dolby Vision configuration record to write into the served init.
@@ -1817,6 +1821,7 @@ impl PromotionInputs {
             strip_dolby_vision: false,
             dvh1_parameter_sets_malformed: dvh1_parameter_sets.is_err(),
             dvh1_parameter_sets: dvh1_parameter_sets.unwrap_or_default(),
+            repair_dvh1_depth: false,
             parameter_sets: hevc_parameter_set_nals(sample, video.nal_length_size)
                 .into_iter()
                 .filter(|nal| hevc_nal_type(nal).is_some_and(|kind| !configured.contains(&kind)))
@@ -1827,6 +1832,21 @@ impl PromotionInputs {
                 .map(<[u8]>::to_vec)
                 .collect(),
         }
+    }
+
+    /// Opt this observed copy contract into depth repair only when its
+    /// configured and opening parameter sets establish the actual change.
+    pub fn prove_dvh1_depth_repair(&mut self, init: &Init) -> Result<(), Fmp4Error> {
+        self.repair_dvh1_depth = false;
+        if self.dvh1_parameter_sets.is_empty() {
+            return Ok(());
+        }
+        let mut trial = init.clone();
+        collapse_equivalent_hevc_sample_entries(&mut trial)?;
+        let (_, depth_changed) =
+            dvh1::complete_with_depth(&mut trial, &self.dvh1_parameter_sets, true)?;
+        self.repair_dvh1_depth = depth_changed;
+        Ok(())
     }
 
     /// An absent later tuple is ordinary; a present conflicting tuple is not.
@@ -2536,7 +2556,8 @@ pub fn promote_from(init: &mut Init, inputs: &PromotionInputs) -> Result<bool, F
     // Before the first mutator: each one refuses an init with two
     // descriptions, and this removes the repeated one ffmpeg 8 writes.
     let collapsed = collapse_equivalent_hevc_sample_entries(init)? > 0;
-    let dvh1 = dvh1::complete(init, &inputs.dvh1_parameter_sets)?;
+    let (dvh1, _) =
+        dvh1::complete_with_depth(init, &inputs.dvh1_parameter_sets, inputs.repair_dvh1_depth)?;
     let hevc = promote_hevc_parameter_sets_from(init, &inputs.parameter_sets)?;
     // The removal goes FIRST, and the rewrite below goes last, for the same
     // reason pointing opposite ways: `promote_hdr10_static_metadata_from`

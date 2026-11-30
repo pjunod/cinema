@@ -352,11 +352,29 @@ pub(crate) enum SourceWorkerError {
     CopyOutputSkew,
     CopyHevcInspectionFailed,
     HevcConfigurationUnsupported,
+    /// The file's own container declaration is one the copy cannot carry,
+    /// named by the copy-head condition that found it
+    /// ([`crate::http::hls::CopyHeadRefusal::condition`]). A rescan reads the
+    /// same bytes, so this is never `RescanRequired`.
+    SourceDeclarationUnsupported(&'static str),
     Capacity,
     Conflict,
     Deadline,
     Unresolved,
     Unsupported,
+}
+
+impl From<&crate::http::hls::CopyHeadRefusal> for SourceWorkerError {
+    /// A refusal class is used only when it is true: `RescanRequired` only
+    /// for a fact the scan never recorded.
+    fn from(refusal: &crate::http::hls::CopyHeadRefusal) -> Self {
+        use crate::http::hls::CopyHeadRefusalClass as Class;
+        match refusal.class() {
+            Class::ScanFactMissing => Self::RescanRequired,
+            Class::SourceDeclaration => Self::SourceDeclarationUnsupported(refusal.condition()),
+            Class::Client => Self::Unsupported,
+        }
+    }
 }
 
 /// Whether a refusal to serve a live Source session can pass on its own.

@@ -6588,7 +6588,7 @@ async fn actual_source_unclocked_start() {
 #[test]
 fn every_typed_source_start_refusal_is_relayable() {
     use SourceStartFailure as F;
-    fn every() -> [F; 17] {
+    fn every() -> [F; 18] {
         // Compile-time completeness: adding a variant breaks this match.
         let _ = |failure: F| match failure {
             F::Unavailable
@@ -6602,6 +6602,7 @@ fn every_typed_source_start_refusal_is_relayable() {
             | F::CopyOutputSkew
             | F::CopyHevcInspectionFailed
             | F::HevcConfigurationUnsupported
+            | F::SourceDeclarationUnsupported(_)
             | F::Capacity
             | F::Conflict
             | F::Unresolved
@@ -6621,6 +6622,7 @@ fn every_typed_source_start_refusal_is_relayable() {
             F::CopyOutputSkew,
             F::CopyHevcInspectionFailed,
             F::HevcConfigurationUnsupported,
+            F::SourceDeclarationUnsupported("bit_depth"),
             F::Capacity,
             F::Conflict,
             F::Unresolved,
@@ -6644,6 +6646,27 @@ fn every_typed_source_start_refusal_is_relayable() {
         super::SOURCE_START_REFUSAL_CODES.iter().copied().collect();
     assert_eq!(answered, listed);
     assert_eq!(listed.len(), super::SOURCE_START_REFUSAL_CODES.len());
+}
+
+/// A declaration the copy cannot carry answers its own typed 422, never the
+/// 409 `source_rescan_required`, and the reply names the condition.
+#[test]
+fn a_source_declaration_refusal_answers_its_own_code_and_condition() {
+    let producer = crate::transcode::source_actor::SourceWorkerError::SourceDeclarationUnsupported(
+        "bit_depth",
+    );
+    let ApiError::Typed {
+        status,
+        code,
+        message,
+    } = SourceStartFailure::from(producer).response()
+    else {
+        panic!("a typed refusal");
+    };
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code, "source_declaration_unsupported");
+    assert!(message.contains("bit_depth"), "{message}");
+    assert!(super::SOURCE_START_REFUSAL_CODES.contains(&code));
 }
 
 #[test]
