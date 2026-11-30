@@ -373,6 +373,25 @@ impl AdaptiveSessionSettlementGuard {
     }
 }
 
+fn adaptive_publication_in_progress(session_id: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Uuid::parse_str(session_id).is_ok_and(|session_id| {
+            ADAPTIVE_SETTLEMENT_PROTECTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .flatten()
+                .any(|(id, _)| *id == session_id)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = session_id;
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl Drop for AdaptiveSessionSettlementGuard {
     fn drop(&mut self) {
@@ -6674,7 +6693,9 @@ async fn run_publication_reconciliation_phase<F, Fut>(
     stream::iter(candidates)
         .for_each_concurrent(LEASE_RENEWAL_FANOUT, |lease| {
             let incarnation_id = lease.incarnation_id.clone();
-            let operation = (tokio::time::Instant::now() < deadline).then(|| reconcile(lease));
+            let operation = (tokio::time::Instant::now() < deadline
+                && !adaptive_publication_in_progress(&lease.session_id))
+            .then(|| reconcile(lease));
             async move {
                 if let Some(operation) = operation {
                     if tokio::time::timeout_at(deadline, operation).await.is_err() {
@@ -6748,7 +6769,13 @@ async fn reconcile_owned_publication_fences(
                     return;
                 }
             };
-            if route.publication_ready_at_ms == 0 || tokio::time::Instant::now() >= deadline {
+            // Recheck after the Store read. Adopt acquires its protection
+            // before committing an active route and holds it through its own
+            // publication. This pass may have started before that commit.
+            if route.publication_ready_at_ms == 0
+                || tokio::time::Instant::now() >= deadline
+                || adaptive_publication_in_progress(&route.session_id)
+            {
                 return;
             }
             let now_ms = unix_ms();
