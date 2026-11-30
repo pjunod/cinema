@@ -148,7 +148,7 @@ pub(crate) fn served_init_contract_sha256(
         .map_err(|error| CopyNormalizationError::Init(error.to_string()))
 }
 
-fn normalize_init(
+pub(crate) fn normalize_init(
     init: &mut Init,
     promotion: &PromotionInputs,
 ) -> Result<(), CopyNormalizationError> {
