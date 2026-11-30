@@ -13,9 +13,12 @@ import sys
 import tarfile
 import tempfile
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
+
+
+ATTACHMENT_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -63,15 +66,46 @@ def companion_assets(records, origin):
     for asset in records:
         name = asset["name"]
         attachment = asset["uuid"]
-        if name in assets or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", attachment):
+        if name in assets or not re.fullmatch(ATTACHMENT_ID, attachment):
             raise ValueError("duplicate companion attachment or invalid attachment UUID")
-        # The release list yields a tag download URL, but Forgejo can return
-        # 404 on that route for an Actions token reading a private draft.
+        # The release API identifies the attachment without trusting its download URL.
         assets[name] = f"{origin}/attachments/{attachment}"
     return assets
 
 
-def download_companion(directory, staging_id, manifest_digest, origin, project, request):
+def oidc_attachment_reader(opener, origin):
+    audience = os.environ.get("CINEMA_RELEASE_ATTACHMENT_AUDIENCE", "")
+    if not re.fullmatch(r"u:[1-9][0-9]*:" + ATTACHMENT_ID, audience):
+        raise ValueError("Configure the Cinema release attachment integration audience")
+
+    server = urlsplit(origin)
+    endpoint = urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
+    token_path = re.escape(server.path) + r"/api/actions/_apis/pipelines/workflows/[1-9][0-9]*/idtoken"
+    query = parse_qsl(endpoint.query, keep_blank_values=True)
+    if ((endpoint.scheme, endpoint.netloc) != (server.scheme, server.netloc)
+            or not re.fullmatch(token_path, endpoint.path)
+            or endpoint.fragment or any(key == "audience" for key, _ in query)):
+        raise ValueError("Unexpected Forgejo Actions OIDC endpoint")
+
+    token_url = endpoint._replace(query=urlencode(query + [("audience", audience)])).geturl()
+    request_token = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+    with opener.open(Request(token_url, headers={"Authorization": f"Bearer {request_token}"}),
+                     timeout=30) as response:
+        credentials = json.load(response)
+    token = credentials.get("value") if isinstance(credentials, dict) else None
+    if not isinstance(token, str) or not re.fullmatch(r"[\w-]+(?:\.[\w-]+){2}", token, re.ASCII):
+        raise ValueError("Forgejo Actions did not issue a Cinema attachment credential")
+
+    def read_attachment(url):
+        attachment_id = url.removeprefix(f"{origin}/attachments/")
+        if not re.fullmatch(ATTACHMENT_ID, attachment_id):
+            raise ValueError("Cinema attachment URL escaped the protected byte route")
+        return opener.open(Request(url, headers={"Authorization": f"Bearer {token}"}), timeout=60)
+
+    return read_attachment
+
+
+def download_companion(directory, staging_id, manifest_digest, origin, project, request, read_attachment):
     if not re.fullmatch(r"[1-9][0-9]*", staging_id):
         raise ValueError("expected the numeric private staging release ID")
     if not re.fullmatch(r"[a-f0-9]{64}", manifest_digest):
@@ -90,7 +124,7 @@ def download_companion(directory, staging_id, manifest_digest, origin, project, 
     directory.parent.mkdir(parents=True, exist_ok=True)
     directory.mkdir()
     sums = directory / "SHA256SUMS"
-    with request(assets.pop(sums.name)) as response:
+    with read_attachment(assets.pop(sums.name)) as response:
         content = response.read(16_385)
     if len(content) > 16_384 or hashlib.sha256(content).hexdigest() != manifest_digest:
         raise ValueError("the staging checksums differ from the dispatched receipt")
@@ -118,7 +152,7 @@ def download_companion(directory, staging_id, manifest_digest, origin, project, 
         raise ValueError("incomplete companion release asset set")
     for name, checksum in files.items():
         path = directory / name
-        with request(assets[name]) as response, path.open("xb") as output:
+        with read_attachment(assets[name]) as response, path.open("xb") as output:
             shutil.copyfileobj(response, output)
         with path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != checksum:
@@ -206,14 +240,17 @@ def attach(directory, staging_id=None):
         return opener.open(Request(url, payload, headers, method=method), timeout=60)
 
     if staging_id is None:
+        read_attachment = request
         version, files, package = release_files(directory)
         label = f"Linux Player {version}"
         receipt = f"CI-verified Linux Player Debian release. Source commit `{revision}`."
     else:
         approval_path = Path(__file__).with_name("jellyfin-companion-release.json")
         approval = json.loads(approval_path.read_text())
+        read_attachment = oidc_attachment_reader(opener, origin)
         version, base, files = download_companion(
-            directory, staging_id, approval["manifest_sha256"], origin, project, request,
+            directory, staging_id, approval["manifest_sha256"], origin, project,
+            request, read_attachment,
         )
         validate_companion(directory, version, base, revision, approval)
         package = None
@@ -260,7 +297,7 @@ def attach(directory, staging_id=None):
     for name, path in files.items():
         data = path.read_bytes()
         if name in assets:
-            with request(assets[name]) as response:
+            with read_attachment(assets[name]) as response:
                 existing = response.read()
                 if package is not None and name.endswith(".buildinfo"):
                     # Build-Date is allowed to vary. Retain the original attestation.
@@ -282,7 +319,7 @@ def attach(directory, staging_id=None):
         if set(uploaded) != set(files):
             raise ValueError(f"{tag} has an incomplete or ambiguous attachment set")
         for name, path in files.items():
-            with path.open("rb") as local, request(uploaded[name]) as remote:
+            with path.open("rb") as local, read_attachment(uploaded[name]) as remote:
                 if hashlib.file_digest(local, "sha256").digest() != hashlib.file_digest(remote, "sha256").digest():
                     raise ValueError(f"{tag}/{name} failed release readback")
 
