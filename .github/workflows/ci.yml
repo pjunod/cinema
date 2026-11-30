@@ -1515,6 +1515,7 @@ jobs:
           command -v ffmpeg
           ffmpeg -version
       - name: Run real-daemon activation and activity contracts
+        shell: bash
         run: |
           set -euo pipefail
           # The real custody store needs a durable filesystem. The container's

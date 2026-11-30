@@ -3574,6 +3574,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--memory 20g --memory-swap 20g --cpus 4", options)
         self.assertIn("--cpuset-cpus 0-3 --pids-limit 4096", options)
         run = workflow_step_blocks(job)["Run real-daemon activation and activity contracts"]
+        self.assertEqual(workflow_step_scalar(run, "shell"), "bash")
         commands = workflow_step_literal(run, "run")
         self.assertIn('workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"', commands)
         self.assertIn('scratch="$(mktemp -d -- "$workspace/.plurx-cluster-daemon.XXXXXXXX")"', commands)
