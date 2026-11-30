@@ -21,8 +21,8 @@ use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
 pub(crate) enum RollingHdr10PlusState {
     /// Nothing carrying it has been published yet.
     Pending,
-    /// A published segment carries it, and so does every later fragment
-    /// written.
+    /// A published segment carries it, and every fragment written since;
+    /// a later stop moves it to `NotCarried`.
     Carrying,
     /// It was never carried, or stopped; the reason is logged.
     NotCarried(&'static str),
@@ -34,6 +34,51 @@ pub(crate) fn report() -> (
     tokio::sync::watch::Receiver<RollingHdr10PlusState>,
 ) {
     tokio::sync::watch::channel(RollingHdr10PlusState::Pending)
+}
+
+/// What each live rolling session's writer reports, for an idempotent
+/// re-create to repeat its current state, not the start's. An entry goes
+/// once its writer is gone.
+fn registry() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, (tokio::sync::watch::Receiver<RollingHdr10PlusState>, bool)>,
+> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                (tokio::sync::watch::Receiver<RollingHdr10PlusState>, bool),
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+/// Record a session's writer report; `generated` says the writer carries
+/// generated (rather than the title's own) HDR10+.
+pub(crate) fn register(
+    session_id: &str,
+    report: &tokio::sync::watch::Receiver<RollingHdr10PlusState>,
+    generated: bool,
+) {
+    let mut sessions = registry().lock().expect("rolling HDR10+ registry");
+    // A writer that has ended drops its sender: forget its session.
+    sessions.retain(|_, (report, _)| report.has_changed().is_ok());
+    sessions.insert(session_id.to_owned(), (report.clone(), generated));
+}
+
+/// Whether a live rolling session's stream carries HDR10+ now, and whether
+/// it is generated: `(carried, generated)`.
+pub(crate) fn current(session_id: &str) -> (bool, bool) {
+    let sessions = registry().lock().expect("rolling HDR10+ registry");
+    match sessions.get(session_id) {
+        Some((report, generated))
+            if report.has_changed().is_ok()
+                && *report.borrow() == RollingHdr10PlusState::Carrying =>
+        {
+            (true, *generated)
+        }
+        _ => (false, false),
+    }
 }
 
 /// Wait at most until `deadline` for the first fragment's outcome. Anything
@@ -289,6 +334,12 @@ pub(crate) fn rolling_carriage(
     })
 }
 
+/// The longest the first fragment waits for its source read: well inside
+/// the start's publication deadline.
+const FIRST_COVER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+/// The longest a later fragment waits: inside the encode's stall window.
+const LATER_COVER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Source seconds a carried writer reads at once.
 const CARRIED_SPAN_SECONDS: f64 = plurx_core::transcode::vod_hdr10plus::HDR10PLUS_SPAN_SECONDS;
 const CARRIED_LISTING_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -418,7 +469,17 @@ impl RollingCarriedHdr10Plus {
         let until = self
             .carriage
             .source_seconds(latest as f64 / timescale + 1.0);
-        self.cover(until).await?;
+        // The writer runs inside the copy reader, before the segmenter: a
+        // slow read must not hold the first segment past the start's deadline
+        // or stall the encode into a reopen, so it is given up instead.
+        let deadline = if self.clock.is_none() {
+            FIRST_COVER_DEADLINE
+        } else {
+            LATER_COVER_DEADLINE
+        };
+        tokio::time::timeout(deadline, self.cover(until))
+            .await
+            .map_err(|_| "hdr10plus_rolling_read_late")??;
         if self.clock.is_none() {
             let mut clock = plurx_core::transcode::rolling_hdr10plus::RollingReencodeClock::new(
                 video.timescale,

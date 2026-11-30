@@ -649,7 +649,14 @@ impl TranscodeManager {
             )
             .await
             {
-                Ok(generated) => generated,
+                // The scan must count the source stream's own ticks, or no pair
+                // could be timed: such a scan is never attached.
+                Ok((carrying, Some(generation)))
+                    if source_video_time_base(probe.as_deref()) == Some(generation.time_base) =>
+                {
+                    (carrying, Some(generation))
+                }
+                Ok(_) => (video.with_hdr10plus_generated(None), None),
                 Err(error) => {
                     tracing::warn!(target: "plurxd::hdr10plus", %error,
                         "reading the generated HDR10+ scan for a Source copy");
@@ -1079,9 +1086,12 @@ impl TranscodeManager {
                 })?;
             let split = actual.production.files.lock().await.seal_split();
             startup_stage = "growing.source_height";
+            // A recipe naming a scan writes it into every relayed pair (a
+            // pair that cannot be timed fails the copy), so it is carried.
+            let generated_hdr10plus = actual.recipe.video.hdr10plus_generated().is_some();
             let facts = StartInfo {
-                hdr10plus_carried: false,
-                hdr10plus_generated: false,
+                hdr10plus_carried: generated_hdr10plus,
+                hdr10plus_generated: generated_hdr10plus,
                 vod_copy_layout: None,
                 rolling_hls_layout: None,
                 processed_dv_profile: None,
@@ -1361,4 +1371,17 @@ mod activity_tests {
         assert!(!activity.expired_at(exchange + lease));
         assert!(activity.expired_at(again + lease));
     }
+}
+
+/// The first video stream's time base in a probe, as `(num, den)`.
+fn source_video_time_base(probe: Option<&str>) -> Option<(u32, u32)> {
+    let document: serde_json::Value = serde_json::from_str(probe?).ok()?;
+    let stream = crate::hdr10plus_generation::video_stream_index(probe?)?;
+    let (num, den) = document["streams"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["index"].as_u64() == Some(stream as u64))?["time_base"]
+        .as_str()?
+        .split_once('/')?;
+    Some((num.parse().ok()?, den.parse().ok()?))
 }

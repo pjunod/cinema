@@ -367,15 +367,40 @@ pub fn vod_hdr10plus_payload(
     let index = i64::try_from(film_ticks / u64::from(grid.denominator))
         .map_err(|_| "encoded frame index overflows".to_owned())?;
     let (num, den) = frames.time_base();
-    // trim keeps a picture when its time is at or after the start: the first
-    // whole tick at or after it.
-    let scaled = i128::from(first_film_ticks) * i128::from(den);
-    let divisor = i128::from(grid.numerator) * i128::from(num);
-    let first = i64::try_from((scaled + divisor - 1) / divisor)
-        .map_err(|_| "trim start overflows".to_owned())?;
+    if num == 0 || den == 0 || grid.numerator == 0 {
+        return Err("the HDR10+ source timeline has no time base".into());
+    }
+    let first = trim_start_ticks(first_film_ticks, grid.numerator, (num, den))
+        .ok_or_else(|| "trim start overflows".to_owned())?;
+    // A frame more than a second past the last picture the reads recorded is
+    // past what they covered (a container duration shorter than the stream,
+    // a truncated read): it gets no message rather than the last picture's.
+    let at =
+        i128::from(film_ticks) * i128::from(den) / (i128::from(grid.numerator) * i128::from(num));
+    let second = i128::from(den) / i128::from(num).max(1);
+    if frames
+        .last_pts()
+        .is_none_or(|last| at > i128::from(last) + second)
+    {
+        return Ok(None);
+    }
     Ok(frames
         .for_rate_grid(index, (grid.numerator, grid.denominator), first)
         .cloned())
+}
+
+/// The first source tick `trim=start=` keeps, as FFmpeg computes it: the
+/// start is printed to nine decimals (`vod.rs`), parsed to whole
+/// microseconds (truncating), and rescaled to the stream's time base to the
+/// nearest tick; a picture at or after that tick is kept.
+fn trim_start_ticks(film_ticks: u64, timescale: u32, time_base: (u32, u32)) -> Option<i64> {
+    let nanos = (i128::from(film_ticks) * 1_000_000_000 * 2 + i128::from(timescale))
+        / (2 * i128::from(timescale));
+    let micros = nanos / 1_000;
+    let (num, den) = (i128::from(time_base.0), i128::from(time_base.1));
+    let scaled = micros * den;
+    let divisor = 1_000_000 * num;
+    i64::try_from((2 * scaled + divisor) / (2 * divisor)).ok()
 }
 
 #[cfg(test)]

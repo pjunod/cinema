@@ -133,6 +133,16 @@ fn shots_follow_refresh_flags_pooled_to_a_minimum_length() {
         .collect();
     every[3] = None;
     assert_eq!(shot_starts(&every), [0, 40]);
+    // A flag on the first picture alone is not marking cuts either.
+    let only_first: Vec<_> = (0..120)
+        .map(|i| mark(1000 + (i / 30) as u16 * 100, i == 0))
+        .collect();
+    assert_eq!(shot_starts(&only_first), [0, 30, 60, 90]);
+    // No flags at all: Level 1 changes cut the shots.
+    let no_flags: Vec<_> = (0..90)
+        .map(|i| mark(if i < 45 { 700 } else { 900 }, false))
+        .collect();
+    assert_eq!(shot_starts(&no_flags), [0, 45]);
     // A short final shot joins the one before it; a lone shot stands.
     assert_eq!(shot_starts(&[mark(1, false); 10]), [0]);
     assert!(shot_starts(&[]).is_empty());

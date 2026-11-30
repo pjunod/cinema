@@ -579,6 +579,14 @@ struct GeneratedCopyRewrite {
 impl GeneratedCopyRewrite {
     fn apply(&self, fragment: &mut Fragment) -> Result<(), String> {
         let clock = self.clock;
+        // The scan's shots and the landing's clock must count the same ticks,
+        // or every shot lands on the wrong pictures.
+        if clock.source_time_base != self.generation.time_base {
+            return Err(format!(
+                "the generated HDR10+ scan is in {:?}, the copy's source clock in {:?}",
+                self.generation.time_base, clock.source_time_base
+            ));
+        }
         plurx_core::fmp4::write_st2094_40_fragment(fragment, &self.init, |time| {
             let pts = clock
                 .source_pts(time.presentation())

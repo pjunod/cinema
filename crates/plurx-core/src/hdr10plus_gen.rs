@@ -268,21 +268,23 @@ pub fn shot_starts(marks: &[Option<ShotMark>]) -> Vec<usize> {
     let flagged: Vec<usize> = (0..marks.len())
         .filter(|&i| i == 0 || refreshed(i))
         .collect();
-    let cuts = if median_run(&flagged, marks.len()) >= MIN_SHOT_PICTURES as f64 {
-        flagged
-    } else {
-        let mut cuts = vec![0];
-        let mut previous = marks[0].and_then(|mark| mark.level1);
-        for (index, mark) in marks.iter().enumerate().skip(1) {
-            if let Some(level1) = mark.and_then(|mark| mark.level1) {
-                if previous.is_some_and(|before| before != level1) {
-                    cuts.push(index);
-                }
-                previous = Some(level1);
+    let mut level1_cuts = vec![0];
+    let mut previous = marks[0].and_then(|mark| mark.level1);
+    for (index, mark) in marks.iter().enumerate().skip(1) {
+        if let Some(level1) = mark.and_then(|mark| mark.level1) {
+            if previous.is_some_and(|before| before != level1) {
+                level1_cuts.push(index);
             }
+            previous = Some(level1);
         }
-        cuts
-    };
+    }
+    // Flags mark the cuts unless they flag nearly every picture (too short
+    // to be shots) or too few: a stream that flags only its first picture,
+    // or no more than half the shots Level 1 changes at, is not marking cuts,
+    // and would make the whole title one static message.
+    let flags_cut = median_run(&flagged, marks.len()) >= MIN_SHOT_PICTURES as f64
+        && flagged.len() * 2 > level1_cuts.len();
+    let cuts = if flags_cut { flagged } else { level1_cuts };
     // Pool: a cut stands only when it leaves at least MIN_SHOT_PICTURES
     // behind it and before the next kept cut or the end.
     let mut pooled: Vec<usize> = Vec::with_capacity(cuts.len());
