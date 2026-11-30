@@ -1,0 +1,32 @@
+name: Linux Cinema Jellyfin APT release
+
+on:
+  workflow_dispatch:
+    inputs:
+      staging_id:
+        description: Private staging draft release ID
+        required: true
+        type: string
+
+concurrency:
+  group: linux-player-jellyfin-apt-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/main'
+    runs-on: [ci-nonvoter-heavy-amd64]
+    timeout-minutes: 15
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the native builds and attach the reviewed companion
+        run: |
+          set -eu
+          python3 clients/linux-player/packaging/attach-apt-release.py target/linux-cinema-jellyfin-release \
+            --staging-id "$STAGING_ID"
+        env:
+          RELEASE_TOKEN: ${{ github.token }}
+          STAGING_ID: ${{ inputs.staging_id }}
