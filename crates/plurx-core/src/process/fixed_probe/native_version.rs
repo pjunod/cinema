@@ -6,8 +6,8 @@ use super::{
     CapturedProbeOwner, DecodeFactError, ExecutableSnapshot, FixedProbeRootClosed,
     FixedProbeRootOutput, LinuxProbeReceiver, NativeFixedProbe, ProbeAdmittedCustody,
     ProbeEntryCutoff, ProbeExecutionSupervisor, ProbeExitAnchor, ProbeLaunchMode,
-    ProbeOriginalOwners, ProbeSessionClosed, ProbeSourceOffset, MAX_PROBE_STDERR_BYTES,
-    MAX_SOURCE_DOCUMENT_BYTES, MAX_VERSION_BYTES, NATIVE_VERSION_SUPERVISOR_STACK_BYTES,
+    ProbeOriginalOwners, ProbeProjection, ProbeSessionClosed, ProbeSourceOffset,
+    MAX_PROBE_STDERR_BYTES, MAX_VERSION_BYTES, NATIVE_VERSION_SUPERVISOR_STACK_BYTES,
 };
 use crate::adaptive_resources::runtime::finite_native::NativeFactoryRef;
 use crate::process::contained_launch::{
@@ -491,6 +491,7 @@ pub(super) async fn collect_document(
     probe: &super::DecodeProbeIdentity,
     source: &std::fs::File,
     source_offset: ProbeSourceOffset,
+    projection: ProbeProjection,
     work: crate::process::ChildWork,
     deadline: Instant,
     cancelled: Option<&tokio_util::sync::CancellationToken>,
@@ -515,8 +516,19 @@ pub(super) async fn collect_document(
     // The original async task still has the source's authorization and
     // pause scope. Prepare here, and hand the exact launch owners to the
     // already registered blocking operation.
-    let (prepared, supervisor) =
-        NativeFixedProbe::source_document(probe, source, probe_source_deadline(deadline), work)?;
+    let (prepared, supervisor) = NativeFixedProbe::source_projection(
+        probe,
+        source,
+        projection,
+        probe_source_deadline(deadline),
+        work,
+    )?;
+    let output_limit = projection.output_limit();
+    let stdout_projection = match projection {
+        ProbeProjection::SourceDocument => FixedProbeRootOutput::SourceDocument,
+        ProbeProjection::HevcConfiguration(_) => FixedProbeRootOutput::HevcConfiguration,
+        _ => return Err(DecodeFactError::CacheInvariant),
+    };
     let pending = tokio::task::spawn_blocking(move || {
         VersionOwners::enter_document(factory, limits, prepared, supervisor, &cutoff, deadline)
     });
@@ -549,7 +561,7 @@ pub(super) async fn collect_document(
     owners.stdout = Some(BoundProbePipe {
         reader: reader.ok_or(DecodeFactError::MissingPipe)?,
         bound_root_close_operation_id: close_operation_id,
-        output_limit: MAX_SOURCE_DOCUMENT_BYTES,
+        output_limit,
     });
     let stderr = owners
         .child
@@ -578,7 +590,7 @@ pub(super) async fn collect_document(
             _ = wait_for_cancellation(cancelled) => return Err(DecodeFactError::Cancelled),
             outcome = run_probe_process(pause.as_ref(), Some(group), remaining, async {
                 tokio::join!(
-                    read_bounded(&mut stdout.reader, MAX_SOURCE_DOCUMENT_BYTES),
+                    read_bounded(&mut stdout.reader, output_limit),
                     read_bounded(&mut stderr.reader, MAX_PROBE_STDERR_BYTES),
                     async {
                         anchor.wait_until_exit().await?;
@@ -673,7 +685,7 @@ pub(super) async fn collect_document(
     Ok((
         stdout,
         FixedProbeRootClosed {
-            stdout_projection: FixedProbeRootOutput::SourceDocument,
+            stdout_projection,
             identity,
             inherited_source: true,
             close_operation_id,

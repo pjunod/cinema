@@ -249,7 +249,7 @@ async fn adaptive_planning_retires_its_original_contained_probe_roots() {
     let full_charge = runtime.accounting().expect("original charge");
     assert_eq!(
         full_charge.used.processes,
-        5 + u64::from(limits.tasks() - 1) + u64::from(document_limits.tasks() - 1)
+        5 + u64::from(limits.tasks() - 1) + 2 * u64::from(document_limits.tasks() - 1)
     );
     assert_eq!(full_charge.unknown_peak_producers, 1);
     assert_eq!(
@@ -269,7 +269,7 @@ async fn adaptive_planning_retires_its_original_contained_probe_roots() {
     assert_eq!(
         child_count(),
         initial_children,
-        "both exact probe leaves removed before completion"
+        "all original probe leaves removed before completion"
     );
     owner
         .finish_native(deadline)

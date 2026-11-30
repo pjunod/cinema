@@ -1769,7 +1769,9 @@ impl FixedProbeRootClosed {
                         && domain.cgroup_namespace_inode != 0
                         && matches!(
                             self.stdout_projection,
-                            FixedProbeRootOutput::Version | FixedProbeRootOutput::SourceDocument
+                            FixedProbeRootOutput::Version
+                                | FixedProbeRootOutput::SourceDocument
+                                | FixedProbeRootOutput::HevcConfiguration
                         )
                 }
             }
@@ -1992,11 +1994,21 @@ impl AdmittedProbeImage {
             }
         };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if native_document_required
+        if (native_document_required
             != matches!(
                 document_root.session_closed,
                 ProbeSessionClosed::OriginalNativeLeafRemoved(_)
-            )
+            ))
+            || refinement
+                .as_ref()
+                .and_then(FixedProbeRefinementClosed::joined_root)
+                .is_some_and(|root| {
+                    native_document_required
+                        != matches!(
+                            root.session_closed,
+                            ProbeSessionClosed::OriginalNativeLeafRemoved(_)
+                        )
+                })
         {
             return Err(AdmittedProbeNativeFailure::with_custody(
                 DecodeFactError::CacheInvariant,
@@ -4706,16 +4718,39 @@ impl NativeFixedProbe {
         )
     }
 
+    #[cfg(test)]
     fn source_document(
         probe: &DecodeProbeIdentity,
         held_source: &std::fs::File,
         deadline: std::time::Instant,
         work: crate::process::ChildWork,
     ) -> Result<(Self, ProbeExecutionSupervisor), DecodeFactError> {
+        Self::source_projection(
+            probe,
+            held_source,
+            ProbeProjection::SourceDocument,
+            deadline,
+            work,
+        )
+    }
+
+    fn source_projection(
+        probe: &DecodeProbeIdentity,
+        held_source: &std::fs::File,
+        projection: ProbeProjection,
+        deadline: std::time::Instant,
+        work: crate::process::ChildWork,
+    ) -> Result<(Self, ProbeExecutionSupervisor), DecodeFactError> {
+        if !matches!(
+            projection,
+            ProbeProjection::SourceDocument | ProbeProjection::HevcConfiguration(_)
+        ) {
+            return Err(DecodeFactError::CacheInvariant);
+        }
         Self::prepare(
             &probe.executable_snapshot,
             &probe.executable,
-            Some(held_source),
+            Some((held_source, projection)),
             probe.launch_mode,
             deadline,
             work.class,
@@ -4725,7 +4760,7 @@ impl NativeFixedProbe {
     fn prepare(
         executable: &ExecutableSnapshot,
         arg0: &Path,
-        source: Option<&std::fs::File>,
+        source: Option<(&std::fs::File, ProbeProjection)>,
         launch_mode: ProbeLaunchMode,
         deadline: std::time::Instant,
         class: crate::process::ChildClass,
@@ -4745,7 +4780,7 @@ impl NativeFixedProbe {
             None
         };
         let mut mappings = vec![(executable.as_file().as_raw_fd(), HELD_PROBE_FD)];
-        let (args, stdio) = if let Some(source) = source {
+        let (args, stdio) = if let Some((source, projection)) = source {
             let observation = source_observation(source)?;
             if observation.executable {
                 return Err(DecodeFactError::SourceMetadata(
@@ -4753,7 +4788,7 @@ impl NativeFixedProbe {
                 ));
             }
             mappings.push((source.as_raw_fd(), 3));
-            let mut arguments = ProbeProjection::SourceDocument
+            let mut arguments = projection
                 .arguments()
                 .into_iter()
                 .map(OsString::from)
@@ -8127,7 +8162,13 @@ async fn collect_platform(
     if let Some((selected, limits)) = probe
         .admitted_custody
         .as_ref()
-        .filter(|_| projection == ProbeProjection::SourceDocument && admitted_original_collector)
+        .filter(|_| {
+            admitted_original_collector
+                && matches!(
+                    projection,
+                    ProbeProjection::SourceDocument | ProbeProjection::HevcConfiguration(_)
+                )
+        })
         .map(|custody| {
             custody
                 .lock()
@@ -8146,6 +8187,7 @@ async fn collect_platform(
             probe,
             &handle,
             source_offset,
+            projection,
             work,
             launch_deadline,
             cancelled,

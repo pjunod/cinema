@@ -354,10 +354,14 @@ fn prepare_with_refinement(
                     let (source_bytes, source_handles) =
                         crate::process::fixed_probe::document_containment_projection(document)
                             .ok_or_else(invalid)?;
+                    let source_roots = 1 + u64::from(arm_hevc_configuration);
                     (
-                        add([bytes, source_bytes])?,
-                        add([handles, source_handles])?,
-                        add([tasks, u64::from(document.tasks() - 1)])?,
+                        add([bytes, multiply(source_bytes, source_roots)?])?,
+                        add([handles, multiply(source_handles, source_roots)?])?,
+                        add([
+                            tasks,
+                            multiply(u64::from(document.tasks() - 1), source_roots)?,
+                        ])?,
                     )
                 } else {
                     (bytes, handles, tasks)
