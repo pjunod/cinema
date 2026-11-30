@@ -84,6 +84,9 @@ impl LevelsTask {
         let Ok(source) = open_source_playback_fence(&file, None).await else {
             return Ok(None);
         };
+        let Some(ffmpeg) = crate::ffmpeg::encoder_executable_path() else {
+            return Ok(None);
+        };
         let Some(job) = candidate(state, &file).await? else {
             return Ok(None);
         };
@@ -139,8 +142,11 @@ impl LevelsTask {
         let cancel = CancellationToken::new();
         let work = Box::pin(run(
             state.clone(),
-            file,
-            source,
+            LevelsRead {
+                file,
+                source,
+                ffmpeg,
+            },
             Arc::new(admission),
             cancel.clone(),
             job,
@@ -223,10 +229,15 @@ async fn candidate(
     }
 }
 
-async fn run(
-    state: AppState,
+struct LevelsRead {
     file: MediaFile,
     source: SourceFence,
+    ffmpeg: std::path::PathBuf,
+}
+
+async fn run(
+    state: AppState,
+    input: LevelsRead,
     admission: Arc<crate::transcode::FragmentAdmission>,
     shutdown: CancellationToken,
     job: BackgroundJob,
@@ -234,6 +245,7 @@ async fn run(
 ) -> bool {
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
+    let file = &input.file;
     let read = super::run_source_admitted_probe(
         &state.transcode,
         &admission,
@@ -242,12 +254,12 @@ async fn run(
         None,
         &fence,
         || async {
-            crate::fragment_index_cluster::inspect_source(&file)
+            crate::fragment_index_cluster::inspect_source(file)
                 .await
                 .as_deref()
-                == Ok(source.object_version())
+                == Ok(input.source.object_version())
         },
-        read_levels(&state, &file, &source, fence.source_budget()),
+        read_levels(&state, &input, fence.source_budget()),
     )
     .await;
     let now = super::now_ms();
@@ -308,12 +320,16 @@ async fn run(
 #[cfg(unix)]
 async fn read_levels(
     state: &AppState,
-    file: &MediaFile,
-    source: &SourceFence,
+    input: &LevelsRead,
     budget: Arc<crate::background_jobs::SourceReadBudget>,
 ) -> Result<DvLevelsRecord, TitleScanError> {
     use crate::producer_spawn::{ChildStdio, ChildStdios, Descriptors};
 
+    let LevelsRead {
+        file,
+        source,
+        ffmpeg,
+    } = input;
     let document = state
         .store
         .get_file_probe_json(file.id)
@@ -326,7 +342,7 @@ async fn read_levels(
     let (reader, writer) =
         std::io::pipe().map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
     let writer: std::fs::File = std::os::fd::OwnedFd::from(writer).into();
-    let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
+    let mut command = tokio::process::Command::new(ffmpeg);
     let manifest = Descriptors::from_files(None, None, None, false)
         .prepare(
             &mut command,
@@ -460,8 +476,7 @@ fn verdict(
 #[cfg(not(unix))]
 async fn read_levels(
     _: &AppState,
-    _: &MediaFile,
-    _: &SourceFence,
+    _: &LevelsRead,
     _: Arc<crate::background_jobs::SourceReadBudget>,
 ) -> Result<DvLevelsRecord, TitleScanError> {
     Err(TitleScanError::SourceInterrupted(
@@ -609,6 +624,17 @@ mod tests {
             .expect("restore local source");
         after = 0;
 
+        if std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            assert!(LevelsTask::start(&state, &mut after, &boot)
+                .await
+                .expect("unavailable encoder")
+                .is_none());
+            return;
+        }
         let task = LevelsTask::start(&state, &mut after, &boot)
             .await
             .expect("start")
@@ -631,21 +657,15 @@ mod tests {
                 && held.active_occupancy
                 && held.priority == "maintenance"));
         assert!(task.work.await, "the lane's work settles");
-        if std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
-            .arg("-version")
-            .output()
-            .is_ok()
-        {
-            let document = store
-                .get_file_probe_json(after)
-                .await
-                .expect("stored document")
-                .expect("document");
-            assert!(
-                matches!(DvLevelsRecord::from_probe_json(&document),Some(DvLevelsRecord::Recorded{rpus,..}) if rpus>0),
-                "real budgeted stream produced its RPU record"
-            );
-        }
+        let document = store
+            .get_file_probe_json(after)
+            .await
+            .expect("stored document")
+            .expect("document");
+        assert!(
+            matches!(DvLevelsRecord::from_probe_json(&document),Some(DvLevelsRecord::Recorded{rpus,..}) if rpus>0),
+            "real budgeted stream produced its RPU record"
+        );
 
         assert_eq!(state.transcode.test_software_threads_in_use(), 0);
         assert!(
