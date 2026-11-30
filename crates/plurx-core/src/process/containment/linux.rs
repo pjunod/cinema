@@ -318,6 +318,8 @@ impl NativeDomainRoot {
             + MOUNTINFO_READ_LIMIT
             + 1
             + PROCS_READ_LIMIT
+            + 1
+            + CONTROL_READ_LIMIT
             + 1;
         (requested, 3 + 2 + 1, MAX_NATIVE_DOMAINS as u16)
     }
@@ -356,8 +358,13 @@ impl NativeDomainRoot {
         explicit_root: &Path,
         expected_identity: NativeDomainIdentity,
         expected_limits: NativeDomainLimits,
+        require_clean_parent: bool,
     ) -> io::Result<Self> {
-        Self::open_inner(explicit_root, Some((expected_identity, expected_limits)))
+        let root = Self::open_inner(explicit_root, Some((expected_identity, expected_limits)))?;
+        if require_clean_parent {
+            require_clean_finite_parent(&root.root.directory)?;
+        }
+        Ok(root)
     }
 
     fn open_inner(
@@ -403,11 +410,10 @@ impl NativeDomainRoot {
     /// Revalidate the existing delegated ceiling on the original held
     /// directory. A changed/unlimited value never permits an unrestricted
     /// replacement after native selection.
-    pub(crate) fn verify_finite_limits(
-        &self,
-        original_path: &Path,
-        expected: NativeDomainLimits,
-    ) -> io::Result<()> {
+    pub(crate) fn verify_finite_limits(&self, original_path: &Path) -> io::Result<()> {
+        let expected = self
+            .parent_limits
+            .ok_or_else(|| refuse("no original delegated native limits"))?;
         self.verify()?;
         // The full startup path must still name the pinned object before it
         // can identify the ancestor of this specific destination.
@@ -422,6 +428,17 @@ impl NativeDomainRoot {
         validate_finite_delegation(original_path, &self.root.directory)?;
         if read_finite_limits(&self.root.directory)? != expected {
             return Err(refuse("original delegated native limits changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_finite_leaf_limits(
+        parent: NativeDomainLimits,
+        leaf: NativeDomainLimits,
+    ) -> io::Result<()> {
+        require_exact_memory_pages(leaf.memory_bytes())?;
+        if leaf.memory_bytes() > parent.memory_bytes() || leaf.tasks() > parent.tasks() {
+            return Err(refuse("native leaf limits exceed the delegated parent"));
         }
         Ok(())
     }
@@ -444,12 +461,7 @@ impl NativeDomainRoot {
                 return Err(refuse("original delegated native limits changed").into());
             }
         }
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_size <= 0 || !limits.memory_bytes().is_multiple_of(page_size as u64) {
-            return Err(
-                refuse("native memory limit must be an exact positive page multiple").into(),
-            );
-        }
+        require_exact_memory_pages(limits.memory_bytes())?;
         let name =
             CString::new(format!("plurx-{}", uuid::Uuid::new_v4())).expect("UUID has no NUL");
         // Reserve all duplications before creating a kernel object.
@@ -583,6 +595,41 @@ fn validate_finite_delegation(path: &Path, directory: &File) -> io::Result<()> {
     validate_namespace_hierarchy(path, directory, true)
 }
 
+fn require_clean_finite_parent(directory: &File) -> io::Result<()> {
+    let read = |name| {
+        read_original(
+            control(directory, name, libc::O_RDONLY)?,
+            CONTROL_READ_LIMIT,
+        )
+    };
+    let events = read(c"cgroup.events")?;
+    if populated(&events)? {
+        return Err(refuse("delegated native parent is already populated"));
+    }
+    drop(events);
+    let census = read(c"cgroup.stat")?;
+    if event_counter(&census, "nr_descendants")? != 0
+        || event_counter(&census, "nr_dying_descendants")? != 0
+    {
+        return Err(refuse("delegated native parent has prior descendants"));
+    }
+    drop(census);
+    if scalar(&read(c"memory.current")?)? != 0 {
+        return Err(refuse("delegated native parent has prior memory charges"));
+    }
+    Ok(())
+}
+
+fn require_exact_memory_pages(memory: u64) -> io::Result<()> {
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 || !memory.is_multiple_of(page_size as u64) {
+        return Err(refuse(
+            "native memory limit must be an exact positive page multiple",
+        ));
+    }
+    Ok(())
+}
+
 fn read_finite_limits(directory: &File) -> io::Result<NativeDomainLimits> {
     let read_limit = |name| -> io::Result<u64> {
         let file = control(directory, name, libc::O_RDONLY)?;
@@ -593,12 +640,7 @@ fn read_finite_limits(directory: &File) -> io::Result<NativeDomainLimits> {
     let memory = read_limit(c"memory.max")?;
     let tasks = u32::try_from(read_limit(c"pids.max")?)
         .map_err(|_| refuse("native delegated task limit exceeds the supported range"))?;
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page_size <= 0 || !memory.is_multiple_of(page_size as u64) {
-        return Err(refuse(
-            "native memory limit must be an exact positive page multiple",
-        ));
-    }
+    require_exact_memory_pages(memory)?;
     NativeDomainLimits::new(memory, tasks)
 }
 
@@ -1913,6 +1955,27 @@ mod tests {
         .unwrap();
         drop(retry);
         assert!(factory_slots().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn explicit_leaf_ceiling_fits_both_parent_dimensions_exactly() {
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        assert!(page > 1);
+        let limits = |bytes, pids| NativeDomainLimits::new(bytes, pids).unwrap();
+        let parent = limits(4 * page, 16);
+        for (leaf, allowed) in [
+            (limits(2 * page, 8), true),
+            (parent, true),
+            (limits(4 * page + 1, 8), false),
+            (limits(5 * page, 8), false),
+            (limits(2 * page, 17), false),
+            (limits(page + 1, 8), false),
+        ] {
+            assert_eq!(
+                NativeDomainRoot::verify_finite_leaf_limits(parent, leaf).is_ok(),
+                allowed
+            );
+        }
     }
 
     #[test]

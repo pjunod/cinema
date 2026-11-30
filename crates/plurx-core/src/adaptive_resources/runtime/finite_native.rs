@@ -28,8 +28,9 @@ impl NativeFactoryPayload {
         path: &std::path::Path,
         identity: NativeDomainIdentity,
         limits: NativeDomainLimits,
+        require_clean_parent: bool,
     ) -> Self {
-        let root = NativeDomainRoot::open_finite(path, identity, limits);
+        let root = NativeDomainRoot::open_finite(path, identity, limits, require_clean_parent);
         let reaper_ready =
             root.is_ok() && crate::process::contained_launch::prepare_reaper().is_ok();
         Self {
@@ -54,8 +55,8 @@ impl NativeFactoryRef {
         }
         Ok(root)
     }
-    pub(crate) fn verify_finite_limits(&self, expected: NativeDomainLimits) -> std::io::Result<()> {
-        self.root()?.verify_finite_limits(&self.0.path, expected)
+    pub(crate) fn verify_finite_limits(&self) -> std::io::Result<()> {
+        self.root()?.verify_finite_limits(&self.0.path)
     }
 }
 
@@ -89,6 +90,13 @@ pub(super) struct FiniteNativeRoot {
     path: PathBuf,
     identity: NativeDomainIdentity,
     limits: NativeDomainLimits,
+    leaf_limits: Option<NativeDomainLimits>,
+}
+
+impl FiniteNativeRoot {
+    fn producer_limits(&self) -> NativeDomainLimits {
+        self.leaf_limits.unwrap_or(self.limits)
+    }
 }
 
 /// Opaque immutable request selection. Original runtime and captured package
@@ -104,7 +112,11 @@ pub struct FiniteNativePlan {
 impl NodeResourceRuntime {
     /// Immutable startup discovery only: no factory, domain, reservation or
     /// reaper is created. An override names an existing delegated OS location.
-    pub fn configure_finite_native_root(&mut self, override_path: Option<PathBuf>) {
+    pub fn configure_finite_native_root(
+        &mut self,
+        override_path: Option<PathBuf>,
+        leaf_limits: Option<NativeDomainLimits>,
+    ) -> std::io::Result<()> {
         use std::io::Read;
         fn bounded_text(path: &std::path::Path) -> Option<String> {
             let file = std::fs::File::open(path).ok()?;
@@ -114,6 +126,12 @@ impl NodeResourceRuntime {
                 return None;
             }
             String::from_utf8(bytes).ok()
+        }
+        self.native_root = None;
+        if leaf_limits.is_some() && override_path.is_none() {
+            return Err(std::io::Error::other(
+                "native leaf limits require an explicit delegated parent",
+            ));
         }
         let candidate = override_path.or_else(|| {
             let membership = bounded_text(std::path::Path::new("/proc/thread-self/cgroup"))?;
@@ -125,17 +143,27 @@ impl NodeResourceRuntime {
             }
             Some(PathBuf::from("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
         });
-        self.native_root = candidate.and_then(|path| {
-            if !crate::process::contained_launch::finite_native_startup_available() {
-                return None;
-            }
-            let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path).ok()?;
-            Some(FiniteNativeRoot {
-                path,
-                identity,
-                limits,
-            })
-        });
+        let inspected = candidate
+            .filter(|_| crate::process::contained_launch::finite_native_startup_available())
+            .ok_or_else(|| std::io::Error::other("native Linux delegation unavailable"))
+            .and_then(|path| {
+                let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path)?;
+                if let Some(leaf) = leaf_limits {
+                    NativeDomainRoot::verify_finite_leaf_limits(limits, leaf)?;
+                }
+                Ok(FiniteNativeRoot {
+                    path,
+                    identity,
+                    limits,
+                    leaf_limits,
+                })
+            });
+        match inspected {
+            Ok(root) => self.native_root = Some(root),
+            Err(error) if leaf_limits.is_some() => return Err(error),
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     /// Pure structural projection from immutable startup metadata and the
@@ -144,7 +172,7 @@ impl NodeResourceRuntime {
         &self,
         command: &finite_vod::SoftwareAvcCommand,
     ) -> Option<FiniteNativePlan> {
-        let limits = self.native_root.as_ref()?.limits;
+        let limits = self.native_root.as_ref()?.producer_limits();
         Some(FiniteNativePlan {
             ledger: self.ledger.id,
             snapshot: command.engine_snapshot(),
@@ -197,17 +225,18 @@ impl NodeResourceRuntime {
             lease,
             original: None,
         });
-        owner.original =
-            match owner
-                .lease
-                .activate_native_factory(&root.path, root.identity, root.limits)
-            {
-                Ok(original) => Some(NativeFactoryRef(original)),
-                Err(error) => {
-                    owner.lease.mark_native_factory_unknown();
-                    return Err(error);
-                }
-            };
+        owner.original = match owner.lease.activate_native_factory(
+            &root.path,
+            root.identity,
+            root.limits,
+            root.leaf_limits.is_some(),
+        ) {
+            Ok(original) => Some(NativeFactoryRef(original)),
+            Err(error) => {
+                owner.lease.mark_native_factory_unknown();
+                return Err(error);
+            }
+        };
         let original = owner
             .original
             .as_ref()
@@ -246,8 +275,7 @@ impl NodeResourceRuntime {
 
 impl FiniteNativePlan {
     /// Extra handles over the trusted three-pipe root and requested bytes
-    /// including the original kernel memory ceiling. The producer claim still
-    /// retains its unknown peak.
+    /// including the original kernel leaf memory ceiling.
     pub fn requested_resources(&self) -> Option<(u64, u64)> {
         Some((
             self.allowance.handles.checked_sub(3)?,
@@ -268,6 +296,6 @@ impl FiniteNativePlan {
             && runtime
                 .native_root
                 .as_ref()
-                .is_some_and(|root| root.limits == self.limits)
+                .is_some_and(|root| root.producer_limits() == self.limits)
     }
 }

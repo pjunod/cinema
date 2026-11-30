@@ -191,31 +191,46 @@ impl Viewer<'_> {
     }
 
     async fn play(&self, started: &Value) {
+        self.play_segment(started, 0).await;
+    }
+
+    async fn play_segment(&self, started: &Value, index: usize) -> reqwest::Url {
         let playlist = started["playlist_url"].as_str().expect("playlist URL");
         let root = reqwest::Url::parse(self.base).expect("local daemon URL");
         let playlist = root.join(playlist).expect("resolve playlist URL");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let segment = loop {
+            let response = self
+                .client
+                .get(playlist.clone())
+                .bearer_auth(self.token)
+                .send()
+                .await
+                .expect("fetch the public playlist")
+                .error_for_status()
+                .expect("the playlist was published");
+            let text = response.text().await.expect("playlist body");
+            assert!(
+                text.starts_with("#EXTM3U"),
+                "expected a media playlist: {text}"
+            );
+            if let Some(segment) = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .nth(index)
+            {
+                break playlist.join(segment).expect("segment URL");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "segment {index} was not published"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         let response = self
             .client
-            .get(playlist.clone())
-            .bearer_auth(self.token)
-            .send()
-            .await
-            .expect("fetch the public playlist")
-            .error_for_status()
-            .expect("the playlist was published");
-        let text = response.text().await.expect("playlist body");
-        assert!(
-            text.starts_with("#EXTM3U"),
-            "expected a media playlist: {text}"
-        );
-        let segment = text
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with('#'))
-            .expect("at least one published segment");
-        let response = self
-            .client
-            .get(playlist.join(segment).expect("segment URL"))
+            .get(segment.clone())
             .bearer_auth(self.token)
             .send()
             .await
@@ -233,6 +248,7 @@ impl Viewer<'_> {
             "the listed segment must be media"
         );
         assert!(!response.bytes().await.expect("segment body").is_empty());
+        segment
     }
 
     async fn settings(&self, desired: Value) {
@@ -483,6 +499,7 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
             &mut node,
             (file_id, incumbent_file),
             &delegated,
+            &renditions,
             &ordinary,
         )
         .await;
@@ -563,13 +580,14 @@ async fn trial_beside_incumbent(
     node: &mut Daemon,
     (file_id, incumbent_file): (i64, i64),
     delegated: &Path,
+    renditions: &Path,
     ordinary: &Value,
 ) {
     let incumbent = viewer
         .start(incumbent_file, "playing-incumbent", node)
         .await;
     viewer.verified_progress(&incumbent, node).await;
-    viewer.play(&incumbent).await;
+    let first = viewer.play_segment(&incumbent, 0).await;
     let incumbent_leaf = native_leaves(delegated)
         .find(|leaf| populated(leaf))
         .expect("the incumbent runs in its own original native leaf");
@@ -581,7 +599,33 @@ async fn trial_beside_incumbent(
 
     // The incumbent is not stopped. The qualified recipe's second Create
     // must admit its trial beside it, not wait for or replace it.
-    let trial = viewer.start(file_id, "trial-beside-incumbent", node).await;
+    let (trial, (trial_leaf, during)) = tokio::join!(
+        viewer.start(file_id, "trial-beside-incumbent", node),
+        async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(leaf) =
+                    native_leaves(delegated).find(|leaf| leaf != &incumbent_leaf && populated(leaf))
+                {
+                    assert!(
+                        populated(&incumbent_leaf),
+                        "both original producers must be live"
+                    );
+                    break (leaf, viewer.play_segment(&incumbent, 1).await);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the trial never populated a separate leaf beside the incumbent\n{}",
+                    node.diagnostics()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    );
+    assert!(
+        first != during,
+        "the incumbent must advance during trial Create"
+    );
     assert_ne!(trial["session_id"], ordinary["session_id"]);
     assert_ne!(trial["session_id"], incumbent["session_id"]);
     let diagnostics = node.diagnostics();
@@ -598,17 +642,41 @@ async fn trial_beside_incumbent(
         populated(&incumbent_leaf),
         "the incumbent producer must still be running beside the trial\n{diagnostics}"
     );
+    assert!(
+        populated(&trial_leaf),
+        "the verified trial must retain its original leaf"
+    );
+    if let Ok(limits) = std::env::var("PLURX_NATIVE_CGROUP_LEAF_LIMITS") {
+        let (memory, tasks) = limits
+            .split_once(',')
+            .expect("configured native leaf limits");
+        for leaf in [&incumbent_leaf, &trial_leaf] {
+            for (control, expected) in [("memory.max", memory), ("pids.max", tasks)] {
+                let actual = std::fs::read_to_string(leaf.join(control))
+                    .expect("read original kernel ceiling");
+                assert_eq!(actual.trim(), expected, "original leaf {control}");
+            }
+        }
+    }
     viewer.play(&trial).await;
     // Both viewers are still served after adoption.
-    viewer.play(&incumbent).await;
+    let after = viewer.play_segment(&incumbent, 2).await;
+    assert!(
+        during != after,
+        "the incumbent must keep advancing after adoption"
+    );
     viewer.stop(&trial, node).await;
     viewer.stop(&incumbent, node).await;
     let deadline = Instant::now() + Duration::from_secs(15);
-    while native_leaf_count(delegated) != 0 {
+    while native_leaf_count(delegated) != 0
+        || std::fs::read_dir(renditions)
+            .expect("read the isolated rendition root")
+            .any(|entry| entry.expect("rendition entry").path().is_dir())
+    {
         node.assert_running("waiting for both original native closes");
         assert!(
             Instant::now() < deadline,
-            "original trial or incumbent close remains unverified at {delegated:?}\n{}",
+            "original trial or incumbent cleanup remains unverified at {delegated:?} or {renditions:?}\n{}",
             node.diagnostics()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;

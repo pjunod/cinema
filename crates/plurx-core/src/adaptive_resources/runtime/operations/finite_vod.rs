@@ -452,10 +452,9 @@ impl NodeResourceRuntime {
         self.eligible(&bundle)?;
         let role = bundle.roles.first_mut().ok_or(OperationError::State)?;
         let finite = role.finite_vod.as_mut().ok_or(OperationError::State)?;
-        let plan = finite.native_plan.as_ref().ok_or(OperationError::State)?;
         let continuous = role.continuous_entry_deadline.as_ref();
         let original = self.prepare_native_factory(deadline, continuous).await?;
-        original.verify_finite_limits(plan.limits)?;
+        original.verify_finite_limits()?;
         finite.native_factory = Some(original);
         Ok(())
     }
