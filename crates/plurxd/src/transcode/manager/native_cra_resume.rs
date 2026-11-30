@@ -9,13 +9,12 @@ use plurx_core::segplan::packet_clock::PictureClockParser;
 use plurx_core::store::background_jobs_resources::ForegroundSourcePolicy;
 use plurx_core::transcode::{dv_processing::DvSourceOrigin, VodFrameGrid, COPY_SEGMENT_MAX_BYTES};
 use sha2::{Digest, Sha256};
-use tokio::{io::AsyncReadExt, process::Command, time::Instant};
+use tokio::{io::AsyncReadExt, process::Command, sync::OwnedSemaphorePermit, time::Instant};
 
 use super::{source_preparation, TranscodeManager};
 use crate::copyseg::NativeCraResume;
 use crate::fragment_index_cluster::{open_source_playback_fence_with_queue_deadline, SourceFence};
 use crate::producer_spawn::{ChildStdios, Descriptors};
-use crate::source_custody::SourceRequest;
 use crate::source_input::SourceInput;
 
 // The witness must include a naturally closed first GOP. Stop both FFmpeg
@@ -42,9 +41,11 @@ impl TranscodeManager {
         deadline: Instant,
     ) -> Result<NativeCraResume, String> {
         let args = preflight_args(args)?;
-        let permit = Arc::clone(&PREVIEW_SLOTS)
-            .try_acquire_owned()
-            .map_err(|_| "native CRA Resume preview slots are busy")?;
+        let permit = Arc::new(
+            Arc::clone(&PREVIEW_SLOTS)
+                .try_acquire_owned()
+                .map_err(|_| "native CRA Resume preview slots are busy")?,
+        );
         let source = open_source_playback_fence_with_queue_deadline(file, None, Some(deadline))
             .await
             .map_err(String::from)?;
@@ -63,17 +64,16 @@ impl TranscodeManager {
             )
             .ok_or("native CRA Resume has no foreground source owner")?;
         let held = SourceFence::clone_held(&source.handle, &version)?;
-        let input = open_probe_input(request, held, deadline).await?;
+        let input = wait_for_preview_registration(deadline, Arc::clone(&permit), async move {
+            SourceInput::open_foreground_held(request, held, "native-cra-resume").await
+        })
+        .await?;
         let path = file.path.clone();
         let keeper = bounded::original_keeper();
         let preview = async move {
-            let _permit = permit;
-            let captured = capture_opening(&input, &path, &args, deadline).await;
-            let source_read_failed = input.source_read_failed();
-            input
-                .close_and_wait()
-                .await
-                .map_err(|error| error.to_string())?;
+            let captured = capture_opening(input.source(), &path, &args, deadline).await;
+            let source_read_failed = input.source().source_read_failed();
+            input.close().await.map_err(|error| error.to_string())?;
             if source_read_failed {
                 return Err("native CRA Resume could not read the held source".into());
             }
@@ -184,22 +184,56 @@ impl TranscodeManager {
     }
 }
 
-async fn open_probe_input(
-    request: SourceRequest,
-    source: SourceFence,
+struct PreviewInput {
+    source: Option<SourceInput>,
+    permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl PreviewInput {
+    fn source(&self) -> &SourceInput {
+        self.source.as_ref().expect("preview source is open")
+    }
+
+    async fn close(mut self) -> std::io::Result<()> {
+        self.source
+            .take()
+            .expect("preview source is open")
+            .close_and_wait()
+            .await
+    }
+}
+
+impl Drop for PreviewInput {
+    fn drop(&mut self) {
+        if let (Some(source), Ok(runtime)) =
+            (self.source.take(), tokio::runtime::Handle::try_current())
+        {
+            let permit = Arc::clone(&self.permit);
+            runtime.spawn(async move {
+                let _permit = permit;
+                if let Err(error) = source.close_and_wait().await {
+                    tracing::warn!(%error, "timed-out native CRA Resume input is still settling");
+                }
+            });
+        }
+    }
+}
+
+async fn wait_for_preview_registration(
     deadline: Instant,
-) -> Result<SourceInput, String> {
+    permit: Arc<OwnedSemaphorePermit>,
+    open_source: impl std::future::Future<Output = Result<SourceInput, String>> + Send + 'static,
+) -> Result<PreviewInput, String> {
     let (opened, result) = tokio::sync::oneshot::channel();
     // The registration can commit after a lost store reply. Keep its owner
     // through completion even if the viewer's advisory budget expires.
     // No FFmpeg child can enter this broker until the caller receives it.
     tokio::spawn(async move {
-        let input = SourceInput::open_foreground_held(request, source, "native-cra-resume").await;
-        if let Err(Ok(input)) = opened.send(input) {
-            if let Err(error) = input.close_and_wait().await {
-                tracing::warn!(%error, "timed-out native CRA Resume input is still settling");
-            }
-        }
+        let input = open_source.await.map(|source| PreviewInput {
+            source: Some(source),
+            permit,
+        });
+        let _ = opened.send(input);
     });
     tokio::time::timeout_at(deadline, result)
         .await
@@ -380,8 +414,8 @@ fn verify_audio_anchor(
     let (origin_num, origin_den) = origin.exact();
     // Matroska reports a whole demux tick; AAC adds at most one integral
     // output sample tick when that origin is rescaled to its clock.
-    let denominator = i128::from(source_tick.1);
-    let tolerance_us = (i128::from(source_tick.0) * 1_000_000 + denominator - 1) / denominator + 21;
+    let source_tick_us = (u64::from(source_tick.0) * 1_000_000).div_ceil(u64::from(source_tick.1));
+    let tolerance_us = i128::from(source_tick_us) + 21;
     let scale = i128::from(AAC_RATE) * i128::from(origin_den);
     let target = i128::from(requested_us) * scale
         + i128::from(origin_num) * i128::from(AAC_RATE) * 1_000_000;
@@ -447,6 +481,43 @@ fn audio_input_covering(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn timed_out_preview_registrations_keep_their_slots_until_they_settle() {
+        use std::time::Duration;
+
+        let slots = Arc::new(tokio::sync::Semaphore::new(2));
+        let first = Arc::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+        let second = Arc::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+        let pending = |permit| {
+            let (complete, blocked) = tokio::sync::oneshot::channel::<()>();
+            let future = wait_for_preview_registration(
+                Instant::now() + Duration::from_millis(10),
+                permit,
+                async move {
+                    let _ = blocked.await;
+                    Err("the simulated source registration settled".into())
+                },
+            );
+            (complete, future)
+        };
+        let (first_done, first_wait) = pending(first);
+        let (second_done, second_wait) = pending(second);
+        let (first_result, second_result) = tokio::join!(first_wait, second_wait);
+        for result in [first_result, second_result] {
+            assert_eq!(
+                result.err().as_deref(),
+                Some("native CRA Resume source registration deadline elapsed")
+            );
+        }
+        assert!(Arc::clone(&slots).try_acquire_owned().is_err());
+        let _ = first_done.send(());
+        let _ = second_done.send(());
+        let _reusable = tokio::time::timeout(Duration::from_secs(1), slots.acquire_many_owned(2))
+            .await
+            .expect("both registrations release their slots")
+            .unwrap();
+    }
 
     #[test]
     fn selected_aac_witness_covers_resume_with_no_input_clock_gap() {

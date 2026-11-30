@@ -286,6 +286,13 @@ fn observe_copy_picture_clock_with_opening(
     })
 }
 
+fn public_copy_origin_us(origin_us: i64) -> i128 {
+    // Match the daemon's seconds field and the response's media_origin_ms
+    // conversion, including values just below a float's half-tick boundary.
+    let seconds = origin_us as f64 / 1_000_000.0;
+    i128::from((seconds * 1_000.0).round() as i64) * 1_000
+}
+
 impl CopiedPictureClock {
     pub fn cra_opening(&self) -> Option<CopyCraOpening> {
         self.cra
@@ -318,7 +325,7 @@ impl CopiedPictureClock {
         // The player receives the origin as rounded milliseconds, while
         // the writer and source-grid witness retain microsecond precision.
         // Refuse a request close enough to a sample edge to disagree.
-        let public_origin_us = ((exact_origin_us + 500) / 1_000) * 1_000;
+        let public_origin_us = public_copy_origin_us(binding.media_origin_us);
         let requested = i128::from(requested_us);
         let exact_position_us = requested - exact_origin_us;
         let public_position_us = requested - public_origin_us;
@@ -1087,10 +1094,11 @@ mod tests {
                 .expect("both tracks cover the proved CRA Resume position");
         assert_eq!(resume.binding, binding);
         assert_eq!(
-            ((resume.binding.media_origin_us + 500) / 1_000) * 1_000
-                + resume.media_position_us as i64,
+            public_copy_origin_us(resume.binding.media_origin_us)
+                + i128::from(resume.media_position_us),
             1_950_000
         );
+        assert_eq!(public_copy_origin_us(128_000_500), 128_000_000);
         assert!(
             qualify_native_cra_resume(&fragment, &init, &clock, source, grid, 0, 1_712_000)
                 .is_err()
