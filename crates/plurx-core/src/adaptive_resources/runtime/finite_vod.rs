@@ -1086,15 +1086,6 @@ pub(super) fn finite_directory_path(
 }
 
 impl FiniteOutput {
-    /// Equality check for the original planned output in a prepared finite
-    /// graph. It does not assert native acquisition or publication.
-    pub async fn output_digest(&self, deadline: Instant) -> Result<[u8; 32], FiniteVodError> {
-        self.runtime
-            .finite_worker_binding_digests(&self.preparation, 0, self.member, deadline)
-            .await
-            .map(|(_, output)| output)
-            .map_err(Into::into)
-    }
     /// Requested heap unique to the shared directory selector. Additional
     /// FiniteOutput clones share this allocation; their inline frames are
     /// counted by their callers. The path is immutable for its whole lifetime.
@@ -1582,16 +1573,15 @@ impl SoftwareVodOwner {
             .take_application_lease(requested_bytes)
             .ok_or_else(invalid)
     }
-    /// Stable same-preparation identity for the selected Store worker record.
-    /// This is a negative equality check, never physical or admission proof.
-    pub async fn prepared_handle_digest(
+    /// Stable identities for the selected Store worker's original preparation
+    /// and planned output. These are equality checks for the same graph.
+    pub async fn prepared_worker_binding_digests(
         &self,
         deadline: Instant,
-    ) -> Result<[u8; 32], FiniteVodError> {
+    ) -> Result<([u8; 32], [u8; 32]), FiniteVodError> {
         self.runtime
             .finite_worker_binding_digests(&self.preparation, 0, self.scratch_member, deadline)
             .await
-            .map(|(prepared, _)| prepared)
             .map_err(Into::into)
     }
     /// Requested dynamic heap retained by this owner through R. Source specs

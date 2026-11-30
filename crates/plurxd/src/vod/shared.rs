@@ -749,7 +749,9 @@ impl PreparedAttemptRendition {
             producer.retain_original_driver(driver);
             self.original_driver_registered = true;
         }
-        let prepared = producer.prepare_adaptive_inputs(deadline).await?;
+        // Both digests identify the same immutable plan. Capture them before
+        // waking a trial so Prepared needs no second graph lock after proof.
+        let (prepared, output) = producer.prepare_adaptive_inputs(deadline).await?;
         if producer.request_trial() {
             self.rendition().kick();
             producer.wait_prepared_trial().await?;
@@ -757,15 +759,6 @@ impl PreparedAttemptRendition {
         if producer.original_driver_finished() {
             return Err("original adaptive driver ended before Prepared".into());
         }
-        let output = self
-            .rendition()
-            .dir
-            .finite_output()
-            .expect("adaptive attempt has its output selector");
-        let output = output
-            .output_digest(deadline)
-            .await
-            .map_err(|error| format!("binding finite attempt output: {error}"))?;
         Ok((hex::encode(prepared), hex::encode(output)))
     }
 

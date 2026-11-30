@@ -270,7 +270,7 @@ impl FiniteSoftwareProducer {
     pub(crate) async fn prepare_adaptive_inputs(
         &self,
         deadline: Instant,
-    ) -> Result<[u8; 32], String> {
+    ) -> Result<([u8; 32], [u8; 32]), String> {
         let deadline = self
             .trial
             .as_ref()
@@ -281,7 +281,7 @@ impl FiniteSoftwareProducer {
             .await
             .map_err(|error| format!("opening finite attempt inputs: {error}"))?;
         owner
-            .prepared_handle_digest(deadline)
+            .prepared_worker_binding_digests(deadline)
             .await
             .map_err(|error| format!("binding finite attempt owner: {error}"))
     }
@@ -375,6 +375,13 @@ impl FiniteSoftwareProducer {
                         .is_ok()
             })
         });
+        if permitted {
+            tracing::debug!(
+                target: "plurxd::vodserve",
+                adopt_remaining_ms = trial.allocation.adopt_by.saturating_duration_since(Instant::now()).as_millis(),
+                "original finite trial began adoption"
+            );
+        }
         permitted
             .then_some(())
             .ok_or_else(|| "the original finite trial cannot be adopted".into())
@@ -2014,21 +2021,36 @@ async fn observe_prepared_trial(
     if producer.control.suspend().is_err() {
         return false;
     }
+    let accepted_at = Instant::now();
     tracing::debug!(
         target: "plurxd::vodserve",
         rendition = %rendition.key,
+        stop_remaining_ms = trial.allocation.stop_by.saturating_duration_since(accepted_at).as_millis(),
+        adopt_remaining_ms = trial.allocation.adopt_by.saturating_duration_since(accepted_at).as_millis(),
         "original finite trial verified a sustained output window before Winner"
     );
     trial.complete(FiniteTrialRun::ACCEPTED);
+    let refused = |reason: &'static str| {
+        tracing::debug!(
+            target: "plurxd::vodserve",
+            rendition = %rendition.key,
+            reason,
+            "original finite trial could not finish promotion"
+        );
+        false
+    };
     loop {
         let changed = rendition.wake.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
         if trial.outcome.load(Acquire) == FiniteTrialRun::PROMOTED {
-            return producer.control.resume().is_ok();
+            return match producer.control.resume() {
+                Ok(()) => true,
+                Err(_) => refused("producer_resume_failed"),
+            };
         }
         if rendition.closed.load(Acquire) {
-            return false;
+            return refused("rendition_closed");
         }
         tokio::select! {
             () = &mut changed => {},
@@ -2036,7 +2058,7 @@ async fn observe_prepared_trial(
                 if trial.outcome.compare_exchange(
                     FiniteTrialRun::ACCEPTED, FiniteTrialRun::REFUSED, AcqRel, Acquire,
                 ).is_ok() {
-                    return false;
+                    return refused("protected_playback");
                 }
             }
             // An adoption that began before stop_by may finish within the
@@ -2047,7 +2069,7 @@ async fn observe_prepared_trial(
                 if trial.outcome.compare_exchange(
                     FiniteTrialRun::ACCEPTED, FiniteTrialRun::REFUSED, AcqRel, Acquire,
                 ).is_ok() {
-                    return false;
+                    return refused("adoption_not_started_before_stop_cutoff");
                 }
             },
             () = tokio::time::sleep_until(adopt_at) => {
@@ -2057,7 +2079,7 @@ async fn observe_prepared_trial(
                         outcome, FiniteTrialRun::REFUSED, AcqRel, Acquire,
                     ).is_ok()
                 {
-                    return false;
+                    return refused("adoption_not_finished_before_cutoff");
                 }
             },
         }
