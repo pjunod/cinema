@@ -4279,6 +4279,73 @@ impl LinuxProbeBootstrap {
     }
 }
 
+/// The fixture exercises the real fixed version bootstrap through native
+/// atomic entry. No caller supplies a shell, command arguments or child callback.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) struct NativeProbeVersion {
+    bootstrap: LinuxProbeBootstrap,
+    descriptors: Arc<crate::process::source_lifetime::DescriptorManifest>,
+    null: std::fs::File,
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl NativeProbeVersion {
+    fn new(
+        probe: &DecodeProbeIdentity,
+        launch_mode: ProbeLaunchMode,
+        deadline: std::time::Instant,
+    ) -> Result<(Self, LinuxProbeExecSupervisor), DecodeFactError> {
+        use crate::process::source_lifetime::{StdioFacts, StdioMode};
+        use std::os::fd::AsRawFd;
+
+        let null = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+        let descriptors = prepare_probe_descriptors(
+            &[(
+                probe.executable_snapshot.as_file().as_raw_fd(),
+                HELD_PROBE_FD,
+            )],
+            StdioFacts {
+                stdin: StdioMode::Null,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            },
+        )?;
+        let (bootstrap, supervisor) = LinuxProbeBootstrap::prepare(
+            probe.executable.as_os_str(),
+            &[OsString::from("-version")],
+            launch_mode,
+            deadline,
+        )
+        .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+        Ok((
+            Self {
+                bootstrap,
+                descriptors,
+                null,
+            },
+            supervisor,
+        ))
+    }
+
+    pub(super) fn null_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.null)
+    }
+
+    pub(super) fn class() -> crate::process::ChildClass {
+        DECODE_FACT_VERSION_PROBE.class
+    }
+
+    pub(super) fn execute_in_domain(&self) -> std::io::Result<()> {
+        start_probe_session()?;
+        self.descriptors.inherit_target(HELD_PROBE_FD)?;
+        self.bootstrap.execute(&self.descriptors)
+    }
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn configure_probe_execution(

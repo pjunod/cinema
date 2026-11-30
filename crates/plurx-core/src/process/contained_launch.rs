@@ -707,27 +707,91 @@ pub(super) fn launch(
     launch_borrowed(domain, &spec, None)
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+#[allow(
+    clippy::result_large_err,
+    reason = "Keep the fixture's original domain inline."
+)]
+pub(super) fn launch_probe_version(
+    domain: OwnedNativeDomain,
+    probe: &super::fixed_probe::NativeProbeVersion,
+) -> Result<OwnedContainedChild, LaunchFailure> {
+    if let Err(error) = prepare_reaper() {
+        return Err(LaunchFailure {
+            domain,
+            reason: LaunchRefusal::Unavailable(error),
+            setup_close_uncertain: false,
+        });
+    }
+    launch_prepared(domain, EntryProgram::ProbeVersion(probe))
+}
+
+enum EntryProgram<'a> {
+    Finite(&'a SealedLaunchSpec, Option<super::priority::ChildClass>),
+    #[cfg(all(test, target_arch = "x86_64"))]
+    ProbeVersion(&'a super::fixed_probe::NativeProbeVersion),
+}
+
+impl EntryProgram<'_> {
+    fn validate(&self) -> io::Result<()> {
+        match self {
+            Self::Finite(spec, _) => spec.validate(),
+            #[cfg(all(test, target_arch = "x86_64"))]
+            Self::ProbeVersion(_) => Ok(()),
+        }
+    }
+
+    fn has_stderr_pipe(&self) -> bool {
+        match self {
+            Self::Finite(_, _) => true,
+            #[cfg(all(test, target_arch = "x86_64"))]
+            Self::ProbeVersion(_) => false,
+        }
+    }
+}
+
 #[allow(
     clippy::result_large_err,
     reason = "Failures return their exact original domain without a new allocation after entry."
 )]
 fn launch_borrowed(
-    mut domain: OwnedNativeDomain,
+    domain: OwnedNativeDomain,
     spec: &SealedLaunchSpec,
     class: Option<super::priority::ChildClass>,
 ) -> Result<OwnedContainedChild, LaunchFailure> {
+    launch_prepared(domain, EntryProgram::Finite(spec, class))
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "The original inline domain remains owned if any preparation fails."
+)]
+fn launch_prepared(
+    mut domain: OwnedNativeDomain,
+    program: EntryProgram<'_>,
+) -> Result<OwnedContainedChild, LaunchFailure> {
     let mut scratch = LaunchScratch::new();
     let prepared = (|| {
-        spec.validate()?;
+        program.validate()?;
         let reaper = REAPER
             .get()
             .and_then(Option::as_ref)
             .ok_or_else(reaper_unavailable)?;
         let slot = Slot::acquire()?;
         scratch.pipe(0)?;
-        scratch.pipe(2)?;
+        if program.has_stderr_pipe() {
+            scratch.pipe(2)?;
+        }
         scratch.pipe(4)?;
-        let child = linux::PreparedChild::new(spec, &mut scratch, class)?;
+        let child = match program {
+            EntryProgram::Finite(spec, class) => {
+                linux::PreparedChild::new(spec, &mut scratch, class)?
+            }
+            #[cfg(all(test, target_arch = "x86_64"))]
+            EntryProgram::ProbeVersion(probe) => {
+                linux::PreparedChild::new_probe_version(probe, &mut scratch)?
+            }
+        };
         Ok::<_, io::Error>((slot, child, Arc::clone(reaper)))
     })();
     let (slot, child, reaper) = match prepared {
