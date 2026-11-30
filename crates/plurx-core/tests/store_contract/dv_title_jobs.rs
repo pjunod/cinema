@@ -3918,7 +3918,7 @@ async fn title_prepare_request_expires_ends_at_settlement_and_refuses_non_titles
         let (_, job) = active(&store, file.id, &scanner, 11_000).await;
         assert_eq!(
             store
-                .active_file_job(JobKind::DvTitleScan, file.id)
+                .active_file_job(JobKind::DvTitleScan, file.id, file.size, file.mtime)
                 .await
                 .expect("in-flight job")
                 .map(|active| active.id),

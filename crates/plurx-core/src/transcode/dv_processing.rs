@@ -2198,14 +2198,31 @@ pub fn processed_destination(inputs: &ProcessedDestinationInputs<'_>) -> Process
         dv,
     ) {
         Ok(None) => ProcessedDestination::Admitted(destination),
-        Ok(Some(DvFallbackReason::PreferenceDisabled)) => ProcessedDestination::Disabled {
-            destination,
-            setting: if destination == DvDestination::Profile81 {
-                keys::DV_FEL_REENCODE
-            } else {
-                keys::DV_HDR_PROCESSING
-            },
-        },
+        // The setting is named only when switching it on would admit the
+        // destination: preflight checks the preference before the source, so
+        // an unsupported profile or base would otherwise read as fixable.
+        Ok(Some(DvFallbackReason::PreferenceDisabled))
+            if dv_processing_preflight(
+                DvExistingRoute::Other,
+                true,
+                destination,
+                DvPreferences {
+                    hdr_processing: true,
+                    fel_reencode: true,
+                    ..inputs.preferences
+                },
+                dv,
+            ) == Ok(None) =>
+        {
+            ProcessedDestination::Disabled {
+                destination,
+                setting: if destination == DvDestination::Profile81 {
+                    keys::DV_FEL_REENCODE
+                } else {
+                    keys::DV_HDR_PROCESSING
+                },
+            }
+        }
         Ok(Some(_)) | Err(_) => ProcessedDestination::None,
     }
 }

@@ -28,6 +28,37 @@ pub(super) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// New Prepare requests one viewer may make per [`PER_VIEWER_WINDOW`] on
+/// this node; joins and ready titles are free. The cluster-wide cap is
+/// [`PREPARE_LIMIT`], so one viewer alone cannot fill it.
+const PER_VIEWER_REQUESTS: usize = 8;
+const PER_VIEWER_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn viewer_requests() -> &'static std::sync::Mutex<std::collections::HashMap<i64, Vec<std::time::Instant>>> {
+    static REQUESTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<i64, Vec<std::time::Instant>>>,
+    > = std::sync::OnceLock::new();
+    REQUESTS.get_or_init(Default::default)
+}
+
+/// Whether `user_id` may make another new request now; forgets requests
+/// older than the window.
+fn viewer_may_request(user_id: i64) -> bool {
+    let mut requests = viewer_requests().lock().expect("prepare limiter");
+    let recent = requests.entry(user_id).or_default();
+    recent.retain(|at| at.elapsed() < PER_VIEWER_WINDOW);
+    recent.len() < PER_VIEWER_REQUESTS
+}
+
+fn note_viewer_request(user_id: i64) {
+    viewer_requests()
+        .lock()
+        .expect("prepare limiter")
+        .entry(user_id)
+        .or_default()
+        .push(std::time::Instant::now());
+}
+
 fn not_applicable() -> ApiError {
     ApiError::typed(
         StatusCode::CONFLICT,
@@ -38,9 +69,10 @@ fn not_applicable() -> ApiError {
 
 /// `POST /api/v1/files/{id}/enhancements/prepare`: ask for the file's title
 /// scan ahead of play. Any viewer who can open the item may ask; the cap and
-/// expiry bound what one request can cost.
+/// expiry bound what all requests cost, and [`PER_VIEWER_REQUESTS`] keeps one
+/// viewer from holding the whole cap.
 pub async fn prepare(
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Response, ApiError> {
@@ -77,7 +109,7 @@ pub async fn prepare(
     // gets the request: queued alone does not bring a worker to it.
     if let Some(job) = state
         .store
-        .active_file_job(JobKind::DvTitleScan, id)
+        .active_file_job(JobKind::DvTitleScan, id, file.size, file.mtime)
         .await?
         .filter(|job| job.state == JobState::Running)
     {
@@ -87,6 +119,22 @@ pub async fn prepare(
             "job": {"id": job.id, "state": job.state},
         }))
         .into_response());
+    }
+    // A viewer past their own bound may still join a standing request.
+    if !user.is_admin
+        && !viewer_may_request(user.id)
+        && state
+            .store
+            .dv_title_prepare_until(id, now_ms())
+            .await?
+            .is_none()
+    {
+        return Err(ApiError::TypedRetry {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "prepare_rate_limited",
+            message: "You have prepared several titles recently; try again later".into(),
+            retry_after_seconds: 600,
+        });
     }
     let outcome = state
         .store
@@ -102,6 +150,7 @@ pub async fn prepare(
     let body = |state: &str, until_ms: i64| json!({"state": state, "file_id": id.to_string(), "expires_at_ms": until_ms});
     match outcome {
         PrepareTitleOutcome::Requested { until_ms } => {
+            note_viewer_request(user.id);
             Ok((StatusCode::ACCEPTED, Json(body("requested", until_ms))).into_response())
         }
         PrepareTitleOutcome::Joined { until_ms } => {
@@ -224,8 +273,8 @@ pub async fn work(
         "job_id": job.id,
         "title": title,
         "state": job.state,
-        "item": {"id": item.id.to_string(), "title": item.title},
-        "file_id": file_id.to_string(),
+        "item": {"id": item.id, "title": item.title},
+        "file_id": file_id,
         "stages": job_stages(&job),
         "unlocks": unlocks,
         "fallback": "Playback keeps the ordinary picture",

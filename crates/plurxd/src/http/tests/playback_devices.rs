@@ -357,7 +357,7 @@ async fn the_picture_row_reads_the_verdict_play_reaches_for_a_4k_profile_7_on_a_
         "audio": ["aac"], "containers": ["mp4", "mkv"], "transports": ["hls"],
         "display": {"hdr": true, "dolby_vision": true}}});
     let tv = login(&app, "1080p TV").await;
-    let play = decide(&app, &tv, file, hd_tv).await;
+    let play = decide(&app, &tv, file, hd_tv.clone()).await;
     assert_eq!(play["method"], "transcode", "{play}");
 
     let (status, item) = call(&app, get(&format!("/api/v1/items/{movie}"), Some(&tv))).await;
@@ -376,6 +376,15 @@ async fn the_picture_row_reads_the_verdict_play_reaches_for_a_4k_profile_7_on_a_
         Some("sdr") => "SDR, tone-mapped",
         other => panic!("a 1080p re-encode delivers HDR10 or SDR, not {other:?}: {play}"),
     };
-    assert_eq!(play["picture"]["now"], now, "{play}");
-    assert_ne!(play["picture"]["state"], "enhanced", "{play}");
+    // Play's own decision carries no Picture row; the item window asks
+    // `/picture` with the same capabilities.
+    assert!(play.get("picture").is_none(), "{play}");
+    let (status, row) = call(
+        &app,
+        post(&format!("/api/v1/files/{file}/picture"), Some(&tv), hd_tv),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["picture"]["now"], now, "{row}");
+    assert_ne!(row["picture"]["state"], "enhanced", "{row}");
 }

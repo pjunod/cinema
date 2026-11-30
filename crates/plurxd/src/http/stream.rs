@@ -1042,11 +1042,6 @@ pub struct DecisionResponse {
     /// reconcile it with their active playback format. HLS supplies its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enhancement: Option<plurx_core::playback::enhancement::PlaybackEnhancement>,
-    /// The item window's Picture row for this caller's device: what plays
-    /// now and what an enhancement would add (`super::picture`). Additive;
-    /// absent for a file without video.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub picture: Option<plurx_core::playback::picture::PictureOutlook>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_aware_auto_protocol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2563,6 +2558,43 @@ pub async fn startup_decision_post(
     .await
 }
 
+/// `POST /api/v1/files/{id}/picture`: the item window's Picture row for the
+/// device whose capabilities are in the body (`super::picture`). Planned from
+/// stored evidence like `hls/startup-decision`, with no network prior, so
+/// opening an item never launches a probe; Play's own `/decision` and shared
+/// decisions carry no Picture row.
+pub async fn picture_post(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    AxPath(id): AxPath<i64>,
+    Query(q): Query<Caps>,
+    Json(body): Json<DecisionBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caps = decision_document(q, body)?;
+    let device = caps.caps_v2.clone();
+    let file = load_file(&state, id).await?;
+    let answer = decision_for_file(
+        &state,
+        file.clone(),
+        caps,
+        None,
+        Some(&user),
+        (None, None),
+        PlanningReadPolicy::StoredLocalEvidence,
+    )
+    .await?;
+    let probe_json = state.store.get_file_probe_json(id).await?;
+    let picture = super::picture::picture_for_decision(
+        &state,
+        &file,
+        &answer.decision,
+        device.as_ref(),
+        probe_json.as_deref(),
+    )
+    .await;
+    Ok(Json(serde_json::json!({"file_id": id, "picture": picture})))
+}
+
 /// Legacy priors have neither completed-body nor candidate-recipe provenance.
 /// Only legacy policy may read them; catalog negotiation itself is not proof.
 pub(super) fn prior_for_candidate_policy(
@@ -3128,14 +3160,6 @@ async fn decision_for_file(
                 })
         }
     });
-    let picture = super::picture::picture_for_decision(
-        state,
-        &file,
-        &decision,
-        q.caps_v2.as_ref(),
-        probe_json.as_deref(),
-    )
-    .await;
     Ok(DecisionResponse {
         enhancement: direct_enhancement(
             &file,
@@ -3147,7 +3171,6 @@ async fn decision_for_file(
                 ),
             ),
         ),
-        picture,
         display_aware_auto_protocol: Some("route-v1".to_owned()),
         quality_candidate_id,
         quality_candidates,

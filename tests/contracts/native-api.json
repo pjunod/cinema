@@ -1,4 +1,18 @@
 {
+  "picture_response": {
+    "file_id": 9,
+      "picture": {
+        "now": "Dolby Vision 8.1",
+        "next": "Full FEL after a title scan",
+        "state": "can_prepare",
+        "action": "prepare",
+        "stages": [
+          {"id": "title_scan", "label": "Title scan", "state": "todo", "detail": "Not queued"},
+          {"id": "qualify_fel", "label": "Qualify the FEL", "state": "todo", "detail": "Measured during the first play"},
+          {"id": "ready", "label": "Ready", "state": "todo", "detail": "Switches in seconds after Play starts"}
+        ]
+      }
+  },
   "control_enhancement_status": {
     "generation": "00000000-0000-0000-0000-000000000004",
     "stage": "qualifying",
@@ -237,17 +251,6 @@
   },
   "decision": {
     "file_id": 9,
-    "picture": {
-      "now": "Dolby Vision 8.1",
-      "next": "Full FEL after a title scan",
-      "state": "can_prepare",
-      "action": "prepare",
-      "stages": [
-        {"id": "title_scan", "label": "Title scan", "state": "todo", "detail": "Not queued"},
-        {"id": "qualify_fel", "label": "Qualify the FEL", "state": "todo", "detail": "Measured during the first play"},
-        {"id": "ready", "label": "Ready", "state": "todo", "detail": "Switches in seconds after Play starts"}
-      ]
-    },
     "method": "remux",
     "play_url": "/api/v1/files/9/stream.mp4",
     "delivery": {

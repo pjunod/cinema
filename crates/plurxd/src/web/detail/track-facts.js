@@ -110,7 +110,7 @@ function fileFactCells(f){
     [fmtDur(f.duration_ms),"duration"],[f.filename,"filename","wide"]];
 }
 // The Picture row: what plays on THIS device and what an enhancement would
-// add, answered by `/decision` for this page's own capabilities (`picture`).
+// add, answered by `POST /files/{id}/picture` for this page's capabilities.
 // The row stays hidden until that answer arrives, and for a file the server
 // returns no row for. Opening it never starts work; only Prepare does.
 const PICTURE_DOTS={enhanced:"enh",upgrades_in_play:"enh",can_prepare:"wait",preparing:"run",off_in_settings:"off"};
@@ -142,7 +142,9 @@ async function hydratePicture(files,generation=PAGE_RENDER_GENERATION){
     const id=exactWireId(f);
     if(!document.getElementById(`picture-${id}`)) return;
     let picture=null;
-    try{ picture=(await askDecision(id,qualityForce(),prePlaySelection(id)))?.picture||null; }
+    // Its own read-only route, planned from stored evidence: opening an item
+    // never runs Play's decision or its probes.
+    try{ picture=(await api(playbackFileApiPath(id,"picture"),{method:"POST",body:{caps:currentCapsDocument(null)}}))?.picture||null; }
     catch(_){ picture=null; }
     if(generation!==PAGE_RENDER_GENERATION) return;
     const mount=document.getElementById(`picture-${id}`);

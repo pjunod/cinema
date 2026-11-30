@@ -8929,7 +8929,9 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
             .store
             .active_file_job(
                 plurx_core::store::background_jobs::JobKind::DvTitleScan,
-                file
+                file,
+                8_000,
+                100
             )
             .await
             .expect("jobs")
@@ -8992,7 +8994,7 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
     let (status, view) = call(&app, get(&work, Some(viewer))).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     assert_eq!(view["title"], "Dolby Vision title scan");
-    assert_eq!(view["file_id"], file.to_string());
+    assert_eq!(view["file_id"], file);
     assert_eq!(view["stages"][0]["id"], "requested");
     assert_eq!(view["stages"][1]["state"], "current", "{view}");
     assert!(view["admin"].is_null(), "{view}");

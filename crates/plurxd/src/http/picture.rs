@@ -1,13 +1,15 @@
 //! The item window's Picture row for the device that asked
 //! (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md).
 //!
-//! `/decision` already answers for the caller's own capability document, so
-//! the row rides on it: the same verdict Play reaches, plus the processed
-//! upgrade the create path would attempt after the first frame and the state
-//! of the title scan that upgrade is better with. Reads only — a stored
-//! planning snapshot, one file-scoped job lookup and, with no job, the
-//! title's Prepare request, and only for Dolby Vision sources. Nothing here
-//! starts work.
+//! `POST /files/{id}/picture` answers for the caller's own capability
+//! document: the verdict Play would reach, planned from stored evidence only
+//! (as `hls/startup-decision` plans, so opening an item never launches a
+//! probe), plus the processed upgrade the create path would attempt after the
+//! first frame and the state of the title scan that upgrade is better with.
+//! It is its own route, not a field of `/decision`, so neither Play's start
+//! nor a shared-library decision pays for it. Reads only — a stored planning
+//! snapshot and, only when an upgrade is admitted, one file-scoped job lookup
+//! and the title's Prepare request. Nothing here starts work.
 
 use plurx_core::domain::MediaFile;
 use plurx_core::playback::picture::{
@@ -31,18 +33,37 @@ pub(crate) async fn picture_for_decision(
 ) -> Option<PictureOutlook> {
     file.video_codec.as_ref()?;
     let dv = file.dolby_vision.profile.is_some();
-    let scan = plurx_core::playback::enhancement::TitleScanFacts::from_probe(probe_json);
-    let title_scan = if !dv {
+    // The probe is parsed once here, and only for a Dolby Vision source.
+    let probe: Option<serde_json::Value> = probe_json
+        .filter(|_| dv)
+        .and_then(|raw| serde_json::from_str(raw).ok());
+    let el_kind = probe
+        .as_ref()
+        .filter(|_| file.dolby_vision.el_present == Some(true))
+        .and_then(super::dto::dv_el_kind);
+    let upgrade = if dv {
+        upgrade_outlook(state, file, decision, caps, probe_json).await
+    } else {
+        UpgradeOutlook::None
+    };
+    // The scan's state matters only to an upgrade that would run. The title
+    // scan reads only HEVC Dolby Vision 5, 7 and 8 sources with an RPU, so any
+    // other source has nothing to prepare.
+    let scannable = file.video_codec.as_deref() == Some("hevc")
+        && matches!(file.dolby_vision.profile, Some(5 | 7 | 8))
+        && file.dolby_vision.rpu_present != Some(false);
+    let title_scan = if !matches!(upgrade, UpgradeOutlook::Admitted { .. }) || !scannable {
         TitleScan::NotApplicable
-    } else if probe_json
-        .and_then(plurx_core::scan::dv_title::DvTitleStats::from_probe_json)
+    } else if probe
+        .as_ref()
+        .and_then(plurx_core::scan::dv_title::DvTitleStats::from_probe_value)
         .is_some()
     {
         TitleScan::Recorded
     } else {
         match state
             .store
-            .active_file_job(JobKind::DvTitleScan, file.id)
+            .active_file_job(JobKind::DvTitleScan, file.id, file.size, file.mtime)
             .await
         {
             Ok(Some(job)) => TitleScan::Pending {
@@ -70,11 +91,6 @@ pub(crate) async fn picture_for_decision(
             }
         }
     };
-    let upgrade = if dv {
-        upgrade_outlook(state, file, decision, caps, probe_json).await
-    } else {
-        UpgradeOutlook::None
-    };
     Some(picture_outlook(&PictureFacts {
         source: SourcePicture {
             dv_profile: file
@@ -82,7 +98,7 @@ pub(crate) async fn picture_for_decision(
                 .profile
                 .and_then(|profile| u8::try_from(profile).ok()),
             el_present: file.dolby_vision.el_present,
-            el_kind: scan.el_kind,
+            el_kind,
             hdr: file.hdr.as_deref(),
         },
         delivered: DeliveredPicture {

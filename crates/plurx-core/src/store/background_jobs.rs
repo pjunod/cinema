@@ -3871,12 +3871,16 @@ pub trait BackgroundJobStore: Send + Sync {
 
     async fn job_attempts(&self, job_id: &str) -> Result<Vec<JobAttemptObservation>, StoreError>;
     async fn list_jobs(&self, query: JobQuery) -> Result<JobPage, StoreError>;
-    /// The newest queued, running or cancelling job of `kind` for `file_id`,
-    /// read through the file-scoped index; `None` when none is in flight.
+    /// The newest queued, running or cancelling job of `kind` for this exact
+    /// source generation (`file_id`, size, mtime), read through the
+    /// file-scoped index; `None` when none is in flight. A job for an earlier
+    /// generation of the file is not this file's current work.
     async fn active_file_job(
         &self,
         kind: JobKind,
         file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
     ) -> Result<Option<BackgroundJob>, StoreError>;
     async fn job_candidates(&self, query: CandidateQuery) -> Result<CandidatePage, StoreError>;
     async fn renew_jobs(&self, request: RenewJobs) -> Result<Vec<RenewOutcome>, StoreError>;
@@ -6505,6 +6509,8 @@ LIMIT 1
         &self,
         kind: JobKind,
         file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
     ) -> Result<Option<BackgroundJob>, StoreError> {
         let rows = self
             .queue_sql(
@@ -6512,10 +6518,13 @@ LIMIT 1
                     "SELECT {JOB_JSON} AS result_json FROM background_jobs
               WHERE kind = json_extract($1, '$.kind')
                 AND json_extract(payload_json, '$.file_id') = json_extract($1, '$.file_id')
+                AND json_extract(payload_json, '$.source_size') = json_extract($1, '$.source_size')
+                AND json_extract(payload_json, '$.source_mtime') = json_extract($1, '$.source_mtime')
                 AND state IN ('queued', 'running', 'cancelling')
               ORDER BY updated_at_ms DESC LIMIT 1"
                 ),
-                encode(&serde_json::json!({"kind": kind, "file_id": file_id}))?,
+                encode(&serde_json::json!({"kind": kind, "file_id": file_id,
+                    "source_size": source_size, "source_mtime": source_mtime}))?,
                 false,
                 false,
             )

@@ -282,6 +282,7 @@ pub(super) async fn with_current_processing_header(
             if let Some(super::processed_upgrade::EnhancementBlocking::Job {
                 file_id,
                 job_id,
+                source: Some((source_size, source_mtime)),
                 ..
             }) = status.blocking.as_mut()
             {
@@ -290,6 +291,8 @@ pub(super) async fn with_current_processing_header(
                     .active_file_job(
                         plurx_core::store::background_jobs::JobKind::DvTitleScan,
                         *file_id,
+                        *source_size,
+                        *source_mtime,
                     )
                     .await
                     .ok()
@@ -850,6 +853,7 @@ mod processing_skip_wire_tests {
                 kind: "dv_title_scan".into(),
                 file_id: 7,
                 job_id: job_id.map(str::to_owned),
+                source: None,
             }),
         };
         let job = "0b7b2c5e-1f1a-4c3e-9a8f-6f1d2e3c4b5a";

@@ -346,6 +346,10 @@ pub(crate) enum EnhancementBlocking {
         file_id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         job_id: Option<String>,
+        /// The source generation (size, mtime) the wait measures, which only
+        /// the owner uses to name the current job; never on the wire.
+        #[serde(skip)]
+        source: Option<(i64, i64)>,
     },
     SlotTrial,
     AwaitingFirstFrame,
@@ -442,6 +446,7 @@ pub(in crate::http) fn enhancement_status(
                 kind: "dv_title_scan".to_owned(),
                 file_id: wait.wait.file_id,
                 job_id: None,
+                source: Some((wait.wait.request.source_size, wait.wait.request.source_mtime)),
             }),
         ),
         Entry::Skipped { report, .. } => {

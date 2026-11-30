@@ -2333,3 +2333,20 @@ fn a_native_dolby_vision_copy_or_a_plain_source_has_no_processed_destination() {
         ProcessedDestination::None
     );
 }
+
+#[test]
+fn a_source_the_processing_cannot_serve_is_not_reported_as_off_in_settings() {
+    // Profile 8 on an HLG base is unsupported whatever the switch says, so the
+    // row must not suggest that turning HDR processing on would help.
+    let hlg_base = DolbyVisionFacts {
+        profile: Some(8),
+        level: Some(6),
+        bl_compat_id: Some(4),
+        el_present: Some(false),
+        rpu_present: Some(true),
+    };
+    assert_eq!(
+        processed_destination(&destination_inputs(&hlg_base, DvPreferences::default())),
+        ProcessedDestination::None
+    );
+}
