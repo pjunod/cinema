@@ -16,6 +16,7 @@ import threading
 import time
 
 DEFAULT_BINARY = "/usr/bin/mpv"
+JELLYFIN_BINARY = "/usr/lib/plurx/cinema-jellyfin/mpv"
 # Plan section 4.2: vo=gpu-next on Vulkan, which receives the compositor's
 # preferred colour description through Wayland colour management and
 # presents PQ, with libplacebo mapping.
@@ -42,16 +43,13 @@ class MpvError(Exception):
 
 
 def resolve_binary(explicit=None):
-    """Explicit override, then the system executable, then mpv on PATH.
-
-    Ignore a legacy Cinema-bundled executable even when it is still present:
-    the qualified system renderer owns HDR and Dolby Vision updates.
-    """
+    """Prefer the Cinema Jellyfin wrapper where the companion is installed."""
     for candidate in (explicit, os.environ.get("PLURX_PLAYER_MPV")):
         if candidate:
             return candidate
-    if os.access(DEFAULT_BINARY, os.X_OK):
-        return DEFAULT_BINARY
+    for candidate in (JELLYFIN_BINARY, DEFAULT_BINARY):
+        if os.access(candidate, os.X_OK):
+            return candidate
     return shutil.which("mpv")
 
 

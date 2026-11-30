@@ -136,11 +136,22 @@ class Packaging(unittest.TestCase):
 
 class BinarySelection(unittest.TestCase):
     @mock.patch.dict(os.environ, {}, clear=True)
-    def test_system_mpv_wins_even_when_legacy_bundle_is_executable(self):
+    def test_cinema_jellyfin_wrapper_wins_over_system_mpv(self):
         with mock.patch.object(mpv.os, "access", return_value=True) as access, \
                 mock.patch.object(mpv.shutil, "which") as which:
+            self.assertEqual(mpv.resolve_binary(), "/usr/lib/plurx/cinema-jellyfin/mpv")
+        access.assert_called_once_with("/usr/lib/plurx/cinema-jellyfin/mpv", os.X_OK)
+        which.assert_not_called()
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_system_mpv_is_used_without_the_companion(self):
+        with mock.patch.object(mpv.os, "access", side_effect=[False, True]) as access, \
+                mock.patch.object(mpv.shutil, "which") as which:
             self.assertEqual(mpv.resolve_binary(), "/usr/bin/mpv")
-        access.assert_called_once_with("/usr/bin/mpv", os.X_OK)
+        self.assertEqual(access.call_args_list, [
+            mock.call("/usr/lib/plurx/cinema-jellyfin/mpv", os.X_OK),
+            mock.call("/usr/bin/mpv", os.X_OK),
+        ])
         which.assert_not_called()
 
     @mock.patch.dict(os.environ, {"PLURX_PLAYER_MPV": "/custom/env-mpv"}, clear=True)
