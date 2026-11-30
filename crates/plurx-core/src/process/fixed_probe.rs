@@ -2197,6 +2197,8 @@ impl DecodeProbeIdentity {
         cutoff
             .budget(Duration::MAX)
             .map_err(AdmittedProbeNativeFailure::before_entry)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let native_version_required = native_version.is_some();
         let root = Arc::new(std::sync::Mutex::new(None));
         let custody = Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody {
             cutoff,
@@ -2266,6 +2268,20 @@ impl DecodeProbeIdentity {
                 None,
             )
         })?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if native_version_required
+            != matches!(
+                version_root.session_closed,
+                ProbeSessionClosed::OriginalNativeLeafRemoved(_)
+            )
+        {
+            return Err(AdmittedProbeNativeFailure::with_custody(
+                DecodeFactError::CacheInvariant,
+                custody,
+                Some(version_root),
+                None,
+            ));
+        }
         Ok(AdmittedProbeImage {
             identity,
             configured_locator: bin.to_owned(),

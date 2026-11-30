@@ -403,3 +403,33 @@ pub(super) async fn collect(
     original.release();
     Ok(output)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timed_out_native_version_wait_keeps_original_launch_joinable() {
+        let slot = Arc::new(Mutex::new(ProbeOriginalOwners::default()));
+        let (entered, observing) = tokio::sync::oneshot::channel();
+        let (release, waiting) = tokio::sync::oneshot::channel();
+        let pending = tokio::task::spawn_blocking(move || {
+            entered
+                .send(())
+                .expect("test still observes the original worker");
+            waiting
+                .blocking_recv()
+                .expect("original version worker released");
+            (VersionOwners::default(), Err(DecodeFactError::Cancelled))
+        });
+        observing.await.expect("original worker started");
+        let result = join_pending(&slot, pending, Instant::now() + Duration::from_millis(30)).await;
+        assert!(matches!(result, Err(DecodeFactError::Deadline)));
+        assert!(slot.lock().unwrap().pending_version_launch.is_some());
+        release.send(()).expect("original worker still present");
+        finish_abandoned(&slot, Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("join the original worker without reopening");
+        assert!(!slot.lock().unwrap().has_original_owner());
+    }
+}
