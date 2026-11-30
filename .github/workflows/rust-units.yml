@@ -570,8 +570,14 @@ jobs:
           output="$RUST_UNITS_TOOLS/merge-base-nextest.log"
           args=()
           for expression in "${filters[@]}"; do args+=(-E "$expression"); done
+          # The same checked scratch on the checkout's disk as a shard: on the
+          # container's /tmp every custody fixture fails and is misreported
+          # as pre-existing on main.
+          test_tmp="$(cd "$RUST_UNITS_TOOLS" && python3 -m validation.rust_units \
+            test-tmp --root "$GITHUB_WORKSPACE/target/rust-units")" || exit 1
+          trap 'rm -rf -- "$test_tmp"' EXIT
           set +e
-          cargo nextest run --locked --workspace --exclude plurx-cluster-check \
+          TMPDIR="$test_tmp" cargo nextest run --locked --workspace --exclude plurx-cluster-check \
             --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --no-fail-fast \
             --color never --run-ignored all --test-threads 2 "${args[@]}" 2>&1 | tee "$output"
           echo "merge-base nextest exited ${PIPESTATUS[0]}"

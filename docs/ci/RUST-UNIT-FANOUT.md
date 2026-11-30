@@ -220,6 +220,15 @@ adjustments follow from that, both in files that are key inputs:
   nextest remaps, with Cargo's compiled path as a fallback for ordinary test
   runs. A baked builder path cannot launch a binary extracted on a shard.
   This covers the archived desktop-control and notification-broker CLI fixtures.
+- Shard and merge-base runs take `TMPDIR` from a private directory under
+  the checkout's `target/rust-units` (`rust_units.use_checkout_test_tmp`; the
+  merge-base step gets it from `rust_units test-tmp`), never the container's
+  `/tmp`, which is an overlay. Before any test runs, that directory must have
+  the playback cache's floor free and sit on a filesystem resource custody
+  accepts (`CUSTODY_FILESYSTEM_MAGICS`, held by a test to `validate_filesystem`
+  in `resource_custody/storage.rs`); otherwise the job stops and names the
+  runner. Before the merge-base check had it, every custody fixture failed
+  there and was misreported as pre-existing on main.
 - Shard and merge-base containers provision `dbus-daemon`: the tray's private
   session test launches `dbus-run-session`, which development libraries alone
   do not provide. No host service or runner installation changes.

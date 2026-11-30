@@ -22,6 +22,7 @@ Four steps, one module (docs/ci/RUST-UNIT-FANOUT.md is the operating guide):
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass, field
 import hashlib
 import io
@@ -1078,18 +1079,53 @@ def require_test_disk(directory=None, statvfs=os.statvfs):
     print(f"test disk: {free / 2**30:.1f} GiB free at {directory} (need {needed / 2**30:.1f} GiB)")
 
 
-def use_checkout_test_tmp():
-    """Create this shard's private scratch on the checkout filesystem.
+# The Linux filesystems resource custody accepts, by statfs f_type: ext4, XFS,
+# Btrfs and ZFS (crates/plurx-core/src/resource_custody/storage.rs
+# `validate_filesystem`; tests/validation/test_rust_units.py holds this set to
+# that source). Production custody refuses every other filesystem, so a test
+# run whose temp directory is elsewhere fails each custody fixture with
+# "custody requires supported local durable filesystem" -- a fault of the
+# runner, not of the change or of main.
+CUSTODY_FILESYSTEM_MAGICS = frozenset({0xEF53, 0x58465342, 0x9123683E, 0x2FC12FC1})
+
+
+def filesystem_magic(directory):
+    """The statfs f_type of the filesystem holding directory (GNU stat)."""
+    out = subprocess.run(["stat", "--file-system", "--format=%t", "--", str(directory)],
+                         stdout=subprocess.PIPE, text=True, check=True).stdout
+    return int(out.strip(), 16)
+
+
+def require_custody_filesystem(directory, magic=None):
+    """Refuse to run tests where resource custody would refuse its store."""
+    found = (magic or filesystem_magic)(directory)
+    runner = os.environ.get("RUNNER_NAME") or os.uname().nodename
+    require(found in CUSTODY_FILESYSTEM_MAGICS,
+            f"{runner} cannot run unit tests: {directory} is on filesystem magic {found:#x}, "
+            "which resource custody refuses (it accepts only ext4, XFS, Btrfs and ZFS); "
+            "give the job a workspace on one of those and rerun")
+    print(f"test filesystem: magic {found:#x} at {directory}")
+
+
+def use_checkout_test_tmp(root=None):
+    """Create a private test scratch on the checkout filesystem.
 
     The runner's /tmp is an overlay. Custody fixtures need the local
-    disk behind the checkout.
+    disk behind the checkout. Every job that runs unit tests -- each shard
+    and the merge-base check -- takes its temp directory from here.
     """
-    state = STATE.resolve()
+    state = Path(root or STATE).resolve()
     state.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="shard-tmp-", dir=state))
     os.environ["TMPDIR"] = str(directory)
     tempfile.tempdir = None
     return directory
+
+
+def require_test_tmp(directory):
+    """Every check a unit test's temp directory must pass before a test runs."""
+    require_test_disk(directory)
+    require_custody_filesystem(directory)
 
 
 def run_shard(plan_path, archive, index, threads):
@@ -1104,7 +1140,7 @@ def run_shard(plan_path, archive, index, threads):
 
 
 def run_shard_tests(plan, archive, index, count, threads, test_tmp):
-    require_test_disk(test_tmp)
+    require_test_tmp(test_tmp)
     bound_cpus()
     outcomes = {}
     runs = []
@@ -1287,6 +1323,25 @@ def command_package_filter(args):
     return 0
 
 
+def command_test_tmp(args):
+    """Print a fresh, checked test temp directory under --root for a job's TMPDIR.
+
+    The merge-base check runs cargo nextest itself; without this its custody
+    fixtures run on the container's /tmp and every one of them is classified
+    "pre-existing on main" although main passes it. Diagnostics go to stderr so
+    stdout is only the path.
+    """
+    directory = use_checkout_test_tmp(args.root)
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            require_test_tmp(directory)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    print(directory)
+    return 0
+
+
 def command_shard(args):
     run_shard(args.plan, args.archive, args.index, args.threads)
     return 0
@@ -1441,6 +1496,9 @@ def main(argv=None):
     p = sub.add_parser("baseline-filter", help="filtersets for the failures, for the merge-base run")
     p.add_argument("--failures", default=str(STATE / "failures.json"))
     p.set_defaults(func=command_baseline_filter)
+    p = sub.add_parser("test-tmp", help="create and check a test TMPDIR on the checkout's disk")
+    p.add_argument("--root", required=True, help="the directory to create it in, on the checkout's disk")
+    p.set_defaults(func=command_test_tmp)
     p = sub.add_parser("classify", help="pre-existing versus new failures")
     p.add_argument("--failures", default=str(STATE / "failures.json"))
     p.add_argument("--log", required=True, help="the merge-base nextest output")

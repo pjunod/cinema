@@ -977,5 +977,83 @@ class TestDiskTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(), "retain")
 
 
+    # statfs f_type magics: what the container's /tmp and a VM scratch may be.
+    OVERLAYFS, TMPFS, EXT4 = 0x794C7630, 0x01021994, 0xEF53
+
+    def test_the_filesystem_allowlist_is_custodys_own(self):
+        source = (ROOT / "crates/plurx-core/src/resource_custody/storage.rs").read_text()
+        body = source.split("fn validate_filesystem(", 1)[1].split("\n}\n", 1)[0]
+        linux = body.split('#[cfg(target_os = "linux")]', 1)[1].split("#[cfg(", 1)[0]
+        self.assertIn("stat.f_type as u64", linux)
+        magics = {int(value, 16) for value in re.findall(r"0x[0-9a-fA-F]+", linux)}
+        self.assertEqual(magics, set(ru.CUSTODY_FILESYSTEM_MAGICS))
+
+    def test_a_temp_directory_custody_would_refuse_stops_the_run_and_names_the_runner(self):
+        for magic in (self.OVERLAYFS, self.TMPFS):
+            with self.subTest(magic=hex(magic)), \
+                    mock.patch.dict(os.environ, {"RUNNER_NAME": "lab5-general-2"}):
+                with self.assertRaisesRegex(ru.UnitsError,
+                                            "lab5-general-2 cannot run unit tests: .* resource custody refuses"):
+                    ru.require_custody_filesystem("/tmp", magic=lambda _directory: magic)
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            ru.require_custody_filesystem("/srv", magic=lambda _directory: self.EXT4)
+        self.assertIn("test filesystem: magic 0xef53 at /srv", out.getvalue())
+
+    def test_the_shard_checks_the_filesystem_before_it_runs_a_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "plan.json"
+            plan.write_text(json.dumps({"shards": 1, "filters": ["all()"], "serial_filters": []}))
+            with mock.patch.object(ru, "STATE", Path(directory) / "checkout"), \
+                    mock.patch.dict(os.environ), \
+                    mock.patch.object(ru, "require_test_disk"), \
+                    mock.patch.object(ru, "filesystem_magic", return_value=self.OVERLAYFS), \
+                    mock.patch.object(ru, "run_nextest") as nextest:
+                with self.assertRaisesRegex(ru.UnitsError, "resource custody refuses"):
+                    ru.run_shard(plan, "archive.tar.zst", 1, 2)
+            tempfile.tempdir = None
+            nextest.assert_not_called()
+
+    def test_the_merge_base_check_gets_a_checked_temp_directory_under_its_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "workspace" / "target" / "rust-units"
+            checked = []
+            with mock.patch.dict(os.environ), \
+                    mock.patch.object(ru, "require_test_disk", side_effect=checked.append), \
+                    mock.patch.object(ru, "filesystem_magic", return_value=self.EXT4), \
+                    mock.patch("sys.stdout", io.StringIO()) as out, \
+                    mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(ru.main(["test-tmp", "--root", str(root)]), 0)
+            tempfile.tempdir = None
+            printed = Path(out.getvalue().strip())
+            self.assertEqual(printed.parent, root.resolve())
+            self.assertTrue(printed.is_dir())
+            self.assertEqual(list(printed.iterdir()), [])
+            self.assertEqual(checked, [printed])
+            self.assertIn("test filesystem:", err.getvalue())
+
+    def test_the_merge_base_check_refuses_and_removes_a_temp_directory_custody_would_refuse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "rust-units"
+            with mock.patch.dict(os.environ), \
+                    mock.patch.object(ru, "require_test_disk"), \
+                    mock.patch.object(ru, "filesystem_magic", return_value=self.OVERLAYFS), \
+                    mock.patch("sys.stdout", io.StringIO()) as out, \
+                    mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(ru.main(["test-tmp", "--root", str(root)]), 1)
+            tempfile.tempdir = None
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("resource custody refuses", err.getvalue())
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_the_merge_base_nextest_runs_under_the_checked_temp_directory(self):
+        workflow = (ROOT / ".github/workflows/rust-units.yml").read_text()
+        step = workflow.split("      - name: Run the failing tests at the merge-base and classify them\n", 1)[1]
+        step = step.split("      - name:", 1)[0]
+        self.assertIn('test-tmp --root "$GITHUB_WORKSPACE/target/rust-units")" || exit 1', step)
+        self.assertIn('TMPDIR="$test_tmp" cargo nextest run', step)
+        self.assertLess(step.index("test-tmp --root"), step.index("cargo nextest run"))
+        self.assertEqual(step.count("cargo nextest run"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
