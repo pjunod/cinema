@@ -27,6 +27,10 @@ use tokio::io::AsyncReadExt;
 
 #[cfg(target_os = "macos")]
 mod macos_wasm;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod native_version;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use native_version::{version_containment_projection, VersionNativeLaunch};
 #[cfg(target_os = "linux")]
 mod pi_namespace;
 mod source_service;
@@ -70,6 +74,8 @@ const MAX_PROBE_STDOUT_BYTES: usize = 256 * 1024;
 const MAX_PROBE_STDERR_BYTES: usize = 16 * 1024;
 const MAX_SOURCE_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROBE_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const NATIVE_VERSION_SUPERVISOR_STACK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_VERSION_BYTES: usize = 64 * 1024;
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1067,6 +1073,8 @@ fn admitted_probe_budget(
 #[derive(Default)]
 struct ProbeAdmittedCustody {
     cutoff: ProbeEntryCutoff,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    native_version: Option<VersionNativeLaunch>,
     refinement_close_operation_id: Option<uuid::Uuid>,
     configured_image: Option<Arc<std::fs::File>>,
     sealed_snapshot: Option<Arc<ExecutableSnapshot>>,
@@ -1182,6 +1190,8 @@ impl AdmittedProbeNativeFailure {
         };
         for slot in slots.into_iter().flatten() {
             finish_abandoned_probe_spawn(&slot, deadline).await?;
+            #[cfg(target_arch = "x86_64")]
+            native_version::finish_abandoned(&slot, deadline).await?;
             let mut owner = ProbeRetryOwner::take(slot)?;
             owner.owners.retry_cleanup(deadline).await?;
         }
@@ -1242,6 +1252,10 @@ impl AdmittedProbeNativeFailure {
 #[derive(Default)]
 struct ProbeOriginalOwners {
     cutoff: ProbeEntryCutoff,
+    #[cfg(target_arch = "x86_64")]
+    pending_version_launch: Option<native_version::PendingLaunch>,
+    #[cfg(target_arch = "x86_64")]
+    native_version: native_version::VersionOwners,
     child: Option<tokio::process::Child>,
     job: Option<crate::process::ChildJob>,
     supervisor: Option<ProbeExecutionSupervisor>,
@@ -1264,6 +1278,10 @@ struct ProbeOriginalOwners {
 #[cfg(target_os = "linux")]
 impl ProbeOriginalOwners {
     fn has_original_owner(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if self.pending_version_launch.is_some() || self.native_version.occupied() {
+            return true;
+        }
         self.child.is_some()
             || self.job.is_some()
             || self.supervisor.is_some()
@@ -1278,6 +1296,8 @@ impl ProbeOriginalOwners {
     }
 
     async fn retry_cleanup(&mut self, deadline: std::time::Instant) -> std::io::Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        self.native_version.retry_cleanup(deadline).await?;
         // A child the failed collector already killed and reaped (its deadline
         // path ran `terminate_probe_session`) reports no pid. Its process group
         // is gone and its number may be reused, so it must not be signalled
@@ -1697,6 +1717,8 @@ enum ProbeSessionClosed {
     /// Killed, and every remaining member is an unreaped zombie.
     KilledOriginalGroupAndObservedDead,
     OriginalGroupAlreadyAbsent,
+    #[cfg(target_arch = "x86_64")]
+    OriginalNativeLeafRemoved(crate::process::containment::NativeDomainIdentity),
 }
 #[cfg(not(target_os = "linux"))]
 enum ProbeSessionClosed {}
@@ -1731,12 +1753,17 @@ impl FixedProbeRootClosed {
         self.exit_status.success()
             && self.identity.pid != 0
             && self.identity.start_marker != 0
-            && matches!(
-                self.session_closed,
+            && match self.session_closed {
                 ProbeSessionClosed::KilledOriginalGroupAndObservedAbsent
-                    | ProbeSessionClosed::KilledOriginalGroupAndObservedDead
-                    | ProbeSessionClosed::OriginalGroupAlreadyAbsent
-            )
+                | ProbeSessionClosed::KilledOriginalGroupAndObservedDead
+                | ProbeSessionClosed::OriginalGroupAlreadyAbsent => true,
+                #[cfg(target_arch = "x86_64")]
+                ProbeSessionClosed::OriginalNativeLeafRemoved(domain) => {
+                    domain.inode != 0
+                        && domain.cgroup_namespace_inode != 0
+                        && matches!(self.stdout_projection, FixedProbeRootOutput::Version)
+                }
+            }
             && match self.stdout_projection {
                 FixedProbeRootOutput::Version => {
                     !self.inherited_source && self.drained_stdout_bytes <= MAX_VERSION_BYTES
@@ -2151,6 +2178,9 @@ impl DecodeProbeIdentity {
         refinement_close_operation_id: Option<uuid::Uuid>,
         deadline: std::time::Instant,
         continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] native_version: Option<
+            VersionNativeLaunch,
+        >,
     ) -> Result<AdmittedProbeImage, AdmittedProbeNativeFailure> {
         if version_close_operation_id.is_nil()
             || refinement_close_operation_id
@@ -2171,6 +2201,8 @@ impl DecodeProbeIdentity {
         let custody = Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody {
             cutoff,
             refinement_close_operation_id,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            native_version,
             ..ProbeAdmittedCustody::default()
         }));
         let result = Self::discover_with_mode_recording(
@@ -3899,6 +3931,7 @@ impl LinuxProbeExecSupervisor {
     fn start(
         launch_mode: ProbeLaunchMode,
         launch_deadline: std::time::Instant,
+        stack_size: Option<usize>,
     ) -> std::io::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd};
 
@@ -3948,21 +3981,24 @@ impl LinuxProbeExecSupervisor {
         let paused_before = pause
             .as_ref()
             .map_or(Duration::ZERO, |control| control.paused_duration());
-        let worker = std::thread::Builder::new()
-            .name("plurx-probe-exec".to_owned())
-            .spawn(move || {
-                supervise_linux_probe_execs(
-                    worker_receiver,
-                    worker_stop,
-                    launch_mode,
-                    launch_deadline,
-                    read_permission,
-                    worker_read_cancel,
-                    worker_source_failure,
-                    pause,
-                    paused_before,
-                )
-            })?;
+        let builder = std::thread::Builder::new().name("plurx-probe-exec".to_owned());
+        let builder = match stack_size {
+            Some(bytes) => builder.stack_size(bytes),
+            None => builder,
+        };
+        let worker = builder.spawn(move || {
+            supervise_linux_probe_execs(
+                worker_receiver,
+                worker_stop,
+                launch_mode,
+                launch_deadline,
+                read_permission,
+                worker_read_cancel,
+                worker_source_failure,
+                pause,
+                paused_before,
+            )
+        })?;
         #[cfg(any(test, feature = "fixtures"))]
         let test_counter = launch_mode.supervisor_test_counter();
         #[cfg(any(test, feature = "fixtures"))]
@@ -4528,11 +4564,13 @@ impl LinuxProbeBootstrap {
         arguments: &[OsString],
         launch_mode: ProbeLaunchMode,
         deadline: std::time::Instant,
+        supervisor_stack_size: Option<usize>,
     ) -> std::io::Result<(Self, LinuxProbeExecSupervisor)> {
         let arguments = LinuxExecveArguments::new(arg0, arguments)?;
         let seccomp = build_linux_probe_seccomp()?;
         let post_transfer_seccomp = build_linux_probe_post_transfer_seccomp()?;
-        let supervisor = LinuxProbeExecSupervisor::start(launch_mode, deadline)?;
+        let supervisor =
+            LinuxProbeExecSupervisor::start(launch_mode, deadline, supervisor_stack_size)?;
         let bootstrap = Self {
             arguments,
             seccomp,
@@ -4571,7 +4609,7 @@ impl LinuxProbeBootstrap {
 
 /// Fixed FFprobe invocations can use atomic native entry while preserving
 /// their existing sealed bootstrap and input descriptor manifest.
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) struct NativeFixedProbe {
     bootstrap: LinuxProbeBootstrap,
     descriptors: Arc<crate::process::source_lifetime::DescriptorManifest>,
@@ -4580,7 +4618,7 @@ pub(super) struct NativeFixedProbe {
     class: crate::process::ChildClass,
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl NativeFixedProbe {
     fn version(
         executable: &ExecutableSnapshot,
@@ -4598,6 +4636,7 @@ impl NativeFixedProbe {
         )
     }
 
+    #[cfg(test)]
     fn source_document(
         probe: &DecodeProbeIdentity,
         held_source: &std::fs::File,
@@ -4663,9 +4702,14 @@ impl NativeFixedProbe {
             )
         };
         let descriptors = prepare_probe_descriptors(&mappings, stdio)?;
-        let (bootstrap, supervisor) =
-            LinuxProbeBootstrap::prepare(arg0.as_os_str(), &args, launch_mode, deadline)
-                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+        let (bootstrap, supervisor) = LinuxProbeBootstrap::prepare(
+            arg0.as_os_str(),
+            &args,
+            launch_mode,
+            deadline,
+            Some(NATIVE_VERSION_SUPERVISOR_STACK_BYTES),
+        )
+        .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
         let mut supervisor = ProbeExecutionSupervisor::linux(supervisor);
         supervisor.retirement = retirement;
         supervisor.retain_retirement_until_source_restored = document;
@@ -4805,9 +4849,14 @@ fn configure_probe_execution_untracked(
     let _ = launch_deadline;
     #[cfg(target_os = "linux")]
     let (bootstrap, production_supervisor) = if launch_mode.is_production() {
-        let (bootstrap, supervisor) =
-            LinuxProbeBootstrap::prepare(arg0.as_os_str(), arguments, launch_mode, launch_deadline)
-                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+        let (bootstrap, supervisor) = LinuxProbeBootstrap::prepare(
+            arg0.as_os_str(),
+            arguments,
+            launch_mode,
+            launch_deadline,
+            None,
+        )
+        .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
         (Some(bootstrap), Some(supervisor))
     } else {
         (None, None)
@@ -5823,6 +5872,30 @@ async fn probe_version_with_deadline_on_recording(
                 ));
             }
             return Ok(output.stdout);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(custody) = _admitted_custody.as_ref() {
+            let selected = custody
+                .lock()
+                .map_err(|_| DecodeFactError::CacheInvariant)?
+                .native_version
+                .clone();
+            if let Some(selected) = selected {
+                if !matches!(launch_mode, ProbeLaunchMode::Production) {
+                    return Err(DecodeFactError::CacheInvariant);
+                }
+                let (record, close_operation_id) = record.ok_or(DecodeFactError::CacheInvariant)?;
+                return native_version::collect(
+                    selected,
+                    executable,
+                    configured_path,
+                    launch_deadline,
+                    record,
+                    close_operation_id,
+                    Arc::clone(custody),
+                )
+                .await;
+            }
         }
         let executable_fd = executable.as_file().as_raw_fd();
         let arguments = vec![OsString::from("-version")];

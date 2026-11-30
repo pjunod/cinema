@@ -14,6 +14,8 @@ use crate::process::fixed_probe::{
 };
 
 pub(super) struct PlanningTasks {
+    #[cfg(target_arch = "x86_64")]
+    native_version: Option<crate::process::fixed_probe::VersionNativeLaunch>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     pub(super) probe_plan: v2::FixedProbeDiscoverTaskV1,
     pub(super) refinement_arm: Option<v2::FixedProbeRefinementArmV2>,
@@ -266,6 +268,8 @@ struct EngineTaskInput {
 }
 
 struct ProbeTaskInput {
+    #[cfg(target_arch = "x86_64")]
+    native_version: Option<crate::process::fixed_probe::VersionNativeLaunch>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     binding: ReservationBinding,
     member: Uuid,
@@ -340,6 +344,8 @@ async fn original_probe_task(
             input.document_close,
             input.refinement_close,
             input.continuous_entry_deadline,
+            #[cfg(target_arch = "x86_64")]
+            input.native_version,
         )
         .await
     }
@@ -551,6 +557,8 @@ impl PreparedPlanningTasks {
             .as_ref()
             .map(|arm| PlanningObservation::new(arm.root_member_id.uuid()));
         Self(PlanningTasks {
+            #[cfg(target_arch = "x86_64")]
+            native_version: planned.native_version,
             continuous_entry_deadline: None,
             probe_observed: None,
             engine_observed: None,
@@ -791,6 +799,8 @@ impl NodeResourceRuntime {
             task.probe_join_operation = Some(probe_join);
             task.engine_join_operation = Some(engine_join);
             let input = ProbeTaskInput {
+                #[cfg(target_arch = "x86_64")]
+                native_version: task.native_version.take(),
                 continuous_entry_deadline: task.continuous_entry_deadline.clone(),
                 binding,
                 member: task.probe_plan.member_id.uuid(),

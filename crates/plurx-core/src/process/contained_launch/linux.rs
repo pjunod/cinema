@@ -48,7 +48,7 @@ pub(super) struct PreparedChild<'spec> {
     environment: Vec<*const libc::c_char>,
     sandbox: Option<&'spec super::sandbox::PreparedSandbox>,
     priority: Option<LinuxChildPriority>,
-    #[cfg(all(test, target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     fixed_probe: Option<&'spec crate::process::fixed_probe::NativeFixedProbe>,
 }
 
@@ -80,12 +80,12 @@ impl<'spec> PreparedChild<'spec> {
             environment,
             sandbox: spec.sandbox.as_ref(),
             priority: class.map(|class| LinuxChildPriority::new(class.policy())),
-            #[cfg(all(test, target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             fixed_probe: None,
         })
     }
 
-    #[cfg(all(test, target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     pub(super) fn new_fixed_probe(
         probe: &'spec crate::process::fixed_probe::NativeFixedProbe,
         scratch: &mut super::LaunchScratch,
@@ -249,7 +249,7 @@ impl<'spec> PreparedChild<'spec> {
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
             unsafe { fail(error_fd, 5) }
         }
-        #[cfg(all(test, target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         if let Some(probe) = self.fixed_probe {
             let errno = probe
                 .execute_in_domain()

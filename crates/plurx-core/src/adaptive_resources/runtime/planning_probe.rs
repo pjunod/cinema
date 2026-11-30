@@ -652,6 +652,31 @@ impl NodeResourceRuntime {
 }
 
 impl NodeResourceRuntime {
+    /// Prepare process-wide support before reserving the adaptive planning
+    /// roles. The original P registration stays synchronous and no request
+    /// root or source enters during this support preparation.
+    pub async fn prepare_adaptive_fixed_planning_probe(
+        self: &Arc<Self>,
+        request: FixedPlanningProbeRequest,
+        deadline: Instant,
+    ) -> Result<FixedPlanningProbeOwner, FixedPlanningProbeError> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(limits) = self.adaptive_planning_version_limits() {
+            let factory = self
+                .prepare_native_factory(deadline, None)
+                .await
+                .map_err(|error| {
+                    OperationError::BeforeReservation(
+                        super::operations::PreReservationRefusal::Admission(error),
+                    )
+                })?;
+            let selected = crate::process::fixed_probe::VersionNativeLaunch { factory, limits };
+            return plan::prepare_selected(self, request, deadline, Some(selected))
+                .map_err(Into::into);
+        }
+        self.prepare_fixed_planning_probe(request, deadline)
+    }
+
     pub fn prepare_fixed_planning_probe(
         self: &Arc<Self>,
         request: FixedPlanningProbeRequest,

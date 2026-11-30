@@ -146,7 +146,15 @@ async fn original_hevc_planning_settles_both_source_aliases_and_keeps_report_cha
     request.ffmpeg_program = std::env::var("PLURX_TEST_FFMPEG").expect("installed FFmpeg");
     request.selected_stream = ProbeStreamSelection::Absolute(0);
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut owner = prepare_with_refinement(&runtime, request, deadline, true).expect("P/M owner");
+    let mut owner = prepare_with_refinement(
+        &runtime,
+        request,
+        deadline,
+        true,
+        #[cfg(target_arch = "x86_64")]
+        None,
+    )
+    .expect("P/M owner");
     let full_charge = runtime.accounting().expect("P/M charge").used;
     assert_eq!(full_charge.processes, 5);
     owner
@@ -185,6 +193,92 @@ async fn original_hevc_planning_settles_both_source_aliases_and_keeps_report_cha
         .expect("no retained runtime alias")
         .drain()
         .unwrap();
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires the isolated capped cgroup and packaged HEVC control media"]
+async fn adaptive_planning_version_retires_its_original_contained_root() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir().expect("original durable runtime");
+    let mut runtime = fixture_runtime(root.path());
+    let cgroup = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private native cgroup"),
+    );
+    let setup = Arc::get_mut(&mut runtime).expect("original unopened runtime");
+    setup.rendition_root = Some(root.path().to_owned());
+    setup
+        .configure_finite_native_root(Some(cgroup.clone()), None)
+        .expect("inspect private cgroup");
+    let limits = setup
+        .adaptive_planning_version_limits()
+        .expect("original version leaf caps");
+    assert_eq!(limits.tasks(), 8);
+    let child_count = || {
+        std::fs::read_dir(&cgroup)
+            .expect("owned cgroup directory")
+            .map(|child| {
+                child
+                    .expect("cgroup child")
+                    .file_type()
+                    .expect("cgroup child type")
+            })
+            .filter(std::fs::FileType::is_dir)
+            .count()
+    };
+    let initial_children = child_count();
+    let mut request = request(root.path());
+    let source = std::env::var_os("PLURX_QUAL_FEL_AUTHORED_SOURCE").expect("authored source");
+    let metadata = std::fs::metadata(&source).expect("authored source metadata");
+    request.source.path = source.into();
+    request.source.scanner_size = i64::try_from(metadata.len()).expect("source size");
+    request.source.scanner_mtime = metadata.mtime();
+    request.probe_program_locator = std::env::var("PLURX_BOUND_FFPROBE").expect("bound FFprobe");
+    request.ffmpeg_program = std::env::var("PLURX_TEST_FFMPEG").expect("installed FFmpeg");
+    request.selected_stream = ProbeStreamSelection::Absolute(0);
+    request.prearm_hevc_configuration = true;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut owner = runtime
+        .prepare_adaptive_fixed_planning_probe(request, deadline)
+        .await
+        .expect("prepare exact native support before original adaptive P");
+    let full_charge = runtime.accounting().expect("original charge");
+    assert_eq!(
+        full_charge.used.processes,
+        5 + u64::from(limits.tasks() - 1)
+    );
+    assert_eq!(full_charge.unknown_peak_producers, 1);
+    assert_eq!(
+        child_count(),
+        initial_children,
+        "no version leaf during preparation"
+    );
+    owner.prepare_inputs(deadline).await.expect("retain source");
+    let report = owner
+        .collect_and_refine(deadline)
+        .await
+        .expect("actual original planning receipts");
+    assert_eq!(
+        report.facts().scan_type(),
+        crate::domain::ScanType::Progressive
+    );
+    assert_eq!(
+        child_count(),
+        initial_children,
+        "exact version leaf removed before completion"
+    );
+    owner
+        .finish_native(deadline)
+        .await
+        .expect("close actual distributed P resources");
+    assert_eq!(runtime.accounting().expect("close state").used.processes, 0);
+    drop(report);
+    let mut cleanup = owner.into_cleanup();
+    cleanup
+        .finish_retirement(deadline)
+        .await
+        .expect("release original report charge");
+    assert!(cleanup.known_closed());
 }
 
 async fn expired_continuous_planning_closes_without_entry(arm_hevc_configuration: bool) {

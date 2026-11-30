@@ -1697,7 +1697,8 @@ impl super::TranscodeManager {
         // Admission is synchronous. Register its sole original selector in
         // the already visible attempt entry before the first P native await.
         let owner = runtime
-            .prepare_fixed_planning_probe(request, deadline)
+            .prepare_adaptive_fixed_planning_probe(request, deadline)
+            .await
             .map_err(|error| format!("admitting adaptive fixed planning: {error}"))?;
         *planning = PlanningState::Original(owner);
         let PlanningState::Original(owner) = &mut *planning else {

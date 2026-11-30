@@ -709,10 +709,22 @@ pub(super) fn launch(
     launch_borrowed(domain, &spec, None)
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn fixed_version_domain_projection() -> (u64, u64) {
+    let requested_bytes = crate::process::containment::NativeDomainRoot::domain_projection()
+        + std::mem::size_of::<LaunchScratch>()
+        + std::mem::size_of::<linux::PreparedChild<'static>>();
+    // Sixteen retained interfaces, three transient verification readers,
+    // the entry seed, original and reader pidfds, two pipe pairs, and the
+    // child's high copies of null, stdout and the exec report writer.
+    let handles = 16 + 3 + 1 + 2 + 2 * 2 + 3;
+    (requested_bytes as u64, handles)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[allow(
     clippy::result_large_err,
-    reason = "Keep the fixture's original domain inline."
+    reason = "Keep the original domain inline on launch refusal."
 )]
 pub(super) fn launch_fixed_probe(
     domain: OwnedNativeDomain,
@@ -730,7 +742,7 @@ pub(super) fn launch_fixed_probe(
 
 enum EntryProgram<'a> {
     Finite(&'a SealedLaunchSpec, Option<super::priority::ChildClass>),
-    #[cfg(all(test, target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     FixedProbe(&'a super::fixed_probe::NativeFixedProbe),
 }
 
@@ -738,7 +750,7 @@ impl EntryProgram<'_> {
     fn validate(&self) -> io::Result<()> {
         match self {
             Self::Finite(spec, _) => spec.validate(),
-            #[cfg(all(test, target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             Self::FixedProbe(_) => Ok(()),
         }
     }
@@ -746,7 +758,7 @@ impl EntryProgram<'_> {
     fn has_stderr_pipe(&self) -> bool {
         match self {
             Self::Finite(_, _) => true,
-            #[cfg(all(test, target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             Self::FixedProbe(probe) => probe.has_stderr_pipe(),
         }
     }
@@ -789,7 +801,7 @@ fn launch_prepared(
             EntryProgram::Finite(spec, class) => {
                 linux::PreparedChild::new(spec, &mut scratch, class)?
             }
-            #[cfg(all(test, target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             EntryProgram::FixedProbe(probe) => {
                 linux::PreparedChild::new_fixed_probe(probe, &mut scratch)?
             }

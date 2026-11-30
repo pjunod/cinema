@@ -1177,6 +1177,8 @@ async fn admitted_static_probe_fixture_with_refinement(
         refinement,
         std::time::Instant::now() + Duration::from_secs(10),
         None,
+        #[cfg(target_arch = "x86_64")]
+        None,
     )
     .await?;
     let catalog =
@@ -1264,6 +1266,8 @@ async fn admitted_hevc_configuration_joins_a_separately_prearmed_original_root()
         uuid::Uuid::new_v4(),
         Some(refinement),
         std::time::Instant::now() + Duration::from_secs(10),
+        None,
+        #[cfg(target_arch = "x86_64")]
         None,
     )
     .await
@@ -1894,6 +1898,8 @@ async fn admitted_probe_expiry_refuses_before_opening_any_original_owner() {
         uuid::Uuid::new_v4(),
         None,
         std::time::Instant::now(),
+        None,
+        #[cfg(target_arch = "x86_64")]
         None,
     )
     .await

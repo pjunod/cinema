@@ -29,6 +29,9 @@ pub(in crate::adaptive_resources::runtime) struct PlanningTaskPlan {
     pub(in crate::adaptive_resources::runtime) refinement_arm:
         Option<v2::FixedProbeRefinementArmV2>,
     pub(in crate::adaptive_resources::runtime) engine_plan: v2::FixedPlanningEngineTaskV1,
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::adaptive_resources::runtime) native_version:
+        Option<crate::process::fixed_probe::VersionNativeLaunch>,
 }
 
 // All callers in this module precede the single initialized preparation
@@ -76,8 +79,32 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
     request: FixedPlanningProbeRequest,
     deadline: Instant,
 ) -> Result<FixedPlanningProbeOwner, OperationError> {
+    prepare_selected(
+        runtime,
+        request,
+        deadline,
+        #[cfg(target_arch = "x86_64")]
+        None,
+    )
+}
+
+pub(in crate::adaptive_resources::runtime) fn prepare_selected(
+    runtime: &Arc<NodeResourceRuntime>,
+    request: FixedPlanningProbeRequest,
+    deadline: Instant,
+    #[cfg(target_arch = "x86_64")] native_version: Option<
+        crate::process::fixed_probe::VersionNativeLaunch,
+    >,
+) -> Result<FixedPlanningProbeOwner, OperationError> {
     let arm_hevc_configuration = request.prearm_hevc_configuration;
-    prepare_with_refinement(runtime, request, deadline, arm_hevc_configuration)
+    prepare_with_refinement(
+        runtime,
+        request,
+        deadline,
+        arm_hevc_configuration,
+        #[cfg(target_arch = "x86_64")]
+        native_version,
+    )
 }
 
 fn prepare_with_refinement(
@@ -85,6 +112,9 @@ fn prepare_with_refinement(
     request: FixedPlanningProbeRequest,
     deadline: Instant,
     arm_hevc_configuration: bool,
+    #[cfg(target_arch = "x86_64")] native_version: Option<
+        crate::process::fixed_probe::VersionNativeLaunch,
+    >,
 ) -> Result<FixedPlanningProbeOwner, OperationError> {
     if !cfg!(target_os = "linux")
         || Instant::now() >= deadline
@@ -312,6 +342,19 @@ fn prepare_with_refinement(
         retained_memory_bytes: metadata_bytes,
     };
 
+    #[cfg(target_arch = "x86_64")]
+    let (native_version_bytes, native_version_handles, native_version_extra_tasks) =
+        match native_version.as_ref() {
+            Some(version) => {
+                let (bytes, handles) =
+                    crate::process::fixed_probe::version_containment_projection(version.limits)
+                        .ok_or_else(invalid)?;
+                (bytes, handles, u64::from(version.limits.tasks() - 1))
+            }
+            None => (0, 0, 0),
+        };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (native_version_bytes, native_version_handles, native_version_extra_tasks) = (0, 0, 0);
     // File handles are charged for all prearmed slots, including dependency
     // slots that will later prove never entered. Kernel task peaks and native
     // producer memory remain explicitly unknown under P's serialized claim.
@@ -323,6 +366,7 @@ fn prepare_with_refinement(
         profile.engine_inherited_child_file_slots,
         profile.pipe_reader_slots,
         multiply(profile.original_root_slots, 2)?,
+        native_version_handles,
     ])?;
     let p_memory = add([
         profile.max_probe_image_bytes,
@@ -333,6 +377,7 @@ fn prepare_with_refinement(
         multiply(profile.max_engine_command_output_bytes, 4)?,
         profile.engine_hash_buffer_bytes,
         profile.retained_custody_bytes,
+        native_version_bytes,
         super::super::operations::planning_settlement::registered_planning_preflight_bytes()
             .ok_or_else(invalid)?,
         u64::try_from(request.requested_heap_bytes().ok_or_else(invalid)?)
@@ -355,7 +400,7 @@ fn prepare_with_refinement(
                     cpu_ns_per_second: 2_000_000_000,
                     peak_memory_bytes: p_memory,
                     handles: p_handles,
-                    processes: profile.original_root_slots,
+                    processes: add([profile.original_root_slots, native_version_extra_tasks])?,
                     ..ResourceVector::default()
                 }),
                 limit_epoch: epoch,
@@ -467,6 +512,8 @@ fn prepare_with_refinement(
             probe_plan,
             refinement_arm,
             engine_plan,
+            #[cfg(target_arch = "x86_64")]
+            native_version,
         },
         request,
     );
