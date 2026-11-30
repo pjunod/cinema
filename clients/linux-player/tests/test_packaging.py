@@ -315,6 +315,8 @@ class PrivateBuild(unittest.TestCase):
         control = read("debian/control")
         depends = re.search(r"^Depends: (.*)$", control, re.M).group(1).split(", ")
         self.assertIn("mpv", depends)
+        recommends = re.search(r"^Recommends: (.*)$", control, re.M).group(1).split(", ")
+        self.assertIn("plurx-cinema-jellyfin-runtime", recommends)
         self.assertNotIn("Built-Using:", control)
         self.assertNotIn("libdovi", control)
         rules = read("debian/rules")
@@ -338,7 +340,9 @@ class PrivateBuild(unittest.TestCase):
         self.assertIn("wp_color_manager_v1 in HDR mode", control)
         self.assertIn("reports the panel's real luminance", control)
         self.assertIn("require the native-dovi-api-1 compiled capability", control)
-        self.assertIn("Recommends: desktop-file-utils, mesa-vulkan-drivers | vulkan-icd", control)
+        recommends = re.search(r"^Recommends: (.*)$", control, re.M).group(1).split(", ")
+        self.assertIn("desktop-file-utils", recommends)
+        self.assertIn("mesa-vulkan-drivers | vulkan-icd", recommends)
 
     def test_libplacebo_is_linked_in_renamed_and_hidden(self):
         # The system FFmpeg's libavfilter loads the system libplacebo into
