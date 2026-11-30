@@ -2774,6 +2774,7 @@ impl OriginalDisposableSourceRead {
         self.pressure.cancel.clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn cleanup_unknown(&self) -> bool {
         self.pressure.cleanup_unknown()
     }

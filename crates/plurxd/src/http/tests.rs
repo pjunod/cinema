@@ -2549,7 +2549,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
         &compact_handler(
             system,
             "pub async fn library_shape",
-            "pub async fn probe_storage",
+            "async fn probe_storage",
         ),
         &["media_shape"],
     );
@@ -21832,28 +21832,22 @@ async fn a_dvb_subtitle_is_an_image_track_on_every_native_route() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "track {index}: {body}");
     }
 
-    // And neither is a translation source.
-    for index in [0, 1] {
-        let (status, body) = call(
-            &app,
-            post(
-                &format!("/api/v1/files/{file}/subtitles/{index}/translation"),
-                Some(&admin),
-                serde_json::json!({
-                    "version": 1,
-                    "request_id": uuid::Uuid::new_v4().to_string(),
-                    "source_size": "99",
-                    "source_mtime": "1",
-                    "source_language": "deu",
-                    "target_language": "en",
-                    "model_id": crate::subtitle_text_translation::MODEL_ID,
-                }),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "track {index}: {body}");
-        assert_eq!(body["code"], "subtitle_not_text", "track {index}: {body}");
-    }
+    // Neither is an input for the unified text-translation route.
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/files/{file}/ai-subtitles"),
+            Some(&admin),
+            serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "target": "en",
+                "route": "text",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "subtitle_not_text", "{body}");
 }
 
 /// The reported defect, end to end: a Blu-ray remux whose English PGS

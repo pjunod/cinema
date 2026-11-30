@@ -755,7 +755,11 @@ impl OfflineManager {
             }
         };
 
-        let subtitle = match (package.subtitle_mode.as_str(), package.subtitle_index) {
+        let mode = subtitle_mode(&package);
+        let subtitle_index = native_subtitle_slot(&package)
+            .or(package.subtitle_index)
+            .and_then(|index| selected_subtitle_index(&package, &file, index));
+        let subtitle = match (mode, subtitle_index) {
             ("none", _) => OfflineSubtitle::None,
             ("native", Some(index)) => OfflineSubtitle::Native(index),
             ("burned", Some(index)) => OfflineSubtitle::Burn(index),
@@ -909,8 +913,8 @@ impl OfflineManager {
         let mut actual_bytes = produced
             .bytes
             .saturating_add(master_playlist(package).len() as i64);
-        if package.subtitle_mode == "native" {
-            let Some(index) = package.subtitle_index else {
+        if subtitle_mode(package) == "native" {
+            let Some(index) = native_subtitle_slot(package) else {
                 self.fail(
                     package,
                     "extracting_subtitles",
@@ -921,14 +925,15 @@ impl OfflineManager {
                 .await;
                 return;
             };
-            let sidecar = crate::subtitles::vtt_path_for_identity(
-                self.transcode.subtitle_cache_dir(),
-                package.file_id,
-                index,
-                package.source_size,
-                package.source_mtime,
-            );
-            match tokio::fs::metadata(sidecar).await {
+            let sidecar =
+                match subtitle_sidecar_path(self.transcode.subtitle_cache_dir(), package, index) {
+                    Some(path) => tokio::fs::metadata(path).await,
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid subtitle digest",
+                    )),
+                };
+            match sidecar {
                 Ok(metadata) => {
                     actual_bytes = actual_bytes
                         .saturating_add(metadata.len() as i64)
@@ -1030,6 +1035,82 @@ impl OfflineManager {
     }
 }
 
+fn stored_subtitle_identity(package: &OfflinePackage) -> Option<&str> {
+    package
+        .subtitle_cache_identity
+        .as_deref()
+        .filter(|identity| *identity != plurx_core::domain::EMBEDDED_SUBTITLE_CACHE_IDENTITY)
+}
+
+// The old reader only understands the legacy ordinal fields. A saved subtitle
+// has one package-local slot and leaves those fields Off for older readers.
+pub(crate) fn subtitle_mode(package: &OfflinePackage) -> &str {
+    if stored_subtitle_identity(package).is_some() {
+        "native"
+    } else {
+        &package.subtitle_mode
+    }
+}
+
+pub(crate) fn native_subtitle_slot(package: &OfflinePackage) -> Option<i64> {
+    if stored_subtitle_identity(package).is_some() {
+        Some(0)
+    } else if package.subtitle_mode == "native" {
+        package.subtitle_index
+    } else {
+        None
+    }
+}
+
+pub(crate) fn selected_subtitle_index(
+    package: &OfflinePackage,
+    file: &plurx_core::domain::MediaFile,
+    index: i64,
+) -> Option<i64> {
+    if let Some(digest) = stored_subtitle_identity(package) {
+        let embedded = file
+            .subtitle_streams
+            .len()
+            .checked_sub(file.downloaded_subtitles.len())?;
+        let offset = file
+            .downloaded_subtitles
+            .iter()
+            .position(|track| crate::subtitles::stored_subtitle_digest(track) == digest)?;
+        return i64::try_from(embedded + offset).ok();
+    }
+    // Old packages and embedded streams use the source's immutable ordinal.
+    // A downloaded slot without a snapshot cannot safely be rebuilt.
+    (file.downloaded_subtitle(index).is_none()
+        && file
+            .subtitle_streams
+            .iter()
+            .any(|track| track.index == index))
+    .then_some(index)
+}
+
+pub(crate) fn subtitle_sidecar_path(
+    dir: &std::path::Path,
+    package: &OfflinePackage,
+    index: i64,
+) -> Option<std::path::PathBuf> {
+    if let Some(digest) = stored_subtitle_identity(package) {
+        return crate::subtitles::stored_vtt_path(
+            dir,
+            package.file_id,
+            package.source_size,
+            package.source_mtime,
+            digest,
+        );
+    }
+    Some(crate::subtitles::vtt_path_for_identity(
+        dir,
+        package.file_id,
+        index,
+        package.source_size,
+        package.source_mtime,
+    ))
+}
+
 pub fn master_playlist(package: &OfflinePackage) -> String {
     let rung = crate::transcode::ladder(Some(package.target_height))
         .into_iter()
@@ -1037,18 +1118,15 @@ pub fn master_playlist(package: &OfflinePackage) -> String {
     let (peak, average) = rung
         .map(|rung| (rung.peak_kbps * 1000, rung.total_kbps * 1000))
         .unwrap_or((1, 1));
-    let subtitles = if package.subtitle_mode == "native" {
-        package.subtitle_index.map(|index| {
-            let language = package.subtitle_language.as_deref().unwrap_or("und");
-            format!(
-                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Downloaded\",\
+    let subtitles = native_subtitle_slot(package).map(|index| {
+        let language = package.subtitle_language.as_deref().unwrap_or("und");
+        format!(
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Downloaded\",\
                  DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"{language}\",\
                  URI=\"subs/{index}/index.m3u8\"\n"
-            )
-        })
-    } else {
-        None
-    };
+        )
+    });
+    let has_subtitles = subtitles.is_some();
     let resolution = match (package.output_width, package.output_height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => {
             format!(",RESOLUTION={width}x{height}")
@@ -1059,7 +1137,7 @@ pub fn master_playlist(package: &OfflinePackage) -> String {
         "#EXTM3U\n#EXT-X-VERSION:3\n{}#EXT-X-STREAM-INF:BANDWIDTH={peak},\
          AVERAGE-BANDWIDTH={average},CLOSED-CAPTIONS=NONE{}{resolution}\nindex.m3u8\n",
         subtitles.unwrap_or_default(),
-        if package.subtitle_mode == "native" {
+        if has_subtitles {
             ",SUBTITLES=\"subs\""
         } else {
             ""
@@ -1245,6 +1323,7 @@ mod tests {
             audio_offset_ms: 0,
             subtitle_index,
             subtitle_language: subtitle_index.map(|_| "en".into()),
+            subtitle_cache_identity: None,
             subtitle_mode: subtitle_mode.into(),
             estimated_bytes: 100,
             reserved_bytes: 120,
@@ -1322,6 +1401,7 @@ mod tests {
             audio_offset_ms: 0,
             subtitle_index: index,
             subtitle_language: index.map(|_| "en".to_owned()),
+            subtitle_cache_identity: None,
             subtitle_mode: mode.into(),
             state: "preparing".into(),
             phase: "transcoding".into(),
@@ -1359,6 +1439,62 @@ mod tests {
         );
         assert!(!master.contains("SUBTITLES="), "{master}");
         assert!(!master.contains("RESOLUTION="), "{master}");
+    }
+
+    #[tokio::test]
+    async fn offline_saved_subtitle_keeps_its_bytes_when_the_original_ordinal_moves() {
+        use plurx_core::domain::{DownloadedSubtitle, SubtitleStream};
+
+        let fixture = seeded_fixture().await;
+        let mut file = fixture.file.clone();
+        let selected = DownloadedSubtitle {
+            source_size: file.size,
+            source_mtime: file.mtime,
+            provider_file_id: 20,
+            transcription: None,
+            text_translation: None,
+            language: "en".into(),
+            title: "Selected".into(),
+            hearing_impaired: false,
+            forced: false,
+            vtt: "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nSelected\n".into(),
+        };
+        let mut other = selected.clone();
+        other.provider_file_id = 21;
+        other.vtt = other.vtt.replace("Selected", "Different caption");
+        file.subtitle_streams = vec![SubtitleStream {
+            index: 0,
+            codec: "webvtt".into(),
+            ..Default::default()
+        }];
+        file.downloaded_subtitles = vec![selected.clone()];
+        let mut package = package("none", None);
+        package.file_id = file.id;
+        package.source_size = file.size;
+        package.source_mtime = file.mtime;
+        package.subtitle_cache_identity = Some(crate::subtitles::stored_subtitle_digest(&selected));
+        package.subtitle_language = Some("en".into());
+        assert!(master_playlist(&package).contains("subs/0/index.m3u8"));
+        let mut without_identity = package.clone();
+        without_identity.subtitle_cache_identity = None;
+        assert!(!master_playlist(&without_identity).contains("SUBTITLES="));
+        let cache = fixture.manager.transcode.subtitle_cache_dir();
+        let bound = subtitle_sidecar_path(cache, &package, 0)
+            .expect("package binds the selected subtitle sidecar");
+        assert_eq!(bound, crate::subtitles::vtt_path(cache, &file, 0));
+
+        file.subtitle_streams.push(SubtitleStream {
+            index: 1,
+            codec: "webvtt".into(),
+            ..Default::default()
+        });
+        file.downloaded_subtitles.insert(0, other);
+        assert_eq!(selected_subtitle_index(&package, &file, 0), Some(1));
+        assert_ne!(bound, crate::subtitles::vtt_path(cache, &file, 0));
+        assert_eq!(bound, crate::subtitles::vtt_path(cache, &file, 1));
+        file.subtitle_streams.pop();
+        file.downloaded_subtitles.pop();
+        assert_eq!(selected_subtitle_index(&package, &file, 0), None);
     }
 
     #[test]
@@ -1512,6 +1648,7 @@ mod tests {
             audio_offset_ms: 0,
             subtitle_index: None,
             subtitle_language: None,
+            subtitle_cache_identity: None,
             subtitle_mode: "none".into(),
             estimated_bytes: 100,
             reserved_bytes: 120,
@@ -1663,6 +1800,7 @@ mod tests {
             audio_offset_ms: package.audio_offset_ms,
             subtitle_index: package.subtitle_index,
             subtitle_language: package.subtitle_language.clone(),
+            subtitle_cache_identity: package.subtitle_cache_identity.clone(),
             subtitle_mode: package.subtitle_mode.clone(),
             estimated_bytes: package.estimated_bytes,
             reserved_bytes: package.reserved_bytes,
@@ -1955,6 +2093,7 @@ mod tests {
             audio_offset_ms: 0,
             subtitle_index: None,
             subtitle_language: None,
+            subtitle_cache_identity: None,
             subtitle_mode: "none".into(),
             estimated_bytes: 100,
             reserved_bytes: 120,
@@ -2091,6 +2230,7 @@ mod tests {
             audio_offset_ms: 0,
             subtitle_index: None,
             subtitle_language: None,
+            subtitle_cache_identity: None,
             subtitle_mode: "none".into(),
             estimated_bytes: 100,
             reserved_bytes: 120,

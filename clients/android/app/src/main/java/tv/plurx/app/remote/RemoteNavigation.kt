@@ -221,7 +221,7 @@ internal object RemoteRoutes {
         "library/{ids}/{name}", "shared-libraries" -> "library"
         "detail/{id}" -> "details"
         "search" -> "search"
-        "player/{itemId}/{fileId}/{startMs}?audio={audio}&subtitle={subtitle}&returnChannel={returnChannel}", "live-tv?channel={channel}" -> "playback"
+        "player/{itemId}/{fileId}/{startMs}?audio={audio}&subtitle={subtitle}&subtitleId={subtitleId}&returnChannel={returnChannel}", "live-tv?channel={channel}" -> "playback"
         else -> "restricted"
     }
 }

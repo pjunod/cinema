@@ -884,7 +884,7 @@ async function play(fileId, title, resumeMs, knownDurMs, meta, reservedOpenAttem
     title:"Reading media…",detail:"checking the file on the server"});
   const decided=await decideForPlay(attempt);
   if(!decided) return;
-  const prepared=preparePlayOutgoing(attempt,decided.decision);
+  const prepared=preparePlayOutgoing(attempt,decided.decision,decided.selection);
   const openedPlayer=PLAYER=buildPlayer(attempt,decided,prepared);
   const openIsAttached=()=>attempt.openIsCurrent()&&PLAYER===openedPlayer
     &&PLAYER.openToken===attempt.openAttempt.token;
@@ -897,6 +897,8 @@ async function play(fileId, title, resumeMs, knownDurMs, meta, reservedOpenAttem
   if(attached!==true && !await attached) return;
   finishPlayAttach(attempt,prepared,openedPlayer,openIsAttached);
 }
+/** @type {{attempt:any,fileId:Player["fileId"],predecessor:Player|null,wantsPlayback:boolean,afterSubtitleBurnRemoval?:(player:Player)=>void}|null} */
+play.pendingIntent=null;
 function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAttempt,retryIntent){
   WATCH_CLOSE_PROMISE=null;
   cancelNextEpisodePreparation(PLAYER);
@@ -962,7 +964,7 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
       }else{
         // The sharing host refused the file itself for a copy: a retry meets
         // the same refusal. Offer the conversion instead; the viewer chooses.
-        const copyRefused=error&&(error.code==="copy_range_input_limit"||error.code==="copy_target_exceeded"||error.code==="copy_observation_skew"||error.code==="hevc_configuration_unsupported");
+        const copyRefused=error&&(error.code==="copy_range_input_limit"||error.code==="copy_target_exceeded"||error.code==="copy_observation_skew"||error.code==="hevc_configuration_unsupported"||error.code==="source_declaration_unsupported");
         const convertible=copyRefused&&PLAYER&&PLAYER.method!=="transcode";
         if(convertible)PLAYER.surfaceTranscodeReason="stall-manual";
         stopPlayerForExhaustion();
@@ -978,6 +980,9 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
     // decoder callbacks cannot attach over its loading phase.
     PLAYER._seekToken=(PLAYER._seekToken||0)+1;
     PLAYER.pendingMediaChange=null;
+    // Fence callbacks that can change the stream immediately. The predecessor
+    // still presents this attachment's picture and captions until teardown.
+    if(PLAYER===predecessor&&PLAYER.mediaAttachment)PLAYER.retainedCaptionAttachment=PLAYER.mediaAttachment;
     PLAYER.mediaAttachment=null;
     PLAYER.retiringOpenAttempt=openAttempt;
   }
@@ -1052,6 +1057,9 @@ function capturePlayInputs(fileId,meta,retryIntent){
 async function decideForPlay(attempt){
   const {fileId,preparation,selection,openIsCurrent,failPreparation}=attempt;
   const requestSelection={...(selection||{}),audio_offset_ms:attempt.sessionAudioOffset||0};
+  // A stored WebVTT track cannot require a burn. Its former index could now
+  // belong to a bitmap track or be out of range, so resolve its ID after the read.
+  if(selection?.subtitleTrackId)requestSelection.subtitle=-1;
   // The selection travels WITH the decision, so `method`, `reasons`, `delivery`
   // and the marked default tracks all describe the tracks that are about to
   // play. Asking for the policy default and correcting afterwards is what used
@@ -1111,10 +1119,19 @@ async function decideForPlay(attempt){
       }
     }
   }
-  return {decision,retestDecodeLimit,learnedLimitView};
+  let resolved=selection;
+  if(selection?.subtitleTrackId){
+    const track=decision.subtitles?.find(row=>row.downloaded_subtitle_id===selection.subtitleTrackId);
+    resolved={...selection,subtitle:track?.index??-1};
+    if(!track){
+      delete resolved.subtitleTrackId;
+      delete resolved.subtitleTiming;
+    }
+  }
+  return {decision,retestDecodeLimit,learnedLimitView,selection:resolved};
 }
-function preparePlayOutgoing(attempt,decision){
-  const {resumeMs,video,predecessor,meta,selection}=attempt;
+function preparePlayOutgoing(attempt,decision,selection=attempt.selection){
+  const {resumeMs,video,predecessor,meta}=attempt;
   const startSec=(resumeMs||0)/1000;
   const ladder=decision.ladder||[];
   const priorKbps=decision.prior_kbps||null;
@@ -1159,8 +1176,11 @@ function preparePlayOutgoing(attempt,decision){
   // `PLAYER.burnedSub`.
   const applied=prePlayApplication(decision, selection, {skipDefaultSub:attempt.skipDefaultSub});
   const preBurn=applied.burnedSub;
+  const preplay=applied.subtitle!=null?{...selection,subtitle:applied.subtitle}:selection||null;
+  const id=decision.subtitles?.find(row=>row.index===applied.textSub)?.downloaded_subtitle_id;
+  if(id)preplay.subtitleTrackId=id;
   return {startSec,ladder,priorKbps,autoStartHeight,retireOutgoing,src,book,
-    applied,preBurn,outgoing};
+    applied,preplay,preBurn,outgoing};
 }
 /** @returns {Player} every field named in the typedef (player/player.js) */
 function buildPlayer(attempt,decided,prepared){
@@ -1168,7 +1188,7 @@ function buildPlayer(attempt,decided,prepared){
   const {fileId,title,knownDurMs,meta,playerLastFocused,playerOpener,playerOpenerClick,
     libraryChannel,sessionAudioOffset,replacementBandwidthSeed,replacementControlSeek,
     replacementControlIntentGeneration,replacementControlSequenceFloor,clickedAt,
-    openAttempt,fullIntent,selection}=attempt;
+    openAttempt,fullIntent}=attempt;
   const {src,book,preBurn,ladder,priorKbps,autoStartHeight,outgoing}=prepared;
   return {fileId, fileContext:attempt.fileContext||localPlaybackFileContext(fileId), timer:null, offset:0, hls:null, knownDur:knownDurMs||0,
     decodeRetest:retestDecodeLimit,
@@ -1186,8 +1206,7 @@ function buildPlayer(attempt,decided,prepared){
     curAudio:(decision.audio||[]).findIndex(a=>a.default), curSub:preBurn!=null?preBurn:-1,
     // This playback's track choice, carried across an internal reopen and kept
     // current by the in-player Audio and Subtitles menus.
-    preplay:prepared.applied.subtitle!=null
-      ? {...selection,subtitle:prepared.applied.subtitle} : selection||null,
+    preplay:prepared.preplay,
     markers:(decision.markers||[]).map(m=>({...m})), source:src, started:false,
     _markerOffers:new Set(),
     _seekPreview:null, _seekPending:null, _lastFocusedControl:playerLastFocused,
@@ -1492,6 +1511,7 @@ function finishPlayAttach(attempt,prepared,openedPlayer,openIsAttached){
   video.onended=()=>{ handleEnded(fileId).catch(()=>{}); };
   pbTick(); pbSyncPlayIcon();   // seed the transport (total time, play icon) at once
   playerActivity();
+  fullIntent.afterSubtitleBurnRemoval?.(openedPlayer);
 }
 // Audio correction needs server muxing even if the file itself is directly
 // playable. Re-reading /decision must not undo that delivery requirement.

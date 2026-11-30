@@ -923,6 +923,7 @@ async fn insert_control_session(
     serve.shared.sessions.lock().await.insert(
         session_id.to_owned(),
         Session {
+            original_subtitle_catalog: true,
             adopted_reader: None,
             requested_audio_index: None,
             vod_copy_layout: None,
@@ -1067,6 +1068,7 @@ async fn insert_terminal_session(
     serve.shared.sessions.lock().await.insert(
         session_id.to_owned(),
         Session {
+            original_subtitle_catalog: true,
             adopted_reader: None,
             requested_audio_index: None,
             vod_copy_layout: None,

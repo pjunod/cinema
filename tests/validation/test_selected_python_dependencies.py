@@ -2,6 +2,9 @@
 import io
 import json
 import os
+import sys
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 import warnings
@@ -80,3 +83,100 @@ class SelectedPythonDependencyTests(unittest.TestCase):
             with self.assertRaisesRegex(r.ReceiptError, 'ineligible import'):
                 native.main('prepare')
         stage.assert_called_once(); publish.assert_not_called(); run.assert_not_called()
+
+
+    def effort_execute(self, *, retained=False, missing=False, corrupt=False,
+                       change_after=False, child_outcome="pass"):
+        events = []
+        prior = {'commit': 'b' * 40, 'run': 9}
+        journal = {'applicability_commit': 'a' * 40, 'commit': 'a' * 40,
+                   'run': 10, 'complete': False, 'passes': {d.CASE: prior} if retained else {}}
+        case_id = d.CASE.split(':', 1)[1]
+        _, class_name, method = case_id.split('.')
+        ordinary = (tuple(sys.path), sys.modules.get('numpy'), os.environ.get('OPENBLAS_NUM_THREADS'),
+                    sys.dont_write_bytecode)
+
+        class Case(unittest.TestCase):
+            def __init__(self, name):
+                super().__init__()
+                self.name = name
+
+            def id(self):
+                return self.name
+
+            def runTest(self):
+                current = (tuple(sys.path), sys.modules.get('numpy'), os.environ.get('OPENBLAS_NUM_THREADS'),
+                           sys.dont_write_bytecode)
+                self.assertEqual(current, ordinary)
+                events.append(self.name)
+
+        inventory = {'validation': [Case('policy')],
+                     'operations': [Case('before'), Case(case_id), Case('after')]}
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root / 'test_codec_hdr_cvvdp.py'
+            source.write_text(f"""
+import os
+import unittest
+class {class_name}(unittest.TestCase):
+    def {method}(self):
+        self.assertNotIn('FORGEJO_TOKEN', os.environ)
+        self.assertNotIn('ACTIONS_RUNTIME_TOKEN', os.environ)
+        self.assertEqual(os.environ['OPENBLAS_NUM_THREADS'], '1')
+        import numpy
+        self.assertEqual(numpy.__version__, '2.2.6')
+        if {child_outcome!r} == 'skip':
+            self.skipTest('synthetic child skip')
+        self.assertNotEqual({child_outcome!r}, 'fail')
+""")
+            (root / 'numpy').mkdir()
+            (root / 'numpy/__init__.py').write_text("__version__ = '2.2.6'\n")
+            verify = [root, r.ReceiptError('Dependency changed after execution') if change_after else root]
+            path = root / 'receipt.json'
+            with (patch.object(r, 'SourceApplicability'),
+                  patch.object(r, 'discover', side_effect=inventory.__getitem__),
+                  patch.object(d, 'TEST_SOURCE', source),
+                  patch.object(d, 'TEST_SHA256', d.retention.digest(source.read_bytes())),
+                  patch.object(d.retention, 'git_bytes', return_value=source.read_bytes()),
+                  patch.object(d, 'stage', return_value=None if missing else {'fixture': True},
+                               side_effect=r.ReceiptError('corrupt wheel') if corrupt else None) as stage,
+                  patch.object(d, 'validate_runtime', side_effect=lambda runtime, _: r.require(
+                      runtime is not None, 'missing fixture runtime')),
+                  patch.object(d, 'verify_staged', side_effect=verify) as recheck,
+                  patch.dict(os.environ, {'FORGEJO_TOKEN': 'test-fixture', 'ACTIONS_RUNTIME_TOKEN': 'test-fixture'}),
+                  patch('sys.stdout', new=io.StringIO()),
+                  patch('sys.stderr', new=io.StringIO())):
+                if change_after or corrupt:
+                    with self.assertRaises(r.ReceiptError):
+                        r.execute(journal, path)
+                else:
+                    self.assertEqual(r.execute(journal, path), int(missing or child_outcome != 'pass'))
+                if path.exists():
+                    self.assertEqual(json.loads(path.read_bytes()), journal)
+                return events, journal, (stage.call_count, recheck.call_count)
+
+    def test_effort_executor_isolates_only_the_uncovered_control(self):
+        events, journal, calls = self.effort_execute()
+        self.assertEqual(calls, (1, 2))
+        self.assertEqual(events, ['policy', 'before', 'after'])
+        self.assertEqual(journal['passes'][d.CASE], {'commit': 'a' * 40, 'run': 10})
+        events, journal, calls = self.effort_execute(retained=True)
+        self.assertEqual(calls, (0, 0))
+        self.assertEqual(events, ['policy', 'before', 'after'])
+        self.assertEqual(journal['passes'][d.CASE], {'commit': 'b' * 40, 'run': 9})
+
+    def test_effort_executor_refuses_missing_corrupt_skipped_or_failing_control(self):
+        cases = [{'missing': True}, {'corrupt': True}, {'child_outcome': 'skip'}, {'child_outcome': 'fail'}]
+        for options in cases:
+            with self.subTest(options=options):
+                events, journal, _ = self.effort_execute(**options)
+                self.assertNotIn(d.CASE.split(':', 1)[1], events)
+                self.assertNotIn(d.CASE, journal['passes'])
+
+    def test_effort_executor_rechecks_before_recording_the_control(self):
+        events, journal, calls = self.effort_execute(change_after=True)
+        self.assertEqual(events, ['policy', 'before'])
+        self.assertEqual(calls, (1, 2))
+        self.assertFalse(journal['complete'])
+        self.assertNotIn(d.CASE, journal['passes'])
+        self.assertIn('operations:before', journal['passes'])

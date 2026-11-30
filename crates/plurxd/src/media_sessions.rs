@@ -3363,6 +3363,23 @@ fn is_zero_i64(value: &i64) -> bool {
 /// Select the prepared scalar VOD envelope on the existing playlist path.
 pub(crate) const PREPARED_VOD_NATIVE_MODE: u8 = 2;
 
+pub(crate) const PREPARED_VIDEO_RELAY_PREFIX: &str = "prepared-video-";
+
+/// Canonical, nonnegative milliseconds carried by the existing segment
+/// envelope. An older owner refuses this name as an unknown media object.
+pub(crate) fn prepared_video_relay_anchor(name: &str) -> Option<i64> {
+    let digits = name
+        .strip_prefix(PREPARED_VIDEO_RELAY_PREFIX)?
+        .strip_suffix(".m3u8")?;
+    if digits.is_empty()
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "resource", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum RelayResource {
@@ -3540,6 +3557,12 @@ impl RelayResource {
             | Self::ContinuousFamily
             | Self::SubtitlePlaylist { .. }
             | Self::ChildPlaylist { .. } => RELAY_PLAYLIST_MAX_LIFETIME,
+            Self::SubtitleSegment { segment, .. } if segment == "prepared.m3u8" => {
+                RELAY_PLAYLIST_MAX_LIFETIME
+            }
+            Self::Segment { segment } if prepared_video_relay_anchor(segment).is_some() => {
+                RELAY_PLAYLIST_MAX_LIFETIME
+            }
             Self::Segment { .. } | Self::ChildSegment { .. } => RELAY_SEGMENT_MAX_LIFETIME,
             Self::Status
             | Self::SubtitleSegment { .. }
@@ -8894,6 +8917,16 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         // correct behaviour, so it is a skip and not a failure.
         metric.outcome = TAKEOVER_SKIPPED;
         return Err("takeover source revision changed".to_owned());
+    }
+    if envelope.request.subtitle_burn.is_some_and(|index| {
+        file.downloaded_subtitle(index).is_some()
+            || !file
+                .subtitle_streams
+                .iter()
+                .any(|track| track.index == index)
+    }) {
+        metric.outcome = TAKEOVER_SKIPPED;
+        return Err("takeover cannot verify the original subtitle burn track".to_owned());
     }
     let (frontier_offset_ms, restart_ms) = takeover_resume(&route, &envelope.request.kind);
     envelope.request.start_seconds = restart_ms as f64 / 1_000.0;

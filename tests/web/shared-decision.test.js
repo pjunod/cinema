@@ -473,3 +473,10 @@ test("signed bounded origins preserve preroll and prepared replacement title clo
  assert.equal(policy.seekRoute({...window,targetMs:0}).route,'local');
  assert.equal(policy.seekRoute({...window,targetMs:6000}).route,'reopen');
 });
+test("every refusal that offers Convert says so, and a refused source declaration is one of them",()=>{
+ const tiers=fs.readFileSync(WEB+"player/decode-tiers.js","utf8"),line=tiers.split("\n").find(l=>l.includes("const copyRefused="));
+ assert.ok(line);
+ const offered=[...line.matchAll(/error\.code==="([a-z_]+)"/g)].map(m=>m[1]),decision=fs.readFileSync(WEB+"core/shared-decision.js","utf8");
+ assert.ok(offered.includes("source_declaration_unsupported"));
+ for(const code of offered){const m=decision.match(new RegExp(code+':"([^"]+)"'));assert.ok(m,code);assert.ok(m[1].endsWith("Convert it to play."),code);}
+});

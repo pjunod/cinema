@@ -2,6 +2,13 @@
 set -eu
 
 image="${1:-plurx/plurxd:latest}"
+ready_timeout="${PLURX_CONTAINER_READY_TIMEOUT_SECONDS:-60}"
+case "$ready_timeout" in
+  0*|*[!0-9]*)
+    echo 'PLURX_CONTAINER_READY_TIMEOUT_SECONDS must be a positive integer' >&2
+    exit 2
+    ;;
+esac
 name="plurx-validation-$$"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/plurx-container-smoke.XXXXXX")"
 # The image deliberately runs as an unprivileged user. The host-created test
@@ -50,16 +57,20 @@ fi
 port="${binding##*:}"
 base="http://127.0.0.1:$port"
 
-attempt=0
-until curl -fsS "$base/readyz" >/dev/null 2>&1; do
-  attempt=$((attempt + 1))
-  if [ "$attempt" -ge 60 ]; then
-    docker logs "$name" >&2 || true
-    echo "container did not become ready at $base within 60 seconds" >&2
-    exit 1
-  fi
-  sleep 1
-done
+wait_ready() {
+  deadline=$(($(date +%s) + ready_timeout))
+  until curl -fsS --max-time 2 "$base/readyz" >/dev/null 2>&1; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      docker logs "$name" >&2 || true
+      curl -sS --max-time 2 -w '(HTTP %{http_code})\n' "$base/readyz" >&2 || true
+      echo "container did not become ready $1 at $base within $ready_timeout seconds" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+}
+
+wait_ready 'on startup'
 
 # `grep -q` exits after the first match and can close the pipe while curl is
 # still writing. With `pipefail`, curl then reports error 23 even though the
@@ -84,16 +95,7 @@ if [ -z "$binding" ]; then
 fi
 port="${binding##*:}"
 base="http://127.0.0.1:$port"
-attempt=0
-until curl -fsS "$base/readyz" >/dev/null 2>&1; do
-  attempt=$((attempt + 1))
-  if [ "$attempt" -ge 60 ]; then
-    docker logs "$name" >&2 || true
-    echo "container did not become ready after stop/start" >&2
-    exit 1
-  fi
-  sleep 1
-done
+wait_ready 'after stop/start'
 
 after="$(curl -fsS "$base/api/v1/server")"
 instance_after="$(printf '%s' "$after" | sed -n 's/.*"instance_id":"\([^"]*\)".*/\1/p')"

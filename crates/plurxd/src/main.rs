@@ -24,6 +24,7 @@ mod sharing_fixture_clock;
 #[cfg(test)]
 mod test_runtime;
 
+mod ai_subtitles;
 mod artifact_integrity;
 mod background_jobs;
 mod backup;
@@ -3462,6 +3463,11 @@ async fn probe_system(
     let hwaccel_pref = hwaccel_override.clone().unwrap_or(hwaccel_pref);
     seed_switch_settings(store).await?;
     seed_always_on_playback_settings(store).await?;
+    // Admission reads only `subtitles.ai.v1`; derive it from the older
+    // switches once per cluster before any worker claims.
+    crate::ai_subtitles::settings::seed(store.as_ref())
+        .await
+        .map_err(|error| anyhow::anyhow!("seed AI subtitle settings: {error:?}"))?;
     // Representative comparisons run only on an explicit idle-node request.
     // A saved receipt is reusable only for this executable/fixture/driver set.
     let optimization = match transcoder_optimization::load(store, node_id, &ffmpeg, &encoder_caps)
@@ -3922,6 +3928,10 @@ fn spawn_background_loops(
         state.clone(),
         background_shutdown.clone(),
     ));
+    tokio::spawn(subtitle_translation::schedule::run(
+        state.clone(),
+        background_shutdown.clone(),
+    ));
     tokio::spawn(http::subtitle_downloads::automatic_loop(
         state.clone(),
         background_shutdown.clone(),
@@ -4090,13 +4100,10 @@ fn spawn_background_loops(
             .run(std::sync::Arc::new(state.cluster.jobs().clone())),
     );
 
-    // What the libraries' storage reads at. Deliberately after the listener
-    // would come up rather than inline with the encoder and tone-map probes:
-    // those measure local hardware in milliseconds, this one may be talking to
-    // a NAS that is asleep, on a link that is down, or behind a mount that
-    // will block for thirty seconds before admitting it. None of that should
-    // delay a server answering requests, and all of it is worth knowing.
-    tokio::spawn(crate::http::system::probe_storage(state.clone(), 0.0));
+    // Library storage is not measured at start. The measurement reads media
+    // from every root outside source arbitration, so a daemon that took it
+    // unasked competed with whatever a viewer started in the same seconds.
+    // An admin asks for it from System settings (`remeasure_storage`).
 
     // Scheduled jobs: library scans, metadata refreshes, probe retries, and
     // transcode-cache cleanup. Every interval defaults to off, so this loop

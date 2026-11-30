@@ -670,6 +670,10 @@ pub struct SubtitleTextTranslation {
 }
 
 impl DownloadedSubtitle {
+    pub fn is_ai(&self) -> bool {
+        self.transcription.is_some() || self.text_translation.is_some()
+    }
+
     /// Stable within a source revision; unlike its current display ordinal,
     /// this identity survives other downloaded tracks being added or removed.
     pub fn stable_id(&self) -> String {
@@ -694,6 +698,10 @@ pub struct SubtitleTranscription {
     pub pipeline_digest: String,
     pub adapter: String,
     pub generated_at_ms: i64,
+    /// Completed progressive assets can serve their segments as a stored
+    /// track when the rendered WebVTT exceeds the replicated row's cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progressive_asset_id: Option<String>,
     /// Exact qualified engine used for this managed caption. Historical and
     /// Advanced captions retain their original JSON without this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1782,6 +1790,8 @@ impl PretranscodeWorkerCapabilities {
     }
 }
 
+pub const EMBEDDED_SUBTITLE_CACHE_IDENTITY: &str = "embedded";
+
 /// A durable request for an app-managed offline HLS package.
 ///
 /// This is storage-domain state, not an HTTP DTO. In particular, errors stay
@@ -1826,6 +1836,9 @@ pub struct OfflinePackage {
     /// Snapshotted container language for the one native HLS rendition. The
     /// capability route cannot depend on a file row surviving a later rescan.
     pub subtitle_language: Option<String>,
+    /// Identifies the downloaded bytes, or records that the selected stream is embedded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_cache_identity: Option<String>,
     pub subtitle_mode: String,
     pub state: String,
     pub phase: String,
@@ -1932,6 +1945,7 @@ pub struct NewOfflinePackage {
     pub audio_offset_ms: i64,
     pub subtitle_index: Option<i64>,
     pub subtitle_language: Option<String>,
+    pub subtitle_cache_identity: Option<String>,
     pub subtitle_mode: String,
     pub estimated_bytes: i64,
     pub reserved_bytes: i64,

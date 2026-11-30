@@ -41,12 +41,37 @@ pub(super) async fn subtitle_playlist_local_before(
     playlist_deadline: Instant,
     request_deadline: Instant,
 ) -> Result<Response, ApiError> {
+    subtitle_playlist_for_catalog_before(
+        state,
+        session,
+        index,
+        None,
+        playlist_deadline,
+        request_deadline,
+    )
+    .await
+}
+
+async fn subtitle_playlist_for_catalog_before(
+    state: &AppState,
+    session: &str,
+    index: i64,
+    catalog: Option<&PreparedSubtitleCatalog>,
+    playlist_deadline: Instant,
+    request_deadline: Instant,
+) -> Result<Response, ApiError> {
     let initial_vod_deadline = response_publication_deadline_before(request_deadline);
     // Resolve the typed rolling playlist verdict before asking for frozen
     // subtitle facts. A failed actor is stored before End; consulting the
     // live-only presentation facade first would erase that still-registered
     // failure into a 404 and bypass its exact 502 owner fence.
-    if let Some(answer) = vod_playlist_before(state, session, initial_vod_deadline).await? {
+    if let Some(answer) = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(initial_vod_deadline),
+        state.transcode.vod_subtitle_timeline(session),
+    )
+    .await
+    .map_err(|_| response_publication_timeout())?
+    {
         let (video, owner) = admitted_vod_publication(
             state,
             session,
@@ -59,7 +84,7 @@ pub(super) async fn subtitle_playlist_local_before(
         return complete_subtitle_playlist_response(
             state,
             session,
-            index,
+            (index, catalog),
             video,
             owner,
             initial_vod_deadline,
@@ -85,7 +110,7 @@ pub(super) async fn subtitle_playlist_local_before(
                         VodResurrection::Resurrected => {
                             let answer = tokio::time::timeout_at(
                                 tokio::time::Instant::from_std(playlist_deadline),
-                                state.transcode.vod_playlist(session),
+                                state.transcode.vod_subtitle_timeline(session),
                             )
                             .await
                             .map_err(|_| vod_resurrection_unavailable())?
@@ -106,7 +131,7 @@ pub(super) async fn subtitle_playlist_local_before(
                             return complete_subtitle_playlist_response(
                                 state,
                                 session,
-                                index,
+                                (index, catalog),
                                 video,
                                 owner,
                                 response_deadline,
@@ -147,7 +172,7 @@ pub(super) async fn subtitle_playlist_local_before(
         let result = complete_subtitle_playlist_response(
             state,
             session,
-            index,
+            (index, catalog),
             video,
             owner,
             *publication_deadline
@@ -172,7 +197,7 @@ pub(super) async fn subtitle_playlist_local_before(
 async fn complete_subtitle_playlist_response<V: AsRef<[u8]>>(
     state: &AppState,
     session: &str,
-    index: i64,
+    (slot, catalog): (i64, Option<&PreparedSubtitleCatalog>),
     video: V,
     owner: crate::transcode::MediaResponseOwner,
     deadline: Instant,
@@ -189,7 +214,17 @@ async fn complete_subtitle_playlist_response<V: AsRef<[u8]>>(
             )
         }
     };
-    let Some(track) = file.subtitle_streams.get(index as usize) else {
+    let index = match catalog {
+        Some(catalog) => catalog.file_index(&file, slot),
+        None => (owner.has_original_subtitle_catalog() || file.downloaded_subtitle(slot).is_none())
+            .then_some(slot),
+    };
+    let Some((index, track)) = index.and_then(|index| {
+        Some((
+            index,
+            file.subtitle_streams.get(usize::try_from(index).ok()?)?,
+        ))
+    }) else {
         authorize_attempt_status(state, session, &owner, "subtitle-playlist", None, deadline)
             .await?;
         return Err(ApiError::NotFound("subtitle track"));
@@ -212,7 +247,14 @@ async fn complete_subtitle_playlist_response<V: AsRef<[u8]>>(
     )
     .await
     .map_err(|_| response_publication_timeout())?;
-    let response = playlist_response(subtitle_media_playlist(video.as_ref()).into_bytes());
+    let (playlist_name, segment_prefix) = if catalog.is_some() {
+        ("prepared.m3u8", "prepared-")
+    } else {
+        ("index.m3u8", "")
+    };
+    let response = playlist_response(
+        subtitle_media_playlist_with_prefix(video.as_ref(), segment_prefix).into_bytes(),
+    );
     state
         .transcode
         .hooks()
@@ -221,7 +263,7 @@ async fn complete_subtitle_playlist_response<V: AsRef<[u8]>>(
     // Carry the owner resolved with the exact video bytes. A rolling wait may
     // span fallback, and a VOD attachment may be replaced under the same id;
     // a fresh lookup here would authorize the wrong incarnation in both cases.
-    let object_name = format!("subs/{index}/index.m3u8");
+    let object_name = format!("subs/{slot}/{playlist_name}");
     complete_buffered_response_before(
         state,
         session,
@@ -246,7 +288,11 @@ pub async fn subtitle_vtt(
     AxPath((session, index, segment)): AxPath<(String, i64, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let request_deadline = response_publication_deadline();
+    let request_deadline = if segment == "prepared.m3u8" {
+        playlist_request_deadlines(&state).1
+    } else {
+        response_publication_deadline()
+    };
     if let Some(response) = relay_if_remote(
         &state,
         &session,
@@ -498,6 +544,20 @@ pub(super) async fn subtitle_vtt_local_before(
     segment: &str,
     publication_deadline: Instant,
 ) -> Result<Response, ApiError> {
+    if segment == "prepared.m3u8" {
+        let catalog =
+            prepared_catalog_for_subtitle_object(state, session, publication_deadline).await?;
+        let (playlist_deadline, _) = playlist_request_deadlines_before(state, publication_deadline);
+        return subtitle_playlist_for_catalog_before(
+            state,
+            session,
+            index,
+            Some(&catalog),
+            playlist_deadline,
+            publication_deadline,
+        )
+        .await;
+    }
     if let Some(revision) = segment.strip_prefix("cached-") {
         return cached_subtitle_revision_local_before(
             state,
@@ -571,8 +631,31 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
     publication_deadline: Instant,
     source: &S,
 ) -> Result<Response, ApiError> {
+    let slot = index;
     let (context, file, owner) = session_file(state, session, publication_deadline).await?;
-    let Some(track) = file.subtitle_streams.get(index as usize) else {
+    let (name, index, can_be_empty) = if let Some(name) = segment.strip_prefix("prepared-") {
+        let catalog =
+            prepared_catalog_for_subtitle_object(state, session, publication_deadline).await?;
+        (
+            name,
+            catalog.file_index(&file, slot),
+            catalog.stored_slot_for_source(&file, slot),
+        )
+    } else {
+        (
+            segment,
+            (owner.has_original_subtitle_catalog() || file.downloaded_subtitle(index).is_none())
+                .then_some(index),
+            false,
+        )
+    };
+    let track = index.and_then(|index| {
+        Some((
+            index,
+            file.subtitle_streams.get(usize::try_from(index).ok()?)?,
+        ))
+    });
+    if track.is_none() && !can_be_empty {
         authorize_attempt_status(
             state,
             session,
@@ -583,8 +666,8 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
         )
         .await?;
         return Err(ApiError::NotFound("subtitle track"));
-    };
-    if !is_native_text_subtitle(&track.codec) {
+    }
+    if track.is_some_and(|(_, track)| !is_native_text_subtitle(&track.codec)) {
         authorize_attempt_status(
             state,
             session,
@@ -598,7 +681,7 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
             "this subtitle requires burn-in".into(),
         ));
     }
-    let sequence = segment
+    let sequence = name
         .strip_prefix("seg")
         .and_then(|value| value.strip_suffix(".vtt"))
         .and_then(|value| value.parse::<u64>().ok())
@@ -643,6 +726,45 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
         .await?;
         return Err(ApiError::NotFound("subtitle segment"));
     };
+    let media_origin = context.media_origin_seconds;
+    let complete_segment = |bytes: Vec<u8>, cache_control: &'static str| {
+        let response_owner = &owner;
+        async move {
+            let response = (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/vtt; charset=utf-8"),
+                    (header::CACHE_CONTROL, cache_control),
+                ],
+                // The session's MEDIA origin, not the offset that was requested. A
+                // copy session seeks with `-noaccurate_seek`, so its timeline begins
+                // at the keyframe before the requested start — shifting cues by the
+                // request made them lead the picture by up to a whole GOP (1–6 s on a
+                // 4K film) on every resumed or seeked copy session, which is the
+                // flagship Apple path.
+                slice_webvtt(&bytes, media_origin, segment_start, segment_end),
+            )
+                .into_response();
+            let object_name = format!("subs/{slot}/{segment}");
+            complete_buffered_response_before(
+                state,
+                session,
+                response_owner,
+                crate::transcode::MediaResponsePublication::attempt_media(
+                    "subtitle-segment",
+                    Some(&object_name),
+                ),
+                true,
+                response,
+                publication_deadline,
+            )
+            .await
+        }
+    };
+    let Some((index, track)) = track else {
+        // Its saved track was removed after selection. Keep the video clock.
+        return complete_segment(b"WEBVTT".to_vec(), "no-store").await;
+    };
     let subtitle_window_seconds = tokio::time::timeout_at(
         tokio::time::Instant::from_std(publication_deadline),
         state.subtitle_window_seconds(),
@@ -656,6 +778,22 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
     .await
     .map_err(|_| response_publication_timeout())?
     {
+        Ok(Some(bytes))
+            if file
+                .downloaded_subtitle(index)
+                .is_some_and(|saved| saved.is_ai()) =>
+        {
+            let shifted = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(publication_deadline),
+                crate::ai_subtitles::timing::shifted(state, &file, index, bytes),
+            )
+            .await;
+            let bytes = match shifted {
+                Ok(Ok(bytes)) => bytes,
+                _ => b"WEBVTT".to_vec(),
+            };
+            (bytes, "no-store")
+        }
         Ok(Some(bytes)) => {
             tracing::info!(
                 target: "plurxd::http::hls",
@@ -669,6 +807,11 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
                 "serving native HLS WebVTT subtitle"
             );
             (bytes, "private, max-age=3600")
+        }
+        // Saved bytes come from this exact stored track. An extraction window
+        // is keyed by file ordinal, so it cannot substitute after a reorder.
+        Ok(None) | Err(_) if file.downloaded_subtitle(index).is_some() => {
+            (b"WEBVTT".to_vec(), "no-store")
         }
         Ok(None) | Err(_) => {
             // The whole-track sidecar is not there yet. Before falling back to
@@ -861,40 +1004,7 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
             }
         }
     };
-    let response = (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/vtt; charset=utf-8"),
-            (header::CACHE_CONTROL, cache_control),
-        ],
-        // The session's MEDIA origin, not the offset that was requested. A
-        // copy session seeks with `-noaccurate_seek`, so its timeline begins
-        // at the keyframe before the requested start — shifting cues by the
-        // request made them lead the picture by up to a whole GOP (1–6 s on a
-        // 4K film) on every resumed or seeked copy session, which is the
-        // flagship Apple path.
-        slice_webvtt(
-            &bytes,
-            context.media_origin_seconds,
-            segment_start,
-            segment_end,
-        ),
-    )
-        .into_response();
-    let object_name = format!("subs/{index}/{segment}");
-    complete_buffered_response_before(
-        state,
-        session,
-        &owner,
-        crate::transcode::MediaResponsePublication::attempt_media(
-            "subtitle-segment",
-            Some(&object_name),
-        ),
-        true,
-        response,
-        publication_deadline,
-    )
-    .await
+    complete_segment(bytes, cache_control).await
 }
 
 pub(super) fn quoted(value: &str) -> String {

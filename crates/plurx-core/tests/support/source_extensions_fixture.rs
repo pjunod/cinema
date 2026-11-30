@@ -138,6 +138,39 @@ fn published_source_tail_witness(dispatch: bool, live_titles: bool) -> rusqlite:
     expected
 }
 
+/// The subtitle dispatch migration replaces just the held-viewer view.
+/// An expanded cluster can carry either authority generation.
+pub(crate) fn source_tail_matches_authority(
+    installed: &[(String, String, String)],
+    predecessor: &[(String, String, String)],
+) -> bool {
+    if installed == predecessor {
+        return true;
+    }
+    if installed.len() != predecessor.len() {
+        return false;
+    }
+    static AI_VIEWER: std::sync::OnceLock<(String, String, String)> = std::sync::OnceLock::new();
+    let ai_viewer = AI_VIEWER.get_or_init(|| {
+        let witness = published_source_tail_witness(true, true);
+        witness
+            .execute_batch(include_str!("../../src/store/background_job_turns_v3.sql"))
+            .expect("published v145 dispatch authority");
+        source_tail_objects(&witness)
+            .into_iter()
+            .find(|(_, name, _)| name == "dispatch_turn_translation_viewer")
+            .expect("published AI viewer view")
+    });
+    installed.iter().zip(predecessor).all(|(actual, before)| {
+        actual
+            == if before.1 == ai_viewer.1 {
+                ai_viewer
+            } else {
+                before
+            }
+    })
+}
+
 pub(crate) fn validated_source_tail_drops(
     objects: &[(String, String, String)],
     counts: &[(String, i64)],
@@ -145,9 +178,10 @@ pub(crate) fn validated_source_tail_drops(
     live_titles: bool,
     remove: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    assert_eq!(
-        objects,
-        published_source_tail(dispatch, live_titles),
+    let expected = published_source_tail(dispatch, live_titles);
+    assert!(
+        objects == expected.as_slice()
+            || live_titles && source_tail_matches_authority(objects, &expected),
         "exact published source tail required"
     );
     let expected_counts = objects
@@ -967,22 +1001,70 @@ pub(crate) fn source_lease_rewind_objects(
         .expect("complete source lease rewind inventory")
 }
 
+pub(crate) const M7_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND (name GLOB 'dv_m7_*' OR tbl_name GLOB 'dv_m7_*') ORDER BY name";
+pub(crate) const M7_FIXTURE_COUNT_SQL: &str =
+    "SELECT (SELECT count(*) FROM dv_m7_candidate_attempts_v1)
+    + (SELECT count(*) FROM dv_m7_title_outcomes_v1)
+    + (SELECT count(*) FROM dv_m7_rate_supersessions_v1) AS value";
+
+fn m7_fixture_shape(connection: &rusqlite::Connection) -> Vec<(String, String)> {
+    connection
+        .prepare(M7_FIXTURE_SHAPE_SQL)
+        .expect("fixture M7 objects")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("fixture M7 rows")
+        .collect::<Result<_, _>>()
+        .expect("complete fixture M7 catalog")
+}
+
+struct CurrentRewindShapes {
+    leases: Vec<(String, String, String)>,
+    m7: Vec<(String, String)>,
+}
+
+fn current_rewind_shapes() -> &'static CurrentRewindShapes {
+    static EXPECTED: std::sync::OnceLock<CurrentRewindShapes> = std::sync::OnceLock::new();
+    EXPECTED.get_or_init(|| {
+        let directory = tempfile::tempdir().expect("current rewind witness");
+        let path = directory.path().join("current.db");
+        drop(plurx_core::store::SqliteStore::open(&path).expect("canonical current SQLite store"));
+        let witness = rusqlite::Connection::open(&path).expect("current rewind catalogue");
+        CurrentRewindShapes {
+            leases: source_lease_rewind_objects(&witness),
+            m7: m7_fixture_shape(&witness),
+        }
+    })
+}
+
 pub(crate) fn current_source_lease_rewind_shape() -> &'static [(String, String, String)] {
-    static EXPECTED: std::sync::OnceLock<Vec<(String, String, String)>> =
-        std::sync::OnceLock::new();
-    EXPECTED
-        .get_or_init(|| {
-            let directory = tempfile::tempdir().expect("current lease rewind witness");
-            let path = directory.path().join("current.db");
-            drop(
-                plurx_core::store::SqliteStore::open(&path)
-                    .expect("canonical current SQLite store"),
-            );
-            let witness =
-                rusqlite::Connection::open(&path).expect("current lease rewind catalogue");
-            source_lease_rewind_objects(&witness)
-        })
-        .as_slice()
+    &current_rewind_shapes().leases
+}
+
+pub(crate) fn validated_empty_m7_rewind(
+    shape: &[(String, String)],
+    records: i64,
+) -> [&'static str; 5] {
+    // SQLite executes the migration batch with its semicolon, while the
+    // replicated installer executes individual statements without it. The
+    // stored SQL can differ in trailing whitespace between those paths.
+    let catalogue = shape.iter().map(|(name, sql)| (name, sql.trim_end()));
+    let expected = current_rewind_shapes()
+        .m7
+        .iter()
+        .map(|(name, sql)| (name, sql.trim_end()));
+    assert_eq!(
+        catalogue.collect::<Vec<_>>(),
+        expected.collect::<Vec<_>>(),
+        "exact M7 catalog required"
+    );
+    assert_eq!(records, 0, "historical fixture must not discard M7 records");
+    [
+        "DROP TRIGGER dv_m7_title_outcomes_v1_publish;",
+        "DROP TRIGGER dv_m7_title_outcomes_v1_retire;",
+        "DROP TABLE dv_m7_rate_supersessions_v1;",
+        "DROP TABLE dv_m7_title_outcomes_v1;",
+        "DROP TABLE dv_m7_candidate_attempts_v1;",
+    ]
 }
 
 fn verify_current_source_lease_rewind_shape(connection: &rusqlite::Connection) {
@@ -1013,52 +1095,19 @@ fn rewind_empty_m7_to_v141(connection: &rusqlite::Connection) {
     if version != 144 {
         return;
     }
-    let objects = connection
-        .prepare(
-            "SELECT type, name FROM sqlite_schema WHERE name GLOB 'dv_m7_*' ORDER BY type, name",
-        )
-        .expect("fixture M7 objects")
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .expect("fixture M7 rows")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("complete fixture M7 catalog");
-    assert_eq!(
-        objects
-            .iter()
-            .map(|(kind, name)| (kind.as_str(), name.as_str()))
-            .collect::<Vec<_>>(),
-        [
-            ("table", "dv_m7_candidate_attempts_v1"),
-            ("table", "dv_m7_rate_supersessions_v1"),
-            ("table", "dv_m7_title_outcomes_v1"),
-            ("trigger", "dv_m7_title_outcomes_v1_publish"),
-            ("trigger", "dv_m7_title_outcomes_v1_retire"),
-        ]
-    );
-    let rows: i64 = connection
-        .query_row(
-            "SELECT (SELECT count(*) FROM dv_m7_candidate_attempts_v1)
-                  + (SELECT count(*) FROM dv_m7_title_outcomes_v1)
-                  + (SELECT count(*) FROM dv_m7_rate_supersessions_v1)",
-            [],
-            |row| row.get(0),
-        )
+    let shape = m7_fixture_shape(connection);
+    let records = connection
+        .query_row(M7_FIXTURE_COUNT_SQL, [], |row| row.get(0))
         .expect("count fixture M7 records");
-    assert_eq!(rows, 0, "historical fixture must not discard M7 records");
-    connection
-        .execute_batch(
-            "SAVEPOINT rewind_m7;
-             DROP TRIGGER dv_m7_title_outcomes_v1_publish;
-             DROP TRIGGER dv_m7_title_outcomes_v1_retire;
-             DROP TABLE dv_m7_rate_supersessions_v1;
-             DROP TABLE dv_m7_title_outcomes_v1;
-             DROP TABLE dv_m7_candidate_attempts_v1;
-             PRAGMA user_version=141;
-             RELEASE rewind_m7;",
-        )
-        .expect("empty M7 fixture rewind");
+    let drops = validated_empty_m7_rewind(&shape, records);
+    within_fixture_savepoint(connection, || {
+        connection
+            .execute_batch(&drops.join("\n"))
+            .expect("empty M7 fixture rewind");
+        connection
+            .pragma_update(None, "user_version", 141)
+            .expect("rewind M7 ordinal");
+    });
 }
 
 /// Rewind an owned, empty v140/v141 source-lease tail to pre-lease v139:
@@ -1210,7 +1259,7 @@ pub(crate) const CLAIM_EFFECTS_V1: [&str; 2] = [
     include_str!("../fixtures/background-job-claim-effects-v1.sql"),
 ];
 
-/// Rewind an owned, empty v127–v141 coordination tail to published v126;
+/// Rewind an owned, empty v127–v148 coordination tail to published v126;
 /// a fixture already at or below v126 is left alone. The caller owns
 /// atomicity (see [`within_fixture_savepoint`]).
 pub(crate) fn rewind_empty_coordination_tail_to_v126(connection: &rusqlite::Connection) {
@@ -1242,17 +1291,17 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
-/// Rewind the v145 Prepare request column to the v3 title extension, keeping
+/// Rewind the v151 Prepare request column to the v3 title extension, keeping
 /// every demand row and the AUTOINCREMENT sequence. A standing request would
 /// be lost, so the fixture must hold none.
-fn rewind_title_v4_to_v144(conn: &rusqlite::Connection) {
+fn rewind_title_v4_to_v150(conn: &rusqlite::Connection) {
     use title_extension_fixture::{
         assert_title_fixture_generation, published_title_v3_restore_plan,
     };
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("title prepare ordinal");
-    if version != 145 {
+    if version != 151 {
         return;
     }
     assert_title_fixture_generation(conn, 4);
@@ -1268,7 +1317,7 @@ fn rewind_title_v4_to_v144(conn: &rusqlite::Connection) {
         "historical fixture must not discard a Prepare request"
     );
     let mut plan = published_title_v3_restore_plan();
-    plan.push("PRAGMA user_version=144;".into());
+    plan.push("PRAGMA user_version=150;".into());
     within_fixture_savepoint(conn, || {
         conn.execute_batch(&plan.join("\n"))
             .expect("restore v3 title extension");
@@ -1298,16 +1347,194 @@ fn rewind_title_v3_to_v138(conn: &rusqlite::Connection) {
     });
 }
 
-/// Rewind v138 (analysis reads only its file's root) and v137 (managed v7:
-/// a per-file job reads only its file's root) to v136. Each requires its exact
-/// published shape and marker, then restores the original analysis view and
-/// the managed v6 view with marker 6. Only views and markers change, so no
-/// queued work or reservation is discarded.
+/// The published v112 object witness shared by SQLite and replicated fixtures.
+#[allow(dead_code)]
+pub(crate) const TRANSLATION_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE (name GLOB 'subtitle_translation_*' OR tbl_name GLOB 'subtitle_translation_*') AND sql IS NOT NULL ORDER BY name";
+
+pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)> {
+    assert!(
+        version <= 4,
+        "only published translation shapes are recognized"
+    );
+    let expected = rusqlite::Connection::open_in_memory().expect("translation shape witness");
+    expected.execute_batch("CREATE TABLE files(id INTEGER,size INTEGER,mtime INTEGER); CREATE TABLE background_jobs(kind TEXT,state TEXT,payload_json TEXT,revision INTEGER,last_error_code TEXT);")
+        .expect("translation metadata dependencies");
+    expected
+        .execute_batch(include_str!("../../src/store/subtitle_translation.sql"))
+        .expect("published legacy translation objects");
+    if version >= 1 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_retarget.sql"
+            ))
+            .expect("published retarget translation objects");
+    }
+    if version >= 2 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_continuity.sql"
+            ))
+            .expect("published continuity translation objects");
+    }
+    if version >= 3 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_authority.sql"
+            ))
+            .expect("published translation authority");
+    }
+    if version >= 4 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_finish.sql"
+            ))
+            .expect("published translation finish extension");
+    }
+    translation_shape(&expected)
+}
+
+fn translation_shape(connection: &rusqlite::Connection) -> Vec<(String, String)> {
+    connection
+        .prepare(TRANSLATION_FIXTURE_SHAPE_SQL)
+        .expect("translation shape query")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("translation shape rows")
+        .collect::<Result<_, _>>()
+        .expect("complete translation shape")
+}
+
+/// Restore the published predecessor trigger only when the exact finish
+/// extension has no demands, stored tracks, or schedule exclusions.
+fn rewind_empty_translation_finish_to_v146(conn: &rusqlite::Connection) {
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .expect("AI finish ordinal");
+    if !matches!(version, 147 | 148) {
+        return;
+    }
+    assert_eq!(
+        translation_shape(conn),
+        translation_fixture_shape_at(4),
+        "exact AI finish schema"
+    );
+    let former_trigger = translation_fixture_shape_at(3)
+        .into_iter()
+        .find_map(|(name, sql)| (name == "subtitle_translation_mutate").then_some(sql))
+        .expect("published translation mutation trigger");
+    let count: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM subtitle_translation_finish_demands)
+              + (SELECT count(*) FROM subtitle_translation_stored_tracks)
+              + (SELECT count(*) FROM subtitle_translation_schedule_exclusions)",
+            [],
+            |r| r.get(0),
+        )
+        .expect("finish data inventory");
+    assert_eq!(count, 0, "AI finish data cannot be discarded");
+    conn.execute_batch(&format!(
+        "SAVEPOINT rewind_ai_finish;
+         DROP TRIGGER subtitle_translation_mutate;
+         DROP TABLE subtitle_translation_finish_demands;
+         DROP TABLE subtitle_translation_stored_tracks;
+         DROP TABLE subtitle_translation_schedule_exclusions;
+         {former_trigger};
+         PRAGMA user_version=146;
+         RELEASE rewind_ai_finish;"
+    ))
+    .expect("published AI finish rewind");
+}
+
+/// Restore the continuity trigger and dispatch view from before AI authority.
+fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .expect("offline subtitle receipt ordinal");
+    let has_bridge = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_subtitle_compat_state')",[],|r|r.get::<_,bool>(0)).expect("legacy bridge shape");
+    if version == 150 || ((145..=149).contains(&version) && has_bridge) {
+        // Only the derived singleton is discarded; real settings stay with the fixture.
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM ai_subtitle_compat_state WHERE singleton=1 AND mirroring=0",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .expect("count idle subtitle compatibility singletons"),
+            1
+        );
+        conn.execute_batch(
+            "DROP TRIGGER ai_subtitle_compat_insert; DROP TRIGGER ai_subtitle_compat_update;
+            DROP TRIGGER ai_subtitle_compat_delete; DROP TRIGGER ai_subtitle_compat_publish;
+            DROP VIEW ai_subtitle_compat_document; DROP VIEW ai_subtitle_compat_inputs;
+            DROP TABLE ai_subtitle_compat_state;",
+        )
+        .expect("rewind rolling AI settings bridge");
+        if version == 150 {
+            conn.pragma_update(None, "user_version", 149)
+                .expect("restore offline subtitle ordinal");
+        }
+    }
+    if (149..=150).contains(&version) {
+        let captured: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM offline_packages WHERE subtitle_cache_identity IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("offline subtitle receipt count");
+        assert_eq!(captured, 0, "offline subtitle receipts cannot be discarded");
+        conn.execute_batch("ALTER TABLE offline_packages DROP COLUMN subtitle_cache_identity; PRAGMA user_version=148;")
+            .expect("rewind offline subtitle receipt schema");
+    }
+    rewind_empty_translation_finish_to_v146(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("AI authority ordinal");
+    if version <= 144 {
+        return;
+    }
+    assert!(
+        version <= 146,
+        "only the published AI authority tail can rewind"
+    );
+    let chunk = |source: &str, needle: &str| {
+        source
+            .split("-- next statement")
+            .find(|sql| sql.contains(needle))
+            .expect("published statement")
+            .trim()
+            .to_owned()
+    };
+    let mut plan = vec!["SAVEPOINT rewind_ai_authority;".to_owned()];
+    if version == 146 {
+        plan.push("DROP TRIGGER subtitle_translation_capture_continuity;".to_owned());
+        plan.push(chunk(
+            include_str!("../../src/store/subtitle_translation_continuity.sql"),
+            "CREATE TRIGGER subtitle_translation_capture_continuity",
+        ));
+    }
+    plan.push("DROP VIEW dispatch_turn_translation_viewer;".to_owned());
+    plan.push(chunk(
+        include_str!("../../src/store/background_job_turns.sql"),
+        "CREATE VIEW dispatch_turn_translation_viewer",
+    ));
+    plan.push("PRAGMA user_version=144; RELEASE rewind_ai_authority;".to_owned());
+    conn.execute_batch(&plan.join("\n"))
+        .expect("published AI authority rewind");
+}
+
+/// Restore the published v136 views and managed marker without discarding
+/// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order.
-    rewind_title_v4_to_v144(conn);
-    rewind_empty_m7_to_v141(conn);
-    rewind_empty_source_leases_to_v139(conn);
+    // Rewind appended extensions in reverse order: the title Prepare request
+    // (v151) is the newest, then the AI authority overlay and older ones.
+    rewind_title_v4_to_v150(conn);
+    within_fixture_savepoint(conn, || {
+        // The lease rewind also removes the v148 AI overlay. Keep the
+        // intermediate ordinals inside this transaction.
+        rewind_ai_authority_to_v144(conn);
+        rewind_empty_m7_to_v141(conn);
+        rewind_empty_source_leases_to_v139(conn);
+    });
     rewind_title_v3_to_v138(conn);
     let ordinal = |conn: &rusqlite::Connection| {
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))

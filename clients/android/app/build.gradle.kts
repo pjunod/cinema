@@ -125,6 +125,8 @@ val plurxVersionCode: Int = providers.gradleProperty("plurxVersionCode").orNull?
     derived.standardOutput.asText.get().trim().toInt()
 }
 
+val robolectricRepositoryOverride = providers.systemProperty("robolectric.dependency.repo.url")
+
 android {
     namespace = "tv.plurx.app"
     compileSdk = 37
@@ -137,7 +139,7 @@ android {
         minSdk = 28
         targetSdk = 37
         versionCode = plurxVersionCode
-        versionName = "0.9.3"
+        versionName = "0.10.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -222,7 +224,7 @@ android {
             // Robolectric downloads framework jars outside Gradle's repositories.
             it.systemProperty(
                 "robolectric.dependency.repo.url",
-                providers.systemProperty("robolectric.dependency.repo.url")
+                robolectricRepositoryOverride
                     .orElse("https://maven-central.storage-download.googleapis.com/maven2/").get(),
             )
         }
@@ -244,6 +246,30 @@ androidComponents {
             generateReaderAssets,
             GenerateReaderAssets::outputDirectory,
         )
+    }
+}
+
+// Match the instrumented API 35 SDK used by the FileProvider Robolectric test.
+// Resolve it through Gradle so the normal dependency cache covers JVM startup.
+val robolectricSdk = configurations.create("robolectricSdk") {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+dependencies {
+    add(robolectricSdk.name, "org.robolectric:android-all-instrumented:15-robolectric-13954326-i7@jar")
+}
+val robolectricSdkDirectory = layout.buildDirectory.dir("robolectric/sdks")
+val prepareRobolectricSdk = tasks.register<Sync>("prepareRobolectricSdk") {
+    from(robolectricSdk)
+    into(robolectricSdkDirectory)
+}
+tasks.withType<Test>().configureEach {
+    // An explicit repository override uses Robolectric's own resolver.
+    if (!robolectricRepositoryOverride.isPresent) {
+        dependsOn(prepareRobolectricSdk)
+        inputs.dir(robolectricSdkDirectory)
+        systemProperty("robolectric.offline", "true")
+        systemProperty("robolectric.dependency.dir", robolectricSdkDirectory.get().asFile.absolutePath)
     }
 }
 

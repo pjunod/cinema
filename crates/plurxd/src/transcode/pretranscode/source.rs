@@ -678,6 +678,10 @@ pub(crate) struct FragmentExtension {
 }
 
 impl FragmentAdmission {
+    pub(crate) fn cpu_threads(&self) -> usize {
+        self.threads
+    }
+
     pub(crate) fn register_disposable_background(
         &self,
     ) -> Option<Arc<crate::admission::DisposableBackground>> {

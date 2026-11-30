@@ -117,11 +117,9 @@ BUILD_SPECS = {
     # plurx#1979 changes only the docker-up deploy recipe (fleet-image
     # pull/push around `docker compose up`) and its comment; no native recipe
     # changes.
-    # E-EBA309FB3F (Raft stream ledger) changes only
-    # cluster-transport-recovery-contracts' expected test count from 79 to
-    # 85 and adds three exact vendored hiqlite ledger and pool tests to
-    # cluster-wal-check; no native recipe changes.
-    'Makefile': 'd5eadabb14508f8964732f20494d51952b376c04e2e27a3a0d85987ebf95b31c',
+    # AI subtitles extends the Node inventory. The Raft stream ledger
+    # changes the transport and WAL recipes. Native recipes stay unchanged.
+    'Makefile': 'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -130,8 +128,8 @@ BUILD_SPECS = {
     # spec closure through APPLE_PROJECT_SHAPE; actual Git blobs still bind
     # fingerprints and case compatibility. Resource, script, or flag changes
     # require a newly reviewed boundary, not counter normalization.
-    # release: v0.9.3 changes only MARKETING_VERSION "0.9.2" -> "0.9.3".
-    'clients/apple/project.yml': '3172ecb5cec720bd997ce764ff39a3e36a25590f22982b5d643aeade0d1f82c2',
+    # release: v0.10.0 changes only MARKETING_VERSION "0.9.3" -> "0.10.0".
+    'clients/apple/project.yml': '2f5a9bebf46d2ed8c1323efcb629c17cabb47d48eaad27907ff3ed9aaf632bb6',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -171,7 +169,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "ff637429449139680dc13f70d975c1e57717e4bda78c7b7725824f3138b17524"
+APPLE_PROJECT_SHAPE = "d54123deebca3cffee564cff5d0c790cc2c6fa99b38b2e2e305413ae5be84f41"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
@@ -532,10 +530,22 @@ def case_input_compatibility(commit, current):
     # The new runner's parser is checked against its reviewed hash below.
     # Earlier producers had no parser import and omit that path by design.
     require(old.keys() - {CASE_TRANSCRIPT} == now.keys() - {CASE_TRANSCRIPT}, 'Native input names changed')
-    changed_fixture = False
+    invalidated = set()
     runner_path = 'scripts/apple-tv-navigation-test'
+    timeline_hold_path = 'clients/apple/UITests/TVPlaybackNavigationTests.swift'
     legacy_runner = BUILD_SPECS[runner_path]
     allowed = {path: {pair} for path, pair in FIXTURE_TRANSITIONS.items()}
+    # The compact Settings XCTest waits for the iPad push to finish before
+    # counting disappearances. The tvOS UI test target does not compile it.
+    allowed['clients/apple/Tests/MeridianTests.swift'] = {
+        ('bd404698b37be6c09e00f9cb661ebc2f0079b43b30aed363632b4a1cfb47c3cf',
+         '318345cf4c6b8a5399c7a92bf4e03e8b27fdffe44e18951fc09439ca194cba41'),
+    }
+    # The only changed journey now holds toward the side with room to seek.
+    allowed[timeline_hold_path] = {
+        ('0e90a830af9e5705b7e2f1ea615ea0e9ff96686e43f03e57059cb842da68cde7',
+         '92651eb74d6cf48769e29b92d048747dbbc6e5eb80c3d3f655be071609a369d1'),
+    }
     allowed[runner_path] = {
         (legacy_runner, CASE_PRE_TIMEOUT_RUNNER_SHA256),
         (legacy_runner, CASE_RUNNER_SHA256),
@@ -550,11 +560,14 @@ def case_input_compatibility(commit, current):
             ['git', 'show', source + ':' + path], timeout=10)).hexdigest()
             for source in (commit, current))
         require(pair in allowed[path], 'Unreviewed native input transition: ' + path)
-        changed_fixture |= path in FIXTURE_TRANSITIONS
+        if path in FIXTURE_TRANSITIONS:
+            invalidated.update(TRANSITION_INVALIDATES)
+        if path == timeline_hold_path:
+            invalidated.add('TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease')
     for source, tree in zip((commit, current), (old, now)):
         require((CASE_TRANSCRIPT in tree) == case_build_specs(source),
                 'Native transcript parser and runner do not match')
-    return TRANSITION_INVALIDATES if changed_fixture else set()
+    return invalidated
 
 
 def case_build_specs(commit):
