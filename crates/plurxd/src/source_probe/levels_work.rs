@@ -500,6 +500,7 @@ mod tests {
         use plurx_core::store::{SqliteStore, Store};
         use plurx_core::transcode::{EncoderCaps, Pipeline};
 
+        crate::transcode::require_ffmpeg();
         let dir = crate::test_tempdir().expect("scratch");
         let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
         store
@@ -624,13 +625,6 @@ mod tests {
             .expect("restore local source");
         after = 0;
 
-        if crate::ffmpeg::encoder_executable_path().is_none() {
-            assert!(LevelsTask::start(&state, &mut after, &boot)
-                .await
-                .expect("unavailable encoder")
-                .is_none());
-            return;
-        }
         let task = LevelsTask::start(&state, &mut after, &boot)
             .await
             .expect("start")
