@@ -995,7 +995,7 @@ macos_stop_legacy_for_native() {
 }
 
 macos_native_source_install() {
-  local package uid app port fresh_no_start=0
+  local package uid app port start_command fresh_no_start=0
   local request_no_start=${1:-0}
   macos_refuse_root
   [ -z "$prefix" ] || die "macOS tray installs use the fixed per-user runtime and ~/Applications/Plurx Server.app; use --server-only for custom service prefixes"
@@ -1053,6 +1053,22 @@ READ_PORT
     run /usr/bin/open "$app"
   else
     say "installed $app; open it from the GUI login to show the menu bar icon"
+  fi
+  if [ "$dry_run" != 1 ]; then
+    say 'Plurx installed successfully.'
+    if { [ "${macos_native_expect_ready:-0}" != 1 ] || [ "$fresh_no_start" = 1 ]; } &&
+        "$package/control/plurx-control" status | python3 -c '
+import json, sys
+try:
+    status = json.load(sys.stdin).get("result") or {}
+    sys.exit(status.get("service_state") != "stopped")
+except ValueError:
+    sys.exit(1)
+'; then
+      printf -v start_command '%q start' "$HOME/Library/Application Support/plurx/runtime/control/plurx-control"
+      say 'The server is stopped.'
+      say "Start it from the menu bar or run: $start_command"
+    fi
   fi
 }
 
