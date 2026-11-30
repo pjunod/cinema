@@ -7,6 +7,7 @@
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use crate::background_jobs::{claim_with_resolution, ActiveBackgroundJob};
+use crate::fragment_index_cluster::{open_source_playback_fence, SourceFence};
 use plurx_core::domain::MediaFile;
 use plurx_core::error::StoreError;
 use plurx_core::scan::dv_levels::{AnnexBSplitter, DvLevelsAccumulator, DvLevelsRecord};
@@ -78,6 +79,11 @@ impl LevelsTask {
             return Ok(None);
         };
         *after = file.id;
+        // A voter with a missing or stale mount must leave the shared job
+        // available to a peer that can read this generation.
+        let Ok(source) = open_source_playback_fence(&file, None).await else {
+            return Ok(None);
+        };
         let Some(job) = candidate(state, &file).await? else {
             return Ok(None);
         };
@@ -134,6 +140,7 @@ impl LevelsTask {
         let work = Box::pin(run(
             state.clone(),
             file,
+            source,
             Arc::new(admission),
             cancel.clone(),
             job,
@@ -219,6 +226,7 @@ async fn candidate(
 async fn run(
     state: AppState,
     file: MediaFile,
+    source: SourceFence,
     admission: Arc<crate::transcode::FragmentAdmission>,
     shutdown: CancellationToken,
     job: BackgroundJob,
@@ -226,9 +234,6 @@ async fn run(
 ) -> bool {
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
-    let source_version = crate::fragment_index_cluster::inspect_source(&file)
-        .await
-        .ok();
     let read = super::run_source_admitted_probe(
         &state.transcode,
         &admission,
@@ -237,13 +242,12 @@ async fn run(
         None,
         &fence,
         || async {
-            source_version.is_some()
-                && crate::fragment_index_cluster::inspect_source(&file)
-                    .await
-                    .ok()
-                    == source_version
+            crate::fragment_index_cluster::inspect_source(&file)
+                .await
+                .as_deref()
+                == Ok(source.object_version())
         },
-        read_levels(&state, &file, fence.source_budget()),
+        read_levels(&state, &file, &source, fence.source_budget()),
     )
     .await;
     let now = super::now_ms();
@@ -305,6 +309,7 @@ async fn run(
 async fn read_levels(
     state: &AppState,
     file: &MediaFile,
+    source: &SourceFence,
     budget: Arc<crate::background_jobs::SourceReadBudget>,
 ) -> Result<DvLevelsRecord, TitleScanError> {
     use crate::producer_spawn::{ChildStdio, ChildStdios, Descriptors};
@@ -318,9 +323,6 @@ async fn read_levels(
     let document: serde_json::Value =
         serde_json::from_str(&document).map_err(|error| error.to_string())?;
     let index = selected_video_index(&document).ok_or("unknown selected video stream")?;
-    let source = crate::fragment_index_cluster::open_source_playback_fence(file, None)
-        .await
-        .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
     let (reader, writer) =
         std::io::pipe().map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
     let writer: std::fs::File = std::os::fd::OwnedFd::from(writer).into();
@@ -459,6 +461,7 @@ fn verdict(
 async fn read_levels(
     _: &AppState,
     _: &MediaFile,
+    _: &SourceFence,
     _: Arc<crate::background_jobs::SourceReadBudget>,
 ) -> Result<DvLevelsRecord, TitleScanError> {
     Err(TitleScanError::SourceInterrupted(
@@ -584,6 +587,27 @@ mod tests {
         assert_eq!(after, 0, "an unadmitted read does not pass its source");
         drop(other);
         assert_eq!(state.transcode.test_software_threads_in_use(), 0);
+
+        let elsewhere = dir.path().join("offline.mp4");
+        tokio::fs::rename(&path, &elsewhere)
+            .await
+            .expect("hide local source");
+        assert!(LevelsTask::start(&state, &mut after, &boot)
+            .await
+            .expect("missing local source")
+            .is_none());
+        assert!(after > 0);
+        let key = format!("dv-levels-v1:{after}:{}:{mtime}", metadata.len());
+        assert!(store
+            .active_dv_levels_job(&key)
+            .await
+            .expect("job lookup")
+            .is_none());
+        assert_eq!(state.transcode.test_software_threads_in_use(), 0);
+        tokio::fs::rename(&elsewhere, &path)
+            .await
+            .expect("restore local source");
+        after = 0;
 
         let task = LevelsTask::start(&state, &mut after, &boot)
             .await

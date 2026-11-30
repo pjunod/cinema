@@ -708,6 +708,20 @@ async fn levels_job_contract(store: &Arc<dyn Store>, backend: &str) {
         .publish_dv_levels_job(stale, &levels_record(2), 1002)
         .await
         .expect("refused"));
+    // A pre-upgrade voter can finish its scan without acquiring this job.
+    assert!(store
+        .merge_file_probe_dv_levels(file.id, file.size, file.mtime, &levels_record(2))
+        .await
+        .expect("legacy publication"));
+    assert!(!store
+        .publish_dv_levels_job(token.clone(), &levels_record(4), 1003)
+        .await
+        .expect("another result cannot acknowledge our publication"));
+    assert_eq!(
+        DvLevelsRecord::from_probe_json(&probe_text(store, file.id).await),
+        Some(levels_record(2))
+    );
+    reprobe(store, &file).await;
     assert!(store
         .publish_dv_levels_job(token.clone(), &levels_record(4), 1003)
         .await

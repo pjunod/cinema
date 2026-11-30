@@ -27,7 +27,8 @@ pub(super) async fn publish<T: QueueSql>(
         claim_id=NULL, lease_expires_ms=NULL, revision=revision+1, updated_at_ms=json_extract($1,'$.now_ms')
         WHERE id=json_extract($1,'$.token.job_id') AND {owns} AND EXISTS (
           SELECT 1 FROM files f WHERE f.id=json_extract(job.payload_json,'$.file_id')
-          AND f.probe_json IS NOT NULL AND f.dv_rpu_present=1 AND f.dv_profile IN (5,7,8) AND f.video_codec='hevc')");
+          AND f.dv_rpu_present=1 AND f.dv_profile IN (5,7,8) AND f.video_codec='hevc'
+          AND json_extract(f.probe_json,'$.plurx_dv_levels_v1')=json_extract($1,'$.record'))");
     // Test the running fence before completing the job. A replay that observes
     // an earlier success cannot graft onto a later fresh probe of the same file.
     let graft = format!("UPDATE files SET probe_json=json_set(probe_json,'$.plurx_dv_levels_v1',json_extract($1,'$.record'))
