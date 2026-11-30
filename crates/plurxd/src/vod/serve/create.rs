@@ -1680,6 +1680,9 @@ impl VodServe {
         let copy_index_init_contract = copy_index
             .as_ref()
             .map(|found| found.init_contract_sha256.clone());
+        let split_video_index_artifact = copy_index
+            .as_ref()
+            .map(|found| Arc::new(found.artifact.clone()));
         let cluster_index = if let Some(found) = copy_index {
             Ok(Some((
                 found.index,
@@ -1963,6 +1966,7 @@ impl VodServe {
             source_object_version,
             cluster_cache_key,
             copy_index_init_contract,
+            split_video_index_artifact,
             encoding: prepared.encoding.take(),
         };
         Ok(PreparedVodRecipe {
@@ -2582,7 +2586,24 @@ impl VodServe {
         // resolving its own identity and storage.
         let mut split_renditions = Vec::with_capacity(prepared.split_soundtracks.len());
         for (request, mut soundtrack) in std::mem::take(&mut prepared.split_soundtracks) {
-            if current_split {
+            #[cfg(unix)]
+            let prepared_truehd = if current_split {
+                self.attach_prepared_truehd_soundtrack(
+                    req,
+                    &request,
+                    file,
+                    &rendition,
+                    &mut soundtrack,
+                    split_deadline,
+                )
+                .await
+                .map_err(|error| refuse_split(&error))?
+            } else {
+                false
+            };
+            #[cfg(not(unix))]
+            let prepared_truehd = false;
+            if current_split && !prepared_truehd {
                 let duration_ms = file.duration_ms.unwrap_or_default();
                 let aligned = Arc::get_mut(&mut soundtrack).and_then(|encoding| {
                     let grid = encoding.grid;
@@ -2706,12 +2727,11 @@ impl VodServe {
             let unreserved = |child: &Arc<Rendition>| {
                 deferred(child)
                     || split
-                        && child.recipe.encoding.as_ref().is_none_or(|encoding| {
-                            encoding
-                                .shared_audio
-                                .as_ref()
-                                .is_some_and(|audio| audio.is_source_copy())
-                        })
+                        && child
+                            .recipe
+                            .encoding
+                            .as_ref()
+                            .is_none_or(|encoding| encoding.is_source_copy())
             };
             let admitted = media
                 .iter()
@@ -2803,13 +2823,13 @@ impl VodServe {
         let vod_copy_layout = if current_split && split {
             let mut soundtracks = Vec::with_capacity(split_renditions.len());
             for child in &split_renditions {
-                let (Some(source_index), Some(audio)) = (
+                let (Some(source_index), Some(encoding)) = (
                     child.recipe.audio_index,
                     child
                         .recipe
                         .encoding
                         .as_ref()
-                        .and_then(|encoding| encoding.shared_audio.as_ref()),
+                        .filter(|encoding| encoding.shared_audio.is_some()),
                 ) else {
                     return Err(refuse_split("soundtrack identity is incomplete"));
                 };
@@ -2825,7 +2845,14 @@ impl VodServe {
                     source_index,
                     rendition_id: child.key.clone(),
                     init_id,
-                    source_copy: audio.is_source_copy(),
+                    source_copy: encoding.is_source_copy(),
+                    #[cfg(unix)]
+                    prepared_truehd: encoding
+                        .prepared_truehd
+                        .as_ref()
+                        .map(|prepared| prepared.witness.clone()),
+                    #[cfg(not(unix))]
+                    prepared_truehd: None,
                 });
             }
             soundtracks.sort_unstable_by_key(|track| track.source_index);
@@ -4711,6 +4738,7 @@ impl VodServe {
             source_object_version,
             cluster_cache_key,
             copy_index_init_contract,
+            split_video_index_artifact: None,
             encoding: prepared.encoding,
         };
         let canonical_key = source_binding.map_or_else(

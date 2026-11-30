@@ -36,7 +36,10 @@ def control_capabilities(native_dovi=False):
             "dual_player_preparation": False}
 
 
-def device_caps(build, native_dovi=False):
+def device_caps(build, native_dovi=False, split_truehd=False, route=None):
+    # A local decoder capability survives route changes. Report passthrough
+    # only for the rate and codec actually advertised at this session's start.
+    encoded_48k = {codec for codec, rate in route.encoded_rates if rate == 48000} if route else set()
     return {
         "v": 2,
         "client": {"kind": "linux-player", "build": build[:48],
@@ -49,14 +52,15 @@ def device_caps(build, native_dovi=False):
         ],
         "audio": list(AUDIO_CODECS),
         "audio_sinks": [
-            {"codec": codec, "max_channels": 8, "passthrough": False,
-             "sample_rates_hz": list(SAMPLE_RATES_HZ)}
+            {"codec": codec, "max_channels": 8, "passthrough": codec in encoded_48k,
+             "sample_rates_hz": [48000] if codec in encoded_48k else list(SAMPLE_RATES_HZ)}
             for codec in AUDIO_CODECS
         ],
         "containers": list(CONTAINERS),
         "transports": ["progressive", "hls"],
         "progressive_hevc_sample_entries": ["hvc1"],
         "hls_hevc_sample_entries": ["hvc1", "hev1"],
+        **({"hls_truehd_sample_entry": "mlpa"} if split_truehd else {}),
         "subtitle_overlays": [],
         "dv_transport": "hls",
         "display": {"hdr": True, "dolby_vision": native_dovi},

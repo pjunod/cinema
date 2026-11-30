@@ -15,6 +15,12 @@ pub(super) async fn regenerate_init_head(
     slots: &Arc<Semaphore>,
     runtime_cache: &Path,
 ) -> Result<Init, HeadRegenerationError> {
+    #[cfg(unix)]
+    if let Some(prepared) = recipe.prepared_truehd() {
+        return identity
+            .served_init_for(prepared.reader.init())
+            .map_err(|refused| HeadRegenerationError::Failed(refused.to_string()));
+    }
     let muxer = probe_init_head(recipe, source, slots, runtime_cache, None).await?;
     identity
         .served_init_for(&muxer)
@@ -27,6 +33,17 @@ pub(super) async fn prepare_init_head(
     shared: &Shared,
     rendition: &Arc<Rendition>,
 ) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(prepared) = rendition.recipe.prepared_truehd() {
+        return super::generation::establish_or_verify(
+            shared,
+            rendition,
+            prepared.reader.init(),
+            rendition.gen_epoch.load(Relaxed),
+        )
+        .await
+        .map_err(|error| format!("establishing prepared TrueHD init: {error:?}"));
+    }
     if rendition.dir.has_init().await {
         if let Some(encoding) = rendition
             .recipe

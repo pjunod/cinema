@@ -465,6 +465,13 @@ fn source_audio_copy_requires_contiguous_full_packets_on_the_held_clock() {
     }
 }
 
+#[cfg(unix)]
+pub(crate) struct PreparedTrueHdPlayback {
+    pub(crate) reader: Arc<crate::copy_analysis::truehd_artifact::ReadyTrueHdReader>,
+    pub(crate) witness: String,
+    pub(crate) plan: Arc<plurx_core::segplan::SegmentPlan>,
+}
+
 /// Resolved once before attachment. A restart cannot silently change encoder,
 /// grade, cadence, rate control, tracks, or burn pixels under an immutable URI.
 pub(crate) struct Encoding {
@@ -487,6 +494,8 @@ pub(crate) struct Encoding {
     pub dv_runtime: Option<Arc<dv_runtime::RuntimeRecipe>>,
     /// A soundtrack producer owns its AAC recipe independently of video.
     pub shared_audio: Option<plurx_core::transcode::VodSharedAudioRecipe>,
+    #[cfg(unix)]
+    pub(crate) prepared_truehd: Option<Arc<PreparedTrueHdPlayback>>,
     pub resources: TranscodeResourceEstimate,
     pub options: TranscodeOptions,
     pub grid: VodFrameGrid,
@@ -1479,6 +1488,8 @@ impl Encoding {
             #[cfg(target_os = "linux")]
             dv_runtime: self.dv_runtime.clone(),
             shared_audio: self.shared_audio.clone(),
+            #[cfg(unix)]
+            prepared_truehd: self.prepared_truehd.clone(),
             resources: self.resources,
             options: self.options.clone(),
             grid: self.grid,
@@ -2027,7 +2038,52 @@ impl Encoding {
         self.queued.lock().expect("VOD encoder admission").is_some()
     }
 
+    pub(crate) fn verified_soundtrack(
+        &self,
+        init: &plurx_core::fmp4::Init,
+        rendition: &str,
+    ) -> Result<plurx_core::transcode::VodSharedAudioRendition, plurx_core::fmp4::Fmp4Error> {
+        use plurx_core::transcode::VodSharedAudioRendition;
+        #[cfg(unix)]
+        if let Some(prepared) = &self.prepared_truehd {
+            if init.bytes != prepared.reader.init().bytes {
+                return Err(plurx_core::fmp4::Fmp4Error::Unsupported(
+                    "prepared TrueHD init changed".into(),
+                ));
+            }
+            return VodSharedAudioRendition::from_prepared_truehd(
+                init,
+                rendition,
+                &self.source_object_version,
+                &prepared.witness,
+                Arc::clone(&prepared.plan),
+            );
+        }
+        let recipe = self.shared_audio.as_ref().ok_or_else(|| {
+            plurx_core::fmp4::Fmp4Error::Unsupported("rendition has no soundtrack recipe".into())
+        })?;
+        VodSharedAudioRendition::from_verified_init(
+            &self.plan,
+            recipe,
+            init,
+            rendition,
+            &self.source_object_version,
+        )
+    }
+
+    pub(crate) fn needs_generation_child(&self) -> bool {
+        #[cfg(unix)]
+        if self.prepared_truehd.is_some() {
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn is_source_copy(&self) -> bool {
+        #[cfg(unix)]
+        if self.prepared_truehd.is_some() {
+            return true;
+        }
         self.shared_audio
             .as_ref()
             .is_some_and(plurx_core::transcode::VodSharedAudioRecipe::is_source_copy)
@@ -2130,6 +2186,10 @@ impl Encoding {
     }
 
     pub(crate) fn media_plan(&self, duration_ms: i64) -> plurx_core::segplan::SegmentPlan {
+        #[cfg(unix)]
+        if let Some(prepared) = &self.prepared_truehd {
+            return (*prepared.plan).clone();
+        }
         if let Some(audio) = &self.shared_audio {
             audio.plan_on_grid(duration_ms, self.grid)
         } else {
@@ -2153,6 +2213,18 @@ impl Encoding {
         &self,
         plan: &plurx_core::segplan::SegmentPlan,
     ) -> Option<u64> {
+        #[cfg(unix)]
+        if self.prepared_truehd.is_some() {
+            return plan
+                .entries
+                .iter()
+                .map(|entry| {
+                    let bits = u128::from(entry.est_bytes) * 8 * u128::from(plan.timescale);
+                    u64::try_from(bits.div_ceil(u128::from(entry.duration_ticks)))
+                        .unwrap_or(u64::MAX)
+                })
+                .max();
+        }
         if self.shared_audio.is_none()
             && (self.plan.options().input_has_audio
                 || self.options.video_sample_envelope
@@ -2215,6 +2287,10 @@ impl Encoding {
     /// split by role. [`Self::continuous_peak_bps`] stays the publication
     /// ceiling; nothing enforces this value, and it is always below it.
     pub(crate) fn continuous_sustained_bps(&self) -> Option<u64> {
+        #[cfg(unix)]
+        if self.prepared_truehd.is_some() {
+            return None;
+        }
         if self.is_source_copy() {
             let recipe = self.shared_audio.as_ref()?;
             return recipe.source_copy_rates().map(|rates| rates.1);
@@ -2403,6 +2479,17 @@ impl Encoding {
     }
 
     pub fn identity(&self, file: &MediaFile, duration_seconds: f64) -> SourceIdentity {
+        #[cfg(unix)]
+        if let Some(prepared) = &self.prepared_truehd {
+            let mut hash = Sha256::new();
+            hash.update(b"immutable-vod-prepared-truehd-v1\0");
+            hash.update(prepared.witness.as_bytes());
+            return SourceIdentity::new(
+                file.size.max(0) as u64,
+                file.mtime,
+                hex::encode(hash.finalize()),
+            );
+        }
         let domain = if self.shared_audio.is_some() {
             b"immutable-vod-shared-aac-v1\0".as_slice()
         } else {

@@ -1178,6 +1178,7 @@ pub(super) async fn synthetic_rendition(base: &Path) -> Arc<Rendition> {
             source_object_version: None,
             cluster_cache_key: None,
             copy_index_init_contract: None,
+            split_video_index_artifact: None,
             encoding: None,
         },
         source: None,

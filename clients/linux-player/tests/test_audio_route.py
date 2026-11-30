@@ -110,6 +110,17 @@ class Claims(unittest.TestCase):
         self.assertIn("dts", caps["audio"])
         self.assertFalse(any(s["passthrough"] for s in caps["audio_sinks"]))
 
+    def test_companion_claim_requires_an_explicit_iec958_rate(self):
+        unknown_rate = Route("receiver", 8, ("TrueHD",))
+        proved = Route("receiver", 8, ("TrueHD",), (("truehd", 48000),))
+        for route, expected in [(unknown_rate, False), (proved, True), (NO_ROUTE, False)]:
+            caps = device_caps("t", split_truehd=True, route=route)
+            self.assertEqual(caps["hls_truehd_sample_entry"], "mlpa")
+            sink = next(s for s in caps["audio_sinks"] if s["codec"] == "truehd")
+            self.assertEqual(sink["passthrough"], expected)
+            if expected:
+                self.assertEqual(sink["sample_rates_hz"], [48000])
+
 
 class Playback(LauncherCase):
     def direct(self):

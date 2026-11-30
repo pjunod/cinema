@@ -4549,6 +4549,8 @@ impl TranscodeManager {
             placement_request_digest: None,
             source_clock,
             shared_audio,
+            #[cfg(unix)]
+            prepared_truehd: None,
             source_object_version,
             dv_processing,
             #[cfg(target_os = "linux")]
