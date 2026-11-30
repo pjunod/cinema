@@ -74,7 +74,7 @@ const MAX_PROBE_STDOUT_BYTES: usize = 256 * 1024;
 const MAX_PROBE_STDERR_BYTES: usize = 16 * 1024;
 const MAX_SOURCE_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROBE_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 const NATIVE_VERSION_SUPERVISOR_STACK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_VERSION_BYTES: usize = 64 * 1024;
 #[cfg_attr(
@@ -4511,11 +4511,6 @@ impl LinuxExecveArguments {
     fn new(arg0: &OsStr, arguments: &[OsString]) -> std::io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
 
-        let mut argv = Vec::with_capacity(arguments.len() + 1);
-        argv.push(CString::new(arg0.as_bytes())?);
-        for argument in arguments {
-            argv.push(CString::new(argument.as_os_str().as_bytes())?);
-        }
         let environment = std::env::vars_os()
             .map(|(key, value)| {
                 let mut entry = key.as_os_str().as_bytes().to_vec();
@@ -4524,6 +4519,21 @@ impl LinuxExecveArguments {
                 CString::new(entry)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        Self::with_environment(arg0, arguments, environment)
+    }
+
+    fn with_environment(
+        arg0: &OsStr,
+        arguments: &[OsString],
+        environment: Vec<CString>,
+    ) -> std::io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut argv = Vec::with_capacity(arguments.len() + 1);
+        argv.push(CString::new(arg0.as_bytes())?);
+        for argument in arguments {
+            argv.push(CString::new(argument.as_os_str().as_bytes())?);
+        }
         let mut argv_pointers = argv
             .iter()
             .map(|argument| argument.as_ptr() as usize)
@@ -4580,13 +4590,26 @@ impl LinuxProbeBootstrap {
         arguments: &[OsString],
         launch_mode: ProbeLaunchMode,
         deadline: std::time::Instant,
-        supervisor_stack_size: Option<usize>,
+        contained: bool,
     ) -> std::io::Result<(Self, LinuxProbeExecSupervisor)> {
-        let arguments = LinuxExecveArguments::new(arg0, arguments)?;
+        let arguments = if contained {
+            if arg0.len() > libc::PATH_MAX as usize {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "contained FFprobe executable path exceeds its reserved bound",
+                ));
+            }
+            LinuxExecveArguments::with_environment(arg0, arguments, vec![c"LC_ALL=C".to_owned()])?
+        } else {
+            LinuxExecveArguments::new(arg0, arguments)?
+        };
         let seccomp = build_linux_probe_seccomp()?;
         let post_transfer_seccomp = build_linux_probe_post_transfer_seccomp()?;
-        let supervisor =
-            LinuxProbeExecSupervisor::start(launch_mode, deadline, supervisor_stack_size)?;
+        let supervisor = LinuxProbeExecSupervisor::start(
+            launch_mode,
+            deadline,
+            contained.then_some(NATIVE_VERSION_SUPERVISOR_STACK_BYTES),
+        )?;
         let bootstrap = Self {
             arguments,
             seccomp,
@@ -4718,14 +4741,9 @@ impl NativeFixedProbe {
             )
         };
         let descriptors = prepare_probe_descriptors(&mappings, stdio)?;
-        let (bootstrap, supervisor) = LinuxProbeBootstrap::prepare(
-            arg0.as_os_str(),
-            &args,
-            launch_mode,
-            deadline,
-            Some(NATIVE_VERSION_SUPERVISOR_STACK_BYTES),
-        )
-        .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+        let (bootstrap, supervisor) =
+            LinuxProbeBootstrap::prepare(arg0.as_os_str(), &args, launch_mode, deadline, true)
+                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
         let mut supervisor = ProbeExecutionSupervisor::linux(supervisor);
         supervisor.retirement = retirement;
         supervisor.retain_retirement_until_source_restored = document;
@@ -4870,7 +4888,7 @@ fn configure_probe_execution_untracked(
             arguments,
             launch_mode,
             launch_deadline,
-            None,
+            false,
         )
         .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
         (Some(bootstrap), Some(supervisor))
