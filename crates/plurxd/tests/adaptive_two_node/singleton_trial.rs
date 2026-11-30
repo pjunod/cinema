@@ -431,7 +431,21 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
     let root = canonical_tempdir();
     let data = root.path().join("data");
     let media = ram.path().join("media");
-    let cache = ram.path().join("cache");
+    let cache = match std::env::var_os("PLURX_TEST_FINITE_CACHE_DIR") {
+        Some(directory) => {
+            let directory = PathBuf::from(directory);
+            assert!(directory.is_absolute() && directory.is_dir());
+            assert!(
+                std::fs::read_dir(&directory)
+                    .expect("inspect the private finite cache mount")
+                    .next()
+                    .is_none(),
+                "the fixture cache mount must start empty"
+            );
+            directory
+        }
+        None => ram.path().join("cache"),
+    };
     std::fs::create_dir(&data).expect("singleton data directory");
     std::fs::create_dir(&media).expect("singleton media directory");
     drop(SqliteStore::open(&data.join("plurx.db")).expect("legacy activation source"));
