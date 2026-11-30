@@ -19134,7 +19134,11 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
     .await
     .expect("join the existing generation");
     assert_eq!(joined.request_id, "analysis-request");
-    assert_eq!(counts.snapshot()[2], 0, "joining must not replicate an enqueue");
+    assert_eq!(
+        counts.snapshot()[2],
+        0,
+        "joining must not replicate an enqueue"
+    );
     let stale = store
         .claim_analysis_request("node-a", 10, 20)
         .await
