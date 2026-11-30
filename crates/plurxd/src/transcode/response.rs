@@ -2,7 +2,7 @@ use super::*;
 
 /// A segment, open and ready to stream.
 pub struct SegmentFile {
-    pub file: tokio::fs::File,
+    pub(crate) file: crate::vodserve::ReadyFile,
     pub len: u64,
     pub(crate) delivery: SegmentDelivery,
 }
@@ -32,6 +32,13 @@ pub(crate) struct VodResponsePublication<T> {
 }
 
 impl MediaResponseOwner {
+    pub(crate) fn has_original_subtitle_catalog(&self) -> bool {
+        match &self.0 {
+            MediaResponseOwnerKind::Vod(owner) => owner.original_subtitle_catalog,
+            MediaResponseOwnerKind::Rolling { session, .. } => session.takeover.is_none(),
+        }
+    }
+
     /// Structural identity of the exact attached presentation, not a request hint.
     pub(crate) fn is_scalar_vod(&self) -> bool {
         match &self.0 {
@@ -831,6 +838,30 @@ pub struct HlsContext {
     pub frame_rate: Option<f64>,
 }
 
+impl HlsContext {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        self.codecs
+            .capacity()
+            .checked_add(
+                self.supplemental_codecs
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )?
+            .checked_add(
+                self.codec_facts
+                    .as_ref()
+                    .map_or(Some(0), FrozenHlsCodecFacts::requested_heap_bytes)?,
+            )
+    }
+}
+
 /// The frozen component facts of a session's output, separate from the
 /// legacy diagnostic string. They are part of the producer identity and carry
 /// the retained-output bandwidth. Missing audio is not evidence of a
@@ -841,6 +872,31 @@ pub(crate) struct FrozenHlsCodecFacts {
     audio: CodecAudioFact,
     #[serde(skip_serializing_if = "Option::is_none")]
     retained_output: Option<RetainedOutputFacts>,
+}
+
+impl FrozenHlsCodecFacts {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        self.video
+            .as_ref()
+            .map_or(0, |(codec, _)| codec.capacity())
+            .checked_add(match &self.audio {
+                CodecAudioFact::ResolvedOutput(codec) => codec.capacity(),
+                _ => 0,
+            })?
+            .checked_add(self.retained_output.as_ref().map_or(Some(0), |output| {
+                output
+                    .artifact_id
+                    .capacity()
+                    .checked_add(output.output_identity.capacity())
+            })?)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

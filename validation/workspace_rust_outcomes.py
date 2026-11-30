@@ -28,8 +28,8 @@ def clean_lines(raw):
     return re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', text).splitlines()
 
 
-def workspace_targets(raw):
-    """Return only observed literal outcomes, preserving partial target failure."""
+def workspace_targets(raw, *, allow_unfinished_final_target=False):
+    """Read literal outcomes in target frames, including observed failures."""
     lines = clean_lines(raw)
     receipts.require(lines.count(COMMAND) == 1, 'Original workspace invocation is ambiguous')
     results, pending = {}, deque()
@@ -89,6 +89,18 @@ def workspace_targets(raw):
                                  NESTED_TRAY.get(name) == (outcomes[name], outcome),
                                  'Duplicate native workspace outcome')
             outcomes[name] = outcome
+    # A failed job can stop between complete libtest rows without writing a
+    # summary. Keep its explicit failures as obligations and replay the
+    # entire final target. Other targets still require their own framing.
+    if allow_unfinished_final_target and active is not None:
+        tail = results[active]
+        receipts.require(not (pending or nested_restore or report)
+                         and 0 < len(tail['outcomes']) < tail['declared']
+                         and raw.endswith(b'\n') and BODY.fullmatch(lines[-1]),
+                         'Unfinished workspace target lacks a complete final outcome frame')
+        tail['outcomes'] = {name: status for name, status in tail['outcomes'].items()
+                            if status == 'fail'}
+        active = None
     receipts.require(results and not pending and active is None and not nested_restore,
                      'Workspace log terminated without target framing')
     return results

@@ -1,3 +1,11 @@
+plurx-player (0.5.8-1) stonking; urgency=medium
+
+  * Ship route-aware playback so a change between a passthrough receiver
+    and a PCM output can keep the current title, position and audio track.
+  * Keep playback responsive when the route monitor or mpv IPC fails.
+
+ -- Codex <noreply@openai.com>  Sun, 29 Nov 2026 20:09:00 -0500
+
 plurx-player (0.5.7-1) stonking; urgency=medium
 
   * Name the EL pill FEL or MEL from the renderer's own per-frame NLQ level

@@ -469,10 +469,12 @@ async fn title_admission_accounts_one_thread_and_reaps_before_ordinary_admission
         EncoderCaps::default(),
         Pipeline::Cpu,
     ));
-    let admission = manager
-        .admit_dv_title(false)
-        .await
-        .expect("title admission");
+    let admission = Arc::new(
+        manager
+            .admit_dv_title(false)
+            .await
+            .expect("title admission"),
+    );
     assert_eq!(manager.test_software_threads_in_use(), 1);
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
@@ -662,11 +664,13 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
             .await
             .expect("probe")
             .expect("probe");
-        let admission = state
-            .transcode
-            .admit_dv_title(false)
-            .await
-            .expect("title admission");
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
         let token = CancellationToken::new();
         let outcome = super::super::run_admitted_probe(
             &state.transcode,
@@ -905,8 +909,10 @@ fn title_discovery_waits_for_the_pass_then_reuses_by_generation() {
     ));
 }
 
-#[test]
-fn a_fresh_title_waits_only_for_a_local_index_pass() {
+// AppState owns the DVR capture driver it spawns, so it is built inside
+// a runtime, as the daemon builds it.
+#[tokio::test]
+async fn a_fresh_title_waits_only_for_a_local_index_pass() {
     let dir = crate::test_tempdir().expect("scratch");
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
     let state = AppState::new(
@@ -1422,10 +1428,12 @@ async fn playback_qualification_reclaims_local_index_heavy_turn_without_encoder_
         plurx_core::transcode::EncoderCaps::default(),
         plurx_core::transcode::Pipeline::Cpu,
     ));
-    let admission = manager
-        .admit_fragment()
-        .await
-        .expect("ordinary local-index admission");
+    let admission = Arc::new(
+        manager
+            .admit_fragment()
+            .await
+            .expect("ordinary local-index admission"),
+    );
     let mut child = tokio::process::Command::new("sleep")
         .arg("60")
         .kill_on_drop(true)

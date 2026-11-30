@@ -1426,6 +1426,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     method:p.method,copyHls:p.copyHls,autoHeight:p.autoHeight,encoder:p.encoder,
     qualityCandidateId:p.qualityCandidateId,deliveredRange:p.deliveredRange,
     deliveredDvProfile:p.deliveredDvProfile,qualityRange:p.mediaAttachment?.qualityRange,
+    nativeSubtitles:p.mediaAttachment?.nativeSubtitles,
     enhancement:p.enhancement||null,health:p.health,healthObservedAt:p.healthObservedAt,
     presentationAdvancedAt:p.presentationAdvancedAt,
     muted:intent.muted,volume:intent.volume,playbackRate:intent.playbackRate,
@@ -1465,7 +1466,15 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   // The built successor's delivery overrides the candidate's PQ base grade.
   // This also applies when the predecessor's catalog lacks the new candidate.
   if(state.selection?.dynamic_range) p.deliveredRange=state.selection.dynamic_range;
-  if(p.mediaAttachment) p.mediaAttachment.qualityRange=state.selection?.dynamic_range||null;
+  if(p.mediaAttachment){
+    p.mediaAttachment.qualityRange=state.selection?.dynamic_range||null;
+    // A prepared index does not promise a subtitle group. On a master, embedded tracks
+    // keep their ordinals. A saved track can move between the two manifests,
+    // so use its stable file-scoped WebVTT URL for the successor.
+    const native=p.mediaAttachment.nativeSubtitles||(p.subs||[]).filter(track=>track.native===true);
+    p.mediaAttachment.nativeSubtitles=state.playlistUrl.split(/[?#]/,1)[0].endsWith("/index.m3u8")
+      ? [] : native.filter(track=>!track.downloaded_subtitle_id&&!track.track_id);
+  }
   p.deliveredDvProfile=state.deliveredDvProfile??null;
   p.health=null;
   p.healthObservedAt=null;

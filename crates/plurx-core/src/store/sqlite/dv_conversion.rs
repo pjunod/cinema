@@ -1280,6 +1280,9 @@ mod tests {
         let connection = rusqlite::Connection::open(&path).expect("downgrade fixture");
         crate::queue_fixture::remove_jellyfin_compatibility_schema(&connection);
         crate::queue_fixture::remove_common_queue_schema(&connection);
+        // v43 predates the session columns and queue tables that the
+        // post-migration extensions guard; the reopen reinstalls them.
+        crate::queue_fixture::remove_empty_post_migration_extensions(&connection);
         connection
             .execute_batch(
                 "DROP TRIGGER IF EXISTS playback_settings_insert;
@@ -1799,6 +1802,17 @@ mod tests {
             "CREATE TABLE dv_m7_candidate_attempts_v1",
             "CREATE TABLE dv_m7_title_outcomes_v1",
             "CREATE TABLE dv_m7_rate_supersessions_v1",
+            // v145/v146 are reversed before the shared source-lease rewind.
+            "DROP VIEW dispatch_turn_translation_viewer",
+            "DROP TRIGGER subtitle_translation_capture_continuity",
+            // v147 restores the predecessor mutation trigger and drops only empty tables.
+            "CREATE TABLE subtitle_translation_finish_demands(",
+            // v148 replaces two lease definitions removed by the lease rewind.
+            "DROP TRIGGER IF EXISTS source_lease_resume_admission;",
+            // v149 adds the offline subtitle receipt column stripped above.
+            "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity",
+            // v150 repairs rolling AI settings. The shared rewind removes its bridge.
+            "The checked legacy settings bridge is installed by apply_migration_step",
         ];
 
         assert!(

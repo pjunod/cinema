@@ -33,7 +33,12 @@ use plurx_core::dvr::{
     DvrRecording, DvrState, DvrStatePatch, DvrTransition, DVR_ATTEMPTS_MAX, DVR_EVENT_PRUNE_BATCH,
     DVR_EVENT_RETENTION_MS, DVR_MIN_USEFUL_S, DVR_SCHEDULE_DAYS_MAX,
 };
+use plurx_core::process::observation::{Metric, UnknownReason};
+use plurx_core::resource_observation::{ServiceUnit, ServiceWindow, WorkPhase, WorkSample};
 use tokio_util::sync::CancellationToken;
+
+pub(crate) mod capture_owner;
+use capture_owner::{CaptureLease, JoinState, OriginalTask};
 
 use super::schedule;
 use super::{
@@ -66,7 +71,7 @@ const DVR_WRITE_RATE_WINDOW: std::time::Duration = std::time::Duration::from_sec
 pub(crate) const DVR_OBSERVATIONS_MAX: usize = 64;
 /// About 3.3 seconds of a 19.4 Mbit/s ATSC 1.0 multiplex. One stalled disk
 /// costs this much memory, then only that sink ends its current attempt.
-const DVR_SINK_QUEUE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const DVR_SINK_QUEUE_BYTES: u64 = 8 * 1024 * 1024;
 /// The byte bound is authoritative; this second bound stops a pathological
 /// stream of tiny chunks from allocating an unbounded number of queue nodes.
 const DVR_SINK_QUEUE_CHUNKS: usize = 512;
@@ -79,15 +84,14 @@ const DVR_SINK_QUEUE_CHUNKS: usize = 512;
 /// Measured from where the viewer started. A viewer attached when the fan-out
 /// starts is handed the held opening prefix — up to `SOURCE_PREFIX_BYTES`,
 /// about three seconds of a full-rate multiplex and more than this whole
-/// queue — so its bound is this plus the bytes it was handed
-/// (`ViewerConsumer::start_behind`). Without that, the opener of every
-/// full-rate channel was evicted on its first chunk. Memory stays a number:
-/// at most `MAX_CONSUMERS_PER_TRANSPORT` x (4 MiB + `SOURCE_PREFIX_BYTES`).
+/// queue. The limit includes that held input plus 4 MiB of additional
+/// backlog, with at most two partially used blocks per viewer.
 pub(crate) const VIEWER_QUEUE_BYTES: u64 = 4 * 1024 * 1024;
-const VIEWER_QUEUE_CHUNKS: usize = 512;
+/// Bound queue metadata by packing pending fragments into these blocks.
+const VIEWER_QUEUE_BLOCK_BYTES: usize = 16 * 1024;
 /// Viewers one transport may feed. A household does not reach it; it exists
 /// so the memory a transport can hold in viewer queues is a number
-/// (16 x 4 MiB), not a function of how many starts arrive.
+/// (16 times one viewer's limit), independent of how many starts arrive.
 pub(crate) const MAX_CONSUMERS_PER_TRANSPORT: usize = 16;
 /// Set in `DvrTransport::seats` once the fan-out has found nothing that wants
 /// the transport: from then on no consumer may reserve a seat on it, which is
@@ -136,6 +140,8 @@ pub(crate) enum TransportOrigin {
     Recording,
 }
 
+type TransportWorkerTask = OriginalTask<Result<(), LiveTvError>>;
+
 /// One tuner GET on one channel of one device, feeding every recording sink
 /// and every live viewer on it (plan L-03 §3.1).
 ///
@@ -169,7 +175,9 @@ pub(crate) struct DvrTransport {
     /// a recording opening its file), plus `SEATS_RETIRED` once retired.
     seats: AtomicUsize,
     consumers_changed: tokio::sync::Notify,
-    pub(crate) worker: std::sync::Mutex<Option<tokio::task::JoinHandle<Result<(), LiveTvError>>>>,
+    worker: std::sync::Mutex<Option<std::sync::Weak<TransportWorkerTask>>>,
+    #[cfg(target_os = "linux")]
+    probe_owner: std::sync::Mutex<Option<OriginalTask<()>>>,
     /// What the prefix probe saw, for every sidecar this transport writes.
     pub(crate) source: std::sync::Mutex<Option<LiveSourceFacts>>,
     probe: tokio::sync::watch::Sender<ProbePublication>,
@@ -192,7 +200,7 @@ pub(crate) struct DvrTransport {
     closed: CancellationToken,
     /// Where the prefix probe writes its sample.
     pub(crate) scratch: PathBuf,
-    metrics: Arc<LiveTvMetrics>,
+    metrics: std::sync::Weak<LiveTvMetrics>,
     /// A warm opening (plan L-02 §3.3): the opener already planned from
     /// cached facts, so the fan-out feeds it from the first byte instead of
     /// holding a prefix, and probes the opening sample beside the feed as
@@ -208,6 +216,29 @@ pub(crate) struct DvrTransport {
     /// publication so a warm opener reads the verdict on *this tune's first
     /// bytes* even if a later re-probe has already replaced it.
     opening: std::sync::Mutex<Option<Result<LiveSourceFacts, LiveTvError>>>,
+}
+
+struct CaptureSeat<'a> {
+    manager: &'a LiveTvManager,
+    transport: Arc<DvrTransport>,
+    opened: bool,
+    armed: bool,
+}
+impl CaptureSeat<'_> {
+    fn commit(mut self) {
+        self.transport.release_seat();
+        self.armed = false;
+    }
+}
+impl Drop for CaptureSeat<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.transport.release_seat();
+            if self.opened {
+                self.manager.abandon_unstarted_transport(&self.transport);
+            }
+        }
+    }
 }
 
 pub(crate) struct TransportInit {
@@ -239,6 +270,8 @@ impl DvrTransport {
             seats: AtomicUsize::new(init.seats),
             consumers_changed: tokio::sync::Notify::new(),
             worker: std::sync::Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            probe_owner: std::sync::Mutex::new(None),
             source: std::sync::Mutex::new(None),
             probe: tokio::sync::watch::Sender::new(ProbePublication {
                 epoch: 1,
@@ -252,7 +285,7 @@ impl DvrTransport {
             terminal: std::sync::Mutex::new(None),
             closed: CancellationToken::new(),
             scratch: init.scratch,
-            metrics: init.metrics,
+            metrics: Arc::downgrade(&init.metrics),
             warm_opening: AtomicBool::new(false),
             warm_opener: std::sync::Mutex::new(None),
             opening: std::sync::Mutex::new(None),
@@ -459,7 +492,7 @@ impl DvrTransport {
             .sinks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() || sink.capture.as_ref().is_some_and(|c| !c.demand_alive()) {
             return false;
         }
         sinks.push(sink);
@@ -672,7 +705,6 @@ impl DvrTransport {
         self.closed.cancelled().await;
     }
 
-    #[cfg(test)]
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.is_cancelled()
     }
@@ -742,45 +774,138 @@ pub(crate) struct ViewerConsumer {
     pub(crate) capability: String,
     /// The session's own token: a viewer detaches on its own cancel.
     cancel: CancellationToken,
-    queue: std::sync::Mutex<Option<SinkQueue>>,
+    queue: Arc<ViewerQueue>,
     evicted: std::sync::Mutex<Option<&'static str>>,
     /// Bytes of the held opening prefix this viewer was handed: it started
     /// that far behind the live edge, and its queue bound counts from there.
     started_behind: AtomicU64,
 }
 
+#[derive(Default)]
+struct ViewerQueue {
+    state: std::sync::Mutex<ViewerQueueState>,
+    ready: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct ViewerQueueState {
+    pending: VecDeque<bytes::BytesMut>,
+    /// Includes the block currently being written to FFmpeg.
+    outstanding: u64,
+    closed: bool,
+}
+
 /// The receiving half of a viewer's queue.
-pub(crate) struct ViewerFeed {
-    pub(crate) rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
-    pub(crate) queued_bytes: Arc<AtomicU64>,
+pub(crate) struct ViewerFeed(Arc<ViewerQueue>);
+
+impl ViewerFeed {
+    pub(crate) async fn recv(&mut self) -> Option<bytes::Bytes> {
+        loop {
+            {
+                let mut state = self
+                    .0
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(block) = state.pending.pop_front() {
+                    return Some(block.freeze());
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            // There is one reader. notify_one retains a permit if enqueue or
+            // close races the transition from the lock to this await.
+            self.0.ready.notified().await;
+        }
+    }
+
+    pub(crate) fn written(&self, bytes: usize) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outstanding -= bytes as u64;
+    }
+}
+
+impl Drop for ViewerFeed {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        state.pending.clear();
+    }
 }
 
 impl ViewerConsumer {
     pub(crate) fn new(capability: String, cancel: CancellationToken) -> (Arc<Self>, ViewerFeed) {
-        let (tx, rx) = tokio::sync::mpsc::channel(VIEWER_QUEUE_CHUNKS);
-        let queued_bytes = Arc::new(AtomicU64::new(0));
+        let queue = Arc::new(ViewerQueue::default());
         (
             Arc::new(Self {
                 capability,
                 cancel,
-                queue: std::sync::Mutex::new(Some(SinkQueue {
-                    tx,
-                    queued_bytes: Arc::clone(&queued_bytes),
-                })),
+                queue: Arc::clone(&queue),
                 evicted: std::sync::Mutex::new(None),
                 started_behind: AtomicU64::new(0),
             }),
-            ViewerFeed { rx, queued_bytes },
+            ViewerFeed(queue),
         )
     }
 
     fn is_live(&self) -> bool {
         !self.cancel.is_cancelled()
-            && self
+            && !self
                 .queue
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some()
+                .closed
+    }
+
+    /// Enqueue before returning to the shared tuner reader. All pending
+    /// blocks except the tail are full, so the byte limit also bounds the
+    /// number of allocations regardless of how HTTP fragments the response.
+    fn enqueue(&self, mut bytes: &[u8], limit: u64) -> Result<(), u64> {
+        let wake = {
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed || bytes.is_empty() {
+                return Ok(());
+            }
+            let next = state.outstanding.saturating_add(bytes.len() as u64);
+            if next > limit {
+                return Err(state.outstanding);
+            }
+            let wake = state.pending.is_empty();
+            state.outstanding = next;
+            while !bytes.is_empty() {
+                if state
+                    .pending
+                    .back()
+                    .is_none_or(|block| block.len() == VIEWER_QUEUE_BLOCK_BYTES)
+                {
+                    state
+                        .pending
+                        .push_back(bytes::BytesMut::with_capacity(VIEWER_QUEUE_BLOCK_BYTES));
+                }
+                let tail = state.pending.back_mut().expect("pending block");
+                let take = bytes.len().min(VIEWER_QUEUE_BLOCK_BYTES - tail.len());
+                tail.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+            }
+            wake
+        };
+        if wake {
+            self.queue.ready.notify_one();
+        }
+        Ok(())
     }
 
     /// This viewer is being handed the held opening prefix, `bytes` long.
@@ -802,7 +927,7 @@ impl ViewerConsumer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn evict(&self, reason: &'static str, metrics: &LiveTvMetrics) {
+    fn evict(&self, reason: &'static str, metrics: Option<&LiveTvMetrics>) {
         let first = {
             let mut evicted = self
                 .evicted
@@ -813,24 +938,28 @@ impl ViewerConsumer {
             first
         };
         if first {
-            metrics.observe_consumer_eviction("viewer", reason);
+            if let Some(metrics) = metrics {
+                metrics.observe_consumer_eviction("viewer", reason);
+            }
         }
         self.close_feed();
     }
 
     fn close_feed(&self) {
         self.queue
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+            .closed = true;
+        self.queue.ready.notify_one();
     }
 }
 
 /// One recording's file within a transport.
 pub(crate) struct DvrSink {
-    // Remains owned by the sink/writer/transport through fsync and worker exit,
-    // including after the activity row has disappeared from the registry.
-    _restart_admission: Option<crate::serving_fence::RestartAdmission>,
+    // Client reference only. The independent root owns the same original
+    // acquisition/native jobs/File/admission even after every sink disappears.
+    capture: Option<CaptureLease>,
     pub(crate) recording_id: String,
     pub(crate) channel_id: String,
     pub(crate) airing_start: i64,
@@ -843,13 +972,13 @@ pub(crate) struct DvrSink {
     /// The fan-out owns only this bounded queue. The writer task is the sole
     /// owner of the file, so a slow filesystem can never stall the tuner read.
     writer: std::sync::Mutex<Option<SinkQueue>>,
-    /// Kept until it settles. A timed-out stop puts the handle back so the
-    /// next DVR tick can join it before reading the attempt file.
-    writer_task: std::sync::Mutex<Option<tokio::task::JoinHandle<SinkWriterOutcome>>>,
+    /// Test-only writer seams retain their original task in place. Production
+    /// original writer custody is in capture, outside this sink graph.
+    writer_task: OriginalTask<SinkWriterOutcome>,
     pub(crate) bytes: AtomicU64,
     pub(crate) prior_attempt_bytes: Option<u64>,
     observation: std::sync::Mutex<DvrSinkObservation>,
-    metrics: Arc<LiveTvMetrics>,
+    metrics: std::sync::Weak<LiveTvMetrics>,
     pub(crate) cancel: CancellationToken,
 }
 
@@ -880,6 +1009,7 @@ trait SinkWriter: tokio::io::AsyncWrite + Send + Unpin {
         -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>>;
 }
 
+#[cfg(test)]
 impl SinkWriter for tokio::fs::File {
     fn sync_all<'a>(
         &'a mut self,
@@ -899,6 +1029,8 @@ impl SinkWriter for tokio::io::DuplexStream {
 
 #[derive(Debug)]
 struct DvrSinkObservation {
+    attempt: i64,
+    service: ServiceWindow,
     phase: &'static str,
     first_write_at_ms: Option<i64>,
     last_write_at: Option<std::time::Instant>,
@@ -919,6 +1051,8 @@ struct LatchedDvrEvent {
 impl DvrSinkObservation {
     fn new(attempt: i64) -> Self {
         Self {
+            attempt,
+            service: ServiceWindow::default(),
             phase: if attempt > 1 {
                 "reconnecting"
             } else {
@@ -932,7 +1066,48 @@ impl DvrSinkObservation {
         }
     }
 
-    fn successful_write(&mut self, now: std::time::Instant, at_ms: i64, total: u64) {
+    fn successful_write(
+        &mut self,
+        now: std::time::Instant,
+        at_ms: i64,
+        total: u64,
+        deadline_slack_ms: i64,
+        queued_bytes: Option<u64>,
+    ) {
+        if total
+            > self
+                .rate_samples
+                .back()
+                .map_or(0, |(_, previous)| *previous)
+        {
+            if let Ok(generation) = u64::try_from(self.attempt) {
+                let (phase, deadline_slack_ms, queued_bytes) = if self.capture_service_available() {
+                    (
+                        WorkPhase::InputPaced,
+                        Metric::Known(deadline_slack_ms),
+                        queued_bytes.map_or(
+                            Metric::Unknown(UnknownReason::InvalidCounter),
+                            Metric::Known,
+                        ),
+                    )
+                } else {
+                    (
+                        WorkPhase::Retiring,
+                        Metric::Unknown(UnknownReason::InsufficientEvidence),
+                        Metric::Unknown(UnknownReason::InsufficientEvidence),
+                    )
+                };
+                self.service.observe(WorkSample {
+                    generation,
+                    phase,
+                    unit: ServiceUnit::Bytes,
+                    completed: total,
+                    deadline_slack_ms,
+                    queued_bytes,
+                    at: now,
+                });
+            }
+        }
         if !matches!(self.phase, "finishing" | "settling") {
             self.phase = "writing";
         }
@@ -990,6 +1165,29 @@ impl DvrSinkObservation {
         self.phase = "settling";
     }
 
+    fn capture_service_available(&self) -> bool {
+        !matches!(self.phase, "finishing" | "settling") && self.reason_code.is_none()
+    }
+
+    fn capture_service(&self, now: std::time::Instant) -> Option<DvrCaptureService> {
+        let (sample, service) = self.service.snapshot_with_sample(now)?;
+        let current_input =
+            self.capture_service_available() && service.phase == WorkPhase::InputPaced;
+        Some(DvrCaptureService {
+            sample_age_ms: u64::try_from(now.checked_duration_since(sample.at)?.as_millis())
+                .unwrap_or(u64::MAX),
+            acknowledged_bytes: service.completed,
+            write_deadline_slack_ms: match service.deadline_slack_ms {
+                Metric::Known(slack) if current_input => Some(slack),
+                _ => None,
+            },
+            queued_write_bytes: match service.queued_bytes {
+                Metric::Known(bytes) if current_input => Some(bytes),
+                _ => None,
+            },
+        })
+    }
+
     fn write_bps(&self) -> Option<u64> {
         let (first_at, first_bytes) = self.rate_samples.front()?;
         let (last_at, last_bytes) = self.rate_samples.back()?;
@@ -1020,6 +1218,37 @@ pub(crate) struct DvrCaptureObservation {
     pub(crate) prior_attempt_bytes: Option<u64>,
     pub(crate) write_bps: Option<u64>,
     pub(crate) reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capture_service: Option<DvrCaptureService>,
+}
+
+/// One original write observation on the attempt named by its enclosing row.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct DvrCaptureService {
+    pub(crate) sample_age_ms: u64,
+    pub(crate) acknowledged_bytes: u64,
+    pub(crate) write_deadline_slack_ms: Option<i64>,
+    pub(crate) queued_write_bytes: Option<u64>,
+}
+
+impl DvrCaptureService {
+    pub(crate) fn age(&mut self, elapsed_ms: u64) {
+        self.sample_age_ms = self.sample_age_ms.saturating_add(elapsed_ms);
+        if std::time::Duration::from_millis(self.sample_age_ms)
+            > plurx_core::resource_observation::SERVICE_SAMPLE_MAX_AGE
+        {
+            self.write_deadline_slack_ms = None;
+            self.queued_write_bytes = None;
+        }
+    }
+
+    pub(crate) fn bounded(&self, attempt_bytes_written: u64) -> bool {
+        self.acknowledged_bytes > 0
+            && self.acknowledged_bytes <= attempt_bytes_written
+            && self
+                .queued_write_bytes
+                .is_none_or(|bytes| bytes <= DVR_SINK_QUEUE_BYTES)
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -1060,7 +1289,9 @@ fn interrupt_sink(sink: &Arc<DvrSink>, reason: &'static str) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .interrupted(reason);
     if first {
-        sink.metrics.observe_dvr_sink_failure(reason);
+        if let Some(metrics) = sink.metrics.upgrade() {
+            metrics.observe_dvr_sink_failure(reason);
+        }
     }
     sink.cancel.cancel();
     sink.writer
@@ -1080,14 +1311,33 @@ fn start_sink_writer(sink: &Arc<DvrSink>, writer: Box<dyn SinkWriter>, delivered
         queued_bytes: Arc::clone(&queued_bytes),
     });
     let weak = Arc::downgrade(sink);
-    let task =
-        tokio::spawn(
-            async move { sink_writer_loop(weak, writer, rx, queued_bytes, delivered).await },
-        );
-    *sink
-        .writer_task
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+    let cancel = sink.cancel.clone();
+    let (enter, registered) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        if registered.await.is_err() {
+            return SinkWriterOutcome::Failed {
+                reason: "writer_not_registered",
+            };
+        }
+        sink_writer_loop(weak, writer, rx, queued_bytes, delivered, cancel).await
+    });
+    let start = if let Some(capture) = &sink.capture {
+        capture.install_writer(task)
+    } else {
+        sink.writer_task.install(task);
+        true
+    };
+    if start {
+        let _ = enter.send(());
+    }
+}
+
+fn write_deadline_slack_ms(deadline: tokio::time::Instant, completed: tokio::time::Instant) -> i64 {
+    if deadline >= completed {
+        i64::try_from(deadline.duration_since(completed).as_millis()).unwrap_or(i64::MAX)
+    } else {
+        -i64::try_from(completed.duration_since(deadline).as_millis()).unwrap_or(i64::MAX)
+    }
 }
 
 async fn sink_writer_loop(
@@ -1096,14 +1346,24 @@ async fn sink_writer_loop(
     mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
     queued_bytes: Arc<AtomicU64>,
     delivered: Arc<AtomicU64>,
+    cancel: CancellationToken,
 ) -> SinkWriterOutcome {
     use tokio::io::AsyncWriteExt as _;
 
-    while let Some(bytes) = rx.recv().await {
+    loop {
+        let bytes = tokio::select! {
+            biased;
+            bytes = rx.recv() => match bytes { Some(bytes) => bytes, None => break },
+            _ = cancel.cancelled() => break,
+        };
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        match tokio::time::timeout(TUNER_READ_TIMEOUT, writer.write_all(&bytes)).await {
+        let write_deadline = tokio::time::Instant::now() + TUNER_READ_TIMEOUT;
+        match tokio::time::timeout_at(write_deadline, writer.write_all(&bytes)).await {
             Ok(Ok(())) => {
-                queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                let completed = tokio::time::Instant::now();
+                let queued_after_write = queued_bytes
+                    .fetch_sub(len, Ordering::AcqRel)
+                    .checked_sub(len);
                 let Some(sink) = sink.upgrade() else {
                     return SinkWriterOutcome::Closed { bytes: 0 };
                 };
@@ -1114,7 +1374,13 @@ async fn sink_writer_loop(
                 sink.observation
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .successful_write(std::time::Instant::now(), unix_millis(), total);
+                    .successful_write(
+                        completed.into_std(),
+                        unix_millis(),
+                        total,
+                        write_deadline_slack_ms(write_deadline, completed),
+                        queued_after_write,
+                    );
                 delivered.fetch_add(len, Ordering::Release);
             }
             Ok(Err(error)) => {
@@ -1182,31 +1448,109 @@ async fn settle_sink(sink: &Arc<DvrSink>) -> SinkStopResult {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    let task = sink
-        .writer_task
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    let Some(mut task) = task else {
-        return SinkStopResult::Settled;
-    };
-    match tokio::time::timeout(super::SESSION_DRAIN_TIMEOUT, &mut task).await {
-        Ok(Ok(_)) => SinkStopResult::Settled,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, recording = %sink.recording_id, "capture writer stopped unexpectedly");
-            SinkStopResult::Settled
+    let deadline = tokio::time::Instant::now() + super::SESSION_DRAIN_TIMEOUT;
+    loop {
+        let joined = if let Some(capture) = &sink.capture {
+            capture.settled()
+        } else {
+            sink.writer_task.observe() == JoinState::Joined
+        };
+        if joined {
+            return SinkStopResult::Settled;
         }
-        Err(_) => {
+        if tokio::time::Instant::now() >= deadline {
             sink.observation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .settling();
-            *sink
-                .writer_task
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
-            SinkStopResult::Settling
+            return SinkStopResult::Settling;
         }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// The actual cleanup F retains only its original transport/cell and a weak
+/// registry reference. It never owns a manager or the capture root.
+async fn close_transport_original(
+    registry: std::sync::Weak<std::sync::Mutex<super::LiveTvRegistry>>,
+    transport: Arc<DvrTransport>,
+) {
+    transport.cancel.cancel();
+    let sinks = transport
+        .sinks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut settling = false;
+    for sink in sinks {
+        settling |= settle_sink(&sink).await == SinkStopResult::Settling;
+    }
+    transport.close_viewer_feeds();
+    if settling {
+        return;
+    }
+    // All these exact original files are positively closed. Release the
+    // legitimate sink clients so root-owned Entry destruction can finish.
+    transport
+        .sinks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    let original = transport
+        .worker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(original) = original {
+        let Some(cell) = original.upgrade() else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + super::SESSION_DRAIN_TIMEOUT;
+        loop {
+            match cell.observe() {
+                JoinState::Joined => break,
+                JoinState::Unknown => return,
+                JoinState::Pending if tokio::time::Instant::now() >= deadline => return,
+                JoinState::Pending => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !transport.original_probe_closed() {
+        return;
+    }
+    {
+        if let Some(registry) = registry.upgrade() {
+            let mut registry = registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = transport.channel.id.clone();
+            if registry
+                .transports
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &transport))
+            {
+                registry.transports.remove(&key);
+            }
+        }
+    }
+    // Absent is common (the probe never wrote); anything left behind is
+    // the orphan sweeper's once this transport is out of the registry.
+    // This inherited scratch attempt is not an original native identity
+    // close receipt. `closed` certifies the original tuner-worker join;
+    // complete LiveTransport/scratch containment remains a separate scope.
+    let _ = tokio::fs::remove_dir_all(&transport.scratch).await;
+    transport.closed.cancel();
+    if let Some(cell) = transport
+        .worker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+    {
+        cell.retire();
     }
 }
 
@@ -1287,6 +1631,21 @@ impl LiveTvManager {
         let live_tv = LiveTvConfig::from_snapshot(&snapshot, &self.node_id);
         self.observe_config(&live_tv);
         Ok((live_tv, DvrConfig::from_snapshot(&snapshot)))
+    }
+
+    /// An incumbent scheduler releases its own reservation after a fresh
+    /// read says it has no current capture authority.
+    #[cfg(target_os = "linux")]
+    async fn capture_config_inactive_before(&self, deadline: std::time::Instant) -> bool {
+        let Ok(Ok(snapshot)) =
+            tokio::time::timeout_at(deadline.into(), self.store.settings_snapshot()).await
+        else {
+            return false;
+        };
+        let live_tv = LiveTvConfig::from_snapshot(&snapshot, &self.node_id);
+        let dvr = DvrConfig::from_snapshot(&snapshot);
+        std::time::Instant::now() < deadline
+            && !(live_tv.owner_node_id == self.node_id && live_tv.enabled && dvr.enabled)
     }
 
     /// Channels currently held by captures, for the capacity refusal body.
@@ -1419,7 +1778,7 @@ impl LiveTvManager {
             .iter()
             .filter(|transport| !transport.live_sinks().is_empty())
             .count();
-        let now = std::time::Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let mut observations = Vec::new();
         for transport in transports {
             if !self.serving.running(transport.owner_serving_generation) {
@@ -1461,6 +1820,7 @@ impl LiveTvManager {
                     prior_attempt_bytes: sink.prior_attempt_bytes,
                     write_bps: sample.write_bps(),
                     reason_code: sample.reason_code.clone(),
+                    capture_service: sample.capture_service(now),
                 });
             }
         }
@@ -1558,6 +1918,8 @@ impl LiveTvManager {
         shutdown: CancellationToken,
     ) {
         let mut last_retention = 0_i64;
+        #[cfg(target_os = "linux")]
+        let mut capture_reservation: Option<crate::admission::ProtectedPlaybackLane> = None;
         loop {
             // The applied view says whether this node records (Live TV and
             // recording both on, A4). Only that case, or a node that holds a
@@ -1580,7 +1942,33 @@ impl LiveTvManager {
                 };
             if let Ok((live_tv, dvr)) = configs {
                 let ours = live_tv.owner_node_id == self.node_id;
-                if ours && live_tv.enabled && dvr.enabled && self.serving.admit().is_some() {
+                let capture_enabled = ours && live_tv.enabled && dvr.enabled;
+                #[cfg(target_os = "linux")]
+                if capture_enabled && capture_reservation.is_none() {
+                    // Take the scheduling authority before recover or planning
+                    // can encounter a due recording. The actual sink and
+                    // transport retain their own lane through original cleanup.
+                    let admission = self.transcode.admissions();
+                    let deadline = std::time::Instant::now() + DVR_TICK;
+                    capture_reservation = tokio::select! {
+                        _ = shutdown.cancelled() => {
+                            self.close_all_transports().await;
+                            return;
+                        }
+                        lane = admission.acquire_protected_playback_lane(deadline) => lane.ok(),
+                    };
+                    if let Some(lane) = capture_reservation.as_mut() {
+                        // This same original scheduler can commit capture
+                        // promises. Panic or cancellation cannot certify its
+                        // last submitted durable operation finished.
+                        lane.arm_physical();
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                let may_schedule = capture_enabled && capture_reservation.is_some();
+                #[cfg(not(target_os = "linux"))]
+                let may_schedule = capture_enabled;
+                if may_schedule && self.serving.admit().is_some() {
                     let free = crate::live_tv::free_space_bytes(&dvr.root).await;
                     self.dvr_storage_free_bytes
                         .store(free.unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -1612,48 +2000,70 @@ impl LiveTvManager {
                 // Disabling capture must still preserve useful partial work.
                 if self.serving.admit().is_some() {
                     if !live_tv.enabled || !dvr.enabled {
-                        // A finish is a write fenced on the generation: take
-                        // both from the Store, and only when there is a row.
-                        let finishing = match self.dvr_rows(&[DvrState::Recording]).await {
-                            Ok(rows) if !rows.is_empty() => match self.dvr_configs().await {
-                                Ok((live_tv, dvr)) if !live_tv.enabled || !dvr.enabled => {
-                                    Some((rows, live_tv.generation))
-                                }
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some((rows, generation)) = finishing {
-                            for row in rows {
-                                let _ = self.stop_sink(&row.id, row.attempt).await;
-                                if let Err(error) = self
-                                    .finish_row(
-                                        &row,
-                                        &events,
-                                        unix_seconds(),
-                                        (row.capture_end - unix_seconds()).max(0),
-                                        None,
-                                        "recording disabled",
-                                        generation,
-                                    )
-                                    .await
-                                {
-                                    tracing::debug!(recording = %row.id, %error, "finalization will retry");
-                                }
-                            }
-                        }
+                        self.finish_disabled_recordings(&events).await;
                     }
                     if let Err(error) = self.dvr_purge_deleted().await {
                         tracing::debug!(%error, "recording deletion will retry");
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if !capture_enabled {
+                    // A local scheduler that has previously acquired capture
+                    // authority only hands it back after a fresh direct read.
+                    if capture_reservation.is_some()
+                        && self
+                            .capture_config_inactive_before(std::time::Instant::now() + DVR_TICK)
+                            .await
+                    {
+                        if let Some(lane) = capture_reservation.take() {
+                            lane.known_finished();
+                        }
                     }
                 }
             }
             tokio::select! {
                 _ = shutdown.cancelled() => {
                     self.close_all_transports().await;
+                    #[cfg(target_os = "linux")]
+                    if let Some(lane) = capture_reservation.take() {
+                        lane.known_finished();
+                    }
                     return;
                 }
                 _ = tokio::time::sleep(DVR_TICK) => {}
+            }
+        }
+    }
+
+    async fn finish_disabled_recordings(&self, events: &super::webhook::DvrEventSink) {
+        if let Ok(rows) = self.dvr_rows(&[DvrState::Recording]).await {
+            if rows.is_empty() {
+                return;
+            }
+            let Ok((live_tv, dvr)) = self.dvr_configs().await else {
+                return;
+            };
+            if live_tv.enabled && dvr.enabled {
+                return;
+            }
+            for row in rows {
+                if self.stop_sink(&row.id, row.attempt).await == SinkStopResult::Settling {
+                    continue;
+                }
+                if let Err(error) = self
+                    .finish_row(
+                        &row,
+                        events,
+                        unix_seconds(),
+                        (row.capture_end - unix_seconds()).max(0),
+                        None,
+                        "recording disabled",
+                        live_tv.generation,
+                    )
+                    .await
+                {
+                    tracing::debug!(recording = %row.id, %error, "finalization will retry");
+                }
             }
         }
     }
@@ -1732,6 +2142,9 @@ impl LiveTvManager {
         let live = self.live_recording_ids();
         let rows = self.dvr_rows(&[DvrState::Recording]).await?;
         for row in rows {
+            if self.capture_owners.unsettled(&row.id) {
+                continue;
+            }
             if self
                 .resource_capture(&row.id)
                 .await?
@@ -2446,6 +2859,31 @@ impl LiveTvManager {
             .ok_or_else(|| {
                 LiveTvError::OwnerUnavailable("this node is preparing for restart".to_owned())
             })?;
+        #[cfg(target_os = "linux")]
+        let protection = {
+            let remaining = row
+                .capture_end
+                .saturating_sub(DVR_MIN_USEFUL_S)
+                .saturating_sub(unix_seconds())
+                .max(0) as u64;
+            let deadline = std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(remaining))
+                .ok_or_else(|| {
+                    LiveTvError::OwnerUnavailable("recording window is invalid".into())
+                })?;
+            self.transcode
+                .admissions()
+                .acquire_protected_playback_lane(deadline)
+                .await
+                .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?
+        };
+        let capture = self.capture_owners.reserve_original(
+            &row.id,
+            attempt,
+            admission,
+            #[cfg(target_os = "linux")]
+            Some(protection),
+        )?;
         if dvr.root.trim().is_empty() {
             return Err(LiveTvError::InvalidConfig(
                 "no DVR root is configured, so a recording has nowhere to go".to_owned(),
@@ -2494,9 +2932,20 @@ impl LiveTvManager {
             LiveTvError::OwnerUnavailable(crate::serving_fence::SERVING_FENCED_MESSAGE.to_owned())
         })?;
 
-        let claim = self
-            .resource_capture_claim(&effective, dvr, row, &device_id, &base)
-            .await?;
+        let storage_id = capture.storage_identity(&dvr.root).await.map_err(|error| {
+            LiveTvError::InvalidConfig(format!("DVR storage identity: {error}"))
+        })?;
+        let (authority, command) =
+            self.prepare_capture_claim(&effective, dvr, row, &device_id, &base, storage_id);
+        let claim = capture.claim(authority, command).await?;
+        // Preserve the original post-await current-incarnation fence. Cleanup
+        // still retains the old claim's actual worker, not this fresh value.
+        self.validate_capture_claim(&claim)?;
+        if !capture.demand_alive() {
+            return Err(LiveTvError::OwnerUnavailable(
+                "original capture was stopped during admission".into(),
+            ));
+        }
         let base = PathBuf::from(&claim.base_path);
         if claim.epoch != attempt {
             return Err(LiveTvError::Conflict(
@@ -2516,6 +2965,12 @@ impl LiveTvManager {
         // opened, holding the seat this sink will take; a joined transport
         // has that seat reserved on it. Nothing is ever inserted over a live
         // entry.
+        #[cfg(target_os = "linux")]
+        let transport_protection = self
+            .transcode
+            .admissions()
+            .try_acquire_protected_playback_lane()
+            .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?;
         let mut retried = false;
         let (transport, opened) = loop {
             let decision = {
@@ -2605,40 +3060,25 @@ impl LiveTvManager {
             }
         };
 
-        let opened_file = async {
-            if let Some(parent) = base.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|error| {
-                    LiveTvError::StreamFailed(format!("creating the recording folder: {error}"))
-                })?;
-            }
-            // `create_new` is the whole guarantee against a fenced predecessor:
-            // an attempt file that already exists means another process owns
-            // it, and this attempt takes the next number rather than
-            // truncating it.
-            tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(attempt_path(&base, attempt))
-                .await
-                .map_err(|error| {
-                    LiveTvError::StreamFailed(format!(
-                        "opening attempt {attempt} of this recording: {error}"
-                    ))
-                })
-        }
-        .await;
-        let file = match opened_file {
+        let seat = CaptureSeat {
+            manager: self,
+            transport: Arc::clone(&transport),
+            opened,
+            armed: true,
+        };
+        // No open file crosses this metadata await.
+        let prior_attempt_bytes = prior_attempt_bytes(&base, attempt).await;
+        let file = match capture.open(attempt_path(&base, attempt)).await {
             Ok(file) => file,
             Err(error) => {
-                transport.release_seat();
-                if opened {
-                    self.abandon_unstarted_transport(&transport);
-                }
-                return Err(error);
+                return Err(LiveTvError::StreamFailed(format!(
+                    "opening attempt {attempt}: {error}"
+                )));
             }
         };
+        let cancel = capture.cancellation();
         let sink = Arc::new(DvrSink {
-            _restart_admission: Some(admission),
+            capture: Some(capture),
             recording_id: row.id.clone(),
             channel_id: row.channel_id.clone(),
             airing_start: row.airing_start,
@@ -2647,12 +3087,12 @@ impl LiveTvManager {
             window: (row.capture_start, row.capture_end),
             base: base.clone(),
             writer: std::sync::Mutex::new(None),
-            writer_task: std::sync::Mutex::new(None),
+            writer_task: OriginalTask::default(),
             bytes: AtomicU64::new(0),
-            prior_attempt_bytes: prior_attempt_bytes(&base, attempt).await,
+            prior_attempt_bytes,
             observation: std::sync::Mutex::new(DvrSinkObservation::new(attempt)),
-            metrics: Arc::clone(&self.metrics),
-            cancel: CancellationToken::new(),
+            metrics: Arc::downgrade(&self.metrics),
+            cancel,
         });
         start_sink_writer(&sink, Box::new(file), Arc::clone(&transport.delivered));
 
@@ -2660,19 +3100,21 @@ impl LiveTvManager {
         // sees a sink it cannot write to; then give back the seat that kept
         // the transport from retiring while the file was opened.
         let attached = transport.attach_sink(Arc::clone(&sink));
-        transport.release_seat();
         if !attached {
             let _ = settle_sink(&sink).await;
-            if opened {
-                self.abandon_unstarted_transport(&transport);
-            }
             return Err(LiveTvError::StreamFailed(
                 "this channel's tuner connection closed while the recording file was opened"
                     .to_owned(),
             ));
         }
+        seat.commit();
         if opened {
-            self.spawn_transport_worker(&transport, client);
+            self.spawn_transport_worker(
+                &transport,
+                client,
+                #[cfg(target_os = "linux")]
+                transport_protection,
+            );
         }
         Ok(())
     }
@@ -2707,18 +3149,47 @@ impl LiveTvManager {
         self: &Arc<Self>,
         transport: &Arc<DvrTransport>,
         client: reqwest::Client,
+        #[cfg(target_os = "linux")] protection: crate::admission::ProtectedPlaybackLane,
     ) {
-        let manager = Arc::downgrade(self);
+        #[cfg(target_os = "linux")]
+        let protection = crate::http::stream::ProtectedOriginalWork::new(protection);
+        let cell = match self.capture_owners.reserve_transport(
+            transport,
+            &self.registry,
+            #[cfg(target_os = "linux")]
+            Some(Arc::clone(&protection)),
+        ) {
+            Ok(cell) => cell,
+            Err(error) => {
+                transport.cancel.cancel();
+                transport.finish(&Err(error));
+                return;
+            }
+        };
+        *transport
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&cell));
+        let authority = self.transport_authority();
+        let system = Arc::clone(&self.system);
+        let scratch_gate = Arc::clone(&self.scratch_sweep_gate);
         let worker_transport = Arc::clone(transport);
         let serving = self.serving.clone();
-        let worker = tokio::spawn(async move {
+        let (enter, registered) = tokio::sync::oneshot::channel();
+        let worker = async move {
+            if registered.await.is_err() {
+                return Err(LiveTvError::OwnerUnavailable(
+                    "tuner task was not registered".into(),
+                ));
+            }
             let stream = run_transport(
                 client,
-                manager.clone(),
+                system,
+                scratch_gate,
                 serving,
                 Arc::clone(&worker_transport),
             );
-            let result = if let Some(authority) = manager.upgrade() {
+            let result = {
                 match authority.resource_transport_admit(&worker_transport).await {
                     Ok((valid_until, ingest)) => {
                         let result = tokio::select! {
@@ -2741,30 +3212,15 @@ impl LiveTvManager {
                     }
                     Err(error) => Err(error),
                 }
-            } else {
-                Err(LiveTvError::OwnerUnavailable(
-                    "Live TV worker stopped".into(),
-                ))
             };
             worker_transport.cancel.cancel();
             worker_transport.finish(&result);
-            if let Some(manager) = manager.upgrade() {
-                // Cleanup must not await the JoinHandle of the task that is
-                // currently executing this block. Hand it to a sibling task
-                // so the worker can become joinable before close_transport_arc
-                // settles writers and collects it. The exact transport, not
-                // whatever the channel's entry is by then.
-                let transport = Arc::clone(&worker_transport);
-                tokio::spawn(async move {
-                    manager.close_transport_arc(transport).await;
-                });
-            }
             result
-        });
-        *transport
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
+        };
+        #[cfg(target_os = "linux")]
+        let worker = plurx_core::process::bounded::with_original_work_keeper(protection, worker);
+        cell.install(tokio::spawn(worker));
+        let _ = enter.send(());
     }
 
     /// Cancel every writer for one recording through the row's exact attempt.
@@ -2772,6 +3228,10 @@ impl LiveTvManager {
     /// stopping one of two recordings on a channel frees no tuner, and
     /// pretending otherwise is what would make the capacity dialog lie.
     async fn stop_sink(&self, recording_id: &str, attempt: i64) -> SinkStopResult {
+        let _stop = match self.capture_owners.begin_stop(recording_id, attempt) {
+            Ok(stop) => stop,
+            Err(_) => return SinkStopResult::Settling,
+        };
         let transports = {
             let registry = self
                 .registry
@@ -2798,7 +3258,11 @@ impl LiveTvManager {
             return SinkStopResult::Settling;
         }
         if sinks.is_empty() {
-            return SinkStopResult::NotFound;
+            return if self.capture_owners.unsettled(recording_id) {
+                SinkStopResult::Settling
+            } else {
+                SinkStopResult::NotFound
+            };
         }
         let mut settling = false;
         for sink in sinks {
@@ -2806,12 +3270,22 @@ impl LiveTvManager {
             // every matching writer through that attempt must be joined first.
             settling |= settle_sink(&sink).await == SinkStopResult::Settling;
         }
-        if settling {
+        if settling || self.capture_owners.unsettled(recording_id) {
             SinkStopResult::Settling
         } else {
-            if let Err(error) = self.resource_capture_detach(recording_id, attempt).await {
-                tracing::warn!(%error, "recording writer closed but durable detach is pending");
-                return SinkStopResult::Settling;
+            // Each production sink's resident original owner positively joins
+            // its exact SQL detach before publishing settled. No caller-owned
+            // replacement mutation crosses this cancellation boundary.
+            for transport in &transports {
+                transport
+                    .sinks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|sink| {
+                        !(sink.recording_id == recording_id
+                            && sink.attempt <= attempt
+                            && sink.cancel.is_cancelled())
+                    });
             }
             SinkStopResult::Settled
         }
@@ -2949,46 +3423,7 @@ impl LiveTvManager {
     /// up to `SESSION_DRAIN_TIMEOUT` later (§2.4 D4). A start that needs this
     /// transport gone waits on `closed()`, which fires after the join.
     pub(crate) async fn close_transport_arc(&self, transport: Arc<DvrTransport>) {
-        transport.cancel.cancel();
-        let sinks = transport
-            .sinks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let mut settling = false;
-        for sink in sinks {
-            settling |= settle_sink(&sink).await == SinkStopResult::Settling;
-        }
-        transport.close_viewer_feeds();
-        if settling {
-            return;
-        }
-        {
-            let mut registry = self
-                .registry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let key = transport.channel.id.clone();
-            if registry
-                .transports
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, &transport))
-            {
-                registry.transports.remove(&key);
-            }
-        }
-        let worker = transport
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(worker) = worker {
-            let _ = tokio::time::timeout(super::SESSION_DRAIN_TIMEOUT, worker).await;
-        }
-        // Absent is common (the probe never wrote); anything left behind is
-        // the orphan sweeper's once this transport is out of the registry.
-        let _ = tokio::fs::remove_dir_all(&transport.scratch).await;
-        transport.closed.cancel();
+        close_transport_original(Arc::downgrade(&self.registry), transport).await;
     }
 
     /// Whether this process holds any transport (and so any capture).
@@ -3144,7 +3579,7 @@ impl LiveTvManager {
         reason: &str,
         _generation: i64,
     ) -> Result<(), LiveTvError> {
-        let _admission = self
+        let admission = self
             .serving
             .serving
             .try_restart_admission()
@@ -3152,12 +3587,24 @@ impl LiveTvManager {
             .ok_or_else(|| {
                 LiveTvError::OwnerUnavailable("this node is preparing for restart".to_owned())
             })?;
+        let _capture_finalization =
+            self.capture_owners
+                .begin_finalization(&row.id, row.attempt, admission)?;
         let (_, dvr) = self.dvr_configs().await?;
         let finalizer_deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(plurx_core::live_tv_resource::LEASE_MS as u64);
+        let storage_id = tokio::time::timeout_at(
+            finalizer_deadline,
+            _capture_finalization.storage_identity(&dvr.root),
+        )
+        .await
+        .map_err(|_| {
+            LiveTvError::OwnerUnavailable("recording finalization authority timed out".into())
+        })?
+        .map_err(|error| LiveTvError::InvalidConfig(format!("DVR storage identity: {error}")))?;
         let claim = tokio::time::timeout_at(
             finalizer_deadline,
-            self.resource_finalize(&row.id, &dvr.root),
+            self.resource_finalize(&row.id, storage_id),
         )
         .await
         .map_err(|_| {
@@ -3184,6 +3631,14 @@ impl LiveTvManager {
                 / 1000)
                 .max(0)
         };
+        if !self
+            .capture_owners
+            .permits_finalization(&current.id, claim.epoch)
+        {
+            return Err(LiveTvError::OwnerUnavailable(
+                "original capture file is still settling".into(),
+            ));
+        }
         let row = &current;
         let input_base = PathBuf::from(&claim.base_path);
         let base = sibling(&input_base, &format!(".f{}", claim.finalizer_epoch));
@@ -3293,13 +3748,26 @@ impl LiveTvManager {
     }
 
     async fn delete_recording_files(&self, row: &DvrRecording) -> bool {
+        if self.stop_sink(&row.id, row.attempt).await == SinkStopResult::Settling {
+            return false;
+        }
+        let Some(admission) = self.serving.serving.try_restart_admission().await else {
+            return false;
+        };
+        let Ok(identity_owner) =
+            self.capture_owners
+                .begin_finalization(&row.id, row.attempt, admission)
+        else {
+            return false;
+        };
         let mut artifacts = Vec::new();
         match self.resource_capture(&row.id).await {
             Ok(Some(claim)) => {
                 let Ok((_, dvr)) = self.dvr_configs().await else {
                     return false;
                 };
-                if super::resource::storage_identity(&dvr.root)
+                if identity_owner
+                    .storage_identity(&dvr.root)
                     .await
                     .ok()
                     .as_deref()
@@ -3372,9 +3840,90 @@ fn store_error(error: plurx_core::error::StoreError) -> LiveTvError {
 
 /// Open the tuner, keep the same prefix the live path keeps, probe it, and
 /// then write every chunk to every sink whose window contains this moment.
+#[cfg(target_os = "linux")]
+impl DvrTransport {
+    fn original_probe_closed(&self) -> bool {
+        self.probe_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(|owner| owner.observe() == JoinState::Joined)
+    }
+
+    async fn probe_source(
+        &self,
+        system: Arc<super::SystemInfo>,
+        prefix: bytes::Bytes,
+    ) -> Result<LiveSourceFacts, LiveTvError> {
+        let Some(keeper) = plurx_core::process::bounded::original_keeper() else {
+            // The platform-independent fan-out fixtures have no admitted
+            // transport. Every actual Linux tuner worker installs its keeper.
+            return probe_live_source(
+                &system,
+                &self.scratch,
+                &prefix,
+                super::SourceProbeWork::VIEWER,
+            )
+            .await;
+        };
+        let cancel = self.cancel.child_token();
+        if cancel.is_cancelled() {
+            return Err(LiveTvError::StreamFailed(
+                "the original tuner is closing".into(),
+            ));
+        }
+        let cancel_on_drop = cancel.clone().drop_guard();
+        let directory = self.scratch.clone();
+        let (send, result) = tokio::sync::oneshot::channel();
+        {
+            let mut original = self
+                .probe_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if original
+                .as_ref()
+                .is_some_and(|o| o.observe() != JoinState::Joined)
+            {
+                return Err(LiveTvError::StreamFailed(
+                    "the original tuner probe is still closing".into(),
+                ));
+            }
+            let (enter, registered) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                if registered.await.is_err() {
+                    return;
+                }
+                let source = plurx_core::process::bounded::with_original_work_keeper(
+                    keeper,
+                    plurx_core::process::bounded::cancellable(
+                        cancel,
+                        probe_live_source(
+                            &system,
+                            &directory,
+                            &prefix,
+                            super::SourceProbeWork::VIEWER,
+                        ),
+                    ),
+                )
+                .await;
+                let _ = send.send(source);
+            });
+            let owner = OriginalTask::default();
+            owner.install(task);
+            *original = Some(owner);
+            let _ = enter.send(());
+        }
+        let _cancel_on_drop = cancel_on_drop;
+        result.await.map_err(|error| {
+            LiveTvError::StreamFailed(format!("joining tuner source probe: {error}"))
+        })?
+    }
+}
+
 async fn run_transport(
     client: reqwest::Client,
-    manager: std::sync::Weak<LiveTvManager>,
+    system: Arc<super::SystemInfo>,
+    scratch_gate: Arc<tokio::sync::Mutex<()>>,
     serving: super::LiveTvAuthority,
     transport: Arc<DvrTransport>,
 ) -> Result<(), LiveTvError> {
@@ -3409,37 +3958,28 @@ async fn run_transport(
     // describes them. Before this the transport never probed, so `source`
     // was always empty. Later viewers may ask the fan-out to re-probe the
     // live edge (`source_for_viewer`).
-    let (system, source) = match manager.upgrade() {
-        Some(manager) => {
-            {
-                // The orphan sweeper takes this gate across its snapshot of
-                // owned directories and its walk; creating the directory
-                // under it means the sweeper either sees this transport as
-                // the owner or finishes before the directory exists.
-                let _gate = manager.scratch_sweep_gate.lock().await;
-                if let Err(error) = tokio::fs::create_dir_all(&transport.scratch).await {
-                    tracing::warn!(%error, "could not create the transport's probe folder");
-                }
-            }
-            let system = Arc::clone(&manager.system);
-            drop(manager);
-            if warm {
-                return pump_tuner_fanout(input, serving, transport, Some(system)).await;
-            }
-            let source = probe_live_source(
-                &system,
-                &transport.scratch,
-                &input.prefix,
-                super::SourceProbeWork::VIEWER,
-            )
-            .await;
-            (Some(system), source)
+    {
+        let _gate = scratch_gate.lock().await;
+        if let Err(error) = tokio::fs::create_dir_all(&transport.scratch).await {
+            tracing::warn!(%error, "could not create the transport's probe folder");
         }
-        None => (
-            None,
-            Err(LiveTvError::StreamFailed("live-TV manager stopped".into())),
-        ),
-    };
+    }
+    if warm {
+        return pump_tuner_fanout(input, serving, transport, Some(system)).await;
+    }
+    #[cfg(target_os = "linux")]
+    let source = transport
+        .probe_source(Arc::clone(&system), input.prefix.clone())
+        .await;
+    #[cfg(not(target_os = "linux"))]
+    let source = probe_live_source(
+        &system,
+        &transport.scratch,
+        &input.prefix,
+        super::SourceProbeWork::VIEWER,
+    )
+    .await;
+    let system = Some(system);
     if let Err(error) = &source {
         if !transport.is_recording() {
             // Nothing but viewers wants these bytes: the transport ends with
@@ -3489,9 +4029,9 @@ async fn reprobe_outcome(
 
 /// The fan-out itself: one task owns the response, so cancelling and joining
 /// it releases the tuner connection rather than leaving a detached reader
-/// behind. Per chunk it checks the serving fence and then hands the chunk to
-/// every live consumer with a `try_send` — it never waits on one. A consumer
-/// whose bounded queue is full is evicted; nothing else is (plan §3.2).
+/// behind. Per chunk it checks the serving fence and enqueues data for each
+/// live consumer without waiting for its queue to drain. Only a consumer
+/// whose queue overflows is evicted (plan §3.2).
 async fn pump_tuner_fanout(
     input: LiveTunerInput,
     serving: super::LiveTvAuthority,
@@ -3567,13 +4107,13 @@ async fn pump_tuner_fanout(
         // processes never write one recording.
         if !serving.running(transport.owner_serving_generation) {
             for sink in transport.live_sinks() {
-                transport
-                    .metrics
-                    .observe_consumer_eviction("recording", "fenced");
+                if let Some(metrics) = transport.metrics.upgrade() {
+                    metrics.observe_consumer_eviction("recording", "fenced");
+                }
                 sink.cancel.cancel();
             }
             for viewer in transport.live_viewers() {
-                viewer.evict("fenced", &transport.metrics);
+                viewer.evict("fenced", transport.metrics.upgrade().as_deref());
             }
             return Err(LiveTvError::OwnerUnavailable(
                 crate::serving_fence::SERVING_FENCED_MESSAGE.to_owned(),
@@ -3606,10 +4146,20 @@ async fn pump_tuner_fanout(
                     ..
                 }) = sample.take()
                 {
+                    #[cfg(not(target_os = "linux"))]
                     let directory = transport.scratch.clone();
+                    #[cfg(target_os = "linux")]
+                    let source_transport = Arc::clone(&transport);
                     let system = prober.clone();
                     probing = Some(Box::pin(async move {
                         let result = match system {
+                            #[cfg(target_os = "linux")]
+                            Some(system) => {
+                                source_transport
+                                    .probe_source(system, collected.into())
+                                    .await
+                            }
+                            #[cfg(not(target_os = "linux"))]
                             Some(system) => {
                                 probe_live_source(
                                     &system,
@@ -3662,9 +4212,9 @@ async fn pump_tuner_fanout(
                     queued_bytes = queue.queued_bytes.load(Ordering::Acquire),
                     "a recording's disk queue filled; that capture is stopping"
                 );
-                transport
-                    .metrics
-                    .observe_consumer_eviction("recording", "backlog");
+                if let Some(metrics) = transport.metrics.upgrade() {
+                    metrics.observe_consumer_eviction("recording", "backlog");
+                }
                 interrupt_sink(&sink, "disk_write_backlog");
                 continue;
             }
@@ -3673,9 +4223,9 @@ async fn pump_tuner_fanout(
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     queue.queued_bytes.fetch_sub(len, Ordering::AcqRel);
-                    transport
-                        .metrics
-                        .observe_consumer_eviction("recording", "backlog");
+                    if let Some(metrics) = transport.metrics.upgrade() {
+                        metrics.observe_consumer_eviction("recording", "backlog");
+                    }
                     interrupt_sink(&sink, "disk_write_backlog");
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
@@ -3688,34 +4238,15 @@ async fn pump_tuner_fanout(
             if held {
                 viewer.start_behind(held_bytes);
             }
-            let queue = viewer
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let Some(queue) = queue else {
-                continue;
-            };
-            if !reserve_queue_bytes(&queue.queued_bytes, bytes.len(), viewer.queue_limit()) {
+            let limit = viewer.queue_limit();
+            if let Err(outstanding_bytes) = viewer.enqueue(&bytes, limit) {
                 tracing::warn!(
-                    queued_bytes = queue.queued_bytes.load(Ordering::Acquire),
-                    "a live viewer's FFmpeg stopped reading; evicting that viewer only"
+                    outstanding_bytes,
+                    offered_bytes = bytes.len(),
+                    limit,
+                    "a live viewer's FFmpeg input exceeded its backlog limit; evicting that viewer only"
                 );
-                viewer.evict("backlog", &transport.metrics);
-                continue;
-            }
-            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            match queue.tx.try_send(bytes.clone()) {
-                Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    queue.queued_bytes.fetch_sub(len, Ordering::AcqRel);
-                    viewer.evict("backlog", &transport.metrics);
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    // Its pump is gone; the session is ending on its own.
-                    queue.queued_bytes.fetch_sub(len, Ordering::AcqRel);
-                    viewer.close_feed();
-                }
+                viewer.evict("backlog", transport.metrics.upgrade().as_deref());
             }
         }
     }

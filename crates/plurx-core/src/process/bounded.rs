@@ -1,12 +1,14 @@
 //! Bounded ownership for short-lived helper processes.
 //!
 //! Startup probes are evidence, not services. They receive a small explicit
-//! environment, bounded output and wall time, and one owner that kills and
-//! reaps the complete process group when the future is cancelled.
+//! environment, bounded output and wall time, and one owner that kills its
+//! process group and joins the original leader and pipe tasks. These joins
+//! alone do not prove complete native-group absence.
 
 use std::ffi::OsStr;
 use std::io;
 use std::process::ExitStatus;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -23,6 +25,7 @@ pub use pause::{
 
 tokio::task_local! {
     static WORK_CANCELLATION: CancellationToken;
+    static ORIGINAL_WORK_KEEPER: Arc<dyn OriginalWorkKeeper>;
 }
 
 /// Give a directly awaited operation cooperative cancellation. The caller must
@@ -33,6 +36,68 @@ pub async fn cancellable<T>(
     operation: impl std::future::Future<Output = T>,
 ) -> T {
     WORK_CANCELLATION.scope(cancellation, operation).await
+}
+
+/// Diagnostic uncertainty only; none of these values grants native closure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OriginalWorkUncertainty {
+    CollectorDropped,
+    LeaderReapFailed,
+    PipeDrainFailed,
+    RuntimeUnavailable,
+}
+
+/// An opt-in caller retains its SAME admitted owner through original child
+/// reaping and original pipe tasks. The callback must remain fail closed;
+/// success of a leader wait cannot clear an earlier uncertainty.
+pub trait OriginalWorkKeeper: Send + Sync {
+    fn retain_uncertainty(&self, reason: OriginalWorkUncertainty);
+
+    /// Some incumbent lanes may overlap a trial only after the original
+    /// trusted helper's process group has also stopped doing work.
+    #[cfg(target_os = "linux")]
+    fn requires_group_quiescence(&self) -> bool {
+        false
+    }
+}
+
+/// Directly awaited bounded work inherits this original keeper. Spawned work
+/// does not inherit task locals; this module explicitly carries the keeper to
+/// its own reaper and pipe tasks. This scope grants no native absence proof.
+pub async fn with_original_work_keeper<T>(
+    keeper: Arc<dyn OriginalWorkKeeper>,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    ORIGINAL_WORK_KEEPER.scope(keeper, operation).await
+}
+
+/// Clone only the same opt-in original owner. Existing worker launchers must
+/// capture this before spawning: task locals are not inherited by workers.
+/// Presence/completion supplies no acquisition, native absence or refund proof.
+pub fn original_keeper() -> Option<Arc<dyn OriginalWorkKeeper>> {
+    ORIGINAL_WORK_KEEPER.try_with(Arc::clone).ok()
+}
+
+fn retain_uncertainty(
+    keeper: &Option<Arc<dyn OriginalWorkKeeper>>,
+    reason: OriginalWorkUncertainty,
+) {
+    if let Some(keeper) = keeper {
+        keeper.retain_uncertainty(reason);
+    }
+}
+
+struct CollectorKeeper {
+    keeper: Option<Arc<dyn OriginalWorkKeeper>>,
+    completed: bool,
+}
+
+impl Drop for CollectorKeeper {
+    fn drop(&mut self) {
+        if !self.completed {
+            retain_uncertainty(&self.keeper, OriginalWorkUncertainty::CollectorDropped);
+        }
+    }
 }
 
 /// Capture the current operation's cancellation for explicitly owned blocking
@@ -62,7 +127,8 @@ pub struct Output {
 
 struct OwnedChild {
     child: Option<Child>,
-    _job: super::ChildJob,
+    job: Option<super::ChildJob>,
+    keeper: Option<Arc<dyn OriginalWorkKeeper>>,
     #[cfg(unix)]
     process_group: Option<i32>,
 }
@@ -70,7 +136,8 @@ struct OwnedChild {
 impl OwnedChild {
     fn new(child: Child, job: super::ChildJob) -> Self {
         Self {
-            _job: job,
+            job: Some(job),
+            keeper: original_keeper(),
             #[cfg(unix)]
             process_group: child.id().and_then(|pid| i32::try_from(pid).ok()),
             child: Some(child),
@@ -117,9 +184,17 @@ impl OwnedChild {
 
     async fn kill_and_reap(&mut self) {
         self.kill_process_group();
-        if let Some(mut child) = self.child.take() {
+        // Borrow the SAME original child across await. If this cleanup waiter
+        // is dropped, OwnedChild::Drop still owns child + Job + keeper and can
+        // transfer them together to its original reaper.
+        if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
-            let _ = child.wait().await;
+            match child.wait().await {
+                Ok(_) => self.child = None,
+                Err(_) => {
+                    retain_uncertainty(&self.keeper, OriginalWorkUncertainty::LeaderReapFailed)
+                }
+            }
         }
     }
 
@@ -143,11 +218,27 @@ impl Drop for OwnedChild {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        retain_uncertainty(&self.keeper, OriginalWorkUncertainty::CollectorDropped);
         let _ = child.start_kill();
+        let job = self.job.take();
+        let keeper = self.keeper.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = child.wait().await;
+                // Keep the actual original Job and admitted owner through the
+                // leader wait. This wait alone does not prove group absence.
+                let original_job = job;
+                if child.wait().await.is_err() {
+                    retain_uncertainty(&keeper, OriginalWorkUncertainty::LeaderReapFailed);
+                }
+                drop(child);
+                drop(original_job);
+                drop(keeper);
             });
+        } else {
+            retain_uncertainty(&keeper, OriginalWorkUncertainty::RuntimeUnavailable);
+            drop(child);
+            drop(job);
+            drop(keeper);
         }
     }
 }
@@ -209,7 +300,9 @@ pub async fn output_command_captured(
     output_command_with_descriptors(command, wall_time, max_output_bytes, work, manifest).await
 }
 
-/// A bounded service child with a descriptor manifest bound at launch.
+/// The same service environment and lifetime as [`output_command`], binding
+/// the prepared descriptor manifest after final command configuration.
+/// The manifest must describe null stdin and piped stdout and stderr.
 pub async fn output_command_with_descriptors(
     command: &mut Command,
     wall_time: Duration,
@@ -494,7 +587,7 @@ async fn output_command_environment(
         Some(controller) => Some(controller.enlist(&cancellation).await?),
         None => None,
     };
-    let (mut child, job) = if let Some(manifest) = manifest {
+    let (child, job) = if let Some(manifest) = manifest {
         manifest.bind(command.as_std())?;
         super::source_lifetime::with_descriptors(manifest, || {
             super::spawn_job_owned(command, work)
@@ -502,30 +595,47 @@ async fn output_command_environment(
     } else {
         super::spawn_job_owned(command, work)?
     };
-    let stdout = child.stdout.take();
+    let mut child = OwnedChild::new(child, job);
+    let mut collector = CollectorKeeper {
+        keeper: original_keeper(),
+        completed: false,
+    };
+    let stdout = child.child.as_mut().expect("owned child").stdout.take();
     if stdout.is_none() && !stdout_to_file {
         return Err(io::Error::other("probe stdout was not piped"));
     }
     let stderr = child
+        .child
+        .as_mut()
+        .expect("owned child")
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("probe stderr was not piped"))?;
-    let mut stdout = tokio::spawn(async move {
-        match stdout {
-            Some(stdout) => drain_capped(stdout, max_output_bytes).await,
-            // Written straight to the caller's file; nothing to collect.
-            None => Ok(Vec::new()),
-        }
+    // Move the complete original pipe and keeper into each task together.
+    let mut stdout = stdout.map(|reader| {
+        let pipe = OriginalPipe {
+            reader,
+            keeper: original_keeper(),
+        };
+        tokio::spawn(drain_capped_owned(pipe, max_output_bytes, None))
     });
-    let mut stderr = tokio::spawn(async move {
-        match stderr_selector {
-            Some(select) => drain_selected_lines(stderr, max_output_bytes, select).await,
-            None => drain_capped(stderr, max_output_bytes).await,
-        }
-    });
-    let mut child = OwnedChild::new(child, job);
+    let stderr = OriginalPipe {
+        reader: stderr,
+        keeper: original_keeper(),
+    };
+    let mut stderr = Some(tokio::spawn(drain_capped_owned(
+        stderr,
+        max_output_bytes,
+        stderr_selector,
+    )));
     #[cfg(target_os = "linux")]
-    let source_group = pause_guard.as_ref().and(child.process_group);
+    let source_group = (pause_guard.is_some()
+        || collector
+            .keeper
+            .as_ref()
+            .is_some_and(|keeper| keeper.requires_group_quiescence()))
+    .then_some(child.process_group)
+    .flatten();
     let deadline = controller.as_ref().map_or_else(
         || tokio::time::Instant::now() + wall_time,
         |controller| controller.hard_deadline(wall_time),
@@ -545,12 +655,12 @@ async fn output_command_environment(
         child.kill_process_group();
         #[cfg(target_os = "linux")]
         OwnedChild::wait_group_settled(source_group).await;
-        let stdout = (&mut stdout)
-            .await
-            .map_err(|error| io::Error::other(error.to_string()))??;
-        let stderr = (&mut stderr)
-            .await
-            .map_err(|error| io::Error::other(error.to_string()))??;
+        let stdout = if stdout.is_some() {
+            join_original_pipe(&mut stdout, &collector.keeper).await?
+        } else {
+            Vec::new()
+        };
+        let stderr = join_original_pipe(&mut stderr, &collector.keeper).await?;
         Ok::<_, io::Error>(Output {
             status,
             stdout,
@@ -558,35 +668,83 @@ async fn output_command_environment(
         })
         }) => result,
     };
-    match completed {
+    let result = match completed {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => {
             child.kill_and_reap().await;
             #[cfg(target_os = "linux")]
             OwnedChild::wait_group_settled(source_group).await;
-            if !stdout.is_finished() {
-                stdout.abort();
-                let _ = stdout.await;
-            }
-            if !stderr.is_finished() {
-                stderr.abort();
-                let _ = stderr.await;
-            }
+            abort_and_join_original_pipe(&mut stdout, &collector.keeper).await;
+            abort_and_join_original_pipe(&mut stderr, &collector.keeper).await;
             Err(error)
         }
         Err(_) => {
             child.kill_and_reap().await;
             #[cfg(target_os = "linux")]
             OwnedChild::wait_group_settled(source_group).await;
-            if !stdout.is_finished() {
-                stdout.abort();
-                let _ = stdout.await;
-            }
-            if !stderr.is_finished() {
-                stderr.abort();
-                let _ = stderr.await;
-            }
+            abort_and_join_original_pipe(&mut stdout, &collector.keeper).await;
+            abort_and_join_original_pipe(&mut stderr, &collector.keeper).await;
             Err(io::Error::new(io::ErrorKind::TimedOut, "probe timed out"))
+        }
+    };
+    collector.completed = true;
+    result
+}
+
+// The reader field drops before the original keeper, including task abort or
+// panic. No replacement reader or native authority is constructed.
+struct OriginalPipe<R> {
+    reader: R,
+    keeper: Option<Arc<dyn OriginalWorkKeeper>>,
+}
+
+async fn drain_capped_owned<R: AsyncRead + Unpin>(
+    mut original: OriginalPipe<R>,
+    cap: usize,
+    select: Option<fn(&[u8]) -> bool>,
+) -> io::Result<Vec<u8>> {
+    let result = match select {
+        Some(select) => drain_selected_lines(&mut original.reader, cap, select).await,
+        None => drain_capped(&mut original.reader, cap).await,
+    };
+    if result.is_err() {
+        retain_uncertainty(&original.keeper, OriginalWorkUncertainty::PipeDrainFailed);
+    }
+    result
+}
+
+type OriginalPipeTask = Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>;
+
+async fn join_original_pipe(
+    task: &mut OriginalPipeTask,
+    keeper: &Option<Arc<dyn OriginalWorkKeeper>>,
+) -> io::Result<Vec<u8>> {
+    // Borrow the SAME handle across await; cancellation leaves it in its slot.
+    let result = task.as_mut().expect("original pipe task").await;
+    task.take();
+    match result {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => {
+            retain_uncertainty(keeper, OriginalWorkUncertainty::PipeDrainFailed);
+            Err(error)
+        }
+        Err(error) => {
+            retain_uncertainty(keeper, OriginalWorkUncertainty::PipeDrainFailed);
+            Err(io::Error::other(error.to_string()))
+        }
+    }
+}
+
+async fn abort_and_join_original_pipe(
+    task: &mut OriginalPipeTask,
+    keeper: &Option<Arc<dyn OriginalWorkKeeper>>,
+) {
+    if let Some(task) = task.take() {
+        task.abort();
+        match task.await {
+            Ok(Ok(_)) => {}
+            Err(error) if error.is_cancelled() => {}
+            _ => retain_uncertainty(keeper, OriginalWorkUncertainty::PipeDrainFailed),
         }
     }
 }
@@ -670,6 +828,55 @@ mod tests {
     use super::*;
 
     const TEST_WORK: super::super::ChildWork = super::super::ChildWork::background("bounded test");
+
+    #[test]
+    fn unpolled_pipe_future_drops_reader_before_original_keeper() {
+        struct Reader {
+            drops: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        }
+        impl AsyncRead for Reader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buffer: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                panic!("the original drain future must never be polled");
+            }
+        }
+        impl Drop for Reader {
+            fn drop(&mut self) {
+                self.drops.lock().expect("reader drop trace").push("reader");
+            }
+        }
+        struct Keeper {
+            drops: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        }
+        impl OriginalWorkKeeper for Keeper {
+            fn retain_uncertainty(&self, _reason: OriginalWorkUncertainty) {
+                panic!("an unentered pipe cannot invent native uncertainty");
+            }
+        }
+        impl Drop for Keeper {
+            fn drop(&mut self) {
+                self.drops.lock().expect("keeper drop trace").push("keeper");
+            }
+        }
+        let drops = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let original = OriginalPipe {
+            reader: Reader {
+                drops: Arc::clone(&drops),
+            },
+            keeper: Some(Arc::new(Keeper {
+                drops: Arc::clone(&drops),
+            })),
+        };
+        let unpolled = drain_capped_owned(original, 8, None);
+        drop(unpolled);
+        assert_eq!(
+            *drops.lock().expect("actual drop order"),
+            ["reader", "keeper"]
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]

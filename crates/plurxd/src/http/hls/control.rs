@@ -1,5 +1,131 @@
 use super::*;
 
+#[path = "control/terminal_memory.rs"]
+#[cfg(target_os = "linux")]
+mod terminal_memory;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct FiniteControlHold(
+    Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>,
+);
+
+/// The body, rather than a handler-local DTO or response header, owns the
+/// exchange's original client slot through the last streamed byte.
+#[cfg(target_os = "linux")]
+struct FiniteControlBody {
+    bytes: Vec<u8>,
+    _slot: Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>,
+    _preparation_copy: Option<crate::playback_control::ActorPayloadAllocation>,
+    _preparation: Option<Arc<PreparationCommittedAnswer>>,
+}
+
+#[derive(Clone)]
+struct PreparationControlHold {
+    copy: Option<crate::playback_control::ActorPayloadAllocation>,
+    answer: Arc<PreparationCommittedAnswer>,
+}
+
+/// Portable preparation answers retain their original physical context even
+/// when no finite native client partition exists on this platform/path.
+struct PreparationControlBody {
+    bytes: Vec<u8>,
+    _copy: Option<crate::playback_control::ActorPayloadAllocation>,
+    _answer: Arc<PreparationCommittedAnswer>,
+}
+impl AsRef<[u8]> for PreparationControlBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AsRef<[u8]> for FiniteControlBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct FixedControlJson<'a> {
+    bytes: &'a mut Vec<u8>,
+    maximum: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl std::io::Write for FixedControlJson<'_> {
+    fn write(&mut self, value: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .bytes
+            .len()
+            .checked_add(value.len())
+            .ok_or_else(|| std::io::Error::other("control JSON length overflow"))?;
+        if next > self.maximum || next > self.bytes.capacity() {
+            return Err(std::io::Error::other(
+                "finite control JSON exceeds reserved capacity",
+            ));
+        }
+        self.bytes.extend_from_slice(value);
+        Ok(value.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fixed_finite_control_json(value: &impl serde::Serialize) -> Option<Vec<u8>> {
+    let maximum = crate::playback_control::MAX_RESPONSE_BYTES;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(maximum).ok()?;
+    if bytes.capacity() > maximum {
+        return None;
+    }
+    serde_json::to_writer(
+        &mut FixedControlJson {
+            bytes: &mut bytes,
+            maximum,
+        },
+        value,
+    )
+    .ok()?;
+    Some(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn finite_control_body_response(
+    bytes: Vec<u8>,
+    slot: Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>,
+    preparation_copy: Option<crate::playback_control::ActorPayloadAllocation>,
+    preparation: Option<Arc<PreparationCommittedAnswer>>,
+) -> Response {
+    let preparation_hold = preparation.as_ref().map(|answer| PreparationControlHold {
+        copy: preparation_copy.clone(),
+        answer: Arc::clone(answer),
+    });
+    let body = axum::body::Body::from(Bytes::from_owner(FiniteControlBody {
+        bytes,
+        _slot: Arc::clone(&slot),
+        _preparation_copy: preparation_copy,
+        _preparation: preparation,
+    }));
+    let mut response = (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        body,
+    )
+        .into_response();
+    response.extensions_mut().insert(FiniteControlHold(slot));
+    if let Some(hold) = preparation_hold {
+        response.extensions_mut().insert(hold);
+    }
+    response
+}
+
 /// GET /api/v1/files/:id/hls/start — **deprecated**; use `POST …/hls/sessions`.
 ///
 /// Kept as a bridge for clients that predate the POST route, and implemented
@@ -14,7 +140,7 @@ pub async fn start(
     Query(q): Query<StartQuery>,
     headers: HeaderMap,
     super::super::network::RemoteAddress(remote): super::super::network::RemoteAddress,
-) -> Result<Json<StartResponse>, ApiError> {
+) -> Result<super::create::FundedStartReply, ApiError> {
     let legacy = CreateSession {
         // A legacy start names its presentation: the muxed copy.
         split_audio: Some(false),
@@ -247,6 +373,24 @@ pub(super) async fn public_control_processing(mut response: Response) -> Respons
     if response.status() != StatusCode::OK {
         return response;
     }
+    let preparation_hold = response
+        .extensions()
+        .get::<PreparationControlHold>()
+        .cloned();
+    #[cfg(target_os = "linux")]
+    let finite_hold = response.extensions().get::<FiniteControlHold>().cloned();
+    #[cfg(target_os = "linux")]
+    let finite_rewrite_slot = if let Some(hold) = finite_hold.as_ref() {
+        match hold
+            .0
+            .reserve_related(crate::playback_control::MAX_RESPONSE_BYTES)
+        {
+            Ok(slot) => Some(slot),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
     let (mut parts, body) = response.into_parts();
     let bytes = match axum::body::to_bytes(body, crate::playback_control::MAX_RESPONSE_BYTES).await
     {
@@ -298,10 +442,32 @@ pub(super) async fn public_control_processing(mut response: Response) -> Respons
         }
     }
     parts.headers.remove(header::CONTENT_LENGTH);
-    Response::from_parts(
-        parts,
-        axum::body::Body::from(serde_json::to_vec(&value).expect("control JSON")),
-    )
+    #[cfg(target_os = "linux")]
+    if let Some(slot) = finite_rewrite_slot {
+        let Some(bytes) = fixed_finite_control_json(&value) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        return Response::from_parts(
+            parts,
+            axum::body::Body::from(Bytes::from_owner(FiniteControlBody {
+                bytes,
+                _slot: slot,
+                _preparation_copy: preparation_hold.as_ref().and_then(|hold| hold.copy.clone()),
+                _preparation: preparation_hold.map(|hold| hold.answer),
+            })),
+        );
+    }
+    let bytes = serde_json::to_vec(&value).expect("control JSON");
+    let body = if let Some(hold) = preparation_hold {
+        axum::body::Body::from(Bytes::from_owner(PreparationControlBody {
+            bytes,
+            _copy: hold.copy,
+            _answer: hold.answer,
+        }))
+    } else {
+        axum::body::Body::from(bytes)
+    };
+    Response::from_parts(parts, body)
 }
 
 #[cfg(test)]
@@ -553,6 +719,39 @@ pub(super) struct RetainedTerminalResponse {
     pub(super) response: crate::playback_control::ControlResponseV1,
 }
 
+#[derive(serde::Serialize)]
+struct RetainedTerminalResponseRef<'a> {
+    platform: crate::playback_control::ClientPlatform,
+    response: &'a crate::playback_control::ControlResponseV1,
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_ack_clone_heap_bytes(ack: &MediaSessionTerminalAck) -> Option<usize> {
+    let mut bytes = std::mem::size_of::<MediaSessionTerminalAck>();
+    for value in [
+        &ack.incarnation_id,
+        &ack.session_id,
+        &ack.owner_node_id,
+        &ack.client_instance_id,
+        &ack.request_fingerprint,
+        &ack.response_json,
+    ] {
+        bytes = bytes.checked_add(value.capacity())?;
+    }
+    Some(bytes)
+}
+
+fn unavailable_terminal_commit(
+    handoff: Option<crate::playback_control::TerminalResponseHandoff>,
+) -> crate::playback_control::TerminalCommitReceipt {
+    let (receipt, sender) = crate::playback_control::TerminalCommitReceipt::pending();
+    if let Some(handoff) = handoff {
+        handoff.complete();
+    }
+    let _ = sender.send(Some(Err(())));
+    receipt
+}
+
 #[cfg(test)]
 mod processing_skip_wire_tests {
     use super::*;
@@ -762,27 +961,239 @@ pub(super) const PREPARATION_SETTLEMENT_RETRY_MAX: Duration = Duration::from_mil
 
 #[derive(Clone)]
 pub(super) enum PreparationSettlement {
-    Committed(Box<crate::playback_control::ControlResponseV1>),
+    Committed(Arc<PreparationCommittedAnswer>),
     Aborted,
     Rejected,
     Unavailable,
 }
 
+/// Every replay shares the same physical canonical answer. It retains the
+/// original context until its final HTTP consumer releases the answer alias.
+pub(super) struct PreparationCommittedAnswer {
+    pub(super) response: crate::playback_control::ControlResponseV1,
+    presented_local_session: Option<(i64, uuid::Uuid)>,
+    _capacity: Arc<PreparationSettlementCapacity>,
+    _context: Arc<PreparationSettlementContext>,
+}
+
+type PreparationControllerTask =
+    tokio::task::JoinHandle<Option<crate::playback_control::PreparationStoreTerminal>>;
+type PreparationControllerJoinResult =
+    Result<Option<crate::playback_control::PreparationStoreTerminal>, tokio::task::JoinError>;
+
+struct OriginalPreparationJoin {
+    task: Option<PreparationControllerTask>,
+    failed: bool,
+}
+
+/// The original run input independently retains the context before its start
+/// latch. Neither the task nor its result holds a strong link to this owner.
+struct OriginalPreparationController {
+    task: tokio::sync::Mutex<OriginalPreparationJoin>,
+    joined: std::sync::atomic::AtomicBool,
+    terminal: std::sync::atomic::AtomicBool,
+    operation: crate::playback_control::PreparationStoreOperation,
+    _capacity: Option<Arc<PreparationSettlementCapacity>>,
+    // Last: task storage/selectors are destroyed before application custody.
+    _context: Arc<PreparationSettlementContext>,
+}
+impl OriginalPreparationController {
+    fn record_join(
+        &self,
+        original: &mut OriginalPreparationJoin,
+        result: PreparationControllerJoinResult,
+    ) {
+        original.task.take();
+        match result {
+            Ok(receipt) => {
+                self.terminal.store(
+                    receipt.is_some_and(|receipt| receipt.matches(self.operation)),
+                    std::sync::atomic::Ordering::Release,
+                );
+                self.joined
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Err(_) => original.failed = true,
+        }
+    }
+    async fn join_before(&self, deadline: tokio::time::Instant) {
+        let Ok(mut original) = tokio::time::timeout_at(deadline, self.task.lock()).await else {
+            return;
+        };
+        if original.failed {
+            return;
+        }
+        let Some(task) = original.task.as_mut() else {
+            return;
+        };
+        // Borrow the actual retained handle. Cancelling this wait cannot
+        // detach it or let a subsequent map prune claim its task drained.
+        if let Ok(result) = tokio::time::timeout_at(deadline, task).await {
+            self.record_join(&mut original, result);
+        }
+    }
+    fn try_join_finished(&self) {
+        use futures_util::FutureExt as _;
+        let Ok(mut original) = self.task.try_lock() else {
+            return;
+        };
+        if original.failed {
+            return;
+        }
+        let Some(task) = original.task.as_mut() else {
+            return;
+        };
+        if task.is_finished() {
+            // is_finished is only a polling hint, never the drain evidence.
+            if let Some(result) = task.now_or_never() {
+                self.record_join(&mut original, result);
+            }
+        }
+    }
+    fn closed(&self) -> bool {
+        self.joined.load(std::sync::atomic::Ordering::Acquire)
+            && self.terminal.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct PreparationRunInput {
+    start: tokio::sync::oneshot::Receiver<()>,
+    context: Arc<PreparationSettlementContext>,
+    capacity: Arc<PreparationSettlementCapacity>,
+    serving_commit: tokio::sync::OwnedRwLockReadGuard<()>,
+    outcome: crate::playback_control::PreparationControlOutcome,
+    operation: crate::playback_control::PreparationStoreOperation,
+    sender: tokio::sync::watch::Sender<Option<PreparationSettlement>>,
+}
+async fn run_original_preparation(
+    input: PreparationRunInput,
+) -> Option<crate::playback_control::PreparationStoreTerminal> {
+    let PreparationRunInput {
+        start,
+        context,
+        capacity,
+        serving_commit,
+        outcome,
+        operation,
+        sender,
+    } = input;
+    if start.await.is_err() {
+        return None;
+    }
+    let mut terminal = None;
+    let result = settle_preparation_control(
+        context,
+        capacity,
+        serving_commit,
+        outcome,
+        operation,
+        &mut terminal,
+    )
+    .await;
+    sender.send_replace(Some(result));
+    terminal
+}
+
 #[derive(Clone)]
 pub(super) struct PreparationSettlementReceipt {
     result: tokio::sync::watch::Receiver<Option<PreparationSettlement>>,
+    original: Option<Arc<OriginalPreparationController>>,
 }
 
 impl PreparationSettlementReceipt {
+    #[cfg(test)]
+    pub(super) fn fixture_original_closed(&self) -> bool {
+        self.original
+            .as_ref()
+            .is_some_and(|original| original.closed())
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_original_registered(&self) -> bool {
+        self.original.as_ref().is_some_and(|original| {
+            original
+                .task
+                .try_lock()
+                .is_ok_and(|join| join.task.is_some())
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_expired(&self, now: std::time::Instant) -> bool {
+        let Some(original) = self.original.as_ref() else {
+            return false;
+        };
+        let mut entry = ActivePreparationSettlement {
+            request_fingerprint: "fixture-observation".to_owned(),
+            receipt: self.clone(),
+            replay_until: Some(now - Duration::from_secs(1)),
+            _context: Arc::clone(&original._context),
+        };
+        preparation_settlement_expired(&mut entry, now)
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_context_weak(
+        &self,
+    ) -> Option<std::sync::Weak<PreparationSettlementContext>> {
+        self.original
+            .as_ref()
+            .map(|original| Arc::downgrade(&original._context))
+    }
+    #[cfg(test)]
+    pub(super) async fn fixture_join_before(&self, deadline: tokio::time::Instant) {
+        if let Some(original) = self.original.as_ref() {
+            original.join_before(deadline).await;
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_uncertain(
+        context: Arc<PreparationSettlementContext>,
+        wait: tokio::sync::oneshot::Receiver<()>,
+    ) -> Self {
+        // An actual task with NO Store operation/terminal receipt. It can
+        // exercise join cancellation but can never become known-closed.
+        let operation = crate::playback_control::PreparationExecutor::retained_operation_for_route(
+            &context.route,
+            "no-store-operation",
+            "unknown-fixture",
+            "unknown-fixture",
+        );
+        let run_context = Arc::clone(&context);
+        let task = tokio::spawn(async move {
+            let _ = wait.await;
+            drop(run_context);
+            None
+        });
+        let original = Arc::new(OriginalPreparationController {
+            task: tokio::sync::Mutex::new(OriginalPreparationJoin {
+                task: Some(task),
+                failed: false,
+            }),
+            joined: std::sync::atomic::AtomicBool::new(false),
+            terminal: std::sync::atomic::AtomicBool::new(false),
+            operation,
+            _capacity: None,
+            _context: context,
+        });
+        let (_sender, result) =
+            tokio::sync::watch::channel(Some(PreparationSettlement::Unavailable));
+        Self {
+            result,
+            original: Some(original),
+        }
+    }
     pub(super) async fn wait_before(&self, deadline_unix_ms: i64) -> Option<PreparationSettlement> {
         let remaining = crate::playback_control::inherited_exchange_budget(
             deadline_unix_ms,
             crate::media_sessions::unix_ms(),
         )?;
         let mut result = self.result.clone();
+        let deadline = tokio::time::Instant::now() + remaining;
         let wait = async move {
             loop {
-                if let Some(outcome) = result.borrow().clone() {
+                let outcome = result.borrow().clone();
+                if let Some(outcome) = outcome {
+                    if let Some(original) = self.original.as_ref() {
+                        original.join_before(deadline).await;
+                    }
                     return Some(outcome);
                 }
                 if result.changed().await.is_err() {
@@ -790,17 +1201,65 @@ impl PreparationSettlementReceipt {
                 }
             }
         };
-        tokio::time::timeout(remaining, wait).await.ok().flatten()
+        tokio::time::timeout_at(deadline, wait).await.ok().flatten()
     }
 }
 
-#[derive(Clone)]
 pub(super) struct ActivePreparationSettlement {
     request_fingerprint: String,
     receipt: PreparationSettlementReceipt,
     /// `None` while the owner is running; completed canonical responses stay
     /// joinable through the same durable replay window as their Store row.
     replay_until: Option<std::time::Instant>,
+    _context: Arc<PreparationSettlementContext>,
+}
+
+fn preparation_settlement_expired(
+    operation: &mut ActivePreparationSettlement,
+    now: std::time::Instant,
+) -> bool {
+    let Some(original) = operation.receipt.original.as_ref() else {
+        return false;
+    };
+    original.try_join_finished();
+    if !original.closed() {
+        return false;
+    }
+    let replay_until = operation.replay_until.get_or_insert_with(|| {
+        now + Duration::from_millis(crate::playback_control::TERMINAL_ACK_REPLAY_TTL_MS as u64)
+    });
+    *replay_until <= now
+    // External receipts/canonical answers retain their original context even
+    // after the eligible map alias is removed.
+}
+
+#[cfg(test)]
+pub(super) fn fixture_preparation_receipt(
+    incarnation: &str,
+    staged: &str,
+) -> Option<(String, PreparationSettlementReceipt)> {
+    preparation_settlements()
+        .lock()
+        .expect("fixture map")
+        .iter()
+        .find(|(key, entry)| {
+            entry._context.route.incarnation_id == incarnation && key.ends_with(staged)
+        })
+        .map(|(key, entry)| (key.clone(), entry.receipt.clone()))
+}
+
+#[cfg(test)]
+pub(super) fn fixture_prune_preparation(key: &str, now: std::time::Instant) -> bool {
+    let mut operations = preparation_settlements().lock().expect("fixture map");
+    if operations
+        .get_mut(key)
+        .is_some_and(|entry| preparation_settlement_expired(entry, now))
+    {
+        operations.remove(key);
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn preparation_settlements(
@@ -819,16 +1278,150 @@ pub(super) fn preparation_settlement_slots() -> Arc<tokio::sync::Semaphore> {
     )
 }
 
-pub(super) struct DurablePreparationSettlementAdmission {
-    pub(super) state: AppState,
+/// Borrowed services shared by activation/stop helpers. This exposes no fresh
+/// admission or native closure operation; every method returns existing state.
+pub(super) trait ActivationServices: Send + Sync {
+    fn store(&self) -> &Arc<dyn plurx_core::store::Store>;
+    fn transcode(&self) -> &Arc<crate::transcode::TranscodeManager>;
+    fn media_sessions(&self) -> &Arc<crate::media_sessions::MediaSessionCoordinator>;
+    fn node_id(&self) -> &str;
+}
+impl ActivationServices for AppState {
+    fn store(&self) -> &Arc<dyn plurx_core::store::Store> {
+        &self.store
+    }
+    fn transcode(&self) -> &Arc<crate::transcode::TranscodeManager> {
+        &self.transcode
+    }
+    fn media_sessions(&self) -> &Arc<crate::media_sessions::MediaSessionCoordinator> {
+        &self.media_sessions
+    }
+    fn node_id(&self) -> &str {
+        &self.node_id
+    }
+}
+impl<T: ActivationServices + ?Sized> ActivationServices for Arc<T> {
+    fn store(&self) -> &Arc<dyn plurx_core::store::Store> {
+        self.as_ref().store()
+    }
+    fn transcode(&self) -> &Arc<crate::transcode::TranscodeManager> {
+        self.as_ref().transcode()
+    }
+    fn media_sessions(&self) -> &Arc<crate::media_sessions::MediaSessionCoordinator> {
+        self.as_ref().media_sessions()
+    }
+    fn node_id(&self) -> &str {
+        self.as_ref().node_id()
+    }
+}
+
+/// One immutable service view. The cluster facade is a cheap shared-handle
+/// clone; settlement asks it for authority and outage operations.
+pub(super) struct PreparationSettlementServices {
+    store: Arc<dyn plurx_core::store::Store>,
+    transcode: Arc<crate::transcode::TranscodeManager>,
+    media_sessions: Arc<crate::media_sessions::MediaSessionCoordinator>,
+    media_pool: Arc<crate::media_pool::MediaPool>,
+    cluster: crate::cluster::Cluster,
+    link_receipts: Arc<crate::http::hls::link_receipts::LinkReceipts>,
+    hls_route_hooks: Arc<crate::seam_hooks::HookSlot<dyn crate::http::hls::HlsRouteHooks>>,
+    node_id: String,
+    _allocation: Option<crate::playback_control::ActorPayloadAllocation>,
+    _lifetime: crate::playback_control::ActorPayloadLifetime,
+}
+impl ActivationServices for PreparationSettlementServices {
+    fn store(&self) -> &Arc<dyn plurx_core::store::Store> {
+        &self.store
+    }
+    fn transcode(&self) -> &Arc<crate::transcode::TranscodeManager> {
+        &self.transcode
+    }
+    fn media_sessions(&self) -> &Arc<crate::media_sessions::MediaSessionCoordinator> {
+        &self.media_sessions
+    }
+    fn node_id(&self) -> &str {
+        &self.node_id
+    }
+}
+impl crate::media_pool::QualityCatalogServices for PreparationSettlementServices {
+    fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store> {
+        &self.store
+    }
+    fn quality_transcode(&self) -> &Arc<crate::transcode::TranscodeManager> {
+        &self.transcode
+    }
+    fn quality_node_id(&self) -> &str {
+        &self.node_id
+    }
+    fn quality_maintenance_active(&self) -> bool {
+        self.cluster.maintenance_active()
+    }
+    fn quality_serving(&self) -> crate::serving_fence::ServingAuthority {
+        self.cluster.authority()
+    }
+}
+
+impl PreparationSettlementServices {
+    fn capture(
+        state: &AppState,
+        allocation: Option<crate::playback_control::ActorPayloadAllocation>,
+        lifetime: crate::playback_control::ActorPayloadLifetime,
+    ) -> Self {
+        Self {
+            store: Arc::clone(&state.store),
+            transcode: Arc::clone(&state.transcode),
+            media_sessions: Arc::clone(&state.media_sessions),
+            media_pool: Arc::clone(&state.media_pool),
+            cluster: state.cluster.clone(),
+            link_receipts: Arc::clone(&state.link_receipts),
+            hls_route_hooks: Arc::clone(&state.hls_route_hooks),
+            node_id: state.node_id.clone(),
+            _allocation: allocation,
+            _lifetime: lifetime,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(state: &AppState) -> Arc<Self> {
+        Arc::new(Self::capture(state, None, Default::default()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_shares_original_handles(&self, state: &AppState) -> bool {
+        Arc::ptr_eq(&self.store, &state.store)
+            && Arc::ptr_eq(&self.transcode, &state.transcode)
+            && Arc::ptr_eq(&self.media_sessions, &state.media_sessions)
+            && Arc::ptr_eq(&self.media_pool, &state.media_pool)
+            && Arc::ptr_eq(&self.link_receipts, &state.link_receipts)
+            && Arc::ptr_eq(&self.hls_route_hooks, &state.hls_route_hooks)
+    }
+}
+
+/// Shared physical request/status payload; accepted settlement and replay
+/// retain this same allocation instead of deep-cloning another AppState/DTO.
+pub(super) struct PreparationSettlementContext {
     pub(super) gate: Arc<dyn crate::playback_control::PreparationGate>,
     pub(super) route: MediaSessionRoute,
     pub(super) start: StartResponse,
     pub(super) recipe: RemoteStartRequest,
     pub(super) request: crate::playback_control::ControlRequestV1,
     pub(super) status: Option<crate::transcode::HlsSessionInfo>,
+    pub(super) _allocation: Option<crate::playback_control::ActorPayloadAllocation>,
+    // Last: every owned DTO drops before original application custody.
+    pub(super) state: Arc<PreparationSettlementServices>,
+}
+
+pub(super) struct DurablePreparationSettlementAdmission {
     pub(super) reservation: std::sync::Mutex<Option<PreparationSettlementReservation>>,
     pub(super) receipt: std::sync::Mutex<Option<PreparationSettlementReceipt>>,
+    // Last: no context lifetime is released ahead of the receipt/controller.
+    pub(super) context: Arc<PreparationSettlementContext>,
+}
+
+/// Original capacity remains held through Unknown and escaped body aliases.
+/// Serving mutation authority stays only in the actual run frame.
+struct PreparationSettlementCapacity {
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 pub(super) struct PreparationSettlementReservation {
@@ -893,27 +1486,23 @@ impl crate::playback_control::PreparationSettlementAdmission
             | crate::playback_control::PreparationDirective::Abort {
                 staged_incarnation_id,
                 ..
-            } => staged_incarnation_id.clone(),
+            } => staged_incarnation_id.as_str(),
         };
-        let Some(request_fingerprint) = self.request.fingerprint() else {
+        let Some(request_fingerprint) = self.context.request.fingerprint() else {
             return;
         };
         let key = preparation_settlement_key(
-            &self.route.incarnation_id,
-            self.route.owner_epoch,
-            &self.request.client_instance_id,
-            self.request.sequence,
-            &staged_incarnation_id,
+            &self.context.route.incarnation_id,
+            self.context.route.owner_epoch,
+            &self.context.request.client_instance_id,
+            self.context.request.sequence,
+            staged_incarnation_id,
         );
         let mut operations = preparation_settlements()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = std::time::Instant::now();
-        operations.retain(|_, operation| {
-            operation
-                .replay_until
-                .is_none_or(|replay_until| replay_until > now)
-        });
+        operations.retain(|_, operation| !preparation_settlement_expired(operation, now));
         if let Some(active) = operations.get(&key) {
             if active.request_fingerprint == request_fingerprint {
                 *self
@@ -939,17 +1528,56 @@ impl crate::playback_control::PreparationSettlementAdmission
                 .receipt
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(PreparationSettlementReceipt { result });
+                Some(PreparationSettlementReceipt {
+                    result,
+                    original: None,
+                });
             return;
         };
+        let PreparationSettlementReservation {
+            _permit,
+            _serving_commit,
+        } = reservation;
+        let capacity = Arc::new(PreparationSettlementCapacity { _permit });
         let (sender, receiver) = tokio::sync::watch::channel(None);
-        let receipt = PreparationSettlementReceipt { result: receiver };
+        let (start, start_wait) = tokio::sync::oneshot::channel();
+        let operation = crate::playback_control::PreparationExecutor::retained_operation_for_route(
+            &self.context.route,
+            staged_incarnation_id,
+            &key,
+            &request_fingerprint,
+        );
+        let task = tokio::spawn(run_original_preparation(PreparationRunInput {
+            start: start_wait,
+            context: Arc::clone(&self.context),
+            capacity: Arc::clone(&capacity),
+            serving_commit: _serving_commit,
+            outcome,
+            operation,
+            sender,
+        }));
+        let original = Arc::new(OriginalPreparationController {
+            task: tokio::sync::Mutex::new(OriginalPreparationJoin {
+                task: Some(task),
+                failed: false,
+            }),
+            joined: std::sync::atomic::AtomicBool::new(false),
+            terminal: std::sync::atomic::AtomicBool::new(false),
+            operation,
+            _capacity: Some(capacity),
+            _context: Arc::clone(&self.context),
+        });
+        let receipt = PreparationSettlementReceipt {
+            result: receiver,
+            original: Some(original),
+        };
         operations.insert(
             key.clone(),
             ActivePreparationSettlement {
                 request_fingerprint,
                 receipt: receipt.clone(),
                 replay_until: None,
+                _context: Arc::clone(&self.context),
             },
         );
         *self
@@ -958,67 +1586,52 @@ impl crate::playback_control::PreparationSettlementAdmission
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
         drop(operations);
 
-        let state = self.state.clone();
-        let gate = Arc::clone(&self.gate);
-        let route = self.route.clone();
-        let start = self.start.clone();
-        let recipe = self.recipe.clone();
-        let request = self.request.clone();
-        let status = self.status.clone();
-        tokio::spawn(async move {
-            let result = settle_preparation_control(
-                &state,
-                gate,
-                &route,
-                &start,
-                &recipe,
-                &request,
-                status,
-                reservation,
-                outcome,
-            )
-            .await;
-            let retain = !matches!(result, PreparationSettlement::Unavailable);
-            sender.send_replace(Some(result));
-            let mut operations = preparation_settlements()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if retain {
-                if let Some(operation) = operations.get_mut(&key) {
-                    operation.replay_until = Some(
-                        std::time::Instant::now()
-                            + Duration::from_millis(
-                                crate::playback_control::TERMINAL_ACK_REPLAY_TTL_MS as u64,
-                            ),
-                    );
-                }
-            } else {
-                operations.remove(&key);
-            }
-        });
+        // The actual original handle is registered before its task may run.
+        let _ = start.send(());
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn preparation_executor_for_context(
+    context: &PreparationSettlementContext,
+) -> crate::playback_control::PreparationExecutor {
+    crate::playback_control::PreparationExecutor::new(
+        Arc::clone(&context.state.store),
+        Arc::clone(&context.gate),
+        context.route.principal.clone(),
+        context.route.playback_id.clone(),
+        context.route.owner_node_id.clone(),
+        context.route.owner_epoch,
+    )
+}
+
+fn retain_preparation_store_result<T>(
+    result: crate::playback_control::RetainedPreparationResult<T>,
+    expected: crate::playback_control::PreparationStoreOperation,
+    terminal: &mut Option<crate::playback_control::PreparationStoreTerminal>,
+) -> T {
+    if let Some(receipt) = result.terminal.filter(|receipt| receipt.matches(expected)) {
+        *terminal = Some(receipt);
+    }
+    result.value
+}
+
 async fn settle_preparation_control(
-    state: &AppState,
-    gate: Arc<dyn crate::playback_control::PreparationGate>,
-    route: &MediaSessionRoute,
-    start: &StartResponse,
-    recipe: &RemoteStartRequest,
-    request: &crate::playback_control::ControlRequestV1,
-    status: Option<crate::transcode::HlsSessionInfo>,
-    _reservation: PreparationSettlementReservation,
+    context: Arc<PreparationSettlementContext>,
+    capacity: Arc<PreparationSettlementCapacity>,
+    _serving_commit: tokio::sync::OwnedRwLockReadGuard<()>,
     outcome: crate::playback_control::PreparationControlOutcome,
+    operation: crate::playback_control::PreparationStoreOperation,
+    terminal: &mut Option<crate::playback_control::PreparationStoreTerminal>,
 ) -> PreparationSettlement {
-    let executor = crate::playback_control::PreparationExecutor::new(
-        Arc::clone(&state.store),
-        gate,
-        route.principal.clone(),
-        route.playback_id.clone(),
-        route.owner_node_id.clone(),
-        route.owner_epoch,
-    );
+    let state = &context.state;
+    let route = &context.route;
+    let start = &context.start;
+    let recipe = &context.recipe;
+    let request = &context.request;
+    // The one acknowledgement status copy was reserved before actor mutation.
+    // Arc-sharing removes all other repeated request/service DTO copies.
+    let status = context.status.as_ref();
+    let executor = preparation_executor_for_context(&context);
     let now = tokio::time::Instant::now();
     let deadline = now + PREPARATION_SETTLEMENT_RETRY_BUDGET;
     state
@@ -1039,6 +1652,9 @@ async fn settle_preparation_control(
     // can do so. From here this detached settlement task owns the exact row,
     // actor slot, and worker until it commits or explicitly aborts them.
     let active_preparation = take_active_preparation(staged_incarnation_id);
+    let deferred_fel = active_preparation
+        .as_ref()
+        .is_some_and(|stage| stage.deferred_fel);
     let acknowledgement_rejected = matches!(
         &outcome.preparation_directive,
         crate::playback_control::PreparationDirective::Abort {
@@ -1050,7 +1666,7 @@ async fn settle_preparation_control(
         &outcome.preparation_directive,
         crate::playback_control::PreparationDirective::Commit { .. }
     ) {
-        status.and_then(|status| {
+        status.cloned().and_then(|status| {
             let response_time = unix_ms();
             let result = crate::playback_control::LocalControlResult {
                 disposition: outcome.disposition,
@@ -1066,6 +1682,8 @@ async fn settle_preparation_control(
                 terminal_handoff: None,
                 terminal_commit: None,
                 selection: outcome.selection.clone(),
+                #[cfg(target_os = "linux")]
+                finite_client_slot: None,
             };
             let mut response =
                 local_control_response(route, start, recipe, request, &result, response_time, None);
@@ -1116,18 +1734,21 @@ async fn settle_preparation_control(
                     state,
                     staged_incarnation_id,
                     outcome.selection.capabilities.as_ref(),
+                    active_preparation.as_ref(),
                 )
                 .await
                 {
                     if executor
-                        .reject_commit(staged_incarnation_id, unix_ms())
+                        .reject_commit_retained(staged_incarnation_id, unix_ms(), Some(operation))
                         .await
+                        .map(|result| retain_preparation_store_result(result, operation, terminal))
                         .is_ok_and(|rejected| rejected)
                     {
                         retire_prepared_incarnation(
                             state,
                             staged_incarnation_id,
                             "candidate target or decoder snapshot changed before commit",
+                            deferred_fel,
                         )
                         .await;
                     }
@@ -1153,14 +1774,22 @@ async fn settle_preparation_control(
                                     )
                                     .await;
                                 } else if executor
-                                    .reject_commit(staged_incarnation_id, unix_ms())
+                                    .reject_commit_retained(
+                                        staged_incarnation_id,
+                                        unix_ms(),
+                                        Some(operation),
+                                    )
                                     .await
+                                    .map(|result| {
+                                        retain_preparation_store_result(result, operation, terminal)
+                                    })
                                     .is_ok_and(|rejected| rejected)
                                 {
                                     retire_prepared_incarnation(
                                         state,
                                         staged_incarnation_id,
                                         "planned relocation expired before commit",
+                                        deferred_fel,
                                     )
                                     .await;
                                 }
@@ -1174,8 +1803,9 @@ async fn settle_preparation_control(
                     && !planned_preparation_still_current(state, staged_incarnation_id).await
                 {
                     match executor
-                        .reject_commit(staged_incarnation_id, unix_ms())
+                        .reject_commit_retained(staged_incarnation_id, unix_ms(), Some(operation))
                         .await
+                        .map(|result| retain_preparation_store_result(result, operation, terminal))
                     {
                         Ok(rejected) => {
                             if rejected {
@@ -1183,6 +1813,7 @@ async fn settle_preparation_control(
                                     state,
                                     staged_incarnation_id,
                                     "planned relocation expired before commit",
+                                    deferred_fel,
                                 )
                                 .await;
                             }
@@ -1205,13 +1836,15 @@ async fn settle_preparation_control(
                 }
                 if let Some(acknowledgement) = commit_acknowledgement.clone() {
                     let committed = executor
-                        .commit(
+                        .commit_retained(
                             staged_incarnation_id,
                             unix_ms(),
                             outcome.lease_expires_at_unix_ms,
                             Some(acknowledgement),
+                            Some(operation),
                         )
-                        .await;
+                        .await
+                        .map(|result| retain_preparation_store_result(result, operation, terminal));
                     // A cancellation/exit request needs this same gate, so it
                     // cannot clear the exact fence between the predicate above
                     // and the durable pointer CAS.
@@ -1223,6 +1856,12 @@ async fn settle_preparation_control(
                         | Ok(crate::playback_control::PreparationCommitOutcome::Replayed(commit)) =>
                         {
                             settle_committed_preparation(state, &commit).await;
+                            let presented_local_session = commit
+                                .route
+                                .principal
+                                .local_user_id()
+                                .filter(|_| commit.route.owner_node_id == state.node_id)
+                                .zip(uuid::Uuid::parse_str(&commit.route.session_id).ok());
                             Ok(commit
                                 .control_receipt
                                 .filter(|receipt| {
@@ -1237,7 +1876,14 @@ async fn settle_preparation_control(
                                     .ok()
                                 })
                                 .map(|retained| {
-                                    PreparationSettlement::Committed(Box::new(retained.response))
+                                    PreparationSettlement::Committed(Arc::new(
+                                        PreparationCommittedAnswer {
+                                            response: retained.response,
+                                            presented_local_session,
+                                            _capacity: Arc::clone(&capacity),
+                                            _context: Arc::clone(&context),
+                                        },
+                                    ))
                                 })
                                 .unwrap_or(PreparationSettlement::Unavailable))
                         }
@@ -1248,7 +1894,9 @@ async fn settle_preparation_control(
                                     &active.preparation.owner_node_id,
                                     staged_incarnation_id,
                                     &active.preparation.session_id,
+                                    active.owner_epoch,
                                     "prepared successor commit refused",
+                                    active.deferred_fel,
                                 )
                                 .await;
                             } else {
@@ -1256,6 +1904,7 @@ async fn settle_preparation_control(
                                     state,
                                     staged_incarnation_id,
                                     "prepared successor commit refused",
+                                    deferred_fel,
                                 )
                                 .await;
                             }
@@ -1269,8 +1918,9 @@ async fn settle_preparation_control(
                     // acceptance, convert the reserved commit to an abort and
                     // durably clean it up instead of leaving Committing stuck.
                     match executor
-                        .reject_commit(staged_incarnation_id, unix_ms())
+                        .reject_commit_retained(staged_incarnation_id, unix_ms(), Some(operation))
                         .await
+                        .map(|result| retain_preparation_store_result(result, operation, terminal))
                     {
                         Ok(rejected) => {
                             if rejected {
@@ -1278,6 +1928,7 @@ async fn settle_preparation_control(
                                     state,
                                     staged_incarnation_id,
                                     "prepared successor commit response unavailable",
+                                    deferred_fel,
                                 )
                                 .await;
                             }
@@ -1288,7 +1939,11 @@ async fn settle_preparation_control(
                 }
             }
             crate::playback_control::PreparationDirective::Abort { .. } => {
-                match executor.abort(staged_incarnation_id, unix_ms()).await {
+                match executor
+                    .abort_retained(staged_incarnation_id, unix_ms(), Some(operation))
+                    .await
+                    .map(|result| retain_preparation_store_result(result, operation, terminal))
+                {
                     Ok(aborted) => {
                         if aborted {
                             if let Some(active) = active_preparation.as_ref() {
@@ -1297,7 +1952,9 @@ async fn settle_preparation_control(
                                     &active.preparation.owner_node_id,
                                     staged_incarnation_id,
                                     &active.preparation.session_id,
+                                    active.owner_epoch,
                                     "prepared successor aborted",
+                                    active.deferred_fel,
                                 )
                                 .await;
                             } else {
@@ -1305,6 +1962,7 @@ async fn settle_preparation_control(
                                     state,
                                     staged_incarnation_id,
                                     "prepared successor aborted",
+                                    deferred_fel,
                                 )
                                 .await;
                             }
@@ -1336,14 +1994,16 @@ async fn settle_preparation_control(
         &outcome.preparation_directive,
         crate::playback_control::PreparationDirective::Commit { .. }
     ) && executor
-        .reject_commit(staged_incarnation_id, unix_ms())
+        .reject_commit_retained(staged_incarnation_id, unix_ms(), Some(operation))
         .await
+        .map(|result| retain_preparation_store_result(result, operation, terminal))
         .is_ok_and(|rejected| rejected)
     {
         retire_prepared_incarnation(
             state,
             staged_incarnation_id,
             "prepared successor commit settlement expired",
+            deferred_fel,
         )
         .await;
     }
@@ -1353,7 +2013,10 @@ async fn settle_preparation_control(
     PreparationSettlement::Unavailable
 }
 
-async fn planned_preparation_still_current(state: &AppState, incarnation_id: &str) -> bool {
+async fn planned_preparation_still_current(
+    state: &Arc<PreparationSettlementServices>,
+    incarnation_id: &str,
+) -> bool {
     let Ok(Some(route)) = state
         .store
         .media_session_route_by_incarnation(incarnation_id)
@@ -1379,9 +2042,10 @@ async fn planned_preparation_still_current(state: &AppState, incarnation_id: &st
 }
 
 async fn retire_prepared_incarnation(
-    state: &AppState,
+    state: &Arc<PreparationSettlementServices>,
     staged_incarnation_id: &str,
     reason: &'static str,
+    deferred_fel: bool,
 ) {
     let route = tokio::time::timeout(
         PREPARATION_STORE_BUDGET,
@@ -1395,12 +2059,16 @@ async fn retire_prepared_incarnation(
     .flatten()
     .filter(|route| route.state == "ended" && route.terminal_reason.as_deref() == Some("replaced"));
     if let Some(route) = route {
+        let deferred_fel = deferred_fel
+            || super::create::deferred_fel_stage_enhancement(&route.response_json).is_some();
         retire_prepared_worker(
             state,
             &route.owner_node_id,
             &route.incarnation_id,
             &route.session_id,
+            route.owner_epoch,
             reason,
+            deferred_fel,
         )
         .await;
     }
@@ -1412,7 +2080,7 @@ async fn retire_prepared_incarnation(
 /// boundary; the lease reconciler also resumes that durable state after a
 /// crash.
 async fn settle_committed_preparation(
-    state: &AppState,
+    state: &Arc<PreparationSettlementServices>,
     commit: &plurx_core::domain::MediaSessionPreparationCommit,
 ) {
     let successor = commit.route.clone();
@@ -1428,12 +2096,6 @@ async fn settle_committed_preparation(
     state.media_sessions.cache_route(successor.clone()).await;
     if successor.owner_node_id == state.node_id {
         state.media_sessions.seed_owned_lease(&successor).await;
-        // The client commits only after the successor's own frame is on
-        // screen: this is the successor's first presented frame, and the
-        // processed upgrade its activation left waiting starts here.
-        if let Some(user_id) = successor.principal.local_user_id() {
-            super::processed_upgrade::note_presented(state, user_id, &successor.session_id);
-        }
     }
     if successor.publication_ready_at_ms == 0 {
         return;
@@ -1446,7 +2108,7 @@ async fn settle_committed_preparation(
         .predecessor
         .as_ref()
         .map(|route| route.incarnation_id.clone());
-    let state = state.clone();
+    let state = Arc::clone(state);
     tokio::spawn(async move {
         publish_committed_preparation(
             state,
@@ -1465,7 +2127,7 @@ async fn settle_committed_preparation(
 /// remains authorized by its durable response marker and current pointer while
 /// this task proves the control-plane publication boundary.
 async fn publish_committed_preparation(
-    state: AppState,
+    state: Arc<PreparationSettlementServices>,
     successor: MediaSessionRoute,
     predecessor: Option<String>,
     authority: crate::serving_fence::ServingAuthority,
@@ -1537,6 +2199,8 @@ struct DurableTerminalCommitter {
     recipe: RemoteStartRequest,
     request: crate::playback_control::ControlRequestV1,
     faults: Option<Arc<TerminalCommitFaults>>,
+    // Last: destroy the retained context before returning its original quota.
+    _allocation: Option<crate::playback_control::ActorPayloadAllocation>,
 }
 
 pub(super) const TERMINAL_COMMIT_RETRY_BUDGET: Duration = Duration::from_secs(5);
@@ -1680,10 +2344,27 @@ pub(super) async fn persist_terminal_ack_with_faults(
 }
 
 impl crate::playback_control::TerminalControlCommitter for DurableTerminalCommitter {
+    #[cfg(target_os = "linux")]
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        terminal_memory::committer(self)
+    }
+
     fn start(
         &self,
         result: &crate::playback_control::LocalControlResult,
     ) -> crate::playback_control::TerminalCommitReceipt {
+        #[cfg(target_os = "linux")]
+        let finite_terminal_slot = if let Some(source) = result.finite_client_slot.as_ref() {
+            let Some(payload) = crate::playback_control::MAX_RESPONSE_BYTES.checked_mul(4) else {
+                return unavailable_terminal_commit(result.terminal_handoff.clone());
+            };
+            match source.reserve_related(payload) {
+                Ok(slot) => Some(slot),
+                Err(_) => return unavailable_terminal_commit(result.terminal_handoff.clone()),
+            }
+        } else {
+            None
+        };
         let server_time_unix_ms = unix_ms();
         let mut response = local_control_response(
             &self.route,
@@ -1729,24 +2410,28 @@ impl crate::playback_control::TerminalControlCommitter for DurableTerminalCommit
                 crate::telemetry::emit(Arc::clone(&self.store), event);
             }
         }
-        let response_json = serde_json::to_string(&RetainedTerminalResponse {
+        let retained_response = RetainedTerminalResponseRef {
             platform: result.platform,
-            response: response.clone(),
-        });
+            response: &response,
+        };
+        #[cfg(target_os = "linux")]
+        let response_json = if finite_terminal_slot.is_some() {
+            fixed_finite_control_json(&retained_response)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        } else {
+            serde_json::to_string(&retained_response).ok()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let response_json = serde_json::to_string(&retained_response).ok();
         let identity = (
             i64::try_from(self.request.sequence),
             self.request.fingerprint(),
         );
         let handoff = result.terminal_handoff.clone();
-        let (Ok(response_json), (Ok(sequence), Some(request_fingerprint))) =
+        let (Some(response_json), (Ok(sequence), Some(request_fingerprint))) =
             (response_json, identity)
         else {
-            let (receipt, sender) = crate::playback_control::TerminalCommitReceipt::pending();
-            if let Some(handoff) = handoff {
-                handoff.complete();
-            }
-            let _ = sender.send(Some(Err(())));
-            return receipt;
+            return unavailable_terminal_commit(handoff);
         };
         let acknowledgement = MediaSessionTerminalAck {
             incarnation_id: self.route.incarnation_id.clone(),
@@ -1760,6 +2445,31 @@ impl crate::playback_control::TerminalControlCommitter for DurableTerminalCommit
             expires_at_ms: server_time_unix_ms
                 .saturating_add(crate::playback_control::TERMINAL_ACK_REPLAY_TTL_MS),
             updated_at_ms: server_time_unix_ms,
+        };
+        #[cfg(target_os = "linux")]
+        let finite_retry_payload = if let Some(slot) = finite_terminal_slot.as_ref() {
+            let Some(payload) = response
+                .requested_heap_bytes()
+                .and_then(|bytes| {
+                    bytes.checked_add(terminal_ack_clone_heap_bytes(&acknowledgement)?)
+                })
+                .and_then(|bytes| bytes.checked_add(self.route.session_id.capacity()))
+            else {
+                return unavailable_terminal_commit(handoff);
+            };
+            let Some(initial) = response.requested_heap_bytes().and_then(|bytes| {
+                bytes.checked_add(terminal_ack_clone_heap_bytes(&acknowledgement)?)
+            }) else {
+                return unavailable_terminal_commit(handoff);
+            };
+            if acknowledgement.response_json.len() > crate::playback_control::MAX_RESPONSE_BYTES
+                || slot.validate_actual(initial).is_err()
+            {
+                return unavailable_terminal_commit(handoff);
+            }
+            Some(payload)
+        } else {
+            None
         };
         let store = Arc::clone(&self.store);
         let faults = self.faults.clone();
@@ -1794,6 +2504,18 @@ impl crate::playback_control::TerminalControlCommitter for DurableTerminalCommit
         crate::playback_control::TerminalCommitReceipt::retryable_until(
             acknowledgement.expires_at_ms,
             move |attempt| {
+                #[cfg(target_os = "linux")]
+                let finite_retry_slot = if let Some(source) = finite_terminal_slot.as_ref() {
+                    match source.reserve_related(finite_retry_payload.expect("finite retry size")) {
+                        Ok(slot) => Some(slot),
+                        Err(_) => {
+                            attempt.complete(Err(()));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let store = Arc::clone(&store);
                 let acknowledgement = acknowledgement.clone();
                 let response = response.clone();
@@ -1827,7 +2549,15 @@ impl crate::playback_control::TerminalControlCommitter for DurableTerminalCommit
                     if let Some(handoff) = handoff {
                         handoff.complete();
                     }
-                    attempt.complete(if persisted { Ok(response) } else { Err(()) });
+                    attempt.complete_answer(if persisted {
+                        Ok(crate::playback_control::TerminalControlAnswer {
+                            response,
+                            #[cfg(target_os = "linux")]
+                            finite_slot: finite_retry_slot,
+                        })
+                    } else {
+                        Err(())
+                    });
                 });
             },
         )
@@ -2409,9 +3139,10 @@ pub(crate) async fn prepared_successor_enhancement(
 /// matching preparation slot once more when it accepts the exchange; this
 /// read therefore proposes an action but cannot create a second authority.
 async fn candidate_snapshot_current(
-    state: &AppState,
+    state: &Arc<PreparationSettlementServices>,
     staged_incarnation: &str,
     latest: Option<&crate::playback_control::DynamicCapabilities>,
+    active: Option<&super::preparation::ActivePreparedSuccessor>,
 ) -> bool {
     let Ok(Some(route)) = state
         .store
@@ -2451,6 +3182,32 @@ async fn candidate_snapshot_current(
     else {
         return false;
     };
+    if super::create::deferred_fel_stage_enhancement(&route.response_json).is_some()
+        || active.is_some_and(|stage| stage.deferred_fel)
+    {
+        if !active.is_some_and(|stage| stage.matches_deferred_fel_stage(&route)) {
+            return false;
+        }
+        // This peer was selected by its private FEL preparation proof. Its
+        // exact prepared recipe need not be present in the ordinary offer
+        // catalog. Recheck the source, settings, and live worker capability.
+        let Ok(Some(planning)) = state
+            .store
+            .playback_planning_snapshot(
+                recipe.request.file_id,
+                &crate::transcode::QUALITY_PLANNING_KEYS,
+            )
+            .await
+        else {
+            return false;
+        };
+        return crate::media_pool::PlanningBinding::from_snapshot(&planning) == catalog.binding
+            && state
+                .media_pool
+                .adaptive_fel_stage_quote(&route.owner_node_id, route.owner_epoch > 1)
+                .await
+                .is_some();
+    }
     let candidates = state.media_pool.quality_candidates(state, query).await;
     candidates.iter().any(|entry| {
         entry.node_id == route.owner_node_id
@@ -2495,11 +3252,14 @@ async fn staged_successor_action(
                 "staged playback generation has no media-session route"
             );
         })?;
+    let remote_fel = successor.owner_node_id != state.node_id
+        && super::preparation::active_preparation(&successor.incarnation_id)
+            .is_some_and(|stage| stage.matches_deferred_fel_stage(&successor));
     if successor.incarnation_id != staged.staged_incarnation_id
         || successor.principal != predecessor.principal
         || successor.playback_id != predecessor.playback_id
-        || successor.owner_node_id != state.node_id
-        || successor.owner_epoch != 1
+        || (successor.owner_node_id != state.node_id && !remote_fel)
+        || (!remote_fel && successor.owner_epoch != 1)
         || successor.state != "active"
         || successor.publication_ready_at_ms
             != plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED
@@ -2537,24 +3297,31 @@ async fn staged_successor_action(
         );
         return Err(());
     }
-    let successor_probe = state
-        .store
-        .get_file_probe_json(recipe.request.file_id)
+    let enhancement = if remote_fel {
+        // The authenticated staged Adopt verified the response against its
+        // original processed root before the incumbent could offer this slot.
+        super::create::deferred_fel_stage_enhancement(&successor.response_json)
+    } else {
+        let successor_probe = state
+            .store
+            .get_file_probe_json(recipe.request.file_id)
+            .await
+            .ok()
+            .flatten();
+        let successor_title = plurx_core::playback::enhancement::TitleScanFacts::from_probe(
+            successor_probe.as_deref(),
+        );
+        prepared_successor_enhancement(
+            &state.transcode,
+            &successor.session_id,
+            &successor.incarnation_id,
+            recipe.request.file_id,
+            start.delivered_dynamic_range.as_deref(),
+            start.delivered_dolby_vision_profile,
+            Some(&successor_title),
+        )
         .await
-        .ok()
-        .flatten();
-    let successor_title =
-        plurx_core::playback::enhancement::TitleScanFacts::from_probe(successor_probe.as_deref());
-    let enhancement = prepared_successor_enhancement(
-        &state.transcode,
-        &successor.session_id,
-        &successor.incarnation_id,
-        recipe.request.file_id,
-        start.delivered_dynamic_range.as_deref(),
-        start.delivered_dolby_vision_profile,
-        Some(&successor_title),
-    )
-    .await;
+    };
     let prepared = crate::playback_control::PreparedSuccessorAction {
         staged_incarnation_id: staged.staged_incarnation_id,
         deadline_ms: staged.deadline_ms,
@@ -3003,83 +3770,240 @@ async fn control_local_with_observation(
             Err(()) => crate::playback_control::PreparedSuccessorObservation::Unavailable,
         }
     };
+    #[cfg(target_os = "linux")]
+    let terminal_context_allocation = if request.demand
+        == crate::playback_control::PlaybackDemand::End
+    {
+        let Some(bytes) = terminal_memory::committer_parts(route, &start, &recipe, &request) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Some(wait_budget) =
+            crate::playback_control::inherited_exchange_budget(deadline_unix_ms, unix_ms())
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        match tokio::time::timeout(
+            wait_budget,
+            state
+                .transcode
+                .reserve_rolling_control_payload(&route.session_id, bytes),
+        )
+        .await
+        {
+            Ok(Ok(allocation)) => allocation,
+            _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let terminal_context_allocation = None;
     let terminal_committer =
         (request.demand == crate::playback_control::PlaybackDemand::End).then(|| {
-            Arc::new(DurableTerminalCommitter {
+            let committer = DurableTerminalCommitter {
                 store: Arc::clone(&state.store),
                 route: route.clone(),
                 start: start.clone(),
                 recipe: recipe.clone(),
                 request: request.clone(),
                 faults: None,
-            }) as Arc<dyn crate::playback_control::TerminalControlCommitter>
+                _allocation: terminal_context_allocation,
+            };
+            #[cfg(target_os = "linux")]
+            if let Some(allocation) = committer._allocation.as_ref() {
+                allocation
+                    .validate_actual(
+                        terminal_memory::committer(&committer)
+                            .expect("same retained terminal context projection"),
+                    )
+                    .expect("terminal context clone exceeded its original source capacities");
+            }
+            Arc::new(committer) as Arc<dyn crate::playback_control::TerminalControlCommitter>
         });
-    // Resolve the engine-local gate before actor acceptance. It must remain
-    // available even on a request without an acknowledgement: an owner-epoch
-    // rollover can itself produce the abort directive that transfers an
-    // inherited preparation away from the now-fenced old executor.
-    let Some(preparation_gate) = state
-        .transcode
-        .session_preparation_gate(&route.session_id)
-        .await
-    else {
-        crate::playback_control::record(crate::playback_control::MetricOutcome::Transition);
-        return control_error(
-            StatusCode::TOO_EARLY,
-            "owner_transition",
-            "the durable route is active but its local worker is not yet available",
-            Some(route.incarnation_id.clone()),
-            Some(owner_epoch),
-            Some(500),
-            None,
-        );
-    };
-    let preparation_status = state
-        .transcode
-        .hls_session_status_publication(&route.session_id)
-        .await
-        .and_then(|publication| publication.result.ok());
-    // A missing ledger can mean maintenance already removed an Aborting
-    // successor. Acknowledgements still need an owned executor to settle the
-    // exact actor slot. Unknown reads must also reach frozen actor replay.
-    let preparation_reservation = if staged_generation.is_some()
-        || ledger_unavailable
-        || request.acknowledgement.is_some()
-        || owner_epoch > 1
-        || request.demand == crate::playback_control::PlaybackDemand::End
-    {
-        let Some(reservation) =
-            reserve_preparation_settlement(state, deadline_unix_ms, slots).await
+    #[cfg(target_os = "linux")]
+    let (needs_preparation_context, selected_end) =
+        if request.demand == crate::playback_control::PlaybackDemand::End {
+            match state
+                .transcode
+                .selected_preparation_requirement(
+                    &route.session_id,
+                    &route.incarnation_id,
+                    owner_epoch,
+                    &request,
+                    deadline_unix_ms,
+                )
+                .await
+            {
+                Ok(Some(required)) => (required, true),
+                Ok(None) => (true, false),
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        } else {
+            (true, false)
+        };
+    #[cfg(not(target_os = "linux"))]
+    let needs_preparation_context = true;
+    let preparation_admission = if needs_preparation_context {
+        // Resolve the engine-local gate before actor acceptance. It must remain
+        // available even on a request without an acknowledgement: an owner-epoch
+        // rollover can itself produce the abort directive that transfers an
+        // inherited preparation away from the now-fenced old executor.
+        let Some(preparation_gate) = state
+            .transcode
+            .session_preparation_gate(&route.session_id)
+            .await
         else {
-            crate::playback_control::record(crate::playback_control::MetricOutcome::Unavailable);
+            crate::playback_control::record(crate::playback_control::MetricOutcome::Transition);
             return control_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "control_unavailable",
-                "preparation settlement capacity or serving authority is unavailable",
+                StatusCode::TOO_EARLY,
+                "owner_transition",
+                "the durable route is active but its local worker is not yet available",
                 Some(route.incarnation_id.clone()),
                 Some(owner_epoch),
                 Some(500),
                 None,
             );
         };
-        Some(reservation)
+        #[cfg(target_os = "linux")]
+        let service_bytes = terminal_memory::preparation_services(&state.node_id);
+        #[cfg(not(target_os = "linux"))]
+        let service_bytes = None;
+        let Some(service_wait_budget) =
+            crate::playback_control::inherited_exchange_budget(deadline_unix_ms, unix_ms())
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let (service_allocation, service_lifetime) = match tokio::time::timeout(
+            service_wait_budget,
+            state
+                .transcode
+                .reserve_rolling_control_context(&route.session_id, service_bytes),
+        )
+        .await
+        {
+            Ok(Ok(custody)) => custody,
+            _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        let services =
+            PreparationSettlementServices::capture(state, service_allocation, service_lifetime);
+        #[cfg(target_os = "linux")]
+        if let Some(allocation) = services._allocation.as_ref() {
+            allocation
+                .validate_actual(
+                    terminal_memory::preparation_services_value(&services)
+                        .expect("same service view projection"),
+                )
+                .expect("service node ID clone exceeded original source capacity");
+        }
+        let services = Arc::new(services);
+        let preparation_status = state
+            .transcode
+            .hls_session_status_publication(&route.session_id)
+            .await
+            .and_then(|publication| publication.result.ok());
+        // A missing ledger can mean maintenance already removed an Aborting
+        // successor. Acknowledgements still need an owned executor to settle the
+        // exact actor slot. Unknown reads must also reach frozen actor replay.
+        let preparation_reservation = if staged_generation.is_some()
+            || ledger_unavailable
+            || request.acknowledgement.is_some()
+            || owner_epoch > 1
+            || request.demand == crate::playback_control::PlaybackDemand::End
+        {
+            let Some(reservation) =
+                reserve_preparation_settlement(state, deadline_unix_ms, slots).await
+            else {
+                crate::playback_control::record(
+                    crate::playback_control::MetricOutcome::Unavailable,
+                );
+                return control_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "control_unavailable",
+                    "preparation settlement capacity or serving authority is unavailable",
+                    Some(route.incarnation_id.clone()),
+                    Some(owner_epoch),
+                    Some(500),
+                    None,
+                );
+            };
+            Some(reservation)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let context_allocation = if let Some(source) = services._allocation.as_ref() {
+            let Some(bytes) = terminal_memory::preparation_context_parts(
+                route,
+                &start,
+                &recipe,
+                &request,
+                preparation_status.as_ref(),
+            ) else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            match source.reserve_related(bytes) {
+                Ok(allocation) => Some(allocation),
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let context_allocation = None;
+        let context = Arc::new(PreparationSettlementContext {
+            gate: preparation_gate,
+            route: route.clone(),
+            start: start.clone(),
+            recipe: recipe.clone(),
+            request: request.clone(),
+            status: preparation_status,
+            _allocation: context_allocation,
+            state: services,
+        });
+        #[cfg(target_os = "linux")]
+        if let Some(allocation) = context._allocation.as_ref() {
+            allocation
+                .validate_actual(
+                    terminal_memory::preparation_context_value(&context)
+                        .expect("same immutable preparation context projection"),
+                )
+                .expect("preparation DTO clones exceeded original source capacities");
+        }
+        Some(Arc::new(DurablePreparationSettlementAdmission {
+            reservation: std::sync::Mutex::new(preparation_reservation),
+            receipt: std::sync::Mutex::new(None),
+            context,
+        }))
     } else {
         None
     };
-    let preparation_admission = Some(Arc::new(DurablePreparationSettlementAdmission {
-        state: state.clone(),
-        gate: preparation_gate,
-        route: route.clone(),
-        start: start.clone(),
-        recipe: recipe.clone(),
-        request: request.clone(),
-        status: preparation_status,
-        reservation: std::sync::Mutex::new(preparation_reservation),
-        receipt: std::sync::Mutex::new(None),
-    }));
     let preparation_admission_trait = preparation_admission.as_ref().map(|admission| {
         Arc::clone(admission) as Arc<dyn crate::playback_control::PreparationSettlementAdmission>
     });
+    #[cfg(target_os = "linux")]
+    let _original_control_input = if selected_end {
+        let Some(bytes) = request.requested_control_input_bytes() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Some(remaining) =
+            crate::playback_control::inherited_exchange_budget(deadline_unix_ms, unix_ms())
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        match tokio::time::timeout(
+            remaining,
+            state
+                .transcode
+                .reserve_rolling_control_payload(&route.session_id, bytes),
+        )
+        .await
+        {
+            Ok(Ok(Some(allocation))) => Some(allocation),
+            _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
     let result = match state
         .transcode
         .hls_session_control_with_terminal(
@@ -3204,6 +4128,43 @@ async fn control_local_with_observation(
             );
         }
     };
+    // Each finite HTTP exchange owns its own response DTO and serialized body.
+    // Reserve from the still-live control slot before constructing either;
+    // concurrent replays cannot reuse the same allocation's charge.
+    #[cfg(target_os = "linux")]
+    let finite_response_slot = if let Some(source) = result.finite_client_slot.as_ref() {
+        let Some(payload) = crate::playback_control::MAX_RESPONSE_BYTES
+            .checked_mul(3)
+            .and_then(|value| {
+                value.checked_add(std::mem::size_of::<
+                    crate::playback_control::ControlResponseV1,
+                >())
+            })
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        match source.reserve_related(payload) {
+            Ok(slot) => Some(slot),
+            Err(_) => {
+                return control_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "control_unavailable",
+                    "finite control response capacity is unavailable",
+                    Some(route.incarnation_id.clone()),
+                    Some(owner_epoch),
+                    Some(500),
+                    None,
+                )
+            }
+        }
+    } else {
+        None
+    };
+    let mut retained_preparation_answer = None;
+    #[cfg(target_os = "linux")]
+    let mut preparation_copy_allocation = None;
+    #[cfg(not(target_os = "linux"))]
+    let preparation_copy_allocation = None;
     let retained_preparation_response = if result.preparation_directive.is_some() {
         let settlement = match preparation_admission
             .as_ref()
@@ -3213,7 +4174,43 @@ async fn control_local_with_observation(
             None => None,
         };
         match settlement {
-            Some(PreparationSettlement::Committed(response)) => Some(*response),
+            Some(PreparationSettlement::Committed(answer)) => {
+                if let Some((user_id, session)) = answer.presented_local_session {
+                    super::processed_upgrade::note_presented(state, user_id, &session.to_string());
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(source) = answer._context._allocation.as_ref() {
+                    let Some(bytes) = answer.response.requested_heap_bytes().and_then(|bytes| {
+                        bytes.checked_add(std::mem::size_of::<
+                            crate::playback_control::ControlResponseV1,
+                        >())
+                    }) else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    let Ok(allocation) = source.reserve_related(bytes) else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    // This is distinct from the canonical answer allocation:
+                    // reserve BEFORE this final consumer deep-copies the DTO.
+                    preparation_copy_allocation = Some(allocation);
+                }
+                let response = answer.response.clone();
+                #[cfg(target_os = "linux")]
+                if let Some(allocation) = preparation_copy_allocation.as_ref() {
+                    let Some(actual) = response.requested_heap_bytes().and_then(|bytes| {
+                        bytes.checked_add(std::mem::size_of::<
+                            crate::playback_control::ControlResponseV1,
+                        >())
+                    }) else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    if allocation.validate_actual(actual).is_err() {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                }
+                retained_preparation_answer = Some(answer);
+                Some(response)
+            }
             Some(PreparationSettlement::Aborted) => None,
             Some(PreparationSettlement::Rejected) => {
                 crate::playback_control::record(crate::playback_control::MetricOutcome::Stale);
@@ -3252,6 +4249,8 @@ async fn control_local_with_observation(
     // replay differ, which is the one property §4 says must always hold.
     let durable_receipt_response =
         retained_preparation_response.is_some() || result.lease_state == "ended";
+    #[cfg(target_os = "linux")]
+    let mut _finite_terminal_answer_slot = None;
     let mut response = if let Some(response) = retained_preparation_response {
         response
     } else if result.lease_state == "ended" {
@@ -3280,7 +4279,13 @@ async fn control_local_with_observation(
             );
         };
         match commit.wait().await {
-            Ok(response) => response,
+            Ok(answer) => {
+                #[cfg(target_os = "linux")]
+                {
+                    _finite_terminal_answer_slot = answer.finite_slot;
+                }
+                answer.response
+            }
             Err(()) => {
                 crate::playback_control::record(
                     crate::playback_control::MetricOutcome::Unavailable,
@@ -3672,6 +4677,61 @@ async fn control_local_with_observation(
         lease_timeout_ms = result.lease_timeout_ms,
         "playback control exchange"
     );
+    #[cfg(target_os = "linux")]
+    if let Some(slot) = finite_response_slot {
+        let Some(actual) = response
+            .requested_heap_bytes()
+            .and_then(|bytes| bytes.checked_add(crate::playback_control::MAX_RESPONSE_BYTES))
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if slot.validate_actual(actual).is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        return match fixed_finite_control_json(&response) {
+            Some(bytes) => finite_control_body_response(
+                bytes,
+                slot,
+                preparation_copy_allocation,
+                retained_preparation_answer,
+            ),
+            None => control_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "control_unavailable",
+                "the finite control response exceeds its reserved capacity",
+                Some(route.incarnation_id.clone()),
+                Some(owner_epoch),
+                Some(500),
+                None,
+            ),
+        };
+    }
+    if let Some(answer) = retained_preparation_answer {
+        // Same JSON serializer as Json(response), now with original context
+        // custody on the actual Bytes owner through the last body alias.
+        let Ok(bytes) = serde_json::to_vec(&response) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let hold = PreparationControlHold {
+            copy: preparation_copy_allocation.clone(),
+            answer: Arc::clone(&answer),
+        };
+        let mut response = (
+            StatusCode::OK,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_TYPE, "application/json"),
+            ],
+            axum::body::Body::from(Bytes::from_owner(PreparationControlBody {
+                bytes,
+                _copy: preparation_copy_allocation,
+                _answer: answer,
+            })),
+        )
+            .into_response();
+        response.extensions_mut().insert(hold);
+        return response;
+    }
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],

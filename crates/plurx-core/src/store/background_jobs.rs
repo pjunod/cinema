@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::background_jobs_copy_output::PUBLISH_COPY_OUTPUT_SQL;
 pub use super::background_jobs_copy_output::{
-    CopyOutputJobOutput, PublishCopyOutputJob, PublishEncodedOutputJob,
+    CopyOutputJobOutput, EncodedOutputPublicationRecord, PublishCopyOutputJob,
+    PublishEncodedOutputJob,
 };
 pub use super::background_jobs_delivery::{
     hydration_identity, DeliveryIntent, JobWaiter, WaiterCursor, WaiterPage, WaiterQuery,
@@ -127,6 +128,7 @@ macro_rules! subtitle_managed_admission { () => { r#"EXISTS (SELECT 1 FROM setti
  AND NOT EXISTS (SELECT key,value,type FROM json_each(json_patch('{"enabled":false,"interval_mins":0,"command":"whisper-cli","model_path":"","language":"en"}',json_extract(managed.value,'$.legacy_snapshot')))
   EXCEPT SELECT key,value,type FROM json_each(json_patch('{"enabled":false,"interval_mins":0,"command":"whisper-cli","model_path":"","language":"en"}',legacy.value)))
  ELSE 0 END)"# }; }
+pub(super) use subtitle_managed_admission;
 macro_rules! subtitle_advanced_admission { () => { r#"EXISTS (SELECT 1 FROM settings legacy WHERE legacy.key='subtitles.transcription.config'
  AND CASE WHEN json_valid(legacy.value) THEN json_type(legacy.value)='object' AND json_type(legacy.value,'$.enabled')='true' ELSE 0 END)
  AND NOT EXISTS (SELECT 1 FROM settings managed WHERE managed.key='subtitles.transcription.managed.v1'
@@ -136,15 +138,144 @@ macro_rules! subtitle_advanced_admission { () => { r#"EXISTS (SELECT 1 FROM sett
 // shared live demand with the ordinary queue transaction. One viewer's seek
 // does not cancel another viewer's still-live interest in the same core.
 macro_rules! text_admission {
-    ($payload:literal, $now:literal) => { concat!(r#"EXISTS(SELECT 1 FROM users WHERE id=json_extract("#,$payload,r#",'$.admin_user_id') AND is_admin=1)
-    AND (json_extract("#,$payload,r#",'$.kind')='subtitle_text_model_operation' OR (
-    EXISTS(SELECT 1 FROM files WHERE id=json_extract("#,$payload,r#",'$.file_id') AND size=json_extract("#,$payload,r#",'$.source_size') AND mtime=json_extract("#,$payload,r#",'$.source_mtime') AND probe_json IS NOT NULL)
-    AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.text_translation.config.v1' AND CASE WHEN json_valid(value) THEN json_extract(value,'$.enabled')=1 ELSE 0 END)))"#) };
+    // `admin_user_id` is the requesting user (the field name predates AI
+    // subtitles opening to every user). Model setup is an admin's, or the
+    // node's own self-install (`admin_user_id` 0); a translation needs that
+    // user to exist and to be an admin or allowed by `subtitles.ai.v1`.
+    // Scheduled jobs use actor 0 under the saved ahead-of-time setting.
+    ($payload:literal, $now:literal) => { concat!(r#"((json_extract("#,$payload,r#",'$.kind')='subtitle_text_model_operation'
+    AND (json_extract("#,$payload,r#",'$.admin_user_id')=0 OR EXISTS(SELECT 1 FROM users WHERE id=json_extract("#,$payload,r#",'$.admin_user_id') AND is_admin=1))) OR (
+    json_extract("#,$payload,r#",'$.kind')!='subtitle_text_model_operation'
+    AND ((json_extract("#,$payload,r#",'$.admin_user_id')=0 AND EXISTS(SELECT 1 FROM settings ai_schedule WHERE ai_schedule.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_schedule.value) THEN json_extract(ai_schedule.value,'$.version')=1 AND json_type(ai_schedule.value,'$.ahead_of_time')='true' ELSE 0 END)
+      AND NOT EXISTS(SELECT 1 FROM subtitle_translation_schedule_exclusions skip WHERE skip.file_id=json_extract("#,$payload,r#",'$.file_id')
+        AND skip.source_size=json_extract("#,$payload,r#",'$.source_size') AND skip.source_mtime=json_extract("#,$payload,r#",'$.source_mtime')))
+    OR EXISTS(SELECT 1 FROM users WHERE id=json_extract("#,$payload,r#",'$.admin_user_id') AND (is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END))))
+    AND EXISTS(SELECT 1 FROM files WHERE id=json_extract("#,$payload,r#",'$.file_id') AND size=json_extract("#,$payload,r#",'$.source_size') AND mtime=json_extract("#,$payload,r#",'$.source_mtime') AND probe_json IS NOT NULL)
+    AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.ai.v1' AND CASE WHEN json_valid(value) THEN json_extract(value,'$.version')=1 AND json_type(value,'$.translate_text')='true' ELSE 0 END)))"#) };
 }
+
+// A detached finish keeps its receipt. Live requests get the user's slots
+// first, then the oldest distinct pending finishes can spend any spare slots.
+macro_rules! text_finish_fits_user_budget {
+    ($now:literal) => {
+        concat!(
+            "(",
+            $crate::store::ai_subtitles::active_ai_work!("u.id", $now, "NULL", "admitted_waiter.job_id"),
+            r#"+(SELECT count(DISTINCT earlier.job_id)
+      FROM background_job_waiters earlier JOIN background_jobs earlier_job ON earlier_job.id=earlier.job_id
+      WHERE earlier.request_scope=admitted_waiter.request_scope
+        AND earlier.consumer_kind='subtitle_text_finish' AND earlier.state='pending'
+        AND (earlier.deadline_ms IS NULL OR earlier.deadline_ms>"#, $now, r#")
+        AND earlier.job_id!=admitted_waiter.job_id
+        AND earlier_job.state IN ('queued','running','cancelling')
+        AND (earlier.created_at_ms,earlier.job_id)<(admitted_waiter.created_at_ms,admitted_waiter.job_id)
+        AND NOT EXISTS(SELECT 1 FROM background_job_waiters live
+          WHERE live.request_scope=earlier.request_scope AND live.job_id=earlier.job_id
+            AND live.consumer_kind='subtitle_text_translation' AND live.state='pending'
+            AND (live.deadline_ms IS NULL OR live.deadline_ms>"#, $now, r#")))<2)"#
+        )
+    };
+}
+pub(super) use text_finish_fits_user_budget;
+
+// Claims and publications authorize the waiter still asking for this work.
+// The producer payload continues to identify its exact local input and engine.
+macro_rules! text_worker_admission {
+    ($payload:literal, $now:literal, $job:literal) => { concat!(r#"
+    EXISTS(SELECT 1 FROM files WHERE id=json_extract("#,$payload,r#",'$.file_id')
+      AND size=json_extract("#,$payload,r#",'$.source_size') AND mtime=json_extract("#,$payload,r#",'$.source_mtime')
+      AND probe_json IS NOT NULL)
+    AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.ai.v1' AND CASE WHEN json_valid(value)
+      THEN json_extract(value,'$.version')=1 AND json_type(value,'$.translate_text')='true' ELSE 0 END)
+    AND EXISTS(SELECT 1 FROM background_job_waiters admitted_waiter WHERE admitted_waiter.job_id="#,$job,r#"
+      AND admitted_waiter.consumer_kind IN ('subtitle_text_translation','subtitle_text_finish') AND admitted_waiter.state='pending'
+      AND (admitted_waiter.deadline_ms IS NULL OR admitted_waiter.deadline_ms>"#,$now,r#")
+      AND ((admitted_waiter.request_scope='subtitle-text-user:0' AND EXISTS(SELECT 1 FROM settings ai_schedule
+        WHERE ai_schedule.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_schedule.value)
+          THEN json_extract(ai_schedule.value,'$.version')=1 AND json_type(ai_schedule.value,'$.ahead_of_time')='true' ELSE 0 END)
+        AND NOT EXISTS(SELECT 1 FROM subtitle_translation_schedule_exclusions skip
+          WHERE skip.file_id=json_extract("#,$payload,r#",'$.file_id')
+            AND skip.source_size=json_extract("#,$payload,r#",'$.source_size')
+            AND skip.source_mtime=json_extract("#,$payload,r#",'$.source_mtime')))
+        OR EXISTS(SELECT 1 FROM users u WHERE u.id=CAST(substr(admitted_waiter.request_scope,20) AS INTEGER)
+          AND admitted_waiter.request_scope='subtitle-text-user:' || u.id
+          AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1'
+            AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1
+              AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END))
+          AND (u.is_admin=1 OR admitted_waiter.consumer_kind='subtitle_text_translation' OR "#,
+            $crate::store::background_jobs::text_finish_fits_user_budget!($now), r#"))))"#) };
+}
+pub(super) use text_worker_admission;
+
+// Text workers can share a logical request across actors and architectures.
+// Keep the chosen job's full payload for claims, partials and provenance.
+macro_rules! text_recipe {
+    ($payload:literal) => {
+        concat!(
+            "json_remove(",
+            $payload,
+            ",'$.kind','$.admin_user_id','$.target_node_id','$.engine_sha256')"
+        )
+    };
+}
+
+// The advisory quota read and authoritative enqueue must choose the same producer.
+macro_rules! text_join_job {
+    () => { concat!(r#"(SELECT id FROM background_jobs
+      WHERE json_extract(body, '$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+        AND kind IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+        AND state IN ('queued','running')
+        AND NOT EXISTS (SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.' || background_jobs.target_node_id)
+        AND (target_node_id=json_extract(body,'$.payload.target_node_id')
+          OR (state='running' AND lease_expires_ms>json_extract(body,'$.now_ms'))
+          OR (state='queued' AND updated_at_ms>json_extract(body,'$.now_ms')-30000))
+        AND "#,
+    $crate::store::background_jobs::text_recipe!("payload_json"),
+    "=",
+    $crate::store::background_jobs::text_recipe!("json_extract(body,'$.payload')"),
+    r#"
+      ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, created_at_ms, id LIMIT 1)"#) };
+}
+pub(super) use {text_join_job, text_recipe};
 
 macro_rules! translation_admission {
     ($payload:literal,$now:literal,$job:literal) => { translation_admission!($payload,$now,$job,"0") };
-    ($payload:literal,$now:literal,$job:literal,$fence:literal) => { concat!(r#"EXISTS (SELECT 1 FROM subtitle_translation_operations op JOIN files f ON f.id=op.file_id
+    ($payload:literal,$now:literal,$job:literal,$fence:literal) => {
+        translation_admission!(@current,$payload,$now,$job,$fence,
+            concat!("(EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND ",
+                super::subtitle_translation_read::finish_has_slot!(), ") OR "),")")
+    };
+    (@current,$payload:literal,$now:literal,$job:literal,$fence:literal,$finish:expr,$finish_close:literal) => { concat!(r#"EXISTS (SELECT 1 FROM subtitle_translation_operations op JOIN files f ON f.id=op.file_id
+      JOIN settings config ON config.key='subtitles.ai.v1'
+      WHERE op.id=COALESCE(json_extract("#,$payload,r#",'$.operation_id'),json_extract("#,$payload,r#",'$.recipe.operation_id'))
+      AND op.operation_epoch=COALESCE(json_extract("#,$payload,r#",'$.operation_epoch'),json_extract("#,$payload,r#",'$.recipe.operation_epoch'))
+      AND op.stopped=0 AND op.state NOT IN ('failed','stopped','complete')
+      AND op.target_node_id=json_extract("#,$payload,r#",'$.target_node_id')
+      AND ((json_extract("#,$payload,r#",'$.kind')='subtitle_translation_prepare' AND op.preparation_job_id="#,$job,r#")
+        OR (json_extract("#,$payload,r#",'$.kind')='subtitle_translation_range'
+          AND op.preparation_job_id=json_extract("#,$payload,r#",'$.producer_preparation_job_id')))
+      AND f.id=json_extract("#,$payload,r#",'$.file_id') AND f.probe_json IS NOT NULL
+      AND f.size=json_extract(op.source_json,'$.source_size') AND f.mtime=json_extract(op.source_json,'$.source_mtime')
+      AND CASE WHEN json_valid(config.value) THEN json_extract(config.value,'$.version')=1
+        AND json_type(config.value,'$.from_audio')='true' ELSE 0 END
+      AND "#,$finish,r#"EXISTS (SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id
+        WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.released=0
+        AND d.expires_at_ms>"#,$now,r#" AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END))
+        AND (json_extract("#,$payload,r#",'$.kind')='subtitle_translation_prepare' OR
+        json_extract("#,$payload,r#",'$.recipe.core_index') BETWEEN CAST(d.position_ms/json_extract(op.profile_json,'$.core_ms') AS INTEGER)
+        AND CAST(d.position_ms/json_extract(op.profile_json,'$.core_ms') AS INTEGER)+min(2,CAST(d.playback_rate AS INTEGER)+1)
+        OR EXISTS(SELECT 1 FROM subtitle_translation_range_continuities continuity
+          WHERE continuity.job_id="#,$job,r#" AND continuity.fence="#,$fence,r#"
+          AND continuity.demand_id=d.id AND continuity.continuity_id=d.continuity_id)))"#,$finish_close,r#"
+      AND (json_extract("#,$payload,r#",'$.kind')='subtitle_translation_prepare' OR
+        (op.asset_id=json_extract("#,$payload,r#",'$.recipe.asset_id') AND EXISTS (
+          SELECT 1 FROM subtitle_translation_assets a WHERE a.id=op.asset_id AND a.retired_at_ms IS NULL
+          AND a.source_json=op.source_json AND a.profile_json=op.profile_json))))"#) };
+    (@viewer current,$payload:literal,$now:literal,$job:literal,$fence:literal) => {
+        translation_admission!(@current,$payload,$now,$job,$fence,"","")
+    };
+    // Preserve the literal predicate of the published v140/v141 catalogue.
+    (@viewer published,$payload:literal,$now:literal,$job:literal,$fence:literal) => { concat!(r#"EXISTS (SELECT 1 FROM subtitle_translation_operations op JOIN files f ON f.id=op.file_id
       JOIN settings config ON config.key='subtitles.translation.config.v1'
       WHERE op.id=COALESCE(json_extract("#,$payload,r#",'$.operation_id'),json_extract("#,$payload,r#",'$.recipe.operation_id'))
       AND op.operation_epoch=COALESCE(json_extract("#,$payload,r#",'$.operation_epoch'),json_extract("#,$payload,r#",'$.recipe.operation_epoch'))
@@ -178,10 +309,10 @@ macro_rules! translation_admission {
 // maintenance_reader}`, which format these macros. `$node` and `$now` are SQL
 // expressions; playback is never counted, only its window refuses.
 
-/// Live demand on job `$job`: the claim's existing interest rule, unchanged.
-/// `$fence` is the job's fence where a translation continuity is fenced.
+/// Live demand on job `$job`. A server finish demand is maintenance.
+/// A held job can use viewer continuity for its fence; a new claim cannot.
 macro_rules! live_job_interest {
-    ($job:literal, $fence:literal, $now:literal) => { concat!(r#"EXISTS (SELECT 1 FROM background_job_waiters interest
+    ($job:literal, $fence:literal, $now:literal, $admission:ident) => { concat!(r#"EXISTS (SELECT 1 FROM background_job_waiters interest
           WHERE interest.job_id = "#, $job, r#"
             AND interest.state IN ('pending','awaiting_hydration')
             AND (interest.deadline_ms IS NULL OR interest.deadline_ms > "#, $now, r#")
@@ -197,7 +328,7 @@ macro_rules! live_job_interest {
                   SELECT 1 FROM background_jobs live_range WHERE live_range.id=interest.job_id
                     AND ((interest.consumer_kind='subtitle_translation_range' AND live_range.kind='subtitle_translation_range')
                       OR (interest.consumer_kind='subtitle_translation' AND live_range.kind='subtitle_translation_prepare')) AND ("#,
-    translation_admission!("live_range.payload_json", $now, "live_range.id", $fence),
+    translation_admission!(@viewer $admission, "live_range.payload_json", $now, "live_range.id", $fence),
     r#")))
               OR (interest.consumer_kind = 'subtitle_source' AND EXISTS (
                   SELECT 1 FROM analysis_requests request
@@ -221,8 +352,8 @@ macro_rules! lease_counted {
 /// Lease `held` serves live demand: a job with live interest, or an analysis
 /// a viewer is waiting on. Read attestations and offline packages never do.
 macro_rules! lease_live {
-    ($now:literal) => { concat!("((held.owner_kind='job' AND ",
-        live_job_interest!("held.work_id", "live_range.fence", $now),
+    ($now:literal, $admission:ident) => { concat!("((held.owner_kind='job' AND ",
+        live_job_interest!("held.work_id", "live_range.fence", $now, $admission),
         ") OR (held.owner_kind='analysis' AND EXISTS (SELECT 1 FROM background_job_waiters viewer WHERE viewer.request_scope='playback-analysis' AND viewer.job_id=held.work_id AND viewer.state='pending' AND viewer.deadline_ms>", $now, ")))") };
 }
 
@@ -331,10 +462,10 @@ macro_rules! claim_source_holders {
 /// Maintenance uses two slots per root by default and leaves one for live
 /// demand. No implicit node-wide or aggregate-domain cap joins those roots.
 macro_rules! claim_maintenance_reader {
-    ($key:literal, $node:literal, $now:literal) => {
-        claim_maintenance_reader!($key, $node, $now, "")
+    ($key:literal, $node:literal, $now:literal, $admission:ident) => {
+        claim_maintenance_reader!($key, $node, $now, $admission, "")
     };
-    ($key:literal, $node:literal, $now:literal, $extra:expr) => {
+    ($key:literal, $node:literal, $now:literal, $admission:ident, $extra:expr) => {
         concat!(
             "((",
             $key,
@@ -344,7 +475,7 @@ macro_rules! claim_maintenance_reader {
             lease_counted!($now),
             $extra,
             " AND NOT ",
-            lease_live!($now),
+            lease_live!($now, $admission),
             ")>=",
             source_resource_readers!($key),
             ") OR (",
@@ -355,7 +486,7 @@ macro_rules! claim_maintenance_reader {
             lease_counted!($now),
             $extra,
             " AND NOT ",
-            lease_live!($now),
+            lease_live!($now, $admission),
             ")>=",
             source_resource_readers!($key),
             "))"
@@ -411,20 +542,18 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
             WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
               AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS active_job,
-    (SELECT state FROM background_jobs WHERE dedupe_key = json_extract(body, '$.dedupe_key')
-      AND (state IN ('queued','running','cancelling') OR (json_type(body, '$.legacy_key') IS NOT NULL
-        AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
-            WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
-              AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS active_state,
-    (SELECT payload_json FROM background_jobs WHERE dedupe_key = json_extract(body, '$.dedupe_key')
-      AND (state IN ('queued','running','cancelling') OR (json_type(body, '$.legacy_key') IS NOT NULL
-        AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
-            WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
-              AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS active_payload
+      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS keyed_job,
+    "#,
+    text_join_job!(),
+    r#" AS text_job
   FROM request
+), active AS MATERIALIZED (
+  SELECT *, COALESCE(text_job, keyed_job) AS active_job FROM snapshot
+), job_snapshot AS MATERIALIZED (
+  SELECT *,
+    (SELECT state FROM background_jobs WHERE id=active_job) AS active_state,
+    (SELECT payload_json FROM background_jobs WHERE id=active_job) AS active_payload
+  FROM active
 ), classified AS MATERIALIZED (
   SELECT *, CASE
     WHEN json_extract(body,'$.payload.kind')='dv_title_scan' AND NOT EXISTS(
@@ -552,6 +681,19 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         "json_extract(body,'$.now_ms')"
     ),
     r#") THEN 'producer_fenced'
+    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+      AND (json_extract(body,'$.request.scope') IS NOT 'subtitle-text-user:' || json_extract(body,'$.payload.admin_user_id')
+        OR json_extract(body,'$.request.consumer_kind') IS NOT 'subtitle_text_translation') THEN 'producer_fenced'
+    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact')
+      AND EXISTS(SELECT 1 FROM users ai_viewer WHERE ai_viewer.id=json_extract(body,'$.payload.admin_user_id') AND ai_viewer.is_admin=0)
+      AND "#,
+    super::ai_subtitles::active_ai_work!(
+        "json_extract(body,'$.payload.admin_user_id')",
+        "json_extract(body,'$.now_ms')",
+        "NULL",
+        "active_job"
+    ),
+    r#">=2 THEN 'user_quota'
     WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND active_job IS NULL
       AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='subtitle_transcribe_managed' AND NOT ("#,
@@ -670,7 +812,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           AND state IN ('failed','cancelled')
           AND (COALESCE(last_error_code, '') != 'queue_expired' OR index_retry_deadline_ms != 0)) THEN 'domain_terminal'
     WHEN active_state = 'cancelling' THEN 'job_cancelling'
-    WHEN active_job IS NOT NULL AND json_remove(active_payload, '$.reason', '$.spec.source_name') != json_remove(json_extract(body, '$.payload'), '$.reason', '$.spec.source_name') THEN 'conflict'
+    WHEN active_job IS NOT NULL AND text_job IS NULL AND json_remove(active_payload, '$.reason', '$.spec.source_name') != json_remove(json_extract(body, '$.payload'), '$.reason', '$.spec.source_name') THEN 'conflict'
     WHEN json_type(body, '$.legacy_key') IS NULL AND EXISTS (SELECT 1 FROM background_jobs WHERE id = json_extract(body, '$.id')) THEN 'conflict'
     WHEN json_type(body, '$.legacy_key') IS NULL AND json_extract(body, '$.priority') < 2
       AND EXISTS (SELECT 1 FROM background_job_legacy WHERE state = 'awaiting_import') THEN 'queue_full'
@@ -696,7 +838,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     WHEN active_job IS NULL AND (SELECT COUNT(*) FROM background_job_attempts) +
       (SELECT COUNT(*) FROM background_jobs WHERE state IN ('queued','running','cancelling')) >= 40000 THEN 'queue_full'
     ELSE 'accepted' END AS outcome
-  FROM snapshot
+  FROM job_snapshot
 )
 INSERT INTO background_job_commands (id, operation, request_json, result_json)
 SELECT json_extract(body, '$.id'), 'enqueue', body,
@@ -783,8 +925,11 @@ macro_rules! claim_kind_demand {
         AND (w.consumer_kind IN ('playback_qualification','dv_title_scan')
           OR (w.consumer_kind='native_fel_head' AND w.target_node_id=json_extract($1,'$.node_id')))
     ))
-  AND (kind NOT IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') OR ("#,
+  AND (kind!='subtitle_text_model_operation' OR ("#,
     text_admission!("payload_json", "json_extract($1,'$.now_ms')"),
+    r#"))
+  AND (kind NOT IN ('subtitle_text_translate','subtitle_text_translate_artifact') OR ("#,
+    text_worker_admission!("background_jobs.payload_json", "json_extract($1,'$.now_ms')", "background_jobs.id"),
     r#"))
   AND (kind NOT IN ('subtitle_translation_prepare','subtitle_translation_range') OR ("#,
     translation_admission!(
@@ -908,9 +1053,9 @@ macro_rules! claim_maintenance_admission {
     ($job:literal) => { concat!(
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key LIKE 'source_io%' AND NOT ",
-        live_job_interest!("background_jobs.id", "background_jobs.fence", "json_extract($1,'$.now_ms')"),
+        live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current),
         " AND ",
-        claim_maintenance_reader!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')",
+        claim_maintenance_reader!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')", current,
             concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ")")), ")") };
 }
 
@@ -2205,7 +2350,8 @@ impl JobPayload {
                     && *operation_epoch > 0
                     && profile.validate().is_ok()
                     && (0..=255).contains(audio_index)
-                    && super::background_jobs_transcription::whisper_language(spoken_language)
+                    && (super::background_jobs_transcription::whisper_language(spoken_language)
+                        || (spoken_language == "auto" && profile.task.is_translation()))
                     && (1..=super::subtitle_translation::MAX_TRANSLATION_DURATION_MS)
                         .contains(duration_ms)
                     && identifier(target_node_id)
@@ -2265,7 +2411,7 @@ impl JobPayload {
                     && digest(model_sha256)
                     && adapter_contract == "candle-marian-0.11-v1"
                     && identifier(target_node_id)
-                    && *admin_user_id > 0
+                    && *admin_user_id >= 0
             }
             Self::SubtitleTextModelOperation {
                 action,
@@ -2287,7 +2433,8 @@ impl JobPayload {
                     && adapter_contract == "candle-marian-0.11-v1"
                     && identifier(target_node_id)
                     && uuid::Uuid::parse_str(target_boot_id).is_ok()
-                    && *admin_user_id > 0
+                    // 0 is the node's own self-install (no requesting admin).
+                    && *admin_user_id >= 0
             }
             Self::SubtitleModelOperation {
                 action,
@@ -2520,6 +2667,17 @@ pub struct JobToken {
 }
 
 impl JobToken {
+    /// A renewal may advance the revision and lease expiry while retaining
+    /// the original durable claim. This compares only that claim identity;
+    /// it is a negative binding check, not evidence of a live native owner.
+    pub fn same_claim_as(&self, other: &Self) -> bool {
+        self.job_id == other.job_id
+            && self.node_id == other.node_id
+            && self.boot_id == other.boot_id
+            && self.claim_id == other.claim_id
+            && self.fence == other.fence
+    }
+
     pub fn validate(&self) -> Result<(), StoreError> {
         if uuid::Uuid::parse_str(&self.job_id).is_err()
             || !identifier(&self.node_id)
@@ -2533,6 +2691,39 @@ impl JobToken {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn renewed_background_token_keeps_only_its_original_claim_identity() {
+    let original = JobToken {
+        job_id: uuid::Uuid::new_v4().to_string(),
+        node_id: "media1".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        fence: 7,
+        revision: 3,
+        lease_expires_ms: 1_000,
+    };
+    let mut renewed = original.clone();
+    renewed.revision += 1;
+    renewed.lease_expires_ms += 1_000;
+    assert!(renewed.same_claim_as(&original));
+    let mut foreign = renewed.clone();
+    foreign.job_id = uuid::Uuid::new_v4().to_string();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed.clone();
+    foreign.node_id = "media2".into();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed.clone();
+    foreign.boot_id = uuid::Uuid::new_v4().to_string();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed.clone();
+    foreign.claim_id = uuid::Uuid::new_v4().to_string();
+    assert!(!foreign.same_claim_as(&original));
+    foreign = renewed;
+    foreign.fence += 1;
+    assert!(!foreign.same_claim_as(&original));
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2649,6 +2840,7 @@ pub enum EnqueueOutcome {
         retry_after_ms: i64,
     },
     QueueFull,
+    UserQuota,
     ProducerFenced,
     NoDemand,
     SourceChanged,
@@ -2984,7 +3176,41 @@ RETURNING result_json
 /// Domain producers authorize the request before attaching a waiter.
 #[async_trait]
 pub trait BackgroundJobStore: Send + Sync {
+    /// Select a missing finish core or reconcile a failed one before the next pass.
+    async fn next_translation_finish_core(
+        &self,
+        operation_id: &str,
+        epoch: i64,
+        now_ms: i64,
+    ) -> Result<Option<(i64, i64)>, StoreError>;
     async fn maintain_translation_cache(&self, now_ms: i64) -> Result<(), StoreError>;
+    /// Non-terminal AI subtitle work one user is waiting on, across
+    /// progressive operations and text translation jobs.
+    async fn ai_subtitle_active_work(
+        &self,
+        user_id: i64,
+        joining: Option<super::ai_subtitles::JoiningWork<'_>>,
+        now_ms: i64,
+    ) -> Result<i64, StoreError>;
+    async fn ai_subtitle_intent(
+        &self,
+        user_id: i64,
+        now_ms: i64,
+        access: super::ai_subtitles::IntentAccess,
+    ) -> Result<Option<super::ai_subtitles::Intent>, StoreError>;
+    async fn ai_subtitle_viewer(
+        &self,
+        viewer: super::ai_subtitles::Viewer,
+    ) -> Result<bool, StoreError>;
+    async fn ai_subtitle_excluded_from_schedule(
+        &self,
+        source: super::subtitle_translation::SourceRevision,
+    ) -> Result<bool, StoreError>;
+    async fn delete_ai_subtitle_track(
+        &self,
+        source: super::subtitle_translation::SourceRevision,
+        track_id: &str,
+    ) -> Result<(), StoreError>;
     async fn text_translation_request_receipt(
         &self,
         user_id: i64,
@@ -3623,6 +3849,13 @@ pub trait BackgroundJobStore: Send + Sync {
     ) -> Result<EnqueueOutcome, StoreError>;
     /// Authoritative single-job lookup for ownership-sensitive cleanup.
     async fn background_job(&self, id: &str) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Original immutable publication command for this exact claim ID.
+    /// A caller must compare its full request and positive result to the
+    /// retained artifact; the command grants no physical custody.
+    async fn encoded_output_publication(
+        &self,
+        claim_id: &str,
+    ) -> Result<Option<EncodedOutputPublicationRecord>, StoreError>;
     async fn background_staging_jobs(&self, node_id: &str) -> Result<Vec<String>, StoreError>;
     async fn enqueue_job(&self, request: EnqueueJob) -> Result<EnqueueOutcome, StoreError>;
     /// A fresh administrator interest, never resurrection of old consumers.
@@ -3695,6 +3928,13 @@ pub trait BackgroundJobStore: Send + Sync {
         file_id: i64,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    async fn placement_source_pressure(
+        &self,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        now_ms: i64,
+    ) -> Result<super::background_jobs_resources::SourcePlacementPressure, StoreError>;
     async fn list_foreground_source_owners(
         &self,
         node_id: &str,
@@ -3817,6 +4057,8 @@ pub trait BackgroundJobStore: Send + Sync {
     async fn settle_job(&self, request: SettleJob) -> Result<bool, StoreError>;
     async fn fail_fragment_job(&self, request: FragmentJobFailure) -> Result<bool, StoreError>;
     async fn cancel_job(&self, request: CancelJob) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Fence a bounded batch of retired whole-file transcription jobs.
+    async fn supersede_whole_file_subtitle_jobs(&self, now_ms: i64) -> Result<bool, StoreError>;
     /// Cancel a viewer's complete-output preparation only while queued and
     /// with only its original waiter, in the same transaction as the update.
     async fn cancel_unshared_output_job(&self, request: CancelJob) -> Result<bool, StoreError>;
@@ -3972,6 +4214,41 @@ pub(super) async fn enqueue_body<T: QueueSql>(
 
 #[async_trait]
 impl<T: QueueSql> BackgroundJobStore for T {
+    async fn ai_subtitle_active_work(
+        &self,
+        user_id: i64,
+        joining: Option<super::ai_subtitles::JoiningWork<'_>>,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
+        super::ai_subtitles::active_work(self, user_id, joining, now_ms).await
+    }
+    async fn ai_subtitle_intent(
+        &self,
+        user_id: i64,
+        now_ms: i64,
+        access: super::ai_subtitles::IntentAccess,
+    ) -> Result<Option<super::ai_subtitles::Intent>, StoreError> {
+        super::ai_subtitles::intent(self, user_id, now_ms, access).await
+    }
+    async fn ai_subtitle_viewer(
+        &self,
+        viewer: super::ai_subtitles::Viewer,
+    ) -> Result<bool, StoreError> {
+        super::ai_subtitles::viewer(self, viewer).await
+    }
+    async fn ai_subtitle_excluded_from_schedule(
+        &self,
+        source: super::subtitle_translation::SourceRevision,
+    ) -> Result<bool, StoreError> {
+        super::ai_subtitles::excluded_from_schedule(self, source).await
+    }
+    async fn delete_ai_subtitle_track(
+        &self,
+        source: super::subtitle_translation::SourceRevision,
+        track_id: &str,
+    ) -> Result<(), StoreError> {
+        super::ai_subtitles::delete_track(self, source, track_id).await
+    }
     async fn text_translation_request_receipt(
         &self,
         user_id: i64,
@@ -3994,6 +4271,14 @@ impl<T: QueueSql> BackgroundJobStore for T {
         super::subtitle_text_translation::read(self, &source).await
     }
 
+    async fn next_translation_finish_core(
+        &self,
+        operation_id: &str,
+        epoch: i64,
+        now_ms: i64,
+    ) -> Result<Option<(i64, i64)>, StoreError> {
+        super::subtitle_translation_read::next_finish_core(self, operation_id, epoch, now_ms).await
+    }
     async fn maintain_translation_cache(&self, now_ms: i64) -> Result<(), StoreError> {
         super::subtitle_translation_read::maintain(self, now_ms).await
     }
@@ -5100,6 +5385,22 @@ LIMIT 1
         rows.first().map(|row| decode(row)).transpose()
     }
 
+    async fn encoded_output_publication(
+        &self,
+        claim_id: &str,
+    ) -> Result<Option<EncodedOutputPublicationRecord>, StoreError> {
+        if uuid::Uuid::parse_str(claim_id).is_err() {
+            return Err(invalid("invalid encoded publication claim id"));
+        }
+        let rows = self.queue_sql(
+            // The command row itself is transient (its trigger deletes it);
+            // the encoded publication record keeps the first positive one.
+            "SELECT json_object('request', json(request_json), 'result', json(result_json)) AS result_json FROM encoded_output_publications WHERE claim_id = json_extract($1, '$.claim_id')".into(),
+            encode(&serde_json::json!({"claim_id": claim_id}))?, false, true,
+        ).await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+
     async fn background_staging_jobs(&self, node_id: &str) -> Result<Vec<String>, StoreError> {
         if !identifier(node_id) {
             return Err(invalid("invalid background staging node"));
@@ -5697,6 +5998,54 @@ LIMIT 1
         rows.first().map(|row| decode(row)).transpose()
     }
 
+    async fn supersede_whole_file_subtitle_jobs(&self, now_ms: i64) -> Result<bool, StoreError> {
+        if now_ms < 0 {
+            return Err(invalid("invalid subtitle job retirement timestamp"));
+        }
+        let candidates = self
+            .queue_sql(
+                "SELECT json_quote(id) AS result_json FROM background_jobs
+                 WHERE state IN ('running','queued')
+                   AND kind IN ('subtitle_transcribe','subtitle_transcribe_managed')
+                   AND revision < 9223372036854775807
+                 ORDER BY state DESC, not_before_ms, priority DESC, created_at_ms, id
+                 LIMIT json_extract($1, '$.limit')"
+                    .to_owned(),
+                encode(&serde_json::json!({"limit":64}))?,
+                false,
+                false,
+            )
+            .await?;
+        let ids: Vec<String> = candidates
+            .iter()
+            .map(|row| decode(row))
+            .collect::<Result<_, _>>()?;
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        // Running readers keep their cleanup tokens until the normal cancellation
+        // path settles them. The write rechecks kind and state after selection.
+        let rows = self
+            .queue_sql(
+                "UPDATE background_jobs
+                 SET state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE 'cancelling' END,
+                     revision = revision + 1,
+                     updated_at_ms = MAX(updated_at_ms, json_extract($1, '$.now_ms')),
+                     last_error_code = 'superseded'
+                 WHERE id IN (SELECT value FROM json_each($1, '$.ids'))
+                   AND state IN ('queued','running')
+                   AND kind IN ('subtitle_transcribe','subtitle_transcribe_managed')
+                   AND revision < 9223372036854775807
+                 RETURNING 'true' AS result_json"
+                    .to_owned(),
+                encode(&serde_json::json!({"ids":ids,"now_ms":now_ms}))?,
+                true,
+                true,
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
     async fn cancel_unshared_output_job(&self, request: CancelJob) -> Result<bool, StoreError> {
         if uuid::Uuid::parse_str(&request.job_id).is_err() || request.now_ms < 0 {
             return Err(invalid("invalid background cancellation"));
@@ -6142,6 +6491,22 @@ LIMIT 1
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::background_jobs_resources::foreground_pressure(self, file_id, now_ms).await
+    }
+    async fn placement_source_pressure(
+        &self,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        now_ms: i64,
+    ) -> Result<super::background_jobs_resources::SourcePlacementPressure, StoreError> {
+        super::background_jobs_resources::placement_source_pressure(
+            self,
+            file_id,
+            source_size,
+            source_mtime,
+            now_ms,
+        )
+        .await
     }
     async fn list_foreground_source_owners(
         &self,

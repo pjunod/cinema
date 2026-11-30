@@ -108,6 +108,9 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # requested lane (docs/ci/REQUESTED-LANE.md): job conditions now key on
 # `lane_requested` and the merge train's named-test path is gone; every
 # compile and test command, image and resource bound is unchanged.
+# rust_units.py re-reviewed: a shard now gives its tests a temp directory on
+# the checkout's filesystem instead of the container overlay, which resource
+# custody refuses; the nextest commands, filters and bounds are unchanged.
 # main-fast-lane.yml re-reviewed for the TV navigation evidence retention
 # (90 -> 14 days on its upload step); no compile or test step changes.
 # main-fast-lane.yml re-reviewed for worker_control_proof moving into the
@@ -120,12 +123,15 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # PR #1640 changes the Rust recipe to JUnit outcomes and requires positive
 # coverage before promotion. Both continuation sides still require the exact
 # reviewed recipe; receipts from the preceding recipe cannot cross this change.
+# Adaptive fixtures retain the bound static FFprobe and checkout-backed
+# scratch directory from the previous recipe. JUnit outcomes and positive
+# coverage still use the reviewed current-main continuation contract.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
- '.github/workflows/rust-units.yml': 'c12d3a5c0ec936c2e56d3179d0cc5da25d736196c49b2b18faa4296eb812c940',
+ '.github/workflows/rust-units.yml': '82fd109fd1d782e42afbda7464b142e4fc27cbb34218aff24e3cb05ca5cc195f',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
- 'validation/rust_units.py': '967e5d3dc301a879250b871f48d1396294d808db4e299eeb977792fddafe7aba'}
+ 'validation/rust_units.py': '7d2eba726a0c6d90b19c47500a65b70f715c5f64836dcca676693349d5de8fb6'}
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

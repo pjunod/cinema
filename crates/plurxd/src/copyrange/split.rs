@@ -7,11 +7,8 @@ use plurx_core::{
     },
 };
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc};
-use tokio::{
-    io::AsyncReadExt,
-    sync::{OwnedSemaphorePermit, Semaphore},
-};
+use std::{path::PathBuf, sync::Arc, time::Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 // Publication has separate credit so completed HTTP replies cannot stall the producer.
@@ -284,6 +281,10 @@ impl SplitRange {
         .map_err(|error| error.to_string())?
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the exact published role and row share the original reader custody and response deadline"
+    )]
     pub(crate) async fn media_object(
         self: Arc<Self>,
         role: SharingHlsRole,
@@ -292,13 +293,13 @@ impl SplitRange {
         mut source: crate::vodserve::SegmentReady,
         directory: PathBuf,
         custody: crate::transcode::source_actor::resource::SourceResourceReadCustody,
+        deadline: Instant,
     ) -> Result<crate::vodserve::SegmentReady, String> {
         let len = usize::try_from(source.len).map_err(|_| "Source range object is too large")?;
         let (worker, scratch) = reserve(len)?;
-        let mut bytes = Vec::with_capacity(len);
-        (&mut source.file)
-            .take(source.len + 1)
-            .read_to_end(&mut bytes)
+        let bytes = source
+            .file
+            .read_all_bounded(source.len, deadline)
             .await
             .map_err(|error| error.to_string())?;
         tokio::task::spawn_blocking(move || {
@@ -372,7 +373,7 @@ fn write_child(
         .map_err(|error| error.to_string())?;
     Ok(crate::vodserve::SegmentReady {
         observed_media_duration_ms,
-        file: tokio::fs::File::from_std(file),
+        file: tokio::fs::File::from_std(file).into(),
         len: bytes.len() as u64,
         etag: digest(bytes),
         delivery,

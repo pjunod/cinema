@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT
+
+libdir=/usr/lib/plurx/cinema-jellyfin/lib
+inhibit_rpath=
+for library in "$libdir"/*.so.*; do
+    test -f "$library"
+    inhibit_rpath=${inhibit_rpath:+$inhibit_rpath:}$library
+done
+
+# Apply this process's FFmpeg scope without consulting the separate Jellyfin
+# installation's absolute RPATH or exporting a loader override to children.
+interpreter=/lib64/ld-linux-x86-64.so.2
+mpv=/usr/bin/mpv
+libraries=$("$interpreter" --list --library-path "$libdir" --inhibit-rpath "$inhibit_rpath" "$mpv")
+for library in libavcodec.so.62 libavdevice.so.62 libavfilter.so.11 libavformat.so.62 \
+    libavutil.so.60 libswresample.so.6 libswscale.so.9; do
+    if ! printf '%s\n' "$libraries" | /usr/bin/grep -Fq "$library => $libdir/$library "; then
+        printf '%s\n' "Cinema Jellyfin requires an mpv that loads the packaged $library." >&2
+        exit 1
+    fi
+done
+exec "$interpreter" --library-path "$libdir" --inhibit-rpath "$inhibit_rpath" "$mpv" "$@"

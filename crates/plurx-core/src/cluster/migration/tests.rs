@@ -6235,6 +6235,41 @@ async fn owned_listener_singleton_import_refuses_each_wildcard_role_before_store
 #[test]
 fn cancelled_pre_client_startup_keeps_root_lease_until_actual_storage_drains() {
     use std::os::unix::fs::MetadataExt as _;
+
+    // The Hiqlite apply pause is process-wide. A different test's store
+    // must not be able to satisfy this fixture's pause observation.
+    const CHILD_COMPLETION: &str = "PLURX_PRE_CLIENT_ROOT_LEASE_CHILD_COMPLETION";
+    let Some(completed) = std::env::var_os(CHILD_COMPLETION) else {
+        let thread = std::thread::current();
+        let test_name = thread.name().expect("named libtest case").to_owned();
+        startup_observer::run_plural_fixture("pre-client-root-lease-child", move || async move {
+            let root = tempfile::tempdir().expect("owned child receipt directory");
+            let completed = root.path().join("completed");
+            let mut child = tokio::process::Command::new(
+                std::env::current_exe().expect("current libtest executable"),
+            );
+            child
+                .args(["--exact", &test_name, "--nocapture", "--test-threads=1"])
+                .env(CHILD_COMPLETION, &completed);
+            let output = crate::process::bounded::output_command_inherited_env(
+                &mut child,
+                Duration::from_secs(90),
+                64 * 1024,
+                crate::process::ChildWork::background("pre-client root lease fixture"),
+            )
+            .await
+            .expect("bounded root lease fixture child");
+            assert!(
+                output.status.success() && completed.is_file(),
+                "root lease fixture child did not complete ({})\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        });
+        return;
+    };
+
     startup_observer::run_full_hiqlite_fixture("pre-client-root-lease", || async {
         struct ResumeApply;
         impl Drop for ResumeApply {
@@ -6279,9 +6314,13 @@ fn cancelled_pre_client_startup_keeps_root_lease_until_actual_storage_drains() {
         let database_hash = sha256_file(&database).expect("actual pre-Client database");
         startup.abort();
         assert!(matches!(startup.await, Err(error) if error.is_cancelled()));
-        let probe = File::open(root.path().join(DAEMON_LOCK_FILENAME)).expect("root lease probe");
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(DAEMON_LOCK_FILENAME))
+            .expect("root lease probe");
         assert!(
-            probe.try_lock().is_err(),
+            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
             "request cancellation is not storage drainage"
         );
         assert!(
@@ -6316,6 +6355,7 @@ fn cancelled_pre_client_startup_keeps_root_lease_until_actual_storage_drains() {
         );
         drop(probe);
     });
+    std::fs::write(completed, b"completed\n").expect("record completed root lease assertions");
 }
 
 #[cfg(feature = "hiqlite-store")]

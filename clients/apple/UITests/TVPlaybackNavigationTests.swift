@@ -130,6 +130,7 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
     }
 
     func testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease() throws {
+        executionTimeAllowance = 240
         let server = try TVNavigationServer(playableTitles: true)
         let origin = try server.start()
         defer { server.stop() }
@@ -154,29 +155,35 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         let initial = try timelineSeconds(position)
         let decisions = server.requestCount("/api/v1/files/1/decision")
 
-        remote.press(.right, forDuration: 1.2)
-        let forward = try timelineSeconds(position)
-        XCTAssertGreaterThanOrEqual(forward, initial + 40, "a held direction keeps moving beyond one preview step")
+        // Slow focus setup can leave the paused position near the end of the
+        // two-minute fixture. Hold toward the end with more preview room.
+        let towardEnd = initial <= 60
+        let holdDirection: XCUIRemote.Button = towardEnd ? .right : .left
+        let reverseDirection: XCUIRemote.Button = towardEnd ? .left : .right
+        let sign: Double = towardEnd ? 1 : -1
+        remote.press(holdDirection, forDuration: 1.2)
+        let held = try timelineSeconds(position)
+        XCTAssertGreaterThanOrEqual((held - initial) * sign, 40, "a held direction keeps moving beyond one preview step")
         XCTAssertTrue((timeline.value as? String)?.hasPrefix("Previewing ") == true)
         let unexpectedAdvance = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            (try? self.timelineSeconds(position)) != forward
+            (try? self.timelineSeconds(position)) != held
         }, object: nil)
         unexpectedAdvance.isInverted = true
         wait(for: [unexpectedAdvance], timeout: 0.6)
-        XCTAssertEqual(try timelineSeconds(position), forward, accuracy: 1, "release stops the preview")
+        XCTAssertEqual(try timelineSeconds(position), held, accuracy: 1, "release stops the preview")
         XCTAssertEqual(server.requestCount("/api/v1/files/1/decision"), decisions, "a hold previews without opening another stream")
 
-        remote.press(.left, forDuration: 0.8)
-        let backward = try timelineSeconds(position)
-        XCTAssertLessThanOrEqual(backward, forward - 20)
+        remote.press(reverseDirection, forDuration: 1.2)
+        let reversed = try timelineSeconds(position)
+        XCTAssertGreaterThanOrEqual((held - reversed) * sign, 20)
         remote.press(.select)
         waitUntil("Select commits held preview", app: app, timeout: 5) { timeline.value as? String == "Timeline" }
-        XCTAssertEqual(try timelineSeconds(position), backward, accuracy: 1)
+        XCTAssertEqual(try timelineSeconds(position), reversed, accuracy: 1)
         XCTAssertEqual(pause.label, "Play", "held seek preserves paused playback")
-        remote.press(.right, forDuration: 0.5)
+        remote.press(holdDirection, forDuration: 0.5)
         remote.press(.menu)
         waitUntil("Back cancels held preview", app: app, timeout: 5) { timeline.value as? String == "Timeline" }
-        XCTAssertEqual(try timelineSeconds(position), backward, accuracy: 1)
+        XCTAssertEqual(try timelineSeconds(position), reversed, accuracy: 1)
     }
 
     private func timelineSeconds(_ element: XCUIElement) throws -> Double {

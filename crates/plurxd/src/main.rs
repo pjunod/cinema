@@ -21,7 +21,10 @@ use plurx_core as observer_core;
 #[allow(dead_code)]
 #[path = "../../plurx-core/tests/fixtures/startup_observer.rs"]
 mod sharing_fixture_clock;
+#[cfg(test)]
+mod test_runtime;
 
+mod ai_subtitles;
 mod artifact_integrity;
 mod background_jobs;
 mod backup;
@@ -88,6 +91,7 @@ mod progressive;
 mod reader_formats;
 mod redact;
 mod renditiondir;
+mod resource_runtime;
 mod rolling_output;
 mod rolling_provenance;
 mod schedule;
@@ -2064,7 +2068,9 @@ async fn run(config: Config) -> anyhow::Result<()> {
         let cluster_parts = cluster::ClusterParts::of(&selected);
         let catalogue = selected.catalogue_reader();
         let applied = selected.applied_view();
-        let dirs = create_dirs_for_config(&config)?;
+        let resource_runtime =
+            resource_runtime::open_before_cleanup(&mut selected, &config).await?;
+        let dirs = create_dirs_for_config_with_runtime(&config, resource_runtime.as_deref())?;
         if let Err(error) = crate::source_custody::configure_access_roots(&config, &dirs).await {
             tracing::warn!(%error, "source-access roots unavailable; launches remain unverified");
         }
@@ -2083,6 +2089,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         };
         let parts = Boot {
             source_activation_at_boot: Some(source_layout_ready),
+            resource_runtime,
             store,
             cluster_parts,
             catalogue,
@@ -2141,6 +2148,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
 /// What a measured node hands to the server it is about to become.
 struct Boot {
     source_activation_at_boot: Option<bool>,
+    resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     store: Arc<dyn plurx_core::store::Store>,
     catalogue: plurx_core::store::CatalogueReader,
     applied: plurx_core::store::AppliedView,
@@ -2505,6 +2513,7 @@ async fn boot_observing(
     )?;
     let Boot {
         source_activation_at_boot,
+        resource_runtime,
         store,
         cluster_parts,
         catalogue,
@@ -2551,6 +2560,7 @@ async fn boot_observing(
         encoder_caps,
         system,
         logs,
+        resource_runtime,
     );
     state.https = Some(Arc::new(https::Control::new(
         node_id.clone(),
@@ -2592,6 +2602,29 @@ async fn boot_observing(
     // production rate-control arguments against this boot's real drivers and
     // publish only the effective result before any session can start.
     state.transcode.initialize_rate_control().await?;
+    if let Err(error) = state
+        .transcode
+        .initialize_ordinary_finalizer(std::time::Instant::now() + Duration::from_secs(30))
+        .await
+    {
+        // The root retains any allocated original actor. New ordinary R is
+        // refused; captured static S can still serve without a new encoder.
+        tracing::warn!(%error, "ordinary finite finalizer is unavailable");
+    }
+    #[cfg(target_os = "linux")]
+    let mut adaptive_attempt_root =
+        plurx_core::adaptive_resources::runtime::attempt_root::AttemptRootLifecycle::default();
+    #[cfg(target_os = "linux")]
+    if let Err(error) = state
+        .transcode
+        .initialize_adaptive_attempt_root(
+            &mut adaptive_attempt_root,
+            std::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await
+    {
+        tracing::warn!(%error, "adaptive attempt root is unavailable");
+    }
     state.live_tv.start_caption_probe();
     // Which artifact identity this node plans into, before anything can plan,
     // and the only time it is decided. It is part of every cache key the node
@@ -2633,10 +2666,13 @@ async fn boot_observing(
         state.clone(),
         background_loops.token(),
     ));
+    // Independent of every captured manager/sink/transport graph.
+    let capture_owners = Arc::clone(&state.live_tv.capture_owners);
     spawn_background_loops(&state, background_loops.token());
 
     let progress = Arc::clone(&state.progress);
     let telemetry_store = Arc::clone(&state.store);
+    let ordinary_finalizer_root = Arc::clone(&state.transcode);
     let leave_shutdown = state.shutdown.clone();
     let live_tv_shutdown = Arc::clone(&state.live_tv);
     let operations_shutdown = state.cluster.operations();
@@ -2786,14 +2822,60 @@ async fn boot_observing(
         )
         .await
     };
+    let capture_result = capture_owners
+        .shutdown(tokio::time::Instant::now() + Duration::from_secs(30))
+        .await;
+    if let Err(error) = &capture_result {
+        tracing::warn!(%error, "capture originals retain native custody");
+    }
     // The last census write. It is marked clean only when the HTTP server
-    // stopped with every connection drained: then no façade request can still
+    // drained and the original finite collector released its ownership.
+    // Once every connection drained, no façade request can still
     // be counted, and the clean mark tells the next start that nothing was
     // lost. A drain that timed out leaves connections that may still finish
     // and be counted after this write, and a serving error says nothing about
     // them, so both write an unclean final record and the next start counts an
     // unclean stop. A failed write is read the same way, which is honest too.
-    let clean = matches!(served, Ok(HttpDrain::Complete));
+    // Attempt originals still need ordinary collector services and gates. Their
+    // external root must drain before ordinary finalizer seals those services.
+    #[cfg(target_os = "linux")]
+    let attempt_root_result = ordinary_finalizer_root
+        .shutdown_adaptive_attempt_root(
+            &mut adaptive_attempt_root,
+            std::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &attempt_root_result {
+        tracing::warn!(%error, "adaptive attempt shutdown retains original custody");
+    }
+    #[cfg(target_os = "linux")]
+    let ordinary_finalizer_result = if attempt_root_result.is_ok() {
+        ordinary_finalizer_root
+            .shutdown_ordinary_finalizer(std::time::Instant::now() + Duration::from_secs(30))
+            .await
+    } else {
+        Err(
+            "adaptive attempt originals remain held; ordinary cleanup services retain custody"
+                .to_owned(),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let ordinary_finalizer_result = ordinary_finalizer_root
+        .shutdown_ordinary_finalizer(std::time::Instant::now() + Duration::from_secs(30))
+        .await;
+    if let Err(error) = &ordinary_finalizer_result {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(desktop) = &desktop {
+            desktop.record_auxiliary_failure();
+        }
+        tracing::warn!(%error, "ordinary finalizer shutdown retains unresolved ownership");
+    }
+    let clean = matches!(served, Ok(HttpDrain::Complete))
+        && ordinary_finalizer_result.is_ok()
+        && capture_result.is_ok();
+    #[cfg(target_os = "linux")]
+    let clean = clean && attempt_root_result.is_ok();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if let Some(server) = desktop_server {
@@ -3144,12 +3226,13 @@ fn start_bonjour(
     }
 }
 
-/// Lay out the configured storage roots, and clear exactly the one directory
-/// that must not survive a restart.
+/// Lay out the configured storage roots. Clear session scratch only when no
+/// restored resource obligation can still own an entry under it.
 ///
-/// Which of these persists is load-bearing. The session scratch is cleared at
-/// every boot, because a half-written segment from a killed process is worse
-/// than no segment. Finished transcodes, extracted subtitles, ffmpeg runtime
+/// Which of these persists is load-bearing. A fresh startup clears partial
+/// session scratch; recovered custody preserves the whole scratch root until
+/// the original native owners can prove what may be removed. Finished
+/// transcodes, extracted subtitles, ffmpeg runtime
 /// data, and persistent VOD renditions are explicit siblings so each path is
 /// canonicalized and fenced before scratch cleanup. In particular, never
 /// derive siblings from the resolved target of a legacy transcode-cache
@@ -3246,7 +3329,29 @@ fn create_dirs_for_storage(storage: &StorageConfig) -> anyhow::Result<crate::sta
     create_dirs_for_storage_with_protected(storage, &[], &[])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupScratchCleanup {
+    Clear,
+    PreserveRecovered,
+}
+
+#[cfg(test)]
 fn create_dirs_for_config(config: &Config) -> anyhow::Result<crate::state::Dirs> {
+    create_dirs_for_config_with_runtime(config, None)
+}
+
+fn create_dirs_for_config_with_runtime(
+    config: &Config,
+    runtime: Option<&plurx_core::adaptive_resources::runtime::NodeResourceRuntime>,
+) -> anyhow::Result<crate::state::Dirs> {
+    // The recovered inventory's path strings are advisory for this decision:
+    // even one unknown native effect can share an alias with scratch. Keep the
+    // entire managed scratch root until its original obligation is settled.
+    let cleanup = if runtime.is_some_and(|runtime| runtime.has_recovered_obligations()) {
+        StartupScratchCleanup::PreserveRecovered
+    } else {
+        StartupScratchCleanup::Clear
+    };
     let key_path = config.cluster.credential_key_path(&config.storage.data_dir);
     let key_identity = plurx_core::fs_secure::regular_file_identity_nofollow_blocking(&key_path)
         .with_context(|| {
@@ -3256,13 +3361,33 @@ fn create_dirs_for_config(config: &Config) -> anyhow::Result<crate::state::Dirs>
             )
         })?;
     let shared_cache = existing_shared_cache_roots(config);
-    create_dirs_for_storage_with_protected(&config.storage, &shared_cache, &[key_identity])
+    create_dirs_for_storage_with_protected_policy(
+        &config.storage,
+        &shared_cache,
+        &[key_identity],
+        cleanup,
+    )
 }
 
+#[cfg(test)]
 fn create_dirs_for_storage_with_protected(
     storage: &StorageConfig,
     extra_persistent: &[(&str, &std::path::Path)],
     extra_protected: &[plurx_core::fs_secure::FileIdentity],
+) -> anyhow::Result<crate::state::Dirs> {
+    create_dirs_for_storage_with_protected_policy(
+        storage,
+        extra_persistent,
+        extra_protected,
+        StartupScratchCleanup::Clear,
+    )
+}
+
+fn create_dirs_for_storage_with_protected_policy(
+    storage: &StorageConfig,
+    extra_persistent: &[(&str, &std::path::Path)],
+    extra_protected: &[plurx_core::fs_secure::FileIdentity],
+    cleanup: StartupScratchCleanup,
 ) -> anyhow::Result<crate::state::Dirs> {
     let mut normalized = storage.clone();
     canonicalize_configured_dir(&mut normalized.data_dir, "data")?;
@@ -3284,8 +3409,12 @@ fn create_dirs_for_storage_with_protected(
     // `run` calls this only after `select_daemon_store` has acquired and
     // retained the data-directory daemon lock, so this is the single startup
     // point authorized to clear scratch.
-    let (dirs, protected) =
-        prepare_storage_dirs(&normalized, true, extra_persistent, extra_protected)?;
+    let (dirs, protected) = prepare_storage_dirs(
+        &normalized,
+        cleanup == StartupScratchCleanup::Clear,
+        extra_persistent,
+        extra_protected,
+    )?;
     let crate::state::Dirs {
         artwork,
         transcode,
@@ -3294,10 +3423,11 @@ fn create_dirs_for_storage_with_protected(
         runtime_cache,
         renditions,
     } = dirs;
-    // Explicit scratch was claimed and cleared by `prepare_storage_dirs`
-    // through one retained no-follow descriptor. Legacy scratch has no marker,
-    // but receives the same descriptor-relative, rename-resistant cleanup.
-    if normalized.transcode_dir.as_os_str().is_empty() {
+    // On a clean start, explicit scratch was claimed and cleared by
+    // `prepare_storage_dirs` through one retained no-follow descriptor.
+    // Legacy scratch receives the same descriptor-relative cleanup. Recovered
+    // obligations preserve both scratch layouts without unlinking any entry.
+    if cleanup == StartupScratchCleanup::Clear && normalized.transcode_dir.as_os_str().is_empty() {
         plurx_core::fs_secure::clear_scratch_with_protected_blocking(&transcode, &protected)
             .with_context(|| {
                 format!(
@@ -3388,6 +3518,11 @@ async fn probe_system(
     let hwaccel_pref = hwaccel_override.clone().unwrap_or(hwaccel_pref);
     seed_switch_settings(store).await?;
     seed_always_on_playback_settings(store).await?;
+    // Admission reads only `subtitles.ai.v1`; derive it from the older
+    // switches once per cluster before any worker claims.
+    crate::ai_subtitles::settings::seed(store.as_ref())
+        .await
+        .map_err(|error| anyhow::anyhow!("seed AI subtitle settings: {error:?}"))?;
     // Representative comparisons run only on an explicit idle-node request.
     // A saved receipt is reusable only for this executable/fixture/driver set.
     let optimization = match transcoder_optimization::load(store, node_id, &ffmpeg, &encoder_caps)
@@ -3706,6 +3841,7 @@ fn build_state(
     encoder_caps: plurx_core::transcode::EncoderCaps,
     system: SystemInfo,
     logs: logbuf::LogBuffers,
+    resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
 ) -> AppState {
     let state = AppState::new_configured(
         crate::state::AppConfig {
@@ -3736,6 +3872,7 @@ fn build_state(
         encoder_caps,
         system,
         logs,
+        resource_runtime,
     );
     crate::telemetry::diagnostics(Arc::clone(&state.store))
         .configure_publisher(config.support.clone());
@@ -3806,6 +3943,9 @@ fn spawn_background_loops(
     state: &AppState,
     background_shutdown: tokio_util::sync::CancellationToken,
 ) {
+    tokio::spawn(plurx_core::process::observation::sample_loop(
+        background_shutdown.clone(),
+    ));
     tokio::spawn(http::remote::invitations::worker::run(
         state.clone(),
         background_shutdown.clone(),
@@ -3840,6 +3980,10 @@ fn spawn_background_loops(
         background_shutdown.clone(),
     ));
     tokio::spawn(subtitle_transcription::run(
+        state.clone(),
+        background_shutdown.clone(),
+    ));
+    tokio::spawn(subtitle_translation::schedule::run(
         state.clone(),
         background_shutdown.clone(),
     ));

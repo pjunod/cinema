@@ -670,6 +670,10 @@ pub struct SubtitleTextTranslation {
 }
 
 impl DownloadedSubtitle {
+    pub fn is_ai(&self) -> bool {
+        self.transcription.is_some() || self.text_translation.is_some()
+    }
+
     /// Stable within a source revision; unlike its current display ordinal,
     /// this identity survives other downloaded tracks being added or removed.
     pub fn stable_id(&self) -> String {
@@ -694,6 +698,10 @@ pub struct SubtitleTranscription {
     pub pipeline_digest: String,
     pub adapter: String,
     pub generated_at_ms: i64,
+    /// Completed progressive assets can serve their segments as a stored
+    /// track when the rendered WebVTT exceeds the replicated row's cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progressive_asset_id: Option<String>,
     /// Exact qualified engine used for this managed caption. Historical and
     /// Advanced captions retain their original JSON without this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -708,6 +716,70 @@ pub struct SubtitleExecution {
 }
 
 impl MediaFile {
+    /// Requested heap capacity retained by this catalog row, excluding the
+    /// inline `MediaFile` value. This is an allocation-accounting input, not
+    /// a process-RSS estimate.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self.path.capacity();
+        for value in [
+            self.container.as_ref(),
+            self.video_codec.as_ref(),
+            self.video_codec_tag.as_ref(),
+            self.field_order.as_ref(),
+            self.video_profile.as_ref(),
+            self.hdr.as_ref(),
+            self.hdr_format.as_ref(),
+            self.luminance_source.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            bytes = bytes.checked_add(value.capacity())?;
+        }
+        bytes = bytes
+            .checked_add(allocated_vec_bytes::<AudioStream>(
+                self.audio_streams.capacity(),
+            )?)?
+            .checked_add(allocated_vec_bytes::<SubtitleStream>(
+                self.subtitle_streams.capacity(),
+            )?)?
+            .checked_add(allocated_vec_bytes::<DownloadedSubtitle>(
+                self.downloaded_subtitles.capacity(),
+            )?)?;
+        for stream in &self.audio_streams {
+            bytes = bytes
+                .checked_add(stream.codec.capacity())?
+                .checked_add(option_string_capacity(stream.channel_layout.as_ref()))?
+                .checked_add(option_string_capacity(stream.language.as_ref()))?
+                .checked_add(option_string_capacity(stream.title.as_ref()))?;
+        }
+        for stream in &self.subtitle_streams {
+            bytes = bytes
+                .checked_add(stream.codec.capacity())?
+                .checked_add(option_string_capacity(stream.language.as_ref()))?
+                .checked_add(option_string_capacity(stream.title.as_ref()))?;
+        }
+        for subtitle in &self.downloaded_subtitles {
+            bytes = bytes
+                .checked_add(subtitle.language.capacity())?
+                .checked_add(subtitle.title.capacity())?
+                .checked_add(subtitle.vtt.capacity())?;
+            if let Some(transcription) = &subtitle.transcription {
+                bytes = bytes
+                    .checked_add(transcription.artifact_key.capacity())?
+                    .checked_add(transcription.model_sha256.capacity())?
+                    .checked_add(transcription.pipeline_digest.capacity())?
+                    .checked_add(transcription.adapter.capacity())?;
+                if let Some(execution) = &transcription.execution {
+                    bytes = bytes
+                        .checked_add(execution.engine_sha256.capacity())?
+                        .checked_add(execution.platform.capacity())?;
+                }
+            }
+        }
+        Some(bytes)
+    }
+
     /// Called once by storage decoders. Embedded ordinals remain unchanged.
     pub(crate) fn with_downloaded_subtitles(
         mut self,
@@ -740,6 +812,14 @@ impl MediaFile {
             .checked_sub(self.downloaded_subtitles.len())?;
         self.downloaded_subtitles.get(index.checked_sub(embedded)?)
     }
+}
+
+fn option_string_capacity(value: Option<&String>) -> usize {
+    value.map_or(0, String::capacity)
+}
+
+fn allocated_vec_bytes<T>(capacity: usize) -> Option<usize> {
+    capacity.checked_mul(std::mem::size_of::<T>())
 }
 
 /// Everything the prober learned about one file.
@@ -1710,6 +1790,8 @@ impl PretranscodeWorkerCapabilities {
     }
 }
 
+pub const EMBEDDED_SUBTITLE_CACHE_IDENTITY: &str = "embedded";
+
 /// A durable request for an app-managed offline HLS package.
 ///
 /// This is storage-domain state, not an HTTP DTO. In particular, errors stay
@@ -1754,6 +1836,9 @@ pub struct OfflinePackage {
     /// Snapshotted container language for the one native HLS rendition. The
     /// capability route cannot depend on a file row surviving a later rescan.
     pub subtitle_language: Option<String>,
+    /// Identifies the downloaded bytes, or records that the selected stream is embedded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_cache_identity: Option<String>,
     pub subtitle_mode: String,
     pub state: String,
     pub phase: String,
@@ -1860,6 +1945,7 @@ pub struct NewOfflinePackage {
     pub audio_offset_ms: i64,
     pub subtitle_index: Option<i64>,
     pub subtitle_language: Option<String>,
+    pub subtitle_cache_identity: Option<String>,
     pub subtitle_mode: String,
     pub estimated_bytes: i64,
     pub reserved_bytes: i64,

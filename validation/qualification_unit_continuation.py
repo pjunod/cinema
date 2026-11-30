@@ -370,7 +370,11 @@ def historical_command(workflow, kind):
 # The pinned Linux CI image also sets the scope's run shell to Bash. Bind
 # the entire reviewed header so a different shell or working directory
 # cannot change how the historical promotion inputs were authenticated.
-PINNED_IMAGE_SCOPE_HEADER = '166d47a63bfaf0286c0d7b0375b65efba360e8a457bda07fcef9f0161a7ca6a2'
+PINNED_IMAGE_SCOPE_HEADERS = frozenset({
+    '166d47a63bfaf0286c0d7b0375b65efba360e8a457bda07fcef9f0161a7ca6a2',
+    # Same image and shell with the Store timeout and Rust matrix outputs.
+    '3edb8a5356a638c2f2a9d53c2ec62b58a43a6ed5497e0b35c5aa20fdf0d3484c',
+})
 
 
 def authenticate_scope(api, run_id, run, workflow, document, prior, repository):
@@ -393,7 +397,7 @@ def authenticate_scope(api, run_id, run, workflow, document, prior, repository):
                      'Historical workflow changes the default command executor')
     scope_header = re.search(r'(?ms)^  scope:\n(.*?)(?=^    steps:)', workflow)
     receipts.require(scope_header is not None
-                     and (retention.digest(scope_header[1].encode()) == PINNED_IMAGE_SCOPE_HEADER
+                     and (retention.digest(scope_header[1].encode()) in PINNED_IMAGE_SCOPE_HEADERS
                           or not re.search(r'(?m)^    (?:continue-on-error|defaults|env):', scope_header[1])),
                      'Historical binding scope masks errors or overrides its context')
     bind = [step for step in steps if re.search(r'(?m)^        id: promotion$', step)]
@@ -401,8 +405,10 @@ def authenticate_scope(api, run_id, run, workflow, document, prior, repository):
     # Closed, source-backed condition: all three nonempty values make it true.
     expected = "github.event_name == 'workflow_dispatch' && (inputs.promotion_pr != '' || inputs.promotion_head_sha != '' || inputs.promotion_base_sha != '')"
     condition = re.search(r'(?ms)^        if: >-\n(.*?)(?=^        [A-Za-z_]+:)', bind[0])
-    receipts.require(condition is not None
-                     and ' '.join(condition[1].split()) == expected
+    actual = ' '.join(condition[1].split()) if condition is not None else ''
+    optional_predecessor = expected.removesuffix(')') + " || inputs.predecessor_run != '')"
+    receipts.require(actual in (expected, optional_predecessor)
+                     and inputs.get('predecessor_run', '') == ''
                      and all(inputs[k] for k in ('promotion_pr', 'promotion_head_sha', 'promotion_base_sha')),
                      'Historical manual binding condition is not proved true')
     receipts.require(not re.search(r'(?m)^        (?:continue-on-error|working-directory|shell):', bind[0]),
@@ -416,6 +422,8 @@ def authenticate_scope(api, run_id, run, workflow, document, prior, repository):
         'PLURX_PROMOTION_HEAD_SHA': '${{ inputs.promotion_head_sha }}',
         'PLURX_PROMOTION_BASE_SHA': '${{ inputs.promotion_base_sha }}',
     }
+    if actual == optional_predecessor:
+        expected_environment['PLURX_PREDECESSOR_RUN'] = '${{ inputs.predecessor_run }}'
     receipts.require(len(rows) == len(expected_environment) and dict(rows) == expected_environment
                      and len(environment[1].splitlines()) == len(rows),
                      'Historical binding environment is not the exact input mapping')
