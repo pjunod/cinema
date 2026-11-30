@@ -2225,8 +2225,8 @@ assert.equal(context.ACT_TIMER, null);
 
         readme = read("README.md")
         for badge in (
-            "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-pr-ci/ci.svg",
-            "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-pr-lint/lint.svg",
+            "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-ci/ci.svg",
+            "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-lint/lint.svg",
             "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges/coverage.svg",
         ):
             self.assertIn(badge, readme)
@@ -2250,11 +2250,17 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("raw.githubusercontent.com/pjunod/plurx/badges", readme)
 
         badge = workflow_job_blocks(".github/workflows/ci.yml")["badge"]
-        self.assertIn("if: always()", badge)
+        self.assertIn(
+            "if: !cancelled() && github.ref == 'refs/heads/main'",
+            badge,
+        )
         self.assertIn("scripts/publish-badge", badge)
         self.assertIn("--branch badges-ci", badge)
+        self.assertIn("      - rust_compile\n", badge)
+        self.assertIn("RUST_COMPILE_RESULT: ${{ needs.rust_compile.result }}", badge)
         self.assertIn("--message \"$message\"", badge)
         self.assertIn("success|skipped", badge)
+        self.assertIn("message=failing; fill='#e05d44'; color=red", badge)
 
         fast_gate = workflow_job_blocks(".github/workflows/main-fast-lane.yml")[
             "promotion_gate"
@@ -2378,8 +2384,12 @@ assert.equal(context.ACT_TIMER, null);
         lint_job = workflow_job_blocks(".github/workflows/lint.yml")["lint"]
         lint_steps = workflow_step_blocks(lint_job)
         self.assertIn("continue-on-error: true", lint_steps["Run rustfmt and Clippy"])
-        self.assertIn("if: always()", lint_steps["Publish the lint result"])
+        self.assertIn(
+            "if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}",
+            lint_steps["Publish the lint result"],
+        )
         self.assertIn("--branch badges-lint", lint_steps["Publish the lint result"])
+        self.assertIn("message=failing; fill='#e05d44'; color=red", lint_steps["Publish the lint result"])
         self.assertIn(
             "if: steps.lint.outcome != 'success'",
             lint_steps["Preserve the lint verdict"],
