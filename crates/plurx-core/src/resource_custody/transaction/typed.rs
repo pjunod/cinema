@@ -98,6 +98,7 @@ pub(super) fn prepare(
                                 member,
                                 v2::MemberPlan::FixedProbeTaskV1 { .. }
                                     | v2::MemberPlan::FixedProbeDiscoverTaskV1 { .. }
+                                    | v2::MemberPlan::FixedProbeDiscoverTaskV2 { .. }
                             )
                         })
                         && (other.manifest.members.iter().any(|member| {

@@ -26,6 +26,8 @@ pub(in crate::adaptive_resources::runtime) struct PlanningTaskPlan {
     pub(in crate::adaptive_resources::runtime) source_member: Uuid,
     pub(in crate::adaptive_resources::runtime) source_spec: SourceOpenSpec,
     pub(in crate::adaptive_resources::runtime) probe_plan: v2::FixedProbeDiscoverTaskV1,
+    pub(in crate::adaptive_resources::runtime) refinement_arm:
+        Option<v2::FixedProbeRefinementArmV2>,
     pub(in crate::adaptive_resources::runtime) engine_plan: v2::FixedPlanningEngineTaskV1,
 }
 
@@ -74,6 +76,16 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
     request: FixedPlanningProbeRequest,
     deadline: Instant,
 ) -> Result<FixedPlanningProbeOwner, OperationError> {
+    let arm_hevc_configuration = request.prearm_hevc_configuration;
+    prepare_with_refinement(runtime, request, deadline, arm_hevc_configuration)
+}
+
+fn prepare_with_refinement(
+    runtime: &Arc<NodeResourceRuntime>,
+    request: FixedPlanningProbeRequest,
+    deadline: Instant,
+    arm_hevc_configuration: bool,
+) -> Result<FixedPlanningProbeOwner, OperationError> {
     if !cfg!(target_os = "linux")
         || Instant::now() >= deadline
         || !request.source.path.is_absolute()
@@ -99,7 +111,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
     // This observation was captured at NodeResourceRuntime startup. A
     // per-request /proc stat here would itself be uncharged native planning.
     let mount_namespace = runtime.mount_namespace_inode.ok_or_else(invalid)?;
-    let profile = fixed_planning_native_profile();
+    let profile = fixed_planning_native_profile(arm_hevc_configuration);
     let source_member = id()?;
     let probe_version_root = id()?;
     let probe_document_root = id()?;
@@ -109,7 +121,22 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
     let source_child_copy = id()?;
     let source_acquisition = id()?;
     let document_root_acquisition = id()?;
-    let source = FixedProbeDiscoverPlan {
+    let refinement_arm = if arm_hevc_configuration {
+        Some(v2::FixedProbeRefinementArmV2 {
+            root_member_id: id()?,
+            root_close_operation_id: id()?,
+            source_child_owner_id: id()?,
+            source_child_close_operation_id: id()?,
+            stdout_owner_id: id()?,
+            stdout_close_operation_id: id()?,
+            diagnostic_owner_id: id()?,
+            diagnostic_close_operation_id: id()?,
+        })
+    } else {
+        None
+    };
+    let mut source = FixedProbeDiscoverPlan {
+        hevc_configuration: arm_hevc_configuration,
         holder_id: id()?,
         media_file_id: request.source.media_file_id.clone(),
         recipe_source_binding: request.recipe_source_binding.clone(),
@@ -142,6 +169,16 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             },
         ],
     };
+    if let Some(refinement) = &refinement_arm {
+        source.copies.push(SourceCopyPlan {
+            copy_id: id()?,
+            owner: SourceCopyOwner::LocalRoot {
+                root_member_id: refinement.root_member_id,
+            },
+            acquisition_operation_id: id()?,
+            parent_copy_id: Some(source_parent_copy),
+        });
+    }
     let source_spec = SourceOpenSpec {
         path: request.source.path.clone(),
         scanner_size: request.source.scanner_size,
@@ -155,7 +192,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
     let version_stdout_owner = id()?;
     let document_stdout_owner = id()?;
     let document_stderr_owner = id()?;
-    let probe_plan = v2::FixedProbeDiscoverTaskV1 {
+    let mut probe_plan = v2::FixedProbeDiscoverTaskV1 {
         version: 1,
         member_id: probe_task_member,
         source_member_id: source_member,
@@ -192,6 +229,16 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             ],
         },
     };
+    if let Some(refinement) = &refinement_arm {
+        probe_plan
+            .inventory
+            .pending_io
+            .push(allocation(refinement.source_child_owner_id, 0, 1));
+        probe_plan.inventory.readers.extend([
+            allocation(refinement.stdout_owner_id, 0, 1),
+            allocation(refinement.diagnostic_owner_id, 0, 1),
+        ]);
+    }
     let engine_task_member = id()?;
     let engine_version_stdout = id()?;
     let engine_version_stderr = id()?;
@@ -282,6 +329,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
         profile.max_probe_version_stdout_bytes,
         profile.max_probe_document_stdout_bytes,
         profile.max_probe_document_stderr_bytes,
+        profile.max_probe_refinement_output_bytes,
         multiply(profile.max_engine_command_output_bytes, 4)?,
         profile.engine_hash_buffer_bytes,
         profile.retained_custody_bytes,
@@ -345,7 +393,29 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             protected_paths: vec![],
         })
     };
-    let plans = vec![
+    let probe_slot = slot(
+        probe_task_member,
+        Some(
+            refinement_arm
+                .as_ref()
+                .map_or(probe_document_root, |arm| arm.root_member_id),
+        ),
+        vec![source_member, probe_version_root, probe_document_root],
+    );
+    let typed_probe_task = match &refinement_arm {
+        Some(arm) => TypedMemberPlan::FixedProbeDiscoverTaskV2 {
+            slot: probe_slot,
+            task: v2::FixedProbeDiscoverTaskV2 {
+                original: probe_plan.clone(),
+                hevc_configuration: arm.clone(),
+            },
+        },
+        None => TypedMemberPlan::FixedProbeDiscoverTask {
+            slot: probe_slot,
+            task: probe_plan.clone(),
+        },
+    };
+    let mut plans = vec![
         TypedGraphPlan {
             attempt_id: None,
             members: vec![
@@ -362,14 +432,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
                     },
                     source,
                 },
-                TypedMemberPlan::FixedProbeDiscoverTask {
-                    slot: slot(
-                        probe_task_member,
-                        Some(probe_document_root),
-                        vec![source_member, probe_version_root, probe_document_root],
-                    ),
-                    task: probe_plan.clone(),
-                },
+                typed_probe_task,
                 TypedMemberPlan::FixedPlanningEngineTask {
                     slot: slot(
                         engine_task_member,
@@ -388,6 +451,11 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             }],
         },
     ];
+    if let Some(arm) = &refinement_arm {
+        plans[0]
+            .members
+            .push(root(arm.root_member_id, &request.probe_program_locator));
+    }
     // Build the ORIGINAL registration exactly once, before reservation. It
     // owns the existing request/catalog/spec, plans and observation IDs; no
     // native task, source/program lookup or replacement ID is created here.
@@ -397,6 +465,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             source_member: source_member.uuid(),
             source_spec,
             probe_plan,
+            refinement_arm,
             engine_plan,
         },
         request,

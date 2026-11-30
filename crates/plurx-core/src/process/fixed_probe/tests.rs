@@ -1264,8 +1264,15 @@ async fn admitted_hevc_configuration_joins_a_separately_prearmed_original_root()
     let (document, facts) = completion.output.expect("refined source facts");
     assert_eq!(facts.input_video_stream(), 0);
     assert_eq!(facts.scan_type(), ScanType::Progressive);
+    let document: serde_json::Value = serde_json::from_str(&document).expect("original document");
+    let streams = document["streams"].as_array().expect("original streams");
+    assert!(streams.iter().any(|stream| stream["extradata_size"]
+        .as_u64()
+        .is_some_and(|size| size > 0)));
     assert!(
-        !document.contains("extradata"),
+        streams
+            .iter()
+            .all(|stream| stream.get("extradata").is_none()),
         "the raw document remains separate"
     );
 }

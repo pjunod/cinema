@@ -226,6 +226,9 @@ pub struct FixedPlanningProbeRequest {
     pub cache: Arc<crate::process::fixed_probe::DecodeFactCache>,
     pub catalog: crate::transcode::DecodeCatalogMetadata,
     pub selected_stream: crate::process::fixed_probe::ProbeStreamSelection,
+    /// Admission hint from the same catalog row. Only the fresh document
+    /// from the retained source can authorize entry of this planned root.
+    pub prearm_hevc_configuration: bool,
     pub work: crate::process::ChildWork,
     pub ffmpeg_program: String,
     /// The original daemon planning/control frames and P-to-R handoff payload.

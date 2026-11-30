@@ -286,6 +286,14 @@ pub(crate) enum ClosedFact {
         owners: Vec<OwnerClosed>,
         hevc_configuration: FixedProbeRefinementClosedV2,
     },
+    FixedProbeDiscoverTaskNeverEnteredV2 {
+        plan_sha256: String,
+        join_operation_id: Id,
+    },
+    FixedProbeDiscoverTaskNeverAcquiredV2 {
+        plan_sha256: String,
+        operation_id: Id,
+    },
     FixedPlanningEngineTaskV1 {
         task: FixedPlanningEngineTaskV1,
         join_operation_id: Id,
@@ -628,7 +636,8 @@ where
                     };
                     for closed in copies {
                         match closed {
-                            CopyClosed::ActualOwnedClose { copy, .. } if observed.contains(copy) => {}
+                            CopyClosed::ActualOwnedClose { copy, .. }
+                                if observed.contains(copy) || Some(copy) == source.planned_copies.first() => {}
                             CopyClosed::ProvenNeverAcquired { copy, operation_id }
                                 if !observed.contains(copy) && *operation_id == value.operation_id => {}
                             _ => return Err(codec::invalid()),
@@ -768,6 +777,37 @@ where
                 ) if task == closed
                     && envelope.observed.is_none()
                     && !operation_id.uuid().is_nil() => {}
+                (
+                    MemberPlan::FixedProbeDiscoverTaskV2 { task, .. },
+                    ClosedFact::FixedProbeDiscoverTaskNeverEnteredV2 { plan_sha256, join_operation_id },
+                ) if envelope.observed.is_none()
+                    && *plan_sha256 == fixed_probe::discover_task_plan_sha256(task)? =>
+                {
+                    validate_registered_join_operation(value, *join_operation_id)?;
+                    validate_unentered_planning_roots(value, [
+                        task.original.version_root_member_id,
+                        task.original.document_root_member_id,
+                        task.hevc_configuration.root_member_id,
+                    ])?;
+                    if !value.members.iter().any(|member| matches!(member,
+                        MemberDisposition::Closed {
+                            member_id, fact: ClosedFact::FixedProbeDiscoverSourceV2 { copies, .. },
+                        } if *member_id == task.original.source_member_id
+                            && matches!(copies.as_slice(), [
+                                CopyClosed::ActualOwnedClose { .. },
+                                CopyClosed::ProvenNeverAcquired { .. },
+                                CopyClosed::ProvenNeverAcquired { .. },
+                            ])
+                    )) {
+                        return Err(codec::invalid());
+                    }
+                }
+                (
+                    MemberPlan::FixedProbeDiscoverTaskV2 { task, .. },
+                    ClosedFact::FixedProbeDiscoverTaskNeverAcquiredV2 { plan_sha256, operation_id },
+                ) if envelope.observed.is_none()
+                    && *plan_sha256 == fixed_probe::discover_task_plan_sha256(task)?
+                    && *operation_id == value.operation_id => {}
                 (
                     MemberPlan::FixedPlanningEngineTaskV1 { task, .. },
                     ClosedFact::FixedPlanningEngineTaskV1 {
@@ -1169,9 +1209,9 @@ fn validate_copy_closures(
 }
 
 // Cross-member consistency remains audit validation, never join authority.
-fn validate_unentered_planning_roots(
+fn validate_unentered_planning_roots<const N: usize>(
     settlement: &Settlement,
-    roots: [Id; 2],
+    roots: [Id; N],
 ) -> Result<(), CustodyError> {
     for root in roots {
         if !settlement.members.iter().any(|member| matches!(member,
@@ -1243,7 +1283,8 @@ fn validate_hevc_refinement_close<'a>(
                     (arm.diagnostic_owner_id, arm.diagnostic_close_operation_id),
                 ])
                 || !planning_root_joined(settlement, envelopes, arm.root_member_id)
-                || !matches!(child, CopyClosed::ActualOwnedClose { .. })
+                || !matches!(child, CopyClosed::ActualOwnedClose { operation_id, .. }
+                    if *operation_id == *root_close_operation_id)
             {
                 return Err(codec::invalid());
             }
@@ -1302,6 +1343,7 @@ fn validate_registered_join_operation(
     // task cannot stand in for both. These are audit identities, not authority.
     if join == settlement.operation_id || settlement.members.iter().filter(|member| matches!(member,
         MemberDisposition::Closed { fact: ClosedFact::FixedProbeDiscoverTaskNeverEnteredV1 { join_operation_id, .. }
+            | ClosedFact::FixedProbeDiscoverTaskNeverEnteredV2 { join_operation_id, .. }
             | ClosedFact::FixedPlanningEngineTaskNeverEnteredV1 { join_operation_id, .. }, .. }
                 if *join_operation_id == join)).count() != 1 { return Err(codec::invalid()); }
     Ok(())

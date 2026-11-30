@@ -88,6 +88,7 @@ pub(crate) struct FixedProbeNativeProfile {
     pub max_version_stdout_bytes: u64,
     pub max_document_stdout_bytes: u64,
     pub max_document_stderr_bytes: u64,
+    pub max_refinement_output_bytes: u64,
     /// Bounded Rust custody allocation apart from the image and output buffers.
     pub retained_custody_bytes: u64,
 }
@@ -98,10 +99,10 @@ pub(crate) struct FixedProbeNativeProfile {
         reason = "The original admitted planning collector is selected only on Linux; retain this shared native-owner contract without pretending other platforms have close authority."
     )
 )]
-pub(crate) fn fixed_probe_native_profile() -> FixedProbeNativeProfile {
-    // The admitted collector pre-registers exactly two original command
-    // slots. Count each Arc allocation's two counters and aligned payload;
-    // the image bytes and command output buffers have separate limits above.
+pub(crate) fn fixed_probe_native_profile(arm_hevc_configuration: bool) -> FixedProbeNativeProfile {
+    // Count each command slot's Arc counters and aligned payload. The sealed
+    // image and output buffers have their own bounds.
+    let refinement_slots = u64::from(arm_hevc_configuration);
     #[cfg(target_os = "linux")]
     let custody = {
         use std::mem::{align_of, size_of};
@@ -110,7 +111,7 @@ pub(crate) fn fixed_probe_native_profile() -> FixedProbeNativeProfile {
             (size_of::<T>() + 2 * size_of::<AtomicUsize>() + 2 * align_of::<T>()) as u64
         }
         arc_bytes::<std::sync::Mutex<ProbeAdmittedCustody>>()
-            + 2 * arc_bytes::<std::sync::Mutex<ProbeOriginalOwners>>()
+            + (2 + refinement_slots) * arc_bytes::<std::sync::Mutex<ProbeOriginalOwners>>()
             + arc_bytes::<std::fs::File>()
             + arc_bytes::<ExecutableSnapshot>()
             + size_of::<AdmittedProbeNativeFailure>() as u64
@@ -120,15 +121,17 @@ pub(crate) fn fixed_probe_native_profile() -> FixedProbeNativeProfile {
     #[cfg(not(target_os = "linux"))]
     let custody = 0;
     FixedProbeNativeProfile {
-        original_roots: 2,
+        original_roots: 2 + refinement_slots,
         retained_parent_files: 1,
         sealed_image_files: 2,
-        inherited_child_files: 1,
-        pipe_readers: 3,
+        inherited_child_files: 1 + refinement_slots,
+        pipe_readers: 3 + 2 * refinement_slots,
         max_image_bytes: MAX_PROBE_EXECUTABLE_BYTES,
         max_version_stdout_bytes: MAX_VERSION_BYTES as u64,
         max_document_stdout_bytes: MAX_SOURCE_DOCUMENT_BYTES as u64,
         max_document_stderr_bytes: MAX_PROBE_STDERR_BYTES as u64,
+        max_refinement_output_bytes: refinement_slots
+            * (MAX_PROBE_STDOUT_BYTES as u64 + MAX_PROBE_STDERR_BYTES as u64),
         retained_custody_bytes: custody,
     }
 }

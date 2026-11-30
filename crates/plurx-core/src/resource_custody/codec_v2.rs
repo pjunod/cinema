@@ -10,16 +10,19 @@ pub(in crate::resource_custody) mod tests;
 use super::{codec, CustodyError, Role};
 use codec::{BootIdentity, MemberEnvelope, MemberKind, PlannedMember};
 pub(crate) use cost::{retained_minimum_resources, validate_retained_resources};
+#[cfg(target_os = "linux")]
+pub(crate) use fixed_probe::{
+    discover_task_plan_sha256, FixedPlanningEngineFileSlotV1, FixedProbeRefinementArmV2,
+    FIXED_PLANNING_ENGINE_MAX_OBJECTS,
+};
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use fixed_probe::{engine_task_plan_sha256, validate_planning_settlement_size};
-#[cfg(target_os = "linux")]
-pub(crate) use fixed_probe::{FixedPlanningEngineFileSlotV1, FIXED_PLANNING_ENGINE_MAX_OBJECTS};
 pub(crate) use fixed_probe::{
     FixedPlanningEngineTaskObservedV1, FixedPlanningEngineTaskObservedV2,
     FixedPlanningEngineTaskV1, FixedProbeDiscoverSourceV1, FixedProbeDiscoverTaskObservedV1,
-    FixedProbeDiscoverTaskV1, FixedProbeMetadataV1, FixedProbeTaskV1,
+    FixedProbeDiscoverTaskObservedV2, FixedProbeDiscoverTaskV1, FixedProbeDiscoverTaskV2,
+    FixedProbeMetadataV1, FixedProbeTaskV1,
 };
-use fixed_probe::{FixedProbeDiscoverTaskObservedV2, FixedProbeDiscoverTaskV2};
 pub(crate) use retained_v2::*;
 use serde::{Deserialize, Serialize};
 pub(crate) use settlement::*;

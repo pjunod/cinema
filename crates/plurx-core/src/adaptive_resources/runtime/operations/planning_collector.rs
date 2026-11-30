@@ -35,6 +35,7 @@ pub(in crate::adaptive_resources::runtime) struct FixedPlanningNativeProfile {
     pub max_probe_version_stdout_bytes: u64,
     pub max_probe_document_stdout_bytes: u64,
     pub max_probe_document_stderr_bytes: u64,
+    pub max_probe_refinement_output_bytes: u64,
     pub engine_hash_buffer_bytes: u64,
     pub max_engine_command_output_bytes: u64,
     pub retained_custody_bytes: u64,
@@ -42,8 +43,9 @@ pub(in crate::adaptive_resources::runtime) struct FixedPlanningNativeProfile {
 
 #[cfg(target_os = "linux")]
 pub(in crate::adaptive_resources::runtime) fn fixed_planning_native_profile(
+    arm_hevc_configuration: bool,
 ) -> FixedPlanningNativeProfile {
-    let probe = crate::process::fixed_probe::fixed_probe_native_profile();
+    let probe = crate::process::fixed_probe::fixed_probe_native_profile(arm_hevc_configuration);
     let engine = crate::process::fixed_planning_engine::fixed_engine_native_profile();
     FixedPlanningNativeProfile {
         original_root_slots: probe.original_roots + engine.original_roots,
@@ -57,6 +59,7 @@ pub(in crate::adaptive_resources::runtime) fn fixed_planning_native_profile(
         max_probe_version_stdout_bytes: probe.max_version_stdout_bytes,
         max_probe_document_stdout_bytes: probe.max_document_stdout_bytes,
         max_probe_document_stderr_bytes: probe.max_document_stderr_bytes,
+        max_probe_refinement_output_bytes: probe.max_refinement_output_bytes,
         engine_hash_buffer_bytes: engine.hash_buffer_bytes,
         max_engine_command_output_bytes: engine.max_command_output_bytes,
         retained_custody_bytes: probe.retained_custody_bytes + engine.retained_custody_bytes,
@@ -75,6 +78,7 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_probe(
     deadline: Instant,
     version_close_operation_id: Uuid,
     document_close_operation_id: Uuid,
+    refinement_close_operation_id: Option<Uuid>,
     continuous: Option<crate::cluster::clock::ContinuousDeadline>,
 ) -> Result<AdmittedProbeCompletion, crate::process::fixed_probe::AdmittedProbeNativeFailure> {
     if !cfg!(target_os = "linux")
@@ -95,7 +99,7 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_probe(
     let image = DecodeProbeIdentity::discover_admitted(
         &configured_probe_locator,
         version_close_operation_id,
-        None,
+        refinement_close_operation_id,
         continuous,
     )
     .await?;

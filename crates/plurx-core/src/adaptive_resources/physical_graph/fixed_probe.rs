@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::process::fixed_probe::{
-    AdmittedProbeCompletion, DecodeFactError, FixedProbeImageClosed, FixedProbeRootClosed,
+    AdmittedProbeCompletion, DecodeFactError, FixedProbeImageClosed, FixedProbeRefinementClosed,
+    FixedProbeRootClosed,
 };
 use crate::process::observation::ProcessIdentity;
 use crate::resource_custody::codec_v2 as v2;
@@ -26,6 +27,7 @@ pub(in crate::adaptive_resources) struct FixedProbeKnownClosed {
     build_digest: String,
     version_root: FixedProbeRootClosed,
     document_root: FixedProbeRootClosed,
+    refinement: Option<(Uuid, FixedProbeRefinementClosed)>,
     image_closed: FixedProbeImageClosed,
 }
 
@@ -38,6 +40,7 @@ pub(in crate::adaptive_resources) struct FixedProbeNativeClosure {
     source_member: Uuid,
     version_root: FixedProbeRootClosed,
     document_root: FixedProbeRootClosed,
+    refinement: Option<(Uuid, FixedProbeRefinementClosed)>,
     image_closed: FixedProbeImageClosed,
 }
 
@@ -72,6 +75,53 @@ impl FixedProbeNativeClosure {
         self.document_root.close_operation_id()
     }
 
+    pub(in crate::adaptive_resources) fn refinement_identity(
+        &self,
+    ) -> Option<(Uuid, ProcessIdentity)> {
+        self.refinement.as_ref().and_then(|(member, receipt)| {
+            receipt.joined_root().map(|root| (*member, root.identity()))
+        })
+    }
+
+    pub(in crate::adaptive_resources) fn closed_refinement_source_copy(
+        &self,
+        copy: &v2::SourceCopy,
+        settlement_operation_id: v2::Id,
+    ) -> io::Result<v2::CopyClosed> {
+        let (member, receipt) = self.refinement.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing original refinement disposition",
+            )
+        })?;
+        if !matches!(copy.owner, v2::CopyOwner::OwnedRoot { root_member_id, .. }
+                if root_member_id.uuid() == *member)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refinement source copy differs from the original root",
+            ));
+        }
+        match receipt.joined_root() {
+            Some(root) if root.original_native_close_verified() && root.inherited_source() => {
+                let operation_id =
+                    v2::Id::new(root.close_operation_id()).map_err(io::Error::other)?;
+                Ok(v2::CopyClosed::ActualOwnedClose {
+                    copy: copy.clone(),
+                    operation_id,
+                })
+            }
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refinement source close is unproved",
+            )),
+            None => Ok(v2::CopyClosed::ProvenNeverAcquired {
+                copy: copy.clone(),
+                operation_id: settlement_operation_id,
+            }),
+        }
+    }
+
     /// P's probe-task closed fact. Only the joined original closure can call
     /// this: both roots passed their original native close (exit, session,
     /// bounded drains, stdout/stderr/pidfd bound to the same root close), the
@@ -82,6 +132,25 @@ impl FixedProbeNativeClosure {
         plan: &v2::FixedProbeDiscoverTaskV1,
         join_operation_id: v2::Id,
     ) -> io::Result<v2::ClosedFact> {
+        if self.refinement.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refinement requires its own settlement",
+            ));
+        }
+        Ok(v2::ClosedFact::FixedProbeDiscoverTaskV1 {
+            task: plan.clone(),
+            join_operation_id,
+            version_close_operation_id: plan.version_close_operation_id,
+            document_close_operation_id: plan.document_close_operation_id,
+            owners: self.closed_original_owners(plan)?,
+        })
+    }
+
+    fn closed_original_owners(
+        &self,
+        plan: &v2::FixedProbeDiscoverTaskV1,
+    ) -> io::Result<Vec<v2::OwnerClosed>> {
         if plan.version != 1
             || plan.version_root_member_id.uuid() != self.version_root_member
             || plan.document_root_member_id.uuid() != self.document_root_member
@@ -93,14 +162,13 @@ impl FixedProbeNativeClosure {
             || self.version_root.inherited_source()
             || !self.document_root.inherited_source()
             || self.image_closed.original_object_version().is_empty()
-            || join_operation_id.uuid().is_nil()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "probe closure does not match the original P task plan",
             ));
         }
-        let owners = [
+        Ok([
             (plan.image_owner_id, plan.image_close_operation_id),
             (plan.snapshot_owner_id, plan.snapshot_close_operation_id),
             (
@@ -119,13 +187,64 @@ impl FixedProbeNativeClosure {
             owner_id,
             operation_id,
         })
-        .collect();
-        Ok(v2::ClosedFact::FixedProbeDiscoverTaskV1 {
-            task: plan.clone(),
+        .collect())
+    }
+
+    pub(in crate::adaptive_resources) fn closed_fact_v2(
+        &self,
+        plan: &v2::FixedProbeDiscoverTaskV2,
+        join_operation_id: v2::Id,
+        settlement_operation_id: v2::Id,
+    ) -> io::Result<v2::ClosedFact> {
+        let arm = &plan.hevc_configuration;
+        let (_member, receipt) = self
+            .refinement
+            .as_ref()
+            .filter(|(member, receipt)| {
+                *member == arm.root_member_id.uuid()
+                    && receipt.close_operation_id() == arm.root_close_operation_id.uuid()
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "refinement disposition differs from its prearmed root",
+                )
+            })?;
+        let hevc_configuration = match receipt.joined_root() {
+            Some(root) if root.original_native_close_verified() && root.inherited_source() => {
+                v2::FixedProbeRefinementClosedV2::OriginalJoined {
+                    root_close_operation_id: arm.root_close_operation_id,
+                    owners: [
+                        (
+                            arm.source_child_owner_id,
+                            arm.source_child_close_operation_id,
+                        ),
+                        (arm.stdout_owner_id, arm.stdout_close_operation_id),
+                        (arm.diagnostic_owner_id, arm.diagnostic_close_operation_id),
+                    ]
+                    .into_iter()
+                    .map(|(owner_id, operation_id)| v2::OwnerClosed {
+                        owner_id,
+                        operation_id,
+                    })
+                    .collect(),
+                }
+            }
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "original refinement close is unproved",
+                ))
+            }
+            None => v2::FixedProbeRefinementClosedV2::NeverEntered {
+                operation_id: settlement_operation_id,
+            },
+        };
+        Ok(v2::ClosedFact::FixedProbeDiscoverTaskV2 {
+            plan_sha256: v2::discover_task_plan_sha256(plan).map_err(io::Error::other)?,
             join_operation_id,
-            version_close_operation_id: plan.version_close_operation_id,
-            document_close_operation_id: plan.document_close_operation_id,
-            owners,
+            owners: self.closed_original_owners(&plan.original)?,
+            hevc_configuration,
         })
     }
 
@@ -162,6 +281,7 @@ impl FixedProbeKnownClosed {
     pub(in crate::adaptive_resources) fn from_joined_original(
         native: AdmittedProbeCompletion,
         plan: &v2::FixedProbeDiscoverTaskV1,
+        refinement_arm: Option<&v2::FixedProbeRefinementArmV2>,
         observed_source_object_version: &str,
     ) -> io::Result<Self> {
         let version_root_member = plan.version_root_member_id.uuid();
@@ -180,7 +300,9 @@ impl FixedProbeKnownClosed {
             || version_close_operation_id == document_close_operation_id
             || native.roots().0.close_operation_id() != version_close_operation_id
             || native.roots().1.close_operation_id() != document_close_operation_id
-            || !native.matches_refinement_arm(None)
+            || !native.matches_refinement_arm(
+                refinement_arm.map(|arm| arm.root_close_operation_id.uuid()),
+            )
             || native.configured_locator() != planned_locator
             || native.source_object_version() != observed_source_object_version
             || native.executable().as_os_str().is_empty()
@@ -207,7 +329,7 @@ impl FixedProbeKnownClosed {
             build_digest,
             version_root,
             document_root,
-            _refinement,
+            refinement,
             image_closed,
         ) = native.into_parts();
         Ok(Self {
@@ -222,6 +344,9 @@ impl FixedProbeKnownClosed {
             build_digest,
             version_root,
             document_root,
+            refinement: refinement_arm
+                .map(|arm| arm.root_member_id.uuid())
+                .zip(refinement),
             image_closed,
         })
     }
@@ -243,6 +368,7 @@ impl FixedProbeKnownClosed {
             source_member: self.source_member,
             version_root: self.version_root,
             document_root: self.document_root,
+            refinement: self.refinement,
             image_closed: self.image_closed,
         };
         (report, closure)
@@ -257,9 +383,11 @@ pub(in crate::adaptive_resources) struct FixedPlanningNoTaskGraph {
     binding: crate::adaptive_resources::ReservationBinding,
     generation: Uuid,
     members: [Uuid; 6],
+    refinement_member: Option<Uuid>,
     source_member: v2::Id,
     holder_id: v2::Id,
     copies: [v2::SourceCopy; 2],
+    refinement_copy: Option<v2::SourceCopy>,
     operation_id: v2::Id,
 }
 impl FixedPlanningNoTaskGraph {
@@ -268,8 +396,12 @@ impl FixedPlanningNoTaskGraph {
         binding: crate::adaptive_resources::ReservationBinding,
         generation: Uuid,
         members: [Uuid; 6],
+        refinement_member: Option<Uuid>,
     ) -> bool {
-        self.binding == binding && self.generation == generation && self.members == members
+        self.binding == binding
+            && self.generation == generation
+            && self.members == members
+            && self.refinement_member == refinement_member
     }
     pub(in crate::adaptive_resources) fn source_member(&self) -> Uuid {
         self.source_member.uuid()
@@ -301,21 +433,36 @@ impl FixedPlanningNoTaskGraph {
             && matches!(self.copies[0].owner,
                 v2::CopyOwner::DaemonSourceCell { owner_id: held_owner, graph_id: held_graph, member_id }
                     if held_owner == *owner_id && held_graph == *graph_id && member_id == source.member_id)
-            && source.planned_copies.as_slice() == self.copies
+            && source
+                .planned_copies
+                .iter()
+                .eq(self.copies.iter().chain(self.refinement_copy.as_ref()))
     }
     pub(in crate::adaptive_resources) fn source_fact(
         &self,
         parent: v2::CopyClosed,
     ) -> v2::ClosedFact {
-        v2::ClosedFact::FixedProbeDiscoverSourceV1 {
-            holder_id: self.holder_id,
-            copies: vec![
-                parent,
-                v2::CopyClosed::ProvenNeverAcquired {
-                    copy: self.copies[1].clone(),
-                    operation_id: self.operation_id,
-                },
-            ],
+        let mut copies = vec![
+            parent,
+            v2::CopyClosed::ProvenNeverAcquired {
+                copy: self.copies[1].clone(),
+                operation_id: self.operation_id,
+            },
+        ];
+        if let Some(copy) = &self.refinement_copy {
+            copies.push(v2::CopyClosed::ProvenNeverAcquired {
+                copy: copy.clone(),
+                operation_id: self.operation_id,
+            });
+            v2::ClosedFact::FixedProbeDiscoverSourceV2 {
+                holder_id: self.holder_id,
+                copies,
+            }
+        } else {
+            v2::ClosedFact::FixedProbeDiscoverSourceV1 {
+                holder_id: self.holder_id,
+                copies,
+            }
         }
     }
     pub(in crate::adaptive_resources) fn parent_copy(&self) -> &v2::SourceCopy {
@@ -332,6 +479,7 @@ impl super::SealedPhysicalGraph {
     pub(in crate::adaptive_resources) async fn try_fixed_planning_no_task_graph(
         &self,
         members: [Uuid; 6],
+        refinement_member: Option<Uuid>,
         source: &v2::FixedProbeDiscoverSourceV1,
         operation_id: Uuid,
     ) -> io::Result<FixedPlanningNoTaskGraph> {
@@ -341,10 +489,25 @@ impl super::SealedPhysicalGraph {
             owner_id,
             filesystem_domain,
         } = &source.recovery;
-        let [parent, child] = source.planned_copies.as_slice() else {
-            return Err(io::Error::other(
-                "planning source copy inventory is incomplete",
-            ));
+        let (parent, child, refinement_copy) = match source.planned_copies.as_slice() {
+            [parent, child] if refinement_member.is_none() && source.version == 1 => {
+                (parent, child, None)
+            }
+            [parent, child, refinement]
+                if source.version == 2
+                    && matches!(refinement.owner, v2::CopyOwner::OwnedRoot { graph_id: held_graph, root_member_id }
+                    if held_graph == *graph_id && Some(root_member_id.uuid()) == refinement_member)
+                    && refinement.parent_copy_id == Some(parent.copy_id)
+                    && refinement.copy_id != parent.copy_id
+                    && refinement.copy_id != child.copy_id =>
+            {
+                (parent, child, Some(refinement.clone()))
+            }
+            _ => {
+                return Err(io::Error::other(
+                    "planning source copy inventory is incomplete",
+                ))
+            }
         };
         if !cfg!(target_os = "linux")
             || !self
@@ -368,6 +531,9 @@ impl super::SealedPhysicalGraph {
                 .enumerate()
                 .any(|(index, member)| members[..index].contains(member))
             || members.contains(&source.member_id.uuid())
+            || refinement_member.is_some_and(|member| {
+                member.is_nil() || members.contains(&member) || member == source.member_id.uuid()
+            })
             || operation_id.is_nil()
             || graph_id.uuid() != self.custody.identity.generation
             || owner_id.uuid() != self.custody.identity.process_instance
@@ -391,9 +557,11 @@ impl super::SealedPhysicalGraph {
             binding: self.custody.binding,
             generation: self.custody.identity.generation,
             members,
+            refinement_member,
             source_member: source.member_id,
             holder_id: source.holder_id,
             copies: [parent.clone(), child.clone()],
+            refinement_copy,
             operation_id,
         })
     }

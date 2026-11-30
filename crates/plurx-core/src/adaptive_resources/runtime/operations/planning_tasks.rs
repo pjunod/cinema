@@ -16,6 +16,7 @@ use crate::process::fixed_probe::{
 pub(super) struct PlanningTasks {
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     pub(super) probe_plan: v2::FixedProbeDiscoverTaskV1,
+    pub(super) refinement_arm: Option<v2::FixedProbeRefinementArmV2>,
     pub(super) engine_plan: v2::FixedPlanningEngineTaskV1,
     pub(super) source_member: Uuid,
     source_spec: Option<source_files::SourceOpenSpec>,
@@ -41,6 +42,7 @@ pub(super) struct PlanningTasks {
     /// probe document, engine version, engine dependency roots; then the
     /// probe and engine task observations.
     pub(super) root_observations: [PlanningObservation; 4],
+    pub(super) refinement_root_observation: Option<PlanningObservation>,
     pub(super) probe_task_observation: PlanningObservation,
     pub(super) engine_task_observation: PlanningObservation,
     /// One durable settlement operation ID for the whole P role.
@@ -273,6 +275,7 @@ struct ProbeTaskInput {
     request: FixedPlanningProbeRequest,
     version_close: Uuid,
     document_close: Uuid,
+    refinement_close: Option<Uuid>,
     deadline: Instant,
 }
 async fn original_probe_task(
@@ -335,6 +338,7 @@ async fn original_probe_task(
             input.deadline,
             input.version_close,
             input.document_close,
+            input.refinement_close,
             input.continuous_entry_deadline,
         )
         .await
@@ -542,15 +546,21 @@ impl PreparedPlanningTasks {
         ];
         let probe_task_observation = PlanningObservation::new(probe.member_id.uuid());
         let engine_task_observation = PlanningObservation::new(engine.member_id.uuid());
+        let refinement_root_observation = planned
+            .refinement_arm
+            .as_ref()
+            .map(|arm| PlanningObservation::new(arm.root_member_id.uuid()));
         Self(PlanningTasks {
             continuous_entry_deadline: None,
             probe_observed: None,
             engine_observed: None,
             root_observations,
+            refinement_root_observation,
             probe_task_observation,
             engine_task_observation,
             settlement_operation_id: Uuid::new_v4(),
             probe_plan: planned.probe_plan,
+            refinement_arm: planned.refinement_arm,
             engine_plan: planned.engine_plan,
             source_member: planned.source_member,
             source_spec: Some(planned.source_spec),
@@ -719,7 +729,11 @@ impl NodeResourceRuntime {
             task.engine_plan.dependency_root_member_id.uuid(),
             task.engine_plan.member_id.uuid(),
         ];
-        for member in members {
+        let refinement_member = task
+            .refinement_arm
+            .as_ref()
+            .map(|arm| arm.root_member_id.uuid());
+        for member in members.into_iter().chain(refinement_member) {
             if !role.armed.contains(&member) {
                 if role.transition.is_none() {
                     start_transition(
@@ -786,6 +800,10 @@ impl NodeResourceRuntime {
                 request,
                 version_close: task.probe_plan.version_close_operation_id.uuid(),
                 document_close: task.probe_plan.document_close_operation_id.uuid(),
+                refinement_close: task
+                    .refinement_arm
+                    .as_ref()
+                    .map(|arm| arm.root_close_operation_id.uuid()),
                 deadline,
             };
             task.probe = Some(tokio::spawn(original_probe_task(
@@ -894,6 +912,7 @@ impl NodeResourceRuntime {
                 let known = FixedProbeKnownClosed::from_joined_original(
                     native,
                     &task.probe_plan,
+                    task.refinement_arm.as_ref(),
                     task.observed_source
                         .as_deref()
                         .ok_or(OperationError::State)?,
