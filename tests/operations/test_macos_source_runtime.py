@@ -397,7 +397,7 @@ exit 113
         self.assertIn("The server is stopped.", result.stdout)
         self.assertIn("open " + str(self.root / "home/Applications/Plurx Server.app"), calls)
 
-    def test_managed_stopped_upgrade_reports_success_and_offers_start(self):
+    def test_managed_source_upgrade_requests_start_and_waits_for_readiness(self):
         record = self.root / "home/Library/Application Support/plurx/installation.json"
         record.parent.mkdir(parents=True)
         record.write_text('{"browser_origin":"http://127.0.0.1:32400"}')
@@ -405,9 +405,23 @@ exit 113
         result = self.install()
 
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(self.calls(), r"bootstrap bootstrap macos-source --package .* --start")
+        self.assertNotIn("bootstrap start", self.calls())
+        self.assertIn("waiting for http://127.0.0.1:32400/readyz", result.stdout)
+        self.assertNotIn("The server is stopped.", result.stdout)
+
+    def test_managed_stopped_upgrade_reports_success_and_offers_start(self):
+        record = self.root / "home/Library/Application Support/plurx/installation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"browser_origin":"http://127.0.0.1:32400"}')
+
+        result = self.install("--no-start")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Plurx installed successfully.", result.stdout)
         self.assertIn("The server is stopped.", result.stdout)
         self.assertIn("plurx-control start", result.stdout)
+        self.assertRegex(self.calls(), r"bootstrap bootstrap macos-source --package .* --no-start")
         self.assertNotIn("bootstrap start", self.calls())
         self.assertNotIn("waiting for http", result.stdout)
 
@@ -417,7 +431,8 @@ exit 113
         record.write_text('{"browser_origin":"http://127.0.0.1:32400"}')
         self.env["SOURCE_TEST_SERVICE_STATE"] = "running"
 
-        result = self.install()
+        self.mock_gui()
+        result = self.run_mode("binary")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Plurx installed successfully.", result.stdout)
