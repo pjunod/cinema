@@ -76,14 +76,21 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
             or sha(notices) != upstream_sources["license_notices_sha256"]):
         raise ValueError("the corresponding source and licence archive must be bound by digest")
 
-    recipe = {name: (HERE / name).read_bytes() for name in
+    recipe = {name: sha(HERE / name) for name in
               (Path(__file__).name, "jellyfin-cinema", "jellyfin-mpv", "jellyfin-tool")}
-    recipe["sealed-parser/manifest.json"] = parser_manifest.read_bytes()
+    recipe["sealed-parser/manifest.json"] = sha(parser_manifest)
+    prepared = json.loads((parser_manifest.parent / "prepared-source.json").read_bytes())
+    recipe["sealed-parser/prepare-linux-dolby-ffmpeg"] = prepared["preparer_sha256"]
+    patches = parser_manifest.parent / "source-offer"
+    for name in ("0001-require-current-dolby-state.patch", "0002-preserve-pending-truehd-mat.patch",
+                 "0003-anchor-hls-seeks-to-first-output-packet.patch"):
+        recipe[f"sealed-parser/linux-video-ffmpeg-patches/{name}"] = sha(patches / name)
     with tarfile.open(source_archive, "r|gz") as bundle:
         for member in bundle:
             if member.name in recipe:
                 expected = recipe.pop(member.name)
-                if not member.isfile() or member.size != len(expected) or bundle.extractfile(member).read() != expected:
+                if (not member.isfile()
+                        or hashlib.file_digest(bundle.extractfile(member), "sha256").hexdigest() != expected):
                     raise ValueError(f"{member.name} does not match the reviewed corresponding source")
     if recipe:
         raise ValueError("the corresponding source is missing companion packaging files")
