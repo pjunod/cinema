@@ -18,6 +18,7 @@ jobs:
     env:
       CARGO_BUILD_JOBS: "1"
       CARGO_TERM_COLOR: always
+      WEB_TRACE_ROOT: ""
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -112,6 +113,7 @@ jobs:
           major: "8"
           binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
       - name: Smoke-test a pinned debugger against its own child
+        id: debugger-preflight
         shell: bash
         run: |
           set -euo pipefail
@@ -119,6 +121,7 @@ jobs:
           mkdir -p -- "$GITHUB_WORKSPACE/target"
           mkdir -m 700 -- "$root"
           printf 'WEB_TRACE_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+          printf 'owns-scratch=true\n' >> "$GITHUB_OUTPUT"
           mkdir -m 700 -- "$root/debugger"
           fetch() {
             local path="$1" digest="$2"
@@ -246,7 +249,7 @@ jobs:
                   fixture.stop()
           PY
       - name: Preserve diagnostic identity and private fixture log
-        if: always()
+        if: always() && steps.debugger-preflight.outputs.owns-scratch == 'true'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
         with:
           name: web-recovery-linux-backtrace
