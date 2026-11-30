@@ -70,8 +70,9 @@ build() {
   local dir=$1 log=$2
   run plurx-player-deb-build -v "$dir:/out" -e JOBS="$jobs" \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-    "$image" bash /repo/clients/linux-player/packaging/build-in-container.sh > "$log" 2>&1 \
-    || { tail -40 "$log"; echo "build-deb.sh: build failed; see $log" >&2; exit 1; }
+    "$image" bash /repo/clients/linux-player/packaging/build-in-container.sh 2>&1 \
+    | tee "$log" \
+    || { echo "build-deb.sh: build failed; see $log" >&2; exit 1; }
 }
 
 start=$(date +%s)
