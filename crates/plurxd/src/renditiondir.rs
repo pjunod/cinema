@@ -130,6 +130,17 @@ impl RenditionDir {
         }
     }
 
+    pub(crate) fn is_finite(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.writes.finite.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.dir
     }

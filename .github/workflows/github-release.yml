@@ -252,11 +252,13 @@ jobs:
         env:
           RUSTUP_TRIPLE: ${{ matrix.rustup_triple }}
           RUSTUP_SHA256: ${{ matrix.rustup_sha256 }}
+          CARGO_BUILD_JOBS: "1"
         run: |
           set -euo pipefail
           docker run --rm \
             --volume "$PWD/release-source:/src" --workdir /src \
             --env PLURX_BUILD_REF --env PLURX_BUILD_SHA --env SOURCE_DATE_EPOCH \
+            --env CARGO_BUILD_JOBS \
             --env CARGO_TERM_COLOR --env RUSTUP_VERSION --env RUSTUP_TRIPLE --env RUSTUP_SHA256 \
             --env HOST_UID="$(id -u)" --env HOST_GID="$(id -g)" \
             "$BUILD_IMAGE" bash -euo pipefail -c '
@@ -769,6 +771,8 @@ jobs:
           compile-workspace: "false"
       - name: Build plurxd.exe
         working-directory: release-source
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: cargo xwin build -p plurxd --release --locked --target x86_64-pc-windows-msvc
       - name: Assemble the Windows archive
         run: |
