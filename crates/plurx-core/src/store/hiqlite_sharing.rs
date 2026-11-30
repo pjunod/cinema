@@ -97,7 +97,7 @@ impl Backend for HiqliteAuthStore {
         Ok(self
             .client()
             // advisory: a capability hint read from the local applied replica.
-            .query_map::<Payload, _>("sharing_read_local", sql, values(params))
+            .query_map::<Payload, _>("source_start_refusal_stage_capable", sql, values(params))
             .await?
             .into_iter()
             .map(|r| r.0)
