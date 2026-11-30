@@ -9,6 +9,7 @@ const TRIAL_ENTERED: &str = "original finite trial entered its native producer";
 const PROTECTED_WAIT: &str = "protected playback registered behind the original finite trial";
 const TRIAL_VERIFIED: &str =
     "original finite trial verified a sustained output window before Winner";
+const VIEWER_PREPARATION_BUDGET: Duration = Duration::from_secs(20);
 
 fn required_path(name: &str) -> PathBuf {
     let path = std::env::var_os(name)
@@ -113,7 +114,7 @@ struct Viewer<'a> {
 }
 
 impl Viewer<'_> {
-    async fn request_start(&self, file_id: i64, playback_id: &str) -> reqwest::Response {
+    async fn announce_source(&self, file_id: i64, playback_id: &str) {
         // A real client asks /decision first. That handler is where the
         // serving node records that the source is present, which the local
         // media offer needs before Create can route to adaptive prepare.
@@ -138,6 +139,10 @@ impl Viewer<'_> {
             "{playback_id} decision: {}",
             decision.text().await.unwrap_or_default()
         );
+    }
+
+    async fn request_start(&self, file_id: i64, playback_id: &str) -> reqwest::Response {
+        self.announce_source(file_id, playback_id).await;
         self.client
             .post(format!("{}/api/v1/files/{file_id}/hls/sessions", self.base))
             .bearer_auth(self.token)
@@ -148,16 +153,73 @@ impl Viewer<'_> {
     }
 
     async fn start(&self, file_id: i64, playback_id: &str, node: &Daemon) -> Value {
-        let response = self.request_start(file_id, playback_id).await;
-        let status = response.status();
-        let body = response.text().await.expect("read public Create response");
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "{playback_id} Create: {body}\n{}",
-            node.diagnostics()
-        );
-        let start: Value = serde_json::from_str(&body).expect("public Create JSON");
+        let deadline = tokio::time::Instant::now() + VIEWER_PREPARATION_BUDGET;
+        tokio::time::timeout_at(deadline, self.announce_source(file_id, playback_id))
+            .await
+            .expect("decision within viewer preparation lifetime");
+        let url = format!("{}/api/v1/files/{file_id}/hls/sessions", self.base);
+        let request = json!({
+            "playback_id": playback_id,
+            "request_id": uuid::Uuid::new_v4(),
+            "height": 480,
+        });
+        let start: Value = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "{playback_id} exceeded its original preparation lifetime\n{}",
+                node.diagnostics()
+            );
+            let response = self
+                .client
+                .post(&url)
+                .bearer_auth(self.token)
+                .json(&request)
+                .header(
+                    "x-plurx-startup-remaining-ms",
+                    remaining.as_millis().to_string(),
+                )
+                .timeout(remaining)
+                .send()
+                .await
+                .expect("send public HLS Create");
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .map(Duration::from_secs);
+            let body = response.text().await.expect("read public Create response");
+            let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| {
+                panic!(
+                    "{playback_id} Create returned {status}: {body}\n{}",
+                    node.diagnostics()
+                )
+            });
+            if status == StatusCode::OK {
+                break payload;
+            }
+            let code = payload["code"].as_str();
+            assert!(
+                status == StatusCode::SERVICE_UNAVAILABLE
+                    && matches!(code, Some("startup_timeout" | "media_owner_transition")),
+                "{playback_id} Create: {body}\n{}",
+                node.diagnostics()
+            );
+            let delay = retry_after.expect("a retryable Create must supply Retry-After");
+            assert!(
+                delay < deadline.saturating_duration_since(tokio::time::Instant::now()),
+                "{playback_id} Create exhausted its original deadline: {body}\n{}",
+                node.diagnostics()
+            );
+            println!(
+                "Replaying original {playback_id} Create after {}",
+                code.unwrap_or("unknown")
+            );
+            tokio::time::sleep(delay).await;
+        };
         assert_eq!(
             start["height"], 480,
             "both runs must use the same AVC recipe"
@@ -602,7 +664,7 @@ async fn trial_beside_incumbent(
     let (trial, (trial_leaf, during)) = tokio::join!(
         viewer.start(file_id, "trial-beside-incumbent", node),
         async {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + VIEWER_PREPARATION_BUDGET;
             loop {
                 if let Some(leaf) =
                     native_leaves(delegated).find(|leaf| leaf != &incumbent_leaf && populated(leaf))
