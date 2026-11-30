@@ -9,7 +9,9 @@ pub use library_work::ScanAdmission;
 mod subtitle_work;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,6 +60,14 @@ const FRAGMENT_INDEX_VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 static FRAGMENT_INDEX_VALIDATED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_REFUSED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_GONE: AtomicU64 = AtomicU64::new(0);
+
+// Construct each future outside its caller's poll frame. In debug builds,
+// constructing worker futures by value can use stack space even on paths
+// that return before reaching the construction.
+#[inline(never)]
+pub(crate) fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
 
 /// Playback may admit exact analysis before a media session has attached.
 /// A process-wide broadcast reaches the local queue consumer without making
@@ -7438,7 +7448,7 @@ impl JobManager {
         ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         use plurx_core::store::background_jobs::JobKind;
-        let preparation = async {
+        let preparation = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             // Draining lists queued rows, a replicated read; once a minute is
             // prompt enough for a switch an operator just turned off.
@@ -7474,8 +7484,8 @@ impl JobManager {
                 let progressed = crate::background_jobs::accepted_claims(&kinds) != before;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
-        let fragments = async {
+        });
+        let fragments = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             let mut wake = fragment_analysis_wake().subscribe();
             if let Some(ready) = ready {
@@ -7543,8 +7553,8 @@ impl JobManager {
                     () = tokio::time::sleep(pacing.delay(progressed)) => {},
                 }
             }
-        };
-        let libraries = async {
+        });
+        let libraries = box_background_work(|| async {
             loop {
                 let progressed = self.drive_library_queue(&transcode).await;
                 if progressed {
@@ -7555,14 +7565,14 @@ impl JobManager {
                     () = tokio::time::sleep(self.library_readiness.poll_interval()) => {},
                 }
             }
-        };
-        let subtitles = async {
+        });
+        let subtitles = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             loop {
                 let progressed = self.work_subtitle_queue(&transcode).await;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
+        });
         tokio::join!(preparation, fragments, libraries, subtitles);
     }
 
@@ -13710,7 +13720,18 @@ impl JobManager {
         drained
     }
 
-    async fn work_pretranscode_queue(
+    // Keep the large debug-build preparation future and its construction
+    // temporary out of the caller's poll frame, including idle startup polls.
+    #[inline(never)]
+    fn work_pretranscode_queue(
+        self: Arc<Self>,
+        transcode: Arc<TranscodeManager>,
+        lanes: crate::background_jobs::PreparationLanes,
+    ) -> Pin<Box<impl Future<Output = ()> + Send>> {
+        Box::pin(self.run_pretranscode_queue(transcode, lanes))
+    }
+
+    async fn run_pretranscode_queue(
         self: Arc<Self>,
         transcode: Arc<TranscodeManager>,
         lanes: crate::background_jobs::PreparationLanes,

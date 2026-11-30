@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -1636,6 +1638,13 @@ fn scratch_cache(state: &AppState) -> PathBuf {
         .join(hex::encode(Sha256::digest(state.node_id.as_bytes())))
 }
 
+// Build large worker futures outside run's poll frame. In debug builds their
+// construction temporaries would otherwise stay in that frame during polling.
+#[inline(never)]
+fn boxed_worker_pass<F: Future>(make_pass: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make_pass())
+}
+
 pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let root = scratch_cache(&state).join("subtitle-transcription");
     if let Ok(mut entries) = tokio::fs::read_dir(&root).await {
@@ -1653,13 +1662,16 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         if shutdown.is_cancelled() {
             return;
         }
-        let translating = match crate::subtitle_translation::worker_pass(&state, &shutdown).await {
-            Ok(active) => active,
-            Err(error) => {
-                tracing::debug!(%error,"translation worker pass stopped");
-                false
-            }
-        };
+        let translating =
+            match boxed_worker_pass(|| crate::subtitle_translation::worker_pass(&state, &shutdown))
+                .await
+            {
+                Ok(active) => active,
+                Err(error) => {
+                    tracing::debug!(%error,"translation worker pass stopped");
+                    false
+                }
+            };
         let translating_text =
             match crate::subtitle_text_translation::manager::worker_pass(&state, &shutdown).await {
                 Ok(active) => active,
@@ -1669,7 +1681,9 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 }
             };
         if tokio::time::Instant::now() >= slow_due {
-            if let Err(error) = crate::subtitle_models::worker_pass(&state, &shutdown).await {
+            if let Err(error) =
+                boxed_worker_pass(|| crate::subtitle_models::worker_pass(&state, &shutdown)).await
+            {
                 tracing::debug!(%error, "managed subtitle worker pass stopped");
             }
             if let Err(error) = state
