@@ -3244,6 +3244,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # The fixture runs the superseded direct-source reconciler.
 "crates/plurxd/src/http/shared_source_direct_tests.rs" = 5
 "crates/plurxd/src/http/shared_source_forwarding_tests.rs" = 5
+# One statfs per owner locate, off the runtime because a hung network
+# mount can block it; awaited by the connection-monitored locate future.
+"crates/plurxd/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd/src/http/shared_source_playback.rs" = 10
 # Fixture-only server for authorized finite and growing split child
 # requests.

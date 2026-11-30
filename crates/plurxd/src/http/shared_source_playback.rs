@@ -17,8 +17,9 @@ use forwarding::{AuthenticationHeaders, SourceHeaders};
 #[path = "shared_source_ingress.rs"]
 mod ingress;
 use ingress::{
-    apply_forward_custody, execute_forward_unassigned_cleanup, prepare_forward_start,
-    resolve_forward_route, source_forward_locality, validate_retained_forward,
+    apply_forward_custody, execute_forward_unassigned_cleanup, preferred_owner,
+    prepare_forward_start, resolve_forward_route, source_forward_locality,
+    validate_retained_forward, LocatedSource, OwnerCandidate, SourceFilesystem,
 };
 
 #[path = "shared_source_direct.rs"]
