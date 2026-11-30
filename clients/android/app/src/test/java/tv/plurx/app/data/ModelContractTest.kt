@@ -158,6 +158,28 @@ class ModelContractTest {
     }
 
     @Test
+    fun enhancementWorkDecodesTheViewerSafeJobRead() {
+        val work = json.decodeFromString<EnhancementWork>("""{
+          "job_id": "0b7b2c5e", "title": "Title scan", "state": "running",
+          "item": {"id": 7, "title": "The Movie"}, "file_id": 9,
+          "stages": [
+            {"id": "requested", "label": "Requested", "state": "done", "at_ms": 1000},
+            {"id": "running", "label": "Running", "state": "current", "detail": "On a node"},
+            {"id": "recorded", "label": "Recorded", "state": "todo"}],
+          "unlocks": "Full FEL", "fallback": "Plays as 8.1",
+          "admin": {"node_id": "nuc3", "last_error_code": null, "cancellable": true}
+        }""")
+        assertEquals("running", work.state)
+        assertEquals("The Movie", work.item.title)
+        assertEquals(listOf("done", "current", "todo"), work.stages.map { it.state })
+        assertEquals("On a node", work.stages[1].detail)
+        assertEquals(1000L, work.stages[0].at_ms)
+        assertTrue(work.admin!!.cancellable)
+        val viewer = json.decodeFromString<EnhancementWork>("""{"job_id":"j","admin":null}""")
+        assertNull(viewer.admin)
+    }
+
+    @Test
     fun aDecisionWithoutAPictureLeavesTheRowHidden() {
         val old = json.decodeFromString<Decision>("""{"file_id":1,"method":"direct","play_url":"/x"}""")
         assertNull(old.picture)

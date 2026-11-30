@@ -277,6 +277,12 @@ interface PlurxApi {
     @POST("files/{id}/enhancements/prepare")
     suspend fun prepareEnhancements(@Path("id") id: Long, @Body body: PrepareEnhancementsBody = PrepareEnhancementsBody()): Response<ResponseBody>
 
+    @GET("enhancement-work/{id}")
+    suspend fun enhancementWork(@Path("id") id: String): EnhancementWork
+
+    @POST("cluster/jobs/{id}/cancel")
+    suspend fun cancelClusterJob(@Path("id") id: String, @Body body: PrepareEnhancementsBody = PrepareEnhancementsBody()): Response<ResponseBody>
+
     @POST("items/{id}/scrobble")
     suspend fun markWatched(@Path("id") id: Long): MutationResult
 

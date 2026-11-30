@@ -798,6 +798,43 @@ data class PictureStage(
     val job_id: String? = null,
 )
 
+/**
+ * `GET /enhancement-work/{job_id}` (docs/API.md): the viewer-safe job view
+ * behind View job. [admin] is null for a non-admin.
+ */
+@Serializable
+data class EnhancementWork(
+    val job_id: String,
+    val title: String = "",
+    /** `queued` · `running` · `cancelling` · and the terminal states. */
+    val state: String = "",
+    val item: EnhancementWorkItem = EnhancementWorkItem(),
+    val file_id: Long? = null,
+    val stages: List<EnhancementWorkStage> = emptyList(),
+    val unlocks: String = "",
+    val fallback: String = "",
+    val admin: EnhancementWorkAdmin? = null,
+)
+
+@Serializable
+data class EnhancementWorkItem(val id: Long = 0, val title: String = "")
+
+@Serializable
+data class EnhancementWorkStage(
+    val id: String = "",
+    val label: String = "",
+    val state: String = "todo",
+    val detail: String? = null,
+    val at_ms: Long? = null,
+)
+
+@Serializable
+data class EnhancementWorkAdmin(
+    val node_id: String? = null,
+    val last_error_code: String? = null,
+    val cancellable: Boolean = false,
+)
+
 /** Body of `POST /files/{id}/enhancements/prepare`, which takes `{}`. */
 @Serializable
 class PrepareEnhancementsBody

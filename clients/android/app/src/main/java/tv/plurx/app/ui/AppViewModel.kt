@@ -956,6 +956,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     suspend fun prepareEnhancements(fileId: Long): Boolean = api().prepareEnhancements(fileId).isSuccessful
 
+    suspend fun enhancementWork(jobId: String): tv.plurx.app.data.EnhancementWork = api().enhancementWork(jobId)
+
+    suspend fun cancelEnhancementWork(jobId: String): Boolean = api().cancelClusterJob(jobId).isSuccessful
+
     suspend fun setWatched(itemId: Long, watched: Boolean): Int = if (watched) {
         api().markWatched(itemId).updated
     } else {

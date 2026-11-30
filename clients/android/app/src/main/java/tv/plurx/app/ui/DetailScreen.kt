@@ -856,6 +856,15 @@ private fun VersionCard(
             var picture by remember(file.id) { mutableStateOf<Picture?>(null) }
             var asked by remember(file.id) { mutableIntStateOf(0) }
             var preparing by remember(file.id) { mutableStateOf(false) }
+            var jobSheet by remember(file.id) { mutableStateOf<String?>(null) }
+            jobSheet?.let { id ->
+                tv.plurx.app.ui.components.EnhancementWorkSheet(
+                    jobId = id,
+                    load = vm::enhancementWork,
+                    cancel = vm::cancelEnhancementWork,
+                    onDismiss = { jobSheet = null; asked += 1 },
+                )
+            }
             LaunchedEffect(file.id, tracks, asked) {
                 picture = try {
                     vm.decision(file.id, tracks).picture
@@ -888,9 +897,7 @@ private fun VersionCard(
                             if (accepted) asked += 1
                         }
                     },
-                    // TODO: Android has no route to an enhancement job yet; the
-                    // stage's detail text names what it waits on until there is.
-                    onViewJob = null,
+                    onViewJob = { jobSheet = it },
                 )
             }
         }

@@ -297,7 +297,7 @@ internal fun EnhancementPendingChip(status: EnhancementStatus, modifier: Modifie
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                StageList(enhancementTimeline(status), onViewJob)
+                StageList(enhancementTimeline(status), onViewJob?.let { go -> { id: String -> open = false; go(id) } })
                 status.reason?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = Muted) }
             }
         }
