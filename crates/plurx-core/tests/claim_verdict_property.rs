@@ -127,7 +127,9 @@ fn listed(db: &rusqlite::Connection, job: &str, kind: &str, now: i64) -> bool {
         "limit": 128, "admissible_only": true,
     })
     .to_string();
-    let mut statement = db.prepare_cached(&candidate_listing_sql(true)).expect("listing");
+    let mut statement = db
+        .prepare_cached(&candidate_listing_sql(true))
+        .expect("listing");
     let mut rows = statement.query([body]).expect("listing query");
     while let Some(row) = rows.next().expect("listing row") {
         let value: serde_json::Value =
