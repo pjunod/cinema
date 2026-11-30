@@ -14,11 +14,13 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 NAME = "plurx-cinema-jellyfin-runtime"
-VERSION = "8.1.3-1+plurx1"
+VERSION = "8.1.3-1+plurx2"
 TESTED_MPV_VERSION = "0.42.0-0ubuntu0+rogdv5.10+apt1"
 MPV_NEXT_RELEASE = "0.42.0-0ubuntu0+rogdv5.11~"
 SOURCE_SHA256 = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140"
 MAT_SHA256 = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
+HLS_SEEK_SHA256 = "1620cd241f08212e78d819aa42ae992b72ac9668d58d5fc7c944459e15a708c4"
+TOOLS = {"ffmpeg": "ffmpeg_sha256", "ffprobe": "ffprobe_sha256"}
 MEDIA = (
     "libSvtAv1Enc.so.4", "libavcodec.so.62", "libavdevice.so.62", "libavfilter.so.11",
     "libavformat.so.62", "libavutil.so.60", "libchromaprint.so.1", "libdav1d.so.7",
@@ -57,8 +59,9 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
         raise ValueError("the Jellyfin audit differs from the reviewed package export")
     audit = json.loads(audit_path.read_text())
     source = audit["source"]
-    if source["archive_sha256"] != SOURCE_SHA256 or source["mat_eof_patch_sha256"] != MAT_SHA256:
-        raise ValueError("the package must use the pinned Jellyfin MAT source")
+    if (source["archive_sha256"] != SOURCE_SHA256 or source["mat_eof_patch_sha256"] != MAT_SHA256
+            or source["hls_seek_patch_sha256"] != HLS_SEEK_SHA256):
+        raise ValueError("the package must use the pinned Jellyfin MAT and HLS seek source")
     if set(lock["elf_sha256"]) != set(MEDIA + ABI_LEAVES):
         raise ValueError("the reviewed companion lock has the wrong library inventory")
     upstream_sources = json.loads(source_offer.read_text())
@@ -69,7 +72,8 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
             or sha(notices) != upstream_sources["license_notices_sha256"]):
         raise ValueError("the corresponding source and licence archive must be bound by digest")
 
-    recipe = {name: (HERE / name).read_bytes() for name in (Path(__file__).name, "jellyfin-cinema", "jellyfin-mpv")}
+    recipe = {name: (HERE / name).read_bytes() for name in
+              (Path(__file__).name, "jellyfin-cinema", "jellyfin-mpv", "jellyfin-tool")}
     with tarfile.open(source_archive, "r|gz") as bundle:
         for member in bundle:
             if member.name in recipe:
@@ -109,6 +113,23 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
         for script, target in (("jellyfin-cinema", launcher), ("jellyfin-mpv", runtime / "mpv")):
             shutil.copyfile(HERE / script, target)
 
+        (runtime / "bin").mkdir()
+        executables = {launcher, runtime / "mpv"}
+        tools = {}
+        for name, audit_key in TOOLS.items():
+            binary = runtime / "bin" / name
+            shutil.copyfile(package / name, binary)
+            digest = sha(binary)
+            if digest != audit["executables"][audit_key]:
+                raise ValueError(f"{name} differs from the audited Jellyfin executable")
+            wrapper = runtime / name
+            shutil.copyfile(HERE / "jellyfin-tool", wrapper)
+            executables.update((binary, wrapper))
+            tools[str(binary.relative_to(root))] = digest
+            tools[str(wrapper.relative_to(root))] = sha(wrapper)
+        if tools != lock["tools_sha256"]:
+            raise ValueError("the tools differ from the reviewed companion lock")
+
         doc = root / "usr/share/doc" / NAME
         doc.mkdir(parents=True)
         for name in ("COPYING.GPLv2", "COPYING.GPLv3", "COPYING.LGPLv2.1", "COPYING.LGPLv3", "LICENSE.md"):
@@ -121,6 +142,7 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
             "schema": 1, "package": NAME, "version": VERSION, "architecture": "amd64", "tested_mpv_version": TESTED_MPV_VERSION,
             "source": source, "source_offer": upstream_sources, "elf_sha256": files,
             "launcher_sha256": {str(target.relative_to(root)): sha(target) for target in (launcher, runtime / "mpv")},
+            "tools_sha256": tools,
         }
         (doc / "runtime-provenance.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
 
@@ -149,7 +171,6 @@ Description: Audited Jellyfin FFmpeg runtime for the Cinema Linux launcher
                     with path.open("rb") as stream:
                         digest = hashlib.file_digest(stream, lambda: hashlib.md5(usedforsecurity=False))
                     sums.write(f"{digest.hexdigest()}  {path.relative_to(root)}\n")
-        executables = {launcher, runtime / "mpv"}
         root.chmod(0o755)
         for path in root.rglob("*"):
             path.chmod(0o755 if path.is_dir() or path in executables else 0o644)
