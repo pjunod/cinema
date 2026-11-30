@@ -5,3 +5,11 @@ source = "clients/linux-player/plurx_player/mpv.py"
 source_anchor = "version = _probe_version(JELLYFIN_BINARY)"
 test = "clients/linux-player/tests/test_packaging.py"
 test_anchor = "def test_cinema_jellyfin_wrapper_wins_over_system_mpv(self):"
+
+[[fixes]]
+id = "linux-player.cinema-incompatible-wrapper-fallback"
+commits = ["c8be2dff"]
+source = "clients/linux-player/plurx_player/mpv.py"
+source_anchor = "if version is not None:"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_implicit_incompatible_companion_falls_back_but_explicit_path_stays_strict(self):"
