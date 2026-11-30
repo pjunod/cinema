@@ -543,8 +543,11 @@ jobs:
     # only runs when the diff can reach it; qualification and queue runs force
     # the complete fan-out.
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true')
-    # The 20-GiB unit container shares a capacity-one build slot on a nonvoter.
-    runs-on: [ci-nonvoter-heavy-amd64]
+    # The bounded daemon suite joins an IPv4 multicast group. Stock Docker
+    # carriers advertise both roles, while Firecracker advertises one per lease.
+    # Only official-image defines a partition. Guard that lookup before using
+    # the heavy-only route for core and Store, which skip daemon binary tests.
+    runs-on: ${{ fromJSON(needs.scope.outputs.execution_mode == 'official-image' && (matrix.partition == 'core' || matrix.partition == 'store') && '["ci-nonvoter-heavy-amd64"]' || '["ci-nonvoter-heavy-amd64","ci-nonvoter-compile-amd64"]') }}
     # Private, smoke-tested CI target; never expose the management credential.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
@@ -1512,7 +1515,21 @@ jobs:
           command -v ffmpeg
           ffmpeg -version
       - name: Run real-daemon activation and activity contracts
-        run: make cluster-daemon-check
+        run: |
+          set -euo pipefail
+          # The real custody store needs a durable filesystem. The container's
+          # /tmp may be overlay or tmpfs; use a private directory on the job volume.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d -- "$workspace/.plurx-cluster-daemon.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")
+          printf 'Daemon fixture filesystem: %s (magic %s)\n' "$filesystem" "$magic"
+          # Match the Linux allowlist in resource_custody/storage.rs.
+          case "$magic" in
+            ef53|58465342|9123683e|2fc12fc1) ;;
+            *) echo "::error::The job volume cannot hold the daemon custody fixture"; exit 1 ;;
+          esac
+          TMPDIR="$scratch" make cluster-daemon-check
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
