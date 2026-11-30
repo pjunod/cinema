@@ -588,6 +588,10 @@ fn verify_unneeded_refinement_settlement(
         unreachable!("original source close");
     };
     let mut copies = copies.clone();
+    let CopyClosed::ActualOwnedClose { operation_id, .. } = &mut copies[1] else {
+        unreachable!("closed document alias");
+    };
+    *operation_id = task.original.document_close_operation_id;
     copies.push(CopyClosed::ProvenNeverAcquired {
         copy: source.planned_copies[2].clone(),
         operation_id: settlement.operation_id,
@@ -614,7 +618,7 @@ fn verify_unneeded_refinement_settlement(
     settlement.members[5] = MemberDisposition::Closed {
         member_id: task.original.member_id,
         fact: ClosedFact::FixedProbeDiscoverTaskV2 {
-            plan_sha256: digest,
+            plan_sha256: digest.clone(),
             join_operation_id: *join_operation_id,
             owners: owners.clone(),
             hevc_configuration: FixedProbeRefinementClosedV2::NeverEntered {
@@ -634,6 +638,73 @@ fn verify_unneeded_refinement_settlement(
     }
     validate_settlement(manifest, &envelopes, &settlement).unwrap();
     validate_planning_settlement_size(&settlement).unwrap();
+
+    let mut wrong_document_close = settlement.clone();
+    let MemberDisposition::Closed {
+        fact: ClosedFact::FixedProbeDiscoverSourceV2 { copies, .. },
+        ..
+    } = &mut wrong_document_close.members[4]
+    else {
+        unreachable!("joined planning source");
+    };
+    let CopyClosed::ActualOwnedClose { operation_id, .. } = &mut copies[1] else {
+        unreachable!("document close");
+    };
+    *operation_id = id();
+    assert!(validate_settlement(manifest, &envelopes, &wrong_document_close).is_err());
+
+    let mut mixed_absence = settlement.clone();
+    mixed_absence.members[5] = MemberDisposition::Closed {
+        member_id: task.original.member_id,
+        fact: ClosedFact::FixedProbeDiscoverTaskNeverAcquiredV2 {
+            plan_sha256: digest.clone(),
+            operation_id: settlement.operation_id,
+        },
+    };
+    let mut absent_probe = envelopes.clone();
+    absent_probe[5].observed = None;
+    assert!(validate_settlement(manifest, &absent_probe, &mixed_absence).is_err());
+    for index in [0, 1] {
+        let MemberPlan::LegacyV1 { planned } = &absent_probe[index].planned else {
+            unreachable!("prearmed original root");
+        };
+        mixed_absence.members[index] = MemberDisposition::Closed {
+            member_id: Id::new(planned.member_id).unwrap(),
+            fact: ClosedFact::LegacyNeverAcquiredV1 {
+                planned: planned.clone(),
+                operation_id: settlement.operation_id,
+            },
+        };
+        absent_probe[index].observed = None;
+    }
+    let MemberDisposition::Closed {
+        fact: ClosedFact::FixedProbeDiscoverSourceV2 { copies, .. },
+        ..
+    } = &mut mixed_absence.members[4]
+    else {
+        unreachable!("absent original source copies");
+    };
+    copies[1] = CopyClosed::ProvenNeverAcquired {
+        copy: source.planned_copies[1].clone(),
+        operation_id: settlement.operation_id,
+    };
+    let Some(Observed::FixedProbeDiscoverSourceV2 {
+        source: observed_parent,
+    }) = &mut absent_probe[4].observed
+    else {
+        unreachable!("parent-only source observation");
+    };
+    observed_parent.copies.truncate(1);
+    mixed_absence.members[5] = MemberDisposition::Closed {
+        member_id: task.original.member_id,
+        fact: ClosedFact::FixedProbeDiscoverTaskNeverEnteredV2 {
+            plan_sha256: digest,
+            join_operation_id: id(),
+        },
+    };
+    validate_settlement(manifest, &absent_probe, &mixed_absence).unwrap();
+    absent_probe[4].observed = None;
+    assert!(validate_settlement(manifest, &absent_probe, &mixed_absence).is_err());
 
     let Some(Observed::FixedProbeDiscoverSourceV2 { source: observed }) =
         &mut envelopes[4].observed

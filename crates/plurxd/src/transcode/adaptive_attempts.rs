@@ -522,12 +522,7 @@ pub(super) fn fixed_planning_request(
         cache: Arc::clone(&manager.decode_facts),
         catalog,
         selected_stream: crate::decode_facts::ProbeStreamSelection::LegacyVideoOrdinal(0),
-        prearm_hevc_configuration: snapshot.file.video_codec.as_deref() == Some("hevc")
-            && snapshot
-                .file
-                .field_order
-                .as_deref()
-                .is_none_or(|order| order == "unknown"),
+        prearm_hevc_configuration: snapshot.file.video_codec.as_deref() == Some("hevc"),
         work: plurx_core::process::ChildWork::realtime("adaptive fixed planning probe"),
         ffmpeg_program: crate::ffmpeg::ffmpeg_bin(),
         application_metadata_bytes,

@@ -1226,6 +1226,34 @@ async fn admitted_hevc_configuration_joins_a_separately_prearmed_original_root()
         &source.metadata().expect("original source metadata"),
     )
     .render_s1();
+    let catalog =
+        DecodeCatalogMetadata::new(None, None, crate::domain::DolbyVisionFacts::default())
+            .expect("catalog");
+    let cache = DecodeFactCache::new();
+    let original = DecodeProbeIdentity::discover(&probe_path)
+        .await
+        .expect("packaged probe for the original document");
+    let unrefined = cache
+        .probe_source_document(
+            &original,
+            DecodeFactSource::isolated(Arc::clone(&source)),
+            Some(&catalog),
+            ProbeStreamSelection::Absolute(0),
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect("original document without the refinement");
+    let earlier_facts = unrefined.facts.expect("unrefined facts");
+    assert_eq!(earlier_facts.scan_type(), ScanType::Unknown);
+    let cache_key = unrefined.key;
+    cache
+        .entries
+        .lock()
+        .await
+        .insert(cache_key.clone(), earlier_facts);
+    cache.order.lock().await.push_back(cache_key.clone());
+    drop(original);
     (&*source)
         .seek(SeekFrom::Start(17))
         .expect("initial offset");
@@ -1238,12 +1266,9 @@ async fn admitted_hevc_configuration_joins_a_separately_prearmed_original_root()
     )
     .await
     .unwrap_or_else(|failure| panic!("discover admitted probe: {}", failure.error));
-    let catalog =
-        DecodeCatalogMetadata::new(None, None, crate::domain::DolbyVisionFacts::default())
-            .expect("catalog");
     let completion = image
         .collect_source(
-            &DecodeFactCache::new(),
+            &cache,
             DecodeFactSource::isolated(Arc::clone(&source)),
             &catalog,
             ProbeStreamSelection::Absolute(0),
@@ -1264,6 +1289,10 @@ async fn admitted_hevc_configuration_joins_a_separately_prearmed_original_root()
     let (document, facts) = completion.output.expect("refined source facts");
     assert_eq!(facts.input_video_stream(), 0);
     assert_eq!(facts.scan_type(), ScanType::Progressive);
+    assert_eq!(
+        cache.entries.lock().await[&cache_key].scan_type(),
+        ScanType::Progressive
+    );
     let document: serde_json::Value = serde_json::from_str(&document).expect("original document");
     let streams = document["streams"].as_array().expect("original streams");
     assert!(streams.iter().any(|stream| stream["extradata_size"]

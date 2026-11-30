@@ -784,30 +784,17 @@ where
                     && *plan_sha256 == fixed_probe::discover_task_plan_sha256(task)? =>
                 {
                     validate_registered_join_operation(value, *join_operation_id)?;
-                    validate_unentered_planning_roots(value, [
-                        task.original.version_root_member_id,
-                        task.original.document_root_member_id,
-                        task.hevc_configuration.root_member_id,
-                    ])?;
-                    if !value.members.iter().any(|member| matches!(member,
-                        MemberDisposition::Closed {
-                            member_id, fact: ClosedFact::FixedProbeDiscoverSourceV2 { copies, .. },
-                        } if *member_id == task.original.source_member_id
-                            && matches!(copies.as_slice(), [
-                                CopyClosed::ActualOwnedClose { .. },
-                                CopyClosed::ProvenNeverAcquired { .. },
-                                CopyClosed::ProvenNeverAcquired { .. },
-                            ])
-                    )) {
-                        return Err(codec::invalid());
-                    }
+                    validate_unentered_probe_v2(value, envelopes.clone(), task, true)?;
                 }
                 (
                     MemberPlan::FixedProbeDiscoverTaskV2 { task, .. },
                     ClosedFact::FixedProbeDiscoverTaskNeverAcquiredV2 { plan_sha256, operation_id },
                 ) if envelope.observed.is_none()
                     && *plan_sha256 == fixed_probe::discover_task_plan_sha256(task)?
-                    && *operation_id == value.operation_id => {}
+                    && *operation_id == value.operation_id =>
+                {
+                    validate_unentered_probe_v2(value, envelopes.clone(), task, false)?;
+                }
                 (
                     MemberPlan::FixedPlanningEngineTaskV1 { task, .. },
                     ClosedFact::FixedPlanningEngineTaskV1 {
@@ -1257,19 +1244,17 @@ fn validate_hevc_refinement_close<'a>(
     refinement: &FixedProbeRefinementClosedV2,
 ) -> Result<(), CustodyError> {
     let arm = &task.hevc_configuration;
-    let copies = settlement.members.iter().find_map(|member| match member {
-        MemberDisposition::Closed {
-            member_id,
-            fact: ClosedFact::FixedProbeDiscoverSourceV2 { copies, .. },
-        } if *member_id == task.original.source_member_id => Some(copies.as_slice()),
-        _ => None,
-    });
-    let Some([CopyClosed::ActualOwnedClose { .. }, CopyClosed::ActualOwnedClose { .. }, child]) =
-        copies
+    let Some(
+        [CopyClosed::ActualOwnedClose { .. }, CopyClosed::ActualOwnedClose {
+            operation_id: document_close,
+            ..
+        }, child],
+    ) = probe_v2_source_copies(settlement, task.original.source_member_id)
     else {
         return Err(codec::invalid());
     };
-    if !matches!(child.copy().owner, CopyOwner::OwnedRoot { root_member_id, .. }
+    if *document_close != task.original.document_close_operation_id
+        || !matches!(child.copy().owner, CopyOwner::OwnedRoot { root_member_id, .. }
         if root_member_id == arm.root_member_id)
     {
         return Err(codec::invalid());
@@ -1300,6 +1285,60 @@ fn validate_hevc_refinement_close<'a>(
             {
                 return Err(codec::invalid());
             }
+        }
+    }
+    Ok(())
+}
+
+fn probe_v2_source_copies(settlement: &Settlement, source_member: Id) -> Option<&[CopyClosed]> {
+    settlement.members.iter().find_map(|member| match member {
+        MemberDisposition::Closed {
+            member_id,
+            fact: ClosedFact::FixedProbeDiscoverSourceV2 { copies, .. },
+        } if *member_id == source_member => Some(copies.as_slice()),
+        _ => None,
+    })
+}
+
+fn validate_unentered_probe_v2<'a>(
+    settlement: &Settlement,
+    mut envelopes: impl Iterator<Item = EnvelopeRef<'a>>,
+    task: &FixedProbeDiscoverTaskV2,
+    registered: bool,
+) -> Result<(), CustodyError> {
+    let original = &task.original;
+    validate_unentered_planning_roots(
+        settlement,
+        [
+            original.version_root_member_id,
+            original.document_root_member_id,
+            task.hevc_configuration.root_member_id,
+        ],
+    )?;
+    let Some(
+        [parent, CopyClosed::ProvenNeverAcquired {
+            operation_id: document_op,
+            ..
+        }, CopyClosed::ProvenNeverAcquired {
+            operation_id: refinement_op,
+            ..
+        }],
+    ) = probe_v2_source_copies(settlement, original.source_member_id)
+    else {
+        return Err(codec::invalid());
+    };
+    if *document_op != settlement.operation_id || *refinement_op != settlement.operation_id {
+        return Err(codec::invalid());
+    }
+    if registered {
+        let source = envelopes
+            .find(|envelope| envelope.planned.member_id() == original.source_member_id.uuid());
+        if !matches!(parent, CopyClosed::ActualOwnedClose { .. })
+            || !matches!(source.and_then(|envelope| envelope.observed.as_ref()),
+                Some(Observed::FixedProbeDiscoverSourceV2 { source })
+                    if source.copies.as_slice() == std::slice::from_ref(parent.copy()))
+        {
+            return Err(codec::invalid());
         }
     }
     Ok(())

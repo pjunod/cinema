@@ -191,13 +191,11 @@ async fn expired_continuous_planning_closes_without_entry(arm_hevc_configuration
     let root = tempfile::tempdir().expect("original durable runtime");
     let runtime = fixture_runtime(root.path());
     let deadline = Instant::now() + Duration::from_secs(30);
-    let request = request(root.path());
-    let mut owner = if arm_hevc_configuration {
-        prepare_with_refinement(&runtime, request, deadline, true)
-    } else {
-        runtime.prepare_fixed_planning_probe(request, deadline)
-    }
-    .expect("same actual P/M owner");
+    let mut request = request(root.path());
+    request.prearm_hevc_configuration = arm_hevc_configuration;
+    let mut owner = runtime
+        .prepare_fixed_planning_probe(request, deadline)
+        .expect("same actual P/M owner");
     let application = owner
         .take_application_lease(64)
         .expect("actual original application alias");

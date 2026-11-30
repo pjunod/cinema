@@ -6119,6 +6119,7 @@ impl FreshSourceProbe {
 struct FreshFactSeed {
     facts: Result<DecodeFacts, DecodeFactError>,
     key: CacheKey,
+    replace_cached: bool,
 }
 
 struct CollectedProbe {
@@ -6472,6 +6473,7 @@ impl DecodeFactCache {
         source.seed = Some(FreshFactSeed {
             facts: prepared.facts,
             key: prepared.key,
+            replace_cached: false,
         });
         self.get_or_probe(probe, source, catalog, selected_stream, budget, cancelled)
             .await
@@ -6616,9 +6618,17 @@ impl DecodeFactCache {
                 ));
             }
             let mut decoder_source = source;
+            #[cfg(target_os = "linux")]
+            let replace_cached = refinement
+                .as_ref()
+                .and_then(FixedProbeRefinementClosed::joined_root)
+                .is_some();
+            #[cfg(not(target_os = "linux"))]
+            let replace_cached = false;
             decoder_source.seed = Some(FreshFactSeed {
                 facts: Ok(facts),
                 key,
+                replace_cached,
             });
             let refined = self
                 .get_or_probe_inner(
@@ -6795,7 +6805,11 @@ impl DecodeFactCache {
                 return Err(error.clone());
             }
         }
-        let cached = if source.projection == ProbeProjection::Decoder {
+        // A positive original refinement supersedes a cached Unknown for
+        // this same key. The seed has already passed full identity checks.
+        let cached = if source.projection == ProbeProjection::Decoder
+            && !source.seed.as_ref().is_some_and(|seed| seed.replace_cached)
+        {
             self.entries.lock().await.get(&key).cloned()
         } else {
             None
