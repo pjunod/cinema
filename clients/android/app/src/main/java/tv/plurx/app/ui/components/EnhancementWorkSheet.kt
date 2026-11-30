@@ -121,3 +121,7 @@ internal fun prepareRefusalMessage(body: String?): String? {
         (o?.get("message") as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
     return message(root) ?: message(root["error"] as? kotlinx.serialization.json.JsonObject)
 }
+
+/** Which enhancement job a player or item sheet shows: an id, never message text. */
+@JvmInline
+value class EnhancementJobRef(val id: String)

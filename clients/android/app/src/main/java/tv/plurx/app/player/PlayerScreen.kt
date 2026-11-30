@@ -158,6 +158,7 @@ import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.PlaybackTarget
 import tv.plurx.app.ui.catchingUnlessCancelled
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.ui.components.EnhancementJobRef
 import tv.plurx.app.ui.components.LoadingBox
 import tv.plurx.app.ui.components.MediaFact
 import tv.plurx.app.ui.components.MediaFactChip
@@ -1739,10 +1740,11 @@ private fun PlayerContent(
             ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
         }
 
-        var enhancementJob by remember { mutableStateOf<String?>(null) }
-        enhancementJob?.let { id ->
+        // A job reference, never message text: the sheet reads the job itself.
+        var enhancementJob by remember { mutableStateOf<EnhancementJobRef?>(null) }
+        enhancementJob?.let { job ->
             tv.plurx.app.ui.components.EnhancementWorkSheet(
-                jobId = id,
+                jobId = job.id,
                 load = vm::enhancementWork,
                 cancel = vm::cancelEnhancementWork,
                 onDismiss = { enhancementJob = null },
@@ -1791,7 +1793,7 @@ private fun PlayerContent(
                     toneMapPeakSource = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_source,
                 ),
                 enhancementStatus = controller.enhancementStatus,
-                onViewJob = { enhancementJob = it },
+                onViewJob = { enhancementJob = EnhancementJobRef(it) },
                 onTransportHeight = { transportHeightPx = it },
                 // The arrow is the `close` control, not the BACK key: `Back`
                 // in `Transport` is `Hide`, so the arrow hid the chrome it was
