@@ -16,7 +16,9 @@ use plurx_core::playback::picture::{
     picture_outlook, DeliveredPicture, PictureFacts, PictureOutlook, SourcePicture, TitleScan,
     UpgradeOutlook,
 };
-use plurx_core::playback::{Decision, DeviceCaps, PlaybackMethod};
+#[cfg(target_os = "linux")]
+use plurx_core::playback::PlaybackMethod;
+use plurx_core::playback::{Decision, DeviceCaps};
 use plurx_core::store::background_jobs::{JobKind, JobState};
 
 use crate::state::AppState;

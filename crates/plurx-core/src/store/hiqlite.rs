@@ -12,9 +12,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::path::Path;
-#[cfg(feature = "cluster-read-cost-validation")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -497,6 +495,7 @@ pub struct HiqliteAuthStore {
     cache_touches: Arc<ReplaceableWriteGate<CacheTouchKey>>,
     watch_fences: Arc<super::watch_fence::WatchWriteFences>,
     pub(super) media_session_projection: Arc<std::sync::atomic::AtomicU8>,
+    enhancement_admin_priority_schema: Arc<AtomicBool>,
     /// Conformance observation slot for the chosen fenced insertion; shared
     /// by clones of this handle, private to it. Contract-test builds only.
     #[cfg(feature = "hiqlite-contract-tests")]
@@ -2523,6 +2522,9 @@ impl HiqliteAuthStore {
         store.install_adaptive_attempt_schema(None).await?;
         store.install_library_curation_schema(None).await?;
         store.install_dv_title_jobs_schema(None).await?;
+        store
+            .install_enhancement_admin_priority_schema(None)
+            .await?;
         store.install_playback_handoffs_schema(None).await?;
         store.install_delegation_schema(None).await?;
         store.install_dispatch_turns(None).await?;
@@ -2753,6 +2755,8 @@ impl HiqliteAuthStore {
                     self.install_adaptive_attempt_schema(admission).await?;
                     self.install_library_curation_schema(admission).await?;
                     self.install_dv_title_jobs_schema(admission).await?;
+                    self.install_enhancement_admin_priority_schema(admission)
+                        .await?;
                     self.install_playback_handoffs_schema(admission).await?;
                     self.install_delegation_schema(admission).await?;
                     self.install_dispatch_turns(admission).await?;
@@ -6255,6 +6259,81 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn read_enhancement_admin_priority_schema(
+        &self,
+        consistent: bool,
+    ) -> Result<bool, StoreError> {
+        use super::background_jobs::ENHANCEMENT_ADMIN_PRIORITY_CATALOG;
+        let rows = if consistent {
+            self.client()
+                // authority: the committed catalogue fences the additive migration.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "enhancement_admin_priority_schema",
+                    ENHANCEMENT_ADMIN_PRIORITY_CATALOG,
+                    params!(),
+                )
+                .await?
+        } else {
+            self.client()
+                .query_map::<RemoteShapeRow, _>(
+                    "enhancement_admin_priority_schema",
+                    ENHANCEMENT_ADMIN_PRIORITY_CATALOG,
+                    params!(),
+                )
+                .await?
+        };
+        match rows.as_slice() {
+            [] => Ok(false),
+            [row] if row.sql == super::background_jobs::ENHANCEMENT_ADMIN_PRIORITY_SCHEMA => {
+                // Cache the shape when the same read path used by the poll sees it.
+                if !consistent {
+                    self.enhancement_admin_priority_schema
+                        .store(true, Ordering::Release);
+                }
+                Ok(true)
+            }
+            _ => Err(StoreError::Migration(
+                "enhancement admin priority table is incompatible".into(),
+            )),
+        }
+    }
+
+    pub(super) async fn enhancement_admin_priority_available(&self) -> Result<bool, StoreError> {
+        if self
+            .enhancement_admin_priority_schema
+            .load(Ordering::Acquire)
+        {
+            return Ok(true);
+        }
+        // Learners do not run DDL. Keep the existing job view and dispatcher
+        // usable until a voter installs the table and the learner sees it.
+        self.read_enhancement_admin_priority_schema(false).await
+    }
+
+    async fn install_enhancement_admin_priority_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.read_enhancement_admin_priority_schema(true).await? {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let result = self
+            .schema_migration_transaction(vec![(
+                super::background_jobs::ENHANCEMENT_ADMIN_PRIORITY_SCHEMA,
+                params!(),
+            )])
+            .await;
+        if self.read_enhancement_admin_priority_schema(true).await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "enhancement admin priority installation did not settle".into(),
+        ))
+    }
+
     async fn install_encoded_output_publications(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -7550,6 +7629,7 @@ impl HiqliteAuthStore {
             cache_touches: Arc::new(ReplaceableWriteGate::default()),
             watch_fences: Arc::new(super::watch_fence::WatchWriteFences::default()),
             media_session_projection: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            enhancement_admin_priority_schema: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "hiqlite-contract-tests")]
             insertion_seam: Default::default(),
         }

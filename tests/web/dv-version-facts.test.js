@@ -58,7 +58,7 @@ test("a stage that is a job links to it, and a plain row has no disclosure",()=>
   assert.equal(plain,'<div class="pic"><span class="pic-now">HDR10</span></div>');
 });
 
-test("the job view shows the job's stages and only an admin gets Cancel",()=>{
+test("the job view shows stages and renders only the server-authorized admin actions",()=>{
   const c=ctx();
   const work={job_id:"j1",title:"Dolby Vision title scan",state:"running",item:{id:"5",title:"Example Film"},
     stages:[{id:"requested",label:"Requested",state:"done"},{id:"queued",label:"Queued",state:"done"},
@@ -68,8 +68,11 @@ test("the job view shows the job's stages and only an admin gets Cancel",()=>{
   assert.match(viewer,/<h1>Dolby Vision title scan<\/h1>/);
   assert.match(viewer,/<li class="stg current">.*Running<span class="d">Attempt 1 of 3<\/span>/);
   assert.match(viewer,/<dt>If it fails<\/dt><dd>Playback keeps the ordinary picture<\/dd>/);
-  assert.doesNotMatch(viewer,/Cancel job|<dt>Node/);
+  assert.doesNotMatch(viewer,/Prioritize|Cancel job|<dt>Node/);
   const admin=c.enhancementWorkHtml({...work,admin:{node_id:"lab2",cancellable:true}});
   assert.match(admin,/<dt>Node<\/dt><dd>lab2<\/dd>/);
   assert.match(admin,/Cancel job/);
+  assert.doesNotMatch(admin,/Prioritize/);
+  const queued=c.enhancementWorkHtml({...work,state:"queued",admin:{cancellable:true,prioritizable:true}});
+  assert.match(queued,/>Prioritize<\/button>/);
 });

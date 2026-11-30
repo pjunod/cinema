@@ -9028,6 +9028,21 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
     let (status, admin_view) = call(&app, get(&work, Some(&admin))).await;
     assert_eq!(status, StatusCode::OK, "{admin_view}");
     assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    assert_eq!(admin_view["admin"]["prioritizable"], true, "{admin_view}");
+
+    let prioritize = format!("/api/v1/cluster/jobs/{job_id}/prioritize");
+    let (status, _) = call(&app, post(&prioritize, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, promoted) = call(&app, post(&prioritize, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    assert_eq!(promoted, json!({"id": job_id, "prioritized": true}));
+    let (status, repeated) = call(&app, post(&prioritize, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!(promoted, repeated);
+    let (status, admin_view) = call(&app, get(&work, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{admin_view}");
+    assert_eq!(admin_view["admin"]["prioritizable"], false, "{admin_view}");
+    assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
     for missing in [
         format!("/api/v1/enhancement-work/{}", uuid::Uuid::new_v4()),
         "/api/v1/enhancement-work/not-a-job".to_owned(),

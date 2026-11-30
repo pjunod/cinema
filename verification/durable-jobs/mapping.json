@@ -83,7 +83,7 @@
         "table": "proposal \u00a74.1 queue protocol trait",
         "scope": "item",
         "item": "trait BackgroundJobStore",
-        "item_sha256": "a41f79c3fbf493f4b39f4590bce2f2cd7e4af73fc6d6f916c3699c1525b064da"
+        "item_sha256": "3725e3f9051e4665286fc91328001b9a030919d5a1d147074296f798b413ea1e"
       },
       {
         "anchor": "pub struct JobToken {",
@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "73a5c32a2b140713cd034f88420b39fbe203d027091a6da1a68e4fee0ed51f7c"
+        "item_sha256": "b2463474ed0fcb1dab7a8afac34a412541d9e648382d50af5af0b378321e1021"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",
@@ -331,7 +331,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/hiqlite.rs:3585",
         "scope": "item",
         "item": "impl HiqliteAuthStore > fn migrate_schema",
-        "item_sha256": "00e70ba04a120894a45c86e31065ac94d1ac1ff09d18396fc3d4f889b215ab42"
+        "item_sha256": "1cedfa6dfe216ad7ac347d0573f1bb80aefa2a5116a6d7078a0b4e968357ea0c"
       },
       {
         "anchor": "impl QueueSql for HiqliteAuthStore {",
@@ -339,7 +339,7 @@
         "table": "proposal \u00a74.1 Hiqlite queue adapter",
         "scope": "item",
         "item": "impl QueueSql for HiqliteAuthStore",
-        "item_sha256": "772186fe720fc2a0c2600dfe2bd029408add3bf9853cca0abe769abc0fe0bd58"
+        "item_sha256": "525d87be7d8e93ef518ad0105cf7bd8c8c4f9a51fef74eaf6adae521e77b408e"
       },
       {
         "anchor": "impl CoordinationStore for HiqliteAuthStore {",

@@ -48,14 +48,29 @@ internal fun enhancementWorkIsLive(work: EnhancementWork?): Boolean =
 internal fun EnhancementWorkSheet(
     jobId: String,
     load: suspend (String) -> EnhancementWork,
+    prioritize: suspend (String) -> Boolean,
     cancel: suspend (String) -> Boolean,
     onDismiss: () -> Unit,
 ) {
     var work by remember(jobId) { mutableStateOf<EnhancementWork?>(null) }
     var error by remember(jobId) { mutableStateOf<String?>(null) }
     var refresh by remember(jobId) { mutableIntStateOf(0) }
-    var cancelling by remember(jobId) { mutableStateOf(false) }
+    var updating by remember(jobId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    fun update(action: suspend (String) -> Boolean, failure: String) {
+        updating = true
+        scope.launch {
+            try {
+                if (action(jobId)) refresh += 1 else error = failure
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                error = failure
+            } finally {
+                updating = false
+            }
+        }
+    }
     // Reads once, then every 10 s while the job is queued or running.
     LaunchedEffect(jobId, refresh) {
         while (true) {
@@ -94,14 +109,14 @@ internal fun EnhancementWorkSheet(
                     }
                     Hairline()
                 }
+                if (shown.admin?.prioritizable == true) {
+                    TvTextButton(enabled = !updating, onClick = {
+                        update(prioritize, "Couldn’t prioritize the job")
+                    }) { Text("Prioritize") }
+                }
                 if (shown.admin?.cancellable == true) {
-                    TvTextButton(enabled = !cancelling, onClick = {
-                        scope.launch {
-                            cancelling = true
-                            val ok = try { cancel(shown.job_id) } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
-                            cancelling = false
-                            if (ok) refresh += 1 else error = "Couldn’t cancel the job"
-                        }
+                    TvTextButton(enabled = !updating, onClick = {
+                        update(cancel, "Couldn’t cancel the job")
                     }) { Text("Cancel job") }
                 }
                 error?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelSmall) }
