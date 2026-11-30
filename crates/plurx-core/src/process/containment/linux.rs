@@ -302,6 +302,7 @@ pub struct NativeDomainRoot {
     root: PinnedDirectory,
     namespace: File,
     namespace_identity: ObjectIdentity,
+    parent_limits: Option<NativeDomainLimits>,
 }
 
 impl NativeDomainRoot {
@@ -385,6 +386,7 @@ impl NativeDomainRoot {
             root,
             namespace,
             namespace_identity,
+            parent_limits: finite.map(|(_, limits)| limits),
         })
     }
 
@@ -437,6 +439,11 @@ impl NativeDomainRoot {
         limits: NativeDomainLimits,
     ) -> Result<OwnedNativeDomain, NativeDomainCreateFailure> {
         self.verify()?;
+        if let Some(expected) = self.parent_limits {
+            if read_finite_limits(&self.root.directory)? != expected {
+                return Err(refuse("original delegated native limits changed").into());
+            }
+        }
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size <= 0 || !limits.memory_bytes().is_multiple_of(page_size as u64) {
             return Err(
@@ -449,17 +456,21 @@ impl NativeDomainRoot {
         let root = self.root.duplicate()?;
         let namespace = self.namespace.try_clone()?;
         let parent = self.root.directory.try_clone()?;
-        let mut lease = FactoryLease::reserve(CreatedDirectory {
-            root,
-            namespace,
-            namespace_identity: self.namespace_identity,
-            parent,
-            name,
-            directory: None,
-            identity: None,
-            controls: std::array::from_fn(|_| None),
-            created: false,
-        })?;
+        let mut lease = FactoryLease::reserve(
+            CreatedDirectory {
+                root,
+                namespace,
+                namespace_identity: self.namespace_identity,
+                parent,
+                name,
+                directory: None,
+                identity: None,
+                controls: std::array::from_fn(|_| None),
+                created: false,
+            },
+            limits,
+            self.parent_limits,
+        )?;
         let SetupCustody::Created(created) =
             lease.custody.as_mut().expect("reserved factory owner")
         else {
@@ -520,36 +531,40 @@ impl NativeDomainRoot {
         self.verify()?;
         let mut summary = NativeFactoryCleanupSummary::default();
         for index in 0..MAX_NATIVE_DOMAINS {
-            let retained = {
+            let mut retained = {
                 let mut slots = factory_slots();
-                if matches!(&slots[index], FactorySlot::CloseUncertain(identity) if *identity == self.root.identity)
-                {
-                    summary.retained += 1;
+                let Some(slot) = slots[index]
+                    .as_mut()
+                    .filter(|slot| slot.root == self.root.identity)
+                else {
                     continue;
+                };
+                match &slot.state {
+                    FactoryState::Owned => continue,
+                    FactoryState::CloseUncertain => {
+                        summary.retained += 1;
+                        continue;
+                    }
+                    FactoryState::Held(_) => {}
                 }
-                let matches = matches!(&slots[index], FactorySlot::Held(held)
-                    if held.custody.root_identity() == self.root.identity);
-                if !matches {
-                    continue;
-                }
-                match std::mem::replace(&mut slots[index], FactorySlot::Reserved) {
-                    FactorySlot::Held(held) => held,
-                    _ => unreachable!("same locked retained slot"),
-                }
+                let FactoryState::Held(retained) =
+                    std::mem::replace(&mut slot.state, FactoryState::Owned)
+                else {
+                    unreachable!("same locked retained slot");
+                };
+                retained
             };
-            let mut retained = retained;
             if let Err(error) = retained.custody.cleanup() {
                 retained.close_uncertain |= lost_close(&error);
-                factory_slots()[index] = FactorySlot::Held(retained);
+                set_factory_state(index, FactoryState::Held(retained));
                 summary.retained += 1;
                 continue;
             }
-            let identity = retained.custody.root_identity();
             if retained.custody.close_files().is_ok() && !retained.close_uncertain {
-                factory_slots()[index] = FactorySlot::Vacant;
+                factory_slots()[index] = None;
                 summary.closed += 1;
             } else {
-                factory_slots()[index] = FactorySlot::CloseUncertain(identity);
+                set_factory_state(index, FactoryState::CloseUncertain);
                 summary.retained += 1;
             }
         }
@@ -613,21 +628,69 @@ fn validate_domain_type(directory: &File) -> io::Result<()> {
     Ok(())
 }
 
-// Capacity is reserved before mkdir. Active domains, errors and retained owners
-// share these slots; full capacity is an ordinary pre-creation refusal.
+// Reserve each leaf's ceilings under the same lock that assigns its custody
+// slot. A failed setup or uncertain close keeps the original ceilings charged.
 const MAX_NATIVE_DOMAINS: usize = 16;
+type FactorySlot = Option<FactoryReservation>;
 static FACTORY_FAILURES: std::sync::Mutex<[FactorySlot; MAX_NATIVE_DOMAINS]> =
-    std::sync::Mutex::new([const { FactorySlot::Vacant }; MAX_NATIVE_DOMAINS]);
+    std::sync::Mutex::new([const { None }; MAX_NATIVE_DOMAINS]);
+
+struct FactoryReservation {
+    root: ObjectIdentity,
+    limits: NativeDomainLimits,
+    state: FactoryState,
+}
 
 #[allow(
     clippy::large_enum_variant,
     reason = "The fixed inline retention table reserves its complete owner storage before kernel creation."
 )]
-enum FactorySlot {
-    Vacant,
-    Reserved,
+enum FactoryState {
+    Owned,
     Held(RetainedFactoryFailure),
-    CloseUncertain(ObjectIdentity),
+    CloseUncertain,
+}
+
+fn reserve_factory_slot(
+    slots: &mut [FactorySlot],
+    root: ObjectIdentity,
+    limits: NativeDomainLimits,
+    parent_limits: Option<NativeDomainLimits>,
+) -> io::Result<usize> {
+    if let Some(parent) = parent_limits {
+        let mut memory = limits.memory_bytes();
+        let mut tasks = limits.tasks();
+        for sibling in slots.iter().flatten().filter(|slot| slot.root == root) {
+            memory = memory
+                .checked_add(sibling.limits.memory_bytes())
+                .ok_or_else(|| refuse("native sibling memory ceilings overflow"))?;
+            tasks = tasks
+                .checked_add(sibling.limits.tasks())
+                .ok_or_else(|| refuse("native sibling task ceilings overflow"))?;
+        }
+        if memory > parent.memory_bytes() || tasks > parent.tasks() {
+            return Err(refuse(
+                "native sibling ceilings exceed their delegated parent",
+            ));
+        }
+    }
+    let index = slots
+        .iter()
+        .position(Option::is_none)
+        .ok_or_else(|| io::Error::other("native domain custody slots are full"))?;
+    slots[index] = Some(FactoryReservation {
+        root,
+        limits,
+        state: FactoryState::Owned,
+    });
+    Ok(index)
+}
+
+fn set_factory_state(index: usize, state: FactoryState) {
+    factory_slots()[index]
+        .as_mut()
+        .expect("original factory reservation retained")
+        .state = state;
 }
 
 fn factory_slots() -> std::sync::MutexGuard<'static, [FactorySlot; MAX_NATIVE_DOMAINS]> {
@@ -709,13 +772,6 @@ enum SetupCustody {
 }
 
 impl SetupCustody {
-    fn root_identity(&self) -> ObjectIdentity {
-        match self {
-            Self::Created(created) => created.root.identity,
-            Self::Configured(domain) => domain.root.identity,
-        }
-    }
-
     fn close_files(self) -> io::Result<()> {
         match self {
             Self::Configured(domain) => domain.close_removed(),
@@ -910,13 +966,17 @@ struct FactoryLease {
 }
 
 impl FactoryLease {
-    fn reserve(created: CreatedDirectory) -> io::Result<Self> {
-        let mut slots = factory_slots();
-        let index = slots
-            .iter()
-            .position(|slot| matches!(slot, FactorySlot::Vacant))
-            .ok_or_else(|| io::Error::other("native domain custody slots are full"))?;
-        slots[index] = FactorySlot::Reserved;
+    fn reserve(
+        created: CreatedDirectory,
+        limits: NativeDomainLimits,
+        parent_limits: Option<NativeDomainLimits>,
+    ) -> io::Result<Self> {
+        let index = reserve_factory_slot(
+            &mut factory_slots()[..],
+            created.root.identity,
+            limits,
+            parent_limits,
+        )?;
         Ok(Self {
             index,
             custody: Some(SetupCustody::Created(created)),
@@ -934,11 +994,10 @@ impl FactoryLease {
             }
         }
         if let Some(custody) = self.custody.take() {
-            let identity = custody.root_identity();
             let closed = custody.close_files();
             self.close_uncertain |= closed.is_err();
             if self.close_uncertain {
-                factory_slots()[self.index] = FactorySlot::CloseUncertain(identity);
+                set_factory_state(self.index, FactoryState::CloseUncertain);
                 self.owns_slot = false;
                 return closed.and(Err(refuse(
                     "original failed factory descriptor close is uncertain",
@@ -951,7 +1010,7 @@ impl FactoryLease {
             ));
         }
         if self.owns_slot {
-            factory_slots()[self.index] = FactorySlot::Vacant;
+            factory_slots()[self.index] = None;
             self.owns_slot = false;
         }
         Ok(())
@@ -970,18 +1029,20 @@ impl Drop for FactoryLease {
             let _ = self.cleanup();
             return;
         }
-        let mut slots = factory_slots();
-        slots[self.index] = match self.custody.take() {
-            Some(custody) => FactorySlot::Held(RetainedFactoryFailure {
-                custody,
-                close_uncertain: self.close_uncertain,
-                _source: self
-                    .source
-                    .take()
-                    .unwrap_or_else(|| io::Error::other("original native factory owner abandoned")),
-            }),
-            None => FactorySlot::Vacant,
-        };
+        if let Some(custody) = self.custody.take() {
+            set_factory_state(
+                self.index,
+                FactoryState::Held(RetainedFactoryFailure {
+                    custody,
+                    close_uncertain: self.close_uncertain,
+                    _source: self.source.take().unwrap_or_else(|| {
+                        io::Error::other("original native factory owner abandoned")
+                    }),
+                }),
+            );
+        } else {
+            factory_slots()[self.index] = None;
+        }
     }
 }
 
@@ -1638,16 +1699,15 @@ impl OwnedNativeDomain {
             return Ok(false);
         }
         let core = self.core.take().expect("original removed domain");
-        let identity = core.root.identity;
         if let Err(error) = core.close_removed() {
             self.close_uncertain = true;
             if let Some(slot) = self.slot.take() {
-                factory_slots()[slot] = FactorySlot::CloseUncertain(identity);
+                set_factory_state(slot, FactoryState::CloseUncertain);
             }
             return Err(error);
         }
         if let Some(slot) = self.slot.take() {
-            factory_slots()[slot] = FactorySlot::Vacant;
+            factory_slots()[slot] = None;
         }
         Ok(true)
     }
@@ -1675,19 +1735,21 @@ impl Drop for OwnedNativeDomain {
         })();
         match cleanup {
             Ok(()) => {
-                let identity = core.root.identity;
-                factory_slots()[slot] = if core.close_removed().is_ok() && !self.close_uncertain {
-                    FactorySlot::Vacant
+                if core.close_removed().is_ok() && !self.close_uncertain {
+                    factory_slots()[slot] = None;
                 } else {
-                    FactorySlot::CloseUncertain(identity)
-                };
+                    set_factory_state(slot, FactoryState::CloseUncertain);
+                }
             }
             Err(source) => {
-                factory_slots()[slot] = FactorySlot::Held(RetainedFactoryFailure {
-                    custody: SetupCustody::Configured(core),
-                    close_uncertain: self.close_uncertain || lost_close(&source),
-                    _source: source,
-                });
+                set_factory_state(
+                    slot,
+                    FactoryState::Held(RetainedFactoryFailure {
+                        custody: SetupCustody::Configured(core),
+                        close_uncertain: self.close_uncertain || lost_close(&source),
+                        _source: source,
+                    }),
+                );
             }
         }
     }
@@ -1826,16 +1888,55 @@ mod tests {
     fn factory_slots_refuse_before_creation_and_release_proven_uncreated_leases() {
         let _serial = FACTORY_TEST_LOCK.lock().unwrap();
         let leases: Vec<_> = (0..MAX_NATIVE_DOMAINS)
-            .map(|_| FactoryLease::reserve(uncreated_factory_fixture()).unwrap())
+            .map(|_| {
+                FactoryLease::reserve(
+                    uncreated_factory_fixture(),
+                    NativeDomainLimits::new(4096, 1).unwrap(),
+                    None,
+                )
+                .unwrap()
+            })
             .collect();
-        assert!(FactoryLease::reserve(uncreated_factory_fixture()).is_err());
+        assert!(FactoryLease::reserve(
+            uncreated_factory_fixture(),
+            NativeDomainLimits::new(4096, 1).unwrap(),
+            None
+        )
+        .is_err());
         assert!(leases.iter().all(|lease| matches!(lease.custody.as_ref(), Some(SetupCustody::Created(created)) if !created.created)));
         drop(leases);
-        let retry = FactoryLease::reserve(uncreated_factory_fixture()).unwrap();
+        let retry = FactoryLease::reserve(
+            uncreated_factory_fixture(),
+            NativeDomainLimits::new(4096, 1).unwrap(),
+            None,
+        )
+        .unwrap();
         drop(retry);
-        assert!(factory_slots()
-            .iter()
-            .all(|slot| matches!(slot, FactorySlot::Vacant)));
+        assert!(factory_slots().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn delegated_sibling_ceilings_fit_before_custody_changes() {
+        let root = ObjectIdentity {
+            device: 1,
+            inode: 1,
+            mount: 1,
+        };
+        let other = ObjectIdentity { inode: 2, ..root };
+        let mut slots: [FactorySlot; 3] = [const { None }; 3];
+        let parent = Some(NativeDomainLimits::new(16_384, 8).unwrap());
+        let first = NativeDomainLimits::new(8192, 4).unwrap();
+        let index = reserve_factory_slot(&mut slots, root, first, parent).unwrap();
+        let over_memory = NativeDomainLimits::new(12_288, 4).unwrap();
+        let over_tasks = NativeDomainLimits::new(8192, 5).unwrap();
+        assert!(reserve_factory_slot(&mut slots, root, over_memory, parent).is_err());
+        assert!(reserve_factory_slot(&mut slots, root, over_tasks, parent).is_err());
+        assert_eq!(slots.iter().flatten().count(), 1);
+        assert_eq!(slots[index].as_ref().unwrap().limits, first);
+        let _other = reserve_factory_slot(&mut slots, other, over_memory, parent).unwrap();
+        slots[index].as_mut().unwrap().state = FactoryState::CloseUncertain;
+        assert!(reserve_factory_slot(&mut slots, root, over_memory, parent).is_err());
+        reserve_factory_slot(&mut slots, root, first, parent).unwrap();
     }
 
     #[test]
@@ -1845,7 +1946,8 @@ mod tests {
         let original_root = created.root.identity;
         let original_name = created.name.clone();
         created.created = true;
-        let lease = FactoryLease::reserve(created).unwrap();
+        let lease = FactoryLease::reserve(created, NativeDomainLimits::new(4096, 1).unwrap(), None)
+            .unwrap();
         let slot = lease.index;
         // Wrong filesystem refuses cleanup and must retain synthetic custody.
         let mut failure = setup_failure(io::Error::from_raw_os_error(libc::ENOSPC), lease);
@@ -1853,7 +1955,7 @@ mod tests {
         assert!(failure.retry_cleanup().is_err());
         drop(failure);
         let mut slots = factory_slots();
-        let FactorySlot::Held(retained) = &slots[slot] else {
+        let FactoryState::Held(retained) = &slots[slot].as_ref().unwrap().state else {
             panic!("ignored error must retain original custody");
         };
         assert_eq!(retained._source.raw_os_error(), Some(libc::ENOSPC));
@@ -1864,7 +1966,7 @@ mod tests {
         assert_eq!(created.name, original_name);
         assert!(created.directory.is_none());
         // Fixture never created a kernel object; explicit fixture teardown.
-        slots[slot] = FactorySlot::Vacant;
+        slots[slot] = None;
     }
 
     fn unavailable_domain_fixture(state: EntryState) -> OwnedNativeDomain {
@@ -1872,7 +1974,9 @@ mod tests {
         created.directory = Some(created.root.directory.try_clone().unwrap());
         created.identity = Some(created.root.identity);
         created.created = true;
-        let mut lease = FactoryLease::reserve(created).unwrap();
+        let mut lease =
+            FactoryLease::reserve(created, NativeDomainLimits::new(4096, 1).unwrap(), None)
+                .unwrap();
         let null = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1914,7 +2018,7 @@ mod tests {
             let slot = domain.slot.unwrap();
             drop(domain);
             let mut slots = factory_slots();
-            let FactorySlot::Held(retained) = &mut slots[slot] else {
+            let FactoryState::Held(retained) = &mut slots[slot].as_mut().unwrap().state else {
                 panic!("unknown drop must retain original slot");
             };
             let SetupCustody::Configured(core) = &retained.custody else {
@@ -1930,8 +2034,15 @@ mod tests {
                     }
             );
             assert!(retained.custody.cleanup().is_err());
+            let original = slots[slot].as_ref().unwrap();
+            let limits = original.limits;
+            let root = original.root;
+            assert!(reserve_factory_slot(&mut slots[..], root, limits, Some(limits)).is_err());
             // This fixture owns no actual cgroup or process; explicit teardown.
-            slots[slot] = FactorySlot::Vacant;
+            slots[slot] = None;
+            let replacement =
+                reserve_factory_slot(&mut slots[..], root, limits, Some(limits)).unwrap();
+            slots[replacement] = None;
         }
     }
 
