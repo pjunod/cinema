@@ -624,11 +624,7 @@ mod tests {
             .expect("restore local source");
         after = 0;
 
-        if std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
-            .arg("-version")
-            .output()
-            .is_err()
-        {
+        if crate::ffmpeg::encoder_executable_path().is_none() {
             assert!(LevelsTask::start(&state, &mut after, &boot)
                 .await
                 .expect("unavailable encoder")
