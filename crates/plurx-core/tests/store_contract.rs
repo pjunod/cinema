@@ -748,6 +748,10 @@ const SHARED_CACHE_METHODS: &[&str] = &[
     "finalize_retired_shared_cache_generation",
 ];
 const BACKGROUND_JOB_METHODS: &[&str] = &[
+    // The split soundtrack publication test checks source and job fencing
+    // and resolves the result only on the placement that prepared it.
+    "latest_split_truehd_job",
+    "publish_split_truehd",
     "ai_subtitle_active_work",
     "ai_subtitle_intent",
     "ai_subtitle_viewer",
@@ -22922,7 +22926,9 @@ fn contract_inventory_matches_every_store_method() {
     // of whole-file work. Named in BACKGROUND_JOB_METHODS.
     // 659 -> 660: progressive subtitle finishing selects a missing core or
     // reconciles a failed core under the current operation epoch.
-    assert_eq!(declared.len(), 660, "review the Store method count");
+    // 660 -> 662: split TrueHD reads the latest job on its target node and
+    // publishes its sealed soundtrack only for the current source-owning claim.
+    assert_eq!(declared.len(), 662, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

@@ -112,6 +112,11 @@ test deliberately_skipped ... ignored
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(changed,proof.CURRENT_JOB)
 
+    def test_coverage_qualification_cannot_supply_native_passes(self):
+        for enabled in (True, 'true'):
+            with self.subTest(enabled=enabled), self.assertRaisesRegex(receipts.ReceiptError, 'Coverage qualification'):
+                proof.authenticate_native_inputs(None, {'measure_coverage': enabled}, {}, 13, 'a' * 40)
+
     def test_workspace_executor_requires_the_authenticated_job_stack(self):
         candidate = 'a' * 40
         env = {'RUST_TEST_THREADS': '2', 'CARGO_BUILD_JOBS': '1', 'RUST_MIN_STACK': '8388608'}

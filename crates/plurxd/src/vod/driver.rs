@@ -1196,7 +1196,12 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                     continue;
                 }
             }
-            if let Some(encoding) = &rendition.recipe.encoding {
+            if let Some(encoding) = rendition
+                .recipe
+                .encoding
+                .as_ref()
+                .filter(|encoding| encoding.needs_generation_child())
+            {
                 // The old child may own this pool's only permit. Retire it before
                 // admission, but never hold the manifest over process or Store I/O:
                 // already-materialized GETs and in-flight publication must drain.
