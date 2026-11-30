@@ -4,7 +4,7 @@
 //! code. Errors retain the enclosing P obligation as Unknown until recovery.
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -549,7 +549,13 @@ impl BoundEngineFile {
         path: PathBuf,
         slot: &crate::resource_custody::codec_v2::FixedPlanningEngineFileSlotV1,
     ) -> io::Result<Self> {
-        let file = std::fs::File::open(&path)?;
+        // The executable locator and dependency report already resolve to
+        // canonical paths. A replacement link or FIFO must not redirect or
+        // stall the original owner's open.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
         Ok(Self {
             file,
             owner_id: slot.owner_id.uuid(),
@@ -805,19 +811,18 @@ async fn run_original_command(
     deadline: Instant,
     continuous: Option<&crate::cluster::clock::ContinuousDeadline>,
 ) -> Result<ClosedCommand, FixedEngineNativeFailure> {
-    if close_operation_id.is_nil()
-        || Instant::now() >= deadline
-        || continuous.is_some_and(|limit| limit.entry_remaining().is_err())
-    {
+    if close_operation_id.is_nil() {
         return Err(FixedEngineNativeFailure::at(
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "engine root has no prearmed close operation or deadline",
+                "engine root has no prearmed close operation",
             ),
             phase,
             None,
         ));
     }
+    check_original_engine_entry(deadline, continuous)
+        .map_err(|error| FixedEngineNativeFailure::at(error, phase, None))?;
     let held_producer_fd = held_producer.map(|owner| owner.file.as_raw_fd());
     let held_producer_owner_id = held_producer.map(|owner| owner.owner_id);
     let held_path = held_producer_fd.map(|fd| PathBuf::from(format!("/proc/self/fd/{fd}")));
@@ -858,16 +863,8 @@ async fn run_original_command(
             Ok(())
         });
     }
-    if continuous.is_some_and(|limit| limit.entry_remaining().is_err()) {
-        return Err(FixedEngineNativeFailure::at(
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "original continuous engine root deadline",
-            ),
-            phase,
-            None,
-        ));
-    }
+    check_original_engine_entry(deadline, continuous)
+        .map_err(|error| FixedEngineNativeFailure::at(error, phase, None))?;
     let (child, child_job) = match spawn_job_custodied(&mut command, ENGINE_WORK) {
         Ok(value) => value,
         Err(failure) => {
@@ -1091,6 +1088,21 @@ async fn run_original_command(
     })
 }
 
+fn check_original_engine_entry(
+    deadline: Instant,
+    continuous: Option<&crate::cluster::clock::ContinuousDeadline>,
+) -> io::Result<()> {
+    if Instant::now() >= deadline
+        || continuous.is_some_and(|limit| limit.entry_remaining().is_err())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "original engine entry deadline",
+        ));
+    }
+    Ok(())
+}
+
 /// Invoke from the original, retained P task only after its durable arm. The
 /// task owns the command roots and the sequential object File loop. A failure
 /// does not produce a close capability; P remains held until explicit recovery.
@@ -1100,16 +1112,7 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
     deadline: Instant,
     continuous: Option<crate::cluster::clock::ContinuousDeadline>,
 ) -> Result<FixedEngineNativeCompletion, FixedEngineNativeFailure> {
-    if continuous
-        .as_ref()
-        .is_some_and(|limit| limit.entry_remaining().is_err())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "original continuous engine entry deadline",
-        )
-        .into());
-    }
+    check_original_engine_entry(deadline, continuous.as_ref())?;
     if task.file_slots.len() != FIXED_PLANNING_ENGINE_MAX_OBJECTS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1119,6 +1122,7 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
     }
     let producer = resolve_executable_path(&task.configured_ffmpeg_locator)?;
     let dependency_tool = resolve_executable_path(&task.dependency_tool_locator)?;
+    check_original_engine_entry(deadline, continuous.as_ref())?;
     let producer_file = BoundEngineFile::open(producer.clone(), &task.file_slots[0])?;
     if producer_file.file.as_raw_fd() < 3 {
         return Err(FixedEngineNativeFailure::at(
@@ -1406,6 +1410,26 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn expired_engine_collect_never_resolves_the_producer() {
+        let (_, mut task) =
+            super::token_tests::synthetic_completion(1, super::token_tests::SyntheticFault::None);
+        let directory = tempfile::tempdir().expect("private engine fixture");
+        task.configured_ffmpeg_locator = directory
+            .path()
+            .join("absent-ffmpeg")
+            .to_str()
+            .expect("fixture path")
+            .into();
+        let failure = collect_fixed_engine_with_continuous(task, None, Instant::now(), None)
+            .await
+            .err()
+            .expect("expired engine entry must refuse before file lookup");
+        assert_eq!(failure.error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(failure.phase, FixedEngineFailurePhase::BeforeNativeEntry);
+        assert!(failure.live_file.is_none() && failure.command.is_none());
+    }
+
+    #[tokio::test]
     async fn original_engine_child_reads_prearmed_file_after_path_replacement() {
         let cat = ["/usr/bin/cat", "/bin/cat"]
             .into_iter()
@@ -1423,7 +1447,13 @@ mod tests {
         };
         let owner = BoundEngineFile::open(path.clone(), &slot).expect("prearmed original File");
         std::fs::rename(&path, directory.path().join("replaced")).expect("replace original path");
-        std::fs::write(&path, b"replacement image").expect("write replacement");
+        let substitute = directory.path().join("substitute");
+        std::fs::write(&substitute, b"replacement image").expect("write replacement");
+        std::os::unix::fs::symlink(substitute, &path).expect("redirect replaced locator");
+        let redirected = BoundEngineFile::open(path, &slot)
+            .err()
+            .expect("opening a redirected canonical path must refuse");
+        assert_eq!(redirected.raw_os_error(), Some(libc::ELOOP));
         let ids = [(); 5].map(|_| Uuid::new_v4());
         let result = run_original_command(
             cat,
