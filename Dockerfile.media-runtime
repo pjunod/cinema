@@ -67,6 +67,7 @@ COPY scripts/sealed-parser-dependency-offers.py scripts/sealed-parser-dependency
 COPY scripts/prepare-linux-dolby-ffmpeg /usr/local/libexec/prepare-linux-dolby-ffmpeg
 COPY scripts/linux-video-ffmpeg-patches/0001-require-current-dolby-state.patch /usr/local/libexec/linux-video-ffmpeg-patches/0001-require-current-dolby-state.patch
 COPY scripts/linux-video-ffmpeg-patches/0002-preserve-pending-truehd-mat.patch /usr/local/libexec/linux-video-ffmpeg-patches/0002-preserve-pending-truehd-mat.patch
+COPY scripts/linux-video-ffmpeg-patches/0003-anchor-hls-seeks-to-first-output-packet.patch /usr/local/libexec/linux-video-ffmpeg-patches/0003-anchor-hls-seeks-to-first-output-packet.patch
 COPY scripts/build-static-vmaf-scorer /usr/local/libexec/build-static-vmaf-scorer
 # plurxd shells out to ffmpeg/ffprobe for scanning, remux, and transcode; TLS
 # roots are for TMDB/AniList.
