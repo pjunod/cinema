@@ -22,7 +22,6 @@ mod finite_profile;
 mod linux;
 mod pipes;
 mod sandbox;
-#[cfg(test)]
 pub(super) use finite_profile::interpreter_path;
 pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile};
 pub(crate) use pipes::{install_native_stderr, install_native_stdout};

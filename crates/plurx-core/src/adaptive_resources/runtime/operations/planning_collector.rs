@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
 use crate::process::fixed_planning_engine::{
-    collect_fixed_engine_with_continuous, FixedEngineNativeCompletion, FixedEngineNativeFailure,
+    collect_fixed_engine_with_continuous, package::FixedEnginePackage, FixedEngineNativeCompletion,
+    FixedEngineNativeFailure,
 };
 use crate::process::fixed_probe::{
     AdmittedProbeCompletion, DecodeFactCache, DecodeFactError, DecodeFactSource,
@@ -142,6 +143,7 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_engine(
     boot_id: Option<Uuid>,
     deadline: Instant,
     continuous: Option<crate::cluster::clock::ContinuousDeadline>,
+    package: Option<&FixedEnginePackage>,
 ) -> Result<FixedEngineNativeCompletion, FixedEngineNativeFailure> {
-    collect_fixed_engine_with_continuous(task, boot_id, deadline, continuous).await
+    collect_fixed_engine_with_continuous(task, boot_id, deadline, continuous, package).await
 }

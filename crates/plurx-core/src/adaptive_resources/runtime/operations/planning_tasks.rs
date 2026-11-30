@@ -7,7 +7,7 @@ use crate::adaptive_resources::physical_graph::{
     fixed_probe::{FixedProbeKnownClosed, FixedProbeNativeClosure, FixedProbeReportData},
 };
 use crate::process::fixed_planning_engine::{
-    FixedEngineNativeCompletion, FixedEngineNativeFailure,
+    package::FixedEnginePackage, FixedEngineNativeCompletion, FixedEngineNativeFailure,
 };
 use crate::process::fixed_probe::{
     AdmittedProbeCompletion, AdmittedProbeNativeFailure, DecodeFactError,
@@ -259,6 +259,7 @@ enum EngineTaskOutcome {
     NeverEntered(PlanningTaskNeverEntered),
 }
 struct EngineTaskInput {
+    package: Option<Arc<FixedEnginePackage>>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     plan: v2::FixedPlanningEngineTaskV1,
     boot: Option<Uuid>,
@@ -394,6 +395,7 @@ async fn original_engine_task(
             .into());
         }
         let EngineTaskInput {
+            package,
             plan,
             boot,
             deadline,
@@ -404,9 +406,14 @@ async fn original_engine_task(
         tests::stages::before_engine_native(plan.member_id.uuid()).await;
         #[cfg(any(test, feature = "fixtures"))]
         let original_version_close = plan.version_close_operation_id.uuid();
-        let result =
-            planning_collector::run_fixed_engine(plan, boot, deadline, continuous_entry_deadline)
-                .await;
+        let result = planning_collector::run_fixed_engine(
+            plan,
+            boot,
+            deadline,
+            continuous_entry_deadline,
+            package.as_deref(),
+        )
+        .await;
         // A genuine JoinError/lost result AFTER the actual collector returns.
         // This does not inject a kernel wait failure or construct any close proof.
         #[cfg(any(test, feature = "fixtures"))]
@@ -848,6 +855,7 @@ impl NodeResourceRuntime {
             let (engine_start, engine_wait) = tokio::sync::oneshot::channel();
             task.engine = Some(tokio::spawn(original_engine_task(
                 Some(EngineTaskInput {
+                    package: self.fixed_planning_engine_package(),
                     continuous_entry_deadline: task.continuous_entry_deadline.clone(),
                     plan: task.engine_plan.clone(),
                     boot,

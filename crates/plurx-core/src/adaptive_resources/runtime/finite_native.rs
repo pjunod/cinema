@@ -5,6 +5,7 @@ use super::*;
 use crate::adaptive_resources::finalization_support::FinalizationSupportProfile;
 use crate::process::contained_launch::{FiniteNativeAllowance, FiniteNativeProfile};
 use crate::process::containment::{NativeDomainIdentity, NativeDomainLimits, NativeDomainRoot};
+use crate::process::fixed_planning_engine::package::FixedEnginePackage;
 
 /// One daemon-process owner. The detached original reaper can outlive any
 /// request or Tokio executor. Keep its original support lease charged for
@@ -91,6 +92,7 @@ pub(super) struct FiniteNativeRoot {
     identity: NativeDomainIdentity,
     limits: NativeDomainLimits,
     leaf_limits: Option<NativeDomainLimits>,
+    engine_package: Option<Arc<FixedEnginePackage>>,
 }
 
 impl FiniteNativeRoot {
@@ -156,6 +158,7 @@ impl NodeResourceRuntime {
                     identity,
                     limits,
                     leaf_limits,
+                    engine_package: None,
                 })
             });
         match inspected {
@@ -164,6 +167,22 @@ impl NodeResourceRuntime {
             Err(_) => {}
         }
         Ok(())
+    }
+
+    /// Load the installed immutable package inventory during startup, before
+    /// a planning attempt can acquire a native role.
+    pub fn configure_fixed_planning_engine_package(
+        &mut self,
+        locator: &str,
+    ) -> std::io::Result<()> {
+        if let Some(root) = self.native_root.as_mut() {
+            root.engine_package = FixedEnginePackage::discover(locator)?.map(Arc::new);
+        }
+        Ok(())
+    }
+
+    pub(super) fn fixed_planning_engine_package(&self) -> Option<Arc<FixedEnginePackage>> {
+        self.native_root.as_ref()?.engine_package.clone()
     }
 
     /// Pure structural projection from immutable startup metadata and the

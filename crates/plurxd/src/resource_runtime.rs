@@ -91,6 +91,11 @@ pub(crate) async fn open_before_cleanup(
                 .context(
                     "validating PLURX_NATIVE_CGROUP_LEAF_LIMITS against its delegated parent",
                 )?;
+            if let Err(error) =
+                runtime.configure_fixed_planning_engine_package(&crate::ffmpeg::ffmpeg_bin())
+            {
+                tracing::debug!(%error, "installed FFmpeg planning package authority unavailable");
+            }
             runtime
         };
         Ok::<_, anyhow::Error>(runtime)

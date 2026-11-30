@@ -14,6 +14,7 @@ use tokio::io::AsyncReadExt;
 
 #[cfg(any(test, feature = "fixtures"))]
 pub(crate) mod fixtures;
+pub(crate) mod package;
 use uuid::Uuid;
 
 use crate::process::observation::{Metric, ProcessIdentity, ProcessObserver};
@@ -1111,6 +1112,7 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
     boot_id: Option<Uuid>,
     deadline: Instant,
     continuous: Option<crate::cluster::clock::ContinuousDeadline>,
+    package: Option<&package::FixedEnginePackage>,
 ) -> Result<FixedEngineNativeCompletion, FixedEngineNativeFailure> {
     check_original_engine_entry(deadline, continuous.as_ref())?;
     if task.file_slots.len() != FIXED_PLANNING_ENGINE_MAX_OBJECTS {
@@ -1124,6 +1126,32 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
     let dependency_tool = resolve_executable_path(&task.dependency_tool_locator)?;
     check_original_engine_entry(deadline, continuous.as_ref())?;
     let producer_file = BoundEngineFile::open(producer.clone(), &task.file_slots[0])?;
+    if let Some(package) = package {
+        let verified = (|| {
+            if package.producer != producer {
+                return Err(io::Error::other(
+                    "configured FFmpeg differs from its startup package",
+                ));
+            }
+            let interpreter = super::contained_launch::interpreter_path(&producer_file.file)?
+                .ok_or_else(|| io::Error::other("package FFmpeg has no ELF interpreter"))?
+                .canonicalize()?;
+            if interpreter != package.interpreter {
+                return Err(io::Error::other(
+                    "original FFmpeg has a different package interpreter",
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(error) = verified {
+            return Err(FixedEngineNativeFailure::at(
+                error,
+                FixedEngineFailurePhase::BeforeNativeEntry,
+                None,
+            )
+            .with_live_file(producer_file));
+        }
+    }
     if producer_file.file.as_raw_fd() < 3 {
         return Err(FixedEngineNativeFailure::at(
             io::Error::new(
@@ -1259,6 +1287,16 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
         .with_dependency(dependency_root)
         .with_live_file(producer_file));
     }
+    if package.is_some_and(|package| !paths.iter().eq(package.objects.keys())) {
+        return Err(FixedEngineNativeFailure::at(
+            io::Error::other("original FFmpeg dependency paths differed from its audited package"),
+            FixedEngineFailurePhase::BothRootsClosedFilesPartial,
+            None,
+        )
+        .with_version(version_root)
+        .with_dependency(dependency_root)
+        .with_live_file(producer_file));
+    }
     let mut digest = Sha256::new();
     digest.update(b"plurx/fragment-index/engine\0");
     digest.update((version_stdout.len() as u64).to_be_bytes());
@@ -1339,6 +1377,20 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
             .with_files(closed_files, Some(hash_buffer.checked_close())))
         }
     };
+    if package.is_some_and(|package| {
+        closed_files
+            .iter()
+            .any(|file| package.objects.get(&file.path) != Some(&file.sha256))
+    }) {
+        return Err(FixedEngineNativeFailure::at(
+            io::Error::other("original FFmpeg object bytes differed from its audited package"),
+            FixedEngineFailurePhase::AllNativeClosedLogicalFailure,
+            None,
+        )
+        .with_version(version_root)
+        .with_dependency(dependency_root)
+        .with_files(closed_files, Some(hash_buffer.checked_close())));
+    }
     object_digests.sort();
     for object_digest in object_digests {
         digest.update((object_digest.len() as u64).to_be_bytes());
@@ -1420,7 +1472,7 @@ mod tests {
             .to_str()
             .expect("fixture path")
             .into();
-        let failure = collect_fixed_engine_with_continuous(task, None, Instant::now(), None)
+        let failure = collect_fixed_engine_with_continuous(task, None, Instant::now(), None, None)
             .await
             .err()
             .expect("expired engine entry must refuse before file lookup");
