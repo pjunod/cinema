@@ -710,6 +710,16 @@ pub(crate) struct ServingFence {
 }
 
 impl ServingFence {
+    /// A standalone node's fence: no quorum to manage, so authority is held
+    /// from the start and never lapses, while the restart, maintenance and
+    /// desktop drains stay live. This is the fence an unreplicated store's
+    /// metrics produced before the facade had a standalone backend.
+    pub(crate) fn local() -> Self {
+        Self::new(
+            plurx_core::cluster::migration::status::ReplicationMonitor::sqlite().metrics_handle(),
+        )
+    }
+
     pub(crate) fn new(metrics: PassiveRaftMetrics) -> Self {
         let quorum_managed = metrics.snapshot().watermark_source;
         let ready = !quorum_managed;

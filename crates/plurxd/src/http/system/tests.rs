@@ -2099,7 +2099,12 @@ fn writer_abandoned_replies_render_by_request_and_outcome() {
             .count(),
         4,
     );
-    let facade = crate::cluster::Cluster::compose(crate::cluster::ClusterParts::standalone(), None);
+    let facade = crate::cluster::Cluster::new(
+        crate::serving_fence::ServingFence::local(),
+        plurx_core::cluster::membership::MembershipManager::unavailable(),
+        plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
+        None,
+    );
     assert_eq!(
         facade.observations().writer_replies().len(),
         11,

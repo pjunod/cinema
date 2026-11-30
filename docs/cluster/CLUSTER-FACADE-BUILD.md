@@ -26,6 +26,11 @@ roster evidence. Its legacy transport construction remains counted until
 `call` lands. This extension lowers the census ceiling from 765 to 754;
 final qualification is pending.
 
+**Two backends (2026-11-30).** `Cluster` now answers through a `Local`
+backend (standalone: local serving authority, no peers) or a `Raft` backend
+(compiled only with plurxd's `cluster` feature); see §11. Effort
+`E-0E89B1BBA5`, slice 2 of [STANDALONE-SQLITE-PORT.md](STANDALONE-SQLITE-PORT.md).
+
 The metrics scrape also reads the process-local abandoned SQLite writer reply
 counters through `Cluster::writer_abandoned_replies`. The facade copies the
 vendor's fixed request labels and atomic counts into its own read-only rows;
@@ -472,3 +477,54 @@ applied index: any applied entry on this node ends a hit. That is coarser
 than planned — the cache holds between writes, not between roster writes —
 but never stale, and it needs no timer. The per-table stamp is kept and
 takes over once all four tables have slots.
+
+## 11. Two backends: Local and Raft
+
+Slice 2 of the [standalone SQLite port](STANDALONE-SQLITE-PORT.md) gives the
+facade two backends, so a standalone build can drop Hiqlite and OpenRaft
+without touching feature code.
+
+- **`Local`** — the process is the whole server. `authority()` is always
+  held, `role()` is `Standalone`/`Open`, `peers()` is empty for every
+  purpose, and every other peer or membership question answers locally or
+  refuses with `MembershipError::Unavailable`. Each answer is the one an
+  unreplicated `MembershipManager` gave (`MembershipManager::unavailable()`),
+  and `local_backend_tests` in `cluster.rs` compares the two call by call.
+  Receiver sharing reports `Ok(None)` for the absent Raft observation.
+  The serving fence stays: `ServingFence::local()` holds authority from the
+  start, while its restart, maintenance and desktop drains remain live.
+- **`Raft`** — the existing mechanisms: `MembershipManager`,
+  `ReplicationMonitor`, `ClusterAccess` and the applied mark. Compiled only
+  under `cfg(feature = "cluster")`.
+
+Methods answer through `by_backend!(backend, raft(raft) => …, local(_) => …)`;
+a `cluster`-less build compiles the local arm alone. Small handles that exist
+before the facade (`ClockOperations`, the peer-call `Signer`) carry their own
+two arms. `ClusterParts::of` composes `Local` for a SQLite recovery boot;
+store selection for standalone installs is slice 3.
+
+The plain values both backends answer with moved out of the gated
+`cluster::membership` module into plurx-core's ungated
+`cluster::membership_types` (and `ReplicationStatus` into
+`cluster::replication_status`); the old paths re-export them. Mechanism
+leaks left the facade's ungated surface: `compose` takes the `AppliedView`
+rather than a `hiqlite::AppliedMarkHandle`, `ingress_boot_watch` returns the
+facade's `IngressBootWatch`, `backup_source` takes the selected store, and
+`AppliedChanges`, `BackupSource`, the Hiqlite pool and append observations
+and the Raft, WAL and transport samples can only be produced in a
+`cluster` build.
+
+**Census.** `BACKEND_ONLY` names the cluster mechanisms (`hiqlite`,
+`membership`, `migration`, `MembershipManager`, `RosterDirectory`, …), and
+`the_standalone_backend_reaches_no_cluster_mechanism` fails any spelling of
+one in `cluster.rs` outside `cfg(feature = "cluster")`, `cfg(test)` or a
+`raft(..)` arm. `TYPES` gains `ClockProtocol`, `RevocationExclusion`,
+`ActiveVoterAuthority` and `ServingProof`; `CEILING` stays 0, and the
+ratchet refuses a shrunk `BACKEND_ONLY`.
+
+**Left for slice 3.** `cargo check -p plurxd --bin plurxd --no-default-features`
+reports startup errors in `main.rs` for the cluster clock adapter, selected
+store parts and backup source. `http/system.rs`, `http/mod.rs` and
+`http/cluster_operations.rs` still ask for Raft-only observations. The
+serving fence still obtains its local metrics handle from `ReplicationMonitor`,
+which remains available until slice 4 changes the dependency graph.

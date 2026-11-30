@@ -1381,7 +1381,7 @@ mod tests {
                 selected.identity.node_id.clone(),
                 selected.identity.cluster_id.clone(),
                 Arc::clone(&selected.credential_key),
-                selected.local_client().map(crate::cluster::backup_source),
+                crate::cluster::backup_source(&selected),
                 crate::cluster::ClusterParts::of(&selected),
                 selected.catalogue_reader(),
                 selected.applied_view(),

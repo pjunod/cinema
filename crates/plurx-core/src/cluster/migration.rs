@@ -5864,8 +5864,6 @@ pub mod status {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use serde::{Deserialize, Serialize};
-
     pub use hiqlite::{
         BoundedWalError, DbSnapshotHistogram, DbSnapshotLastOutcome, DbSnapshotMetricsSnapshot,
         SnapshotTransportObservation, SnapshotTransportPhase, SnapshotTransportStatus,
@@ -5918,52 +5916,9 @@ pub mod status {
     /// eligibility, never grant it.
     const QUORUM_CONFIRMATIONS: usize = 6;
 
-    /// The durable backend serving this daemon process.
-    #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum ReplicationBackend {
-        Sqlite,
-        Replicated,
-    }
-
-    /// The conclusion an operator should act on, not a raw Raft server state.
-    #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum ReplicationHealth {
-        /// SQLite has no replication peer and must not be labelled "synced".
-        SingleNode,
-        InSync,
-        Degraded,
-    }
-
-    /// Safe, user-visible watch-state replication status.
-    ///
-    /// It carries no node address, media path, account, token, or library data.
-    #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-    pub struct ReplicationStatus {
-        pub backend: ReplicationBackend,
-        pub health: ReplicationHealth,
-        /// More than one voter is present. The membership roster belongs to M3.
-        pub clustered: bool,
-        /// Raft term/index of the last entry applied to this node.
-        pub last_applied_term: Option<u64>,
-        pub last_applied_index: Option<u64>,
-        /// Largest observed gap, or a conservative upper bound for a missing peer.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub behind_by: Option<u64>,
-        /// Unix seconds when this process last positively observed convergence.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub last_converged_at: Option<i64>,
-        /// Process-local applied-index baseline retained across degraded samples.
-        ///
-        /// This is classifier state, not part of the public JSON contract.
-        #[serde(skip)]
-        last_converged_index: Option<u64>,
-        /// Unix seconds when this projection was sampled.
-        pub checked_at: i64,
-        /// Plain-language interpretation for clients that do not speak Raft.
-        pub explanation: String,
-    }
+    pub use crate::cluster::replication_status::{
+        ReplicationBackend, ReplicationHealth, ReplicationStatus,
+    };
 
     /// Backend-neutral facts needed to classify one replicated-store sample.
     ///
@@ -7677,19 +7632,7 @@ pub mod status {
         pub async fn status(&self) -> ReplicationStatus {
             let checked_at = unix_seconds();
             if self.backend == ReplicationBackend::Sqlite {
-                return ReplicationStatus {
-                    backend: self.backend,
-                    health: ReplicationHealth::SingleNode,
-                    clustered: false,
-                    last_applied_term: None,
-                    last_applied_index: None,
-                    behind_by: None,
-                    last_converged_at: None,
-                    last_converged_index: None,
-                    checked_at,
-                    explanation: "Watch progress is stored only on this server; this SQLite node is not clustered."
-                        .to_owned(),
-                };
+                return ReplicationStatus::single_node(checked_at);
             }
 
             let read = self.reads.fetch_add(1, Ordering::Relaxed);

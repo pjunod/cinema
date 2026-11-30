@@ -618,12 +618,12 @@ pub enum DeleteTokenByPrefixOutcome {
     ClaimLost,
 }
 
-#[cfg(feature = "hiqlite-store")]
 impl CacheAdminMutationClaim {
     pub(crate) fn new(claim_id: String) -> Self {
         Self(claim_id)
     }
 
+    #[cfg(feature = "hiqlite-store")]
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }

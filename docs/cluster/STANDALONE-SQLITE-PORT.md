@@ -1,6 +1,6 @@
 # Standalone SQLite — port onto the cluster facade
 
-**Status:** open — slice 1 in progress.
+**Status:** open — slice 1 merged; slice 2 (facade `Local`/`Raft` backends) in review.
 **Owner:** Claude (Opus 5.5), effort `E-0E89B1BBA5`, taking over the Codex effort
 behind [PR #1397](http://forge.lan:3000/noirr/plurx/pulls/1397).
 **Integration branch:** `effort/standalone-sqlite-v2`, cut from main `957e0cd8b`.
