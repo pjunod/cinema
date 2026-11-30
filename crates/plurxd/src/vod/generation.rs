@@ -781,20 +781,17 @@ async fn spawn_generation_with_input(
         if !generation_current().await {
             return;
         }
-        let mut args = crate::source_input::source_args(
-            &recipe_pipe_args(recipe, start_seconds, attested),
-            &recipe.file.path,
-            if attested {
-                if audio_source.is_some() {
-                    &[3, 4]
-                } else {
-                    &[3]
-                }
-            } else {
+        let mut args = recipe_pipe_args(recipe, start_seconds, attested);
+        if let Some(input) = source_custody.as_ref() {
+            let descriptors: &[i32] = if !attested {
                 &[]
-            },
-            source_custody.as_ref().map(|input| input.url()),
-        );
+            } else if audio_source.is_some() {
+                &[3, 4]
+            } else {
+                &[3]
+            };
+            args = input.vod_producer_args(&args, &recipe.file.path, descriptors);
+        }
         if rendition.key.starts_with("source-") && recipe.encoding.is_none() {
             bound_source_copy_threads(&mut args);
         }

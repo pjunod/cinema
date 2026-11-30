@@ -609,10 +609,35 @@ impl SourceInput {
     /// one transport chunk; their exact HTTP Range length remains the bound.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn without_prefetch(self) -> Self {
+        self.limit_to_transport_chunk();
+        self
+    }
+
+    fn limit_to_transport_chunk(&self) {
         self.state
             .window_bytes
             .store(SOURCE_HTTP_CHUNK, std::sync::atomic::Ordering::SeqCst);
-        self
+    }
+
+    pub(crate) fn vod_producer_args(
+        &self,
+        args: &[String],
+        source: &std::path::Path,
+        original_descriptors: &[i32],
+    ) -> Vec<String> {
+        let args = source_args(args, source, original_descriptors, Some(self.url()));
+        // Independent demuxers can alternate header, index and media reads on
+        // this one source. A seek discards the shared window, but its issued
+        // bytes still count against the startup burst and the transfer grant.
+        if args
+            .windows(2)
+            .filter(|pair| pair[0] == "-i" && pair[1] == self.url())
+            .count()
+            > 1
+        {
+            self.limit_to_transport_chunk();
+        }
+        args
     }
     /// Internal qualification control; no host tuning or Developer switch.
     /// Set before passing the URL to a child. Both candidates remain bounded.
