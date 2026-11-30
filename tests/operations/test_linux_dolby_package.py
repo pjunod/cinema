@@ -777,6 +777,55 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             with self.assertRaisesRegex(ValueError, "no audited system ELF closure"):
                 module.shipping_system_objects(package)
 
+    def test_ffmpeg_planning_inventory_is_the_exact_audited_producer_closure(self):
+        module = recipe()
+        package = Path("/work/package")
+        interpreter = Path("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
+        libc = "/usr/lib/x86_64-linux-gnu/libc.so.6"
+
+        def record(digest, distributed, dependencies):
+            return {
+                "sha256": digest * 64,
+                "distributed": distributed,
+                "needed": list(dependencies),
+                "resolved_dependencies": dependencies,
+            }
+
+        records = {
+            str(package / "ffmpeg"): record("a", True, {"libavcodec.so": str(package / "lib/libavcodec.so")}),
+            str(package / "lib/libavcodec.so"): record("b", True, {"libc.so.6": libc}),
+            str(package / "ffprobe"): record("c", True, {}),
+            str(interpreter): record("d", False, {}),
+            libc: record("e", False, {}),
+        }
+        inventory = module.ffmpeg_planning_elf(package, records, interpreter)
+        self.assertEqual(inventory["producer"], "ffmpeg")
+        self.assertEqual(inventory["interpreter"], str(interpreter))
+        self.assertEqual({obj["path"]: obj["sha256"] for obj in inventory["objects"]}, {
+            "ffmpeg": "a" * 64,
+            "lib/libavcodec.so": "b" * 64,
+            str(interpreter): "d" * 64,
+            libc: "e" * 64,
+        })
+        records.pop(libc)
+        with self.assertRaisesRegex(ValueError, "missing its audit"):
+            module.ffmpeg_planning_elf(package, records, interpreter)
+
+    def test_shipping_rejects_a_changed_ffmpeg_planning_manifest(self):
+        module = recipe()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            manifest = package / "provenance/ffmpeg-planning-elf.json"
+            manifest.write_text('{"schema_version":1}\n')
+            facts["ffmpeg_planning_elf_sha256"] = module.sha(manifest)
+            capsule = package / "provenance/linux-dolby-package.json"
+            capsule.write_text(json.dumps(facts))
+            self.assertEqual(module.validate_shipping_package(package), facts)
+            manifest.write_text("{}\n")
+            with self.assertRaisesRegex(ValueError, "planning ELF manifest changed"):
+                module.validate_shipping_package(package)
+
     def test_only_dolby_shipping_targets_retire_the_competing_debian_media_sdk(self):
         docker = (Path(__file__).resolve().parents[2] / "Dockerfile.media-runtime").read_text()
         incumbent = docker.split("FROM runtime-assets AS runtime-assets-dolby-amd64", 1)[0]

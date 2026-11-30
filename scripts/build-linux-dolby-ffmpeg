@@ -375,6 +375,38 @@ def assemble(root, parser_binary, parser_provenance, output, recorded_recipe=Non
         raise
 
 
+def ffmpeg_planning_elf(package, records, interpreter):
+    """Project FFmpeg's audited closure before shipping-base system overrides."""
+    producer = package / "ffmpeg"
+    pending = [producer, interpreter]
+    objects = {}
+    while pending:
+        path = pending.pop()
+        if path in objects:
+            continue
+        record = records.get(str(path))
+        if record is None:
+            raise ValueError("FFmpeg planning ELF object is missing its audit")
+        distributed = record["distributed"]
+        if distributed != path.is_relative_to(package):
+            raise ValueError("FFmpeg planning ELF object changed its package role")
+        objects[path] = {
+            "path": str(path.relative_to(package) if distributed else path),
+            "sha256": record["sha256"],
+        }
+        for name in record["needed"]:
+            resolved = record["resolved_dependencies"].get(name)
+            if resolved is None:
+                raise ValueError("FFmpeg planning ELF dependency is unresolved")
+            pending.append(Path(resolved))
+    return {
+        "schema_version": 1,
+        "producer": objects[producer]["path"],
+        "interpreter": objects[interpreter]["path"],
+        "objects": [objects[path] for path in sorted(objects)],
+    }
+
+
 def verify_closure(package, seconds):
     """Publish the runtime capsule only after a real static ELF closure audit."""
     host()
@@ -452,6 +484,15 @@ def verify_closure(package, seconds):
                 actual = records[record["resolved_dependencies"][name]]["version_definitions"]
                 if set(required) - set(actual):
                     raise ValueError("actual ELF dependency lacks required symbol versions: " + name)
+        interpreter = records[str(package / "ffmpeg")]["interpreter"]
+        if len(interpreter) != 1:
+            raise ValueError("shipping FFmpeg requires one audited ELF interpreter")
+        planning = ffmpeg_planning_elf(package, records, Path(interpreter[0]).resolve(strict=True))
+        planning_manifest = provenance / "ffmpeg-planning-elf.json"
+        with planning_manifest.open("x") as stream:
+            json.dump(planning, stream, indent=2)
+            stream.write("\n")
+        facts["ffmpeg_planning_elf_sha256"] = sha(planning_manifest)
         facts["elf_closure"] = records
         facts["elf_audit_tool_sha256"] = sha(Path("/usr/bin/readelf"))
         facts["remaining"] = "complete independent physical-backend runtime qualification"
@@ -471,6 +512,12 @@ def validate_shipping_package(package, *, require_mat=False, require_hls_seek=Fa
     facts = json.loads((package / "provenance/linux-dolby-package.json").read_text())
     if facts.get("schema_version") != 1 or not facts.get("elf_closure"):
         raise ValueError("actual ELF audit capsule is required")
+    planning_digest = facts.get("ffmpeg_planning_elf_sha256")
+    if planning_digest is not None:
+        planning = package / "provenance/ffmpeg-planning-elf.json"
+        if (planning.is_symlink() or not planning.is_file()
+                or sha(planning) != planning_digest):
+            raise ValueError("shipping FFmpeg planning ELF manifest changed")
     for name, key in [("ffmpeg", "ffmpeg_sha256"), ("ffprobe", "ffprobe_sha256"),
                       ("sealed-ffprobe", "sealed_parser_sha256")]:
         if sha(package / name) != facts["executables"][key]:
