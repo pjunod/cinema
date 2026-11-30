@@ -39,17 +39,13 @@ pub(crate) fn report() -> (
 /// What each live rolling session's writer reports, for an idempotent
 /// re-create to repeat its current state, not the start's. An entry goes
 /// once its writer is gone.
-fn registry() -> &'static std::sync::Mutex<
+/// Each live rolling session's writer report, and whether it generates.
+type Registry = std::sync::Mutex<
     std::collections::HashMap<String, (tokio::sync::watch::Receiver<RollingHdr10PlusState>, bool)>,
-> {
-    static REGISTRY: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                String,
-                (tokio::sync::watch::Receiver<RollingHdr10PlusState>, bool),
-            >,
-        >,
-    > = std::sync::OnceLock::new();
+>;
+
+fn registry() -> &'static Registry {
+    static REGISTRY: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
     REGISTRY.get_or_init(Default::default)
 }
 

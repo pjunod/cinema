@@ -1538,7 +1538,8 @@ fn rolling_copy_clock_maps_every_later_sample(kind: &str) {
         }
         let mut dts = track.base_decode_time;
         for (sample, _) in fragment.samples_with_bytes(video.id) {
-            let media_pts = u64::try_from(i128::from(dts) + i128::from(sample.cto)).unwrap();
+            let media_pts = u64::try_from(i128::from(dts) + i128::from(sample.cto))
+                .expect("a presented sample");
             assert_eq!(
                 clock.source_pts(media_pts, index == 0),
                 Some(observed[index].pts),

@@ -785,86 +785,6 @@ fn trailer_at(stream: &[u8]) -> Option<usize> {
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Publishing a fixture that is already there must leave a reader holding
-    /// it completely undisturbed — including its platform file identity.
-    ///
-    /// This is the whole of the defect that turned four `vodserve` resurrection
-    /// tests red in CI on a tree that was green here. `SourceFence::unchanged`
-    /// compares an object version built from the platform's stable identity,
-    /// size, and change time. A replacement changes that identity even though
-    /// the open handle keeps reading the same bytes, so the assertion below uses
-    /// the production identity API rather than assuming Unix metadata fields.
-    ///
-    /// A second publisher enters through the same locked absence check as the
-    /// first, so it cannot replace or relink the inode a reader already holds.
-    #[test]
-    fn republishing_a_fixture_leaves_a_held_reader_undisturbed() {
-        let dir = fixture_dir().join(
-            scratch_path(Path::new(""), "publish-race")
-                .file_name()
-                .expect("a name"),
-        );
-        std::fs::create_dir_all(&dir).expect("a directory of our own");
-        let published = dir.join("fixture.mkv");
-        std::fs::write(&published, b"the bytes a reader already holds").expect("first publish");
-
-        // The reader: an open handle plus the object version recorded from it,
-        // exactly as a fence records one before a producer starts.
-        let held = std::fs::File::open(&published).expect("holding the fixture open");
-        let before = crate::fs_secure::local_file_identity(&held).expect("held identity before");
-
-        // The second publisher, arriving after the first one finished.
-        let built = publish_fixture_if_absent(&published, "fixture.mkv", |temporary| {
-            std::fs::write(temporary, b"bytes a second encode produced").expect("second encode");
-        });
-        assert!(
-            !built,
-            "an existing fixture wins without another publication"
-        );
-
-        let after = crate::fs_secure::local_file_identity(&held).expect("held identity after");
-        assert_eq!(
-            before, after,
-            "publishing must not alter the object identity a reader is holding"
-        );
-        assert_eq!(
-            std::fs::read(&published).expect("reading the published fixture"),
-            b"the bytes a reader already holds",
-            "the fixture that was already published is the one that stays"
-        );
-        std::fs::remove_dir_all(&dir).expect("cleaning up");
-    }
-
-    #[test]
-    fn publication_lock_excludes_an_independent_file_handle() {
-        let dir = fixture_dir().join(
-            scratch_path(Path::new(""), "publication-lock")
-                .file_name()
-                .expect("a name"),
-        );
-        let first = fixture_publication_lock(&dir);
-        let second = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(dir.join(".publication.lock"))
-            .expect("opening the lock through another handle");
-        assert!(
-            second.try_lock().is_err(),
-            "another process handle must not pass the publication boundary"
-        );
-        drop(first);
-        second
-            .lock()
-            .expect("the next publisher proceeds after the owner exits");
-        drop(second);
-        std::fs::remove_dir_all(&dir).expect("cleaning up");
-    }
-}
-
 /// A stripped rolling copy of `source(kind)` from `start_seconds`, made by the
 /// production picture-clock recipe (`copy_pipe_args_with_picture_clock`) with
 /// its audio muxed beside it, and FFmpeg's record of every picture it copied.
@@ -994,4 +914,84 @@ pub fn format_start_seconds(path: &Path) -> f64 {
         .trim()
         .parse()
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Publishing a fixture that is already there must leave a reader holding
+    /// it completely undisturbed — including its platform file identity.
+    ///
+    /// This is the whole of the defect that turned four `vodserve` resurrection
+    /// tests red in CI on a tree that was green here. `SourceFence::unchanged`
+    /// compares an object version built from the platform's stable identity,
+    /// size, and change time. A replacement changes that identity even though
+    /// the open handle keeps reading the same bytes, so the assertion below uses
+    /// the production identity API rather than assuming Unix metadata fields.
+    ///
+    /// A second publisher enters through the same locked absence check as the
+    /// first, so it cannot replace or relink the inode a reader already holds.
+    #[test]
+    fn republishing_a_fixture_leaves_a_held_reader_undisturbed() {
+        let dir = fixture_dir().join(
+            scratch_path(Path::new(""), "publish-race")
+                .file_name()
+                .expect("a name"),
+        );
+        std::fs::create_dir_all(&dir).expect("a directory of our own");
+        let published = dir.join("fixture.mkv");
+        std::fs::write(&published, b"the bytes a reader already holds").expect("first publish");
+
+        // The reader: an open handle plus the object version recorded from it,
+        // exactly as a fence records one before a producer starts.
+        let held = std::fs::File::open(&published).expect("holding the fixture open");
+        let before = crate::fs_secure::local_file_identity(&held).expect("held identity before");
+
+        // The second publisher, arriving after the first one finished.
+        let built = publish_fixture_if_absent(&published, "fixture.mkv", |temporary| {
+            std::fs::write(temporary, b"bytes a second encode produced").expect("second encode");
+        });
+        assert!(
+            !built,
+            "an existing fixture wins without another publication"
+        );
+
+        let after = crate::fs_secure::local_file_identity(&held).expect("held identity after");
+        assert_eq!(
+            before, after,
+            "publishing must not alter the object identity a reader is holding"
+        );
+        assert_eq!(
+            std::fs::read(&published).expect("reading the published fixture"),
+            b"the bytes a reader already holds",
+            "the fixture that was already published is the one that stays"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleaning up");
+    }
+
+    #[test]
+    fn publication_lock_excludes_an_independent_file_handle() {
+        let dir = fixture_dir().join(
+            scratch_path(Path::new(""), "publication-lock")
+                .file_name()
+                .expect("a name"),
+        );
+        let first = fixture_publication_lock(&dir);
+        let second = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(".publication.lock"))
+            .expect("opening the lock through another handle");
+        assert!(
+            second.try_lock().is_err(),
+            "another process handle must not pass the publication boundary"
+        );
+        drop(first);
+        second
+            .lock()
+            .expect("the next publisher proceeds after the owner exits");
+        drop(second);
+        std::fs::remove_dir_all(&dir).expect("cleaning up");
+    }
 }

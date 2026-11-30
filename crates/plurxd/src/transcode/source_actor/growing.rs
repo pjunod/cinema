@@ -1344,6 +1344,19 @@ impl TranscodeManager {
     }
 }
 
+/// The first video stream's time base in a probe, as `(num, den)`.
+fn source_video_time_base(probe: Option<&str>) -> Option<(u32, u32)> {
+    let document: serde_json::Value = serde_json::from_str(probe?).ok()?;
+    let stream = crate::hdr10plus_generation::video_stream_index(probe?)?;
+    let (num, den) = document["streams"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["index"].as_u64() == Some(stream as u64))?["time_base"]
+        .as_str()?
+        .split_once('/')?;
+    Some((num.parse().ok()?, den.parse().ok()?))
+}
+
 #[cfg(test)]
 mod activity_tests {
     use super::*;
@@ -1372,17 +1385,4 @@ mod activity_tests {
         assert!(!activity.expired_at(exchange + lease));
         assert!(activity.expired_at(again + lease));
     }
-}
-
-/// The first video stream's time base in a probe, as `(num, den)`.
-fn source_video_time_base(probe: Option<&str>) -> Option<(u32, u32)> {
-    let document: serde_json::Value = serde_json::from_str(probe?).ok()?;
-    let stream = crate::hdr10plus_generation::video_stream_index(probe?)?;
-    let (num, den) = document["streams"]
-        .as_array()?
-        .iter()
-        .find(|entry| entry["index"].as_u64() == Some(stream as u64))?["time_base"]
-        .as_str()?
-        .split_once('/')?;
-    Some((num.parse().ok()?, den.parse().ok()?))
 }

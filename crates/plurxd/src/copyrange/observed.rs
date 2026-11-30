@@ -951,6 +951,61 @@ fn observation_error(error: plurx_core::segplan::observed_range::ObservationErro
     }
 }
 
+/// Write the generated message into both twins of one pair. `Ok(Err(_))`:
+/// the pair cannot be timed or written and was left as it was (the caller
+/// fails the copy, whose identity names the scan). `Err(_)`: the canonical
+/// twin was written but the AV twin refused, so the pair no longer matches.
+fn write_generated_pair(
+    generation: &plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration,
+    clock: &SourceFragmentClock,
+    canonical_init: &Init,
+    av_init: &Init,
+    canonical: &mut TrimmedFragment,
+    av: &mut Fragment,
+) -> Result<Result<(), &'static str>, String> {
+    let source_time_base = (
+        clock.first_packet.time_base_num,
+        clock.first_packet.time_base_den,
+    );
+    if source_time_base != generation.time_base {
+        return Ok(Err("hdr10plus_scan_time_base"));
+    }
+    let timed = |init: &Init, fragment: &Fragment| {
+        let video = init.video()?;
+        Some(plurx_core::transcode::dv_refit_serve::SourceClock {
+            track_timescale: video.timescale,
+            track_ticks: i128::from(fragment.track(video.id)?.base_decode_time),
+            source_pts: clock.first_packet.dts,
+            source_time_base,
+        })
+    };
+    let (Some(canonical_clock), Some(av_clock)) =
+        (timed(canonical_init, canonical.kept()), timed(av_init, av))
+    else {
+        return Ok(Err("hdr10plus_no_video_track"));
+    };
+    let payload = |clock: plurx_core::transcode::dv_refit_serve::SourceClock| {
+        move |time: fmp4::SampleTime| {
+            let pts = clock
+                .source_pts(time.presentation())
+                .map_err(|error| fmp4::Fmp4Error::Unsupported(error.to_string()))?;
+            Ok(crate::hdr10plus_copy_serving::payload_at(generation, pts))
+        }
+    };
+    if fmp4::write_st2094_40_fragment(
+        canonical.kept_mut(),
+        canonical_init,
+        payload(canonical_clock),
+    )
+    .is_err()
+    {
+        return Ok(Err("hdr10plus_write_refused"));
+    }
+    fmp4::write_st2094_40_fragment(av, av_init, payload(av_clock))
+        .map(|_| Ok(()))
+        .map_err(|error| format!("copy_hdr10plus_pair:{error}"))
+}
+
 #[cfg(test)]
 mod hold_tests {
     use super::{admission_charge, CopyMuxEvent, ObservedCopyMux};
@@ -1573,59 +1628,4 @@ mod hold_tests {
             Some("copy_hevc_inspection_failed")
         );
     }
-}
-
-/// Write the generated message into both twins of one pair. `Ok(Err(_))`:
-/// the pair cannot be timed or written and was left as it was (the caller
-/// fails the copy, whose identity names the scan). `Err(_)`: the canonical
-/// twin was written but the AV twin refused, so the pair no longer matches.
-fn write_generated_pair(
-    generation: &plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration,
-    clock: &SourceFragmentClock,
-    canonical_init: &Init,
-    av_init: &Init,
-    canonical: &mut TrimmedFragment,
-    av: &mut Fragment,
-) -> Result<Result<(), &'static str>, String> {
-    let source_time_base = (
-        clock.first_packet.time_base_num,
-        clock.first_packet.time_base_den,
-    );
-    if source_time_base != generation.time_base {
-        return Ok(Err("hdr10plus_scan_time_base"));
-    }
-    let timed = |init: &Init, fragment: &Fragment| {
-        let video = init.video()?;
-        Some(plurx_core::transcode::dv_refit_serve::SourceClock {
-            track_timescale: video.timescale,
-            track_ticks: i128::from(fragment.track(video.id)?.base_decode_time),
-            source_pts: clock.first_packet.dts,
-            source_time_base,
-        })
-    };
-    let (Some(canonical_clock), Some(av_clock)) =
-        (timed(canonical_init, canonical.kept()), timed(av_init, av))
-    else {
-        return Ok(Err("hdr10plus_no_video_track"));
-    };
-    let payload = |clock: plurx_core::transcode::dv_refit_serve::SourceClock| {
-        move |time: fmp4::SampleTime| {
-            let pts = clock
-                .source_pts(time.presentation())
-                .map_err(|error| fmp4::Fmp4Error::Unsupported(error.to_string()))?;
-            Ok(crate::hdr10plus_copy_serving::payload_at(generation, pts))
-        }
-    };
-    if fmp4::write_st2094_40_fragment(
-        canonical.kept_mut(),
-        canonical_init,
-        payload(canonical_clock),
-    )
-    .is_err()
-    {
-        return Ok(Err("hdr10plus_write_refused"));
-    }
-    fmp4::write_st2094_40_fragment(av, av_init, payload(av_clock))
-        .map(|_| Ok(()))
-        .map_err(|error| format!("copy_hdr10plus_pair:{error}"))
 }

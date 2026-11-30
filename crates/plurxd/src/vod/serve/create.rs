@@ -4473,7 +4473,7 @@ impl VodServe {
                 self.shared.store.as_ref(),
                 file,
                 video,
-                crate::hdr10plus_copy_serving::wants_generated(&prepared.request),
+                crate::hdr10plus_copy_serving::wants_generated(prepared.request),
             )
             .await
         } else {
@@ -4978,6 +4978,37 @@ impl VodServe {
     }
 }
 
+/// A stripped copy carrying the title's current generated HDR10+, when its
+/// own index is already built on this node; otherwise the plain strip copy,
+/// so a session never waits on the carrying index (the indexer builds it in
+/// the background, `hdr10plus_copy_serving::index_digest`).
+async fn generated_copy_video(
+    store: &dyn plurx_core::store::Store,
+    file: &plurx_core::domain::MediaFile,
+    video: plurx_core::transcode::CopyVideoOptions,
+    wanted: bool,
+) -> plurx_core::transcode::CopyVideoOptions {
+    let carrying = match crate::hdr10plus_copy_serving::rendition_generated(
+        store, file, video, wanted,
+    )
+    .await
+    {
+        Ok((carrying, Some(_))) => carrying,
+        Ok(_) => return video.with_hdr10plus_generated(None),
+        Err(error) => {
+            tracing::warn!(%error, file_id = file.id, "resolving the generated HDR10+ copy");
+            return video.with_hdr10plus_generated(None);
+        }
+    };
+    match store
+        .fragment_index(file.id, &crate::fragindex::identity_for(file, carrying))
+        .await
+    {
+        Ok(Some(_)) => carrying,
+        _ => video.with_hdr10plus_generated(None),
+    }
+}
+
 #[cfg(test)]
 mod principal_demand_tests {
     use super::*;
@@ -5162,36 +5193,5 @@ mod principal_demand_tests {
             .await
             .expect("no preparation queue")
             .is_empty());
-    }
-}
-
-/// A stripped copy carrying the title's current generated HDR10+, when its
-/// own index is already built on this node; otherwise the plain strip copy,
-/// so a session never waits on the carrying index (the indexer builds it in
-/// the background, `hdr10plus_copy_serving::index_digest`).
-async fn generated_copy_video(
-    store: &dyn plurx_core::store::Store,
-    file: &plurx_core::domain::MediaFile,
-    video: plurx_core::transcode::CopyVideoOptions,
-    wanted: bool,
-) -> plurx_core::transcode::CopyVideoOptions {
-    let carrying = match crate::hdr10plus_copy_serving::rendition_generated(
-        store, file, video, wanted,
-    )
-    .await
-    {
-        Ok((carrying, Some(_))) => carrying,
-        Ok(_) => return video.with_hdr10plus_generated(None),
-        Err(error) => {
-            tracing::warn!(%error, file_id = file.id, "resolving the generated HDR10+ copy");
-            return video.with_hdr10plus_generated(None);
-        }
-    };
-    match store
-        .fragment_index(file.id, &crate::fragindex::identity_for(file, carrying))
-        .await
-    {
-        Ok(Some(_)) => carrying,
-        _ => video.with_hdr10plus_generated(None),
     }
 }

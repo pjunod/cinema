@@ -3171,7 +3171,7 @@ impl TranscodeManager {
         #[cfg(target_os = "linux")]
         let hdr10plus_video_index = hdr10plus_generation
             .as_ref()
-            .and_then(|_| probe_json.as_deref())
+            .and(probe_json.as_deref())
             .and_then(native_copy_video_index);
         let (hdr10plus_writer, hdr10plus_report) = match hdr10plus_generation {
             Some(generation) => {

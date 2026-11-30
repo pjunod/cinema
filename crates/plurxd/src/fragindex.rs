@@ -1036,6 +1036,7 @@ fn filtered_packet_hash(raw: &[u8], pts: i64, time_base: (u32, u32)) -> Result<[
 
 // Erase the bounded child-probe future here: its Send proof is checked at
 // this leaf rather than expanded through every source-publication worker.
+#[allow(clippy::too_many_arguments)] // one index pass's identity and its HDR10+ rewrite
 fn held_filtered_packet_hash<'a>(
     held: (&'a std::fs::File, &'a str, &'a Path, &'a Path),
     stream: u32,
@@ -1138,6 +1139,7 @@ fn held_filtered_packet_hash<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)] // one index pass's identity and its HDR10+ rewrite
 async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     mut src: R,
     identity: SourceIdentity,
