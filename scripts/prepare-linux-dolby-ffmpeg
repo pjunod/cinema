@@ -16,6 +16,8 @@ TAG = "v8.1.3-1"
 COMMIT = "253db2a7b0a8045c54ce68ce33d7f601229b1822"
 SOURCE_SHA256 = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140"
 SOURCE_URL = f"https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/refs/tags/{TAG}"
+MAT_PATCH = "0002-preserve-pending-truehd-mat.patch"
+MAT_PATCH_SHA256 = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
 
 
 def digest(path):
@@ -26,6 +28,11 @@ def digest(path):
 def prepare(archive, output):
     if digest(archive) != SOURCE_SHA256:
         raise ValueError("pinned Jellyfin source archive checksum mismatch")
+    local_patches = Path(__file__).with_name("linux-video-ffmpeg-patches")
+    dolby = local_patches / "0001-require-current-dolby-state.patch"
+    mat = local_patches / MAT_PATCH
+    if digest(mat) != MAT_PATCH_SHA256:
+        raise ValueError("pinned TrueHD MAT patch checksum mismatch")
     repo = Path(__file__).resolve().parent.parent
     if not output.is_absolute():
         raise ValueError("output must be a new absolute private directory")
@@ -58,9 +65,9 @@ def prepare(archive, output):
     for line in (source / "debian/patches/series").read_text().splitlines():
         if line.strip() and not line.startswith("#"):
             patches.append(source / "debian/patches" / line.split()[0])
-    local = Path(__file__).with_name("linux-video-ffmpeg-patches") / "0001-require-current-dolby-state.patch"
-    shutil.copyfile(local, offer / local.name)
-    for patch in patches + [local]:
+    for patch in (dolby, mat):
+        shutil.copyfile(patch, offer / patch.name)
+    for patch in [*patches, dolby, mat]:
         subprocess.run(["patch", "-p1", "-E", "--batch", "--forward", "-i", str(patch.resolve())],
                        cwd=source, check=True, stdout=subprocess.DEVNULL)
     entry = output / "build-in-upstream-image.sh"
@@ -108,7 +115,8 @@ esac
     facts = {"schema_version": 1, "source_tag": TAG, "source_commit": COMMIT,
              "source_url": SOURCE_URL, "source_sha256": SOURCE_SHA256,
              "upstream_quilt": {p.name: digest(p) for p in patches},
-             "local_patch_sha256": digest(local), "jobs": 2,
+             "local_patch_sha256": digest(dolby), "mat_eof_patch_sha256": MAT_PATCH_SHA256,
+             "jobs": 2,
              "preparer_sha256": digest(Path(__file__)),
              "strict_contract": ["-xerror", "-strict_dovi 1", "-err_detect explode",
                                  "tonemapx apply_dovi=1 require_dovi=1"],
