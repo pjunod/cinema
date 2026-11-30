@@ -1,4 +1,5 @@
 //! Planning audit fixtures and codec refusals; these never mint native receipts.
+use super::super::fixed_probe::{discover_task_plan_sha256, FixedProbeRefinementArmV2};
 use super::super::fixed_probe::{FixedPlanningEngineFileSlotV1, FIXED_PLANNING_ENGINE_MAX_OBJECTS};
 use super::*;
 
@@ -441,6 +442,206 @@ fn seven_member_planning_audit_roundtrips_and_settles_exact_original_owners() {
         settlement
     );
     validate_settlement(&manifest, &envelopes, &settlement).unwrap();
+}
+
+#[test]
+fn refinement_manifest_requires_an_independent_arm_and_exact_sibling_source_copy() {
+    let (mut manifest, envelopes, settlement) = planning_fixture();
+    let original_bytes = codec::encode(&manifest).unwrap();
+    let MemberPlan::LegacyV1 { planned } = &manifest.members[1] else {
+        unreachable!("document root");
+    };
+    let arm = FixedProbeRefinementArmV2 {
+        root_member_id: id(),
+        root_close_operation_id: id(),
+        source_child_owner_id: id(),
+        source_child_close_operation_id: id(),
+        stdout_owner_id: id(),
+        stdout_close_operation_id: id(),
+        diagnostic_owner_id: id(),
+        diagnostic_close_operation_id: id(),
+    };
+    let refinement_root = MemberPlan::LegacyV1 {
+        planned: PlannedMember {
+            member_id: arm.root_member_id.uuid(),
+            ..planned.clone()
+        },
+    };
+    let MemberPlan::FixedProbeDiscoverSourceV1 { slot, source } = &mut manifest.members[4] else {
+        unreachable!("planning source");
+    };
+    source.version = 2;
+    source.planned_copies.push(SourceCopy {
+        copy_id: id(),
+        owner: CopyOwner::OwnedRoot {
+            graph_id: manifest.graph_id,
+            root_member_id: arm.root_member_id,
+        },
+        acquisition_operation_id: id(),
+        parent_copy_id: Some(source.planned_copies[0].copy_id),
+    });
+    manifest.members[4] = MemberPlan::FixedProbeDiscoverSourceV2 {
+        slot: slot.clone(),
+        source: source.clone(),
+    };
+    let MemberPlan::FixedProbeDiscoverTaskV1 { slot, task } = &mut manifest.members[5] else {
+        unreachable!("planning probe");
+    };
+    slot.owned_by = Some(arm.root_member_id);
+    task.inventory
+        .pending_io
+        .push(allocation(arm.source_child_owner_id));
+    task.inventory.readers.extend([
+        allocation(arm.stdout_owner_id),
+        allocation(arm.diagnostic_owner_id),
+    ]);
+    manifest.members[5] = MemberPlan::FixedProbeDiscoverTaskV2 {
+        slot: slot.clone(),
+        task: FixedProbeDiscoverTaskV2 {
+            original: task.clone(),
+            hevc_configuration: arm,
+        },
+    };
+    manifest.members.push(refinement_root);
+    let bytes = codec::encode(&manifest).unwrap();
+    assert_eq!(
+        decode_manifest(&bytes).unwrap(),
+        ManifestDocument::V2(manifest.clone())
+    );
+    let ManifestDocument::V2(old) = decode_manifest(&original_bytes).unwrap() else {
+        unreachable!("original planning manifest");
+    };
+    assert_eq!(codec::encode(&old).unwrap(), original_bytes);
+    verify_unneeded_refinement_settlement(&manifest, envelopes, settlement);
+
+    let mut aliased_close = manifest.clone();
+    let MemberPlan::FixedProbeDiscoverTaskV2 { task, .. } = &mut aliased_close.members[5] else {
+        unreachable!("refinement planning probe");
+    };
+    task.hevc_configuration.root_close_operation_id = task.original.document_close_operation_id;
+    assert!(validate_manifest(&aliased_close).is_err());
+
+    let MemberPlan::FixedProbeDiscoverSourceV2 { source, .. } = &mut manifest.members[4] else {
+        unreachable!("refinement planning source");
+    };
+    source.planned_copies[2].parent_copy_id = Some(source.planned_copies[1].copy_id);
+    assert!(validate_manifest(&manifest).is_err());
+}
+
+fn verify_unneeded_refinement_settlement(
+    manifest: &Manifest,
+    mut envelopes: Vec<Envelope>,
+    mut settlement: Settlement,
+) {
+    let MemberPlan::FixedProbeDiscoverSourceV2 { source, .. } = &manifest.members[4] else {
+        unreachable!("refinement source");
+    };
+    let MemberPlan::FixedProbeDiscoverTaskV2 { task, .. } = &manifest.members[5] else {
+        unreachable!("refinement task");
+    };
+    let MemberPlan::LegacyV1 { planned: root } = &manifest.members[7] else {
+        unreachable!("refinement root");
+    };
+    let Some(Observed::FixedProbeDiscoverSourceV1 {
+        source: observed_source,
+    }) = envelopes[4].observed.take()
+    else {
+        unreachable!("held source");
+    };
+    envelopes[4] = Envelope {
+        version: 2,
+        planned: manifest.members[4].clone(),
+        observed: Some(Observed::FixedProbeDiscoverSourceV2 {
+            source: observed_source,
+        }),
+    };
+    let Some(Observed::FixedProbeDiscoverTaskV1 {
+        task: observed_probe,
+    }) = envelopes[5].observed.take()
+    else {
+        unreachable!("original task");
+    };
+    let digest = discover_task_plan_sha256(task).unwrap();
+    envelopes[5] = Envelope {
+        version: 2,
+        planned: manifest.members[5].clone(),
+        observed: Some(Observed::FixedProbeDiscoverTaskV2 {
+            task: FixedProbeDiscoverTaskObservedV2 {
+                member_id: task.original.member_id,
+                plan_sha256: digest.clone(),
+                executable_object_version: observed_probe.executable_object_version,
+                executable_sha256: observed_probe.executable_sha256,
+                build_digest: observed_probe.build_digest,
+            },
+        }),
+    };
+    envelopes.push(Envelope {
+        version: 2,
+        planned: manifest.members[7].clone(),
+        observed: None,
+    });
+    let MemberDisposition::Closed {
+        fact: ClosedFact::FixedProbeDiscoverSourceV1 { holder_id, copies },
+        ..
+    } = &settlement.members[4]
+    else {
+        unreachable!("original source close");
+    };
+    let mut copies = copies.clone();
+    copies.push(CopyClosed::ProvenNeverAcquired {
+        copy: source.planned_copies[2].clone(),
+        operation_id: settlement.operation_id,
+    });
+    settlement.members[4] = MemberDisposition::Closed {
+        member_id: source.member_id,
+        fact: ClosedFact::FixedProbeDiscoverSourceV2 {
+            holder_id: *holder_id,
+            copies,
+        },
+    };
+    let MemberDisposition::Closed {
+        fact:
+            ClosedFact::FixedProbeDiscoverTaskV1 {
+                join_operation_id,
+                owners,
+                ..
+            },
+        ..
+    } = &settlement.members[5]
+    else {
+        unreachable!("original probe close");
+    };
+    settlement.members[5] = MemberDisposition::Closed {
+        member_id: task.original.member_id,
+        fact: ClosedFact::FixedProbeDiscoverTaskV2 {
+            plan_sha256: digest,
+            join_operation_id: *join_operation_id,
+            owners: owners.clone(),
+            hevc_configuration: FixedProbeRefinementClosedV2::NeverEntered {
+                operation_id: settlement.operation_id,
+            },
+        },
+    };
+    settlement.members.push(MemberDisposition::Closed {
+        member_id: task.hevc_configuration.root_member_id,
+        fact: ClosedFact::LegacyNeverAcquiredV1 {
+            planned: root.clone(),
+            operation_id: settlement.operation_id,
+        },
+    });
+    for envelope in &envelopes {
+        validate_envelope(manifest, envelope).unwrap();
+    }
+    validate_settlement(manifest, &envelopes, &settlement).unwrap();
+    validate_planning_settlement_size(&settlement).unwrap();
+
+    let Some(Observed::FixedProbeDiscoverSourceV2 { source: observed }) =
+        &mut envelopes[4].observed
+    else {
+        unreachable!("refinement source observation");
+    };
+    observed.copies.push(source.planned_copies[2].clone());
+    assert!(validate_settlement(manifest, &envelopes, &settlement).is_err());
 }
 
 #[test]

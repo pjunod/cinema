@@ -19,6 +19,7 @@ pub(crate) use fixed_probe::{
     FixedPlanningEngineTaskV1, FixedProbeDiscoverSourceV1, FixedProbeDiscoverTaskObservedV1,
     FixedProbeDiscoverTaskV1, FixedProbeMetadataV1, FixedProbeTaskV1,
 };
+use fixed_probe::{FixedProbeDiscoverTaskObservedV2, FixedProbeDiscoverTaskV2};
 pub(crate) use retained_v2::*;
 use serde::{Deserialize, Serialize};
 pub(crate) use settlement::*;
@@ -427,6 +428,10 @@ pub(crate) enum MemberPlan {
         slot: MemberSlot,
         source: FixedProbeDiscoverSourceV1,
     },
+    FixedProbeDiscoverSourceV2 {
+        slot: MemberSlot,
+        source: FixedProbeDiscoverSourceV1,
+    },
     DirectReadDomainV1 {
         slot: MemberSlot,
         domain: DirectReadDomainPlanV1,
@@ -442,6 +447,10 @@ pub(crate) enum MemberPlan {
     FixedProbeDiscoverTaskV1 {
         slot: MemberSlot,
         task: FixedProbeDiscoverTaskV1,
+    },
+    FixedProbeDiscoverTaskV2 {
+        slot: MemberSlot,
+        task: FixedProbeDiscoverTaskV2,
     },
     FixedPlanningEngineTaskV1 {
         slot: MemberSlot,
@@ -465,16 +474,38 @@ pub(crate) enum MemberPlan {
     },
 }
 impl MemberPlan {
+    pub(crate) fn protected_paths(&self) -> &[String] {
+        match self {
+            Self::LegacyV1 { planned } => &planned.protected_paths,
+            Self::DirectReadDomainV1 { .. } => &[],
+            Self::SourceV1 { slot, .. }
+            | Self::DirectSourceV1 { slot, .. }
+            | Self::FixedProbeDiscoverSourceV1 { slot, .. }
+            | Self::FixedProbeDiscoverSourceV2 { slot, .. }
+            | Self::VodOutputTaskV1 { slot, .. }
+            | Self::FixedProbeTaskV1 { slot, .. }
+            | Self::FixedProbeDiscoverTaskV1 { slot, .. }
+            | Self::FixedProbeDiscoverTaskV2 { slot, .. }
+            | Self::FixedPlanningEngineTaskV1 { slot, .. }
+            | Self::FixedProbeMetadataV1 { slot, .. }
+            | Self::ScratchAssetsV1 { slot, .. }
+            | Self::ScratchAssetsV2 { slot, .. }
+            | Self::ScratchAssetsV3 { slot, .. } => &slot.protected_paths,
+        }
+    }
+
     pub(crate) fn member_id(&self) -> Uuid {
         match self {
             Self::LegacyV1 { planned } => planned.member_id,
             Self::SourceV1 { slot, .. }
             | Self::DirectSourceV1 { slot, .. }
             | Self::FixedProbeDiscoverSourceV1 { slot, .. }
+            | Self::FixedProbeDiscoverSourceV2 { slot, .. }
             | Self::DirectReadDomainV1 { slot, .. }
             | Self::VodOutputTaskV1 { slot, .. }
             | Self::FixedProbeTaskV1 { slot, .. }
             | Self::FixedProbeDiscoverTaskV1 { slot, .. }
+            | Self::FixedProbeDiscoverTaskV2 { slot, .. }
             | Self::FixedPlanningEngineTaskV1 { slot, .. }
             | Self::FixedProbeMetadataV1 { slot, .. }
             | Self::ScratchAssetsV1 { slot, .. }
@@ -487,7 +518,8 @@ impl MemberPlan {
             Self::LegacyV1 { planned } => planned.kind.clone(),
             Self::VodOutputTaskV1 { .. }
             | Self::FixedProbeTaskV1 { .. }
-            | Self::FixedProbeDiscoverTaskV1 { .. } => MemberKind::Task,
+            | Self::FixedProbeDiscoverTaskV1 { .. }
+            | Self::FixedProbeDiscoverTaskV2 { .. } => MemberKind::Task,
             Self::FixedPlanningEngineTaskV1 { .. } => MemberKind::Task,
             _ => MemberKind::TypedResource,
         }
@@ -497,11 +529,15 @@ impl MemberPlan {
             Self::LegacyV1 { planned } => planned.adapter.as_str(),
             Self::SourceV1 { .. } => "source_file",
             Self::DirectSourceV1 { .. } => "direct_source_file",
-            Self::FixedProbeDiscoverSourceV1 { .. } => "fixed_probe_discover_source",
+            Self::FixedProbeDiscoverSourceV1 { .. } | Self::FixedProbeDiscoverSourceV2 { .. } => {
+                "fixed_probe_discover_source"
+            }
             Self::DirectReadDomainV1 { .. } => "direct_read_domain",
             Self::VodOutputTaskV1 { .. } => "vod_output_task",
             Self::FixedProbeTaskV1 { .. } => "fixed_probe_task",
-            Self::FixedProbeDiscoverTaskV1 { .. } => "fixed_probe_discover_task",
+            Self::FixedProbeDiscoverTaskV1 { .. } | Self::FixedProbeDiscoverTaskV2 { .. } => {
+                "fixed_probe_discover_task"
+            }
             Self::FixedPlanningEngineTaskV1 { .. } => "fixed_planning_engine_task",
             Self::FixedProbeMetadataV1 { .. } => "fixed_probe_metadata",
             Self::ScratchAssetsV1 { .. }
@@ -520,10 +556,12 @@ impl MemberPlan {
             Self::SourceV1 { slot, .. }
             | Self::DirectSourceV1 { slot, .. }
             | Self::FixedProbeDiscoverSourceV1 { slot, .. }
+            | Self::FixedProbeDiscoverSourceV2 { slot, .. }
             | Self::DirectReadDomainV1 { slot, .. }
             | Self::VodOutputTaskV1 { slot, .. }
             | Self::FixedProbeTaskV1 { slot, .. }
             | Self::FixedProbeDiscoverTaskV1 { slot, .. }
+            | Self::FixedProbeDiscoverTaskV2 { slot, .. }
             | Self::FixedPlanningEngineTaskV1 { slot, .. }
             | Self::FixedProbeMetadataV1 { slot, .. }
             | Self::ScratchAssetsV1 { slot, .. }
@@ -566,6 +604,9 @@ pub(crate) enum Observed {
     FixedProbeDiscoverSourceV1 {
         source: SourceObserved,
     },
+    FixedProbeDiscoverSourceV2 {
+        source: SourceObserved,
+    },
     VodOutputTaskV1 {
         task: VodOutputTask,
     },
@@ -574,6 +615,9 @@ pub(crate) enum Observed {
     },
     FixedProbeDiscoverTaskV1 {
         task: FixedProbeDiscoverTaskObservedV1,
+    },
+    FixedProbeDiscoverTaskV2 {
+        task: FixedProbeDiscoverTaskObservedV2,
     },
     FixedPlanningEngineTaskV1 {
         task: FixedPlanningEngineTaskObservedV1,
@@ -916,7 +960,8 @@ pub(crate) fn validate_manifest(value: &Manifest) -> Result<(), CustodyError> {
                 }
                 validate_direct_source(source, value)?;
             }
-            MemberPlan::FixedProbeDiscoverSourceV1 { slot, source } => {
+            MemberPlan::FixedProbeDiscoverSourceV1 { slot, source }
+            | MemberPlan::FixedProbeDiscoverSourceV2 { slot, source } => {
                 validate_slot(slot)?;
                 if slot.member_id != source.member_id
                     || slot.owned_by.is_some()
@@ -925,7 +970,11 @@ pub(crate) fn validate_manifest(value: &Manifest) -> Result<(), CustodyError> {
                 {
                     return Err(codec::invalid());
                 }
-                fixed_probe::validate_discover_source(source, value)?;
+                if matches!(member, MemberPlan::FixedProbeDiscoverSourceV2 { .. }) {
+                    fixed_probe::validate_discover_source_v2(source, value)?;
+                } else {
+                    fixed_probe::validate_discover_source(source, value)?;
+                }
             }
             MemberPlan::DirectReadDomainV1 { slot, domain } => {
                 validate_slot(slot)?;
@@ -970,6 +1019,20 @@ pub(crate) fn validate_manifest(value: &Manifest) -> Result<(), CustodyError> {
                     return Err(codec::invalid());
                 }
                 fixed_probe::validate_discover_task(task, value)?;
+            }
+            MemberPlan::FixedProbeDiscoverTaskV2 { slot, task } => {
+                validate_slot(slot)?;
+                let original = &task.original;
+                if slot.member_id != original.member_id
+                    || slot.owned_by != Some(task.hevc_configuration.root_member_id)
+                    || !slot.depends_on.contains(&original.version_root_member_id)
+                    || !slot.depends_on.contains(&original.document_root_member_id)
+                    || !slot.depends_on.contains(&original.source_member_id)
+                    || !slot.protected_paths.is_empty()
+                {
+                    return Err(codec::invalid());
+                }
+                fixed_probe::validate_discover_task_v2(task, value)?;
             }
             MemberPlan::FixedPlanningEngineTaskV1 { slot, task } => {
                 validate_slot(slot)?;
@@ -1135,6 +1198,25 @@ pub(crate) fn validate_envelope_members_ref(
             observed.native_object.validate()?;
         }
         (
+            MemberPlan::FixedProbeDiscoverSourceV2 { source, .. },
+            Some(Observed::FixedProbeDiscoverSourceV2 { source: observed }),
+        ) => {
+            if observed.version != 1
+                || observed.holder_id != source.holder_id
+                || observed.member_id != source.member_id
+                || observed.access != SourceAccess::ReadOnlyRegular
+                || observed.source_association.media_file_id != source.media_file_id
+                || observed.source_association.recipe_source_binding != source.recipe_source_binding
+                || observed.native_object.file_type != FileType::Regular
+                || observed.native_object.filesystem_domain != source.filesystem_domain
+                || observed.copies.is_empty()
+                || !source.planned_copies.starts_with(&observed.copies)
+            {
+                return Err(codec::invalid());
+            }
+            observed.native_object.validate()?;
+        }
+        (
             MemberPlan::FixedProbeDiscoverSourceV1 { source, .. },
             Some(Observed::FixedProbeDiscoverSourceV1 { source: observed }),
         ) => {
@@ -1202,6 +1284,10 @@ pub(crate) fn validate_envelope_members_ref(
             MemberPlan::FixedProbeDiscoverTaskV1 { task, .. },
             Some(Observed::FixedProbeDiscoverTaskV1 { task: observed }),
         ) => fixed_probe::validate_discover_task_observed(task, observed)?,
+        (
+            MemberPlan::FixedProbeDiscoverTaskV2 { task, .. },
+            Some(Observed::FixedProbeDiscoverTaskV2 { task: observed }),
+        ) => fixed_probe::validate_discover_task_observed_v2(task, observed)?,
         (
             MemberPlan::FixedPlanningEngineTaskV1 { task, .. },
             Some(Observed::FixedPlanningEngineTaskV1 { task: observed }),

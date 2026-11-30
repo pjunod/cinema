@@ -3536,6 +3536,23 @@ fn source_frame_projection_is_bounded_selected_and_separate_from_raw_streams() {
     assert!(ProbeProjection::SourceFrames(7).output_limit() <= MAX_PROBE_STDOUT_BYTES);
 }
 
+#[cfg(unix)]
+#[test]
+fn hevc_configuration_projection_limits_data_to_the_absolute_stream() {
+    let raw = ProbeProjection::SourceDocument.arguments();
+    let projection = ProbeProjection::HevcConfiguration(7);
+    let args = projection.arguments();
+    assert!(!raw.iter().any(|arg| arg == "-show_data"));
+    assert!(args.windows(2).any(|pair| pair == ["-select_streams", "7"]));
+    assert!(args.windows(2).any(|pair| pair
+        == [
+            "-show_entries",
+            "stream=index,codec_type,codec_name,extradata"
+        ]));
+    assert!(args.iter().any(|arg| arg == "-show_data"));
+    assert!(projection.output_limit() < ProbeProjection::SourceDocument.output_limit());
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn source_frame_sidecar_keeps_raw_audio_and_refuses_changed_source_probe_or_stream() {

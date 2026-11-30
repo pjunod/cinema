@@ -1576,6 +1576,7 @@ pub(crate) struct FixedProbeRootClosed {
 enum FixedProbeRootOutput {
     Version,
     SourceDocument,
+    HevcConfiguration,
 }
 
 #[cfg(target_os = "linux")]
@@ -1674,6 +1675,9 @@ impl FixedProbeRootClosed {
                 }
                 FixedProbeRootOutput::SourceDocument => {
                     self.inherited_source && self.drained_stdout_bytes <= MAX_SOURCE_DOCUMENT_BYTES
+                }
+                FixedProbeRootOutput::HevcConfiguration => {
+                    self.inherited_source && self.drained_stdout_bytes <= MAX_PROBE_STDOUT_BYTES
                 }
             }
             && self.drained_stderr_bytes <= MAX_PROBE_STDERR_BYTES
@@ -6054,6 +6058,8 @@ struct CollectedProbe {
 enum ProbeProjection {
     Decoder,
     SourceDocument,
+    #[cfg(unix)]
+    HevcConfiguration(u32),
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     SourceFrames(u32),
 }
@@ -6073,6 +6079,12 @@ impl ProbeProjection {
                 "stream=index,codec_type,codec_name,profile,pix_fmt,width,height,sample_aspect_ratio,bits_per_raw_sample,avg_frame_rate,r_frame_rate,field_order,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=side_data_type,rotation,displaymatrix,max_content,max_average,max_luminance",
                 "-show_streams"]),
             Self::SourceDocument => args.extend(["-show_format", "-show_streams", "-show_chapters"]),
+            #[cfg(unix)]
+            Self::HevcConfiguration(_) => args.extend([
+                "-show_entries",
+                "stream=index,codec_type,codec_name,extradata",
+                "-show_data",
+            ]),
             #[cfg(any(target_os = "linux", target_os = "macos", test))]
             Self::SourceFrames(_) => args.extend([
                 "-threads", "1", "-read_intervals", "%+#3", "-show_frames", "-show_entries",
@@ -6080,6 +6092,12 @@ impl ProbeProjection {
             ]),
         }
         let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        #[cfg(unix)]
+        if let Self::HevcConfiguration(index) = self {
+            let mut args = args;
+            args.extend(["-select_streams".to_owned(), index.to_string()]);
+            return args;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", test))]
         if let Self::SourceFrames(index) = self {
             let mut args = args;
@@ -6092,6 +6110,8 @@ impl ProbeProjection {
     fn output_limit(self) -> usize {
         match self {
             Self::Decoder => MAX_PROBE_STDOUT_BYTES,
+            #[cfg(unix)]
+            Self::HevcConfiguration(_) => MAX_PROBE_STDOUT_BYTES,
             // Same bound as the held-source comparison this replaces.
             Self::SourceDocument => MAX_SOURCE_DOCUMENT_BYTES,
             #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -6810,6 +6830,12 @@ impl DecodeFactCache {
         );
         source_outcome?;
         collected.key = Some(key.clone());
+        #[cfg(unix)]
+        if matches!(source.projection, ProbeProjection::HevcConfiguration(_)) {
+            // The refinement document cannot itself supply complete decoder
+            // facts, even if the parser emits additional stream fields.
+            return Ok((collected, DecodeFactLookupResult::MissCollected));
+        }
         #[cfg(any(target_os = "linux", test))]
         if matches!(source.projection, ProbeProjection::SourceFrames(_)) {
             // The lazy sidecar owns its projection-specific cache. Even a
@@ -7560,21 +7586,12 @@ async fn refine_scan_type(
     if needs_hevc_scan_refinement(&facts) {
         // Select only this video stream: a full show_data document also dumps
         // attached fonts and pictures and needlessly consumes the probe bound.
-        let arguments = [
-            "-v",
-            "error",
-            "-select_streams",
-            &facts.input_video_stream().to_string(),
-            "-show_entries",
-            "stream=index,codec_type,codec_name,extradata",
-            "-show_data",
-            "-of",
-            "json",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .chain(strict_source_input())
-        .collect();
+        let arguments = ProbeProjection::HevcConfiguration(facts.input_video_stream())
+            .arguments()
+            .into_iter()
+            .map(OsString::from)
+            .chain(strict_source_input())
+            .collect();
         match collect_refinement_output(probe, source_fd, arguments, deadline, cancelled, work)
             .await
         {
@@ -8071,6 +8088,9 @@ async fn collect_platform(
             collected.original_root = Some(FixedProbeRootClosed {
                 stdout_projection: match projection {
                     ProbeProjection::SourceDocument => FixedProbeRootOutput::SourceDocument,
+                    ProbeProjection::HevcConfiguration(_) => {
+                        FixedProbeRootOutput::HevcConfiguration
+                    }
                     _ => return Err(DecodeFactError::CacheInvariant),
                 },
                 identity,

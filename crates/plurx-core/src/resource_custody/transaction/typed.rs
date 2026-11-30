@@ -391,7 +391,7 @@ pub(super) fn change(
                 // Each copy was already declared/armed before acquisition. A
                 // later actual copy result can only ADD exact slots to the SAME
                 // held file; it cannot replace identity or forget an old copy.
-                // The planning source (parent -> parent+child) grows under the
+                // The planning source grows under the
                 // same rules as an ordinary source; no other kind may grow.
                 let old: v2::Envelope = codec::decode(&json)?;
                 let (before, after) = match (&old.observed, &envelope.observed) {
@@ -402,6 +402,10 @@ pub(super) fn change(
                     | (
                         Some(v2::Observed::FixedProbeDiscoverSourceV1 { source: before }),
                         Some(v2::Observed::FixedProbeDiscoverSourceV1 { source: after }),
+                    )
+                    | (
+                        Some(v2::Observed::FixedProbeDiscoverSourceV2 { source: before }),
+                        Some(v2::Observed::FixedProbeDiscoverSourceV2 { source: after }),
                     ) => (before, after),
                     _ => return Err(codec::invalid()),
                 };

@@ -196,6 +196,18 @@ impl FixedEngineOwnerDispositionV1 {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "state", rename_all = "snake_case")]
+pub(crate) enum FixedProbeRefinementClosedV2 {
+    OriginalJoined {
+        root_close_operation_id: Id,
+        owners: Vec<OwnerClosed>,
+    },
+    NeverEntered {
+        operation_id: Id,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ClosedFact {
     LegacyV1 {
@@ -222,6 +234,10 @@ pub(crate) enum ClosedFact {
         copies: Vec<CopyClosed>,
     },
     FixedProbeDiscoverSourceV1 {
+        holder_id: Id,
+        copies: Vec<CopyClosed>,
+    },
+    FixedProbeDiscoverSourceV2 {
         holder_id: Id,
         copies: Vec<CopyClosed>,
     },
@@ -263,6 +279,12 @@ pub(crate) enum ClosedFact {
     FixedProbeDiscoverTaskNeverAcquiredV1 {
         task: FixedProbeDiscoverTaskV1,
         operation_id: Id,
+    },
+    FixedProbeDiscoverTaskV2 {
+        plan_sha256: String,
+        join_operation_id: Id,
+        owners: Vec<OwnerClosed>,
+        hevc_configuration: FixedProbeRefinementClosedV2,
     },
     FixedPlanningEngineTaskV1 {
         task: FixedPlanningEngineTaskV1,
@@ -590,6 +612,30 @@ where
                     }
                 }
                 (
+                    MemberPlan::FixedProbeDiscoverSourceV2 { source, .. },
+                    ClosedFact::FixedProbeDiscoverSourceV2 { holder_id, copies },
+                ) => {
+                    if *holder_id != source.holder_id
+                        || copies.len() != source.planned_copies.len()
+                        || copies.iter().zip(&source.planned_copies)
+                            .any(|(closed, planned)| closed.copy() != planned)
+                    {
+                        return Err(codec::invalid());
+                    }
+                    let observed = match envelope.observed {
+                        Some(Observed::FixedProbeDiscoverSourceV2 { source }) => source.copies.as_slice(),
+                        _ => &[],
+                    };
+                    for closed in copies {
+                        match closed {
+                            CopyClosed::ActualOwnedClose { copy, .. } if observed.contains(copy) => {}
+                            CopyClosed::ProvenNeverAcquired { copy, operation_id }
+                                if !observed.contains(copy) && *operation_id == value.operation_id => {}
+                            _ => return Err(codec::invalid()),
+                        }
+                    }
+                }
+                (
                     MemberPlan::DirectSourceV1 { source, .. },
                     ClosedFact::DirectSourceV1 { holder_id, copies },
                 ) => {
@@ -677,6 +723,36 @@ where
                             return Err(codec::invalid());
                         }
                     }
+                }
+                (
+                    MemberPlan::FixedProbeDiscoverTaskV2 { task, .. },
+                    ClosedFact::FixedProbeDiscoverTaskV2 {
+                        plan_sha256,
+                        join_operation_id,
+                        owners,
+                        hevc_configuration,
+                    },
+                ) => {
+                    let Some(Observed::FixedProbeDiscoverTaskV2 { task: observed }) =
+                        envelope.observed else { return Err(codec::invalid()); };
+                    fixed_probe::validate_discover_task_observed_v2(task, observed)?;
+                    let original = &task.original;
+                    if plan_sha256 != &observed.plan_sha256
+                        || *join_operation_id == value.operation_id
+                        || !probe_owners_match(owners, [
+                            (original.image_owner_id, original.image_close_operation_id),
+                            (original.snapshot_owner_id, original.snapshot_close_operation_id),
+                            (original.source_child_owner_id, original.source_child_close_operation_id),
+                            (original.version_stdout_owner_id, original.version_stdout_close_operation_id),
+                            (original.stdout_owner_id, original.stdout_close_operation_id),
+                            (original.diagnostic_owner_id, original.diagnostic_close_operation_id),
+                        ])
+                        || ![original.version_root_member_id, original.document_root_member_id]
+                            .into_iter().all(|root| planning_root_joined(value, envelopes.clone(), root))
+                    {
+                        return Err(codec::invalid());
+                    }
+                    validate_hevc_refinement_close(value, envelopes.clone(), task, hevc_configuration)?;
                 }
                 (
                     MemberPlan::FixedProbeDiscoverTaskV1 { task, .. },
@@ -1105,6 +1181,89 @@ fn validate_unentered_planning_roots(
     }
     Ok(())
 }
+
+fn probe_owners_match<const N: usize>(owners: &[OwnerClosed], expected: [(Id, Id); N]) -> bool {
+    owners.len() == N
+        && expected.iter().all(|(id, op)| {
+            owners
+                .iter()
+                .any(|closed| closed.owner_id == *id && closed.operation_id == *op)
+        })
+}
+
+fn planning_root_joined<'a>(
+    settlement: &Settlement,
+    mut envelopes: impl Iterator<Item = EnvelopeRef<'a>>,
+    root: Id,
+) -> bool {
+    let Some(envelope) = envelopes.find(|envelope| envelope.planned.member_id() == root.uuid())
+    else {
+        return false;
+    };
+    let Some(Observed::LegacyV1 { identity }) = envelope.observed else {
+        return false;
+    };
+    settlement.members.iter().any(|member| {
+        matches!(member,
+        MemberDisposition::Closed { member_id, fact: ClosedFact::LegacyV1 { fact } }
+            if *member_id == root && fact.object_identity == identity.object_identity)
+    })
+}
+
+fn validate_hevc_refinement_close<'a>(
+    settlement: &Settlement,
+    envelopes: impl Iterator<Item = EnvelopeRef<'a>>,
+    task: &FixedProbeDiscoverTaskV2,
+    refinement: &FixedProbeRefinementClosedV2,
+) -> Result<(), CustodyError> {
+    let arm = &task.hevc_configuration;
+    let copies = settlement.members.iter().find_map(|member| match member {
+        MemberDisposition::Closed {
+            member_id,
+            fact: ClosedFact::FixedProbeDiscoverSourceV2 { copies, .. },
+        } if *member_id == task.original.source_member_id => Some(copies.as_slice()),
+        _ => None,
+    });
+    let Some([CopyClosed::ActualOwnedClose { .. }, CopyClosed::ActualOwnedClose { .. }, child]) =
+        copies
+    else {
+        return Err(codec::invalid());
+    };
+    if !matches!(child.copy().owner, CopyOwner::OwnedRoot { root_member_id, .. }
+        if root_member_id == arm.root_member_id)
+    {
+        return Err(codec::invalid());
+    }
+    match refinement {
+        FixedProbeRefinementClosedV2::OriginalJoined { root_close_operation_id, owners } => {
+            if *root_close_operation_id != arm.root_close_operation_id
+                || !probe_owners_match(owners, [
+                    (arm.source_child_owner_id, arm.source_child_close_operation_id),
+                    (arm.stdout_owner_id, arm.stdout_close_operation_id),
+                    (arm.diagnostic_owner_id, arm.diagnostic_close_operation_id),
+                ])
+                || !planning_root_joined(settlement, envelopes, arm.root_member_id)
+                || !matches!(child, CopyClosed::ActualOwnedClose { .. })
+            {
+                return Err(codec::invalid());
+            }
+        }
+        FixedProbeRefinementClosedV2::NeverEntered { operation_id } => {
+            if *operation_id != settlement.operation_id
+                || !matches!(child, CopyClosed::ProvenNeverAcquired { operation_id: child_op, .. }
+                    if child_op == operation_id)
+                || !settlement.members.iter().any(|member| matches!(member,
+                    MemberDisposition::Closed {
+                        member_id, fact: ClosedFact::LegacyNeverAcquiredV1 { operation_id: root_op, .. }
+                    } if *member_id == arm.root_member_id && root_op == operation_id))
+            {
+                return Err(codec::invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_unentered_probe_child<'a>(
     settlement: &Settlement,
     mut envelopes: impl Iterator<Item = EnvelopeRef<'a>>,
