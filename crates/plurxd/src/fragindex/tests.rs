@@ -2113,6 +2113,7 @@ async fn a_film_whose_clean_starts_disagree_is_not_vod_presentable() {
         dolby_vision: None,
         dvh1_parameter_sets: Vec::new(),
         dvh1_parameter_sets_malformed: false,
+        repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0c]],
         hdr10_sei: Vec::new(),
     };
@@ -2123,6 +2124,7 @@ async fn a_film_whose_clean_starts_disagree_is_not_vod_presentable() {
         dolby_vision: None,
         dvh1_parameter_sets: Vec::new(),
         dvh1_parameter_sets_malformed: false,
+        repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0d]],
         hdr10_sei: Vec::new(),
     };

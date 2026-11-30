@@ -225,7 +225,9 @@ async function showCensusStill(btn,name){
 // client stall, which reads as a network or encoder problem and sends people
 // to tune the two halves that were working.
 function storageHtml(st){
-  if(!st || !st.ran) return `<span class="muted">measuring…</span> <button class="ghost sm" onclick="remeasureStorage(this)">Measure now</button>`;
+  // Nothing measures storage at start: the measurement reads media from
+  // every library location, so it runs only when an admin asks for it.
+  if(!st || !st.ran) return `<span class="muted">Not measured since this server started.</span> <button class="ghost sm" onclick="remeasureStorage(this)">Measure now</button>`;
   // One line per mount, in columns. The earlier version put "feeds up to 2462
   // Mb/s at realtime" under every row, which restated the number immediately
   // above it in different words and doubled the height of the block for no
@@ -560,7 +562,7 @@ async function saveNodeHwaccel(button){
 function systemStorageCard(sys){
   const storage=sys.storage||{}, mounts=storage.mounts||[];
   const missing=mounts.filter(mount=>mount.read_bps==null).length, suspect=mounts.some(mount=>mount.cache_suspect);
-  const summary=missing?`${missing} location${missing===1?"":"s"} not measured`:suspect?"Read measurement needs attention":"Details";
+  const summary=!storage.ran?"Not measured":missing?`${missing} location${missing===1?"":"s"} not measured`:suspect?"Read measurement needs attention":"Details";
   return `<section class="card system-card system-compact" id="system-storage-card"><details id="system-storage"><summary><span>Storage</span><span class="system-small ${missing||suspect?'system-warn':'muted'}">${esc(summary)}</span></summary><div class="system-detail">${storageHtml(storage)}</div></details></section>`;
 }
 function systemLogsCard(){
