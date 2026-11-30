@@ -13,7 +13,7 @@ import sys
 import tarfile
 import tempfile
 from urllib.error import HTTPError
-from urllib.parse import unquote, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
@@ -58,6 +58,19 @@ def validate_buildinfo(data, package):
         raise ValueError(f".buildinfo does not attest {package.name}")
 
 
+def companion_assets(records, origin):
+    assets = {}
+    for asset in records:
+        name = asset["name"]
+        attachment = asset["uuid"]
+        if name in assets or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", attachment):
+            raise ValueError("duplicate companion attachment or invalid attachment UUID")
+        # The release list yields a tag download URL, but Forgejo can return
+        # 404 on that route for an Actions token reading a private draft.
+        assets[name] = f"{origin}/attachments/{attachment}"
+    return assets
+
+
 def download_companion(directory, staging_id, manifest_digest, origin, project, request):
     if not re.fullmatch(r"[1-9][0-9]*", staging_id):
         raise ValueError("expected the numeric private staging release ID")
@@ -72,19 +85,7 @@ def download_companion(directory, staging_id, manifest_digest, origin, project, 
     if not staged["draft"] or not re.fullmatch(r"cinema-runtime-staging-[a-f0-9-]+", tag):
         raise ValueError("the source must be a dedicated private staging draft")
     with request(f"{project}/releases/{staging_id}/assets") as response:
-        records = json.load(response)
-
-    repo = os.environ["FORGEJO_REPOSITORY"]
-    prefix = f"{origin}/{repo}/releases/download/{tag}/"
-    assets = {}
-    for asset in records:
-        name = asset["name"]
-        url = asset["browser_download_url"]
-        if name in assets or unquote(urlsplit(url).path) != urlsplit(prefix + name).path:
-            raise ValueError("unexpected staging asset path")
-        if not url.startswith(prefix) or urlsplit(url).query or urlsplit(url).fragment:
-            raise ValueError("staging asset URL escaped its private release")
-        assets[name] = url
+        assets = companion_assets(json.load(response), origin)
 
     directory.parent.mkdir(parents=True, exist_ok=True)
     directory.mkdir()
@@ -249,7 +250,11 @@ def attach(directory, staging_id=None):
         raise ValueError(f"{tag} belongs to a different source commit")
     assets_url = f"{api}/{release['id']}/assets"
     with request(assets_url) as response:
-        assets = {row["name"]: row["browser_download_url"] for row in json.load(response)}
+        recorded = json.load(response)
+    if staging_id is None:
+        assets = {row["name"]: row["browser_download_url"] for row in recorded}
+    else:
+        assets = companion_assets(recorded, origin)
     if assets.keys() - files.keys() or (not release["draft"] and assets.keys() != files.keys()):
         raise ValueError(f"{tag} has an unexpected asset list")
     for name, path in files.items():
@@ -273,9 +278,8 @@ def attach(directory, staging_id=None):
             pass
     def verify_companion_assets():
         with request(assets_url) as response:
-            recorded = json.load(response)
-        uploaded = {row["name"]: row["browser_download_url"] for row in recorded}
-        if set(uploaded) != set(files) or len(uploaded) != len(recorded):
+            uploaded = companion_assets(json.load(response), origin)
+        if set(uploaded) != set(files):
             raise ValueError(f"{tag} has an incomplete or ambiguous attachment set")
         for name, path in files.items():
             with path.open("rb") as local, request(uploaded[name]) as remote:
@@ -306,5 +310,7 @@ if __name__ == "__main__":
                 attach(Path(work) / "capsule", opts.staging_id)
         else:
             attach(opts.directory)
+    except HTTPError as error:
+        sys.exit(f"attach-apt-release: Forgejo {urlsplit(error.url).path}: HTTP {error.code}")
     except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"attach-apt-release: {error}")

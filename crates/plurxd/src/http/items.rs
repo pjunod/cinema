@@ -209,7 +209,11 @@ pub async fn reevaluate_m7(
     if state.store.get_item(id).await?.is_none() {
         return Err(ApiError::NotFound("item"));
     }
-    if state.m7_experiment_dir.is_none() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let m7_configured = state.m7_experiment_dir.is_some();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let m7_configured = false;
+    if !m7_configured {
         return Err(ApiError::Conflict(
             "M7 is not configured on this server".into(),
         ));
