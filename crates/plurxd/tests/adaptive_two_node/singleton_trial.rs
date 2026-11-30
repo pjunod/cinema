@@ -480,6 +480,7 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
         .build()
         .expect("fixture HTTP client");
     wait_ready(&client, &mut node, http).await;
+    node.wait_for_boot_caption_probe().await;
     assert!(
         data.join("hiqlite/activation.json").is_file(),
         "Hiqlite must activate"
@@ -661,14 +662,28 @@ async fn trial_beside_incumbent(
 
     // The incumbent is not stopped. The qualified recipe's second Create
     // must admit its trial beside it, not wait for or replace it.
+    let limits = std::env::var("PLURX_NATIVE_CGROUP_LEAF_LIMITS")
+        .expect("the overlap fixture requires explicit producer leaf limits");
+    let (memory, tasks) = limits
+        .split_once(',')
+        .expect("configured native leaf limits");
+    let producer_limits = |leaf: &Path| {
+        [("memory.max", memory), ("pids.max", tasks)]
+            .into_iter()
+            .all(|(control, expected)| {
+                std::fs::read_to_string(leaf.join(control))
+                    .is_ok_and(|actual| actual.trim() == expected)
+            })
+    };
+    assert!(producer_limits(&incumbent_leaf));
     let (trial, (trial_leaf, during)) = tokio::join!(
         viewer.start(file_id, "trial-beside-incumbent", node),
         async {
             let deadline = Instant::now() + VIEWER_PREPARATION_BUDGET;
             loop {
-                if let Some(leaf) =
-                    native_leaves(delegated).find(|leaf| leaf != &incumbent_leaf && populated(leaf))
-                {
+                if let Some(leaf) = native_leaves(delegated).find(|leaf| {
+                    leaf != &incumbent_leaf && populated(leaf) && producer_limits(leaf)
+                }) {
                     assert!(
                         populated(&incumbent_leaf),
                         "both original producers must be live"
@@ -708,18 +723,7 @@ async fn trial_beside_incumbent(
         populated(&trial_leaf),
         "the verified trial must retain its original leaf"
     );
-    if let Ok(limits) = std::env::var("PLURX_NATIVE_CGROUP_LEAF_LIMITS") {
-        let (memory, tasks) = limits
-            .split_once(',')
-            .expect("configured native leaf limits");
-        for leaf in [&incumbent_leaf, &trial_leaf] {
-            for (control, expected) in [("memory.max", memory), ("pids.max", tasks)] {
-                let actual = std::fs::read_to_string(leaf.join(control))
-                    .expect("read original kernel ceiling");
-                assert_eq!(actual.trim(), expected, "original leaf {control}");
-            }
-        }
-    }
+    assert!(producer_limits(&incumbent_leaf) && producer_limits(&trial_leaf));
     viewer.play(&trial).await;
     // Both viewers are still served after adoption.
     let after = viewer.play_segment(&incumbent, 2).await;
