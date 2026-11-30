@@ -779,6 +779,10 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_title_demands",
     "dv_title_demands_through",
     "dv_title_demand_for_file",
+    "request_dv_title_prepare",
+    "dv_title_prepared_files",
+    "dv_title_prepare_until",
+    "active_file_job",
     "bind_dv_title_demand",
     "carry_forward_dv_title_verdicts",
     "publish_dv_title_job",
@@ -13868,16 +13872,18 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
     // The v1 store: v1 source owners, the two-slot claim effects, and a
     // live job reader recorded only by its job and its reservation.
     use queue_fixture::{
-        published_title_v2_restore_plan, title_fixture_shape, TITLE_FIXTURE_SHAPE_SQL,
+        published_title_v2_restore_plan, published_title_v3_restore_plan, title_fixture_shape,
+        TITLE_FIXTURE_SHAPE_SQL,
     };
     assert_eq!(
         extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
-        title_fixture_shape(3)
+        title_fixture_shape(4)
     );
-    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
     let mut rewind = replicated_source_lease_rewind(&client)
         .await
         .expect("current store has a lease tail");
+    rewind.extend(published_title_v3_restore_plan());
     rewind.extend(published_title_v2_restore_plan());
     client
         .txn(
@@ -13938,9 +13944,9 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
     drop((first, second));
     assert_eq!(
         extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
-        title_fixture_shape(3)
+        title_fixture_shape(4)
     );
-    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
     assert_eq!(text(&client, lease_version).await, ["2"], "expanded");
     assert!(
         text(&client, claim_effects).await[0].contains("NOT LIKE 'source_io%'"),
@@ -14376,14 +14382,14 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         &tail_counts,
         &tail_markers,
     );
-    require_replicated_fixture_marker(client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(client, "dv_title_jobs_schema", 4).await;
     require_replicated_fixture_marker(client, "library_annotations_schema", 1).await;
     require_replicated_fixture_marker(client, "subtitle_translation_schema", 1).await;
     require_replicated_fixture_marker(client, "subtitle_managed_schema", 7).await;
     let title_shape = extension_shape(client, queue_fixture::TITLE_FIXTURE_SHAPE_SQL).await;
     let title_marker: Vec<I64Value> = client
         .query_consistent_map(
-            "SELECT count(*) AS value FROM dv_title_jobs_schema WHERE singleton=1 AND version=3",
+            "SELECT count(*) AS value FROM dv_title_jobs_schema WHERE singleton=1 AND version=4",
             hiqlite::params!(),
         )
         .await
@@ -14407,7 +14413,7 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     let m7_drops = validated_empty_m7_rewind(&m7_shape, m7_counts[0].value);
     let title_drops = queue_fixture::validated_empty_title_rewind(
         &title_shape,
-        3,
+        4,
         title_marker[0].value,
         title_data[0].value,
     );
@@ -22928,7 +22934,14 @@ fn contract_inventory_matches_every_store_method() {
     // reconciles a failed core under the current operation epoch.
     // 660 -> 662: split TrueHD reads the latest job on its target node and
     // publishes its sealed soundtrack only for the current source-owning claim.
-    assert_eq!(declared.len(), 662, "review the Store method count");
+    // 662 -> 666: `BackgroundJobStore`'s `request_dv_title_prepare`,
+    // `dv_title_prepared_files` and `dv_title_prepare_until` keep the item
+    // window's Prepare request on the title's demand row, and
+    // `active_file_job` reads a file's in-flight job for the Picture row.
+    // Named in BACKGROUND_JOB_METHODS and exercised on both backends by
+    // dv_title_jobs::title_prepare_request_*. No new trait or supertrait of
+    // `Store`.
+    assert_eq!(declared.len(), 666, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
