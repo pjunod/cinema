@@ -1389,6 +1389,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::dv_m7_outcomes::SCHEMA,
     // v144: preserve the legacy rate-admission outcome and candidate ledger.
     super::dv_m7_attempts::SQLITE_SUPERSESSION_MIGRATION,
+    // v145: a viewer's Prepare request on the title's demand row.
+    super::dv_title_jobs::MIGRATION_V4,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

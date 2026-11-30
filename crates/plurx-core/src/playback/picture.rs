@@ -64,6 +64,9 @@ pub enum TitleScan {
     Recorded,
     /// A scan job is queued or running.
     Pending { job_id: String, running: bool },
+    /// A viewer pressed Prepare and no job has started yet: the title is
+    /// ahead of the maintenance walk until its request expires.
+    Requested,
     /// Nothing recorded and nothing queued.
     NotQueued,
     /// Not a source the title scan reads.
@@ -202,6 +205,7 @@ fn stages_for(destination: DvDestination, scan: &TitleScan) -> Vec<PictureStage>
             Some(if *running { "Running" } else { "Queued" }.to_owned()),
             Some(job_id.clone()),
         ),
+        TitleScan::Requested => (StageState::Current, Some("Requested".to_owned()), None),
         TitleScan::NotQueued => (StageState::Todo, Some("Not queued".to_owned()), None),
     };
     let scanned = scan_state == StageState::Done;
@@ -298,6 +302,12 @@ pub fn picture_outlook(facts: &PictureFacts<'_>) -> PictureOutlook {
                     stages,
                     ..plain(now)
                 },
+                TitleScan::Requested => PictureOutlook {
+                    next: Some(format!("Preparing {what} · title scan requested")),
+                    state: PictureState::Preparing,
+                    stages,
+                    ..plain(now)
+                },
                 TitleScan::Recorded | TitleScan::NotApplicable => PictureOutlook {
                     next: Some(format!("{what} seconds after Play starts")),
                     state: PictureState::UpgradesInPlay,
@@ -390,6 +400,31 @@ mod tests {
         assert_eq!(row.stages[0].state, StageState::Current);
         assert_eq!(row.stages[0].job_id.as_deref(), Some("job-1"));
         assert_eq!(row.stages[0].detail.as_deref(), Some("Queued"));
+    }
+
+    #[test]
+    fn a_requested_scan_reads_as_preparing_before_its_job_starts() {
+        let row = picture_outlook(&PictureFacts {
+            source: p7_fel(None),
+            delivered: dv(8),
+            upgrade: UpgradeOutlook::Admitted {
+                destination: DvDestination::Profile81,
+                display_target_nits: None,
+            },
+            title_scan: TitleScan::Requested,
+        });
+        assert_eq!(row.state, PictureState::Preparing);
+        assert_eq!(
+            row.next.as_deref(),
+            Some("Preparing Full FEL · title scan requested")
+        );
+        assert_eq!(
+            row.action, None,
+            "a requested scan offers no second Prepare"
+        );
+        assert_eq!(row.stages[0].state, StageState::Current);
+        assert_eq!(row.stages[0].detail.as_deref(), Some("Requested"));
+        assert_eq!(row.stages[0].job_id, None);
     }
 
     #[test]
@@ -490,9 +525,9 @@ mod tests {
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::NotApplicable,
         });
-        let json = serde_json::to_value(&row).unwrap();
+        let json = serde_json::to_value(&row).expect("row JSON");
         assert_eq!(json, serde_json::json!({"now": "SDR", "state": "none"}));
-        let prepare = serde_json::to_value(PictureState::CanPrepare).unwrap();
+        let prepare = serde_json::to_value(PictureState::CanPrepare).expect("state JSON");
         assert_eq!(prepare, "can_prepare");
     }
 }

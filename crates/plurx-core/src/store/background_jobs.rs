@@ -3366,6 +3366,26 @@ pub trait BackgroundJobStore: Send + Sync {
         file_id: i64,
         now_ms: i64,
     ) -> Result<Option<super::dv_title_jobs::TitleDemand>, StoreError>;
+    /// Record a viewer's Prepare request on the title's demand row; see
+    /// `dv_title_jobs::request_prepare`. Not a waiter: nothing settles or
+    /// cancels the title when the request lapses.
+    async fn request_dv_title_prepare(
+        &self,
+        request: super::dv_title_jobs::PrepareTitleRequest,
+    ) -> Result<super::dv_title_jobs::PrepareTitleOutcome, StoreError>;
+    /// Unexpired Prepare requests after the (expiry, revision) cursor.
+    async fn dv_title_prepared_files(
+        &self,
+        after: (i64, i64),
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<super::dv_title_jobs::PreparedTitle>, StoreError>;
+    /// The expiry of the unexpired Prepare request on `file_id`, if any.
+    async fn dv_title_prepare_until(
+        &self,
+        file_id: i64,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError>;
     async fn bind_dv_title_demand(
         &self,
         revision: i64,
@@ -4627,6 +4647,27 @@ LIMIT 1
         )
         .await?
         .pop())
+    }
+    async fn request_dv_title_prepare(
+        &self,
+        request: super::dv_title_jobs::PrepareTitleRequest,
+    ) -> Result<super::dv_title_jobs::PrepareTitleOutcome, StoreError> {
+        super::dv_title_jobs::request_prepare(self, request).await
+    }
+    async fn dv_title_prepared_files(
+        &self,
+        after: (i64, i64),
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<super::dv_title_jobs::PreparedTitle>, StoreError> {
+        super::dv_title_jobs::prepared(self, after, now_ms, limit).await
+    }
+    async fn dv_title_prepare_until(
+        &self,
+        file_id: i64,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        super::dv_title_jobs::prepare_until(self, file_id, now_ms).await
     }
     async fn bind_dv_title_demand(
         &self,

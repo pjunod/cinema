@@ -8846,6 +8846,116 @@ async fn preparation_status_is_viewer_readable_and_does_not_enqueue_work() {
     );
 }
 
+/// Any signed-in viewer may Prepare a Dolby Vision title; a repeat joins the
+/// standing request, which the Picture row's state then reads. Files the
+/// title scan does not read are refused with a typed reason.
+#[tokio::test]
+async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
+    use plurx_core::domain::{DolbyVisionFacts, ItemKind, NewItem, ProbeResult};
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let movie = state
+        .store
+        .insert_item(&NewItem {
+            library_id: seed.lib,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Profile 7 Prepare".into(),
+            year: Some(2026),
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("movie");
+    let probe = ProbeResult {
+        container: Some("mkv".into()),
+        video_codec: Some("hevc".into()),
+        dolby_vision: DolbyVisionFacts {
+            profile: Some(7),
+            el_present: Some(true),
+            rpu_present: Some(true),
+            ..Default::default()
+        },
+        raw_json: Some(r#"{"streams":[]}"#.into()),
+        ..Default::default()
+    };
+    let file = state
+        .store
+        .upsert_file(movie, "/media/prepare/profile7.mkv", 8_000, 100, &probe)
+        .await
+        .expect("DV file");
+    state
+        .store
+        .upsert_file(movie, "/media/prepare/profile7.mkv", 8_000, 100, &probe)
+        .await
+        .expect("fresh probe");
+    let uri = format!("/api/v1/files/{file}/enhancements/prepare");
+    assert_eq!(
+        call(&app, post(&uri, None, json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _) = call(
+        &app,
+        post(
+            "/api/v1/users",
+            Some(&admin),
+            json!({"username":"viewer","password":"longenough"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, login) = call(
+        &app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({"username":"viewer","password":"longenough"}),
+        ),
+    )
+    .await;
+    let viewer = login["token"].as_str().expect("viewer token");
+    let (status, requested) = call(&app, post(&uri, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    assert_eq!(requested["state"], "requested");
+    assert_eq!(requested["file_id"], file.to_string());
+    let expires = requested["expires_at_ms"].as_i64().expect("expiry");
+    let (status, joined) = call(&app, post(&uri, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    assert_eq!(joined["state"], "joined");
+    assert_eq!(joined["expires_at_ms"], expires);
+    assert!(
+        state
+            .store
+            .active_file_job(
+                plurx_core::store::background_jobs::JobKind::DvTitleScan,
+                file
+            )
+            .await
+            .expect("jobs")
+            .is_none(),
+        "the request is a dispatch hint; the worker enqueues and claims"
+    );
+
+    let plain = format!("/api/v1/files/{}/enhancements/prepare", seed.file);
+    let (status, refused) = call(&app, post(&plain, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "enhancement_not_applicable");
+    assert_eq!(
+        call(
+            &app,
+            post(
+                "/api/v1/files/999999/enhancements/prepare",
+                Some(viewer),
+                json!({})
+            )
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
 #[tokio::test]
 async fn user_management_lifecycle_and_lockout_guards() {
     let app = test_app();

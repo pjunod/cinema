@@ -67,11 +67,25 @@ Enqueueing alone is not enough. Title-scan jobs are not left in a queue for
 any worker to take: the title dispatcher in `source_probe` enqueues a job and
 claims it in the same step, choosing from live viewer demands, the in-memory
 native prewarm target, or the maintenance walk. A bare queued job would wait
-until the walk reaches the file. Prepare therefore needs a durable demand the
-dispatcher reads after live viewers and before the maintenance page — a
-waiter row with its own consumer kind (not `playback_qualification`, which
-takes foreground priority), settled when the scan publishes. T3 designs that
-against `dv_title_jobs.rs` and the waiter triggers on both backends.
+until the walk reaches the file. Prepare therefore records a durable request
+the dispatcher reads after live viewers and before the maintenance page:
+`prepare_until_ms` on the title's own `dv_title_jobs_demand` row (title
+schema v4, both backends). `POST /files/{id}/enhancements/prepare` sets it
+for 12 hours in one write that also enforces a cluster-wide cap of 64
+standing requests; a repeat joins the standing request. A scanner rotation
+carries it to the new row through the bind command, and publication or a
+settled generation clears it. Each node walks the unexpired requests oldest
+expiry first, starts one as a targeted title (like the native prewarm, under
+maintenance's ordinary admission, never the viewer class) and backs a title
+it could not start off for 30 s. Until a worker picks it up, the Picture row
+reads "title scan requested".
+
+It is not a waiter row. A waiter is consumer interest in one job: it needs
+the job (and so a scanner digest the HTTP node does not have) before it can
+exist, and the queue's maintenance cancels a job whose only waiters lapse,
+which would settle the title's demand on expiry and make Prepare's own
+timeout read as a scan verdict. The demand row already is the title's
+durable outbox; the request is one more fact on it.
 
 What Prepare cannot do: the Profile 8.1 FEL reconstruction's recipe
 measurement needs the frozen play plan, so it still runs on first play. The

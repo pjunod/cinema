@@ -11,6 +11,7 @@ pub(crate) mod annotations;
 mod auth;
 pub(crate) mod background_jobs;
 pub(crate) mod curation;
+mod enhancement_work;
 pub(crate) mod playback_devices;
 mod preparation;
 pub(crate) use auth::{LoginThrottle, PasswordCapacity};
@@ -474,6 +475,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/rows/{id}"
         | "/api/v1/rows/{id}/items"
         | "/api/v1/files/{id}/preparation"
+        | "/api/v1/files/{id}/enhancements/prepare"
         | "/api/v1/files/{id}/analysis"
         | "/api/v1/files/{id}/dv-conversion"
         | "/api/v1/files/{id}/timeline-annotations/{kind}"
@@ -1842,6 +1844,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/dv-conversions", get(dv_disk::status))
         .route("/files/{id}/preparation", get(preparation::status))
+        .route(
+            "/files/{id}/enhancements/prepare",
+            post(enhancement_work::prepare),
+        )
         .route("/analysis/summary", get(analysis::summary))
         .route(
             "/analysis/coverage",

@@ -5,15 +5,16 @@
 //! the row rides on it: the same verdict Play reaches, plus the processed
 //! upgrade the create path would attempt after the first frame and the state
 //! of the title scan that upgrade is better with. Reads only — a stored
-//! planning snapshot and one file-scoped job lookup, and only for Dolby
-//! Vision sources. Nothing here starts work.
+//! planning snapshot, one file-scoped job lookup and, with no job, the
+//! title's Prepare request, and only for Dolby Vision sources. Nothing here
+//! starts work.
 
 use plurx_core::domain::MediaFile;
 use plurx_core::playback::picture::{
     picture_outlook, DeliveredPicture, PictureFacts, PictureOutlook, SourcePicture, TitleScan,
     UpgradeOutlook,
 };
-use plurx_core::playback::{DeviceCaps, Decision, PlaybackMethod};
+use plurx_core::playback::{Decision, DeviceCaps, PlaybackMethod};
 use plurx_core::store::background_jobs::{JobKind, JobState};
 
 use crate::state::AppState;
@@ -48,7 +49,20 @@ pub(crate) async fn picture_for_decision(
                 running: job.state != JobState::Queued,
                 job_id: job.id,
             },
-            Ok(None) => TitleScan::NotQueued,
+            // A Prepare request no worker has picked up yet.
+            Ok(None) => match state
+                .store
+                .dv_title_prepare_until(file.id, super::enhancement_work::now_ms())
+                .await
+            {
+                Ok(Some(_)) => TitleScan::Requested,
+                Ok(None) => TitleScan::NotQueued,
+                Err(error) => {
+                    tracing::debug!(target: "plurxd::http", file_id = file.id, %error,
+                        "picture row: prepare request unavailable");
+                    return None;
+                }
+            },
             Err(error) => {
                 tracing::debug!(target: "plurxd::http", file_id = file.id, %error,
                     "picture row: title scan state unavailable");
@@ -63,7 +77,10 @@ pub(crate) async fn picture_for_decision(
     };
     Some(picture_outlook(&PictureFacts {
         source: SourcePicture {
-            dv_profile: file.dolby_vision.profile,
+            dv_profile: file
+                .dolby_vision
+                .profile
+                .and_then(|profile| u8::try_from(profile).ok()),
             el_present: file.dolby_vision.el_present,
             el_kind: scan.el_kind,
             hdr: file.hdr.as_deref(),
@@ -88,7 +105,9 @@ async fn upgrade_outlook(
     caps: Option<&DeviceCaps>,
     probe_json: Option<&str>,
 ) -> UpgradeOutlook {
-    use plurx_core::transcode::dv_processing::{processed_destination, DvDestination, ProcessedDestination};
+    use plurx_core::transcode::dv_processing::{
+        processed_destination, DvDestination, ProcessedDestination,
+    };
     if decision.method == PlaybackMethod::DirectPlay {
         return UpgradeOutlook::None;
     }
