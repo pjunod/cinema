@@ -18,6 +18,8 @@ SOURCE_SHA256 = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be314
 SOURCE_URL = f"https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/refs/tags/{TAG}"
 MAT_PATCH = "0002-preserve-pending-truehd-mat.patch"
 MAT_PATCH_SHA256 = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
+HLS_SEEK_PATCH = "0003-anchor-hls-seeks-to-first-output-packet.patch"
+HLS_SEEK_PATCH_SHA256 = "1620cd241f08212e78d819aa42ae992b72ac9668d58d5fc7c944459e15a708c4"
 
 
 def digest(path):
@@ -31,8 +33,11 @@ def prepare(archive, output):
     local_patches = Path(__file__).with_name("linux-video-ffmpeg-patches")
     dolby = local_patches / "0001-require-current-dolby-state.patch"
     mat = local_patches / MAT_PATCH
+    hls_seek = local_patches / HLS_SEEK_PATCH
     if digest(mat) != MAT_PATCH_SHA256:
         raise ValueError("pinned TrueHD MAT patch checksum mismatch")
+    if digest(hls_seek) != HLS_SEEK_PATCH_SHA256:
+        raise ValueError("pinned HLS seek patch checksum mismatch")
     repo = Path(__file__).resolve().parent.parent
     if not output.is_absolute():
         raise ValueError("output must be a new absolute private directory")
@@ -65,9 +70,9 @@ def prepare(archive, output):
     for line in (source / "debian/patches/series").read_text().splitlines():
         if line.strip() and not line.startswith("#"):
             patches.append(source / "debian/patches" / line.split()[0])
-    for patch in (dolby, mat):
+    for patch in (dolby, mat, hls_seek):
         shutil.copyfile(patch, offer / patch.name)
-    for patch in [*patches, dolby, mat]:
+    for patch in [*patches, dolby, mat, hls_seek]:
         subprocess.run(["patch", "-p1", "-E", "--batch", "--forward", "-i", str(patch.resolve())],
                        cwd=source, check=True, stdout=subprocess.DEVNULL)
     entry = output / "build-in-upstream-image.sh"
@@ -116,6 +121,7 @@ esac
              "source_url": SOURCE_URL, "source_sha256": SOURCE_SHA256,
              "upstream_quilt": {p.name: digest(p) for p in patches},
              "local_patch_sha256": digest(dolby), "mat_eof_patch_sha256": MAT_PATCH_SHA256,
+             "hls_seek_patch_sha256": HLS_SEEK_PATCH_SHA256,
              "jobs": 2,
              "preparer_sha256": digest(Path(__file__)),
              "strict_contract": ["-xerror", "-strict_dovi 1", "-err_detect explode",

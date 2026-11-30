@@ -345,12 +345,17 @@ jobs:
           for name in linux-dolby-package.json system-elf-sha256.txt shipping-system-elf-sha256.txt; do
             docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/$name" "$audit_dir/provenance/$name"
           done
-          if python3 -c 'import json, sys; sys.exit("mat_eof_patch_sha256" not in json.load(sys.stdin)["source"])' \
-            < "$audit_dir/provenance/linux-dolby-package.json"; then
-            name=source-offer/0002-preserve-pending-truehd-mat.patch
-            mkdir -p "$audit_dir/provenance/source-offer"
-            docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/$name" "$audit_dir/provenance/$name"
-          fi
+          while read -r key filename; do
+            if python3 -c 'import json, sys; sys.exit(sys.argv[1] not in json.load(sys.stdin)["source"])' "$key" \
+              < "$audit_dir/provenance/linux-dolby-package.json"; then
+              name="source-offer/$filename"
+              mkdir -p "$audit_dir/provenance/source-offer"
+              docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/$name" "$audit_dir/provenance/$name"
+            fi
+          done <<'PATCHES'
+          mat_eof_patch_sha256 0002-preserve-pending-truehd-mat.patch
+          hls_seek_patch_sha256 0003-anchor-hls-seeks-to-first-output-packet.patch
+          PATCHES
           python3 trusted-packaging/scripts/build-linux-dolby-ffmpeg --step verify-shipping \
             --root "$audit_dir" --output "$audit_dir"
       - name: Preflight tagged package workspace space
