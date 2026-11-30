@@ -6092,11 +6092,12 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn('major: "6"', fast)
         self.assertIn("make fast-rust-gate", fast)
         self.assertNotIn("make unit", fast)
-        coverage = workflow_job_blocks(".github/workflows/coverage.yml")["coverage"]
-        self.assertRegex(coverage, r"COVERAGE_IMAGE: ubuntu@sha256:[0-9a-f]{64}")
-        self.assertIn("ffmpeg version n?6", read("scripts/unit_coverage/campaign.py"))
-        self.assertNotIn("plurx-ci@sha256:", coverage)
-        self.assertIn("scripts/unit-coverage --image", coverage)
+        coverage = jobs["rust_coverage"]
+        self.assertIn(f"IMAGE: {image}", coverage)
+        self.assertIn("scripts/unit-coverage --qualification --image", coverage)
+        campaign = read("scripts/unit_coverage/campaign.py")
+        self.assertIn("expected_ffmpeg = 8 if self.qualification else 6", campaign)
+        self.assertIn("qualification requires the CI image descriptor-bound ffprobe", campaign)
         action = read(".github/actions/ffmpeg/action.yml")
         self.assertIn('if [ -n "$WANT_BINARY" ]', action)
 
