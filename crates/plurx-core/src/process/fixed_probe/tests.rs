@@ -410,6 +410,7 @@ fn production_pre_exec_transitive_source_audit_rejects_allocation_and_panic_form
         "fn confirm_linux_probe_fork(",
         "fn wait_for_linux_fd(",
         "fn mark_unrelated_fds_close_on_exec(",
+        "fn execute(",
         "fn install_linux_filesystem_execute_denial(",
         "fn send_linux_seccomp_listener(",
         "fn install(&self)",

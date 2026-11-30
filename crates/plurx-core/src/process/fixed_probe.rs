@@ -4218,6 +4218,67 @@ impl LinuxExecveArguments {
     }
 }
 
+/// Prepared child-side single-exec handshake. The caller still owns the
+/// supervisor, descriptor manifest and original launch/reap custody.
+#[cfg(target_os = "linux")]
+struct LinuxProbeBootstrap {
+    arguments: LinuxExecveArguments,
+    seccomp: LinuxProbeSeccomp,
+    post_transfer_seccomp: LinuxProbeSeccomp,
+    sender_fd: std::os::fd::RawFd,
+    receiver_fd: std::os::fd::RawFd,
+    launch_mode: ProbeLaunchMode,
+    deadline: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxProbeBootstrap {
+    fn prepare(
+        arg0: &OsStr,
+        arguments: &[OsString],
+        launch_mode: ProbeLaunchMode,
+        deadline: std::time::Instant,
+    ) -> std::io::Result<(Self, LinuxProbeExecSupervisor)> {
+        let arguments = LinuxExecveArguments::new(arg0, arguments)?;
+        let seccomp = build_linux_probe_seccomp()?;
+        let post_transfer_seccomp = build_linux_probe_post_transfer_seccomp()?;
+        let supervisor = LinuxProbeExecSupervisor::start(launch_mode, deadline)?;
+        let bootstrap = Self {
+            arguments,
+            seccomp,
+            post_transfer_seccomp,
+            sender_fd: supervisor.child_sender_fd(),
+            receiver_fd: supervisor.child_receiver_fd(),
+            launch_mode,
+            deadline,
+        };
+        Ok((bootstrap, supervisor))
+    }
+
+    fn execute(
+        &self,
+        descriptors: &crate::process::source_lifetime::DescriptorManifest,
+    ) -> std::io::Result<()> {
+        let mut interrupts = self.launch_mode.bootstrap_interrupts();
+        confirm_linux_probe_fork(self.sender_fd, self.deadline, &mut interrupts.ready_send)?;
+        unsafe { libc::close(self.receiver_fd) };
+        mark_unrelated_fds_close_on_exec()?;
+        #[cfg(any(test, feature = "fixtures"))]
+        if self.launch_mode.export_socket_fd().is_some() {
+            descriptors.inherit_target(5)?;
+        }
+        #[cfg(not(any(test, feature = "fixtures")))]
+        let _ = descriptors;
+        install_linux_filesystem_execute_denial()?;
+        let listener = self.seccomp.install_listener()?;
+        use std::os::fd::AsRawFd;
+        send_linux_seccomp_listener(self.sender_fd, listener.as_raw_fd())?;
+        self.post_transfer_seccomp.install()?;
+        drop(listener);
+        self.arguments.execute_held_probe()
+    }
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn configure_probe_execution(
@@ -4287,51 +4348,16 @@ fn configure_probe_execution_untracked(
     #[cfg(not(target_os = "linux"))]
     let _ = launch_deadline;
     #[cfg(target_os = "linux")]
-    let production_arguments = if launch_mode.is_production() {
-        Some(
-            LinuxExecveArguments::new(arg0.as_os_str(), arguments)
-                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?,
-        )
+    let (bootstrap, production_supervisor) = if launch_mode.is_production() {
+        let (bootstrap, supervisor) =
+            LinuxProbeBootstrap::prepare(arg0.as_os_str(), arguments, launch_mode, launch_deadline)
+                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+        (Some(bootstrap), Some(supervisor))
     } else {
-        None
-    };
-    #[cfg(target_os = "linux")]
-    let production_seccomp = if launch_mode.is_production() {
-        Some(
-            build_linux_probe_seccomp()
-                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?,
-        )
-    } else {
-        None
-    };
-    #[cfg(target_os = "linux")]
-    let production_post_transfer_seccomp = if launch_mode.is_production() {
-        Some(
-            build_linux_probe_post_transfer_seccomp()
-                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?,
-        )
-    } else {
-        None
+        (None, None)
     };
     #[cfg(not(target_os = "linux"))]
     let _ = (arg0, arguments);
-    #[cfg(target_os = "linux")]
-    let production_supervisor = if launch_mode.is_production() {
-        Some(
-            LinuxProbeExecSupervisor::start(launch_mode, launch_deadline)
-                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?,
-        )
-    } else {
-        None
-    };
-    #[cfg(target_os = "linux")]
-    let supervisor_sender_fd = production_supervisor
-        .as_ref()
-        .map(LinuxProbeExecSupervisor::child_sender_fd);
-    #[cfg(target_os = "linux")]
-    let supervisor_receiver_fd = production_supervisor
-        .as_ref()
-        .map(LinuxProbeExecSupervisor::child_receiver_fd);
     let mut mappings = vec![(executable_fd, HELD_PROBE_FD)];
     if let Some(source_fd) = source_fd {
         mappings.push((source_fd, 3));
@@ -4358,36 +4384,10 @@ fn configure_probe_execution_untracked(
             }
             #[cfg(target_os = "linux")]
             {
-                let mut interrupts = launch_mode.bootstrap_interrupts();
-                let Some(receiver_fd) = supervisor_receiver_fd else {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-                };
-                let Some(sender_fd) = supervisor_sender_fd else {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-                };
-                confirm_linux_probe_fork(sender_fd, launch_deadline, &mut interrupts.ready_send)?;
-                libc::close(receiver_fd);
-                mark_unrelated_fds_close_on_exec()?;
-                #[cfg(any(test, feature = "fixtures"))]
-                if launch_mode.export_socket_fd().is_some() {
-                    child_descriptors.inherit_target(5)?;
-                }
-                install_linux_filesystem_execute_denial()?;
-                let Some(seccomp) = production_seccomp.as_ref() else {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-                };
-                let Some(arguments) = production_arguments.as_ref() else {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-                };
-                let listener = seccomp.install_listener()?;
-                use std::os::fd::AsRawFd;
-                send_linux_seccomp_listener(sender_fd, listener.as_raw_fd())?;
-                let Some(post_transfer_seccomp) = production_post_transfer_seccomp.as_ref() else {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-                };
-                post_transfer_seccomp.install()?;
-                drop(listener);
-                arguments.execute_held_probe()
+                let bootstrap = bootstrap
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+                bootstrap.execute(&child_descriptors)
             }
             #[cfg(not(target_os = "linux"))]
             {
