@@ -61,6 +61,14 @@ static FRAGMENT_INDEX_VALIDATED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_REFUSED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_GONE: AtomicU64 = AtomicU64::new(0);
 
+// Construct each future outside its caller's poll frame. In debug builds,
+// storing the worker futures by value makes the joined task's stack demand
+// depend on the sum of its branches, even during idle startup.
+#[inline(never)]
+fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
+
 /// Playback may admit exact analysis before a media session has attached.
 /// A process-wide broadcast reaches the local queue consumer without making
 /// the VOD serve layer depend on a particular JobManager instance. Durable
@@ -7440,7 +7448,7 @@ impl JobManager {
         ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         use plurx_core::store::background_jobs::JobKind;
-        let preparation = async {
+        let preparation = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             // Draining lists queued rows, a replicated read; once a minute is
             // prompt enough for a switch an operator just turned off.
@@ -7476,8 +7484,8 @@ impl JobManager {
                 let progressed = crate::background_jobs::accepted_claims(&kinds) != before;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
-        let fragments = async {
+        });
+        let fragments = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             let mut wake = fragment_analysis_wake().subscribe();
             if let Some(ready) = ready {
@@ -7545,8 +7553,8 @@ impl JobManager {
                     () = tokio::time::sleep(pacing.delay(progressed)) => {},
                 }
             }
-        };
-        let libraries = async {
+        });
+        let libraries = box_background_work(|| async {
             loop {
                 let progressed = self.drive_library_queue(&transcode).await;
                 if progressed {
@@ -7557,14 +7565,14 @@ impl JobManager {
                     () = tokio::time::sleep(self.library_readiness.poll_interval()) => {},
                 }
             }
-        };
-        let subtitles = async {
+        });
+        let subtitles = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             loop {
                 let progressed = self.work_subtitle_queue(&transcode).await;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
+        });
         tokio::join!(preparation, fragments, libraries, subtitles);
     }
 
