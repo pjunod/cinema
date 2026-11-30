@@ -2032,3 +2032,15 @@ contract = "A plurx-player:// URL is played only when it is exactly play?server=
 paths = ["clients/linux-player/**"]
 checks = ["linux-player-launcher"]
 depends_on = ["server.api", "playback.pipeline"]
+
+[[points]]
+id = "storage.standalone"
+title = "Native SQLite standalone storage"
+contract = "Native storage opens SQLite with no Raft node, quorum sampler or cluster listener. A storage-mode manifest binds the local node identity and database generation; a directory lock admits one daemon. A data directory last owned by the single-node replicated runtime is moved aside intact into retired-cluster-<millis>/ and native storage starts empty; nothing in it is opened, rewritten or deleted."
+paths = [
+  "crates/plurx-core/src/storage/**",
+  "crates/plurx-core/src/store/sqlite/lifecycle.rs",
+  "crates/plurx-core/src/store/sqlite/lifecycle/**",
+]
+checks = ["rust-gate", "rust-gate-ci", "unit-core"]
+depends_on = ["core.media"]

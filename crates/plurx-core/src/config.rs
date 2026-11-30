@@ -472,6 +472,12 @@ impl ClusterConfig {
 }
 
 impl Config {
+    /// Credential ownership is shared by both storage backends. The legacy
+    /// configuration key stays supported so upgrades retain the same master.
+    pub fn credential_key_path(&self) -> PathBuf {
+        self.cluster.credential_key_path(&self.storage.data_dir)
+    }
+
     /// Load configuration.
     ///
     /// Precedence (lowest → highest): built-in defaults, TOML file, `PLURX_*`

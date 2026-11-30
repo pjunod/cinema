@@ -877,8 +877,9 @@ async fn v6_rebuild_preserves_everything() {
     // v140/v141 expand and contract the source-lease catalog.
     // v142 freezes M7 protocols and candidate slots, v143 records each title
     // generation's outcome, and v144 preserves superseded rate-admission evidence.
+    // v145 records native storage identity and generation.
     assert_eq!(
-        version, 144,
+        version, 145,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
