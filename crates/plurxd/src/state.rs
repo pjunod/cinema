@@ -9,7 +9,9 @@ pub use library_work::ScanAdmission;
 mod subtitle_work;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13710,7 +13712,18 @@ impl JobManager {
         drained
     }
 
-    async fn work_pretranscode_queue(
+    // Keep the large debug-build preparation future and its construction
+    // temporary out of the caller's poll frame, including idle startup polls.
+    #[inline(never)]
+    fn work_pretranscode_queue(
+        self: Arc<Self>,
+        transcode: Arc<TranscodeManager>,
+        lanes: crate::background_jobs::PreparationLanes,
+    ) -> Pin<Box<impl Future<Output = ()> + Send>> {
+        Box::pin(self.run_pretranscode_queue(transcode, lanes))
+    }
+
+    async fn run_pretranscode_queue(
         self: Arc<Self>,
         transcode: Arc<TranscodeManager>,
         lanes: crate::background_jobs::PreparationLanes,
