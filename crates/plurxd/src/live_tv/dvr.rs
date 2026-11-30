@@ -84,15 +84,14 @@ const DVR_SINK_QUEUE_CHUNKS: usize = 512;
 /// Measured from where the viewer started. A viewer attached when the fan-out
 /// starts is handed the held opening prefix — up to `SOURCE_PREFIX_BYTES`,
 /// about three seconds of a full-rate multiplex and more than this whole
-/// queue — so its bound is this plus the bytes it was handed
-/// (`ViewerConsumer::start_behind`). Without that, the opener of every
-/// full-rate channel was evicted on its first chunk. Memory stays a number:
-/// at most `MAX_CONSUMERS_PER_TRANSPORT` x (4 MiB + `SOURCE_PREFIX_BYTES`).
+/// queue. The limit includes that held input plus 4 MiB of additional
+/// backlog, with at most two partially used blocks per viewer.
 pub(crate) const VIEWER_QUEUE_BYTES: u64 = 4 * 1024 * 1024;
-const VIEWER_QUEUE_CHUNKS: usize = 512;
+/// Bound queue metadata by packing pending fragments into these blocks.
+const VIEWER_QUEUE_BLOCK_BYTES: usize = 16 * 1024;
 /// Viewers one transport may feed. A household does not reach it; it exists
 /// so the memory a transport can hold in viewer queues is a number
-/// (16 x 4 MiB), not a function of how many starts arrive.
+/// (16 times one viewer's limit), independent of how many starts arrive.
 pub(crate) const MAX_CONSUMERS_PER_TRANSPORT: usize = 16;
 /// Set in `DvrTransport::seats` once the fan-out has found nothing that wants
 /// the transport: from then on no consumer may reserve a seat on it, which is
@@ -775,45 +774,138 @@ pub(crate) struct ViewerConsumer {
     pub(crate) capability: String,
     /// The session's own token: a viewer detaches on its own cancel.
     cancel: CancellationToken,
-    queue: std::sync::Mutex<Option<SinkQueue>>,
+    queue: Arc<ViewerQueue>,
     evicted: std::sync::Mutex<Option<&'static str>>,
     /// Bytes of the held opening prefix this viewer was handed: it started
     /// that far behind the live edge, and its queue bound counts from there.
     started_behind: AtomicU64,
 }
 
+#[derive(Default)]
+struct ViewerQueue {
+    state: std::sync::Mutex<ViewerQueueState>,
+    ready: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct ViewerQueueState {
+    pending: VecDeque<bytes::BytesMut>,
+    /// Includes the block currently being written to FFmpeg.
+    outstanding: u64,
+    closed: bool,
+}
+
 /// The receiving half of a viewer's queue.
-pub(crate) struct ViewerFeed {
-    pub(crate) rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
-    pub(crate) queued_bytes: Arc<AtomicU64>,
+pub(crate) struct ViewerFeed(Arc<ViewerQueue>);
+
+impl ViewerFeed {
+    pub(crate) async fn recv(&mut self) -> Option<bytes::Bytes> {
+        loop {
+            {
+                let mut state = self
+                    .0
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(block) = state.pending.pop_front() {
+                    return Some(block.freeze());
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            // There is one reader. notify_one retains a permit if enqueue or
+            // close races the transition from the lock to this await.
+            self.0.ready.notified().await;
+        }
+    }
+
+    pub(crate) fn written(&self, bytes: usize) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outstanding -= bytes as u64;
+    }
+}
+
+impl Drop for ViewerFeed {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        state.pending.clear();
+    }
 }
 
 impl ViewerConsumer {
     pub(crate) fn new(capability: String, cancel: CancellationToken) -> (Arc<Self>, ViewerFeed) {
-        let (tx, rx) = tokio::sync::mpsc::channel(VIEWER_QUEUE_CHUNKS);
-        let queued_bytes = Arc::new(AtomicU64::new(0));
+        let queue = Arc::new(ViewerQueue::default());
         (
             Arc::new(Self {
                 capability,
                 cancel,
-                queue: std::sync::Mutex::new(Some(SinkQueue {
-                    tx,
-                    queued_bytes: Arc::clone(&queued_bytes),
-                })),
+                queue: Arc::clone(&queue),
                 evicted: std::sync::Mutex::new(None),
                 started_behind: AtomicU64::new(0),
             }),
-            ViewerFeed { rx, queued_bytes },
+            ViewerFeed(queue),
         )
     }
 
     fn is_live(&self) -> bool {
         !self.cancel.is_cancelled()
-            && self
+            && !self
                 .queue
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some()
+                .closed
+    }
+
+    /// Enqueue before returning to the shared tuner reader. All pending
+    /// blocks except the tail are full, so the byte limit also bounds the
+    /// number of allocations regardless of how HTTP fragments the response.
+    fn enqueue(&self, mut bytes: &[u8], limit: u64) -> Result<(), u64> {
+        let wake = {
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed || bytes.is_empty() {
+                return Ok(());
+            }
+            let next = state.outstanding.saturating_add(bytes.len() as u64);
+            if next > limit {
+                return Err(state.outstanding);
+            }
+            let wake = state.pending.is_empty();
+            state.outstanding = next;
+            while !bytes.is_empty() {
+                if state
+                    .pending
+                    .back()
+                    .is_none_or(|block| block.len() == VIEWER_QUEUE_BLOCK_BYTES)
+                {
+                    state
+                        .pending
+                        .push_back(bytes::BytesMut::with_capacity(VIEWER_QUEUE_BLOCK_BYTES));
+                }
+                let tail = state.pending.back_mut().expect("pending block");
+                let take = bytes.len().min(VIEWER_QUEUE_BLOCK_BYTES - tail.len());
+                tail.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+            }
+            wake
+        };
+        if wake {
+            self.queue.ready.notify_one();
+        }
+        Ok(())
     }
 
     /// This viewer is being handed the held opening prefix, `bytes` long.
@@ -855,9 +947,11 @@ impl ViewerConsumer {
 
     fn close_feed(&self) {
         self.queue
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+            .closed = true;
+        self.queue.ready.notify_one();
     }
 }
 
@@ -3935,9 +4029,9 @@ async fn reprobe_outcome(
 
 /// The fan-out itself: one task owns the response, so cancelling and joining
 /// it releases the tuner connection rather than leaving a detached reader
-/// behind. Per chunk it checks the serving fence and then hands the chunk to
-/// every live consumer with a `try_send` — it never waits on one. A consumer
-/// whose bounded queue is full is evicted; nothing else is (plan §3.2).
+/// behind. Per chunk it checks the serving fence and enqueues data for each
+/// live consumer without waiting for its queue to drain. Only a consumer
+/// whose queue overflows is evicted (plan §3.2).
 async fn pump_tuner_fanout(
     input: LiveTunerInput,
     serving: super::LiveTvAuthority,
@@ -4144,34 +4238,15 @@ async fn pump_tuner_fanout(
             if held {
                 viewer.start_behind(held_bytes);
             }
-            let queue = viewer
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let Some(queue) = queue else {
-                continue;
-            };
-            if !reserve_queue_bytes(&queue.queued_bytes, bytes.len(), viewer.queue_limit()) {
+            let limit = viewer.queue_limit();
+            if let Err(outstanding_bytes) = viewer.enqueue(&bytes, limit) {
                 tracing::warn!(
-                    queued_bytes = queue.queued_bytes.load(Ordering::Acquire),
-                    "a live viewer's FFmpeg stopped reading; evicting that viewer only"
+                    outstanding_bytes,
+                    offered_bytes = bytes.len(),
+                    limit,
+                    "a live viewer's FFmpeg input exceeded its backlog limit; evicting that viewer only"
                 );
                 viewer.evict("backlog", transport.metrics.upgrade().as_deref());
-                continue;
-            }
-            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            match queue.tx.try_send(bytes.clone()) {
-                Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    queue.queued_bytes.fetch_sub(len, Ordering::AcqRel);
-                    viewer.evict("backlog", transport.metrics.upgrade().as_deref());
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    // Its pump is gone; the session is ending on its own.
-                    queue.queued_bytes.fetch_sub(len, Ordering::AcqRel);
-                    viewer.close_feed();
-                }
             }
         }
     }

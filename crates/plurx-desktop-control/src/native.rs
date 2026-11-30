@@ -22,6 +22,7 @@ pub const CONTROL_BINARIES: &[&str] = &[
     "plurx-recovery",
     "plurx-service-launch",
 ];
+const RESTORE_RUNNING: &str = "native-restore-running.json";
 pub const CLOSURE_NAME: &str = "runtime-closure-v1.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,7 +102,15 @@ pub fn verify_bootstrap_identity(
         }
         _ => (),
     }
-    verify_closure(root, &release.version)?;
+    let closure = verify_closure(root, &release.version)?;
+    if origin == BootstrapPackageOrigin::Release
+        && closure
+            .files
+            .iter()
+            .any(|file| file.path == "source-install-v1.json")
+    {
+        return Err(invalid("a local source package must use source bootstrap"));
+    }
     Ok(release)
 }
 /// Fresh installs may start by default; an identified legacy or recorded
@@ -141,6 +150,10 @@ fn bootstrap_package_with_origin(
         let result = (|| {
             j.target_version = Some(release.version.clone());
             j.rollback = update::Rollback::ManualRecovery;
+            let restore_running = j.initial_running && !no_start;
+            store
+                .dir(&j.transaction_id)?
+                .write_json(RESTORE_RUNNING, &restore_running)?;
             store.save(&j)?;
             crate::transaction::stop_clean(&old, &store, &mut j)?;
             let install_lock = crate::launch_lock::acquire(&old, true)?;
@@ -168,9 +181,9 @@ fn bootstrap_package_with_origin(
             j.transition(crate::transaction::Phase::Restoring)?;
             store.save(&j)?;
             drop(install_lock);
-            if j.initial_running && !no_start {
+            if restore_running {
                 crate::controller::authorize_start(&store, &mut j)?;
-                supervisor::start(&installed)?;
+                supervisor::request_start(&installed)?;
                 crate::controller::wait_ready(&installed, &j, Some(&installed.current_commit))?;
             }
             j.transition(crate::transaction::Phase::Committed)?;
@@ -372,6 +385,7 @@ pub fn preflight_source_package(root: &Path) -> Result<()> {
         let state = installed.state_dir()?;
         let transactions = state.child("transactions", false)?;
         crate::transaction::ensure_resolved(
+            &installed,
             crate::transaction::read_active(&state, &transactions)?.as_ref(),
         )?;
         return Ok(());
@@ -721,6 +735,23 @@ pub fn promote(
     )?;
     Ok(())
 }
+/// Keep bootstrap intent separate from the journal so installed older launch
+/// wrappers can still validate the journal during promotion.
+pub(crate) fn restore_running(store: &TransactionStore, j: &JournalV1) -> Result<Option<bool>> {
+    match store.dir(&j.transaction_id)?.json(RESTORE_RUNNING) {
+        Ok(running) => Ok(Some(running)),
+        Err(error) if error.os_error == Some(libc::ENOENT) => {
+            // A signed update always restores the original state. Older
+            // bootstraps only proved start intent once they issued the permit.
+            Ok(
+                (!j.initial_running || j.manifest_digest.is_some() || j.worker_pid.is_some())
+                    .then_some(j.initial_running),
+            )
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Verify completed promotion before explicitly finishing an interrupted health check.
 /// Write-ahead promotion flags alone do not prove the filesystem changes completed.
 pub fn verify_promoted_installation(
@@ -1565,6 +1596,27 @@ mod restoration_tests {
         }))
         .expect("journal fixture");
         let transaction = store.transactions.child(&id, true).expect("transaction");
+        assert_eq!(restore_running(&store, &j).expect("legacy bootstrap"), None);
+        j.worker_pid = Some(123);
+        assert_eq!(
+            restore_running(&store, &j).expect("legacy start permit"),
+            Some(true)
+        );
+        j.worker_pid = None;
+        transaction
+            .write_json(RESTORE_RUNNING, &false)
+            .expect("record --no-start");
+        assert_eq!(
+            restore_running(&store, &j).expect("interrupted --no-start"),
+            Some(false)
+        );
+        transaction
+            .write_json(RESTORE_RUNNING, &true)
+            .expect("record restart");
+        assert_eq!(
+            restore_running(&store, &j).expect("interrupted restart"),
+            Some(true)
+        );
         let version_id = format!("0.7.0-{id}");
         let root = runtime.join("versions").join(&version_id);
         std::fs::create_dir_all(&root).expect("version");
