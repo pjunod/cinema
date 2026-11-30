@@ -68,7 +68,7 @@ impl TrueHdInterval {
     ) -> io::Result<Segment> {
         let config = fmp4::truehd_sample_entry_config(init)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if self.decoded_ticks == 0 || self.decoded_ticks % SAMPLES_PER_UNIT != 0 {
+        if self.decoded_ticks == 0 || !self.decoded_ticks.is_multiple_of(SAMPLES_PER_UNIT) {
             return Err(invalid("invalid TrueHD interval duration"));
         }
         let count = usize::try_from(self.decoded_ticks / SAMPLES_PER_UNIT)
