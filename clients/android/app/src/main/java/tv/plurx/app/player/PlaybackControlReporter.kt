@@ -820,6 +820,8 @@ data class ControlResponse(
     val delivery: ControlDelivery? = null,
     @SerialName("effective_processing") val effectiveProcessing: kotlinx.serialization.json.JsonElement? = null,
     @SerialName("processing_skip") val processingSkip: kotlinx.serialization.json.JsonElement? = null,
+    /** The pending upgrade's stage (docs/API.md §10); read through [tv.plurx.app.data.EnhancementStatus.fromJson]. */
+    @SerialName("enhancement_status") val enhancementStatus: kotlinx.serialization.json.JsonElement? = null,
     /**
      * What the session that is playing *now* delivers. The server has always
      * sent it; `ignoreUnknownKeys` meant this client dropped it. Comparing it

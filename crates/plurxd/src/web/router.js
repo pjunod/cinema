@@ -104,6 +104,7 @@ async function render(){
     else if(h.startsWith("#/read/")) await viewReader(h.split("/")[2],h.split("/")[3]);
     else if(h==="#/shared"||h.startsWith("#/shared/")) await viewSharedCatalogue(generation);
     else if(h.startsWith("#/item/")) await viewItem(h.split("/")[2]);
+    else if(h.startsWith("#/enhancement-work/")) await viewEnhancementWork(decodeURIComponent(h.split("/")[2]||""),generation);
     else if(h.startsWith("#/library/")) await viewLibrary(h.split("/")[2]);
     else if(h.startsWith("#/list/")) await viewList(h.split("/")[2]);
     else if(h==="#/tags") await viewTags();

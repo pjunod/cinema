@@ -680,7 +680,7 @@ async function pollDvFileActions(files,generation,force=false){
   DV_FILE_POLLING=flight;
   flight.promise=(async()=>{
     try{
-      const results=await Promise.all([hydrateDvFileActions(files,generation),hydrateMediaPreparation(files,generation)]);
+      const results=await Promise.all([hydrateDvFileActions(files,generation),hydrateMediaPreparation(files,generation),hydratePicture(files,generation)]);
       if(DV_FILE_POLLING!==flight||generation!==PAGE_RENDER_GENERATION) return;
       if(results.some(Boolean)) armDvFilePoll(files,generation);
       else { clearInterval(PAGE_TIMER); PAGE_TIMER=null; }

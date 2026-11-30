@@ -309,6 +309,20 @@ interface PlurxApi {
     @GET("search")
     suspend fun search(@Query("q") query: String, @Query("limit") limit: Int = 200): SearchResponse
 
+    /** One-time analysis request the Picture row's Prepare makes; 200 and 202 both mean accepted. */
+    @POST("files/{id}/enhancements/prepare")
+    suspend fun prepareEnhancements(@Path("id") id: Long, @Body body: PrepareEnhancementsBody = PrepareEnhancementsBody()): Response<ResponseBody>
+
+    /** The Picture row for the device whose capabilities are in the body (the decision body). */
+    @POST("files/{id}/picture")
+    suspend fun picture(@Path("id") id: Long, @Body body: DecisionCapsReq): PictureResponse
+
+    @GET("enhancement-work/{id}")
+    suspend fun enhancementWork(@Path("id") id: String): EnhancementWork
+
+    @POST("cluster/jobs/{id}/cancel")
+    suspend fun cancelClusterJob(@Path("id") id: String, @Body body: PrepareEnhancementsBody = PrepareEnhancementsBody()): Response<ResponseBody>
+
     @POST("items/{id}/scrobble")
     suspend fun markWatched(@Path("id") id: Long): MutationResult
 

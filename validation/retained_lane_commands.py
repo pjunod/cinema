@@ -302,6 +302,10 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
 ANDROID_MAKEFILE_EQUIVALENTS = {
     'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0':
     '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # The pending-enhancement chip test joins web-unit-check; Android recipes,
+    # variables and includes are identical.
+    'cd5e2ecdd8aef4385143a76adf3dabfcbb9e056053c0d6e9078538c8868cb978':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
 }
 
 
