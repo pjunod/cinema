@@ -1590,6 +1590,80 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    #[ignore = "requires an isolated cgroup and a real pre-captured glibc FFmpeg closure"]
+    async fn sealed_engine_roots_match_the_pre_captured_loader_closure() {
+        use crate::process::contained_launch::{interpreter_path, SealedLaunchSpec};
+        use crate::process::containment::NativeDomainRoot;
+        use std::ffi::CString;
+        use std::fs::File;
+
+        let fixture = |name| PathBuf::from(std::env::var_os(name).expect("explicit fixture path"));
+        let parent = fixture("PLURX_TEST_CGROUP_ROOT");
+        let producer = File::open(fixture("PLURX_TEST_DYNAMIC_FFMPEG")).expect("held FFmpeg image");
+        let interpreter_path = interpreter_path(&producer)
+            .expect("read original ELF interpreter")
+            .expect("FFmpeg must be dynamic")
+            .canonicalize()
+            .expect("canonicalize original interpreter");
+        let interpreter = File::open(&interpreter_path).expect("hold original ELF interpreter");
+        let report = std::fs::read(fixture("PLURX_TEST_ENGINE_DEPENDENCY_REPORT"))
+            .expect("load the independently captured dependency fixture");
+        assert!(report.len() <= MAX_COMMAND_OUTPUT_BYTES);
+        let mut expected =
+            dependency_paths_from_report(&report).expect("parse pre-captured dependencies");
+        expected.sort();
+        expected.dedup();
+        assert!(expected.binary_search(&interpreter_path).is_ok());
+        assert!(expected.len() > 1 && expected.len() < FIXED_PLANNING_ENGINE_MAX_OBJECTS);
+        let libraries: Vec<_> = expected
+            .iter()
+            .filter(|path| *path != &interpreter_path)
+            .map(|path| File::open(path).expect("hold an exact pre-captured DSO"))
+            .collect();
+        let root = NativeDomainRoot::open(&parent).expect("open original private cgroup");
+        let strings = |args: &[&str]| {
+            args.iter()
+                .map(|arg| CString::new(*arg).expect("fixed engine argument"))
+                .collect()
+        };
+        let mut version = SealedLaunchSpec::test_executable(
+            producer
+                .try_clone()
+                .expect("duplicate the held FFmpeg image"),
+            File::open("/dev/null").expect("empty standard input"),
+            strings(&["ffmpeg", "-version"]),
+            strings(&["LC_ALL=C"]),
+        )
+        .expect("prepare FFmpeg version");
+        version
+            .test_restrict_engine_objects(std::slice::from_ref(&interpreter), &libraries)
+            .expect("restrict version to the original package files");
+        let output = run_native_engine_fixture(&root, &parent, version).await;
+        assert!(output.starts_with(b"ffmpeg version "));
+
+        let mut dependency = SealedLaunchSpec::test_finite_executable(
+            interpreter,
+            vec![producer],
+            strings(&["ld.so", "--inhibit-cache", "--list", "/proc/self/fd/3"]),
+            strings(&["LC_ALL=C"]),
+        )
+        .expect("prepare the shell-free dependency command");
+        dependency
+            .test_restrict_engine_objects(&[], &libraries)
+            .expect("restrict the dependency command to the same package files");
+        let output = run_native_engine_fixture(&root, &parent, dependency).await;
+        let mut observed = dependency_paths_from_report(&output).expect("sealed dependency report");
+        observed.sort();
+        observed.dedup();
+        assert_eq!(observed, expected);
+        println!(
+            "Both sealed original engine roots closed with {} matching loader objects",
+            observed.len()
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
     async fn run_native_engine_fixture(
         root: &crate::process::containment::NativeDomainRoot,
         parent: &Path,

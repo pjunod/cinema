@@ -327,7 +327,7 @@ impl FiniteNativeProfile {
     }
 }
 
-fn interpreter_path(file: &File) -> io::Result<Option<std::path::PathBuf>> {
+pub(in crate::process) fn interpreter_path(file: &File) -> io::Result<Option<std::path::PathBuf>> {
     let invalid = || io::Error::other("finite executable has unsupported ELF interpreter metadata");
     let mut header = [0u8; 64];
     file.read_exact_at(&mut header, 0)?;

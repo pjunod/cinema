@@ -22,6 +22,8 @@ mod finite_profile;
 mod linux;
 mod pipes;
 mod sandbox;
+#[cfg(test)]
+pub(super) use finite_profile::interpreter_path;
 pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile};
 pub(crate) use pipes::{install_native_stderr, install_native_stdout};
 
@@ -120,6 +122,22 @@ impl SealedLaunchSpec {
         };
         spec.validate()?;
         Ok(spec)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_restrict_engine_objects(
+        &mut self,
+        interpreter: &[File],
+        libraries: &[File],
+    ) -> io::Result<()> {
+        let read_only: Vec<_> = libraries.iter().chain(&self.finite_inputs).collect();
+        sandbox::PreparedSandbox::prepare_in_place(
+            &mut self.sandbox,
+            &self.executable,
+            &self.input,
+            interpreter,
+            &read_only,
+        )
     }
 
     fn validate(&self) -> io::Result<()> {
