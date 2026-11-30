@@ -84,6 +84,10 @@ impl PreparedProcessedFel {
         let encoding = &self.trial.root.encoding;
         let height = encoding.options.target_height;
         Ok(crate::media_sessions::RemoteStartResponse {
+            // A processed Dolby Vision picture carries no HDR10+ (it would
+            // describe the source picture, not this one).
+            hdr10plus_carried: Some(false),
+            hdr10plus_generated: Some(false),
             vod_copy_layout: muxed_vod_layout(&self.trial.request)?,
             rolling_hls_layout: None,
             processed_dv_profile: Some(8),

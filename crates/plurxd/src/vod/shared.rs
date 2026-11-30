@@ -502,6 +502,8 @@ impl PreparedAttemptRendition {
         }
         let height = encoding.options.target_height;
         let preview = crate::media_sessions::RemoteStartResponse {
+            hdr10plus_carried: Some(encoding.hdr10plus.is_some()),
+            hdr10plus_generated: Some(encoding.hdr10plus_generated.is_some()),
             vod_copy_layout: None,
             rolling_hls_layout: None,
             processed_dv_profile: None,

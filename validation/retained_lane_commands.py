@@ -302,6 +302,10 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
 ANDROID_MAKEFILE_EQUIVALENTS = {
     'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0':
     '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # E-3EDECE2CA6 adds the HDR10+ metadata row's Node test to web-unit-check
+    # only; Android recipes, variables and includes are identical.
+    'f95b11e94a85a647feabb26cbb6a95fa4d7f185290c59b27e70225c01834ee9f':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
 }
 
 

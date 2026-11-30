@@ -119,7 +119,7 @@ BUILD_SPECS = {
     # changes.
     # AI subtitles extends the Node inventory. The Raft stream ledger
     # changes the transport and WAL recipes. Native recipes stay unchanged.
-    'Makefile': 'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0',
+    'Makefile': 'f95b11e94a85a647feabb26cbb6a95fa4d7f185290c59b27e70225c01834ee9f',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
