@@ -20,8 +20,10 @@ use std::time::Duration;
 
 mod finite_profile;
 mod linux;
+mod pipes;
 mod sandbox;
 pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile};
+pub(crate) use pipes::{install_native_stderr, install_native_stdout};
 
 const MAX_ROOTS: usize = 16;
 // Ordinary two-input AVC/AAC VOD uses 88 argv entries plus the fixed

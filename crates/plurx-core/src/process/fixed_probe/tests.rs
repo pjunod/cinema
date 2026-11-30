@@ -461,9 +461,8 @@ fn production_pre_exec_transitive_source_audit_rejects_allocation_and_panic_form
 #[tokio::test]
 #[ignore = "requires explicit private delegated cgroup2 root and the packaged real FFprobe"]
 async fn native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf() {
+    use crate::process::contained_launch::install_native_stdout;
     use crate::process::containment::{NativeDomainLimits, NativeDomainRoot};
-    use std::io::{ErrorKind, Read};
-    use std::os::fd::IntoRawFd;
     use std::os::unix::fs::MetadataExt;
 
     let packaged = std::env::var_os("PLURX_BOUND_FFPROBE").expect("packaged FFprobe path");
@@ -510,37 +509,22 @@ async fn native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf
         Err(_) => panic!("the original sealed probe could not enter its delegated leaf"),
     };
     supervisor.parent_after_spawn();
+    drop(probe);
     assert!(child.id().is_some(), "original native root identity");
     assert!(
         child.take_stderr().is_none(),
         "the version probe uses null stderr"
     );
-    let mut stdout = child.take_stdout().expect("original nonblocking stdout");
-    let mut bytes = Vec::new();
-    let mut buffer = [0; 1024];
-    loop {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "version stdout did not close"
-        );
-        match stdout.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => {
-                assert!(bytes.len() + count <= MAX_VERSION_BYTES);
-                bytes.extend_from_slice(&buffer[..count]);
-            }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            Err(error) => panic!("reading the original version stdout: {error}"),
-        }
-    }
-    assert_eq!(
-        unsafe { libc::close(stdout.into_raw_fd()) },
-        0,
-        "close original stdout"
-    );
+    let mut stdout = None;
+    let mut uncertain = false;
+    install_native_stdout(child.take_stdout(), &mut stdout, &mut uncertain)
+        .expect("adapt original stdout");
+    let bytes = read_native_probe_pipe(
+        stdout.expect("original stdout"),
+        MAX_VERSION_BYTES,
+        deadline,
+    )
+    .await;
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait for original root") {
             break status;
@@ -585,7 +569,9 @@ async fn native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf
 #[tokio::test]
 #[ignore = "needs a private delegated cgroup2 root, packaged FFprobe and synthetic H.264 input"]
 async fn native_document_entry_reads_the_original_held_source_and_closes_its_leaf() {
+    use crate::process::contained_launch::{install_native_stderr, install_native_stdout};
     use crate::process::containment::{NativeDomainLimits, NativeDomainRoot};
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
 
     let packaged = std::env::var("PLURX_BOUND_FFPROBE").expect("packaged FFprobe path");
@@ -608,6 +594,10 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
         .await
         .expect("verify the pinned FFprobe image");
     let deadline = std::time::Instant::now() + PROBE_DEADLINE;
+    let offset_permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .expect("hold the source offset permit");
+    let offset = RestoreProbeOffset::new(&held).expect("retain original source offset");
     let (probe, mut supervisor) = NativeFixedProbe::source_document(&probe, &held, deadline)
         .expect("prepare exact SourceDocument arguments and original source descriptor");
 
@@ -639,19 +629,24 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
         Err(_) => panic!("original sealed probe could not enter its delegated leaf"),
     };
     supervisor.parent_after_spawn();
-    let stdout = child
-        .take_stdout()
-        .expect("bounded original document stdout");
-    let stderr = child
-        .take_stderr()
-        .expect("bounded original document diagnostics");
+    drop(probe);
+    let (mut stdout, mut stderr) = (None, None);
+    let mut uncertain = false;
+    install_native_stdout(child.take_stdout(), &mut stdout, &mut uncertain)
+        .expect("adapt original document stdout");
+    install_native_stderr(child.take_stderr(), &mut stderr, &mut uncertain)
+        .expect("adapt original document diagnostics");
     let (stdout, stderr) = tokio::join!(
         read_native_probe_pipe(
-            stdout,
+            stdout.expect("bounded original document stdout"),
             ProbeProjection::SourceDocument.output_limit(),
             deadline
         ),
-        read_native_probe_pipe(stderr, MAX_PROBE_STDERR_BYTES, deadline),
+        read_native_probe_pipe(
+            stderr.expect("bounded original document diagnostics"),
+            MAX_PROBE_STDERR_BYTES,
+            deadline,
+        ),
     );
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait for original root") {
@@ -671,6 +666,13 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
     supervisor
         .finish()
         .expect("join original single-exec supervisor");
+    let expected_offset = offset.offset;
+    drop(offset);
+    assert_eq!(
+        unsafe { libc::lseek(held.as_raw_fd(), 0, libc::SEEK_CUR) },
+        expected_offset
+    );
+    drop(offset_permit);
     let document: serde_json::Value =
         serde_json::from_slice(&stdout).expect("original source JSON");
     let streams = document["streams"].as_array().expect("document streams");
@@ -710,43 +712,28 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-async fn read_native_probe_pipe(
-    mut pipe: std::fs::File,
-    max: usize,
+async fn read_native_probe_pipe<R: OriginalProbePipe>(
+    reader: R,
+    output_limit: usize,
     deadline: std::time::Instant,
 ) -> Vec<u8> {
-    use std::io::{ErrorKind, Read};
-    use std::os::fd::IntoRawFd;
-
-    let mut result = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "original probe pipe did not close"
-        );
-        match pipe.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => {
-                assert!(
-                    result.len() + count <= max,
-                    "original probe exceeded pipe bound"
-                );
-                result.extend_from_slice(&buffer[..count]);
-            }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            Err(error) => panic!("original probe pipe error: {error}"),
-        }
-    }
-    assert_eq!(
-        unsafe { libc::close(pipe.into_raw_fd()) },
-        0,
-        "close exact output pipe"
-    );
-    result
+    let close_operation = uuid::Uuid::new_v4();
+    let mut pipe = BoundProbePipe {
+        reader,
+        bound_root_close_operation_id: close_operation,
+        output_limit,
+    };
+    let (output, truncated) = tokio::time::timeout_at(
+        deadline.into(),
+        read_bounded(&mut pipe.reader, pipe.output_limit),
+    )
+    .await
+    .expect("original probe pipe reached EOF before its deadline")
+    .expect("read original probe output");
+    let closed = pipe.checked_close().expect("checked original pipe close");
+    assert_eq!(closed.bound_root_close_operation_id, close_operation);
+    assert!(!truncated, "original probe exceeded its output bound");
+    output
 }
 
 #[cfg(unix)]

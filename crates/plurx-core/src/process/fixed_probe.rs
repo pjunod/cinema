@@ -6781,6 +6781,38 @@ struct DecodeFactCollectionSource {
     seed: Option<FreshFactSeed>,
 }
 
+/// Duplicating a source descriptor shares its file offset with the original.
+/// Return the held source to that offset before releasing its probe permit.
+#[cfg(unix)]
+struct RestoreProbeOffset<'a> {
+    source: &'a std::fs::File,
+    offset: libc::off_t,
+}
+
+#[cfg(unix)]
+impl<'a> RestoreProbeOffset<'a> {
+    fn new(source: &'a std::fs::File) -> Result<Self, DecodeFactError> {
+        use std::os::fd::AsRawFd;
+
+        let offset = unsafe { libc::lseek(source.as_raw_fd(), 0, libc::SEEK_CUR) };
+        if offset == -1 {
+            return Err(DecodeFactError::SourceMetadata(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        Ok(Self { source, offset })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RestoreProbeOffset<'_> {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        unsafe { libc::lseek(self.source.as_raw_fd(), self.offset, libc::SEEK_SET) };
+    }
+}
+
 #[cfg(unix)]
 fn source_observation(source: &std::fs::File) -> Result<DecodeSourceObservation, DecodeFactError> {
     use std::os::unix::fs::MetadataExt;
@@ -7389,30 +7421,7 @@ async fn collect_platform(
             "bound media source must not have executable mode bits".to_owned(),
         ));
     }
-    let source_offset = unsafe { libc::lseek(source_fd, 0, libc::SEEK_CUR) };
-    if source_offset == -1 {
-        return Err(DecodeFactError::SourceMetadata(
-            std::io::Error::last_os_error().to_string(),
-        ));
-    }
-    // A duplicated descriptor shares its open-file offset. FFprobe is allowed
-    // to seek while inspecting the held inode, but the later FFmpeg spawn must
-    // inherit the same offset the preparation owner held before probing.
-    struct RestoreOffset {
-        fd: std::os::fd::RawFd,
-        offset: libc::off_t,
-    }
-    impl Drop for RestoreOffset {
-        fn drop(&mut self) {
-            unsafe {
-                libc::lseek(self.fd, self.offset, libc::SEEK_SET);
-            }
-        }
-    }
-    let restore_offset = RestoreOffset {
-        fd: source_fd,
-        offset: source_offset,
-    };
+    let restore_offset = RestoreProbeOffset::new(&handle)?;
     if let Some(seed) = seed {
         if admitted_original_collector
             && seed.facts.as_ref().is_ok_and(|facts| {
