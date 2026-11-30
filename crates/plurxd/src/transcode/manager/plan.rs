@@ -494,6 +494,16 @@ impl TranscodeManager {
         file: &plurx_core::domain::MediaFile,
         handle: Arc<std::fs::File>,
     ) -> Result<Option<crate::decode_facts::FreshSourceProbe>, String> {
+        self.probe_vod_source_with_budget(file, handle, Duration::from_secs(5))
+            .await
+    }
+
+    pub(super) async fn probe_vod_source_with_budget(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        handle: Arc<std::fs::File>,
+        budget: Duration,
+    ) -> Result<Option<crate::decode_facts::FreshSourceProbe>, String> {
         let Some(probe) = self.decode_probe_identity.as_ref() else {
             return Ok(None);
         };
@@ -513,7 +523,7 @@ impl TranscodeManager {
                 source,
                 Some(&catalog),
                 crate::decode_facts::ProbeStreamSelection::LegacyVideoOrdinal(0),
-                Duration::from_secs(5),
+                budget,
                 None,
             )
             .await

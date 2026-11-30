@@ -613,6 +613,16 @@ struct RollingSplitMedia {
 pub(crate) const COPY_PICTURE_LIMIT: usize = 512;
 
 #[cfg(target_os = "linux")]
+pub(crate) struct NativeCraResume {
+    pub(crate) source_version: String,
+    pub(crate) video_index: u32,
+    pub(crate) media_origin_us: i64,
+    pub(crate) init_digest: [u8; 32],
+    pub(crate) fragment_digest: [u8; 32],
+    pub(crate) pictures: Vec<plurx_core::segplan::packet_clock::SourcePictureObservation>,
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) struct CopyPicturePipe {
     version: String,
     attempt: u64,
@@ -676,6 +686,7 @@ impl CopyPicturePipe {
         &mut self,
         init: &Init,
         fragment: &fmp4::Fragment,
+        cra: Option<&NativeCraResume>,
     ) -> Result<RollingCopySourceClock, &'static str> {
         let count = init
             .video()
@@ -702,8 +713,24 @@ impl CopyPicturePipe {
         })
         .await
         .map_err(|_| "resume_clock_records_late")??;
-        let clock = fmp4::video_splice::observe_copy_picture_clock(fragment, init, &observations)
-            .map_err(|error| {
+        let clock = if let Some(cra) = cra {
+            use sha2::Digest;
+            if self.version != cra.source_version
+                || self.absolute_video_index != cra.video_index
+                || cra.fragment_digest != <[u8; 32]>::from(sha2::Sha256::digest(&fragment.bytes))
+                || cra.pictures != observations
+            {
+                return Err("native_cra_resume_opening_changed");
+            }
+            fmp4::video_splice::observe_native_resume_copy_picture_clock(
+                fragment,
+                init,
+                &observations,
+            )
+        } else {
+            fmp4::video_splice::observe_copy_picture_clock(fragment, init, &observations)
+        }
+        .map_err(|error| {
             tracing::info!(target: "plurxd::copyseg", %error, samples = count,
                     "native splice copy clock did not match the copied pictures");
             "resume_clock_mismatch"
@@ -1008,7 +1035,10 @@ async fn native_copy_picture_clock_binds_before_pipe_eof() {
 
     // FFmpeg keeps the descriptor open for the ordinary film. Only one
     // complete record per retained video sample is needed to bind the proof.
-    let witness = clock.observe(&init, &fragment).await.expect("before EOF");
+    let witness = clock
+        .observe(&init, &fragment, None)
+        .await
+        .expect("before EOF");
     assert_eq!(witness.version, "fixture-source");
     assert_eq!(witness.attempt, 12);
     assert_eq!(witness.absolute_video_index, 3);
@@ -1033,14 +1063,14 @@ async fn native_copy_picture_clock_names_why_it_could_not_bind() {
     drop(write);
     let mut clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
     assert_eq!(
-        clock.observe(&init, &fragment).await.err(),
+        clock.observe(&init, &fragment, None).await.err(),
         Some("resume_clock_pipe_closed")
     );
     // An open side output that never writes is late, not closed.
     let (read, _write) = tokio::net::UnixStream::pair().expect("fixture picture pipe");
     let mut clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
     assert_eq!(
-        clock.observe(&init, &fragment).await.err(),
+        clock.observe(&init, &fragment, None).await.err(),
         Some("resume_clock_records_late")
     );
     // The writer's decline is the layout's recorded reason, once, and it does
@@ -1057,6 +1087,58 @@ async fn native_copy_picture_clock_names_why_it_could_not_bind() {
         !split.owns_fel_processing(),
         "the master chose the ordinary mux"
     );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn required_cra_resume_does_not_publish_muxed_media_on_opening_refusal() {
+    use sha2::Digest;
+
+    let (init, opening) = rolling_profile81_opening();
+    let root = crate::test_tempdir().expect("unpublished Resume directory");
+    let split = std::sync::Arc::new(
+        NativeSplitInventory::with_budget(0, u64::MAX)
+            .with_writer_layout()
+            .require_resume_clock()
+            .with_native_cra_resume(Some(NativeCraResume {
+                source_version: "expected-held-source".into(),
+                video_index: 0,
+                media_origin_us: 1_685_625,
+                init_digest: sha2::Sha256::digest(&init.bytes).into(),
+                fragment_digest: sha2::Sha256::digest(&opening.segment.bytes).into(),
+                pictures: Vec::new(),
+            })),
+    );
+    let mut writer = SessionDir::new(root.path().to_owned(), 0, 16, None);
+    writer.split_inventory = Some(std::sync::Arc::clone(&split));
+    assert_eq!(writer.validate_opening_init(&init), Ok(()));
+    let mut changed = init.clone();
+    changed.bytes.push(0);
+    assert_eq!(
+        writer.validate_opening_init(&changed),
+        Err("native_cra_resume_init_changed")
+    );
+    let mut fragments = FragmentReader::new();
+    fragments.push(&init.bytes);
+    fragments.push(&opening.segment.bytes);
+    assert!(matches!(
+        fragments.next_unit().unwrap(),
+        Some(Unit::Init(_))
+    ));
+    let Some(Unit::Fragment(fragment)) = fragments.next_unit().unwrap() else {
+        panic!("fixture media fragment");
+    };
+    assert_eq!(
+        writer.observe_first_fragment(&init, &fragment).await,
+        Err("resume_clock_pipe_missing")
+    );
+    assert!(!split.allows_scalar());
+    assert!(split.seal_for_activation().is_err());
+    assert!(split
+        .retire_reader_for_muxed_retry(RollingMuxedRetry::Fragmented)
+        .await
+        .is_err());
+    assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1103,6 +1185,10 @@ pub(crate) struct NativeSplitInventory {
     compare_prepared_head: bool,
     #[cfg(target_os = "linux")]
     resume_clock_required: bool,
+    #[cfg(target_os = "linux")]
+    native_cra_resume: Option<NativeCraResume>,
+    #[cfg(target_os = "linux")]
+    native_cra_refusal: std::sync::OnceLock<&'static str>,
     #[cfg(target_os = "linux")]
     pub(crate) source_clock: std::sync::OnceLock<RollingCopySourceClock>,
     #[cfg(target_os = "linux")]
@@ -1297,6 +1383,9 @@ impl NativeSplitInventory {
     ) -> Result<Option<crate::transcode::RollingHlsLayout>, String> {
         use crate::transcode::RollingHlsLayout;
         if self.retry_muxed.get() == Some(&RollingMuxedRetry::TransportStream) {
+            if self.requires_split() {
+                return Err("rolling writer could not reproduce its split Resume".into());
+            }
             return Ok(None);
         }
         let layout = if let Some(ids) = self.active_ids() {
@@ -1346,6 +1435,36 @@ impl NativeSplitInventory {
     pub(crate) fn require_resume_clock(mut self) -> Self {
         self.resume_clock_required = true;
         self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_native_cra_resume(mut self, resume: Option<NativeCraResume>) -> Self {
+        self.native_cra_resume = resume;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refuse_native_cra(&self, reason: &'static str) -> bool {
+        if self.native_cra_resume.is_none() {
+            return false;
+        }
+        let _ = self.native_cra_refusal.set(reason);
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn native_cra_refused(&self) -> bool {
+        self.native_cra_refusal.get().is_some()
+    }
+
+    fn requires_split(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.native_cra_resume.is_some() {
+            return true;
+        }
+        self.expected_layout
+            .as_ref()
+            .is_some_and(crate::transcode::RollingHlsLayout::split)
     }
 
     #[cfg(target_os = "linux")]
@@ -1638,6 +1757,10 @@ impl NativeSplitInventory {
     }
 
     pub(crate) fn allows_scalar(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.native_cra_resume.is_some() {
+            return false;
+        }
         !self.writer_owns_layout()
             || self.retry_muxed.get().is_some()
             || self.chosen.get() == Some(&false)
@@ -1661,7 +1784,10 @@ impl NativeSplitInventory {
         &self,
         output: RollingMuxedRetry,
     ) -> Result<(), String> {
-        if self.sealed_layout.get().is_some() || self.expected_layout.is_some() {
+        if self.sealed_layout.get().is_some()
+            || self.expected_layout.is_some()
+            || self.requires_split()
+        {
             return Err("a producer retry cannot replace an issued rolling generation".into());
         }
         self.writer_cancellation.cancel();
@@ -2393,11 +2519,9 @@ impl SessionDir {
                     return Ok(());
                 }
                 Err(error) => {
-                    if inventory
-                        .expected_layout
-                        .as_ref()
-                        .is_some_and(crate::transcode::RollingHlsLayout::split)
-                    {
+                    #[cfg(target_os = "linux")]
+                    inventory.refuse_native_cra("native_cra_resume_init_unsplittable");
+                    if inventory.requires_split() {
                         return Err(std::io::Error::other(error));
                     }
                     inventory.settle("split_init_unsplittable");
@@ -2420,12 +2544,19 @@ impl SessionDir {
     }
 
     async fn fallback_native_split(&mut self) -> Result<(), PublishError> {
+        #[cfg(target_os = "linux")]
         if self.split_inventory.as_ref().is_some_and(|inventory| {
-            inventory
-                .expected_layout
-                .as_ref()
-                .is_some_and(crate::transcode::RollingHlsLayout::split)
+            inventory.refuse_native_cra("native_cra_resume_split_staging_refused")
         }) {
+            return Err(PublishError::Contract(
+                "unissued CRA Resume cannot keep its split layout".into(),
+            ));
+        }
+        if self
+            .split_inventory
+            .as_ref()
+            .is_some_and(|inventory| inventory.requires_split())
+        {
             return Err(PublishError::Contract(
                 "issued split rendition cannot fall back".into(),
             ));
@@ -2821,23 +2952,60 @@ impl CopyPublicationSink for SessionDir {
     }
 
     #[cfg(target_os = "linux")]
-    async fn observe_first_fragment(&mut self, init: &Init, fragment: &fmp4::Fragment) {
+    fn validate_opening_init(&self, init: &Init) -> Result<(), &'static str> {
+        use sha2::Digest;
+        if let Some(split) = self.split_inventory.as_ref() {
+            if split.native_cra_resume.as_ref().is_some_and(|resume| {
+                resume.init_digest != <[u8; 32]>::from(sha2::Sha256::digest(&init.bytes))
+            }) {
+                let reason = "native_cra_resume_init_changed";
+                split.refuse_native_cra(reason);
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn observe_first_fragment(
+        &mut self,
+        init: &Init,
+        fragment: &fmp4::Fragment,
+    ) -> Result<(), &'static str> {
         let Some(split) = self
             .split_inventory
             .as_ref()
             .filter(|split| split.resume_clock_required)
         else {
-            return;
+            return Ok(());
         };
         let clock = match self.picture_clock.take() {
-            Some(mut pipe) => pipe.observe(init, fragment).await,
+            Some(mut pipe) => {
+                pipe.observe(init, fragment, split.native_cra_resume.as_ref())
+                    .await
+            }
             None => Err("resume_clock_pipe_missing"),
         };
         match clock {
             Ok(clock) => {
+                if let (Some(resume), Some(opening)) =
+                    (split.native_cra_resume.as_ref(), clock.clock.cra_opening())
+                {
+                    tracing::info!(
+                        target: "plurxd::copyseg",
+                        session = self.diagnostic_session.as_deref(),
+                        producer_attempt = clock.attempt,
+                        rasl_pictures = opening.rasl_pictures,
+                        media_origin_us = resume.media_origin_us,
+                        "native CRA Resume matched the prepublication audio and video opening"
+                    );
+                }
                 let _ = split.source_clock.set(clock);
             }
             Err(reason) => {
+                if split.refuse_native_cra(reason) {
+                    return Err(reason);
+                }
                 split.decline_unselected(reason, self.diagnostic_session.as_deref());
                 if split.writer_owns_layout() {
                     split.settle(reason);
@@ -2845,15 +3013,20 @@ impl CopyPublicationSink for SessionDir {
                 self.split_inventory = None;
             }
         }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     fn observe_dv_enhancement_layer(
         &mut self,
         layer: plurx_core::transcode::dvconvert::EnhancementLayer,
-    ) {
+    ) -> Result<(), &'static str> {
         if layer != plurx_core::transcode::dvconvert::EnhancementLayer::Full {
             if let Some(split) = self.split_inventory.as_ref() {
+                let reason = "native_cra_resume_requires_full_enhancement_layer";
+                if split.refuse_native_cra(reason) {
+                    return Err(reason);
+                }
                 split.decline_unselected(
                     "enhancement_layer_not_full",
                     self.diagnostic_session.as_deref(),
@@ -2864,6 +3037,7 @@ impl CopyPublicationSink for SessionDir {
             }
             self.split_inventory = None;
         }
+        Ok(())
     }
 
     async fn torn_down(&self) -> bool {

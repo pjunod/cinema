@@ -1525,37 +1525,58 @@ impl TranscodeManager {
                 convert_dolby_vision,
                 dual_layer_as_copied,
             } => {
-                self.start_copy_with_audio_offset(
-                    req.file_id,
-                    req.start_seconds,
-                    audio_index,
-                    req.audio_offset_ms,
-                    CopySessionOptions {
-                        convert_dolby_vision,
-                        transcode_audio: aac,
-                        preserve_dolby_vision,
-                        dual_layer_as_copied,
-                    },
-                    user_name,
-                    supersession_user,
-                    recovery,
-                    replacement_deadline,
-                    takeover,
-                    &req.playback_id,
-                    req.automatic,
-                    req.audio_delivery.as_ref(),
-                    req.retain_output,
-                    req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
+                let open_copy = |allow_native_fel, #[cfg(target_os = "linux")] prepared| {
+                    self.start_copy_with_audio_offset(
+                        req.file_id,
+                        req.start_seconds,
+                        audio_index,
+                        req.audio_offset_ms,
+                        CopySessionOptions {
+                            convert_dolby_vision,
+                            transcode_audio: aac,
+                            preserve_dolby_vision,
+                            dual_layer_as_copied,
+                        },
+                        user_name,
+                        supersession_user,
+                        recovery,
+                        replacement_deadline,
+                        takeover.clone(),
+                        &req.playback_id,
+                        req.automatic,
+                        req.audio_delivery.as_ref(),
+                        req.retain_output,
+                        req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
+                        allow_native_fel,
+                        req.split_audio,
+                        req.rolling_hls_layout.as_ref(),
+                        plan,
+                        #[cfg(target_os = "linux")]
+                        prepared,
+                    )
+                };
+                let started = open_copy(
                     native_fel_transport(req)
                         && (initial_native_fel
                             || (req.start_seconds == 0.0 && replacement_deadline.is_none())),
-                    req.split_audio,
-                    req.rolling_hls_layout.as_ref(),
-                    plan,
                     #[cfg(target_os = "linux")]
                     prepared_native_fel,
                 )
-                .await
+                .await;
+                #[cfg(target_os = "linux")]
+                let started = match started {
+                    Err(error)
+                        if vod_refusal(&error).is_some_and(|(code, _)| {
+                            code == super::manager_start::NATIVE_CRA_RESUME_RETRY_MUXED
+                        }) =>
+                    {
+                        tracing::info!(target: "plurxd::transcode", file_id = req.file_id,
+                            %error, "settled unissued CRA Resume; starting a fresh ordinary mux");
+                        open_copy(false, None).await
+                    }
+                    other => other,
+                };
+                started
             }
         }?;
         let session = self.sessions.lock().await.get(&started.session_id).cloned();

@@ -1324,6 +1324,9 @@ mod manager_describe;
 #[path = "transcode/manager/maintenance.rs"]
 mod manager_maintenance;
 #[cfg(target_os = "linux")]
+#[path = "transcode/manager/native_cra_resume.rs"]
+mod manager_native_cra_resume;
+#[cfg(target_os = "linux")]
 #[path = "transcode/manager/native_fel.rs"]
 mod manager_native_fel;
 #[path = "transcode/manager/plan.rs"]
