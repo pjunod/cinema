@@ -199,4 +199,35 @@ final class EnhancementVisibilityTests: XCTestCase {
         // Unknown values are left out, not shown as dashes.
         XCTAssertEqual(TrackFacts.mediaFactRows(MediaFile(id: 1)), [])
     }
+
+    // MARK: - job view
+
+    func testEnhancementWorkDecodesTheViewerAndAdminShapes() throws {
+        var sample: [String: Any] = [
+            "job_id": "0b7b2c5e-1f1a-4c3e-9a8f-6f1d2e3c4b5a", "title": "Dolby Vision title scan",
+            "state": "running", "item": ["id": 3, "title": "The Contract"], "file_id": 9,
+            "stages": [
+                ["id": "requested", "label": "Requested", "state": "done", "at_ms": 1_700_000_000_000],
+                ["id": "running", "label": "Running", "state": "current", "detail": "On node-a"],
+                ["id": "recorded", "label": "Recorded", "state": "todo"],
+            ],
+            "unlocks": "Full FEL on supported displays", "fallback": "Plays as Profile 8.1",
+            "admin": NSNull(),
+        ]
+        let viewer = try decode(EnhancementWork.self, from: sample)
+        XCTAssertNil(viewer.admin)
+        XCTAssertTrue(viewer.isLive)
+        XCTAssertEqual(viewer.item?.title, "The Contract")
+        XCTAssertEqual(viewer.stages.map(\.state), ["done", "current", "todo"])
+        XCTAssertEqual(viewer.stages[0].atMs, 1_700_000_000_000)
+        XCTAssertEqual(viewer.fallback, "Plays as Profile 8.1")
+
+        sample["state"] = "succeeded"
+        sample["admin"] = ["node_id": NSNull(), "last_error_code": "io", "cancellable": true]
+        let admin = try decode(EnhancementWork.self, from: sample)
+        XCTAssertFalse(admin.isLive)
+        XCTAssertEqual(admin.admin?.lastErrorCode, "io")
+        XCTAssertNil(admin.admin?.nodeId)
+        XCTAssertEqual(admin.admin?.cancellable, true)
+    }
 }

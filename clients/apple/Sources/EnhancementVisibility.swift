@@ -208,6 +208,8 @@ struct StageLine: View {
     let label: String
     let detail: String?
     var onDarkChrome = false
+    /// Set when the step waits on a job; shows "View job".
+    var viewJob: (() -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -224,15 +226,17 @@ struct StageLine: View {
                         .foregroundStyle(onDarkChrome ? Color.white.opacity(0.7) : Palette.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                // TODO(view-job): a "View job" link belongs here when a step
-                // carries a job id, but the Apple clients have no job view and
-                // the server's viewer-safe route (GET /files/{id}/enhancement-work)
-                // has no Apple model or screen yet. Until one exists the step
-                // says what it waits on and nothing links to a dead end.
             }
             Spacer(minLength: 0)
+            if let viewJob {
+                Button(action: viewJob) {
+                    Text("View job")
+                        .font(.system(size: FactMetrics.labelSize + 2, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Palette.accent)
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -244,6 +248,7 @@ struct PictureRowView: View {
     /// True while a Prepare request is in flight.
     let busy: Bool
     let prepare: () -> Void
+    var openJob: (String) -> Void = { _ in }
     @State private var expanded = false
 
     var body: some View {
@@ -283,7 +288,8 @@ struct PictureRowView: View {
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(outlook.stages) { stage in
-                        StageLine(marker: Self.marker(stage.state), label: stage.label, detail: stage.detail)
+                        StageLine(marker: Self.marker(stage.state), label: stage.label, detail: stage.detail,
+                                  viewJob: stage.jobId.map { id in { openJob(id) } })
                     }
                 }
                 .padding(.top, 2)
@@ -326,12 +332,14 @@ struct PictureRowView: View {
 struct EnhancementTimelineView: View {
     let status: EnhancementStatus
     var onDarkChrome = false
+    var openJob: ((String) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(status.timeline()) { step in
                 StageLine(marker: Self.marker(step.state), label: step.label, detail: step.detail,
-                          onDarkChrome: onDarkChrome)
+                          onDarkChrome: onDarkChrome,
+                          viewJob: step.jobId.flatMap { id in openJob.map { open in { open(id) } } })
             }
             if let reason = status.reason {
                 Text(reason)

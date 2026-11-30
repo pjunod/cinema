@@ -537,6 +537,21 @@ struct PlurxAPI {
         try await postNoContent("files/\(fileId)/enhancements/prepare", body: EmptyBody())
     }
 
+    /// The viewer-safe job view behind "View job" (docs/API.md,
+    /// `GET /enhancement-work/{job_id}`); 404 for any other kind of job.
+    func enhancementWork(jobId: String) async throws -> EnhancementWork {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        let encoded = jobId.addingPercentEncoding(withAllowedCharacters: allowed) ?? jobId
+        return try await get("enhancement-work/\(encoded)")
+    }
+
+    /// Admin only: idempotent cooperative cancellation.
+    func cancelClusterJob(id: String) async throws {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: allowed) ?? id
+        try await postNoContent("cluster/jobs/\(encoded)/cancel", body: EmptyBody())
+    }
+
     /// Behaviour-preserving across the `.refused` split: a server that now
     /// explains its 400/404/405 in a typed body answers `.refused` rather than
     /// `.http`, and the legacy decision fallback has to keep firing for it or

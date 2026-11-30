@@ -752,6 +752,7 @@ struct PlayerView: View {
     /// The pending-enhancement chip's stage popover. Closed with the session
     /// it described.
     @State private var enhancementStagesOpen = false
+    @State private var enhancementJob: EnhancementJobRef?
     #endif
     @State private var statsMode = PlaybackStatsMode.persisted
     @State private var findingNext = false
@@ -1090,6 +1091,9 @@ struct PlayerView: View {
         .onChange(of: controller.isPlaying) { _, _ in revealControls() }
         #if os(iOS)
         .onChange(of: controller.currentSessionId) { _, _ in enhancementStagesOpen = false }
+        .sheet(item: $enhancementJob) { job in
+            EnhancementWorkView(jobId: job.id) { enhancementJob = nil }.environmentObject(model)
+        }
         #endif
         .onChange(of: controller.isChangingStream) { _, _ in revealControls() }
         // PiP declares its own presentation and its own failures. Neither is
@@ -2135,7 +2139,10 @@ struct PlayerView: View {
         .buttonStyle(.plain)
         .accessibilityHint("Shows the enhancement steps")
         .popover(isPresented: $enhancementStagesOpen, arrowEdge: .bottom) {
-            EnhancementTimelineView(status: status)
+            EnhancementTimelineView(status: status, openJob: { id in
+                enhancementStagesOpen = false
+                enhancementJob = EnhancementJobRef(id: id)
+            })
                 .padding(16)
                 .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
                 .presentationCompactAdaptation(.popover)

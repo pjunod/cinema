@@ -298,6 +298,7 @@ struct TVVersionFacts: View {
     let picture: PictureOutlook?
     let preparing: Bool
     let prepare: () -> Void
+    let openJob: (String) -> Void
 
     var body: some View {
         let rows = TrackFacts.mediaFactRows(file)
@@ -307,7 +308,7 @@ struct TVVersionFacts: View {
             FactRowsView(rows: facts)
             if let picture {
                 HairlineDivider()
-                PictureRowView(outlook: picture, busy: preparing, prepare: prepare)
+                PictureRowView(outlook: picture, busy: preparing, prepare: prepare, openJob: openJob)
                     .padding(.vertical, FactMetrics.rowPadding)
             }
             if !stored.isEmpty {
@@ -336,6 +337,7 @@ struct EpisodeMediaInfoSection: View {
     var picture: PictureOutlook? = nil
     var preparing = false
     var prepare: () -> Void = {}
+    var openJob: (String) -> Void = { _ in }
 
     var body: some View {
         let leading = rows.filter { $0.label == "Video" || $0.label == "Dolby Vision" }
@@ -351,7 +353,7 @@ struct EpisodeMediaInfoSection: View {
                 FactRowsView(rows: leading)
                 if let picture {
                     if !leading.isEmpty { HairlineDivider() }
-                    PictureRowView(outlook: picture, busy: preparing, prepare: prepare)
+                    PictureRowView(outlook: picture, busy: preparing, prepare: prepare, openJob: openJob)
                         .padding(.vertical, FactMetrics.rowPadding)
                 }
                 if !trailing.isEmpty {
@@ -763,6 +765,8 @@ struct DetailView: View {
     /// Bumped after Prepare so the Picture task asks again and follows the
     /// scan.
     @State private var pictureTick = 0
+    /// The job whose "View job" sheet is open.
+    @State private var workJob: EnhancementJobRef?
     @State private var remoteChoiceTitle: String?
     @State private var remoteChoices: [RemoteChoice] = []
     @State private var remoteChoiceSource: RemoteOwnedChoiceSource?
@@ -916,6 +920,15 @@ struct DetailView: View {
                 await refreshPicture(fileId)
             }
         }
+        #if os(iOS)
+        .sheet(item: $workJob) { job in
+            EnhancementWorkView(jobId: job.id) { workJob = nil }.environmentObject(model)
+        }
+        #else
+        .fullScreenCover(item: $workJob) { job in
+            EnhancementWorkView(jobId: job.id) { workJob = nil }.environmentObject(model)
+        }
+        #endif
         .fullScreenCover(item: $play, onDismiss: {
             // Finishing an episode changes Continue Watching and Next Up, and
             // nothing else ever asked the server about it: leaving the player
@@ -1365,7 +1378,8 @@ struct DetailView: View {
                             FactRowsView(rows: facts.filter { $0.label == "Video" || $0.label == "Dolby Vision" })
                             if let outlook = pictureOutlook(for: file) {
                                 HairlineDivider()
-                                PictureRowView(outlook: outlook, busy: pictureBusy) { preparePicture(file) }
+                                PictureRowView(outlook: outlook, busy: pictureBusy, prepare: { preparePicture(file) },
+                                               openJob: { workJob = EnhancementJobRef(id: $0) })
                                     .padding(.vertical, FactMetrics.rowPadding)
                             }
                         }
@@ -1780,7 +1794,8 @@ struct DetailView: View {
                         tvCostNotice(file)
                             .padding(.top, 14)
                         TVVersionFacts(file: file, picture: pictureOutlook(for: file),
-                                       preparing: pictureBusy, prepare: { preparePicture(file) })
+                                       preparing: pictureBusy, prepare: { preparePicture(file) },
+                                       openJob: { workJob = EnhancementJobRef(id: $0) })
                             .padding(.top, 14)
                     }
 
@@ -2445,7 +2460,8 @@ struct DetailView: View {
                     rows: rows,
                     picture: pictureOutlook(for: file),
                     preparing: pictureBusy,
-                    prepare: { preparePicture(file) }
+                    prepare: { preparePicture(file) },
+                    openJob: { workJob = EnhancementJobRef(id: $0) }
                 )
                 .padding(.top, 3)
             }
