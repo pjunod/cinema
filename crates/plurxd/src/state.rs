@@ -1296,11 +1296,14 @@ impl AppState {
             .with_cluster(cluster.jobs().clone(), cluster.calls(), cluster.directory())
             .with_peer_activity(peer_activity.clone()),
         );
-        let sharing = Arc::new(crate::sharing::SharingManager::new(
-            Arc::clone(&credential_key),
-            data_dir.join("sharing-tls"),
-            sharing_network,
-        ));
+        let sharing = Arc::new(
+            crate::sharing::SharingManager::new(
+                Arc::clone(&credential_key),
+                data_dir.join("sharing-tls"),
+                sharing_network,
+            )
+            .with_native_source_boot(cluster.native_source_boot()),
+        );
         // A replicated daemon applies the Raft log in this process; that watch
         // is how an idle settings reader (the Live TV observer, the takeover
         // gate, the clock-enforcement follower) learns of a save elsewhere.

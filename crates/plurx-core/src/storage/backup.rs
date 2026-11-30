@@ -516,9 +516,9 @@ pub async fn restore_native_backup_artifact(
     std::fs::remove_file(&journal_path)
         .map_err(|error| io("completing restore transition", &journal_path, error))?;
     mode::sync_directory(&root)?;
-    let handle =
-        super::native::open_native_store_at_locked(&root, &key_target, directory_lock).await?;
-    drop(handle);
+    let (_, _, parts) =
+        super::native::open_validated_native_parts(&root, &key_target, &directory_lock).await?;
+    drop(parts);
     if validate_restore_staging(&staging, RestorePhase::ManifestPublished).is_ok() {
         if let Err(error) = std::fs::remove_dir_all(&staging) {
             tracing::warn!(%error, "completed native restore staging cleanup is pending");

@@ -32,6 +32,7 @@ mod lifecycle;
 mod live_tv_resource;
 mod media;
 mod native_backup;
+mod native_source;
 mod offline;
 mod outbox;
 mod playback_handoffs;
@@ -1582,6 +1583,7 @@ fn user_from_row(row: &Row<'_>) -> rusqlite::Result<User> {
 
 pub struct SqliteStore {
     lifecycle: Arc<ConnectionLifecycle>,
+    source_authority: std::sync::OnceLock<crate::sharing_source_sessions::LocalSourceAuthority>,
     conn: Arc<RetainedConnection>,
     /// Dedicated read-only connections, for file-backed stores.
     ///
@@ -1765,6 +1767,7 @@ impl SqliteStore {
             }),
             reads: None,
             token_activity: Arc::default(),
+            source_authority: std::sync::OnceLock::new(),
             path: None,
             #[cfg(feature = "fixtures")]
             settings_reads: Arc::default(),

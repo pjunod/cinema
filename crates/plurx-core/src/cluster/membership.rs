@@ -12066,6 +12066,15 @@ impl MembershipManager {
         source_member_observation(&inner.client, inner.identity.raft_id, master.as_deref()).await
     }
 
+    /// Facade observation for a replicated Source write.
+    pub async fn observe_source_authority(
+        &self,
+    ) -> Result<Option<crate::sharing_source_sessions::SourceAuthority>, MembershipError> {
+        self.observe_source_admission_members()
+            .await
+            .map(|proof| proof.map(crate::sharing_source_sessions::SourceAuthority::Replicated))
+    }
+
     pub(crate) fn active_storage_root_for_startup(
         &self,
     ) -> Result<PathBuf, crate::error::StoreError> {

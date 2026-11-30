@@ -1,8 +1,7 @@
 # Standalone SQLite — port onto the cluster facade
 
-**Status:** open — slices 1 and 2 merged. Slice 1b is in verification.
-**Owner:** Claude (Opus 5.5), effort `E-0E89B1BBA5`, taking over the Codex effort
-behind [PR #1397](http://forge.lan:3000/noirr/plurx/pulls/1397).
+**Status:** open — slices 1, 1b and 2 merged. Slice 1c implements native Source authority.
+**Effort:** `E-0E89B1BBA5`, superseding [PR #1397](http://forge.lan:3000/noirr/plurx/pulls/1397).
 **Integration branch:** `effort/standalone-sqlite-v2`, cut from main `957e0cd8b`.
 
 ## 1. Goal and scope
@@ -49,28 +48,19 @@ and redoes the daemon wiring at the facade.
   archived under their old identity, because a backup can predate a
   revocation. Ingress custody is kept verbatim. Path remapping, which the
   cluster restore offers, is not part of the native restore.
-- **Sharing on native storage (slice 1b finding).** Receiver sharing works on
-  `SqliteStore` today: catalogue, locator and progress reads go through
-  `sharing::Backend`, and `register_receiver_ingress` takes no membership
-  proof when the store is not replicated, so the facade's `Local` backend
-  answers `ReceiverMembers::observe` with `None`. Source sharing does not:
-  `SourceAdmissionMembers` and `PurposeKeyMembers` are Raft membership
-  observations, purpose keys are installed only by the cluster coordinator,
-  and the Source schema guard DDL comes from the Hiqlite fork. A standalone
-  install therefore cannot be a sharing Source until slice 1c, which is a
-  **known regression against today's single-node installs** and blocks
-  promotion unless Paul accepts it. Source sharing does not need a cluster;
-  it was not ported in 1b because its authority has to be designed against
-  main's guards rather than copied from the candidate.
-- **Local Source authority (slice 1c).** Native open, under the directory
-  lock, writes one row naming this boot and the purpose master fingerprint.
-  Every Source write and purpose-key installation adds a guard that this row
-  still names its boot and master, which fences a restored or replaced image
-  and a key change. A core `SourceAuthority` enum (`Replicated` under the
-  cluster feature, `Local` always) is dispatched in the store, the native
-  schema creates the Source tables directly with a core-owned copy of the
-  dispatch-guard DDL, and the facade's `Local` backend hands the authority
-  out from `SourceMembers::observe`.
+- **Sharing on native storage.** Receiver custody uses the local Store without
+  a membership proof. Native Source startup installs the Source schema and
+  purpose keys under the directory lock. The local authority row binds the
+  node, accepted-driver registry boot, purpose master fingerprint and storage
+  generation. Source mutations and the purpose-key factory recheck that row
+  inside their committing transactions. Restore publishes a new storage
+  generation and leaves sharing disabled. The next native boot renews the
+  authority and installs fresh active keys while preserving archived keys.
+  Historical custody and reservations remain in the image. Live Source
+  capacity follows the current sharing identity.
+  Replicated operations continue to use Raft observations. The Local facade
+  exposes Source authority when composed with native storage. Store selection
+  in slice 3 connects that path to daemon startup.
 - **Facade backends (plurxd `cluster.rs`).** `Cluster` gains a `Local` backend
   and a `Raft` backend. `Local` always answers local serving authority, role
   `Standalone`, no peers; a peer call is local or refused. Every

@@ -50,7 +50,6 @@ async fn native_restore_fences_sharing_credentials_a_backup_predates_revoking() 
         .expect("live writer");
     live.execute_batch(
         "INSERT INTO settings(key,value,updated_at) VALUES('sharing_enabled','true',1);
-         INSERT INTO sharing_identity VALUES(1,'old-server','old-epoch',1);
          INSERT INTO sharing_invitations(id,token_hash,library_ids_json,created_at_ms,expires_at_ms,state) VALUES('restore-invitation','invitation-hash','[]',1,9223372036854775807,'open');
          INSERT INTO sharing_exports VALUES('restore-grant','restore-invitation','recipient','Recipient','old-credential-hash',1,1,1,1,'active',2,1,1);",
     )
@@ -70,6 +69,7 @@ async fn native_restore_fences_sharing_credentials_a_backup_predates_revoking() 
         [],
     )
     .expect("later revocation");
+    let backup_boot = handle.source_authority.boot_id().to_string();
     drop(live);
     drop(handle);
     let restored_root = tempfile::tempdir().expect("native storage fixture");
@@ -117,10 +117,56 @@ async fn native_restore_fences_sharing_credentials_a_backup_predates_revoking() 
     assert_eq!(
         scalar::<i64>(
             &restored,
-            "SELECT count(*) FROM sqlite_master WHERE name='sharing_purpose_census_intents'"
+            "SELECT count(*) FROM sharing_purpose_census_intents"
         ),
         0,
-        "native restore never fabricates replicated census"
+        "native restore retains an empty shared census table"
+    );
+    assert_eq!(
+        scalar::<String>(
+            &restored,
+            "SELECT state FROM sharing_purpose_key_installation"
+        ),
+        "restore_pending"
+    );
+    assert_eq!(
+        scalar::<String>(
+            &restored,
+            "SELECT boot_id FROM sharing_source_local_authority"
+        ),
+        backup_boot
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &restored,
+            "SELECT count(*) FROM sharing_source_local_authority a JOIN storage_identity s ON a.generation=s.generation"
+        ),
+        0,
+        "the restored storage generation fences the copied boot before native open"
+    );
+    drop(restored);
+    let reopened = crate::storage::open_native_store_at(
+        restored_root.path(),
+        &restored_root.path().join(CREDENTIAL_KEY_FILENAME),
+    )
+    .await
+    .expect("boot with renewed Source authority");
+    assert_ne!(reopened.source_authority.boot_id().to_string(), backup_boot);
+    let restored =
+        Connection::open(restored_root.path().join(DATABASE_FILENAME)).expect("reopened image");
+    assert_eq!(
+        scalar::<String>(
+            &restored,
+            "SELECT state FROM sharing_purpose_key_installation"
+        ),
+        "ready"
+    );
+    assert_eq!(
+        scalar::<String>(
+            &restored,
+            "SELECT value FROM settings WHERE key='sharing_enabled'"
+        ),
+        "false"
     );
 }
 

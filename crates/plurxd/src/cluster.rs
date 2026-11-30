@@ -722,6 +722,7 @@ enum Backend {
 /// peer clock bound, because there is no peer.
 #[derive(Clone)]
 struct Local {
+    source: Option<plurx_core::sharing_source_sessions::LocalSourceAuthority>,
     clock: std::sync::Arc<plurx_core::cluster::clock::ClusterClockGuard>,
 }
 
@@ -776,7 +777,7 @@ impl SharingBoot {
 /// composition without being named outside the facade.
 pub(crate) enum ClusterParts {
     /// No replicated membership: the facade answers as a standalone node.
-    Local,
+    Local(Option<plurx_core::sharing_source_sessions::LocalSourceAuthority>),
     #[cfg(feature = "cluster")]
     Raft {
         replication: Box<plurx_core::cluster::migration::status::ReplicationMonitor>,
@@ -793,7 +794,7 @@ impl ClusterParts {
             selected.backend,
             plurx_core::cluster::migration::SelectedBackend::SqliteRecovery
         ) {
-            return Self::Local;
+            return Self::Local(None);
         }
         Self::Raft {
             replication: Box::new(selected.replication_monitor()),
@@ -936,7 +937,10 @@ impl Cluster {
     /// mark.
     pub(crate) fn compose(parts: ClusterParts, applied: &plurx_core::store::AppliedView) -> Self {
         match parts {
-            ClusterParts::Local => Self::local(),
+            ClusterParts::Local(None) => Self::local(),
+            ClusterParts::Local(Some(source)) => {
+                Self::local_over_with_source(ServingFence::local(), Some(source))
+            }
             #[cfg(feature = "cluster")]
             ClusterParts::Raft {
                 replication,
@@ -957,11 +961,19 @@ impl Cluster {
     /// and desktop drains stay live: a standalone node still drains its
     /// sessions for a planned restart. Its authority never lapses.
     pub(crate) fn local_over(fence: ServingFence) -> Self {
+        Self::local_over_with_source(fence, None)
+    }
+
+    fn local_over_with_source(
+        fence: ServingFence,
+        source: Option<plurx_core::sharing_source_sessions::LocalSourceAuthority>,
+    ) -> Self {
         Self {
             fence,
             directory: Directory::local(),
             jobs: Jobs::local(),
             backend: Backend::Local(Local {
+                source,
                 clock: std::sync::Arc::new(plurx_core::cluster::clock::ClusterClockGuard::new(
                     false,
                 )),
@@ -1265,7 +1277,14 @@ impl Cluster {
     pub(crate) async fn source_layout_available(&self) -> Result<bool, MembershipError> {
         by_backend!(&self.backend,
             raft(raft) => raft.membership.source_layout_ready().await,
-            local(_) => Ok(false))
+            local(local) => Ok(local.source.is_some()))
+    }
+
+    /// The native Source boot also owns the in-process driver registry.
+    pub(crate) fn native_source_boot(&self) -> Option<uuid::Uuid> {
+        by_backend!(&self.backend,
+            raft(_) => None,
+            local(local) => local.source.as_ref().map(|authority| authority.boot_id()))
     }
 
     /// Preserve the existing roster result types at protocol boundaries while
@@ -1711,8 +1730,8 @@ impl Sharing {
 
 /// Reacquire the opaque Source write observation at every proof boundary.
 /// This capability retains a source, never a previously observed permission.
-/// A standalone node refuses at once: Source sharing needs the cluster build
-/// until a local Source authority exists (effort slice 1c).
+/// A native boot offers its owned Source authority. SQLite recovery does
+/// not publish one alongside the legacy recovery Store.
 #[derive(Clone)]
 pub(crate) struct SourceMembers {
     cluster: Cluster,
@@ -1720,13 +1739,10 @@ pub(crate) struct SourceMembers {
 impl SourceMembers {
     pub(crate) async fn observe(
         &self,
-    ) -> Result<
-        Option<plurx_core::cluster::membership_types::SourceAdmissionMembers>,
-        MembershipError,
-    > {
+    ) -> Result<Option<plurx_core::sharing_source_sessions::SourceAuthority>, MembershipError> {
         by_backend!(&self.cluster.backend,
-            raft(raft) => raft.membership.observe_source_admission_members().await,
-            unavailable)
+            raft(raft) => raft.membership.observe_source_authority().await,
+            local(local) => local.source.clone().map(plurx_core::sharing_source_sessions::SourceAuthority::Local).map(Some).ok_or(MembershipError::Unavailable))
     }
 }
 
@@ -4359,6 +4375,36 @@ mod local_backend_tests {
         assert!(cluster.try_restart_admission().await.is_none());
         operations.cancel_outage_fence(drain, 0).await;
         assert!(cluster.try_restart_admission().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn native_source_facade_observes_the_owned_boot() {
+        let directory = tempfile::tempdir().expect("native store directory");
+        let handle = plurx_core::storage::open_native_store_at(
+            directory.path(),
+            &directory.path().join("credentials.key"),
+        )
+        .await
+        .expect("native store");
+        let applied = plurx_core::store::AppliedView::authority(handle.store.clone());
+        let cluster = Cluster::compose(
+            ClusterParts::Local(Some(handle.source_authority.clone())),
+            &applied,
+        );
+        assert_eq!(
+            cluster.native_source_boot(),
+            Some(handle.source_authority.boot_id())
+        );
+        assert!(cluster
+            .source_layout_available()
+            .await
+            .expect("native Source layout"));
+        assert!(matches!(
+            cluster.source_members().observe().await,
+            Ok(Some(plurx_core::sharing_source_sessions::SourceAuthority::Local(proof)))
+                if proof == handle.source_authority
+        ));
+        assert!(Cluster::local().source_members().observe().await.is_err());
     }
 
     #[tokio::test]
