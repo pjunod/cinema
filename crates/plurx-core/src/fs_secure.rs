@@ -571,7 +571,7 @@ impl SecureDirectory {
                         | libc::O_EXCL
                         | libc::O_NOFOLLOW
                         | libc::O_CLOEXEC,
-                    0o600 as libc::mode_t,
+                    0o600,
                 )
             };
             if fd < 0 {

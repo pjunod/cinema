@@ -998,10 +998,6 @@ impl VodServe {
                     {
                         finite_client_slot
                     }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        ()
-                    }
                 },
                 pending_companion.map(|pending| *pending),
             ),
