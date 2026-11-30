@@ -100,6 +100,7 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_probe(
         &configured_probe_locator,
         version_close_operation_id,
         refinement_close_operation_id,
+        deadline,
         continuous,
     )
     .await?;

@@ -1175,6 +1175,7 @@ async fn admitted_static_probe_fixture_with_refinement(
         probe.to_str().expect("probe path"),
         version_close,
         refinement,
+        std::time::Instant::now() + Duration::from_secs(10),
         None,
     )
     .await?;
@@ -1262,6 +1263,7 @@ async fn admitted_hevc_configuration_joins_a_separately_prearmed_original_root()
         &probe_path,
         uuid::Uuid::new_v4(),
         Some(refinement),
+        std::time::Instant::now() + Duration::from_secs(10),
         None,
     )
     .await
@@ -1882,6 +1884,70 @@ async fn pidfd_open_failure_detaches_bounded_version_cleanup() {
         .expect("detached pidfd-open cleanup finishes")
         .expect("version ownership returns after reap");
     assert_eq!(PIDFD_OPEN_SUPERVISOR_OWNERS.load(Ordering::Acquire), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn admitted_probe_expiry_refuses_before_opening_any_original_owner() {
+    let failure = match DecodeProbeIdentity::discover_admitted(
+        "/missing-admitted-ffprobe",
+        uuid::Uuid::new_v4(),
+        None,
+        std::time::Instant::now(),
+        None,
+    )
+    .await
+    {
+        Ok(_) => panic!("expired discovery acquired an original probe"),
+        Err(failure) => failure,
+    };
+    assert!(matches!(failure.error, DecodeFactError::Deadline));
+    let custody = failure.custody.lock().expect("original custody");
+    assert!(custody.configured_image.is_none());
+    assert!(custody.sealed_snapshot.is_none());
+    assert!(custody.original.iter().all(Option::is_none));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn admitted_version_wait_for_local_lane_uses_the_original_planning_cutoff() {
+    let root = test_tempdir().expect("tempdir");
+    let probe = root.path().join("static-ffprobe");
+    build_static_probe(&probe, 0);
+    let identity = DecodeProbeIdentity::discover(probe.to_str().expect("probe path"))
+        .await
+        .expect("seed an immutable local probe image");
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::clone(&gate)
+        .try_acquire_owned()
+        .expect("occupied version lane");
+    let custody = Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody {
+        cutoff: ProbeEntryCutoff {
+            deadline: Some(std::time::Instant::now() + Duration::from_millis(40)),
+            continuous: None,
+        },
+        ..ProbeAdmittedCustody::default()
+    }));
+    let original = Arc::new(std::sync::Mutex::new(None));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(1),
+        probe_version_with_deadline_on_recording(
+            &identity.executable_snapshot,
+            identity.executable(),
+            ProbeLaunchMode::Production,
+            VERSION_DEADLINE,
+            Arc::clone(&gate),
+            Some((Arc::clone(&original), uuid::Uuid::new_v4())),
+            Some(Arc::clone(&custody)),
+        ),
+    )
+    .await
+    .expect("the local lane wait must return on the shorter original cutoff");
+    assert_eq!(outcome, Err(DecodeFactError::Deadline));
+    assert!(original.lock().unwrap().is_none());
+    assert!(custody.lock().unwrap().original.iter().all(Option::is_none));
+    assert_eq!(gate.available_permits(), 0);
+    drop(permit);
 }
 
 #[cfg(target_os = "linux")]

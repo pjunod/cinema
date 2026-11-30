@@ -1023,27 +1023,50 @@ pub struct DecodeProbeIdentity {
     admitted_custody: Option<Arc<std::sync::Mutex<ProbeAdmittedCustody>>>,
 }
 
-fn check_admitted_continuous_deadline(
-    custody: Option<&Arc<std::sync::Mutex<ProbeAdmittedCustody>>>,
-) -> Result<(), DecodeFactError> {
-    if let Some(custody) = custody {
-        let held = custody
-            .lock()
-            .map_err(|_| DecodeFactError::CacheInvariant)?;
-        if held
-            .continuous_entry_deadline
-            .as_ref()
-            .is_some_and(|limit| limit.entry_remaining().is_err())
-        {
+#[derive(Clone, Default)]
+struct ProbeEntryCutoff {
+    deadline: Option<std::time::Instant>,
+    continuous: Option<crate::cluster::clock::ContinuousDeadline>,
+}
+
+impl ProbeEntryCutoff {
+    fn budget(&self, phase_limit: Duration) -> Result<Duration, DecodeFactError> {
+        let mut remaining = phase_limit;
+        if let Some(deadline) = self.deadline {
+            remaining =
+                remaining.min(deadline.saturating_duration_since(std::time::Instant::now()));
+        }
+        if let Some(continuous) = self.continuous.as_ref() {
+            remaining = remaining.min(
+                continuous
+                    .entry_remaining()
+                    .map_err(|_| DecodeFactError::Deadline)?,
+            );
+        }
+        if remaining.is_zero() {
             return Err(DecodeFactError::Deadline);
         }
+        Ok(remaining)
     }
-    Ok(())
+}
+
+fn admitted_probe_budget(
+    custody: Option<&Arc<std::sync::Mutex<ProbeAdmittedCustody>>>,
+    phase_limit: Duration,
+) -> Result<Duration, DecodeFactError> {
+    match custody {
+        Some(custody) => custody
+            .lock()
+            .map_err(|_| DecodeFactError::CacheInvariant)?
+            .cutoff
+            .budget(phase_limit),
+        None => Ok(phase_limit),
+    }
 }
 
 #[derive(Default)]
 struct ProbeAdmittedCustody {
-    continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
+    cutoff: ProbeEntryCutoff,
     refinement_close_operation_id: Option<uuid::Uuid>,
     configured_image: Option<Arc<std::fs::File>>,
     sealed_snapshot: Option<Arc<ExecutableSnapshot>>,
@@ -1218,7 +1241,7 @@ impl AdmittedProbeNativeFailure {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct ProbeOriginalOwners {
-    continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
+    cutoff: ProbeEntryCutoff,
     child: Option<tokio::process::Child>,
     job: Option<crate::process::ChildJob>,
     supervisor: Option<ProbeExecutionSupervisor>,
@@ -1446,7 +1469,7 @@ fn register_probe_command_slot(
     command
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .continuous_entry_deadline = held.continuous_entry_deadline.clone();
+        .cutoff = held.cutoff.clone();
     let reserved_slots = if held.refinement_close_operation_id.is_some() {
         3
     } else {
@@ -2126,6 +2149,7 @@ impl DecodeProbeIdentity {
         bin: &str,
         version_close_operation_id: uuid::Uuid,
         refinement_close_operation_id: Option<uuid::Uuid>,
+        deadline: std::time::Instant,
         continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     ) -> Result<AdmittedProbeImage, AdmittedProbeNativeFailure> {
         if version_close_operation_id.is_nil()
@@ -2136,9 +2160,16 @@ impl DecodeProbeIdentity {
                 DecodeFactError::CacheInvariant,
             ));
         }
+        let cutoff = ProbeEntryCutoff {
+            deadline: Some(deadline),
+            continuous: continuous_entry_deadline,
+        };
+        cutoff
+            .budget(Duration::MAX)
+            .map_err(AdmittedProbeNativeFailure::before_entry)?;
         let root = Arc::new(std::sync::Mutex::new(None));
         let custody = Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody {
-            continuous_entry_deadline,
+            cutoff,
             refinement_close_operation_id,
             ..ProbeAdmittedCustody::default()
         }));
@@ -2241,7 +2272,7 @@ impl DecodeProbeIdentity {
             .acquire_owned()
             .await
             .map_err(|_| DecodeFactError::CacheInvariant)?;
-        check_admitted_continuous_deadline(admitted_custody.as_ref())?;
+        admitted_probe_budget(admitted_custody.as_ref(), Duration::MAX)?;
         let executable = resolve_executable(bin)?;
         #[cfg(target_os = "macos")]
         let executable = if launch_mode.is_production() {
@@ -2271,14 +2302,15 @@ impl DecodeProbeIdentity {
                 .map_err(|_| DecodeFactError::CacheInvariant)?
                 .configured_image = Some(Arc::clone(&executable_file));
         }
+        let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
         let before =
-            held_probe_file_identity_within(Arc::clone(&executable_file), IDENTITY_DEADLINE, None)
-                .await?;
+            held_probe_file_identity_within(Arc::clone(&executable_file), budget, None).await?;
         let snapshot_source = Arc::clone(&executable_file);
         let snapshot_custody = admitted_custody.clone();
+        let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
         let executable_snapshot = Arc::new(
-            run_bounded_identity_task(IDENTITY_DEADLINE, None, move || {
-                check_admitted_continuous_deadline(snapshot_custody.as_ref())?;
+            run_bounded_identity_task(budget, None, move || {
+                admitted_probe_budget(snapshot_custody.as_ref(), Duration::MAX)?;
                 snapshot_executable(&snapshot_source)
             })
             .await?,
@@ -2289,6 +2321,7 @@ impl DecodeProbeIdentity {
                 .map_err(|_| DecodeFactError::CacheInvariant)?
                 .sealed_snapshot = Some(Arc::clone(&executable_snapshot));
         }
+        let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
         let snapshot_file = held_probe_file_identity_within(
             Arc::new(
                 executable_snapshot
@@ -2296,7 +2329,7 @@ impl DecodeProbeIdentity {
                     .try_clone()
                     .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?,
             ),
-            IDENTITY_DEADLINE,
+            budget,
             None,
         )
         .await?;
@@ -2322,7 +2355,9 @@ impl DecodeProbeIdentity {
         )
         .await?;
         let after_path = executable.clone();
-        let after = path_probe_file_identity_within(after_path, IDENTITY_DEADLINE, None).await?;
+        let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
+        let after = path_probe_file_identity_within(after_path, budget, None).await?;
+        admitted_probe_budget(admitted_custody.as_ref(), Duration::MAX)?;
         if before != after {
             return Err(DecodeFactError::ProbeChanged);
         }
@@ -4236,15 +4271,12 @@ async fn spawn_configured_probe(
         // lands after that closure and never runs.
         #[cfg(target_os = "linux")]
         if let Some(slot) = command_slot.as_ref() {
-            let deadline = slot
+            let cutoff = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .continuous_entry_deadline
+                .cutoff
                 .clone();
-            if deadline
-                .as_ref()
-                .is_some_and(|limit| limit.entry_remaining().is_err())
-            {
+            if cutoff.budget(Duration::MAX).is_err() {
                 // configure_probe_execution may already own its supervisor.
                 // Retain that SAME owner in the original command slot; this
                 // refusal is not NeverEntered and cannot refund its charge.
@@ -5532,6 +5564,9 @@ where
     // hash can begin; detached work therefore cannot fan out.
     let mut task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if started.elapsed() >= budget {
+            return Err(DecodeFactError::Deadline);
+        }
         work()
     });
     tokio::select! {
@@ -5754,6 +5789,7 @@ async fn probe_version_with_deadline_on_recording(
     _admitted_custody: Option<Arc<std::sync::Mutex<ProbeAdmittedCustody>>>,
 ) -> Result<Vec<u8>, DecodeFactError> {
     let started = std::time::Instant::now();
+    let deadline = admitted_probe_budget(_admitted_custody.as_ref(), deadline)?;
     let launch_deadline = started + deadline;
     let version_permit = tokio::time::timeout(deadline, gate.acquire_owned())
         .await
@@ -5798,7 +5834,7 @@ async fn probe_version_with_deadline_on_recording(
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        check_admitted_continuous_deadline(_admitted_custody.as_ref())?;
+        admitted_probe_budget(_admitted_custody.as_ref(), Duration::MAX)?;
         let supervisor = configure_probe_execution(
             &mut command,
             launch_mode,
@@ -7633,7 +7669,7 @@ async fn collect_refinement_output(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    check_admitted_continuous_deadline(probe.admitted_custody.as_ref())?;
+    admitted_probe_budget(probe.admitted_custody.as_ref(), Duration::MAX)?;
     let pause_guard = enlist_probe_source(cancelled).await?;
     let supervisor = configure_probe_execution(
         &mut command,
@@ -7969,7 +8005,7 @@ async fn collect_platform(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    check_admitted_continuous_deadline(probe.admitted_custody.as_ref())?;
+    admitted_probe_budget(probe.admitted_custody.as_ref(), Duration::MAX)?;
     let pause_guard = enlist_probe_source(cancelled).await?;
     let supervisor = configure_probe_execution(
         &mut command,
