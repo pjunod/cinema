@@ -12,7 +12,7 @@ concurrency:
 jobs:
   coverage:
     name: Publish qualified Rust coverage
-    if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/main'
+    if: github.server_url != 'https://github.com' && (github.ref == 'refs/heads/main')
     runs-on: [self-hosted, Linux, X64, lab, general]
     timeout-minutes: 10
     steps:

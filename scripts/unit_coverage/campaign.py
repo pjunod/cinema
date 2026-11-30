@@ -388,7 +388,6 @@ def validated_lines(report):
 class Campaign:
     def __init__(self, args):
         self.args = args
-        self.qualification = getattr(args, "qualification", False)
         self.root = Path.cwd().resolve()
         self.output = args.output.resolve()
         self.cache = Path('/opt/coverage-cache').resolve()
@@ -421,6 +420,10 @@ class Campaign:
                         PLURX_SHARING_FIXTURE_IP='100.127.250.2')
         self.env['PATH'] = self.env['CARGO_HOME'] + '/bin:' + self.env.get('PATH', '/usr/bin:/bin')
         self.env['LLVM_PROFILE_FILE'] = str(self.output / 'profiles/%p-%m.profraw')
+
+    @property
+    def qualification(self):
+        return getattr(self.args, 'qualification', False)
 
     def run(self, name, command, *, cwd=None, env=None, stdout=None, bound=10800, check=True):
         command = list(map(str, command))

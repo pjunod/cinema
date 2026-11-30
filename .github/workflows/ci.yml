@@ -2856,7 +2856,7 @@ jobs:
   rust_coverage:
     name: Rust workspace coverage evidence
     needs: [scope, preflight]
-    if: github.server_url != 'https://github.com' && needs.scope.outputs.measure_coverage == 'true'
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
     runs-on: [ci-nonvoter-heavy-amd64]
     timeout-minutes: 240
     defaults:
@@ -2917,7 +2917,7 @@ jobs:
   rust_coverage_report:
     name: Rust coverage report
     needs: [scope, rust_coverage, cluster_store, cluster_daemon]
-    if: github.server_url != 'https://github.com' && needs.scope.outputs.measure_coverage == 'true'
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
     runs-on: [self-hosted, Linux, X64, lab, general]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
