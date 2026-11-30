@@ -141,7 +141,8 @@ def parse_args(argv):
                         help="extra CA certificate for a server with a private certificate; "
                              "remembered for that server")
     parser.add_argument("--mpv", metavar="PATH",
-                        help="mpv binary (default: /usr/bin/mpv, then mpv on PATH)")
+                        help="mpv binary (default: Cinema Jellyfin wrapper when installed, "
+                             "then /usr/bin/mpv, then mpv on PATH)")
     parser.add_argument("--version", action="version", version=f"plurx-player {VERSION}")
     return parser.parse_args(argv)
 
