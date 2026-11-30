@@ -1145,6 +1145,15 @@ async fn admitted_static_probe_fixture(
     mode: u8,
     wrong_source_version: bool,
 ) -> Result<AdmittedProbeCompletion, AdmittedProbeNativeFailure> {
+    admitted_static_probe_fixture_with_refinement(mode, wrong_source_version, None).await
+}
+
+#[cfg(target_os = "linux")]
+async fn admitted_static_probe_fixture_with_refinement(
+    mode: u8,
+    wrong_source_version: bool,
+    refinement: Option<uuid::Uuid>,
+) -> Result<AdmittedProbeCompletion, AdmittedProbeNativeFailure> {
     let root = test_tempdir().expect("admitted probe tempdir");
     let probe = root.path().join("static-ffprobe");
     build_static_probe(&probe, mode);
@@ -1165,6 +1174,7 @@ async fn admitted_static_probe_fixture(
     let image = DecodeProbeIdentity::discover_admitted(
         probe.to_str().expect("probe path"),
         version_close,
+        refinement,
         None,
     )
     .await?;
@@ -1185,6 +1195,79 @@ async fn admitted_static_probe_fixture(
     assert_eq!(completion.roots().0.close_operation_id(), version_close);
     assert_eq!(completion.roots().1.close_operation_id(), document_close);
     Ok(completion)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn admitted_h264_document_proves_prearmed_hevc_root_never_entered() {
+    let refinement = uuid::Uuid::new_v4();
+    let completion =
+        match admitted_static_probe_fixture_with_refinement(0, false, Some(refinement)).await {
+            Ok(completion) => completion,
+            Err(failure) => panic!("admitted H264 probe failed: {}", failure.error),
+        };
+    assert!(completion.output.is_ok());
+    assert!(completion.matches_refinement_arm(Some(refinement)));
+    let receipt = completion
+        .refinement
+        .expect("unentered original refinement");
+    assert!(receipt.joined_root().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires the packaged static FFprobe and independently authored Progressive Profile 7 control"]
+async fn admitted_hevc_configuration_joins_a_separately_prearmed_original_root() {
+    use std::io::{Seek, SeekFrom};
+    let source_path = std::env::var_os("PLURX_QUAL_FEL_AUTHORED_SOURCE").expect("authored source");
+    let probe_path = std::env::var("PLURX_BOUND_FFPROBE").expect("packaged static FFprobe");
+    let source = Arc::new(std::fs::File::open(source_path).expect("original source"));
+    let source_version = crate::source_identity::SourceIdentity::from_metadata(
+        &source.metadata().expect("original source metadata"),
+    )
+    .render_s1();
+    (&*source)
+        .seek(SeekFrom::Start(17))
+        .expect("initial offset");
+    let refinement = uuid::Uuid::new_v4();
+    let image = DecodeProbeIdentity::discover_admitted(
+        &probe_path,
+        uuid::Uuid::new_v4(),
+        Some(refinement),
+        None,
+    )
+    .await
+    .unwrap_or_else(|failure| panic!("discover admitted probe: {}", failure.error));
+    let catalog =
+        DecodeCatalogMetadata::new(None, None, crate::domain::DolbyVisionFacts::default())
+            .expect("catalog");
+    let completion = image
+        .collect_source(
+            &DecodeFactCache::new(),
+            DecodeFactSource::isolated(Arc::clone(&source)),
+            &catalog,
+            ProbeStreamSelection::Absolute(0),
+            Duration::from_secs(5),
+            &source_version,
+            uuid::Uuid::new_v4(),
+        )
+        .await
+        .unwrap_or_else(|failure| panic!("collect admitted source: {}", failure.error));
+    assert!(completion.matches_refinement_arm(Some(refinement)));
+    let receipt = completion.refinement.expect("original refinement closure");
+    let refinement_root = receipt.joined_root().expect("original refinement entered");
+    assert_ne!(
+        refinement_root.identity(),
+        completion.document_root.identity()
+    );
+    assert_eq!((&*source).stream_position().expect("restored offset"), 17);
+    let (document, facts) = completion.output.expect("refined source facts");
+    assert_eq!(facts.input_video_stream(), 0);
+    assert_eq!(facts.scan_type(), ScanType::Progressive);
+    assert!(
+        !document.contains("extradata"),
+        "the raw document remains separate"
+    );
 }
 
 #[cfg(target_os = "linux")]

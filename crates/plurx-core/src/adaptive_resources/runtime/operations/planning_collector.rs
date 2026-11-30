@@ -95,6 +95,7 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_probe(
     let image = DecodeProbeIdentity::discover_admitted(
         &configured_probe_locator,
         version_close_operation_id,
+        None,
         continuous,
     )
     .await?;

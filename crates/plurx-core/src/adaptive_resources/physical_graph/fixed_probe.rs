@@ -180,6 +180,7 @@ impl FixedProbeKnownClosed {
             || version_close_operation_id == document_close_operation_id
             || native.roots().0.close_operation_id() != version_close_operation_id
             || native.roots().1.close_operation_id() != document_close_operation_id
+            || !native.matches_refinement_arm(None)
             || native.configured_locator() != planned_locator
             || native.source_object_version() != observed_source_object_version
             || native.executable().as_os_str().is_empty()
@@ -206,6 +207,7 @@ impl FixedProbeKnownClosed {
             build_digest,
             version_root,
             document_root,
+            _refinement,
             image_closed,
         ) = native.into_parts();
         Ok(Self {

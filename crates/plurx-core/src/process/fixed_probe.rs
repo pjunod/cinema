@@ -1041,6 +1041,7 @@ fn check_admitted_continuous_deadline(
 #[derive(Default)]
 struct ProbeAdmittedCustody {
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
+    refinement_close_operation_id: Option<uuid::Uuid>,
     configured_image: Option<Arc<std::fs::File>>,
     sealed_snapshot: Option<Arc<ExecutableSnapshot>>,
     #[cfg_attr(
@@ -1068,7 +1069,7 @@ struct ProbeAdmittedCustody {
     )]
     uncertain_image_close: bool,
     #[cfg(target_os = "linux")]
-    original: [Option<Arc<std::sync::Mutex<ProbeOriginalOwners>>>; 2],
+    original: [Option<Arc<std::sync::Mutex<ProbeOriginalOwners>>>; 3],
 }
 impl std::fmt::Debug for ProbeAdmittedCustody {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1095,6 +1096,7 @@ pub(crate) struct AdmittedProbeNativeFailure {
     // Retain original witnesses with the failed owner; they do not grant success.
     _version_root: Option<FixedProbeRootClosed>,
     _document_root: Option<FixedProbeRootClosed>,
+    _refinement: Option<FixedProbeRefinementClosed>,
 }
 impl AdmittedProbeNativeFailure {
     #[cfg_attr(
@@ -1110,6 +1112,7 @@ impl AdmittedProbeNativeFailure {
             custody: Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody::default())),
             _version_root: None,
             _document_root: None,
+            _refinement: None,
         }
     }
     #[cfg_attr(
@@ -1130,7 +1133,13 @@ impl AdmittedProbeNativeFailure {
             custody,
             _version_root: version_root,
             _document_root: document_root,
+            _refinement: None,
         }
+    }
+
+    fn retaining_refinement(mut self, refinement: Option<FixedProbeRefinementClosed>) -> Self {
+        self._refinement = refinement;
+        self
     }
 
     #[cfg(target_os = "linux")]
@@ -1435,8 +1444,12 @@ fn register_probe_command_slot(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .continuous_entry_deadline = held.continuous_entry_deadline.clone();
-    let slot = held
-        .original
+    let reserved_slots = if held.refinement_close_operation_id.is_some() {
+        3
+    } else {
+        2
+    };
+    let slot = held.original[..reserved_slots]
         .iter_mut()
         .find(|slot| slot.is_none())
         .ok_or(DecodeFactError::CacheInvariant)?;
@@ -1592,6 +1605,35 @@ struct ProbePidfdClosed {
 #[cfg(not(target_os = "linux"))]
 struct ProbePidfdClosed;
 
+/// The original collector either reaped its selected-stream child, or proved
+/// it never entered the separately armed slot. A failed collection supplies
+/// neither disposition.
+pub(crate) struct FixedProbeRefinementClosed(ProbeRefinementOutcome);
+
+enum ProbeRefinementOutcome {
+    #[cfg(target_os = "linux")]
+    Joined(FixedProbeRootClosed),
+    NeverEntered(uuid::Uuid),
+}
+
+impl FixedProbeRefinementClosed {
+    pub(crate) fn close_operation_id(&self) -> uuid::Uuid {
+        match &self.0 {
+            #[cfg(target_os = "linux")]
+            ProbeRefinementOutcome::Joined(root) => root.close_operation_id(),
+            ProbeRefinementOutcome::NeverEntered(id) => *id,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn joined_root(&self) -> Option<&FixedProbeRootClosed> {
+        match &self.0 {
+            ProbeRefinementOutcome::Joined(root) => Some(root),
+            ProbeRefinementOutcome::NeverEntered(_) => None,
+        }
+    }
+}
+
 /// The two original admitted image Files have each had one checked close.
 /// It is constructed only after the descriptor aliases from the original P
 /// collector have drained and both Arc owners can be reclaimed uniquely.
@@ -1715,6 +1757,7 @@ pub(crate) struct AdmittedProbeCompletion {
     build_digest: String,
     version_root: FixedProbeRootClosed,
     document_root: FixedProbeRootClosed,
+    refinement: Option<FixedProbeRefinementClosed>,
     image_closed: FixedProbeImageClosed,
 }
 
@@ -1736,6 +1779,7 @@ pub(crate) type AdmittedProbeParts = (
     String,
     FixedProbeRootClosed,
     FixedProbeRootClosed,
+    Option<FixedProbeRefinementClosed>,
     FixedProbeImageClosed,
 );
 
@@ -1768,6 +1812,22 @@ impl AdmittedProbeCompletion {
     pub(crate) fn image_closed(&self) -> &FixedProbeImageClosed {
         &self.image_closed
     }
+    pub(crate) fn matches_refinement_arm(&self, expected: Option<uuid::Uuid>) -> bool {
+        let observed = self.refinement.as_ref();
+        if observed.map(FixedProbeRefinementClosed::close_operation_id) != expected {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(root) = observed.and_then(FixedProbeRefinementClosed::joined_root) {
+            return root.original_native_close_verified()
+                && root.inherited_source()
+                && matches!(
+                    root.stdout_projection,
+                    FixedProbeRootOutput::HevcConfiguration
+                );
+        }
+        true
+    }
     pub(crate) fn into_parts(self) -> AdmittedProbeParts {
         (
             self.output,
@@ -1779,6 +1839,7 @@ impl AdmittedProbeCompletion {
             self.build_digest,
             self.version_root,
             self.document_root,
+            self.refinement,
             self.image_closed,
         )
     }
@@ -1816,8 +1877,13 @@ impl AdmittedProbeImage {
             .ok_or_else(|| {
                 AdmittedProbeNativeFailure::before_entry(DecodeFactError::CacheInvariant)
             })?;
+        let refinement_close_operation_id = custody
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refinement_close_operation_id;
         if document_close_operation_id.is_nil()
             || document_close_operation_id == self.version_root.close_operation_id()
+            || refinement_close_operation_id == Some(document_close_operation_id)
         {
             return Err(AdmittedProbeNativeFailure::with_custody(
                 DecodeFactError::CacheInvariant,
@@ -1839,17 +1905,20 @@ impl AdmittedProbeImage {
                 catalog,
                 selected_stream,
                 budget,
-                document_close_operation_id,
+                ProbeSourceArms {
+                    document: document_close_operation_id,
+                    hevc_configuration: refinement_close_operation_id,
+                },
             )
             .await;
-        let (output, document_root) = match collected {
+        let (output, document_root, refinement) = match collected {
             Ok(value) => value,
-            Err(error) => {
+            Err((error, document_root)) => {
                 return Err(AdmittedProbeNativeFailure::with_custody(
                     error,
                     custody,
                     Some(version_root),
-                    None,
+                    document_root,
                 ))
             }
         };
@@ -1861,7 +1930,8 @@ impl AdmittedProbeImage {
                     custody,
                     Some(version_root),
                     Some(document_root),
-                ))
+                )
+                .retaining_refinement(refinement))
             }
         };
         let observed_source_version =
@@ -1872,7 +1942,8 @@ impl AdmittedProbeImage {
                 custody,
                 Some(version_root),
                 Some(document_root),
-            ));
+            )
+            .retaining_refinement(refinement));
         }
         drop(held_source);
         let executable = identity.executable.clone();
@@ -1887,7 +1958,8 @@ impl AdmittedProbeImage {
                     custody,
                     Some(version_root),
                     Some(document_root),
-                ))
+                )
+                .retaining_refinement(refinement))
             }
         };
         let completion = AdmittedProbeCompletion {
@@ -1900,6 +1972,7 @@ impl AdmittedProbeImage {
             build_digest,
             version_root,
             document_root,
+            refinement,
             image_closed,
         };
         Ok(completion)
@@ -2049,9 +2122,13 @@ impl DecodeProbeIdentity {
     pub(crate) async fn discover_admitted(
         bin: &str,
         version_close_operation_id: uuid::Uuid,
+        refinement_close_operation_id: Option<uuid::Uuid>,
         continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     ) -> Result<AdmittedProbeImage, AdmittedProbeNativeFailure> {
-        if version_close_operation_id.is_nil() {
+        if version_close_operation_id.is_nil()
+            || refinement_close_operation_id
+                .is_some_and(|id| id.is_nil() || id == version_close_operation_id)
+        {
             return Err(AdmittedProbeNativeFailure::before_entry(
                 DecodeFactError::CacheInvariant,
             ));
@@ -2059,6 +2136,7 @@ impl DecodeProbeIdentity {
         let root = Arc::new(std::sync::Mutex::new(None));
         let custody = Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody {
             continuous_entry_deadline,
+            refinement_close_operation_id,
             ..ProbeAdmittedCustody::default()
         }));
         let result = Self::discover_with_mode_recording(
@@ -6054,6 +6132,19 @@ struct CollectedProbe {
     original_root: Option<FixedProbeRootClosed>,
 }
 
+struct ProbeSourceArms {
+    document: uuid::Uuid,
+    hevc_configuration: Option<uuid::Uuid>,
+}
+
+type AdmittedSourceParts = (
+    Result<(String, DecodeFacts), DecodeFactError>,
+    FixedProbeRootClosed,
+    Option<FixedProbeRefinementClosed>,
+);
+
+type AdmittedSourceFailure = (DecodeFactError, Option<FixedProbeRootClosed>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeProjection {
     Decoder,
@@ -6395,21 +6486,20 @@ impl DecodeFactCache {
             reason = "The original admitted planning collector is selected only on Linux; retain this shared native-owner contract without pretending other platforms have close authority."
         )
     )]
-    pub(crate) async fn admitted_source_document_and_refine(
+    async fn admitted_source_document_and_refine(
         &self,
         probe: &DecodeProbeIdentity,
         source: DecodeFactSource,
         catalog: &DecodeCatalogMetadata,
         selected_stream: ProbeStreamSelection,
         budget: Duration,
-        document_close_operation_id: uuid::Uuid,
-    ) -> Result<
-        (
-            Result<(String, DecodeFacts), DecodeFactError>,
-            FixedProbeRootClosed,
-        ),
-        DecodeFactError,
-    > {
+        arms: ProbeSourceArms,
+    ) -> Result<AdmittedSourceParts, AdmittedSourceFailure> {
+        let started = std::time::Instant::now();
+        let skipped = || {
+            arms.hevc_configuration
+                .map(|id| FixedProbeRefinementClosed(ProbeRefinementOutcome::NeverEntered(id)))
+        };
         let result = async {
             let mut document_source = source.clone();
             document_source.projection = ProbeProjection::SourceDocument;
@@ -6422,27 +6512,95 @@ impl DecodeFactCache {
                     budget,
                     None,
                     true,
-                    Some(document_close_operation_id),
+                    Some(arms.document),
                 )
-                .await?;
+                .await
+                .map_err(|error| (error, None))?;
             let document_root = collected
                 .original_root
-                .ok_or(DecodeFactError::CacheInvariant)?;
+                .ok_or((DecodeFactError::CacheInvariant, None))?;
             // A logical refusal (unparseable document or facts) carries no
             // document or key by design: report that refusal beside the
             // original native close, not as a cache invariant violation.
             let facts = match collected.facts {
                 Ok(facts) => facts,
-                Err(error) => return Ok((Err(error), document_root)),
+                Err(error) => return Ok((Err(error), document_root, skipped())),
             };
             let Some(document) = collected.document else {
-                return Ok((Err(DecodeFactError::CacheInvariant), document_root));
+                return Ok((
+                    Err(DecodeFactError::CacheInvariant),
+                    document_root,
+                    skipped(),
+                ));
             };
             let Some(key) = collected.key else {
-                return Ok((Err(DecodeFactError::CacheInvariant), document_root));
+                return Ok((
+                    Err(DecodeFactError::CacheInvariant),
+                    document_root,
+                    skipped(),
+                ));
             };
-            // The fixed P plan names exactly one document root. Additional
-            // HEVC/interlace refinement roots have no prearmed owner here.
+            #[cfg(target_os = "linux")]
+            let (facts, refinement) = if let Some(close) = arms
+                .hevc_configuration
+                .filter(|_| needs_hevc_scan_refinement(&facts))
+            {
+                let remaining = budget.saturating_sub(started.elapsed());
+                if remaining.is_zero() || !document_root.original_native_close_verified() {
+                    return Ok((Err(DecodeFactError::Deadline), document_root, skipped()));
+                }
+                let mut refinement = source.clone();
+                refinement.projection =
+                    ProbeProjection::HevcConfiguration(facts.input_video_stream());
+                let collected = self
+                    .get_or_probe_inner(
+                        probe,
+                        refinement,
+                        Some(catalog),
+                        ProbeStreamSelection::Absolute(facts.input_video_stream()),
+                        remaining,
+                        None,
+                        true,
+                        Some(close),
+                    )
+                    .await;
+                let (collected, _) = match collected {
+                    Ok(value) => value,
+                    Err(error) => return Err((error, Some(document_root))),
+                };
+                let Some(root) = collected.original_root.filter(|root| {
+                    root.close_operation_id() == close && root.original_native_close_verified()
+                }) else {
+                    return Err((DecodeFactError::CacheInvariant, Some(document_root)));
+                };
+                let refinement = Some(FixedProbeRefinementClosed(ProbeRefinementOutcome::Joined(
+                    root,
+                )));
+                if !collected.key.is_some_and(|mut observed| {
+                    observed.selected_stream = key.selected_stream;
+                    observed == key
+                }) {
+                    return Ok((
+                        Err(DecodeFactError::SourceChanged),
+                        document_root,
+                        refinement,
+                    ));
+                }
+                let facts = match collected
+                    .document
+                    .and_then(|document| serde_json::from_str(&document).ok())
+                {
+                    Some(configuration) => facts.with_hevc_scan_metadata(&configuration),
+                    None => facts,
+                };
+                (facts, refinement)
+            } else {
+                (facts, skipped())
+            };
+            #[cfg(not(target_os = "linux"))]
+            let refinement = skipped();
+
+            // The original P plan still has no interlace measurement root.
             if needs_hevc_scan_refinement(&facts)
                 || matches!(facts.scan_type(), ScanType::Interlaced(_))
             {
@@ -6451,6 +6609,7 @@ impl DecodeFactCache {
                         "selected source requires additional native probe roots".to_owned(),
                     )),
                     document_root,
+                    refinement,
                 ));
             }
             let mut decoder_source = source;
@@ -6464,7 +6623,11 @@ impl DecodeFactCache {
                     decoder_source,
                     Some(catalog),
                     selected_stream,
-                    budget,
+                    if arms.hevc_configuration.is_some() {
+                        budget.saturating_sub(started.elapsed())
+                    } else {
+                        budget
+                    },
                     None,
                     true,
                     None,
@@ -6474,21 +6637,21 @@ impl DecodeFactCache {
                 Ok((refined, _)) => refined.facts.map(|facts| (document, facts)),
                 Err(error) => Err(error),
             };
-            Ok((output, document_root))
+            Ok((output, document_root, refinement))
         }
         .await;
         // An error may leave an original source observation or identity hash
         // running after timeout. Keep both drain checks in that case. Success
         // already joined the observations and the inline admitted collector.
-        if !matches!(&result, Ok((Ok(_), _))) {
+        if !matches!(&result, Ok((Ok(_), _, _))) {
             let identity = identity_gate()
                 .acquire_owned()
                 .await
-                .map_err(|_| DecodeFactError::CacheInvariant)?;
+                .map_err(|_| (DecodeFactError::CacheInvariant, None))?;
             let source = Arc::clone(&self.probe_gate)
                 .acquire_owned()
                 .await
-                .map_err(|_| DecodeFactError::CacheInvariant)?;
+                .map_err(|_| (DecodeFactError::CacheInvariant, None))?;
             drop(source);
             drop(identity);
         }
