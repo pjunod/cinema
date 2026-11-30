@@ -291,12 +291,23 @@ impl SourceNativeTracks {
         // Local sidecars carry only file ID/size/mtime. They cannot establish
         // which held physical object supplied their cues, so a Source never
         // adopts them, even when they are warm and small.
+        //
+        // A window takes no copy slot of its own: it is work for the session
+        // that asked, bounded by that session's admission and by the one
+        // flight its tracks run at a time (`flight` above), as a local
+        // playback's window is. It costs a demuxing child (about 0.02 s of CPU
+        // and 26 MB for a 60 s window of a 20 Mbps 1080p title) and the
+        // source bytes it reads, and those reads are the foreground request's
+        // to arbitrate. A copy slot here charged CPU the work does not use,
+        // and at copy capacity it kept the playing session's own captions
+        // waiting behind its own copy.
+        if custody.is_cancelled() {
+            return Err(SourceWorkerError::Unavailable);
+        }
+        if Instant::now() >= deadline {
+            return Err(SourceWorkerError::Deadline);
+        }
         let bytes = {
-            let _permit = tokio::select! {
-                result = manager.admit_source_copy(deadline) => result?,
-                () = custody.cancelled() => return Err(SourceWorkerError::Unavailable),
-                () = tokio::time::sleep_until(deadline.into()) => return Err(SourceWorkerError::Deadline),
-            };
             let request = manager.foreground_source_request(
                 &self.file,
                 &self.assignment.binding().incarnation_id().to_string(),

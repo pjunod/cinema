@@ -2205,10 +2205,11 @@ async fn source_actual_actor(
                 .await
         }));
         let held = pause.reached().await;
+        // The window rides on its session: it charges no copy slot.
         assert_eq!(
             manager.admissions.software_in_use(),
-            4,
-            "real window work owns CPU admission"
+            0,
+            "a caption window takes no copy slot of its own"
         );
         let route = state
             .store
@@ -2248,11 +2249,14 @@ async fn source_actual_actor(
             assert!(matches!(call.await, Err(error) if error.is_cancelled()));
             actor.request_retirement();
             tokio::time::sleep(Duration::from_millis(100)).await;
+            // What holds retirement here is the window's custody of the held
+            // source and its child until the reap, not a copy slot: it has
+            // none.
             assert!(
                 actor.settlement_status().is_none(),
                 "actual child/readers retain Source retirement"
             );
-            assert_eq!(manager.admissions.software_in_use(), 4);
+            assert_eq!(manager.admissions.software_in_use(), 0);
             drop(held);
         } else {
             drop(held);
@@ -2525,54 +2529,35 @@ async fn source_actual_actor(
         .expect("actual published actor");
     assert!(response.control.is_some());
     if mode == 28 {
+        // A node with no copy slot left at all (three threads, a copy needs
+        // four): the playing session's caption window is still served,
+        // because it rides on that session rather than taking a slot.
         state
             .store
             .put_setting(keys::SW_POOL_THREADS, "3")
             .await
-            .expect("remove window capacity after publication");
-        let busy = actor
+            .expect("no copy slot left after publication");
+        let caption = actor
             .open_resource(
                 &SharingHlsResource::parse("subs/0/seg00000.vtt").expect("native window"),
                 Instant::now() + Duration::from_secs(5),
             )
-            .await;
+            .await
+            .expect("the session's caption window needs no copy slot");
+        let (payload, guard) = caption.into_parts();
         assert!(
-            matches!(
-                busy,
-                Err(crate::transcode::source_actor::LiveRefusal {
-                    error: SourceWorkerError::Capacity,
-                    ..
-                })
-            ),
-            "caption capacity remains typed"
+            matches!(payload, SourceResourcePayload::SubtitleText(bytes) if String::from_utf8_lossy(&bytes).contains("Actual Source caption"))
         );
-        assert_eq!(manager.source_workers.native_hooks.spawned_pid(), 0);
+        drop(guard);
+        assert_eq!(manager.admissions.software_in_use(), 0);
         let movie = actor
             .open_resource(
                 &SharingHlsResource::parse("index.m3u8").expect("movie resource"),
                 Instant::now() + Duration::from_secs(5),
             )
             .await
-            .expect("movie survives caption capacity refusal");
+            .expect("the movie is served beside it");
         let (_, guard) = movie.into_parts();
-        drop(guard);
-        state
-            .store
-            .put_setting(keys::SW_POOL_THREADS, "4")
-            .await
-            .expect("restore window capacity");
-        let caption = actor
-            .open_resource(
-                &SharingHlsResource::parse("subs/0/seg00000.vtt")
-                    .expect("same-owner caption retry"),
-                Instant::now() + Duration::from_secs(5),
-            )
-            .await
-            .expect("same Source owner serves retried window");
-        let (payload, guard) = caption.into_parts();
-        assert!(
-            matches!(payload, SourceResourcePayload::SubtitleText(bytes) if String::from_utf8_lossy(&bytes).contains("Actual Source caption"))
-        );
         drop(guard);
         actor.retire().await.expect("no-child native retirement");
         ingress_monitor.join().await;
@@ -4073,7 +4058,7 @@ async fn source_native_refuses_disabled_before_child() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_native_retains_permit_through_actual_reap_retry() {
+async fn source_native_retains_source_custody_and_child_through_actual_reap_retry() {
     Box::pin(source_copy_preadmission_fixture(24)).await;
 }
 
@@ -4098,7 +4083,7 @@ async fn source_native_refuses_lost_purpose_floor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_native_requires_actual_cpu_admission() {
+async fn source_native_caption_window_rides_on_its_session_without_a_copy_slot() {
     Box::pin(source_copy_preadmission_fixture(28)).await;
 }
 
