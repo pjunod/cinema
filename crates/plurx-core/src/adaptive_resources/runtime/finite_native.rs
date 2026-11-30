@@ -185,6 +185,16 @@ impl NodeResourceRuntime {
         self.native_root.as_ref()?.engine_package.clone()
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn fixed_planning_native_bound(
+        &self,
+        limits: NativeDomainLimits,
+    ) -> Option<crate::adaptive_resources::ContainedProducerBound> {
+        let parent = self.native_root.as_ref()?.limits;
+        NativeDomainRoot::verify_finite_leaf_limits(parent, limits).ok()?;
+        Some(crate::adaptive_resources::ContainedProducerBound::for_fixed_planning(limits, parent))
+    }
+
     /// Pure structural projection from immutable startup metadata and the
     /// already-captured recipe. Repeated calls leave ledger and handles alone.
     pub fn finite_native_plan(

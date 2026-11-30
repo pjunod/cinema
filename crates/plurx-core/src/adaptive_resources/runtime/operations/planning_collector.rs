@@ -144,6 +144,15 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_engine(
     deadline: Instant,
     continuous: Option<crate::cluster::clock::ContinuousDeadline>,
     package: Option<&FixedEnginePackage>,
+    native_factory: Option<&super::super::finite_native::NativeFactoryRef>,
 ) -> Result<FixedEngineNativeCompletion, FixedEngineNativeFailure> {
-    collect_fixed_engine_with_continuous(task, boot_id, deadline, continuous, package).await
+    collect_fixed_engine_with_continuous(
+        task,
+        boot_id,
+        deadline,
+        continuous,
+        package,
+        native_factory,
+    )
+    .await
 }

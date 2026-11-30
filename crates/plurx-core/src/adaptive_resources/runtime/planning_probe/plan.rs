@@ -142,6 +142,14 @@ fn prepare_with_refinement(
     // per-request /proc stat here would itself be uncharged native planning.
     let mount_namespace = runtime.mount_namespace_inode.ok_or_else(invalid)?;
     let profile = fixed_planning_native_profile(arm_hevc_configuration);
+    #[cfg(target_arch = "x86_64")]
+    let sealed_engine_package = native_version
+        .as_ref()
+        .and_then(|_| runtime.fixed_planning_engine_package());
+    #[cfg(not(target_arch = "x86_64"))]
+    let sealed_engine_package: Option<
+        std::sync::Arc<crate::process::fixed_planning_engine::package::FixedEnginePackage>,
+    > = None;
     let source_member = id()?;
     let probe_version_root = id()?;
     let probe_document_root = id()?;
@@ -291,7 +299,12 @@ fn prepare_with_refinement(
         version_close_operation_id: id()?,
         dependency_close_operation_id: id()?,
         configured_ffmpeg_locator: request.ffmpeg_program.clone(),
-        dependency_tool_locator: "ldd".to_owned(),
+        dependency_tool_locator: sealed_engine_package
+            .as_ref()
+            .map(|package| package.interpreter().to_str().ok_or_else(invalid))
+            .transpose()?
+            .unwrap_or("ldd")
+            .to_owned(),
         file_slots,
         version_stdout_owner_id: engine_version_stdout,
         version_stdout_close_operation_id: id()?,
@@ -371,6 +384,36 @@ fn prepare_with_refinement(
         };
     #[cfg(not(target_arch = "x86_64"))]
     let (native_version_bytes, native_version_handles, native_version_extra_tasks) = (0, 0, 0);
+    #[cfg(target_arch = "x86_64")]
+    let (sealed_engine_bytes, sealed_engine_handles, sealed_engine_extra_tasks) =
+        if sealed_engine_package.is_some() {
+            crate::process::fixed_planning_engine::native::planning_projection()
+        } else {
+            (0, 0, 0)
+        };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (sealed_engine_bytes, sealed_engine_handles, sealed_engine_extra_tasks) = (0, 0, 0);
+    #[cfg(target_arch = "x86_64")]
+    let contained_planning = if sealed_engine_package.is_some() {
+        use crate::process::containment::NativeDomainLimits;
+        use crate::process::fixed_planning_engine::native::{
+            ENGINE_LEAF_MEMORY, ENGINE_LEAF_TASKS,
+        };
+        native_version.as_ref().and_then(|selected| {
+            let document = selected.document_limits?;
+            let source_roots = 1 + u32::from(arm_hevc_configuration);
+            let memory = selected.limits.memory_bytes()
+                + document.memory_bytes() * u64::from(source_roots)
+                + 2 * ENGINE_LEAF_MEMORY;
+            let tasks =
+                selected.limits.tasks() + document.tasks() * source_roots + 2 * ENGINE_LEAF_TASKS;
+            runtime.fixed_planning_native_bound(NativeDomainLimits::new(memory, tasks).ok()?)
+        })
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let contained_planning = None;
     // File handles are charged for all prearmed slots, including dependency
     // slots that will later prove never entered. Kernel task peaks and native
     // producer memory remain explicitly unknown under P's serialized claim.
@@ -383,6 +426,7 @@ fn prepare_with_refinement(
         profile.pipe_reader_slots,
         multiply(profile.original_root_slots, 2)?,
         native_version_handles,
+        sealed_engine_handles,
     ])?;
     let p_memory = add([
         profile.max_probe_image_bytes,
@@ -394,6 +438,7 @@ fn prepare_with_refinement(
         profile.engine_hash_buffer_bytes,
         profile.retained_custody_bytes,
         native_version_bytes,
+        sealed_engine_bytes,
         super::super::operations::planning_settlement::registered_planning_preflight_bytes()
             .ok_or_else(invalid)?,
         u64::try_from(request.requested_heap_bytes().ok_or_else(invalid)?)
@@ -416,7 +461,11 @@ fn prepare_with_refinement(
                     cpu_ns_per_second: 2_000_000_000,
                     peak_memory_bytes: p_memory,
                     handles: p_handles,
-                    processes: add([profile.original_root_slots, native_version_extra_tasks])?,
+                    processes: add([
+                        profile.original_root_slots,
+                        native_version_extra_tasks,
+                        sealed_engine_extra_tasks,
+                    ])?,
                     ..ResourceVector::default()
                 }),
                 limit_epoch: epoch,
@@ -483,7 +532,7 @@ fn prepare_with_refinement(
                 root(probe_version_root, &request.probe_program_locator),
                 root(probe_document_root, &request.probe_program_locator),
                 root(engine_version_root, &request.ffmpeg_program),
-                root(engine_dependency_root, "ldd"),
+                root(engine_dependency_root, &engine_plan.dependency_tool_locator),
                 TypedMemberPlan::FixedProbeDiscoverSource {
                     slot: v2::MemberSlot {
                         member_id: source_member,
@@ -534,7 +583,7 @@ fn prepare_with_refinement(
         request,
     );
     let family = runtime.new_family().map_err(before_reservation_error)?;
-    match runtime.prepare_typed_families_claiming_initialized(
+    match runtime.prepare_typed_families_claiming_initialized_collected(
         &[FamilyDemand {
             identity: family,
             roles: &roles,
@@ -547,6 +596,10 @@ fn prepare_with_refinement(
         // P retains its own continuous condition after registration.
         None,
         deadline,
+        None,
+        false,
+        contained_planning,
+        None,
         |preparation| {
             let (release, cleanup_requested, known_closed) = runtime.initialize_private_planning(
                 preparation,

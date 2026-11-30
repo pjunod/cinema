@@ -46,6 +46,10 @@ pub(crate) struct FixedEnginePackage {
 }
 
 impl FixedEnginePackage {
+    pub(crate) fn interpreter(&self) -> &Path {
+        &self.interpreter
+    }
+
     /// This runs at runtime initialization, before any planning graph exists.
     /// An older or external package has no capability to carry into P.
     pub(crate) fn discover(locator: &str) -> io::Result<Option<Self>> {

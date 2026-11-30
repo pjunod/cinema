@@ -23,7 +23,7 @@ mod linux;
 mod pipes;
 mod sandbox;
 pub(super) use finite_profile::interpreter_path;
-pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile};
+pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile, FixedEngineCommand};
 pub(crate) use pipes::{install_native_stderr, install_native_stdout};
 
 const MAX_ROOTS: usize = 16;

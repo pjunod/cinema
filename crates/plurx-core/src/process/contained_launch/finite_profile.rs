@@ -21,6 +21,11 @@ pub(crate) struct FiniteNativeAllowance {
     pub requested_bytes: u64,
 }
 
+pub(crate) enum FixedEngineCommand {
+    Version,
+    Dependencies,
+}
+
 /// Original loader Files survive the child and retain uncertain checked closes.
 pub(crate) struct FiniteNativeProfile {
     spec: Option<SealedLaunchSpec>,
@@ -47,6 +52,64 @@ impl FiniteNativeProfile {
             objects: Vec::with_capacity(MAX_OBJECTS),
             close_failed: false,
         }
+    }
+
+    /// Prepare one of the two fixed commands using the exact files already
+    /// verified and retained by original planning.
+    pub(crate) fn prepare_fixed_engine(
+        &mut self,
+        command: FixedEngineCommand,
+        producer: &File,
+        interpreter: &File,
+        libraries: &[&File],
+    ) -> io::Result<()> {
+        if libraries.len() > MAX_OBJECTS - 2 || self.spec.is_some() || self.executable.is_some() {
+            return Err(io::Error::other("invalid original FFmpeg planning profile"));
+        }
+        let arguments: &[&str] = match command {
+            FixedEngineCommand::Version => {
+                self.executable = Some(producer.try_clone()?);
+                self.interpreter = Some(interpreter.try_clone()?);
+                &["ffmpeg", "-version"]
+            }
+            FixedEngineCommand::Dependencies => {
+                self.executable = Some(interpreter.try_clone()?);
+                self.finite_inputs.push(producer.try_clone()?);
+                &["ld.so", "--inhibit-cache", "--list", "/proc/self/fd/3"]
+            }
+        };
+        self.input = Some(File::open("/dev/null")?);
+        let arguments = arguments
+            .iter()
+            .copied()
+            .map(CString::new)
+            .collect::<Result<_, _>>()?;
+        let environment = ENVIRONMENT
+            .into_iter()
+            .map(CString::new)
+            .collect::<Result<_, _>>()?;
+        self.spec = Some(SealedLaunchSpec {
+            executable: self.executable.take().expect("original engine executable"),
+            input: self.input.take().expect("original engine null input"),
+            arguments,
+            environment,
+            sandbox: None,
+            finite_inputs: std::mem::replace(&mut self.finite_inputs, Vec::with_capacity(2)),
+        });
+        let spec = self.spec.as_mut().expect("original engine launch profile");
+        spec.validate()?;
+        let reads: Vec<_> = libraries
+            .iter()
+            .copied()
+            .chain(&spec.finite_inputs)
+            .collect();
+        sandbox::PreparedSandbox::prepare_in_place(
+            &mut spec.sandbox,
+            &spec.executable,
+            &spec.input,
+            self.interpreter.as_slice(),
+            &reads,
+        )
     }
     /// No descriptor or domain is created by this eligibility projection.
     /// Excess or unsupported packages retain the distinct trusted baseline.

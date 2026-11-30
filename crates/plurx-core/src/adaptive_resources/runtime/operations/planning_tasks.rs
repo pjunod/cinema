@@ -260,6 +260,7 @@ enum EngineTaskOutcome {
 }
 struct EngineTaskInput {
     package: Option<Arc<FixedEnginePackage>>,
+    native_factory: Option<super::super::finite_native::NativeFactoryRef>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     plan: v2::FixedPlanningEngineTaskV1,
     boot: Option<Uuid>,
@@ -396,6 +397,7 @@ async fn original_engine_task(
         }
         let EngineTaskInput {
             package,
+            native_factory,
             plan,
             boot,
             deadline,
@@ -412,6 +414,7 @@ async fn original_engine_task(
             deadline,
             continuous_entry_deadline,
             package.as_deref(),
+            native_factory.as_ref(),
         )
         .await;
         // A genuine JoinError/lost result AFTER the actual collector returns.
@@ -826,6 +829,14 @@ impl NodeResourceRuntime {
             let engine_join = Uuid::new_v4();
             task.probe_join_operation = Some(probe_join);
             task.engine_join_operation = Some(engine_join);
+            let package = self.fixed_planning_engine_package();
+            #[cfg(target_arch = "x86_64")]
+            let native_factory = task
+                .native_version
+                .as_ref()
+                .and_then(|selected| package.as_ref().map(|_| selected.factory.clone()));
+            #[cfg(not(target_arch = "x86_64"))]
+            let native_factory = None;
             let input = ProbeTaskInput {
                 #[cfg(target_arch = "x86_64")]
                 native_version: task.native_version.take(),
@@ -855,7 +866,8 @@ impl NodeResourceRuntime {
             let (engine_start, engine_wait) = tokio::sync::oneshot::channel();
             task.engine = Some(tokio::spawn(original_engine_task(
                 Some(EngineTaskInput {
-                    package: self.fixed_planning_engine_package(),
+                    package,
+                    native_factory,
                     continuous_entry_deadline: task.continuous_entry_deadline.clone(),
                     plan: task.engine_plan.clone(),
                     boot,
