@@ -53,6 +53,18 @@ Revised after Astra review R-3B9AA7CB round 1 (findings F-1 to F-6).
     way.
   - Apple's `SharedPreparedOffer.controlAction` (`SharedPlaybackControl.swift:386`)
     copies selected fields; it copies this one too.
+  - **Shared receiver acknowledgement replays (review F-8).**
+    - The receiver stores the whole response body for any acknowledgement
+      (`shared_receiver_control.rs:773-777`). It serves those stored bytes again
+      on a replay, without running `compose_preparation` (`:393-420`). Progress
+      reports such as `metadata_ready` can carry `Prepare` (`:354-369`).
+    - Fix: the stored body never contains `expires_in_ms`. The receiver adds it
+      only to the response it is sending now, after storing. A replay therefore
+      serves the stored bytes unchanged, with no TTL.
+    - A response without the field never lengthens a deadline: the client keeps
+      the earlier one it already holds, and with none it behaves as today. The
+      durable commit answer carries no `Prepare`, so its byte-identical replay
+      contract is untouched.
   - The cluster `validated_control_relay_response` parses and re-serialises
     `ControlResponseV1`. An upgraded relay carries the field.
 - **Mixed versions.** An older relay re-serialises `Prepare` through its own typed
@@ -102,6 +114,18 @@ Revised after Astra review R-3B9AA7CB round 1 (findings F-1 to F-6).
         The divergence check also runs at each frame callback during the
         reversible phase, so a paused performance clock on a tab that stayed
         visible is caught before the switch.
+      - **Tracked per attachment, before any offer (review F-9).** The
+        discontinuity epoch and the high-water mark belong to the control
+        reporter for the attachment, and run from the attachment's start, not
+        from the start of a staging.
+        - Every control request records the epoch it was sent in.
+        - A `Prepare`, the very first one included, may start or continue
+          staging only if it answers a request sent in the current epoch.
+        - Otherwise the client ignores the offer for staging and lets the next
+          exchange, sent in the new epoch, re-render it. So a first offer that was
+          buffered across a sleep never starts a successor.
+        - The check runs where `directed-change.js:778-835` accepts the reply,
+          before `prepared-replacement.js:305-320` can begin a successor.
       - **Revalidation after a discontinuity.** After a discontinuity, elapsed time
         is unknown. The client may continue reversible work only after
         revalidating, which takes a response to a control request **sent after the
@@ -124,6 +148,13 @@ Revised after Astra review R-3B9AA7CB round 1 (findings F-1 to F-6).
   returns run this before returning: web `prepared-replacement.js:316`, Android
   `PreparedReplacement.kt:645` onward. Otherwise a duplicate offer could return
   before it shortens a running timer.
+- **Apple Shared (review F-10).** `SharedPlayerController.swift:846` passes
+  only the first offer to the reversible coordinator. The response to each
+  progress acknowledgement is discarded (`:878-882`), even though
+  `SharedPlaybackControl.swift:150-165` accepts a later offered action. Fix: each
+  matched progress acknowledgement response is sent back to the coordinator
+  together with its request's send time, so the same-action shortening rule
+  applies there too.
 - **Android Shared (review F-7).** The Shared owner hands only the first offer
   to the ledger, from `beginSuccessor`. Later accepted exchanges for the same
   handoff take a separate path, `SharedPlaybackOwner.exchange`
@@ -229,6 +260,14 @@ change.
   - **Android Shared:** a same-action exchange carrying a smaller value during
     priming tightens the deadline. Priming or switch work after that bound
     withdraws.
+  - **Web first offer:** a first `Prepare` that answers a request sent before a
+    detected discontinuity, with no staging yet, starts no successor. The next
+    exchange's offer does.
+  - **Shared receiver replay:** a replayed progress acknowledgement serves the
+    stored bytes unchanged, with no `expires_in_ms`, and the client keeps its
+    earlier deadline. The commit answer still replays byte-identical.
+  - **Apple Shared:** a progress acknowledgement response with a smaller value
+    reaches the coordinator and tightens the deadline.
 
 ## Rollout
 
