@@ -2234,7 +2234,7 @@ impl JobFence {
         };
         let published = match publish().await {
             Ok(published) => published,
-            Err(_) if self.may_publish() && self.0.authority.may_execute_job(kind).await => {
+            Err(_) if self.0.authority.may_execute_job(kind).await && self.may_publish() => {
                 publish().await?
             }
             Err(error) => return Err(error),
