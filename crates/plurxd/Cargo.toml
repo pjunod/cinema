@@ -21,6 +21,15 @@ repository.workspace = true
 # validation targets enable them explicitly where those contracts belong.
 cluster-integration-tests = []
 
+# The cluster facade's Raft backend (`src/cluster.rs`): Hiqlite/OpenRaft
+# membership, replication and peer calls. Without it the facade has only its
+# standalone backend. In `default` until store selection and the dependency
+# flip land (`docs/cluster/STANDALONE-SQLITE-PORT.md`, slices 3 and 4), so the
+# build and its dependency graph are unchanged; `--no-default-features`
+# checks how far the standalone build reaches.
+cluster = []
+default = ["cluster"]
+
 [dependencies]
 # Production FEL disk RPU authoring and verified readback.
 dolby_vision = { workspace = true }

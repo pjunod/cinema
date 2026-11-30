@@ -8,6 +8,7 @@
 //! the replicated store (signing, guards, SQL) stays with the manager there;
 //! opaque proofs keep their fields private to `cluster`.
 
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -762,4 +763,150 @@ pub enum CacheAdminRevocationCleanupOutcome {
 pub struct ArtworkRepairClaim {
     pub(super) deadline: Instant,
     pub(super) fence: ArtworkRepairFence,
+}
+
+impl ClusterOperationLease {
+    /// A fresh exact claim identity for `operation` on `node_id`. Pure: it
+    /// reads the clock and draws an id, and commits nothing; a standalone
+    /// node holds it for its local fence alone.
+    pub(super) fn prepare(
+        node_id: &str,
+        operation: &'static str,
+        duration: Duration,
+    ) -> Result<Self, MembershipError> {
+        let now = unix_ms()?;
+        let lease_duration = duration.saturating_add(CLUSTER_OPERATION_LEASE_EXPIRY_GRACE);
+        let duration_ms = i64::try_from(lease_duration.as_millis()).unwrap_or(i64::MAX);
+        Ok(Self {
+            node_id: node_id.to_owned(),
+            operation,
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            expires_at_unix_ms: now.saturating_add(duration_ms),
+        })
+    }
+
+    /// The restart claim identity, prepared before any cancellable work.
+    pub fn restart_preparation(node_id: &str, duration: Duration) -> Result<Self, MembershipError> {
+        Self::prepare(node_id, "restart", duration)
+    }
+
+    /// The maintenance claim identity, prepared before any cancellable work.
+    pub fn maintenance_preparation(
+        node_id: &str,
+        duration: Duration,
+    ) -> Result<Self, MembershipError> {
+        Self::prepare(node_id, "maintenance", duration)
+    }
+}
+
+impl CacheAdminRevocationLease {
+    /// A fresh exact identity for one cache-admin exclusion. Pure, like
+    /// [`ClusterOperationLease::prepare`].
+    pub fn prepare(node_id: &str, duration: Duration) -> Result<Self, MembershipError> {
+        let now = unix_ms()?;
+        let lease_duration = duration.saturating_add(CLUSTER_OPERATION_LEASE_EXPIRY_GRACE);
+        let duration_ms = i64::try_from(lease_duration.as_millis()).unwrap_or(i64::MAX);
+        Ok(Self {
+            node_id: node_id.to_owned(),
+            claim: CacheAdminMutationClaim::new(uuid::Uuid::new_v4().to_string()),
+            expires_at_unix_ms: now.saturating_add(duration_ms),
+            duration,
+            retain_release_receipt: true,
+        })
+    }
+}
+
+const CLUSTER_OPERATION_LEASE_EXPIRY_GRACE: Duration =
+    super::timing::membership::CLUSTER_OPERATION_LEASE_EXPIRY_GRACE;
+
+fn unix_ms() -> Result<i64, MembershipError> {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| MembershipError::Internal(error.to_string()))?
+        .as_millis();
+    i64::try_from(millis).map_err(|_| MembershipError::Internal("clock overflow".to_owned()))
+}
+
+/// What a node is called when nothing usable could be derived for it: no
+/// reported hostname, no advertised name, and no reverse lookup. It is a
+/// sentinel rather than a name, so callers that have a stable identifier of
+/// their own are better off showing that instead.
+pub const UNKNOWN_HOSTNAME: &str = "unknown-host";
+
+/// Reduce a machine name or FQDN to the short hostname people use at a shell.
+/// An IP address is deliberately not accepted as a machine name.
+pub(super) fn short_hostname(raw: &str) -> Option<String> {
+    let hostname = raw.trim().trim_end_matches('.');
+    if hostname.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let label = hostname.split('.').next().unwrap_or_default().trim();
+    if label.is_empty()
+        || label.eq_ignore_ascii_case("localhost")
+        || label.eq_ignore_ascii_case(UNKNOWN_HOSTNAME)
+        || looks_like_container_id(label)
+        || label.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(label.chars().take(63).collect())
+}
+
+/// Docker's default hostname is the container id truncated to twelve hex
+/// digits. It is ephemeral runtime plumbing, not a machine name, and should
+/// never become the primary identity in the cluster roster.
+fn looks_like_container_id(label: &str) -> bool {
+    matches!(label.len(), 12 | 64) && label.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// This machine's short hostname: `PLURX_NODE_HOSTNAME` when set, else the OS
+/// hostname, reduced to its first label. A container id, an IP address or
+/// `localhost` is not a name, so those give `None`.
+#[cfg(unix)]
+pub fn system_short_hostname() -> Option<String> {
+    if let Some(configured) = std::env::var("PLURX_NODE_HOSTNAME")
+        .ok()
+        .and_then(|hostname| short_hostname(&hostname))
+    {
+        return Some(configured);
+    }
+    let mut buffer = [0_u8; 256];
+    // SAFETY: `buffer` is writable for exactly the length passed to libc and
+    // stays alive until the returned bytes have been copied into a String.
+    if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } != 0 {
+        return None;
+    }
+    let end = buffer
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(buffer.len());
+    short_hostname(&String::from_utf8_lossy(&buffer[..end]))
+}
+
+#[cfg(not(unix))]
+pub fn system_short_hostname() -> Option<String> {
+    std::env::var("PLURX_NODE_HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .and_then(|hostname| short_hostname(&hostname))
+}
+
+/// Normalize one cluster-internal HTTP origin. Stored endpoints are treated
+/// as origins, never as arbitrary URLs: path, query, fragment, and userinfo
+/// would make route joining ambiguous or expose authority to another origin.
+#[must_use]
+pub fn normalize_internal_http_base(value: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(value.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return None;
+    }
+    url.set_path("");
+    Some(url.as_str().trim_end_matches('/').to_owned())
 }

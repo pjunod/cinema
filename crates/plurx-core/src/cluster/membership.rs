@@ -57,6 +57,10 @@ macro_rules! committed_voter_ids {
     };
 }
 
+use super::membership_types::short_hostname;
+pub use super::membership_types::{
+    normalize_internal_http_base, system_short_hostname, UNKNOWN_HOSTNAME,
+};
 pub use super::membership_types::{
     roster_clause, ActivityPeer, ActivityPeerAuth, ArtworkPeerAuth, ArtworkRepairClaim,
     CacheAdminExclusionAdmission, CacheAdminRevocationCleanupOutcome, CacheAdminRevocationLease,
@@ -79,12 +83,6 @@ pub use access::{
 pub mod directory;
 pub mod lifecycle;
 mod sharing_source_schema;
-
-/// What a node is called when nothing usable could be derived for it: no
-/// reported hostname, no advertised name, and no reverse lookup. It is a
-/// sentinel rather than a name, so callers that have a stable identifier of
-/// their own are better off showing that instead.
-pub const UNKNOWN_HOSTNAME: &str = "unknown-host";
 
 const JOIN_TOKEN_PREFIX: &str = "plxjoin:v1";
 const JOIN_TOKEN_AAD: &[u8] = b"plurx-cluster-join-v1";
@@ -1215,12 +1213,6 @@ pub fn prometheus_cluster_activity_authority() -> String {
         ACTIVITY_KEY_LOOKUP_REFUSALS.load(Ordering::Relaxed),
     )
 }
-/// Keep cluster-wide ownership slightly longer than the target's local drain
-/// timer so a second claimant cannot win in the gap between replicated claim
-/// commit and local monotonic-fence installation.
-const CLUSTER_OPERATION_LEASE_EXPIRY_GRACE: Duration =
-    crate::cluster::timing::membership::CLUSTER_OPERATION_LEASE_EXPIRY_GRACE;
-
 impl ShutdownHandoff {
     /// The stable word logged for this outcome.
     #[must_use]
@@ -2044,26 +2036,6 @@ impl ActivitySigningKey {
     fn sign_hex(&self, message: &[u8]) -> String {
         hex::encode(self.key_pair.sign(message).as_ref())
     }
-}
-
-/// Normalize one cluster-internal HTTP origin. Stored endpoints are treated
-/// as origins, never as arbitrary URLs: path, query, fragment, and userinfo
-/// would make route joining ambiguous or expose authority to another origin.
-#[must_use]
-pub fn normalize_internal_http_base(value: &str) -> Option<String> {
-    let mut url = reqwest::Url::parse(value.trim()).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !matches!(url.path(), "" | "/")
-    {
-        return None;
-    }
-    url.set_path("");
-    Some(url.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Fixed-cardinality, process-local projection for Prometheus scrapes.
@@ -7946,16 +7918,7 @@ impl MembershipManager {
         node_id: &str,
         duration: Duration,
     ) -> Result<CacheAdminRevocationLease, MembershipError> {
-        let now = unix_ms()?;
-        let lease_duration = duration.saturating_add(CLUSTER_OPERATION_LEASE_EXPIRY_GRACE);
-        let duration_ms = i64::try_from(lease_duration.as_millis()).unwrap_or(i64::MAX);
-        Ok(CacheAdminRevocationLease {
-            node_id: node_id.to_owned(),
-            claim: CacheAdminMutationClaim::new(uuid::Uuid::new_v4().to_string()),
-            expires_at_unix_ms: now.saturating_add(duration_ms),
-            duration,
-            retain_release_receipt: true,
-        })
+        CacheAdminRevocationLease::prepare(node_id, duration)
     }
 
     fn prepare_cluster_operation_lease(
@@ -7963,17 +7926,7 @@ impl MembershipManager {
         operation: &'static str,
         duration: Duration,
     ) -> Result<ClusterOperationLease, MembershipError> {
-        let now = unix_ms()?;
-        let lease_duration = duration.saturating_add(CLUSTER_OPERATION_LEASE_EXPIRY_GRACE);
-        let duration_ms = i64::try_from(lease_duration.as_millis()).unwrap_or(i64::MAX);
-        let expires_at = now.saturating_add(duration_ms);
-        let claim_id = uuid::Uuid::new_v4().to_string();
-        Ok(ClusterOperationLease {
-            node_id: node_id.to_owned(),
-            operation,
-            claim_id,
-            expires_at_unix_ms: expires_at,
-        })
+        ClusterOperationLease::prepare(node_id, operation, duration)
     }
 
     /// Commit one prepared exact claim. Keeping the value owned by a guard
@@ -14897,32 +14850,6 @@ fn roster_hostnames(
     hostnames
 }
 
-/// Reduce a machine name or FQDN to the short hostname people use at a shell.
-/// An IP address is deliberately not accepted as a machine name.
-fn short_hostname(raw: &str) -> Option<String> {
-    let hostname = raw.trim().trim_end_matches('.');
-    if hostname.parse::<IpAddr>().is_ok() {
-        return None;
-    }
-    let label = hostname.split('.').next().unwrap_or_default().trim();
-    if label.is_empty()
-        || label.eq_ignore_ascii_case("localhost")
-        || label.eq_ignore_ascii_case(UNKNOWN_HOSTNAME)
-        || looks_like_container_id(label)
-        || label.chars().any(char::is_control)
-    {
-        return None;
-    }
-    Some(label.chars().take(63).collect())
-}
-
-/// Docker's default hostname is the container id truncated to twelve hex
-/// digits. It is ephemeral runtime plumbing, not a machine name, and should
-/// never become the primary identity in the cluster roster.
-fn looks_like_container_id(label: &str) -> bool {
-    matches!(label.len(), 12 | 64) && label.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 fn membership_hostname(reported: &str, api_address: &str) -> String {
     membership_hostname_with_lookup(reported, api_address, cached_reverse_hostname)
 }
@@ -15051,38 +14978,6 @@ fn reverse_sockaddr(
 #[cfg(not(unix))]
 fn reverse_hostname(_address: IpAddr) -> Option<String> {
     None
-}
-
-/// This machine's short hostname: `PLURX_NODE_HOSTNAME` when set, else the OS
-/// hostname, reduced to its first label. A container id, an IP address or
-/// `localhost` is not a name, so those give `None`.
-#[cfg(unix)]
-pub fn system_short_hostname() -> Option<String> {
-    if let Some(configured) = std::env::var("PLURX_NODE_HOSTNAME")
-        .ok()
-        .and_then(|hostname| short_hostname(&hostname))
-    {
-        return Some(configured);
-    }
-    let mut buffer = [0_u8; 256];
-    // SAFETY: `buffer` is writable for exactly the length passed to libc and
-    // stays alive until the returned bytes have been copied into a String.
-    if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } != 0 {
-        return None;
-    }
-    let end = buffer
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(buffer.len());
-    short_hostname(&String::from_utf8_lossy(&buffer[..end]))
-}
-
-#[cfg(not(unix))]
-pub fn system_short_hostname() -> Option<String> {
-    std::env::var("PLURX_NODE_HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .and_then(|hostname| short_hostname(&hostname))
 }
 
 #[cfg(test)]
