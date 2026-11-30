@@ -2036,11 +2036,12 @@ depends_on = ["server.api", "playback.pipeline"]
 [[points]]
 id = "storage.standalone"
 title = "Native SQLite standalone storage"
-contract = "Native storage opens SQLite with no Raft node, quorum sampler or cluster listener. A storage-mode manifest binds the local node identity and database generation; a directory lock admits one daemon. A data directory last owned by the single-node replicated runtime is moved aside intact into retired-cluster-<millis>/ and native storage starts empty; nothing in it is opened, rewritten or deleted."
+contract = "Native storage opens SQLite with no Raft node, quorum sampler or cluster listener. A storage-mode manifest binds the local node identity and database generation; a directory lock admits one daemon. A data directory last owned by the single-node replicated runtime is moved aside intact into retired-cluster-<millis>/ and native storage starts empty; nothing in it is opened, rewritten or deleted. A native backup is published only when complete and checksummed; a native restore is offline, journaled in storage-transition.json that startup never bypasses, resumes without overwriting the restore's own database, and fences every sharing credential the image carries in the same transaction that gives it a new generation."
 paths = [
   "crates/plurx-core/src/storage/**",
   "crates/plurx-core/src/store/sqlite/lifecycle.rs",
   "crates/plurx-core/src/store/sqlite/lifecycle/**",
+  "crates/plurx-core/src/store/sqlite/native_*.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "unit-core"]
 depends_on = ["core.media"]
