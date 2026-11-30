@@ -14,7 +14,7 @@ Install the package (see [Packaging](#packaging)), or run it from a checkout wit
 clients/linux-player/plurx-player 'plurx-player://play?server=http%3A%2F%2Fmedia1%3A8096&code=CODE'
 ```
 
-`man plurx-player` covers the options, the URL and the files below. `--mpv PATH` picks the mpv binary, followed by the `PLURX_PLAYER_MPV` environment override. By default the player uses the installed Cinema Jellyfin wrapper at `/usr/lib/plurx/cinema-jellyfin/mpv`, which runs system mpv with Cinema's FFmpeg libraries. Without the companion it tries `/usr/bin/mpv`, then `mpv` on `PATH`. `--ca FILE` adds a CA for a server with a private certificate. Python uses the system CA store, and the path is remembered for that server.
+`man plurx-player` covers the options, the URL and the files below. `--mpv PATH` picks the mpv binary, followed by the `PLURX_PLAYER_MPV` environment override. By default the player uses the installed Cinema Jellyfin wrapper at `/usr/lib/plurx/cinema-jellyfin/mpv` when system mpv can load Cinema's FFmpeg libraries. If the wrapper is missing or incompatible, it tries `/usr/bin/mpv`, then `mpv` on `PATH`. `--ca FILE` adds a CA for a server with a private certificate. Python uses the system CA store, and the path is remembered for that server.
 
 The package (`debian/`, see below) installs the code under `/usr/lib/plurx-player`, the launcher as `/usr/bin/plurx-player`, and `plurx-player.desktop` with `MimeType=x-scheme-handler/plurx-player;`. dpkg's `update-desktop-database` trigger registers the scheme. There is deliberately no `xdg-mime` call in `postinst`: that runs as root and would edit root's associations, not the user's.
 

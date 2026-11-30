@@ -43,14 +43,21 @@ class MpvError(Exception):
 
 
 def resolve_binary(explicit=None):
-    """Prefer the Cinema Jellyfin wrapper where the companion is installed."""
+    """Return the explicit override or the first usable default renderer."""
+    return _resolve_binary(explicit)[0]
+
+
+def _resolve_binary(explicit):
     for candidate in (explicit, os.environ.get("PLURX_PLAYER_MPV")):
         if candidate:
-            return candidate
-    for candidate in (JELLYFIN_BINARY, DEFAULT_BINARY):
-        if os.access(candidate, os.X_OK):
-            return candidate
-    return shutil.which("mpv")
+            return candidate, None
+    if os.access(JELLYFIN_BINARY, os.X_OK):
+        version = _probe_version(JELLYFIN_BINARY)
+        if version is not None:
+            return JELLYFIN_BINARY, version
+    if os.access(DEFAULT_BINARY, os.X_OK):
+        return DEFAULT_BINARY, None
+    return shutil.which("mpv"), None
 
 
 NATIVE_DOVI_FEATURE = "native-dovi-api-1"
@@ -60,24 +67,34 @@ def loader_environment():
     return {key: value for key, value in os.environ.items() if key not in LOADER_OVERRIDES}
 
 
-def native_dovi_capable(binary):
-    """Read the compiled renderer contract, never infer it from a version.
-
-    Missing/failed/older probes negotiate server conversion. They neither
-    reject the selected binary nor change the user's playback choices.
-    """
+def _probe_version(binary):
     try:
         version = subprocess.run([binary, "--no-config", "--version"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  text=True, encoding="utf-8", errors="replace",
                                  env=loader_environment(), timeout=3, check=False)
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    if version.returncode != 0:
-        return False
+        return None
+    return version.stdout if version.returncode == 0 else None
+
+
+def _native_dovi_feature(version):
     return any(NATIVE_DOVI_FEATURE in line.partition(":")[2].split()
-               for line in version.stdout.splitlines()
+               for line in (version or "").splitlines()
                if line.startswith("List of enabled features:"))
+
+
+def native_dovi_capable(binary):
+    """Read the compiled renderer contract, even for an explicit override."""
+    return _native_dovi_feature(_probe_version(binary))
+
+
+def resolve_renderer(explicit=None):
+    """Select the renderer and use its compatibility probe for Dolby Vision caps."""
+    binary, version = _resolve_binary(explicit)
+    if binary and version is None:
+        version = _probe_version(binary)
+    return binary, _native_dovi_feature(version)
 
 
 class Mpv:

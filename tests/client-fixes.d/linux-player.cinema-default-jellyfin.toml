@@ -2,6 +2,6 @@
 id = "linux-player.cinema-default-jellyfin"
 commits = ["bf5fcac7"]
 source = "clients/linux-player/plurx_player/mpv.py"
-source_anchor = "for candidate in (JELLYFIN_BINARY, DEFAULT_BINARY):"
+source_anchor = "version = _probe_version(JELLYFIN_BINARY)"
 test = "clients/linux-player/tests/test_packaging.py"
 test_anchor = "def test_cinema_jellyfin_wrapper_wins_over_system_mpv(self):"

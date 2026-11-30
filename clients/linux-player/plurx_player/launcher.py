@@ -23,7 +23,7 @@ from .api import ApiError, Http, error_text
 from .audio_route import RouteMonitor
 from .caps import device_caps
 from .handoff import HandoffUrlError, normalize_origin, parse_handoff_url
-from .mpv import Mpv, MpvError, native_dovi_capable, resolve_binary
+from .mpv import Mpv, MpvError, resolve_renderer
 from .playback import Playback, PlaybackError, Timing
 from .trust import TrustStore, default_config_dir, ensure_trusted, zenity_confirm, zenity_error
 
@@ -141,7 +141,7 @@ def parse_args(argv):
                         help="extra CA certificate for a server with a private certificate; "
                              "remembered for that server")
     parser.add_argument("--mpv", metavar="PATH",
-                        help="mpv binary (default: Cinema Jellyfin wrapper when installed, "
+                        help="mpv binary (default: compatible Cinema Jellyfin wrapper when installed, "
                              "then /usr/bin/mpv, then mpv on PATH)")
     parser.add_argument("--version", action="version", version=f"plurx-player {VERSION}")
     return parser.parse_args(argv)
@@ -210,10 +210,9 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         http.token = redeemed.pop("token")
         gate.arm()
         _check_redeemed(redeemed, handoff.server)
-        binary = resolve_binary(args.mpv)
+        binary, native_dovi = resolve_renderer(args.mpv)
         if not binary:
             raise PlaybackError("mpv is not installed")
-        native_dovi = native_dovi_capable(binary)
         caps = device_caps(VERSION, native_dovi=native_dovi)
         routes = deps.audio_routes()
         routes.start()  # Reads the output once, then follows it.

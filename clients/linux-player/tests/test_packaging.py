@@ -138,10 +138,31 @@ class BinarySelection(unittest.TestCase):
     @mock.patch.dict(os.environ, {}, clear=True)
     def test_cinema_jellyfin_wrapper_wins_over_system_mpv(self):
         with mock.patch.object(mpv.os, "access", return_value=True) as access, \
+                mock.patch.object(mpv, "_probe_version", return_value="") as probe, \
                 mock.patch.object(mpv.shutil, "which") as which:
             self.assertEqual(mpv.resolve_binary(), "/usr/lib/plurx/cinema-jellyfin/mpv")
         access.assert_called_once_with("/usr/lib/plurx/cinema-jellyfin/mpv", os.X_OK)
+        probe.assert_called_once_with("/usr/lib/plurx/cinema-jellyfin/mpv")
         which.assert_not_called()
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_implicit_incompatible_companion_falls_back_but_explicit_path_stays_strict(self):
+        version = "List of enabled features: native-dovi-api-1"
+        with mock.patch.object(mpv.os, "access", return_value=True), \
+                mock.patch.object(mpv, "_probe_version", side_effect=[None, version, None]) as probe:
+            self.assertEqual(mpv.resolve_renderer(), (mpv.DEFAULT_BINARY, True))
+            self.assertEqual(mpv.resolve_renderer(mpv.JELLYFIN_BINARY), (mpv.JELLYFIN_BINARY, False))
+        self.assertEqual(probe.call_args_list, [
+            mock.call(mpv.JELLYFIN_BINARY), mock.call(mpv.DEFAULT_BINARY), mock.call(mpv.JELLYFIN_BINARY),
+        ])
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_renderer_reuses_the_companion_compatibility_probe_for_dolby_vision(self):
+        version = "List of enabled features: native-dovi-api-1"
+        with mock.patch.object(mpv.os, "access", return_value=True), \
+                mock.patch.object(mpv, "_probe_version", return_value=version) as probe:
+            self.assertEqual(mpv.resolve_renderer(), (mpv.JELLYFIN_BINARY, True))
+        probe.assert_called_once_with(mpv.JELLYFIN_BINARY)
 
     @mock.patch.dict(os.environ, {}, clear=True)
     def test_system_mpv_wins_even_when_legacy_bundle_is_executable(self):
