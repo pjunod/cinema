@@ -40,6 +40,9 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
     # A local decoder capability survives route changes. Report passthrough
     # only for the rate and codec actually advertised at this session's start.
     encoded_48k = {codec for codec, rate in route.encoded_rates if rate == 48000} if route else set()
+    transports = ["progressive", "hls"]
+    if split_truehd:
+        transports.append("hls-split-av-v1")
     return {
         "v": 2,
         "client": {"kind": "linux-player", "build": build[:48],
@@ -57,7 +60,7 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
             for codec in AUDIO_CODECS
         ],
         "containers": list(CONTAINERS),
-        "transports": ["progressive", "hls"],
+        "transports": transports,
         "progressive_hevc_sample_entries": ["hvc1"],
         "hls_hevc_sample_entries": ["hvc1", "hev1"],
         **({"hls_truehd_sample_entry": "mlpa"} if split_truehd else {}),

@@ -108,6 +108,8 @@ class Claims(unittest.TestCase):
         caps = device_caps("t")
         self.assertIn("truehd", caps["audio"])
         self.assertIn("dts", caps["audio"])
+        self.assertNotIn("hls_truehd_sample_entry", caps)
+        self.assertNotIn("hls-split-av-v1", caps["transports"])
         self.assertFalse(any(s["passthrough"] for s in caps["audio_sinks"]))
 
     def test_companion_claim_requires_an_explicit_iec958_rate(self):
@@ -116,6 +118,7 @@ class Claims(unittest.TestCase):
         for route, expected in [(unknown_rate, False), (proved, True), (NO_ROUTE, False)]:
             caps = device_caps("t", split_truehd=True, route=route)
             self.assertEqual(caps["hls_truehd_sample_entry"], "mlpa")
+            self.assertIn("hls-split-av-v1", caps["transports"])
             sink = next(s for s in caps["audio_sinks"] if s["codec"] == "truehd")
             self.assertEqual(sink["passthrough"], expected)
             if expected:
