@@ -280,7 +280,9 @@ pub(super) async fn with_current_processing_header(
             // The scan's job is named for the player's View job; one keyed
             // read, only while the upgrade is waiting on it.
             if let Some(super::processed_upgrade::EnhancementBlocking::Job {
-                file_id, job_id, ..
+                file_id,
+                job_id,
+                ..
             }) = status.blocking.as_mut()
             {
                 *job_id = state
@@ -870,7 +872,11 @@ mod processing_skip_wire_tests {
                 .await
                 .expect("public body");
             let value: serde_json::Value = serde_json::from_slice(&bytes).expect("public JSON");
-            assert_eq!(value.get("enhancement_status").is_some(), accepted, "{value}");
+            assert_eq!(
+                value.get("enhancement_status").is_some(),
+                accepted,
+                "{value}"
+            );
             if accepted {
                 assert_eq!(value["enhancement_status"]["stage"], "qualifying");
                 assert_eq!(value["enhancement_status"]["blocking"]["type"], "job");

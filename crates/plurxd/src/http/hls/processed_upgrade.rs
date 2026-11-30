@@ -358,7 +358,9 @@ const ENHANCEMENT_STAGES: [&str; 4] = ["first_frame", "qualifying", "preparing",
 pub(crate) const ENHANCEMENT_STATUS_HEADER: &str = "x-plurx-enhancement-status";
 
 fn bounded_reason(reason: &str) -> bool {
-    !reason.trim().is_empty() && reason.chars().count() <= 512 && !reason.chars().any(char::is_control)
+    !reason.trim().is_empty()
+        && reason.chars().count() <= 512
+        && !reason.chars().any(char::is_control)
 }
 
 fn wire_identifier(value: &str) -> bool {
