@@ -3274,7 +3274,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/live_tv/dvr.rs" = 3
 "crates/plurxd/src/live_tv/dvr/capture_owner.rs" = 5
 "crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs" = 5
-"crates/plurxd/src/live_tv/dvr/tests.rs" = 12
+"crates/plurxd/src/live_tv/dvr/tests.rs" = 13
 "crates/plurxd/src/live_tv/tests.rs" = 31
 "crates/plurxd/src/macos_video.rs" = 4
 # Startup owns the superseded direct-source reconciliation loop.
@@ -5200,7 +5200,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/live_tv/dvr.rs" = 15
 "crates/plurxd/src/live_tv/dvr/capture_owner.rs" = 6
 "crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs" = 13
-"crates/plurxd/src/live_tv/dvr/tests.rs" = 11
+"crates/plurxd/src/live_tv/dvr/tests.rs" = 13
 "crates/plurxd/src/live_tv/resource.rs" = 6
 "crates/plurxd/src/live_tv/tests.rs" = 89
 "crates/plurxd/src/live_tv/videotoolbox_tests.rs" = 4

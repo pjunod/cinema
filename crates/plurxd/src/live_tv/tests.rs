@@ -920,15 +920,14 @@ async fn a_full_owner_evicts_this_viewers_stray_and_nobody_elses() {
     .await;
     // Slots are transports now: each of these holds a tuner of its own,
     // so evicting any one of them would free one.
-    for session in [
+    let _feeds = [
         &mine_idle,
         &mine_fresh,
         &mine_starting,
         &mine_provisional,
         &theirs_idle,
-    ] {
-        give_own_transport(&manager, session);
-    }
+    ]
+    .map(|session| give_own_transport(&manager, session).1);
 
     let chosen = manager
         .registry
@@ -985,22 +984,23 @@ async fn a_full_owner_evicts_this_viewers_stray_and_nobody_elses() {
 fn give_own_transport(
     manager: &Arc<LiveTvManager>,
     session: &Arc<LiveTvSession>,
-) -> Arc<dvr::DvrTransport> {
-    let transport = test_viewer_transport(manager, session);
+) -> (Arc<dvr::DvrTransport>, dvr::ViewerFeed) {
+    let (transport, feed) = test_viewer_transport(manager, session);
     manager
         .registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .transports
         .insert(session.capability.clone(), Arc::clone(&transport));
-    transport
+    (transport, feed)
 }
 
 /// A viewer transport for `session`'s channel with that session attached.
+/// The test retains the feed to stand in for the FFmpeg input pump.
 fn test_viewer_transport(
     manager: &Arc<LiveTvManager>,
     session: &Arc<LiveTvSession>,
-) -> Arc<dvr::DvrTransport> {
+) -> (Arc<dvr::DvrTransport>, dvr::ViewerFeed) {
     let transport = dvr::DvrTransport::new(dvr::TransportInit {
         channel: session.channel.clone(),
         generation: session.request.config_generation,
@@ -1012,19 +1012,23 @@ fn test_viewer_transport(
         metrics: Arc::clone(&manager.metrics),
         seats: 1,
     });
-    join_test_transport(session, &transport);
-    transport
+    let feed = join_test_transport(session, &transport);
+    (transport, feed)
 }
 
-fn join_test_transport(session: &Arc<LiveTvSession>, transport: &Arc<dvr::DvrTransport>) {
+fn join_test_transport(
+    session: &Arc<LiveTvSession>,
+    transport: &Arc<dvr::DvrTransport>,
+) -> dvr::ViewerFeed {
     if !session.seat_reserved.load(Ordering::Acquire) {
         session.hold_seat_on(Arc::clone(transport));
     }
-    let (consumer, _feed) =
+    let (consumer, feed) =
         dvr::ViewerConsumer::new(session.capability.clone(), session.cancel.clone());
     session
         .attach_consumer(consumer)
         .expect("a live transport takes the viewer");
+    feed
 }
 
 fn test_seat(channel_id: &str) -> TransportSeat<'_> {
@@ -1055,7 +1059,7 @@ async fn stray_eviction_only_when_a_new_transport_is_needed() {
         0,
     )
     .await;
-    let transport = test_viewer_transport(&manager, &stray);
+    let (transport, _stray_feed) = test_viewer_transport(&manager, &stray);
     manager
         .registry
         .lock()
@@ -1096,7 +1100,7 @@ async fn stray_eviction_only_when_a_new_transport_is_needed() {
     .await;
     sibling.hold_seat_on(Arc::clone(&transport));
     assert!(transport.reserve_seat());
-    join_test_transport(&sibling, &transport);
+    let _sibling_feed = join_test_transport(&sibling, &transport);
     assert!(matches!(
         decide("4.1"),
         ViewerAdmission::Refuse(LiveTvError::Capacity(_))
@@ -1113,7 +1117,7 @@ async fn a_retired_id_evicts_a_session_in_any_phase() {
     // rule can reach it.
     let provisional =
         register_test_session_at(&manager, 7, &id, LiveTvSessionPhase::Provisional, now, 0).await;
-    give_own_transport(&manager, &provisional);
+    let (_transport, _feed) = give_own_transport(&manager, &provisional);
 
     assert!(
         manager
@@ -1565,7 +1569,7 @@ async fn the_settings_observer_reads_only_while_a_transport_is_held() {
     // A transport opens (`start_local` and the DVR wake the observer where
     // they insert one): once a second while it is held.
     let session = test_session(root.path().join("live-tv-observed"), 2);
-    let transport = give_own_transport(&manager, &session);
+    let (transport, _feed) = give_own_transport(&manager, &session);
     manager.wake_settings_observer();
     tokio::time::sleep(Duration::from_millis(10_500)).await;
     let live = observer_reads(&manager) - 2;
@@ -8348,7 +8352,7 @@ async fn a_lagging_view_does_not_close_a_held_transport() {
         0,
     )
     .await;
-    let _transport = give_own_transport(&manager, &session);
+    let (_transport, _feed) = give_own_transport(&manager, &session);
     assert_eq!(manager.transports_held(), 1);
     let shutdown = CancellationToken::new();
     let (recordings, _) = super::webhook::channel();

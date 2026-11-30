@@ -1,0 +1,9 @@
+{
+  "binary_sha256": "f03d1940a77083c6981bfa48f08f6afcd171b3328578e618a27977b18fbf5a62",
+  "frontend_sha256": "4d82cc2728cc8e2584c73751a77496bdd0753f61438da96f1224bb2bc69f0f0c",
+  "manifest_sha256": "6b94d1215bc5f0c158e308fda825dc136557c1a4d1998610a34a3bfd1a4a2281",
+  "mpv_version": "0.42.0-0ubuntu0+rogdv5.10+apt1",
+  "qualification_sha256": "44af26483b2ab33acd24774af94381b3cc30b083f08a66d0282f7224fa7fba23",
+  "qualified_source": "2029f6c29f4ada360891883bbafc8f24147d9086",
+  "version": "8.1.3-1+plurx1"
+}
