@@ -875,7 +875,7 @@ function classicItemBody(p){
   return `<div class="hero">${bg}
     <div class="dwrap">
       <div class="poster">${artHtml(it)}</div>
-      <div class="dhead">${crumbs}<h1>${esc(it.title)}${editable?` <button class="ghost sm" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`:''}${artBtn}${fixMatchButton(p)}</h1>${bookByline(it)}
+      <div class="dhead">${crumbs}<h1>${esc(it.title)}${editable?` <button class="ghost sm" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`:''}${artBtn}${p.canFixMatch?fixMatchButton(p):""}</h1>${bookByline(it)}
         <div class="chips">${chips.join("")}</div>
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

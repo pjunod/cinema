@@ -447,7 +447,7 @@ function theaterItemBody(p){
       <div class="th-dposter">${artHtml(it)}</div>
       <div class="th-fg">${crumbs}
         ${kick?`<div class="th-kick">${kick}</div>`:''}
-        <h1>${esc(it.title)}${editBtn}${artBtn}${fixMatchButton(p,"th-admin")}</h1>${bookByline(it)}
+        <h1>${esc(it.title)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"th-admin"):""}</h1>${bookByline(it)}
         ${chips.length?`<div class="chips">${chips.join("")}</div>`:''}
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips th-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

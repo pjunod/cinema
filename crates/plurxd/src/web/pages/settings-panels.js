@@ -433,14 +433,14 @@ function libRow(l,status,dv){
       <td class="rowactions"><div class="row" style="flex-wrap:wrap;justify-content:flex-end;gap:5px">
         <button class="ghost sm" onclick="scanLib(${l.id})">Scan</button>
         ${l.kind==="recordings"?"":`<button type="button" class="ghost sm" onclick="openAddLibraryFile(this)"
-          data-library-id="${esc(exactWireId(l))}">Add File</button>`}
+          data-library-id="${esc(l.id_text??l.id)}">Add File</button>`}
         <button class="ghost sm" onclick="refreshLib(${l.id})"${provider?"":' disabled title="This kind of library has no metadata provider"'} title="Re-fetch all metadata & artwork (incl. season posters)">Refresh art</button>
         <button class="ghost sm" aria-expanded="${open?"true":"false"}"${open?` aria-controls="libdrawer-${l.id}"`:""} onclick="openLibDrawer(${l.id})">Configure ${open?"⌃":"⌄"}</button></div></td></tr>${open?libDrawerHtml(l,dv):""}`;
 }
 
 function openAddLibraryFile(button){
   const id=button.dataset.libraryId;
-  const library=SETTINGS_DATA?.libs?.find(l=>exactWireId(l)===id);
+  const library=SETTINGS_DATA?.libs?.find(l=>String(l.id_text??l.id)===id);
   if(!library) return;
   const url=`/libraries/${encodeURIComponent(id)}/files`;
   const roots=(library.paths||[]).map(path=>`<code>${esc(path)}</code>`).join(", ");
@@ -517,8 +517,9 @@ function openAddLibraryFile(button){
       status.textContent="";
       error.textContent=e.message;
     }finally{
-      input.readOnly=!!requestId||submit.hidden;
-      submit.disabled=submit.hidden;
+      const added=submit.hidden===true;
+      input.readOnly=!!requestId||added;
+      submit.disabled=added;
       submit.textContent=requestId?"Check status":"Add File";
     }
   });

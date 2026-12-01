@@ -110,7 +110,6 @@ pub(super) async fn fix_match(
     }
     let client = configured_tmdb(&state).await?;
     let selection = lookup(&client, item.kind, request.tmdb_id).await?;
-    let result = MatchChoice::from(&selection);
     let change = TmdbMatchChange {
         item_id: id,
         library_id: item.library_id,
@@ -119,12 +118,34 @@ pub(super) async fn fix_match(
         selection,
     };
 
+    // Once accepted, the task owns both leases through cleanup, including
+    // when the browser closes before it receives the result.
+    let outcome = tokio::spawn(apply_match(state, admin.id, change, client))
+        .await
+        .map_err(|error| {
+            tracing::error!(item_id = id, %error, "fix match task did not finish");
+            ApiError::ServiceUnavailable("reload the item before retrying Fix Match".into())
+        })??;
+    Ok(Json(outcome))
+}
+
+async fn apply_match(
+    state: AppState,
+    admin_id: i64,
+    change: TmdbMatchChange,
+    client: TmdbClient,
+) -> Result<MatchResult, ApiError> {
+    let id = change.item_id;
+    let library_id = change.library_id;
+    let tmdb_id = change.selection.tmdb_id;
+    let selection = MatchChoice::from(&change.selection);
+
     // Scan workers and artwork retries can both read provider identity and
     // later publish the answer. Keep each out across the identity change and
     // the first refresh, under the same lease used by that worker.
     let Some(scan_lease) = state
         .jobs
-        .acquire_job(format!("scan:library:{}", item.library_id))
+        .acquire_job(format!("scan:library:{library_id}"))
         .await?
     else {
         return Err(ApiError::Conflict(
@@ -150,7 +171,7 @@ pub(super) async fn fix_match(
                         if !publisher.replace_tmdb_match(&change).await? {
                             return Err(stale_match());
                         }
-                        tracing::info!(admin_id = admin.id, item_id = id, tmdb_id = request.tmdb_id, "changed item metadata match");
+                        tracing::info!(admin_id, item_id = id, tmdb_id, "changed item metadata match");
                     }
 
                     let client = client.with_budget(publisher.provider_budget(Arc::clone(&state.store)));
@@ -158,17 +179,17 @@ pub(super) async fn fix_match(
                     let artwork = tokio::time::timeout(
                         Duration::from_secs(20),
                         enrich_library_for_targets_with_publication(
-                            &publisher, &client, &state.artwork_dir, Some(item.library_id),
+                            &publisher, &client, &state.artwork_dir, Some(library_id),
                             true, Some(&targets), None, None,
                         ),
                     )
                     .await;
-                    Ok(Json(MatchResult {
-                        selection: result,
+                    Ok(MatchResult {
+                        selection,
                         metadata_needs_refresh: artwork.map_or(true, |report| {
                             report.matched != 1 || report.errors != 0 || !report.problems.is_empty()
                         }),
-                    }))
+                    })
                 } => result,
                 () = scan_lost.cancelled() => Err(lease_lost()),
                 () = artwork_lost.cancelled() => Err(lease_lost()),

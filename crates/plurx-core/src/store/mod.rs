@@ -4584,13 +4584,14 @@ pub trait AnnotationStore: Send + Sync + 'static {
         &self,
         item_id: i64,
     ) -> Result<Option<crate::annotations::ItemRatings>, StoreError>;
-    /// Replace an item's scores with one fetch's answer: a source missing from
-    /// `ratings` is gone. Writes nothing for an item deleted meanwhile.
+    /// Replace the scores and fetch status together if the item's rating
+    /// provider identity still matches the one used for this fetch.
+    /// Returns false if the item was deleted or its identity changed.
     async fn put_item_ratings(
         &self,
-        item_id: i64,
+        item: &Item,
         ratings: &crate::annotations::ItemRatings,
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
     /// Put an item on, or take it off, one of a person's lists. Idempotent;
     /// putting it on again moves it to the front. Writes nothing for an item
     /// that does not exist.

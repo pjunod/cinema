@@ -76,7 +76,6 @@ async function saveEdit(id){
 }
 
 function fixMatchButton(page, adminClass=""){
-  if(!page.canFixMatch) return "";
   const item=page.item;
   return ` <button type="button" class="ghost sm ${adminClass}"
     data-item-id="${esc(exactWireId(item))}" data-tmdb-id="${esc(item.tmdb_id??"")}"
@@ -186,14 +185,13 @@ function openFixMatch(button){
     apply.disabled=true;
     error.textContent="";
     try{
-      const match=await api(url,{method:"POST",signal:controller.signal,
+      const match=await api(url,{method:"POST",
         body:{tmdb_id:candidate.tmdb_id,expected_tmdb_id:currentId}});
-      if(!dialog.open) return;
-      dialog.close();
+      if(dialog.open) dialog.close();
       toast(match.metadata_needs_refresh
         ?`Matched to ${match.title}. Some metadata still needs a refresh.`
         :`Matched to ${match.title}`);
-      render();
+      if(location.hash===`#/item/${itemId}`) render();
     }catch(e){
       if(dialog.open) error.textContent=e.message;
     }finally{
