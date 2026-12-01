@@ -1,11 +1,11 @@
 {
-  "audit_sha256": "ccb09adf098f3b820e301b9466668084a83429c33d20bfd077dbebfac75cac65",
+  "audit_sha256": "5014fd371da2b51e2244ec3dd3f5cb6ee58f7193dad9224f51586e12bb109f65",
   "elf_sha256": {
     "libSvtAv1Enc.so.4": "7c9f688db63e63481dfb5a5c93a8bcb9f8283c4b6feae6aabe67a871fffdc3cd",
     "libavcodec.so.62": "ecf3c32446cb6239b8cd1aff10fe3b58d6e54705beca411757c97696724e3fbb",
     "libavdevice.so.62": "488daa4a138d82d5e408f93a106c20081434453f838a541392cbaee734ac9ce6",
     "libavfilter.so.11": "a0952c9cff21453181731eed6eca0693ccb9eba6eb8de5b87d023f879c204468",
-    "libavformat.so.62": "0517894f35adb8c53e62503c7bfb29b49d0fc8de05cda8b25dd26bd9add46898",
+    "libavformat.so.62": "5b9dc88542c65964f566423926db86dc0fafa584d9eddf4d53c27b8130f0b509",
     "libavutil.so.60": "2a51f9072c1766fc292c175808d3ba6d6c70e8dcdb200124226307cbea3d97b5",
     "libbluray.so.2": "f877f722f4a2e8f1eb3b5b6bf030de272ab56e5d5de8edd41af676e6d0107e88",
     "libchromaprint.so.1": "343a9cbfc9d95963c9d3b503c1053cae329d57ccbff121a9f229f90eb9f5d8e6",
@@ -33,7 +33,14 @@
   "source_date_epoch": 1795997840,
   "source_offer": {
     "license_notices_sha256": "ab8a88f03cf730fac0dec29828d5aa1ce873513b6c71812612eea2c78de04236",
-    "source_archive": "plurx-cinema-jellyfin-runtime_8.1.3-1+plurx1_sources.tar.gz",
-    "source_archive_sha256": "6d1b5e699c3524990fe2b4c31c90c5d9e99f7768aa1cebc6156bd64f8ea97bb9"
+    "source_archive": "plurx-cinema-jellyfin-runtime_8.1.3-1+plurx3_sources.tar.gz",
+    "source_archive_sha256": "21de191847ed7cfb3eac2d145c757df0ea3e4733118c5c7a989b9f24f787128b"
+  },
+  "tools_sha256": {
+    "usr/lib/plurx/cinema-jellyfin/bin/ffmpeg": "e3ded4a8b9c516f9044e16c50debeee7a3224c5d0407d053c19c2902145342c6",
+    "usr/lib/plurx/cinema-jellyfin/bin/ffprobe": "a40875e634058805501205fb11832039b5f09a20424787434691756f1dbd9486",
+    "usr/lib/plurx/cinema-jellyfin/ffmpeg": "a3d8aa9f8cb7ff47c8b0352d9a3ef86ad69284a67b7a55f6b368510768a07c0b",
+    "usr/lib/plurx/cinema-jellyfin/ffprobe": "a3d8aa9f8cb7ff47c8b0352d9a3ef86ad69284a67b7a55f6b368510768a07c0b",
+    "usr/lib/plurx/cinema-jellyfin/sealed-ffprobe": "809af21f21509cca179eced0f0fab42caf1549e223c09f48a660463321bd2759"
   }
 }

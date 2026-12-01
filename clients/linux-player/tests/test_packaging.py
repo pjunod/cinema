@@ -136,11 +136,44 @@ class Packaging(unittest.TestCase):
 
 class BinarySelection(unittest.TestCase):
     @mock.patch.dict(os.environ, {}, clear=True)
-    def test_system_mpv_wins_even_when_legacy_bundle_is_executable(self):
+    def test_cinema_jellyfin_wrapper_wins_over_system_mpv(self):
         with mock.patch.object(mpv.os, "access", return_value=True) as access, \
+                mock.patch.object(mpv, "_probe_version", return_value="") as probe, \
+                mock.patch.object(mpv.shutil, "which") as which:
+            self.assertEqual(mpv.resolve_binary(), "/usr/lib/plurx/cinema-jellyfin/mpv")
+        access.assert_called_once_with("/usr/lib/plurx/cinema-jellyfin/mpv", os.X_OK)
+        probe.assert_called_once_with("/usr/lib/plurx/cinema-jellyfin/mpv")
+        which.assert_not_called()
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_implicit_incompatible_companion_falls_back_but_explicit_path_stays_strict(self):
+        version = "List of enabled features: native-dovi-api-1"
+        with mock.patch.object(mpv.os, "access", return_value=True), \
+                mock.patch.object(mpv, "_probe_version", side_effect=[None, version, None]) as probe:
+            self.assertEqual(mpv.resolve_renderer(), (mpv.DEFAULT_BINARY, True))
+            self.assertEqual(mpv.resolve_renderer(mpv.JELLYFIN_BINARY), (mpv.JELLYFIN_BINARY, False))
+        self.assertEqual(probe.call_args_list, [
+            mock.call(mpv.JELLYFIN_BINARY), mock.call(mpv.DEFAULT_BINARY), mock.call(mpv.JELLYFIN_BINARY),
+        ])
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_renderer_reuses_the_companion_compatibility_probe_for_dolby_vision(self):
+        version = "List of enabled features: native-dovi-api-1"
+        with mock.patch.object(mpv.os, "access", return_value=True), \
+                mock.patch.object(mpv, "_probe_version", return_value=version) as probe:
+            self.assertEqual(mpv.resolve_renderer(), (mpv.JELLYFIN_BINARY, True))
+        probe.assert_called_once_with(mpv.JELLYFIN_BINARY)
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_system_mpv_wins_even_when_legacy_bundle_is_executable(self):
+        with mock.patch.object(mpv.os, "access",
+                               side_effect=lambda path, mode: path != mpv.JELLYFIN_BINARY) as access, \
                 mock.patch.object(mpv.shutil, "which") as which:
             self.assertEqual(mpv.resolve_binary(), "/usr/bin/mpv")
-        access.assert_called_once_with("/usr/bin/mpv", os.X_OK)
+        self.assertEqual(access.call_args_list, [
+            mock.call("/usr/lib/plurx/cinema-jellyfin/mpv", os.X_OK),
+            mock.call("/usr/bin/mpv", os.X_OK),
+        ])
         which.assert_not_called()
 
     @mock.patch.dict(os.environ, {"PLURX_PLAYER_MPV": "/custom/env-mpv"}, clear=True)
@@ -304,6 +337,8 @@ class PrivateBuild(unittest.TestCase):
         control = read("debian/control")
         depends = re.search(r"^Depends: (.*)$", control, re.M).group(1).split(", ")
         self.assertIn("mpv", depends)
+        recommends = re.search(r"^Recommends: (.*)$", control, re.M).group(1).split(", ")
+        self.assertIn("plurx-cinema-jellyfin-runtime", recommends)
         self.assertNotIn("Built-Using:", control)
         self.assertNotIn("libdovi", control)
         rules = read("debian/rules")
@@ -327,7 +362,9 @@ class PrivateBuild(unittest.TestCase):
         self.assertIn("wp_color_manager_v1 in HDR mode", control)
         self.assertIn("reports the panel's real luminance", control)
         self.assertIn("require the native-dovi-api-1 compiled capability", control)
-        self.assertIn("Recommends: desktop-file-utils, mesa-vulkan-drivers | vulkan-icd", control)
+        recommends = re.search(r"^Recommends: (.*)$", control, re.M).group(1).split(", ")
+        self.assertIn("desktop-file-utils", recommends)
+        self.assertIn("mesa-vulkan-drivers | vulkan-icd", recommends)
 
     def test_libplacebo_is_linked_in_renamed_and_hidden(self):
         # The system FFmpeg's libavfilter loads the system libplacebo into

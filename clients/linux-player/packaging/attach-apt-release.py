@@ -182,6 +182,8 @@ def validate_companion(directory, version, base, revision, approval):
 
     with tarfile.open(directory / f"{base}_packaging.tar.gz", "r:gz") as recipe:
         expected = {"build-jellyfin-companion.py", "jellyfin-cinema", "jellyfin-mpv", "jellyfin-companion-lock.json"}
+        if "tools_sha256" in lock:
+            expected.add("jellyfin-tool")
         if set(recipe.getnames()) != expected or len(recipe.getmembers()) != len(expected):
             raise ValueError("unexpected companion packaging archive members")
         for member in recipe.getmembers():
@@ -206,10 +208,18 @@ def validate_companion(directory, version, base, revision, approval):
             or qualification["frontend_candidate_sha256"] != approval["frontend_sha256"]
             or build["source_offer"] != lock["source_offer"]
             or build["elf_sha256"] != lock["elf_sha256"]
+            or build.get("tools_sha256") != lock.get("tools_sha256")
             or approval["binary_sha256"] != package_digest
             or build["deb_sha256"] != package_digest
             or qualification["companion_candidate_sha256"] != package_digest):
         raise ValueError("companion build and bench receipts must attest the locked bytes")
+    if lock.get("tools_sha256") and qualification.get("native_tools") != {
+        "ffmpeg": "8.1.3-Jellyfin", "ffprobe": "8.1.3-Jellyfin", "transcode_probe_codec": "aac",
+    }:
+        raise ValueError("companion qualification is missing the native Cinema tool round trip")
+    if ("usr/lib/plurx/cinema-jellyfin/sealed-ffprobe" in lock.get("tools_sha256", {})
+            and qualification.get("standalone_probe") != {"codec": "aac", "headless_install": True}):
+        raise ValueError("companion qualification is missing the headless install and standalone probe")
     mat = qualification["mat"]
     dts = qualification["dts_fallback"]
     if (qualification["package_uninstall_and_original_mpv_byte_identity"] is not True
