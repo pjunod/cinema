@@ -263,11 +263,16 @@ pub async fn work(
         .get_item(file.item_id)
         .await?
         .ok_or(ApiError::NotFound("job"))?;
+    let prioritizable = user.is_admin
+        && job.state == JobState::Queued
+        && job.payload_version == 1
+        && state.store.enhancement_job_priority(&job.id).await? == Some(false);
     let admin = user.is_admin.then(|| {
         json!({
             "node_id": job.token.as_ref().map(|token| token.node_id.clone()),
             "last_error_code": job.last_error_code,
             "cancellable": matches!(job.state, JobState::Queued | JobState::Running),
+            "prioritizable": prioritizable,
         })
     });
     Ok(Json(json!({

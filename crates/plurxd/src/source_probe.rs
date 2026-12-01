@@ -152,6 +152,28 @@ async fn drive_playback_admission<T>(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn prioritized_enhancement_page(
+    state: &AppState,
+    after: &str,
+) -> Result<
+    Vec<plurx_core::store::background_jobs::PrioritizedEnhancementJob>,
+    plurx_core::error::StoreError,
+> {
+    let now = now_ms();
+    let jobs = state
+        .store
+        .prioritized_enhancement_jobs(&state.node_id, after, now)
+        .await?;
+    if jobs.is_empty() && !after.is_empty() {
+        return state
+            .store
+            .prioritized_enhancement_jobs(&state.node_id, "", now)
+            .await;
+    }
+    Ok(jobs)
+}
+
 pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     #[cfg(target_os = "linux")]
     title_work::initialize_native_fel_backend(&state).await;
@@ -164,6 +186,10 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut title_cursor = plurx_core::store::dv_title_jobs::TitleMaintenanceCursor::default();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut prepared = title_work::PreparedCursor::default();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut prioritized_after = String::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut prefer_prioritized = true;
     // The F+ fit shares the title lane: it starts only when no title scan
     // does, and either one yields to ordinary probes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -342,22 +368,92 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             && !published
             && !shutdown.is_cancelled()
         {
-            match box_background_work(|| {
-                title_work::TitleTask::start(
-                    &state,
-                    &boot,
-                    &mut title_cursor,
-                    #[cfg(target_os = "linux")]
-                    &mut live_title_after,
-                    title_work::TitleDispatch::Maintenance,
-                )
-            })
-            .await
-            {
-                Ok(work) => title = work,
-                Err(error) => tracing::warn!(%error,"title demand unavailable"),
+            // Admin priority applies at the ordinary maintenance boundary.
+            // Leave a maintenance turn after a successful prioritized dispatch.
+            if prefer_prioritized {
+                match prioritized_enhancement_page(&state, &prioritized_after).await {
+                    Ok(jobs) => {
+                        let kinds = if jobs.first().is_some_and(|job| job.kind == JobKind::DvRefit)
+                        {
+                            [JobKind::DvRefit, JobKind::DvTitleScan]
+                        } else {
+                            [JobKind::DvTitleScan, JobKind::DvRefit]
+                        };
+                        for kind in kinds {
+                            if !jobs.iter().any(|job| job.kind == kind) {
+                                continue;
+                            }
+                            match kind {
+                                JobKind::DvTitleScan => match box_background_work(|| {
+                                    title_work::TitleTask::start(
+                                        &state,
+                                        &boot,
+                                        &mut title_cursor,
+                                        #[cfg(target_os = "linux")]
+                                        &mut live_title_after,
+                                        title_work::TitleDispatch::Prioritized(&jobs),
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(work) => title = work,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "prioritized title demand unavailable")
+                                    }
+                                },
+                                JobKind::DvRefit => match box_background_work(|| {
+                                    refit_work::RefitTask::start_turn(
+                                        &state,
+                                        &boot,
+                                        &mut refit_after,
+                                        Some(&jobs),
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(work) => refit = work,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "prioritized F+ demand unavailable")
+                                    }
+                                },
+                                _ => {}
+                            }
+                            if title.is_some() || refit.is_some() {
+                                break;
+                            }
+                        }
+                        prioritized_after = title
+                            .as_ref()
+                            .map(|task| &task.job_id)
+                            .or_else(|| refit.as_ref().map(|task| &task.job_id))
+                            .or_else(|| jobs.last().map(|job| &job.id))
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "prioritized enhancement work unavailable")
+                    }
+                }
             }
-            if title.is_none() {
+            prefer_prioritized = title.is_none() && refit.is_none();
+            if title.is_none() && refit.is_none() {
+                match box_background_work(|| {
+                    title_work::TitleTask::start(
+                        &state,
+                        &boot,
+                        &mut title_cursor,
+                        #[cfg(target_os = "linux")]
+                        &mut live_title_after,
+                        title_work::TitleDispatch::Maintenance,
+                    )
+                })
+                .await
+                {
+                    Ok(work) => title = work,
+                    Err(error) => tracing::warn!(%error,"title demand unavailable"),
+                }
+            }
+            if title.is_none() && refit.is_none() {
                 match refit_work::RefitTask::start(&state, &boot, &mut refit_after).await {
                     Ok(work) => refit = work,
                     Err(error) => tracing::warn!(%error, "F+ demand unavailable"),

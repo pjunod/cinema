@@ -1,7 +1,7 @@
 //! The same source/attempt-fenced title lifecycle on every store backend.
 #[path = "dv_title_probe_provenance.rs"]
 mod probe_provenance;
-use super::{for_each_backend, seed_file};
+use super::{for_each_backend, for_each_fresh_backend, seed_file};
 use plurx_core::{
     domain::{DolbyVisionFacts, MediaFile, ProbeResult},
     scan::dv_title::{DvTitleStats, TitleConstant, PROBE_FIELD},
@@ -78,6 +78,15 @@ async fn enqueue(
     scanner: &str,
     now: i64,
 ) -> EnqueueOutcome {
+    enqueue_at(store, demand, scanner, now, now).await
+}
+async fn enqueue_at(
+    store: &Arc<dyn Store>,
+    demand: &TitleDemand,
+    scanner: &str,
+    now: i64,
+    not_before: i64,
+) -> EnqueueOutcome {
     let identity = hex::encode(Sha256::digest(
         serde_json::to_vec(&(
             "dv-title-v1",
@@ -99,7 +108,7 @@ async fn enqueue(
             },
             dedupe_key: format!("dv-title:{identity}"),
             priority: 0,
-            not_before_ms: now,
+            not_before_ms: not_before,
             now_ms: now,
             request: JobRequest {
                 scope: "dv-title".into(),
@@ -621,9 +630,175 @@ async fn title_demand_and_manual_cancel_suppression_survive_store_reopen() {
 }
 
 #[tokio::test]
+async fn admin_title_priority_preserves_retry_timing_and_selects_the_exact_job() {
+    for_each_fresh_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let ordinary = seed(&store, "ordinary-title").await;
+        let expedited = seed(&store, "expedited-title").await;
+        let normal_demand = bound(&store, ordinary.id, &scanner).await;
+        let demand = bound(&store, expedited.id, &scanner).await;
+        assert!(matches!(
+            enqueue(&store, &normal_demand, &scanner, 1_001).await,
+            EnqueueOutcome::Accepted { .. }
+        ));
+        let EnqueueOutcome::Accepted { job_id, .. } =
+            enqueue_at(&store, &demand, &scanner, 1_002, 2_000).await
+        else {
+            panic!("{backend}: expected queued title");
+        };
+        let baseline = store
+            .background_job(&job_id)
+            .await
+            .expect("job lookup")
+            .expect("job");
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 1_500)
+            .await
+            .expect("promote"));
+        assert_eq!(
+            store
+                .enhancement_job_priority(&job_id)
+                .await
+                .expect("read preference"),
+            Some(true)
+        );
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 1_600)
+            .await
+            .expect("repeat"));
+        let promoted = store
+            .background_job(&job_id)
+            .await
+            .expect("job lookup")
+            .expect("job");
+        assert_eq!(promoted.priority, baseline.priority);
+        assert_eq!(promoted.revision, baseline.revision);
+        assert_eq!(promoted.updated_at_ms, baseline.updated_at_ms);
+        assert_eq!(promoted.not_before_ms, 2_000);
+        assert_eq!(promoted.failed_attempts, 0);
+        assert!(promoted.token.is_none());
+        assert!(store
+            .prioritized_enhancement_jobs("title-node", "", 1_999)
+            .await
+            .expect("priority page")
+            .is_empty());
+        assert_eq!(
+            store
+                .prioritized_enhancement_jobs("title-node", "", 2_000)
+                .await
+                .expect("priority page"),
+            vec![PrioritizedEnhancementJob {
+                id: job_id.clone(),
+                file_id: expedited.id,
+                kind: JobKind::DvTitleScan
+            }]
+        );
+        assert!(store
+            .prioritized_enhancement_jobs("title-node", &job_id, 2_000)
+            .await
+            .expect("past priority job")
+            .is_empty());
+        let running = claim(&store, &job_id, 2_000).await;
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 2_001)
+            .await
+            .expect("repeat after claim"));
+        let after_claim = store
+            .background_job(&job_id)
+            .await
+            .expect("job lookup")
+            .expect("job");
+        assert_eq!(after_claim.priority, baseline.priority);
+        assert_eq!(after_claim.revision, running.revision);
+        assert_eq!(after_claim.token, running.token);
+    })
+    .await;
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test]
+async fn queued_title_remains_visible_before_replica_priority_schema_arrives() {
+    let _case = super::HIQLITE_CASE.lock().await;
+    let cluster = super::ContractCluster::start().await;
+    let store: Arc<dyn Store> = Arc::new(super::open_contract_hiqlite_store(&cluster).await);
+    let scanner = "a".repeat(64);
+    let file = seed(&store, "title-priority-rollout").await;
+    let demand = bound(&store, file.id, &scanner).await;
+    let EnqueueOutcome::Accepted { job_id, .. } = enqueue(&store, &demand, &scanner, 1_001).await
+    else {
+        panic!("expected queued title");
+    };
+    let client = super::Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        super::CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("connect isolated reader");
+    // Recreate the preceding additive catalogue on this disposable cluster.
+    client
+        .execute(
+            "DROP TABLE background_job_admin_priorities",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("preference table removed");
+    let reader = super::HiqliteAuthStore::open(
+        client,
+        &cluster._root.path().join("priority-reader-telemetry.db"),
+    )
+    .await
+    .expect("open without schema migrations");
+    assert!(reader
+        .background_job(&job_id)
+        .await
+        .expect("job lookup")
+        .is_some());
+    assert_eq!(
+        reader
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read capability"),
+        None
+    );
+    assert!(!reader
+        .prioritize_enhancement_job(&job_id, 1_002)
+        .await
+        .expect("prioritize unavailable"));
+    assert!(reader
+        .prioritized_enhancement_jobs("title-node", "", 1_002)
+        .await
+        .expect("priority poll")
+        .is_empty());
+
+    let _voter = super::open_contract_hiqlite_store(&cluster).await;
+    assert_eq!(
+        reader
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read capability after migration"),
+        Some(false)
+    );
+    assert!(reader
+        .prioritize_enhancement_job(&job_id, 1_003)
+        .await
+        .expect("prioritize available"));
+    assert_eq!(
+        reader
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read marked preference"),
+        Some(true)
+    );
+}
+
+#[tokio::test]
 async fn title_priority_observation_requires_live_higher_priority_same_node_work() {
     use plurx_core::store::background_jobs_probe::{generation, ProbeCoordinator};
-    for_each_backend(|store, backend| async move {
+    for_each_fresh_backend(|store, backend| async move {
         // One background reader per node beside the live slot: the numbers this
         // contract was written against.
         store
@@ -632,7 +807,21 @@ async fn title_priority_observation_requires_live_higher_priority_same_node_work
             .expect("source readers per root");
         let scanner = "a".repeat(64);
         let file = seed(&store, "title-priority").await;
-        let (_, title) = active(&store, file.id, &scanner, 1_000).await;
+        let demand = bound(&store, file.id, &scanner).await;
+        let EnqueueOutcome::Accepted { job_id, .. } =
+            enqueue(&store, &demand, &scanner, 1_000).await
+        else {
+            panic!("{backend}: expected queued title");
+        };
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 1_000)
+            .await
+            .expect("prioritize the queued job"));
+        let title = claim(&store, &job_id, 1_000).await;
+        assert_eq!(
+            title.priority, 0,
+            "{backend}: scheduling preference leaves running priority intact"
+        );
         let plurx_core::cluster::coordination::LeaseClaim::Acquired(lease) = store
             .acquire_lease("repair:probe", "coordinator", 1_000, 60_000)
             .await
