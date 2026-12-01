@@ -144,7 +144,7 @@ pub(super) async fn authority<
         let ready = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             state.cluster.sharing().member_floor(
-                plurx_core::cluster::membership::SharingMemberFloor::CatalogueItemIdentity,
+                plurx_core::cluster::membership_types::SharingMemberFloor::CatalogueItemIdentity,
             ),
         )
         .await
@@ -711,7 +711,7 @@ async fn source_content_observation(
                     .cluster
                     .sharing()
                     .member_floor(
-                        plurx_core::cluster::membership::SharingMemberFloor::CatalogueItemIdentity,
+                        plurx_core::cluster::membership_types::SharingMemberFloor::CatalogueItemIdentity,
                     )
                     .await,
             );

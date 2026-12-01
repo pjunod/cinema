@@ -7,7 +7,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Response, StatusCode};
 use futures_util::{stream, StreamExt};
-use plurx_core::cluster::membership::{
+use plurx_core::cluster::membership_types::{
     ActivityPeer, CacheAdminExclusionAdmission, CacheAdminRevocationCleanupOutcome,
     CacheAdminRevocationLease, MAX_CACHE_ADMIN_REVOCATION_PEERS,
 };

@@ -1,5 +1,6 @@
-//! Refusal through the standalone binary before it owns or creates storage.
+//! Native serving, restore and cluster refusal through the standalone binary.
 #![cfg(not(feature = "cluster"))]
+#![allow(clippy::disallowed_methods)] // These fixtures launch the executable under test.
 
 use std::process::Command;
 
@@ -110,4 +111,168 @@ async fn standalone_cli_restores_a_native_archive() {
         .expect("restore manifest");
     assert_eq!(restored.instance_id, manifest.instance_id);
     assert_ne!(restored.generation, manifest.storage_generation);
+}
+
+struct PlaybackDaemon(std::process::Child);
+
+impl Drop for PlaybackDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn standalone_starts_real_playback_with_local_authority() {
+    use plurx_core::storage::mode::{StorageManifest, StorageMode};
+    use reqwest::StatusCode;
+    use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir().expect("playback fixture");
+    let data = root.path().join("data");
+    let media = root.path().join("media");
+    std::fs::create_dir(&media).expect("library directory");
+    let movie = media.join("Standalone Qualification.mkv");
+    std::fs::copy(plurx_core::testfixtures::source("h264"), &movie).expect("fixture media");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback address");
+    let address = listener.local_addr().expect("loopback address");
+    let config = root.path().join("plurx.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\nbind = {:?}\njellyfin_port = 0\n[storage]\ndata_dir = {data:?}\n",
+            address.to_string()
+        ),
+    )
+    .expect("standalone config");
+    let log_path = root.path().join("daemon.log");
+    let log = std::fs::File::create(&log_path).expect("daemon log");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_plurxd"));
+    command
+        .arg("--config")
+        .arg(&config)
+        .arg("run")
+        .current_dir(root.path())
+        .stdin(std::process::Stdio::null())
+        .stderr(log.try_clone().expect("combined daemon log"))
+        .stdout(log);
+    drop(listener);
+    let mut daemon = PlaybackDaemon(command.spawn().expect("start standalone daemon"));
+    let base = format!("http://{address}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("loopback client");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !client
+        .get(format!("{base}/readyz"))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+    {
+        assert!(
+            daemon.0.try_wait().expect("daemon status").is_none() && Instant::now() < deadline,
+            "standalone daemon never became ready: {}",
+            std::fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let setup: Value = client
+        .post(format!("{base}/api/v1/setup"))
+        .json(&json!({"username":"owner","password": uuid::Uuid::new_v4().to_string()}))
+        .send()
+        .await
+        .expect("create fixture account")
+        .error_for_status()
+        .expect("fixture account created")
+        .json()
+        .await
+        .expect("setup response");
+    let token = setup["token"].as_str().expect("local session token");
+    let library: Value = client
+        .post(format!("{base}/api/v1/libraries"))
+        .bearer_auth(token)
+        .json(&json!({"name":"Standalone qualification","kind":"home","paths":[media]}))
+        .send()
+        .await
+        .expect("add fixture library")
+        .error_for_status()
+        .expect("fixture library created")
+        .json()
+        .await
+        .expect("library response");
+    let library_id = library["id"].as_i64().expect("library id");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let file_id = loop {
+        let page = playback_json(
+            &client,
+            &base,
+            &format!("/api/v1/libraries/{library_id}/items"),
+            token,
+        )
+        .await;
+        if let Some(id) = page["items"][0]["id"].as_i64() {
+            let detail = playback_json(&client, &base, &format!("/api/v1/items/{id}"), token).await;
+            if let Some(id) = detail["files"][0]["id"].as_i64() {
+                break id;
+            }
+        }
+        assert!(Instant::now() < deadline, "fixture file was not scanned");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let response = client
+        .get(format!("{base}/api/v1/files/{file_id}/direct"))
+        .bearer_auth(token)
+        .header(reqwest::header::RANGE, "bytes=0-1023")
+        .send()
+        .await
+        .expect("start direct playback");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let bytes = response.bytes().await.expect("streamed media bytes");
+    assert_eq!(bytes, std::fs::read(&movie).expect("fixture data")[..1024]);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let activity = playback_json(&client, &base, "/api/v1/activity/starts", token).await;
+        assert_eq!(activity["clustered"], false);
+        let starts = activity["rows"].as_array().expect("playback start rows");
+        if starts.iter().any(|row| {
+            row["file_id"] == file_id && row["route"] == "direct" && row["refusal"].is_null()
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no successful local direct start recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let manifest = StorageManifest::read(&data)
+        .expect("read active manifest")
+        .expect("active manifest");
+    assert_eq!(manifest.mode, StorageMode::Sqlite);
+    assert!(!data.join("hiqlite").exists());
+}
+
+async fn playback_json(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    token: &str,
+) -> serde_json::Value {
+    client
+        .get(format!("{base}{path}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("read playback fixture API")
+        .error_for_status()
+        .expect("successful playback fixture API response")
+        .json()
+        .await
+        .expect("decode playback fixture response")
 }

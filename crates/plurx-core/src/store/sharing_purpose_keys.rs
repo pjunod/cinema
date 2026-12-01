@@ -164,6 +164,7 @@ struct Installation {
     updated_at_ms: i64,
 }
 const CENSUS_COLUMNS_SQL: &str = "SELECT json_array(name,type,\"notnull\",pk) AS payload FROM pragma_table_info('sharing_purpose_census_intents') ORDER BY cid";
+#[cfg(feature = "hiqlite-store")]
 const CENSUS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sharing_purpose_census_intents(node_id TEXT NOT NULL PRIMARY KEY CHECK(length(node_id) BETWEEN 1 AND 256),raft_id INTEGER NOT NULL CHECK(raft_id>0),attempt_id TEXT NOT NULL CHECK(length(attempt_id)=36),generation INTEGER NOT NULL CHECK(generation>0),claimed_at_ms INTEGER NOT NULL CHECK(claimed_at_ms>0)) STRICT";
 #[cfg(feature = "hiqlite-store")]
 const CENSUS_REMOVAL_TRIGGER: &str = "CREATE TRIGGER IF NOT EXISTS sharing_purpose_census_removed_node AFTER UPDATE OF removed_at ON cluster_nodes WHEN NEW.removed_at IS NOT NULL BEGIN DELETE FROM sharing_purpose_census_intents WHERE node_id=NEW.node_id AND raft_id=NEW.raft_id; END";
@@ -183,6 +184,7 @@ fn census_columns(rows: Vec<String>) -> Result<(), StoreError> {
 }
 /// A census claim is private boot ownership, never a readiness permission.
 /// No timer or Drop handler can release it after failed/cancelled startup.
+#[cfg(feature = "hiqlite-store")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PurposeCensus {

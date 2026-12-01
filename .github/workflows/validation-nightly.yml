@@ -306,7 +306,7 @@ jobs:
       # chose, which until this job was every machine CI had.
       - name: Assert the pacing capability contract on ffmpeg 8
         run: |
-          cargo test --locked -p plurxd \
+          cargo test --locked -p plurxd --features cluster \
             ffmpeg::tests::nightly_runner_has_ffmpeg_readrate \
             -- --exact --ignored --nocapture
       - name: Restore persistent runner workspace ownership

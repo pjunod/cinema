@@ -1155,6 +1155,7 @@ fn first_forbidden_identifier(sql: &str) -> Option<String> {
 /// The identifiers of `sql` in order, lowercased, as `(start, end, name)`
 /// byte ranges: bare words and `"…"`, `` `…` `` and `[…]` quoted names.
 /// String literals and comments are skipped.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn sql_identifiers(sql: &str) -> Vec<(usize, usize, String)> {
     let bytes = sql.as_bytes();
     let mut index = 0;
@@ -1219,6 +1220,7 @@ pub(crate) fn sql_identifiers(sql: &str) -> Vec<(usize, usize, String)> {
 /// floor) only closes a node-local view for about one watermark period on a
 /// false positive, while a false negative would let a lagging replica answer
 /// a read this process's own write must already show.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn writes_table(sql: &str, table: &str) -> bool {
     let bytes = sql.as_bytes();
     // Most statements never name the table: one scan, no allocation.
@@ -1257,6 +1259,7 @@ pub(crate) fn writes_table(sql: &str, table: &str) -> bool {
 /// `REPLACE INTO` / `INSERT OR REPLACE INTO`, or an `UPDATE OR REPLACE` (a
 /// replace deletes the row it conflicts with). The same scan and over-approximation as [`writes_table`];
 /// the files floor uses it for the tables whose deletes cascade into `files`.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn deletes_rows_of(sql: &str, table: &str) -> bool {
     let bytes = sql.as_bytes();
     if !bytes

@@ -1623,11 +1623,11 @@
     },
     {
       "file": "crates/plurxd/src/job_lease.rs",
-      "anchor": "pub(crate) fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {",
+      "anchor": "pub(crate) fn new(role: plurx_core::cluster::membership_types::ClusterRole) -> Self {",
       "used_by": "release",
       "scope": "item",
       "item": "impl AdmittedRoleJobAuthority > fn new",
-      "item_sha256": "19c234f23a889165393f015976d40ff16a781b90790ced473fb9eb967eb786df"
+      "item_sha256": "857b1dbc0a5ebd8c4364d7170249d5a17e3942283b454de834654d6a1bcc8fa2"
     },
     {
       "file": "crates/plurxd/src/job_lease.rs",

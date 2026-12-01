@@ -67,8 +67,7 @@ use plurx_core::cluster::membership_types::{
     ActivityPeer, LocalServingRole, MembershipError, PeerDirectoryReadCounts,
 };
 use plurx_core::cluster::replication_status::{
-    AppendTimingSnapshot, PassiveRaftMetricsView, SnapshotTransportStatus, WalStatusSnapshot,
-    DB_READ_POOL_WAIT_BOUNDS_NANOS,
+    PassiveRaftMetricsView, SnapshotTransportStatus, WalStatusSnapshot,
 };
 
 use crate::serving_fence::{ServingAuthority, ServingFence};
@@ -834,6 +833,7 @@ impl ClusterParts {
 /// The startup clock observation socket before `AppState` exists:
 /// plurx-core hands its observer the manager, and the facade turns it into
 /// the clock capability at once.
+#[cfg(feature = "cluster")]
 pub(crate) trait StartupClock: Send + Sync {
     fn start(
         &self,
@@ -847,6 +847,7 @@ pub(crate) trait StartupClock: Send + Sync {
 }
 
 /// Adapts a [`StartupClock`] to plurx-core's startup observer.
+#[cfg(feature = "cluster")]
 pub(crate) struct StartupClockAdapter<'a, T: ?Sized>(pub(crate) &'a T);
 
 #[cfg(feature = "cluster")]
@@ -1519,6 +1520,7 @@ pub(crate) enum AppliedChanges {
     #[cfg(feature = "cluster")]
     Clock(plurx_core::cluster::membership::ClockChanges),
     #[cfg(not(feature = "cluster"))]
+    #[allow(dead_code)] // The standalone representation is uninhabited.
     Never(std::convert::Infallible),
 }
 impl AppliedChanges {
@@ -1574,21 +1576,22 @@ impl IngressBootWatch {
 /// The replicated database's own backup protocol: an embedded Raft client's
 /// applied index, log and snapshot. Only a cluster's store has one; a
 /// standalone build cannot build one.
+#[cfg(feature = "cluster")]
 #[derive(Clone)]
 pub(crate) struct BackupSource {
-    #[cfg(feature = "cluster")]
     client: hiqlite::Client,
-    #[cfg(not(feature = "cluster"))]
-    never: std::convert::Infallible,
 }
+#[cfg(feature = "cluster")]
 #[derive(Clone, Copy)]
 pub(crate) struct BackupProgress {
     pub(crate) applied: Option<u64>,
     pub(crate) last_log: Option<u64>,
     pub(crate) snapshot: Option<u64>,
 }
+#[cfg(feature = "cluster")]
 #[derive(Debug)]
 pub(crate) struct BackupObservationError(String);
+#[cfg(feature = "cluster")]
 impl std::fmt::Display for BackupObservationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -1604,74 +1607,53 @@ pub(crate) fn backup_source(
         .local_client()
         .map(|client| BackupSource { client })
 }
+#[cfg(feature = "cluster")]
 impl BackupSource {
     pub(crate) fn applied_changes(&self) -> Option<AppliedChanges> {
-        #[cfg(feature = "cluster")]
-        {
-            self.client
-                .local_db_raft_metrics()
-                .ok()
-                .map(AppliedChanges::Local)
-        }
-        #[cfg(not(feature = "cluster"))]
-        match self.never {}
+        self.client
+            .local_db_raft_metrics()
+            .ok()
+            .map(AppliedChanges::Local)
     }
     pub(crate) async fn progress(&self) -> Result<BackupProgress, BackupObservationError> {
-        #[cfg(feature = "cluster")]
-        {
-            let metrics = self
-                .client
-                .metrics_db()
-                .await
-                .map_err(|error| BackupObservationError(error.to_string()))?;
-            Ok(BackupProgress {
-                applied: metrics.last_applied.as_ref().map(|log| log.index),
-                last_log: metrics.last_log_index,
-                snapshot: metrics.snapshot.as_ref().map(|log| log.index),
-            })
-        }
-        #[cfg(not(feature = "cluster"))]
-        match self.never {}
+        let metrics = self
+            .client
+            .metrics_db()
+            .await
+            .map_err(|error| BackupObservationError(error.to_string()))?;
+        Ok(BackupProgress {
+            applied: metrics.last_applied.as_ref().map(|log| log.index),
+            last_log: metrics.last_log_index,
+            snapshot: metrics.snapshot.as_ref().map(|log| log.index),
+        })
     }
     pub(crate) async fn commit_anchor(&self) -> Result<u64, plurx_core::error::StoreError> {
-        #[cfg(feature = "cluster")]
-        {
-            use plurx_core::error::StoreError;
-            // This no-row write is forwarded to the leader and acknowledges the
-            // committed cut. The caller retains its single absolute lease budget.
-            self.client
-                .execute_acked(
-                    "UPDATE settings SET updated_at = updated_at WHERE 0",
-                    hiqlite::macros::params!(),
+        use plurx_core::error::StoreError;
+        // This no-row write is forwarded to the leader and acknowledges the
+        // committed cut. The caller retains its single absolute lease budget.
+        self.client
+            .execute_acked(
+                "UPDATE settings SET updated_at = updated_at WHERE 0",
+                hiqlite::macros::params!(),
+            )
+            .await
+            .map_err(|error| StoreError::Database(format!("anchoring the backup cut: {error}")))?
+            .log_index
+            .ok_or_else(|| {
+                StoreError::Task(
+                    "the leader did not report the backup anchor's log index".to_owned(),
                 )
-                .await
-                .map_err(|error| {
-                    StoreError::Database(format!("anchoring the backup cut: {error}"))
-                })?
-                .log_index
-                .ok_or_else(|| {
-                    StoreError::Task(
-                        "the leader did not report the backup anchor's log index".to_owned(),
-                    )
-                })
-        }
-        #[cfg(not(feature = "cluster"))]
-        match self.never {}
+            })
     }
     pub(crate) async fn trigger_snapshot(&self) -> Result<(), plurx_core::error::StoreError> {
-        #[cfg(feature = "cluster")]
-        {
-            self.client
-                .trigger_local_db_snapshot()
-                .await
-                .map_err(|error| {
-                    plurx_core::error::StoreError::Database(format!(
-                        "triggering database snapshot: {error}"
-                    ))
-                })
-        }
-        #[cfg(not(feature = "cluster"))]
-        match self.never {}
+        self.client
+            .trigger_local_db_snapshot()
+            .await
+            .map_err(|error| {
+                plurx_core::error::StoreError::Database(format!(
+                    "triggering database snapshot: {error}"
+                ))
+            })
     }
 }
 
@@ -1709,7 +1691,10 @@ impl Sharing {
             ),
             local(_) => false)
     }
-    #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(clippy::manual_async_fn, unused_variables)
+    )]
     pub(crate) fn member_floor(
         &self,
         required: plurx_core::cluster::membership_types::SharingMemberFloor,
@@ -1828,11 +1813,11 @@ impl Artwork {
 }
 
 /// Plain histogram values, paired with the exact producer bucket bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReadPoolWait {
     pub(crate) count: u64,
     pub(crate) sum_nanos: u64,
-    pub(crate) buckets: [(u64, u64); DB_READ_POOL_WAIT_BOUNDS_NANOS.len()],
+    pub(crate) buckets: Vec<(u64, u64)>,
 }
 #[cfg(feature = "cluster")]
 impl From<hiqlite::DbReadPoolWait> for ReadPoolWait {
@@ -1840,12 +1825,10 @@ impl From<hiqlite::DbReadPoolWait> for ReadPoolWait {
         Self {
             count: wait.count,
             sum_nanos: wait.sum_nanos,
-            buckets: std::array::from_fn(|i| {
-                (
-                    hiqlite::DB_READ_POOL_WAIT_BOUNDS_NANOS[i],
-                    wait.cumulative_buckets[i],
-                )
-            }),
+            buckets: hiqlite::DB_READ_POOL_WAIT_BOUNDS_NANOS
+                .into_iter()
+                .zip(wait.cumulative_buckets)
+                .collect(),
         }
     }
 }
@@ -1877,14 +1860,58 @@ pub(crate) struct Observations {
     cluster: Cluster,
 }
 impl Observations {
-    pub(crate) fn append_timing(&self) -> Option<AppendTimingSnapshot> {
+    #[cfg(feature = "cluster")]
+    pub(crate) fn append_timing(&self) -> Option<hiqlite::AppendTimingSnapshot> {
         by_backend!(&self.cluster.backend,
             raft(_) => Some(hiqlite::append_timing_observations()),
             local(_) => None)
     }
 
-    pub(crate) fn monitor_wake(&self) -> crate::serving_fence::MonitorWakeObservation {
-        self.cluster.fence.monitor_wake_observation()
+    pub(crate) fn replicated_store_prometheus(&self) -> String {
+        #[cfg(feature = "cluster")]
+        {
+            plurx_core::store::prometheus_store_operations()
+                + &plurx_core::cluster::membership::prometheus_cluster_job_authority()
+                + &plurx_core::cluster::membership::prometheus_cluster_activity_authority()
+        }
+        #[cfg(not(feature = "cluster"))]
+        String::new()
+    }
+
+    /// Correlatable timing signals, not Raft authority or physical delivery evidence.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn timing_prometheus(&self, uptime: std::time::Duration) -> String {
+        let Some(append) = self.append_timing() else {
+            return String::new();
+        };
+        let wake = self.cluster.fence.monitor_wake_observation();
+        let mut out = format!("# HELP plurx_cluster_timing_epoch_info Process-local timing observation epoch.\n# TYPE plurx_cluster_timing_epoch_info gauge\nplurx_cluster_timing_epoch_info{{epoch=\"{:016x}\"}} 1\nplurx_cluster_timing_uptime_seconds {}\nplurx_cluster_append_observation_evictions_total {}\n", append.process_epoch, uptime.as_secs_f64(), append.evictions);
+        for row in append.rows {
+            let labels = format!("group=\"db\",stage=\"{}\",local=\"{}\",remote=\"{}\",source=\"{}\",term=\"{}\",endpoint=\"{:016x}\"", row.stage.label(), row.local_node, row.remote_node, row.source_epoch, row.term, row.endpoint_fingerprint);
+            for (name, value) in [
+                ("samples_total", row.samples as f64),
+                ("heartbeats_total", row.heartbeats as f64),
+                ("errors_total", row.errors as f64),
+                ("gap_samples_total", row.gap_samples as f64),
+                ("gap_seconds_sum", row.gap_sum_seconds),
+                ("gap_seconds_max", row.gap_max_seconds),
+                ("elapsed_seconds_sum", row.elapsed_sum_seconds),
+                ("elapsed_seconds_max", row.elapsed_max_seconds),
+                ("last_sample_age_seconds", row.since_last_seconds),
+            ] {
+                out.push_str(&format!(
+                    "plurx_cluster_append_observation_{name}{{{labels}}} {value}\n"
+                ));
+            }
+        }
+        let labels = format!("source=\"{}\"", wake.instance);
+        out.push_str(&format!("plurx_cluster_serving_monitor_wake_samples_total{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_sum{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_max{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_last{{{labels}}} {}\n",wake.samples,wake.total.as_secs_f64(),wake.maximum.as_secs_f64(),wake.last.as_secs_f64()));
+        out
+    }
+
+    #[cfg(not(feature = "cluster"))]
+    pub(crate) fn timing_prometheus(&self, _uptime: std::time::Duration) -> String {
+        String::new()
     }
 
     /// Process-wide atomics copied at scrape time, with no Store query.
@@ -1904,13 +1931,13 @@ impl Observations {
 
     pub(crate) fn live_wal(&self) -> Option<WalStatusSnapshot> {
         by_backend!(&self.cluster.backend,
-            raft(raft) => raft.replication.wal_status_snapshot(),
+            raft(raft) => raft.replication.wal_status_snapshot().map(Into::into),
             local(_) => None)
     }
 
     pub(crate) fn local_transport(&self) -> Option<SnapshotTransportStatus> {
         by_backend!(&self.cluster.backend,
-            raft(raft) => raft.replication.transport_status_snapshot(),
+            raft(raft) => raft.replication.transport_status_snapshot().map(Into::into),
             local(_) => None)
     }
 
@@ -1919,7 +1946,7 @@ impl Observations {
         _raft_id: u64,
     ) -> Result<Option<SnapshotTransportStatus>, String> {
         by_backend!(&self.cluster.backend,
-            raft(raft) => raft.replication.peer_transport_status(_raft_id).await,
+            raft(raft) => raft.replication.peer_transport_status(_raft_id).await.map(|sample| sample.map(Into::into)),
             local(_) => Err("peer transport status requires replicated storage".to_owned()))
     }
 
@@ -2004,6 +2031,7 @@ impl LocalRole {
 
 /// Where the applied Raft membership puts this node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "cluster"), allow(dead_code))] // Shared by callers of either backend.
 pub(crate) enum Standing {
     /// Unclustered: this process is the whole server.
     Standalone,
@@ -2016,6 +2044,7 @@ pub(crate) enum Standing {
 /// Whether this node admits new work. `Maintenance` is the published drain
 /// (`local_maintenance_active`); `Fenced` the published serving role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "cluster"), allow(dead_code))] // Shared by callers of either backend.
 pub(crate) enum Admission {
     Open,
     Maintenance,

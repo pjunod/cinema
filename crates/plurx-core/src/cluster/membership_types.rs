@@ -33,6 +33,19 @@ pub struct PeerDirectoryReadCounts {
     pub uncached: u64,
 }
 
+/// A committed roster larger than this is not a bounded operations surface.
+/// Fail closed instead of truncating identities or materializing an
+/// arbitrarily large replicated directory. This is deliberately larger than
+/// the operations probe limit: every committed identity still has to render,
+/// while only the first eight are probed.
+pub(super) const MAX_COMMITTED_ROSTER_MEMBERS: usize = 64;
+/// Maximum remote peers in a cache-admin revocation barrier. Unlike the
+/// diagnostics probe budget below, credential invalidation must cover every
+/// committed member other than the local node.
+pub const MAX_CACHE_ADMIN_REVOCATION_PEERS: usize = MAX_COMMITTED_ROSTER_MEMBERS - 1;
+/// The operations page is one bounded fan-out, not a general cluster crawler.
+pub const MAX_OPERATIONS_PEERS: usize = 8;
+
 /// Closed, bounded capability requirements. No caller-supplied identifier can
 /// become SQL, and an empty capability set cannot authorize a new writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +56,39 @@ pub enum SharingMemberFloor {
     PurposeKeys,
     IngressCustody,
     AllSharing,
+}
+
+/// What a cluster member was *admitted* as.
+///
+/// This is the durable admission record, not the effective role. Whether a
+/// process may act as a voter right now is decided by live committed Raft
+/// membership ([`MembershipManager::local_node_is_committed_voter`]); this
+/// enum only says which protocol admitted it and therefore what its own
+/// startup is allowed to do. Anything that reads it to decide about leadership
+/// or singleton work is a bug — a learner can be promoted while it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterRole {
+    /// Carries a vote, may become leader, may run leader-singleton work.
+    #[default]
+    Voter,
+    /// Receives replication and nothing else.
+    Learner,
+}
+
+impl ClusterRole {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Voter => "voter",
+            Self::Learner => "learner",
+        }
+    }
+
+    #[must_use]
+    pub fn is_learner(self) -> bool {
+        matches!(self, Self::Learner)
+    }
 }
 
 /// Effective local HTTP capacity role from committed membership plus the
@@ -783,6 +829,21 @@ pub struct ArtworkRepairClaim {
     pub(super) fence: ArtworkRepairFence,
 }
 
+impl ArtworkRepairClaim {
+    /// Receiver-local deadline for the side effect. Time spent obtaining the
+    /// replicated fence consumes the lease.
+    #[must_use]
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Replicated proof every provider mutation must compare atomically.
+    #[must_use]
+    pub fn fence(&self) -> &ArtworkRepairFence {
+        &self.fence
+    }
+}
+
 impl ClusterOperationLease {
     /// A fresh exact claim identity for `operation` on `node_id`. Pure: it
     /// reads the clock and draws an id, and commits nothing; a standalone
@@ -817,6 +878,30 @@ impl ClusterOperationLease {
     }
 }
 
+impl ClusterOperationLease {
+    /// Bound a process-local admission fence by both the requested operator
+    /// window and the already-committed replicated expiry. Time spent waiting
+    /// for consensus consumes the lease instead of moving this deadline.
+    #[must_use]
+    pub fn preparation_expiry_unix_ms(&self, requested: Duration) -> Option<u64> {
+        bounded_local_operation_expiry(unix_ms().ok()?, requested, self.expires_at_unix_ms)
+    }
+}
+
+pub(super) fn bounded_local_operation_expiry(
+    now_unix_ms: i64,
+    requested: Duration,
+    replicated_expiry_unix_ms: i64,
+) -> Option<u64> {
+    let requested_ms = i64::try_from(requested.as_millis()).unwrap_or(i64::MAX);
+    let local_expiry = now_unix_ms
+        .saturating_add(requested_ms)
+        .min(replicated_expiry_unix_ms);
+    (local_expiry > now_unix_ms)
+        .then(|| u64::try_from(local_expiry).ok())
+        .flatten()
+}
+
 impl CacheAdminRevocationLease {
     /// A fresh exact identity for one cache-admin exclusion. Pure, like
     /// [`ClusterOperationLease::prepare`].
@@ -831,6 +916,18 @@ impl CacheAdminRevocationLease {
             duration,
             retain_release_receipt: true,
         })
+    }
+
+    #[must_use]
+    pub fn mutation_claim(&self) -> &CacheAdminMutationClaim {
+        &self.claim
+    }
+
+    /// Exact identifier carried by the peer Begin protocol so acknowledgers
+    /// can prove this same lease has reached their local applied state.
+    #[must_use]
+    pub fn claim_id(&self) -> &str {
+        self.claim.as_str()
     }
 }
 

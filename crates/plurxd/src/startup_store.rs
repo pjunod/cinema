@@ -189,7 +189,10 @@ mod tests {
         assert!(cluster.native_source_boot().is_some());
         assert!(cluster.try_restart_admission().await.is_some());
         assert!(cluster.observations().live_wal().is_none());
-        assert!(cluster.observations().append_timing().is_none());
+        assert!(cluster
+            .observations()
+            .timing_prometheus(std::time::Duration::ZERO)
+            .is_empty());
         selected
             .shutdown()
             .await

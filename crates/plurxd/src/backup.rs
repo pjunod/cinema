@@ -1,5 +1,6 @@
 //! Portable backup ownership and scheduling.
 
+#[cfg(any(feature = "cluster", test))]
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -8,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::Json;
+#[cfg(feature = "cluster")]
 use plurx_core::cluster::migration::ClusterBackupManifest;
 use plurx_core::error::StoreError;
 use plurx_core::storage::{
@@ -22,6 +24,7 @@ use crate::state::AppState;
 use crate::state::JobManager;
 
 const BACKUP_RESOURCE: &str = "backup:cluster";
+#[cfg(feature = "cluster")]
 const POINTER_MAX_BYTES: u64 = 128;
 
 #[derive(Default)]
@@ -61,6 +64,7 @@ impl BackupMetrics {
 }
 
 pub(crate) enum BackupSource {
+    #[cfg(feature = "cluster")]
     Replicated(crate::cluster::BackupSource),
     Native {
         sqlite: Arc<SqliteStore>,
@@ -71,6 +75,7 @@ pub(crate) enum BackupSource {
 impl BackupSource {
     pub(crate) fn applied_changes(&self) -> Option<crate::cluster::AppliedChanges> {
         match self {
+            #[cfg(feature = "cluster")]
             Self::Replicated(source) => source.applied_changes(),
             Self::Native { .. } => None,
         }
@@ -80,6 +85,7 @@ impl BackupSource {
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 pub(crate) enum BackupManifest {
+    #[cfg(feature = "cluster")]
     Replicated(ClusterBackupManifest),
     Native(NativeBackupManifest),
 }
@@ -87,6 +93,7 @@ pub(crate) enum BackupManifest {
 impl BackupManifest {
     fn image_bytes(&self) -> u64 {
         match self {
+            #[cfg(feature = "cluster")]
             Self::Replicated(manifest) => manifest.image_bytes,
             Self::Native(manifest) => manifest.image_bytes,
         }
@@ -94,6 +101,7 @@ impl BackupManifest {
 
     fn prefix(&self) -> &'static str {
         match self {
+            #[cfg(feature = "cluster")]
             Self::Replicated(_) => "plurx-backup-",
             Self::Native(_) => NATIVE_BACKUP_PREFIX,
         }
@@ -104,10 +112,13 @@ pub(crate) struct BackupManager {
     store: Arc<dyn Store>,
     jobs: Arc<JobManager>,
     source: Option<BackupSource>,
+    #[cfg(feature = "cluster")]
     data_dir: PathBuf,
     credential_key_path: PathBuf,
+    #[cfg(feature = "cluster")]
     node_id: String,
     credential_key_id: String,
+    #[cfg(feature = "cluster")]
     snapshot_timeout: Duration,
     metrics: Arc<BackupMetrics>,
     last_schedule_day: AtomicI64,
@@ -125,14 +136,19 @@ impl BackupManager {
         credential_key_id: String,
         snapshot_timeout: Duration,
     ) -> Arc<Self> {
+        #[cfg(not(feature = "cluster"))]
+        let _ = (data_dir, node_id, snapshot_timeout);
         Arc::new(Self {
             store,
             jobs,
             source,
+            #[cfg(feature = "cluster")]
             data_dir,
             credential_key_path,
+            #[cfg(feature = "cluster")]
             node_id,
             credential_key_id,
+            #[cfg(feature = "cluster")]
             snapshot_timeout,
             metrics: Arc::new(BackupMetrics::default()),
             last_schedule_day: AtomicI64::new(-1),
@@ -173,6 +189,7 @@ impl BackupManager {
             return Ok(None);
         };
         let result = match source {
+            #[cfg(feature = "cluster")]
             BackupSource::Replicated(source) => self
                 .build_under_lease(source, &destination)
                 .await
@@ -232,6 +249,7 @@ impl BackupManager {
         }
     }
 
+    #[cfg(feature = "cluster")]
     async fn build_under_lease(
         &self,
         source: &crate::cluster::BackupSource,
@@ -422,6 +440,7 @@ fn record_schedule_success(last_schedule_day: &AtomicI64, day: i64) {
     last_schedule_day.store(day, Ordering::Release);
 }
 
+#[cfg(any(feature = "cluster", test))]
 async fn backup_phase_before_deadline<T>(
     deadline: tokio::time::Instant,
     phase: &str,
@@ -451,6 +470,7 @@ async fn backup_phase_before_deadline<T>(
 /// or deadline refresh is allowed while the local apply queue catches up.
 /// The wait ends once this replica has applied everything it holds and at
 /// least `through`, an index a follower may not have received yet.
+#[cfg(any(feature = "cluster", test))]
 async fn wait_for_local_backup_apply<F, Fut>(
     deadline: tokio::time::Instant,
     through: u64,
@@ -539,7 +559,7 @@ mod tests {
     use super::*;
 
     use plurx_core::cluster::coordination::{StoreCoordinator, UnclusteredJobAuthority};
-    use plurx_core::cluster::membership::ClusterRole;
+    use plurx_core::cluster::membership_types::ClusterRole;
     use plurx_core::store::SqliteStore;
 
     use crate::job_lease::{acquire_cluster_job, AdmittedRoleJobAuthority};

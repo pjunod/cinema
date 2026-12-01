@@ -2,6 +2,9 @@
 // clippy.toml.
 // Typed cluster capabilities deepen the existing source-worker Send proof.
 // Keep the proof enforced; allow the compiler to traverse the full type graph.
+// The daemon unit harness uses replicated fixtures. Standalone is tested
+// through the actual default binary in tests/standalone_startup.rs.
+#![cfg(not(all(test, not(feature = "cluster"))))]
 #![recursion_limit = "256"]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![cfg_attr(plurx_dv_segment_probe, allow(dead_code))]
@@ -148,19 +151,26 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as ConnectionBuilder;
 use hyper_util::service::TowerToHyperService;
+#[cfg(any(feature = "cluster", test))]
 use plurx_core::cluster::coordination::StoreCoordinator;
+#[cfg(feature = "cluster")]
 use plurx_core::cluster::migration::connect_activated_store;
 use plurx_core::config::{Config, StorageConfig};
+#[cfg(any(feature = "cluster", test))]
 use plurx_core::domain::LibraryKind;
+#[cfg(any(feature = "cluster", test))]
 use plurx_core::metadata::{self, AniListClient, TmdbClient};
+use plurx_core::store::keys;
 #[cfg(test)]
 use plurx_core::store::SqliteStore;
-use plurx_core::store::{keys, Store};
+#[cfg(any(feature = "cluster", test))]
+use plurx_core::store::Store;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::IsTerminal;
 use tracing_subscriber::EnvFilter;
 
+#[cfg(any(feature = "cluster", test))]
 use crate::job_lease::acquire_cluster_job;
 use crate::state::{AppState, SystemInfo};
 
@@ -870,48 +880,52 @@ async fn dispatch(
                 }
                 return Ok(());
             }
-            anyhow::ensure!(
-                cfg!(feature = "cluster"),
-                startup_store::CLUSTER_BUILD_REQUIRED
+            #[cfg(not(feature = "cluster"))]
+            anyhow::bail!(
+                "verifying or restoring a cluster backup requires a cluster-enabled plurxd build"
             );
-            if verify {
-                if data_dir.is_some() || !remap.is_empty() || advertise_host.is_some() {
-                    anyhow::bail!(
-                        "--verify cannot be combined with --data-dir, --remap, or --advertise-host"
+
+            #[cfg(feature = "cluster")]
+            {
+                if verify {
+                    if data_dir.is_some() || !remap.is_empty() || advertise_host.is_some() {
+                        anyhow::bail!(
+                            "--verify cannot be combined with --data-dir, --remap, or --advertise-host"
+                        );
+                    }
+                    let report = plurx_core::cluster::migration::verify_cluster_backup_archive(
+                        &archive,
+                        credential_key.as_deref(),
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(())
+                } else {
+                    let data_dir = data_dir.ok_or_else(|| {
+                        anyhow::anyhow!("--data-dir is required unless --verify is used")
+                    })?;
+                    config.storage.data_dir = data_dir;
+                    if let Some(host) = advertise_host {
+                        config.cluster.advertise_host = host;
+                    }
+                    let remaps = parse_restore_remaps(&remap)?;
+                    let report = plurx_core::cluster::migration::restore_cluster_backup_archive(
+                        &archive,
+                        &config,
+                        &remaps,
+                        credential_key.as_deref(),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    eprintln!(
+                        "restore created a fenced first voter; before directing clients here, \
+                         rejoin every surviving old member with a join token issued by this voter: \
+                         stop the node, create a new empty data directory owned by the service user, \
+                         copy plurx.toml and nothing else into it, move the old directory aside as \
+                         a retired copy and put the new one at the configured path, write a fresh \
+                         join token where join_token_file points, and start the node"
                     );
+                    Ok(())
                 }
-                let report = plurx_core::cluster::migration::verify_cluster_backup_archive(
-                    &archive,
-                    credential_key.as_deref(),
-                )?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
-                Ok(())
-            } else {
-                let data_dir = data_dir.ok_or_else(|| {
-                    anyhow::anyhow!("--data-dir is required unless --verify is used")
-                })?;
-                config.storage.data_dir = data_dir;
-                if let Some(host) = advertise_host {
-                    config.cluster.advertise_host = host;
-                }
-                let remaps = parse_restore_remaps(&remap)?;
-                let report = plurx_core::cluster::migration::restore_cluster_backup_archive(
-                    &archive,
-                    &config,
-                    &remaps,
-                    credential_key.as_deref(),
-                )
-                .await?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
-                eprintln!(
-                    "restore created a fenced first voter; before directing clients here, \
-                     rejoin every surviving old member with a join token issued by this voter: \
-                     stop the node, create a new empty data directory owned by the service user, \
-                     copy plurx.toml and nothing else into it, move the old directory aside as \
-                     a retired copy and put the new one at the configured path, write a fresh \
-                     join token where join_token_file points, and start the node"
-                );
-                Ok(())
             }
         }
         Command::Wal { command } => crate::wal_cli::run(command, &config).await,
@@ -947,6 +961,7 @@ async fn media_runtime_identity() -> MediaRuntimeIdentity {
     }
 }
 
+#[cfg(feature = "cluster")]
 fn parse_restore_remaps(values: &[String]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
     values
         .iter()
@@ -1846,9 +1861,17 @@ fn canonicalize_and_validate_credential_key(
     Ok(())
 }
 
+#[cfg(not(feature = "cluster"))]
+async fn refresh_metadata(_config: &mut Config, _library_id: Option<i64>) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "refresh-metadata connects to a running replicated store and requires a cluster-enabled plurxd build"
+    )
+}
+
 /// Re-fetch provider-backed metadata through the activated replicated store.
 /// The command refuses a legacy-only data directory because only `run` owns
 /// the one-time import and activation sequence.
+#[cfg(feature = "cluster")]
 async fn refresh_metadata(config: &mut Config, library_id: Option<i64>) -> anyhow::Result<()> {
     // Maintenance must resolve and validate exactly the same storage topology
     // as daemon startup. This remains non-destructive: scratch cleanup is
@@ -1889,11 +1912,13 @@ async fn refresh_metadata(config: &mut Config, library_id: Option<i64>) -> anyho
 /// with two runs of fourteen spaces in it, from continuation lines that had
 /// lost their trailing `\`. Nothing could assert on it while it was inline, so
 /// nothing did; [`the_cluster_refusals_read_as_sentences`] asserts on it here.
+#[cfg(any(feature = "cluster", test))]
 const ARTWORK_PASS_UNAVAILABLE: &str =
     "the artwork provider pass is not available on this node: it is either active on \
      another cluster node, or this node was admitted as a learner and never runs \
      cluster-wide provider work";
 
+#[cfg(any(feature = "cluster", test))]
 async fn refresh_metadata_with_store(
     store: Arc<dyn Store>,
     artwork_dir: &std::path::Path,
@@ -2140,6 +2165,7 @@ struct Boot {
 /// Routing is selected per request, so already-open keepalive connections
 /// cannot retain the pending router after activation.
 struct StartupObservationHttp {
+    #[cfg(feature = "cluster")]
     bind: SocketAddr,
     #[cfg(test)]
     prebound: tokio::sync::Mutex<Option<tokio::net::TcpListener>>,
@@ -2156,9 +2182,10 @@ struct StartupObservationTasks {
 }
 
 impl StartupObservationHttp {
-    fn new(bind: SocketAddr) -> Self {
+    fn new(_bind: SocketAddr) -> Self {
         Self {
-            bind,
+            #[cfg(feature = "cluster")]
+            bind: _bind,
             #[cfg(test)]
             prebound: tokio::sync::Mutex::new(None),
             router: Arc::new(std::sync::RwLock::new(axum::Router::new())),
@@ -2263,10 +2290,12 @@ impl StartupObservationHttp {
 }
 
 /// Seconds a client is told to wait before asking a still-starting server again.
+#[cfg(feature = "cluster")]
 const STARTUP_PENDING_RETRY_SECS: u64 = 2;
 
 /// The page a browser gets while the server is still starting: it says so and
 /// reloads itself, so a tab opened during startup lands in the app on its own.
+#[cfg(feature = "cluster")]
 const STARTUP_PENDING_HTML: &str = concat!(
     "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
@@ -2290,6 +2319,7 @@ const STARTUP_PENDING_HTML: &str = concat!(
 /// `/api/v1/server` was told there was no plurx server here. A 503 with
 /// Retry-After is the truthful answer, and it carries the typed code every
 /// client already dispatches on.
+#[cfg(feature = "cluster")]
 async fn startup_pending(headers: axum::http::HeaderMap) -> axum::response::Response {
     use axum::http::{header, StatusCode};
     use axum::response::IntoResponse;
@@ -2319,6 +2349,7 @@ async fn startup_pending(headers: axum::http::HeaderMap) -> axum::response::Resp
 /// `/readyz` keeps its own contract while pending: plain text, 503, and a
 /// one-word reason (API.md §22.1), so status tables that print the body show
 /// `starting` rather than a JSON object.
+#[cfg(feature = "cluster")]
 async fn startup_pending_readyz() -> axum::response::Response {
     use axum::http::{header, StatusCode};
     use axum::response::IntoResponse;
@@ -2332,6 +2363,7 @@ async fn startup_pending_readyz() -> axum::response::Response {
     )
 }
 
+#[cfg(feature = "cluster")]
 fn startup_pending_headers(mut response: axum::response::Response) -> axum::response::Response {
     use axum::http::{header, HeaderValue};
     let headers = response.headers_mut();
@@ -2349,6 +2381,7 @@ impl Drop for StartupObservationHttp {
     }
 }
 
+#[cfg(feature = "cluster")]
 impl cluster::StartupClock for StartupObservationHttp {
     fn start(
         &self,
@@ -4697,7 +4730,7 @@ fn primary_lan_address() -> Option<IpAddr> {
 /// The machine name the picker shows: the same resolution the cluster roster
 /// and `/api/v1/server` use, so a picker row and Settings name a node alike.
 fn system_hostname() -> Option<String> {
-    plurx_core::cluster::membership::system_short_hostname()
+    plurx_core::cluster::membership_types::system_short_hostname()
 }
 
 #[derive(Deserialize)]
