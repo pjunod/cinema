@@ -5701,7 +5701,8 @@ class Controller internal constructor(
         // at STATE_READY with no published tracks has nothing to switch to.
         if (successor.currentTracks.groups.isEmpty()) return
         publishAcknowledgement(preparedLedger.metadataReady())
-        val originMs = preparedLedger.action?.mediaOriginMs ?: return
+        val action = preparedLedger.action ?: return
+        val originMs = action.mediaOriginMs ?: return
         if (rendezvous != null) return
         // From here the rendezvous owns this preparation. This tick keeps the
         // readiness bound and the terminal failures; it is far too coarse for
@@ -5711,7 +5712,8 @@ class Controller internal constructor(
         // The incumbent is *not* touched here, and that is the change. It keeps
         // playing all the way to the meeting point.
         parkSuccessor(hold.park(monotonicNowMs(), realPosition(), player.playbackParameters.speed.toDouble()), originMs, successor)
-        beginRendezvous(hold, originMs)
+        val optionalEnhancement = shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)
+        beginRendezvous(hold, originMs, optionalEnhancement)
     }
 
     /** Native seek settlement is separate from the later three-second runway proof. */
@@ -5760,9 +5762,10 @@ class Controller internal constructor(
      * rendezvous does not move, the successor stays parked on it, and the wait
      * resumes from wherever the playhead is when play does.
      */
-    private fun beginRendezvous(hold: RendezvousHold, originMs: Long) {
+    private fun beginRendezvous(hold: RendezvousHold, originMs: Long, optionalEnhancement: Boolean) {
         rendezvousJob?.cancel()
         rendezvousJob = scope.launch {
+            var nextPollDelayMs: Long? = null
             while (true) {
                 if (rendezvous !== hold) return@launch
                 val successor = preparedPlayer ?: return@launch
@@ -5796,7 +5799,10 @@ class Controller internal constructor(
                     publishAcknowledgement(preparedLedger.bufferReady(bufferedThrough))
                     continue
                 }
-                delay(hold.delayMs(realPosition(), player.playbackParameters.speed.toDouble()))
+                val pollDelayMs = nextPollDelayMs
+                    ?: hold.delayMs(realPosition(), player.playbackParameters.speed.toDouble())
+                nextPollDelayMs = null
+                delay(pollDelayMs)
                 if (rendezvous !== hold || preparedPlayer !== successor) return@launch
                 if (!preparedLedger.isLive) return@launch
                 val step = hold.fire(
@@ -5807,6 +5813,9 @@ class Controller internal constructor(
                     speed = player.playbackParameters.speed.toDouble(),
                     alignmentWindowMs = preparedVideoSurfaces?.alignmentWindowMs(successor)
                         ?: PREPARED_ALIGNMENT_SLACK_MS.toDouble(),
+                    bufferedThroughForRetryMs = if (optionalEnhancement) {
+                        successorFilmPositionMs(originMs, successor.bufferedPosition)
+                    } else null,
                 )
                 when (step) {
                     is RendezvousHold.Step.Commit -> {
@@ -5820,9 +5829,9 @@ class Controller internal constructor(
                         // the preparation without a rendezvous coroutine.
                         delay(8)
                     }
-                    // Short of the meeting point — still on its way, or paused.
-                    // The loop recomputes the delay from the new reading.
-                    is RendezvousHold.Step.Wait -> Unit
+                    // Either the incumbent is short of the meeting point or
+                    // the optional successor still needs media for the retry.
+                    is RendezvousHold.Step.Wait -> nextPollDelayMs = step.delayMs
                     // Past it: a seek that outran its lead, a forward seek, or a
                     // rate above one. Pick a later point, park again, and wait
                     // for it to land there.
