@@ -3000,11 +3000,12 @@ jobs:
 
   badge:
     name: publish CI badge
-    if: github.server_url != 'https://github.com' && (always())
+    if: github.server_url != 'https://github.com' && (!cancelled() && github.ref == 'refs/heads/main')
     needs:
       - scope
       - mobile_version
       - preflight
+      - rust_compile
       - check
       - cluster_store
       - cluster_topology
@@ -3037,9 +3038,12 @@ jobs:
       - name: Publish the aggregate CI result
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          RUST_COMPILE_RESULT: ${{ needs.rust_compile.result }}
+          RUST_TEST_RESULT: ${{ needs.check.result }}
           RESULTS: >-
-            ${{ needs.scope.result }} ${{ needs.mobile_version.result }}
-            ${{ needs.preflight.result }} ${{ needs.check.result }}
+            ${{ needs.mobile_version.result }}
             ${{ needs.cluster_store.result }}
             ${{ needs.cluster_topology.result }}
             ${{ needs.cluster_transport_recovery.result }}
@@ -3051,6 +3055,11 @@ jobs:
             ${{ needs.publish_main.result }} ${{ needs.pr_gate.result }}
         run: |
           message=passing; fill='#4c1'; color=brightgreen
+          for result in "$SCOPE_RESULT" "$PREFLIGHT_RESULT" "$RUST_COMPILE_RESULT" "$RUST_TEST_RESULT"; do
+            if [ "$result" != success ]; then
+              message=failing; fill='#e05d44'; color=red
+            fi
+          done
           for result in $RESULTS; do
             case "$result" in
               success|skipped) ;;
@@ -3061,11 +3070,11 @@ jobs:
             --branch badges-ci \
             --alias codex/badges-ci \
             --filename ci \
-            --label ci \
+            --label 'main CI' \
             --message "$message" \
             --fill "$fill" \
             --json-color "$color" \
-            --label-width 20 \
+            --label-width 50 \
             --message-width 48
       - name: Restore persistent runner workspace ownership
         if: always()
