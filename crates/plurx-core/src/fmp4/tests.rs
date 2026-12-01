@@ -2174,7 +2174,7 @@ fn append_sei_array_to_hevc_entry(init: &mut Init, index: usize, nal: &[u8]) {
     let delta = array.len();
     let at = target.payload.end;
     let count_at = target.payload.start + 22;
-    let ancestors = target.ancestors.clone();
+    let ancestors = target.ancestors;
     init.bytes.splice(at..at, array);
     init.bytes[count_at] += 1;
     for ancestor in ancestors {
@@ -3167,6 +3167,7 @@ fn captured_inputs_survive_a_round_trip_through_storage() {
         strip_dolby_vision: false,
         dvh1_parameter_sets: Vec::new(),
         dvh1_parameter_sets_malformed: false,
+        repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0c], vec![0x42, 0x01, 0x01]],
         hdr10_sei: vec![vec![0x4e, 0x01, 0x89]],
     };

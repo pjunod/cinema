@@ -1,6 +1,1239 @@
 use super::*;
 
-/// Classify a refused catalogue without changing candidate selection.
+/// Consuming response custody; no Clone, Deref, or raw funded DTO accessor.
+/// Ordinary starts retain the existing Json response representation.
+pub struct FundedStartReply {
+    response: StartResponse,
+    #[cfg(target_os = "linux")]
+    funding: Option<plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit>,
+}
+impl FundedStartReply {
+    pub(crate) fn response(&self) -> &StartResponse {
+        &self.response
+    }
+    fn ordinary(response: StartResponse) -> Self {
+        Self {
+            response,
+            #[cfg(target_os = "linux")]
+            funding: None,
+        }
+    }
+    fn into_ordinary(self) -> Result<StartResponse, ApiError> {
+        #[cfg(target_os = "linux")]
+        if self.funding.is_some() {
+            return Err(ApiError::Internal(
+                "funded adaptive response requires its consuming response adapter".into(),
+            ));
+        }
+        Ok(self.response)
+    }
+    pub(crate) fn session_id(&self) -> &str {
+        &self.response.session_id
+    }
+}
+impl axum::response::IntoResponse for FundedStartReply {
+    fn into_response(self) -> axum::response::Response {
+        let Self {
+            response,
+            #[cfg(target_os = "linux")]
+            funding,
+        } = self;
+        #[cfg(target_os = "linux")]
+        if let Some(funding) = funding {
+            let bytes = serde_json::to_vec(&response);
+            drop(response); // Actual DTO storage precedes its token alias.
+            let Ok(bytes) = bytes else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            return match funding.publish_serialized(bytes) {
+                Ok(bytes) => (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    axum::body::Body::from(bytes),
+                )
+                    .into_response(),
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+        }
+        Json(response).into_response()
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct FundedActivation<F> {
+    // The actual future and its Box header die before the last token field.
+    future: Option<std::pin::Pin<Box<F>>>,
+    _funding: Option<plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit>,
+}
+#[cfg(target_os = "linux")]
+impl<F: std::future::Future<Output = Result<(), ApiError>>> std::future::Future
+    for FundedActivation<F>
+{
+    type Output = Result<(), ApiError>;
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        match this
+            .future
+            .as_mut()
+            .expect("original activation future")
+            .as_mut()
+            .poll(cx)
+        {
+            std::task::Poll::Ready(result) => {
+                // A completed JoinHandle may remain unobserved or be abandoned.
+                // Normalize rich errors while the actual F and token are alive;
+                // only scalar metadata + core-held original Bytes can escape.
+                drop(this.future.take()); // Actual F + original Box header first.
+                let result = match (result, this._funding.take()) {
+                    (Err(error), Some(funding)) => Err(error.fund_origin(funding)),
+                    (result, funding) => {
+                        drop(funding);
+                        result
+                    }
+                };
+                std::task::Poll::Ready(result)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+fn clone_origin_activation(
+    activation: &MediaSessionActivation,
+    funded: bool,
+) -> Result<MediaSessionActivation, ApiError> {
+    #[cfg(target_os = "linux")]
+    if funded
+        && crate::transcode::adaptive_attempts::origin_activation_requested_bytes(activation)
+            .is_none_or(|n| {
+                n > plurx_core::adaptive_resources::runtime::attempt_root::CONTROL_BYTES
+            })
+    {
+        return Err(ApiError::ServiceUnavailable(
+            "adaptive origin activation actual copy capacities exceed the paid partition".into(),
+        ));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = funded;
+    Ok(activation.clone())
+}
+
+#[cfg(target_os = "linux")]
+async fn run_funded_origin_activation(
+    state: AppState,
+    selected: AdaptiveOriginPrepared,
+    activation: MediaSessionActivation,
+    deadline: tokio::time::Instant,
+    counts: plurx_core::store::HttpStoreOperationCounts,
+) -> Result<(), ApiError> {
+    plurx_core::store::scope_http_store_operations(
+        counts,
+        adopt_adaptive_origin(state, selected, activation, deadline),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+fn origin_activation_frame_bytes() -> Option<usize> {
+    fn inner<F>(
+        _: fn(AppState, AdaptiveOriginPrepared, MediaSessionActivation, tokio::time::Instant) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+    fn outer<F>(
+        _: fn(
+            AppState,
+            AdaptiveOriginPrepared,
+            MediaSessionActivation,
+            tokio::time::Instant,
+            plurx_core::store::HttpStoreOperationCounts,
+        ) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+    // scope_http_store_operations boxes the INNER future. Count it as well as
+    // the exact OUTER future before either capture or Box construction.
+    inner(adopt_adaptive_origin)
+        .checked_add(outer(run_funded_origin_activation))?
+        .checked_add(std::mem::size_of::<
+            FundedActivation<std::future::Ready<Result<(), ApiError>>>,
+        >())
+}
+
+#[cfg(target_os = "linux")]
+#[path = "create/adaptive_retry.rs"]
+pub(super) mod adaptive_retry;
+#[cfg(target_os = "linux")]
+use adaptive_retry::{AdaptiveOriginContext, AdaptiveOriginFailure, AdaptivePrepareFailure};
+
+#[cfg(target_os = "linux")]
+pub(super) struct AdaptiveOriginPrepared {
+    pub(super) prepared_window_ms: Option<(i64, i64)>,
+    pub(super) claim: plurx_core::store::adaptive_resource_attempts::AttemptClaim,
+    pub(super) worker: plurx_core::store::adaptive_resource_attempts::WorkerBinding,
+    pub(super) selected_recipe_json: String,
+    pub(super) preview_json: String,
+    pub(super) preview: RemoteStartResponse,
+    // Last: local response fields transfer to charged control DTOs or die first.
+    _reply_permit: Option<plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit>,
+}
+
+/// Store Winner only selects the dormant original worker. The exact Adopt
+/// mutation commits the route and starts that worker; the legacy activation
+/// path would mint a second owner and must never run for this selection.
+#[cfg(target_os = "linux")]
+async fn adopt_adaptive_origin(
+    state: AppState,
+    selected: AdaptiveOriginPrepared,
+    activation: MediaSessionActivation,
+    deadline: tokio::time::Instant,
+) -> Result<(), ApiError> {
+    use plurx_core::store::adaptive_resource_attempts::{
+        AdaptiveAdoption, AttemptPhase, MutationContext,
+    };
+    let status = state
+        .store
+        .adaptive_request_status(
+            &selected.claim.binding.key,
+            &selected.claim.binding.principal,
+        )
+        .await
+        .map_err(|error| session_store_error("reading adaptive Winner", error))?
+        .ok_or_else(|| ApiError::ServiceUnavailable("adaptive Winner disappeared".into()))?;
+    let attempt = status
+        .attempts
+        .iter()
+        .find(|row| row.key == selected.claim.key)
+        .ok_or_else(|| {
+            ApiError::ServiceUnavailable("adaptive Winner attempt disappeared".into())
+        })?;
+    if status.binding != selected.claim.binding
+        || status.winner_attempt_id != Some(selected.claim.key.attempt_id)
+        || attempt.phase != AttemptPhase::Winner
+        || attempt.worker.as_ref() != Some(&selected.worker)
+    {
+        return Err(ApiError::ServiceUnavailable(
+            "adaptive Winner changed before Adopt".into(),
+        ));
+    }
+    let adoption = AdaptiveAdoption {
+        context: MutationContext {
+            operation_id: uuid::Uuid::new_v4(),
+            expected_request_sequence: status.sequence,
+            expected_attempt_sequence: attempt.sequence,
+            now_ms: activation.now_ms,
+        },
+        binding: selected.claim.binding.clone(),
+        key: selected.claim.key.clone(),
+        worker: selected.worker.clone(),
+        activation: clone_origin_activation(&activation, true)?,
+    };
+    let worker_deadline = selected
+        .claim
+        .binding
+        .original_deadline_ms
+        .saturating_sub(unix_ms());
+    let worker_deadline = u64::try_from(worker_deadline)
+        .ok()
+        .filter(|remaining| *remaining > 0)
+        .map(|remaining| tokio::time::Instant::now() + Duration::from_millis(remaining))
+        .ok_or_else(|| {
+            ApiError::ServiceUnavailable("adaptive Adopt original deadline expired".into())
+        })?;
+    let deadline = deadline.min(worker_deadline);
+    let first_reply_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+    let mut attached = false;
+    let mut remote_adopt = None;
+    if selected.claim.key.worker_node_id == state.node_id {
+        let receiver = state
+            .transcode
+            .begin_adaptive_adopt(
+                adoption,
+                selected.preview_json,
+                state.cluster.authority(),
+                deadline.into_std(),
+            )
+            .map_err(ApiError::ServiceUnavailable)?;
+        match tokio::time::timeout_at(first_reply_deadline, receiver).await {
+            Ok(Ok(Ok(start)))
+                if start.session_id.to_string() == activation.session_id
+                    && Some(start.duration_ms) == selected.preview.duration_ms =>
+            {
+                attached = true
+            }
+            Ok(Ok(Ok(_))) => {
+                return Err(ApiError::ServiceUnavailable(
+                    "adaptive worker attached a different session".into(),
+                ))
+            }
+            Ok(Ok(Err(error))) => return Err(ApiError::ServiceUnavailable(error.into_string())),
+            Ok(Err(_)) | Err(_) => {} // The registered original task may still complete.
+        }
+    } else {
+        let request = crate::media_sessions::AdaptiveAttemptAdoptV1 {
+            version: crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
+            adoption,
+            preview_json: selected.preview_json,
+        };
+        let answer = state
+            .media_sessions
+            .adaptive_attempt_peer_request(
+                &selected.claim.key.worker_node_id,
+                crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH,
+                &request,
+                first_reply_deadline,
+            )
+            .await;
+        remote_adopt = Some(request);
+        if let Ok(answer) = answer {
+            if answer.status != reqwest::StatusCode::OK
+                && answer.status != reqwest::StatusCode::ACCEPTED
+            {
+                return Err(ApiError::ServiceUnavailable(
+                    "adaptive peer refused original Adopt".into(),
+                ));
+            }
+            if answer.status == reqwest::StatusCode::OK {
+                let body: serde_json::Value = serde_json::from_slice(&answer.body)?;
+                if body.get("version").and_then(serde_json::Value::as_u64)
+                    != Some(u64::from(crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION))
+                    || body.get("session_id").and_then(serde_json::Value::as_str)
+                        != Some(activation.session_id.as_str())
+                    || body.get("duration_ms").and_then(serde_json::Value::as_i64)
+                        != selected.preview.duration_ms
+                {
+                    return Err(ApiError::ServiceUnavailable(
+                        "adaptive peer Adopt returned a different session".into(),
+                    ));
+                }
+                attached = true;
+            }
+        } // Unknown transport outcome is reconciled by original Store/worker status.
+    }
+    // A timed-out HTTP waiter never cancels the registered worker task. Read
+    // its original status and the same durable Winner/Adopt row until the
+    // original deadline, without minting a second mutation or native owner.
+    while !attached && tokio::time::Instant::now() < deadline {
+        let status = state
+            .store
+            .adaptive_request_status(
+                &selected.claim.binding.key,
+                &selected.claim.binding.principal,
+            )
+            .await
+            .map_err(|error| session_store_error("reconciling original adaptive Adopt", error))?
+            .ok_or_else(|| {
+                ApiError::ServiceUnavailable("adaptive Adopt request disappeared".into())
+            })?;
+        let original = status
+            .attempts
+            .iter()
+            .find(|row| row.key == selected.claim.key);
+        if status.binding != selected.claim.binding
+            || status.winner_attempt_id != Some(selected.claim.key.attempt_id)
+            || original.is_none_or(|row| row.worker.as_ref() != Some(&selected.worker))
+        {
+            return Err(ApiError::ServiceUnavailable(
+                "adaptive original Adopt lost its binding".into(),
+            ));
+        }
+        let local = if selected.claim.key.worker_node_id == state.node_id {
+            state
+                .transcode
+                .adaptive_attempt_local_status(selected.claim.key.attempt_id)
+                .await
+                == "adopted"
+        } else {
+            let request = crate::media_sessions::AdaptiveAttemptStatusV1 {
+                version: crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
+                binding: selected.claim.binding.clone(),
+                key: selected.claim.key.clone(),
+            };
+            match state
+                .media_sessions
+                .adaptive_attempt_peer_request(
+                    &selected.claim.key.worker_node_id,
+                    crate::media_sessions::ADAPTIVE_ATTEMPT_STATUS_PATH,
+                    &request,
+                    deadline,
+                )
+                .await
+            {
+                Ok(reply) if reply.status == reqwest::StatusCode::OK => {
+                    let reply: serde_json::Value = serde_json::from_slice(&reply.body)?;
+                    reply.get("version").and_then(serde_json::Value::as_u64)
+                        == Some(u64::from(crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION))
+                        && reply.get("local").and_then(serde_json::Value::as_str) == Some("adopted")
+                        && reply
+                            .get("request")
+                            .cloned()
+                            .and_then(|row| {
+                                serde_json::from_value::<
+                                    plurx_core::store::adaptive_resource_attempts::RequestStatus,
+                                >(row)
+                                .ok()
+                            })
+                            .is_some_and(|row| row == status)
+                }
+                _ => false,
+            }
+        };
+        if local
+            && status.disposition
+                == plurx_core::store::adaptive_resource_attempts::RequestDisposition::Adopted
+        {
+            attached = true;
+            break;
+        }
+        if let Some(original) = remote_adopt.as_ref() {
+            // Re-send the SAME immutable Adopt operation after an unknown
+            // transport outcome. Worker and Store replay its UUID and bytes;
+            // this never creates a replacement attempt or new native owner.
+            let next = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+            let _ = state
+                .media_sessions
+                .adaptive_attempt_peer_request(
+                    &selected.claim.key.worker_node_id,
+                    crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH,
+                    original,
+                    next,
+                )
+                .await;
+        }
+        tokio::time::sleep_until(
+            (tokio::time::Instant::now() + Duration::from_millis(200)).min(deadline),
+        )
+        .await;
+    }
+    if !attached {
+        return Err(ApiError::ServiceUnavailable(
+            "adaptive original Adopt remains durably owned and unpublished".into(),
+        ));
+    }
+    // An ownership proof before the route is served: an authority read,
+    // counted as a verdict.
+    let route = crate::media_sessions::read_media_session_route(
+        &*state.store,
+        crate::media_sessions::RouteReadSite::Verdict,
+        &activation.session_id,
+    )
+    .await
+    .map_err(|error| session_store_error("reading adaptive adopted route", error))?
+    .ok_or_else(|| ApiError::ServiceUnavailable("adaptive adopted route is absent".into()))?;
+    // The original worker publishes its own Adopt after attaching, before
+    // it reports `adopted`; the route carries the attempt's ordinal epoch.
+    if !route_matches_adoption(&route, &activation, &selected.claim.key)
+        || route.publication_ready_at_ms != 0
+    {
+        return Err(ApiError::ServiceUnavailable(
+            "adaptive adopted route differs from original activation".into(),
+        ));
+    }
+    state.media_sessions.cache_route(route).await;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn adaptive_digest<T: serde::Serialize>(value: &T) -> Result<String, ApiError> {
+    crate::media_sessions::bounded_adaptive_digest(value).map_err(ApiError::ServiceUnavailable)
+}
+
+#[cfg(target_os = "linux")]
+struct FundedOriginRecipe {
+    // Actual cloned storage dies before its original funding alias, including
+    // cancellation while Claim/Register/Prepare is awaiting an answer.
+    recipe: RemoteStartRequest,
+    funding: plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit,
+}
+
+#[cfg(target_os = "linux")]
+fn clone_adaptive_origin_recipe(
+    recipe: &RemoteStartRequest,
+    reserve: impl FnOnce() -> Result<
+        plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit,
+        String,
+    >,
+) -> Result<FundedOriginRecipe, ApiError> {
+    // Wire length does not bound a decoded value's retained capacities. Check
+    // the actual original before ANY derivative clone, then acquire custody.
+    if recipe
+        .requested_heap_bytes()
+        .and_then(|n| n.checked_add(std::mem::size_of::<RemoteStartRequest>()))
+        .is_none_or(|n| n > plurx_core::adaptive_resources::runtime::attempt_root::ENVELOPE_BYTES)
+    {
+        return Err(ApiError::ServiceUnavailable(
+            "adaptive origin recipe actual capacities exceed its paid partition".into(),
+        ));
+    }
+    let funding = reserve().map_err(ApiError::ServiceUnavailable)?;
+    Ok(FundedOriginRecipe {
+        recipe: recipe.clone(),
+        funding,
+    })
+}
+
+/// Every candidate shares one immutable request binding and original deadline.
+/// Retry requires a fresh durable predecessor fence; physical closure remains
+/// exclusively with the original worker's native/application owners.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_adaptive_origin(
+    state: &AppState,
+    context: &mut Option<AdaptiveOriginContext>,
+    owner_node_id: &str,
+    quote: crate::media_pool::AdaptiveWorkerQuote,
+    source: &MediaFile,
+    snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
+    recipe: &RemoteStartRequest,
+    request_claim_id: &str,
+    root_incarnation_id: &str,
+    request_fingerprint: &str,
+    recovery_epoch: &str,
+    predecessor: Option<&MediaSessionRoute>,
+    expected_predecessor_incarnation_id: Option<&str>,
+    desired_revision: Option<i64>,
+    original_claim_deadline_ms: i64,
+    deadline: tokio::time::Instant,
+    purpose: crate::media_sessions::AdaptivePreparePurpose,
+) -> Result<AdaptiveOriginPrepared, AdaptiveOriginFailure> {
+    use plurx_core::store::adaptive_resource_attempts::{
+        AttemptClaim, AttemptKey, MutationContext, RequestBinding, RequestKey,
+    };
+    if !quote.valid() || tokio::time::Instant::now() >= deadline {
+        return Err(ApiError::ServiceUnavailable(
+            "adaptive worker quote or deadline expired".into(),
+        )
+        .into());
+    }
+    let mut funded =
+        clone_adaptive_origin_recipe(recipe, || state.transcode.reserve_adaptive_origin_reply())?;
+    let root_id = uuid::Uuid::parse_str(root_incarnation_id)
+        .map_err(|_| ApiError::ServiceUnavailable("adaptive root incarnation is invalid".into()))?;
+    let recovery_id = uuid::Uuid::parse_str(recovery_epoch)
+        .map_err(|_| ApiError::ServiceUnavailable("adaptive recovery epoch is invalid".into()))?;
+    // Immutable request intent precedes per-attempt route/request identity.
+    let intent_digest = funded
+        .recipe
+        .adaptive_intent_digest()
+        .and_then(|digest| purpose.bind_intent(digest))
+        .map_err(ApiError::ServiceUnavailable)?;
+    let route_id = uuid::Uuid::new_v4();
+    let session_id = uuid::Uuid::new_v4();
+    funded.recipe.incarnation_id = route_id.to_string();
+    funded.recipe.request.request_id = Some(funded.recipe.incarnation_id.clone());
+    if !funded.recipe.is_valid()
+        || funded.recipe.source_size != source.size
+        || funded.recipe.source_mtime != source.mtime
+    {
+        return Err(ApiError::ServiceUnavailable(
+            "adaptive source intent changed before Claim".into(),
+        )
+        .into());
+    }
+    let key = RequestKey {
+        request_id: request_claim_id.to_owned(),
+        request_incarnation_id: root_id,
+    };
+    let supports_source_scope = state
+        .media_pool
+        .adaptive_source_scope_supported(&state.node_id, owner_node_id, &quote)
+        .await;
+    if !supports_source_scope
+        && context
+            .as_ref()
+            .is_some_and(|context| context.binding.source_scope.is_some())
+    {
+        return Err(AdaptiveOriginFailure::NextWorker(
+            ApiError::ServiceUnavailable(
+                "adaptive worker cannot accept the original source scope".into(),
+            ),
+        ));
+    }
+    if context.is_none() {
+        let source_scope = if supports_source_scope
+            && matches!(
+                purpose,
+                crate::media_sessions::AdaptivePreparePurpose::Create
+            )
+            && funded.recipe.finite_service_request(snapshot).is_some()
+        {
+            Some(
+                tokio::time::timeout_at(
+                    deadline,
+                    state.store.adaptive_source_scope(
+                        source.id,
+                        source.size,
+                        source.mtime,
+                        snapshot.generation,
+                    ),
+                )
+                .await
+                .map_err(|_| ApiError::ServiceUnavailable("adaptive source scope deadline".into()))?
+                .map_err(|error| {
+                    ApiError::ServiceUnavailable(format!("reading adaptive source scope: {error}"))
+                })?
+                .ok_or_else(|| {
+                    ApiError::ServiceUnavailable("adaptive source scope is unavailable".into())
+                })?,
+            )
+        } else {
+            None
+        };
+        let binding = RequestBinding {
+            version: 1,
+            key: key.clone(),
+            principal: funded.recipe.principal.clone(),
+            request_fingerprint: request_fingerprint.to_owned(),
+            playback_id: funded.recipe.request.playback_id.clone(),
+            recovery_epoch: recovery_id,
+            planning_generation: snapshot.generation,
+            planning_source_digest: adaptive_digest(&(source.id, source.size, source.mtime))?,
+            source_scope,
+            settings_digest: adaptive_digest(&snapshot.settings)?,
+            intent_digest: intent_digest.clone(),
+            original_deadline_ms: original_claim_deadline_ms,
+            expected_predecessor_incarnation_id: expected_predecessor_incarnation_id
+                .map(uuid::Uuid::parse_str)
+                .transpose()
+                .map_err(|_| {
+                    ApiError::ServiceUnavailable("adaptive predecessor identity is invalid".into())
+                })?,
+            expected_predecessor_owner_epoch: expected_predecessor_incarnation_id
+                .and_then(|expected| predecessor.filter(|route| route.incarnation_id == expected))
+                .map(|route| route.owner_epoch),
+            expected_desired_revision: desired_revision,
+        };
+        *context = Some(AdaptiveOriginContext::new(binding));
+    }
+    let context = context.as_mut().expect("original adaptive context");
+    if context.binding.intent_digest != intent_digest {
+        return Err(ApiError::ServiceUnavailable(
+            "adaptive request intent changed between candidates".into(),
+        )
+        .into());
+    }
+    let key = AttemptKey {
+        request: key,
+        attempt_id: uuid::Uuid::new_v4(),
+        route_incarnation_id: route_id,
+        session_id,
+        worker_node_id: owner_node_id.to_owned(),
+        owner_epoch: 1,
+        ordinal: 1,
+    };
+    let claim = AttemptClaim {
+        context: MutationContext {
+            operation_id: uuid::Uuid::new_v4(),
+            expected_request_sequence: 0,
+            expected_attempt_sequence: 0,
+            now_ms: unix_ms(),
+        },
+        binding: context.binding.clone(),
+        key,
+        worker_instance_id: quote.owner_id,
+        serving_generation: quote.serving_generation,
+        domains: context.binding.source_scope.as_ref().map_or_else(
+            || vec![owner_node_id.to_owned()],
+            |source| source.attempt_domains(owner_node_id),
+        ),
+    };
+    let claim = adaptive_retry::claim_original(state, context, claim, deadline).await?;
+    let result = tokio::time::timeout_at(
+        deadline,
+        prepare_claimed_adaptive_origin(
+            state,
+            claim.clone(),
+            funded,
+            quote.serving_generation,
+            deadline,
+            purpose,
+        ),
+    )
+    .await;
+    match result {
+        Ok(Ok(prepared)) => Ok(prepared),
+        failed => {
+            let (error, may_retry) = match failed {
+                Ok(Err(AdaptivePrepareFailure::Retry(error))) => (error, true),
+                Ok(Err(AdaptivePrepareFailure::Hold(error))) => (error, false),
+                Err(_) => (
+                    ApiError::ServiceUnavailable(
+                        "adaptive Prepare exceeded its original deadline".into(),
+                    ),
+                    false,
+                ),
+                Ok(Ok(_)) => unreachable!("success handled above"),
+            };
+            // No legacy fallback or new Claim until the SAME original row is
+            // known fenced. Winner/unknown/deadline holds are returned intact.
+            let cleanup_deadline = if owner_node_id == state.node_id {
+                state
+                    .transcode
+                    .adaptive_local_trial_cleanup_cutoff(claim.key.attempt_id)
+                    .map_or(deadline, |cutoff| deadline.min(cutoff.into()))
+            } else {
+                deadline
+            };
+            adaptive_retry::fence_original(state, context, &claim, cleanup_deadline).await?;
+            // A typed growth refusal is not a cleanup receipt. Its fixed P/M
+            // may still be retained even though no new R was admitted.
+            let processed_capacity =
+                error.code() == Some(crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED);
+            if purpose == crate::media_sessions::AdaptivePreparePurpose::DeferredFel {
+                return Err(adaptive_retry::deferred_fel_retry_after_fence(
+                    state,
+                    &claim,
+                    cleanup_deadline,
+                    may_retry,
+                    error,
+                )
+                .await);
+            }
+            let may_retry = may_retry
+                && (!recipe.request.is_exact_adaptive_fel() || processed_capacity)
+                && (!(claim.binding.source_scope.is_some()
+                    || processed_capacity
+                    || error.code() == Some(crate::media_sessions::ADAPTIVE_TRIAL_REFUSED))
+                    || adaptive_retry::policy_refusal_retry_ready(state, &claim, cleanup_deadline)
+                        .await);
+            Err(if may_retry {
+                AdaptiveOriginFailure::NextWorker(error)
+            } else {
+                AdaptiveOriginFailure::Hold(error)
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn prepare_claimed_adaptive_origin(
+    state: &AppState,
+    claim: plurx_core::store::adaptive_resource_attempts::AttemptClaim,
+    funded: FundedOriginRecipe,
+    serving_generation: u64,
+    deadline: tokio::time::Instant,
+    purpose: crate::media_sessions::AdaptivePreparePurpose,
+) -> Result<AdaptiveOriginPrepared, AdaptivePrepareFailure> {
+    use plurx_core::store::adaptive_resource_attempts::{
+        AttemptMutation, AttemptPhase, MutationContext, WinnerSelection,
+    };
+    let owner_node_id = claim.key.worker_node_id.clone();
+    let prepare = crate::media_sessions::AdaptiveAttemptPrepareV1 {
+        version: crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
+        claim: claim.clone(),
+        purpose,
+        recipe: funded.recipe,
+    };
+    let mut prepared = None;
+    // Frozen only after the authenticated original registration receipt. A
+    // retry reuses this exact grant; it never computes a later now+allowance.
+    let mut remote_grant = None;
+    for _ in 0..2 {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        if owner_node_id == state.node_id {
+            let admission = state.cluster.try_restart_admission().await.ok_or_else(|| {
+                ApiError::ServiceUnavailable("adaptive local worker is draining".into())
+            })?;
+            match state
+                .transcode
+                .begin_adaptive_prepare(
+                    state.clone(),
+                    prepare.clone(),
+                    deadline.into_std(),
+                    admission,
+                )
+                .await
+                .map_err(adaptive_retry::local_prepare_refusal)?
+            {
+                crate::transcode::adaptive_attempts::AdaptivePrepareStart::Prepared(reply) => {
+                    let (reply, permit) = reply.into_origin_parts();
+                    // The origin already paid before its first recipe clone.
+                    // Transfer this actual reply under that existing custody.
+                    drop(permit);
+                    prepared = Some(reply);
+                    break;
+                }
+                crate::transcode::adaptive_attempts::AdaptivePrepareStart::Started(receiver) => {
+                    match tokio::time::timeout_at(deadline, receiver).await {
+                        Ok(Ok(Ok(reply))) => {
+                            let (reply, permit) = reply.into_origin_parts();
+                            // The origin already paid before its first recipe clone.
+                            // Transfer this actual reply under that existing custody.
+                            drop(permit);
+                            prepared = Some(reply);
+                            break;
+                        }
+                        // The original owner keeps the attempt; the reason it
+                        // gave is the only record of why this node's own
+                        // preparation did not finish.
+                        Ok(Ok(Err(error))) => {
+                            if error.trial_refusal.is_some() || error.processed_refusal.is_some() {
+                                return Err(adaptive_retry::local_prepare_refusal(error));
+                            }
+                            if prepare.recipe.request.is_exact_adaptive_fel() {
+                                return Err(AdaptivePrepareFailure::Hold(
+                                    ApiError::ServiceUnavailable(
+                                        "the local worker could not verify the exact FEL recipe"
+                                            .into(),
+                                    ),
+                                ));
+                            }
+                            tracing::warn!(
+                                target: "plurxd::http::hls",
+                                attempt = %claim.key.attempt_id,
+                                ordinal = claim.key.ordinal,
+                                %error,
+                                "adaptive local Prepare failed"
+                            );
+                        }
+                        Ok(Err(_)) | Err(_) => {}
+                    }
+                }
+                crate::transcode::adaptive_attempts::AdaptivePrepareStart::Pending => {}
+            }
+        } else {
+            if remote_grant.is_none() {
+                let register = crate::media_sessions::AdaptiveAttemptPrepareControlV2::Register {
+                    version: crate::media_sessions::ADAPTIVE_CAUSAL_PREPARE_VERSION,
+                    prepare: prepare.clone(),
+                };
+                let Ok(receipt) = state
+                    .media_sessions
+                    .adaptive_attempt_peer_request(
+                        &owner_node_id,
+                        crate::media_sessions::ADAPTIVE_ATTEMPT_PREPARE_PATH,
+                        &register,
+                        deadline,
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                if receipt.status == reqwest::StatusCode::ACCEPTED {
+                    continue;
+                }
+                if receipt.status != reqwest::StatusCode::OK {
+                    return Err(adaptive_retry::prepare_http_refusal(receipt.status));
+                }
+                let receipt: crate::media_sessions::AdaptiveAttemptRegisteredV2 =
+                    serde_json::from_slice(&receipt.body).map_err(|_| {
+                        AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
+                            "adaptive original registration receipt is invalid".into(),
+                        ))
+                    })?;
+                if receipt.version != crate::media_sessions::ADAPTIVE_CAUSAL_PREPARE_VERSION
+                    || receipt.nonce.is_nil()
+                    || receipt.attempt_id != claim.key.attempt_id
+                    || receipt.worker_instance_id != claim.worker_instance_id
+                    || receipt.serving_generation != claim.serving_generation
+                {
+                    return Err(AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
+                        "adaptive registration differs from the original worker".into(),
+                    )));
+                }
+                // O2 follows the actual ACK. W0 preceded that ACK, so fixing
+                // W0+floor(B_prepare-O2) can only shorten the original window.
+                // Strict original continuous health/epoch remains mandatory.
+                let allowance_ms = crate::media_pool::create_remote_grant(deadline)
+                    .map_err(adaptive_retry::original_grant_refusal)?;
+                remote_grant = Some(
+                    crate::media_sessions::AdaptiveAttemptPrepareControlV2::Grant {
+                        version: crate::media_sessions::ADAPTIVE_CAUSAL_PREPARE_VERSION,
+                        claim: claim.clone(),
+                        nonce: receipt.nonce,
+                        allowance_ms,
+                    },
+                );
+            }
+            let original_grant = remote_grant.as_ref().ok_or_else(|| {
+                AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
+                    "original remote grant is absent".into(),
+                ))
+            })?;
+            let answer = state
+                .media_sessions
+                .adaptive_attempt_peer_request(
+                    &owner_node_id,
+                    crate::media_sessions::ADAPTIVE_ATTEMPT_PREPARE_PATH,
+                    original_grant,
+                    deadline,
+                )
+                .await;
+            let Ok(answer) = answer else {
+                continue;
+            };
+            if answer.status == reqwest::StatusCode::OK {
+                prepared = serde_json::from_slice(&answer.body).ok();
+                if prepared.is_some() {
+                    break;
+                }
+            } else if answer.status != reqwest::StatusCode::ACCEPTED {
+                return Err(adaptive_retry::grant_http_refusal(
+                    &owner_node_id,
+                    answer.status,
+                    &answer.body,
+                ));
+            }
+        }
+        let current = state
+            .store
+            .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+            .await
+            .map_err(|error| session_store_error("reading adaptive Prepare", error))?;
+        if current
+            .as_ref()
+            .is_none_or(|row| row.binding != claim.binding)
+        {
+            return Err(ApiError::ServiceUnavailable(
+                "adaptive Prepare lost its original Store row".into(),
+            )
+            .into());
+        }
+    }
+    let prepared = prepared.ok_or_else(|| {
+        ApiError::ServiceUnavailable("adaptive Prepare remains owned by its original worker".into())
+    })?;
+    if prepared.version != crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION
+        || prepared
+            .worker
+            .validate(&claim.binding, &claim.key)
+            .is_err()
+        || prepared.preview_json.len() > crate::media_sessions::ADAPTIVE_PREVIEW_BYTES
+        || plurx_core::store::adaptive_resource_attempts::selected_recipe_digest(
+            &prepared.selected_recipe_json,
+        )
+        .ok()
+        .as_deref()
+            != Some(prepared.worker.selected_recipe_digest.as_str())
+    {
+        return Err(AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
+            "adaptive Prepared binding is invalid".into(),
+        )));
+    }
+    crate::transcode::adaptive_attempts::preflight_origin_reply(&claim, &prepared)
+        .map_err(ApiError::ServiceUnavailable)?;
+    let mut preview: RemoteStartResponse =
+        serde_json::from_str(&prepared.preview_json).map_err(ApiError::from)?;
+    let deferred = purpose == crate::media_sessions::AdaptivePreparePurpose::DeferredFel;
+    if prepared.processed_fel != (deferred || prepare.recipe.request.is_exact_adaptive_fel())
+        || prepared.prepared_window_ms.is_some() != deferred
+        || (prepared.processed_fel && preview.grade != plurx_core::transcode::OutputGrade::Hdr10)
+    {
+        return Err(AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
+            "adaptive worker returned a different processing contract".into(),
+        )));
+    }
+    if prepared.processed_fel {
+        let mut selected: RemoteStartRequest =
+            serde_json::from_str(&prepared.selected_recipe_json).map_err(ApiError::from)?;
+        let requested = prepare
+            .recipe
+            .candidate_catalog
+            .as_ref()
+            .ok_or_else(|| ApiError::Conflict("missing original FEL output contract".into()))?;
+        let equivalent = selected.is_valid()
+            && (selected.request.is_exact_adaptive_fel()
+                || (deferred && selected.request.is_adaptive_fel()))
+            && prepare
+                .recipe
+                .request
+                .audio_delivery
+                .as_ref()
+                .is_none_or(|expected| {
+                    preview
+                        .audio_delivery
+                        .as_ref()
+                        .is_some_and(|actual| expected.byte_identity() == actual.byte_identity())
+                })
+            && selected.candidate_catalog.as_ref().is_some_and(|actual| {
+                if deferred {
+                    crate::media_sessions::deferred_fel_output_matches(
+                        &prepare.recipe.request,
+                        &requested.candidate,
+                        &actual.candidate,
+                    )
+                } else {
+                    crate::media_sessions::same_fel_output_contract(
+                        &requested.candidate,
+                        &actual.candidate,
+                    )
+                }
+            });
+        if !equivalent {
+            return Err(AdaptivePrepareFailure::Hold(ApiError::Conflict(
+                "the worker changed the requested FEL output contract".into(),
+            )));
+        }
+        selected.candidate_id = prepare.recipe.candidate_id;
+        selected
+            .candidate_catalog
+            .as_mut()
+            .expect("checked processed candidate")
+            .candidate = requested.candidate.clone();
+        if selected
+            .adaptive_root_intent_digest(claim.binding.key.request_incarnation_id)
+            .and_then(|digest| purpose.bind_intent(digest))
+            .ok()
+            .as_deref()
+            != Some(claim.binding.intent_digest.as_str())
+        {
+            return Err(AdaptivePrepareFailure::Hold(ApiError::Conflict(
+                "the worker changed the original FEL source, settings or client intent".into(),
+            )));
+        }
+        preview.processed_dv_profile = Some(8);
+        preview.processed_fel = Some(true);
+    }
+    if preview
+        .adaptive_preview_requested_heap_bytes()
+        .and_then(|n| n.checked_add(std::mem::size_of::<RemoteStartResponse>()))
+        .is_none_or(|n| n > crate::media_sessions::ADAPTIVE_PREVIEW_BYTES)
+        || !preview.is_valid()
+        || preview.session_id != claim.key.session_id.to_string()
+        || preview.activation_generation != Some(serving_generation)
+    {
+        return Err(AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
+            "adaptive preview differs from the original attempt".into(),
+        )));
+    }
+    let status = state
+        .store
+        .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+        .await
+        .map_err(|error| session_store_error("reading adaptive Prepared", error))?
+        .ok_or_else(|| ApiError::ServiceUnavailable("adaptive Prepared row disappeared".into()))?;
+    let attempt = status
+        .attempts
+        .iter()
+        .find(|row| row.key == claim.key)
+        .ok_or_else(|| {
+            ApiError::ServiceUnavailable("adaptive original attempt disappeared".into())
+        })?;
+    if status.binding != claim.binding
+        || attempt.phase != AttemptPhase::Prepared
+        || attempt.worker.as_ref() != Some(&prepared.worker)
+    {
+        return Err(ApiError::ServiceUnavailable("adaptive Prepared row changed".into()).into());
+    }
+    if !deferred {
+        let selection = WinnerSelection {
+            context: MutationContext {
+                operation_id: uuid::Uuid::new_v4(),
+                expected_request_sequence: status.sequence,
+                expected_attempt_sequence: attempt.sequence,
+                now_ms: unix_ms(),
+            },
+            binding: claim.binding.clone(),
+            key: claim.key.clone(),
+            worker: prepared.worker.clone(),
+        };
+        match state
+            .store
+            .select_adaptive_winner(&selection)
+            .await
+            .map_err(|error| session_store_error("selecting adaptive worker", error))?
+        {
+            AttemptMutation::Applied(known) | AttemptMutation::Replay(known)
+                if known.binding == claim.binding
+                    && known.winner_attempt_id == Some(claim.key.attempt_id) => {}
+            _ => {
+                return Err(ApiError::ServiceUnavailable(
+                    "adaptive Winner selection is uncertain".into(),
+                )
+                .into())
+            }
+        }
+    }
+    Ok(AdaptiveOriginPrepared {
+        prepared_window_ms: prepared.prepared_window_ms,
+        claim,
+        worker: prepared.worker,
+        selected_recipe_json: prepared.selected_recipe_json,
+        preview_json: prepared.preview_json,
+        preview,
+        _reply_permit: Some(funded.funding),
+    })
+}
+
+/// Select and attach only the original prepared peer to the incumbent stage.
+#[cfg(target_os = "linux")]
+pub(super) async fn adopt_deferred_fel_origin(
+    state: &AppState,
+    prepared: &AdaptiveOriginPrepared,
+    preparation: &plurx_core::domain::MediaSessionPreparation,
+    deadline: tokio::time::Instant,
+) -> Result<(), ApiError> {
+    use plurx_core::store::adaptive_resource_attempts::{
+        AdaptiveStagedAdoption, AttemptMutation, AttemptPhase, MutationContext, WinnerSelection,
+    };
+    if prepared.prepared_window_ms.is_none() || tokio::time::Instant::now() >= deadline {
+        return Err(ApiError::ServiceUnavailable(
+            "the original staged FEL allowance has expired".into(),
+        ));
+    }
+    let status = state
+        .store
+        .adaptive_request_status(
+            &prepared.claim.binding.key,
+            &prepared.claim.binding.principal,
+        )
+        .await
+        .map_err(|error| session_store_error("reading staged FEL Prepared", error))?
+        .ok_or_else(|| ApiError::Conflict("the staged FEL request disappeared".into()))?;
+    let attempt = status
+        .attempts
+        .iter()
+        .find(|row| row.key == prepared.claim.key)
+        .filter(|row| {
+            row.phase == AttemptPhase::Prepared && row.worker.as_ref() == Some(&prepared.worker)
+        })
+        .ok_or_else(|| {
+            ApiError::Conflict("the original staged worker is no longer Prepared".into())
+        })?;
+    if status.binding != prepared.claim.binding || status.winner_attempt_id.is_some() {
+        return Err(ApiError::Conflict(
+            "the original staged request changed".into(),
+        ));
+    }
+    let selection = WinnerSelection {
+        context: MutationContext {
+            operation_id: uuid::Uuid::new_v4(),
+            expected_request_sequence: status.sequence,
+            expected_attempt_sequence: attempt.sequence,
+            now_ms: unix_ms(),
+        },
+        binding: prepared.claim.binding.clone(),
+        key: prepared.claim.key.clone(),
+        worker: prepared.worker.clone(),
+    };
+    let status = match state
+        .store
+        .select_adaptive_winner(&selection)
+        .await
+        .map_err(|error| session_store_error("selecting staged FEL worker", error))?
+    {
+        AttemptMutation::Applied(status) | AttemptMutation::Replay(status)
+            if status.binding == selection.binding
+                && status.winner_attempt_id == Some(selection.key.attempt_id) =>
+        {
+            status
+        }
+        _ => return Err(ApiError::Conflict("the staged FEL winner changed".into())),
+    };
+    let winner = status
+        .attempts
+        .iter()
+        .find(|row| row.key == selection.key)
+        .ok_or_else(|| ApiError::Conflict("the staged FEL winner disappeared".into()))?;
+    let wire = crate::media_sessions::AdaptiveAttemptStagedAdoptV1 {
+        version: crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
+        adoption: AdaptiveStagedAdoption {
+            context: MutationContext {
+                operation_id: uuid::Uuid::new_v4(),
+                expected_request_sequence: status.sequence,
+                expected_attempt_sequence: winner.sequence,
+                now_ms: preparation.now_ms,
+            },
+            binding: selection.binding,
+            key: selection.key,
+            worker: selection.worker,
+            preparation: preparation.clone(),
+        },
+        preview_json: prepared.preview_json.clone(),
+    };
+    let answer = state
+        .media_sessions
+        .adaptive_attempt_peer_request(
+            &preparation.owner_node_id,
+            crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH,
+            &wire,
+            deadline,
+        )
+        .await
+        .map_err(|_| {
+            ApiError::ServiceUnavailable("the staged FEL worker's attachment is unknown".into())
+        })?;
+    let known = answer.status == reqwest::StatusCode::OK
+        && serde_json::from_slice::<serde_json::Value>(&answer.body).is_ok_and(|value| {
+            value["session_id"].as_str() == Some(preparation.session_id.as_str())
+                && value["duration_ms"].as_i64() == prepared.preview.duration_ms
+        });
+    if !known {
+        return Err(ApiError::ServiceUnavailable(
+            "the staged FEL worker did not confirm attachment".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn cancel_deferred_fel_origin(
+    state: &AppState,
+    prepared: &AdaptiveOriginPrepared,
+) {
+    use plurx_core::store::adaptive_resource_attempts::{
+        AttemptFence, AttemptPhase, MutationContext, RequestDisposition,
+    };
+    let Ok(Some(status)) = state
+        .store
+        .adaptive_request_status(
+            &prepared.claim.binding.key,
+            &prepared.claim.binding.principal,
+        )
+        .await
+    else {
+        return;
+    };
+    let Some(row) = status
+        .attempts
+        .iter()
+        .find(|row| row.key == prepared.claim.key)
+    else {
+        return;
+    };
+    if status.binding != prepared.claim.binding
+        || status.disposition != RequestDisposition::Open
+        || matches!(
+            row.phase,
+            AttemptPhase::Losing | AttemptPhase::Cleanup | AttemptPhase::Closed
+        )
+    {
+        // Adopted custody belongs to the existing staged successor guard.
+        return;
+    }
+    let fence = AttemptFence {
+        context: MutationContext {
+            operation_id: uuid::Uuid::new_v4(),
+            expected_request_sequence: status.sequence,
+            expected_attempt_sequence: row.sequence,
+            now_ms: unix_ms(),
+        },
+        binding: prepared.claim.binding.clone(),
+        key: prepared.claim.key.clone(),
+        cancel_request: true,
+    };
+    let control = crate::media_sessions::AdaptiveAttemptCancelV1 {
+        version: crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
+        fence,
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let _ = state
+        .media_sessions
+        .adaptive_attempt_peer_request(
+            &prepared.worker.node_id,
+            crate::media_sessions::ADAPTIVE_ATTEMPT_CANCEL_PATH,
+            &control,
+            deadline,
+        )
+        .await;
+}
+
+/// Classify a refused catalog without changing candidate selection.
 fn candidate_refusal_reason(
     catalog: &[plurx_core::playback::candidate::QualityCandidate],
     requested: Option<plurx_core::playback::candidate::CandidateId>,
@@ -1669,7 +2902,7 @@ pub(super) async fn burn_would_discard_this_session_hdr(
 
 /// The grade an ordinary start delivers, by the same rule its Start reports
 /// as `delivered_dynamic_range`: HDR10 only when that is what it sends.
-fn ordinary_delivered_grade(
+pub(super) fn ordinary_delivered_grade(
     source: Option<&MediaFile>,
     request: &crate::transcode::SessionRequest,
 ) -> plurx_core::transcode::OutputGrade {
@@ -1689,7 +2922,7 @@ fn ordinary_delivered_grade(
 /// The height of the rendition an ordinary start runs. A copy runs the
 /// source raster, whatever fallback rung planning resolved for it; a
 /// transcode runs its rung.
-fn ordinary_rendition_height(
+pub(super) fn ordinary_rendition_height(
     source: Option<&MediaFile>,
     request: &crate::transcode::SessionRequest,
 ) -> Option<u32> {
@@ -1750,6 +2983,22 @@ pub(super) fn session_delivered_processing_shape(
     )
 }
 
+/// Read the enhancement sidecar only for the exact authenticated staged
+/// response. Ordinary StartResponse replay deliberately discards it.
+pub(crate) fn deferred_fel_stage_enhancement(
+    response_json: &str,
+) -> Option<plurx_core::playback::enhancement::PlaybackEnhancement> {
+    #[derive(Deserialize)]
+    struct Enhancement {
+        deferred_fel_stage: bool,
+        enhancement: plurx_core::playback::enhancement::PlaybackEnhancement,
+    }
+    serde_json::from_str::<Enhancement>(response_json)
+        .ok()
+        .filter(|response| response.deferred_fel_stage)
+        .map(|response| response.enhancement)
+}
+
 /// The FEL / RPU / DYN indicator for what this session actually delivers.
 ///
 /// The route comes from the selected processing plan (`processed_fel`), not
@@ -1762,7 +3011,7 @@ pub(super) fn session_delivered_processing_shape(
     reason = "each is an independent fact of the session being described"
 )]
 #[cfg(test)]
-pub(super) fn session_enhancement(
+pub(crate) fn session_enhancement(
     source: Option<&MediaFile>,
     kind: &crate::transcode::SessionKind,
     grade: plurx_core::transcode::OutputGrade,
@@ -1793,13 +3042,18 @@ pub(crate) async fn session_title_scan(
     state: &AppState,
     source: Option<&MediaFile>,
 ) -> Option<plurx_core::playback::enhancement::TitleScanFacts> {
+    session_title_scan_in(state.store.as_ref(), source).await
+}
+
+/// [`session_title_scan`] for an owner that holds the Store but not the
+/// application state, such as the adaptive staged Adopt that re-derives the
+/// staged response's indicator.
+pub(crate) async fn session_title_scan_in(
+    store: &dyn plurx_core::store::Store,
+    source: Option<&MediaFile>,
+) -> Option<plurx_core::playback::enhancement::TitleScanFacts> {
     let file = source.filter(|file| file.dolby_vision.profile.is_some())?;
-    let probe = state
-        .store
-        .get_file_probe_json(file.id)
-        .await
-        .ok()
-        .flatten();
+    let probe = store.get_file_probe_json(file.id).await.ok().flatten();
     Some(plurx_core::playback::enhancement::TitleScanFacts::from_probe(probe.as_deref()))
 }
 
@@ -2122,7 +3376,16 @@ pub(crate) async fn resolve_plan(
     review: Option<PlanReview>,
     body: CreateSession,
 ) -> Result<ResolvedPlan, ApiError> {
-    resolve_plan_with_scope(inputs, review, body, PlanScope::default()).await
+    resolve_plan_with_scope(
+        inputs,
+        review,
+        body,
+        PlanScope {
+            exact_fel_create: cfg!(target_os = "linux"),
+            ..PlanScope::default()
+        },
+    )
+    .await
 }
 
 /// Preserve ordinary initial Auto's local incomplete-sweep fallback. A bounded
@@ -2157,6 +3420,7 @@ struct PlanScope<'a> {
     /// predecessor's own. A create resolves the ordinary plan and leaves
     /// processing to the upgrade after its first frame (plan ruling 3).
     processed_selectable: bool,
+    exact_fel_create: bool,
     // The passive compatibility facade offers its own fixed media contract
     // and applies the client's finite bitrate ceiling to that native recipe.
     passive_compatibility: bool,
@@ -2273,6 +3537,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
         continuous,
         auto_bootstrap_ceiling,
         processed_selectable,
+        exact_fel_create,
         passive_compatibility,
         stored_catalogue_only,
     } = scope;
@@ -2320,6 +3585,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
         hwaccel,
     )
     .await;
+    let mut selected_exact_fel = false;
     let mut candidate_context = None;
     let mut continuous_media = None;
     let mut candidate_route = None;
@@ -2459,27 +3725,58 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 ));
             }
             let authority_refused = catalogue_result.authority_refused;
-            // A create never dispatches a processed candidate: it has no
-            // qualified graph before the first frame. Nor does a prepared
-            // successor of an ordinary session, which has no processed root
-            // to prime from. One the viewer named (a reopen of a processed
-            // session, or the processed rung picked on an ordinary one) starts
-            // as the ordinary rung it enhances, and the upgrade runs after
-            // that session's first presented frame.
-            let unprocessed;
-            let worker_catalog = if processed_selectable {
+            // Only an exact FEL create can cold-prepare a processed graph.
+            // Other requests retain their deferred upgrade or predecessor root.
+            #[cfg(target_os = "linux")]
+            let exact_fel = exact_fel_create
+                && state.resource_runtime.is_some()
+                && body.start.unwrap_or(0.0) == 0.0
+                && snapshot.is_some_and(|snapshot| {
+                    crate::transcode::TranscodeManager::processed_catalog_destination(
+                        snapshot,
+                        &catalog_request,
+                    ) == Some(plurx_core::transcode::dv_processing::DvDestination::Profile81)
+                })
+                && requested.is_some_and(|id| {
+                    catalogue_result.candidates.iter().any(|entry| {
+                        entry.candidate.id == id
+                            && entry.candidate.identity_matches()
+                            && entry.candidate.processed_dv
+                            && entry.candidate.decoder_compatible
+                            && !entry.partial
+                            && entry.binding.is_some()
+                    })
+                });
+            #[cfg(not(target_os = "linux"))]
+            let exact_fel = exact_fel_create;
+            let filtered;
+            let worker_catalog = if exact_fel {
+                filtered = catalogue_result
+                    .candidates
+                    .iter()
+                    .filter(|entry| Some(entry.candidate.id) == requested && !entry.partial)
+                    .cloned()
+                    .map(|mut entry| {
+                        // This exact request uses the prepared-capability path.
+                        // The original reusable row and its evidence are unchanged.
+                        entry.dispatch_supported = true;
+                        entry
+                    })
+                    .collect::<Vec<_>>();
+                &filtered
+            } else if processed_selectable {
                 &catalogue_result.candidates
             } else {
-                unprocessed = catalogue_result
+                filtered = catalogue_result
                     .candidates
                     .iter()
                     .filter(|entry| !entry.candidate.processed_dv)
                     .cloned()
                     .collect::<Vec<_>>();
-                &unprocessed
+                &filtered
             };
             let requested = match requested {
-                Some(id) if !processed_selectable => catalogue_result
+                Some(id) if !processed_selectable && !exact_fel => catalogue_result
                     .candidates
                     .iter()
                     .find(|entry| entry.candidate.id == id && entry.candidate.processed_dv)
@@ -2664,6 +3961,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
             })?;
             candidate_route = Some(candidate.route);
             selected_candidate = Some(candidate.clone());
+            selected_exact_fel = exact_fel && candidate.processed_dv;
             candidate_copy =
                 candidate.route != plurx_core::playback::candidate::CandidateRoute::Encode;
             height = i64::from(candidate.target_height);
@@ -2864,6 +4162,11 @@ async fn resolve_plan_for_principal_with_local_evidence(
     normalize_catalog_selection(&mut request, height, candidate_copy)?;
     reconcile_request_audio(source, &mut request);
     reconcile_claimless_copy_audio(source, caps_profile.as_ref(), &mut request);
+    if selected_exact_fel {
+        request.dv_processing_destination =
+            Some(plurx_core::transcode::dv_processing::DvDestination::Profile81);
+        request.hdr10 = true;
+    }
     // Described after plan review, so the grade and route are the ones this
     // start will actually run.
     if accepted_processed.is_some()
@@ -3056,12 +4359,12 @@ pub async fn create(
     headers: HeaderMap,
     super::super::network::RemoteAddress(remote): super::super::network::RemoteAddress,
     Json(req): Json<CreateSession>,
-) -> Result<Json<StartResponse>, ApiError> {
+) -> Result<FundedStartReply, ApiError> {
     let user_id = user.id;
     let transcode = Arc::clone(&state.transcode);
     let created = create_native(user, state, id, headers, remote, req).await?;
-    if created.vod {
-        transcode.remember_resume_candidate(user_id, id, &created.session_id);
+    if created.response().vod {
+        transcode.remember_resume_candidate(user_id, id, &created.response().session_id);
     }
     Ok(created)
 }
@@ -3073,7 +4376,7 @@ pub(in crate::http) async fn create_native(
     headers: HeaderMap,
     remote: Option<std::net::SocketAddr>,
     req: CreateSession,
-) -> Result<Json<StartResponse>, ApiError> {
+) -> Result<FundedStartReply, ApiError> {
     let (user_id, start_attempts) = (user.id, Arc::clone(&state.start_attempts));
     let created = create_with_purpose(
         user,
@@ -3141,7 +4444,7 @@ pub async fn create_continuous(
     if let Err(error) = &created {
         start_attempts.refused(user_id, id, None, error.code(), Instant::now());
     }
-    let Json(playback) = created?;
+    let playback = created?.into_ordinary()?;
     let route = tokio::time::timeout(
         ACTIVATION_STORE_DEADLINE,
         state.media_sessions.control_route(&playback.session_id),
@@ -3181,7 +4484,7 @@ pub(crate) async fn create_for_library_channel(
         ServiceCreatePurpose::LibraryChannel(purpose),
     )
     .await
-    .map(|Json(response)| response)
+    .and_then(FundedStartReply::into_ordinary)
 }
 
 // The service caller chooses policy; the public create body cannot request it.
@@ -3497,7 +4800,7 @@ pub(crate) async fn create_for_compatibility(
     remote: Option<std::net::SocketAddr>,
     req: CreateSession,
     policy: CompatibilityVodPolicy,
-) -> Result<StartResponse, ApiError> {
+) -> Result<FundedStartReply, ApiError> {
     Box::pin(create_with_purpose(
         user,
         state,
@@ -3511,7 +4814,6 @@ pub(crate) async fn create_for_compatibility(
         },
     ))
     .await
-    .map(|Json(response)| response)
 }
 
 async fn create_with_purpose(
@@ -3522,7 +4824,7 @@ async fn create_with_purpose(
     remote: Option<std::net::SocketAddr>,
     req: CreateSession,
     purpose: ServiceCreatePurpose,
-) -> Result<Json<StartResponse>, ApiError> {
+) -> Result<FundedStartReply, ApiError> {
     let remaining = startup_allowance_ms(&headers);
     if remaining == 0 {
         crate::telemetry::record_create_seconds(Some("startup_timeout"), std::time::Duration::ZERO);
@@ -3532,7 +4834,8 @@ async fn create_with_purpose(
             "no startup allowance remains",
         ));
     }
-    let budget = crate::media_pool::CreateStartupBudget::new(remaining);
+    let budget =
+        crate::media_pool::CreateStartupBudget::new_with_clock(remaining, &state.cluster.clock());
     let counts = plurx_core::store::current_http_store_operations().unwrap_or_default();
     let before = counts.snapshot();
     let methods_before = counts.method_snapshot();
@@ -3647,12 +4950,12 @@ struct StartAttemptContext {
 fn emit_start_attempt(
     store: Arc<dyn plurx_core::store::Store>,
     context: StartAttemptContext,
-    outcome: &Result<Json<StartResponse>, ApiError>,
+    outcome: &Result<FundedStartReply, ApiError>,
 ) {
     let (route, session_id, refusal, refusal_message) = match outcome {
-        Ok(Json(response)) => (
-            Some(if response.vod { "vod" } else { "rolling" }),
-            Some(response.session_id.clone()),
+        Ok(reply) => (
+            Some(if reply.response.vod { "vod" } else { "rolling" }),
+            Some(reply.response.session_id.clone()),
             None,
             None,
         ),
@@ -3745,6 +5048,71 @@ fn create_owner_transition(message: impl Into<String>) -> ApiError {
     }
 }
 
+const HARDWARE_INGRESS_LOST: &str = "the ingress lost serving authority before hardware failover";
+const HARDWARE_CUTOFF_EXPIRED: &str = "hardware failover exceeded the original start deadline";
+
+async fn initial_hardware_peer_after_busy(
+    busy: bool,
+    is_current: impl Fn() -> bool,
+    find_peer: impl std::future::Future<Output = Option<String>>,
+) -> Result<Option<String>, ApiError> {
+    if !busy {
+        return Ok(None);
+    }
+    if !is_current() {
+        return Err(create_owner_transition(HARDWARE_INGRESS_LOST));
+    }
+    let peer = find_peer.await;
+    if !is_current() {
+        return Err(create_owner_transition(HARDWARE_INGRESS_LOST));
+    }
+    Ok(peer)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn initial_hardware_peer_discovery_waits_for_busy_and_current_ingress() {
+    let current = std::cell::Cell::new(true);
+    let calls = std::cell::Cell::new(0);
+    let find_peer = || async {
+        calls.set(calls.get() + 1);
+        Some("eligible-peer".to_owned())
+    };
+    let transition = |error| {
+        matches!(
+            error,
+            ApiError::TypedRetry {
+                code: "media_owner_transition",
+                ..
+            }
+        )
+    };
+    assert_eq!(
+        initial_hardware_peer_after_busy(false, || current.get(), find_peer())
+            .await
+            .expect("healthy local launch"),
+        None
+    );
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        initial_hardware_peer_after_busy(true, || current.get(), find_peer())
+            .await
+            .expect("typed pre-effect Busy"),
+        Some("eligible-peer".to_owned())
+    );
+    assert_eq!(calls.get(), 1);
+    let deferred = initial_hardware_peer_after_busy(true, || current.get(), async {
+        current.set(false);
+        find_peer().await
+    })
+    .await;
+    assert!(deferred.is_err_and(transition));
+    assert_eq!(calls.get(), 2);
+    let fenced = initial_hardware_peer_after_busy(true, || current.get(), find_peer()).await;
+    assert!(fenced.is_err_and(transition));
+    assert_eq!(calls.get(), 2);
+}
+
 /// A create's 503 always names its code: a bare one is a refusal no client
 /// retries, which for a start the next attempt would get is the one answer
 /// that cannot be right. The sites that know their cause say it; a refusal
@@ -3793,7 +5161,7 @@ async fn create_with_purpose_inner(
     remote: Option<std::net::SocketAddr>,
     req: CreateSession,
     purpose: ServiceCreatePurpose,
-) -> Result<Json<StartResponse>, ApiError> {
+) -> Result<FundedStartReply, ApiError> {
     let applied = state.applied.clone();
     // The ask's arrival order, taken once here: a re-planned attempt is the
     // same request and keeps its place (D3 review S2).
@@ -3823,7 +5191,12 @@ async fn create_with_purpose_attempt(
     req: CreateSession,
     arrived_at_ms: i64,
     purpose: ServiceCreatePurpose,
-) -> Result<Json<StartResponse>, ApiError> {
+) -> Result<FundedStartReply, ApiError> {
+    #[cfg(target_os = "linux")]
+    let mut adaptive_origin_funding: Option<
+        plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit,
+    > = None;
+
     let library_channel = match &purpose {
         ServiceCreatePurpose::LibraryChannel(channel) => Some(channel),
         _ => None,
@@ -4047,6 +5420,9 @@ async fn create_with_purpose_attempt(
         req,
         PlanScope {
             continuous,
+            exact_fel_create: cfg!(target_os = "linux")
+                && continuous.is_none()
+                && !passive_compatibility,
             passive_compatibility,
             ..PlanScope::default()
         },
@@ -4141,7 +5517,7 @@ async fn create_with_purpose_attempt(
     // cancelled there may already hold it. Once worker placement returns, its
     // StartedSessionGuard takes over the same responsibility together with
     // exact worker ownership.
-    let mut request_guard = loop {
+    let (mut request_guard, original_claim_deadline_ms) = loop {
         let claim = if let Some(owner_incarnation) = joined.as_deref() {
             match state
                 .store
@@ -4168,6 +5544,8 @@ async fn create_with_purpose_attempt(
             }
         } else {
             let claim_now_ms = unix_ms();
+            let original_claim_deadline_ms =
+                claim_now_ms.saturating_add(MEDIA_SESSION_REQUEST_CLAIM_MS);
             let claim_window_ends = tokio::time::Instant::now()
                 + std::time::Duration::from_millis(MEDIA_SESSION_REQUEST_CLAIM_MS as u64);
             match MediaSessionRequestGuard::claim(
@@ -4192,7 +5570,7 @@ async fn create_with_purpose_attempt(
                             &request.playback_id,
                             &incarnation_id,
                             claim_now_ms,
-                            claim_now_ms.saturating_add(MEDIA_SESSION_REQUEST_CLAIM_MS),
+                            original_claim_deadline_ms,
                             desired_write.as_ref(),
                         )
                         .await?;
@@ -4238,7 +5616,7 @@ async fn create_with_purpose_attempt(
                             .after_create_ask_recorded()
                             .await;
                     }
-                    break guard;
+                    break (guard, original_claim_deadline_ms);
                 }
                 Err(claim) => claim,
             }
@@ -4305,7 +5683,7 @@ async fn create_with_purpose_attempt(
                     (&response.session_id, response.encoder == "copy"),
                     library_channel.is_some(),
                 );
-                return Ok(Json(response));
+                return Ok(FundedStartReply::ordinary(response));
             }
             MediaSessionRequestClaim::Resolved(route)
                 if route.state == "active" && route.publication_ready_at_ms != 0 =>
@@ -4414,7 +5792,7 @@ async fn create_with_purpose_attempt(
                         (&response.session_id, response.encoder == "copy"),
                         library_channel.is_some(),
                     );
-                    return Ok(Json(response));
+                    return Ok(FundedStartReply::ordinary(response));
                 }
                 // The owner has not activated yet. Wait on the durable row rather
                 // than answer a code no client retries; past this viewer's
@@ -4446,6 +5824,8 @@ async fn create_with_purpose_attempt(
             }
         }
     };
+    #[cfg(not(target_os = "linux"))]
+    let _ = original_claim_deadline_ms;
     crate::media_pool::mark_create_phase("admission");
     // A typed cause is advisory evidence. Unknown, remote, expired or
     // replayed evidence leaves it unrecorded and the reopen proceeds as an
@@ -4594,9 +5974,10 @@ async fn create_with_purpose_attempt(
     // first frame on the node that owns the session (registered after
     // activation, below). Only a reopen pinned to another node's session is
     // left to that node.
-    let processed_upgrade_applies = if pinned_owner
-        .as_ref()
-        .is_none_or(|owner| owner == &state.node_id)
+    let processed_upgrade_applies = if request.dv_processing_destination.is_none()
+        && pinned_owner
+            .as_ref()
+            .is_none_or(|owner| owner == &state.node_id)
     {
         match planning_snapshot.map(|snapshot| {
             crate::transcode::TranscodeManager::processed_upgrade_gates(
@@ -4704,14 +6085,30 @@ async fn create_with_purpose_attempt(
             || predecessor_owner
                 .as_ref()
                 .is_none_or(|owner| quality_owners.contains(owner)));
+    #[cfg(target_os = "linux")]
+    let exact_fel = request.is_exact_adaptive_fel();
+    #[cfg(not(target_os = "linux"))]
+    let exact_fel = false;
     let mut worker_request = request.clone();
     worker_request.request_id = Some(incarnation_id.clone());
+    if exact_fel {
+        worker_request.candidate_context = None;
+        worker_request.quality_catalog = None;
+    }
     let mut remote_request = RemoteStartRequest {
         retained_output: None,
         retained_output_receiver: Some(1),
         candidate_catalog: request.candidate_context.as_ref().and_then(|context| {
             Some(crate::media_sessions::CandidateCatalogContext {
-                catalog_query: context.catalog_query.clone(),
+                catalog_query: context.catalog_query.clone().map(|mut query| {
+                    if exact_fel {
+                        query.audio_index = request.audio_index;
+                        query.audio_offset_ms = request.audio_offset_ms;
+                        query.audio_claim = request.audio_claim.clone();
+                        query.audio_delivery = request.audio_delivery.clone();
+                    }
+                    query
+                }),
                 caps: context.canonical_caps.clone()?,
                 candidate: context.selected_candidate.clone(),
                 binding: context.planning_binding.clone()?,
@@ -4722,7 +6119,7 @@ async fn create_with_purpose_attempt(
             .as_ref()
             .map(|context| context.candidate_id),
         presentation_target: quality_negotiated.then_some(candidate_target).flatten(),
-        decoder_caps: quality_negotiated
+        decoder_caps: (quality_negotiated || exact_fel)
             .then_some(candidate_decoder_caps.clone())
             .flatten(),
         protocol_version: crate::media_pool::PROTOCOL_VERSION,
@@ -4768,11 +6165,40 @@ async fn create_with_purpose_attempt(
     }
     let placement_deadline = crate::media_pool::create_stage_deadline(START_DEADLINE);
 
+    #[cfg(target_os = "linux")]
+    let adaptive_software_source = source.as_ref().filter(|file| {
+        planning_snapshot.is_some()
+            && matches!(
+                request.kind,
+                crate::transcode::SessionKind::Transcode { .. }
+            )
+            && request.start_seconds == 0.0
+            && request.subtitle_burn.is_none()
+            && !request.hdr10
+            && !native_subtitles
+            && request.continuous_media.is_none()
+            // The adaptive software preparation produces a muxed index. A
+            // negotiated layout needs the ordinary layout settlement path.
+            && request.vod_copy_layout.is_none()
+            && request.rolling_hls_layout.is_none()
+            && library_channel.is_none()
+            && file.dolby_vision.is_empty()
+    });
+    #[cfg(target_os = "linux")]
+    let needs_adaptive_software_prepare = |offer: &crate::media_pool::MediaOffer| {
+        // The ordinary local start revalidates the selected cache and binds
+        // the real retained owner. Adaptive prepare only owns a new R.
+        offer.eligible
+            && offer.encoder == "software"
+            && !(offer.node_id == state.node_id && offer.cache_hit)
+    };
+    #[cfg(target_os = "linux")]
+    let mut ranked_software_offers = None;
     let candidate_owner = request
         .candidate_context
         .as_ref()
         .and_then(|context| context.owner_node_id.clone());
-    let mut owner_candidates = if let Some(owner) = candidate_owner.or(pinned_owner) {
+    let mut owner_candidates = if let Some(owner) = candidate_owner.clone().or(pinned_owner) {
         vec![owner]
     } else if !state
         .media_pool
@@ -4791,19 +6217,38 @@ async fn create_with_purpose_attempt(
             request.hdr10,
             crate::transcode::split_copy_eligible(&request, offer_source),
         ) {
-            Ok(offer_request) => state
-                .media_pool
-                .offers(&state, offer_request)
-                .await
-                .offers
-                .into_iter()
-                .filter(|offer| offer.eligible)
-                .fold(Vec::new(), |mut candidates, offer| {
-                    if !candidates.contains(&offer.node_id) {
-                        candidates.push(offer.node_id);
+            Ok(offer_request) => {
+                #[cfg(target_os = "linux")]
+                let offer_request = {
+                    let mut offer_request = offer_request;
+                    if adaptive_software_source.is_some() {
+                        offer_request.finite_service = planning_snapshot
+                            .as_ref()
+                            .and_then(|snapshot| remote_request.finite_service_request(snapshot));
                     }
-                    candidates
-                }),
+                    offer_request
+                };
+                let offers = state.media_pool.offers(&state, offer_request).await.offers;
+                #[cfg(target_os = "linux")]
+                if adaptive_software_source.is_some() {
+                    ranked_software_offers = Some(
+                        offers
+                            .iter()
+                            .filter(|offer| needs_adaptive_software_prepare(offer))
+                            .map(|offer| offer.node_id.clone())
+                            .collect(),
+                    );
+                }
+                offers.into_iter().filter(|offer| offer.eligible).fold(
+                    Vec::new(),
+                    |mut candidates, offer| {
+                        if !candidates.contains(&offer.node_id) {
+                            candidates.push(offer.node_id);
+                        }
+                        candidates
+                    },
+                )
+            }
             Err(_) => Vec::new(),
         }
     };
@@ -4816,22 +6261,267 @@ async fn create_with_purpose_attempt(
     if owner_candidates.is_empty() {
         owner_candidates.push(state.node_id.clone());
     }
+    #[cfg(target_os = "linux")]
+    if exact_fel {
+        if planning_snapshot.is_none() || native_subtitles || library_channel.is_some() {
+            return Err(ApiError::Conflict(
+                "exact FEL preparation has no supported source plan".into(),
+            ));
+        }
+        owner_candidates = state.media_pool.adaptive_fel_workers(&state, false).await;
+        if owner_candidates.is_empty() {
+            return Err(ApiError::ServiceUnavailable(
+                "no eligible worker advertises exact FEL preparation".into(),
+            ));
+        }
+    }
+    let exact_local_hardware = owner_candidates.as_slice() == [state.node_id.as_str()]
+        && candidate_owner.as_deref() == Some(state.node_id.as_str())
+        && activation_predecessor.is_none()
+        && matches!(&purpose, ServiceCreatePurpose::Native)
+        && remote_request.initial_hardware_start_shape()
+        && start_plan.as_ref().is_some_and(|plan| {
+            plan.setting(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED) == Some("1")
+        });
+    #[cfg(target_os = "linux")]
+    let adaptive_software_offers: std::collections::HashSet<String> = if let Some(offers) =
+        ranked_software_offers
+    {
+        offers
+    } else if let Some(file) = adaptive_software_source {
+        match MediaOfferRequest::new(
+            file,
+            height,
+            0,
+            request.audio_index,
+            request.subtitle_burn,
+            request.hdr10,
+            crate::transcode::split_copy_eligible(&request, file),
+        ) {
+            Ok(offer) => {
+                let offers = if exact_local_hardware {
+                    // This classification concerns just the selected local
+                    // worker. Peer discovery belongs to its Busy result.
+                    let deadline = placement_deadline.min(
+                        crate::media_pool::create_stage_deadline(crate::media_pool::OFFER_DEADLINE),
+                    );
+                    tokio::time::timeout_at(
+                        deadline,
+                        crate::media_pool::local_offer(&state, &offer),
+                    )
+                    .await
+                    .ok()
+                    .into_iter()
+                    .collect()
+                } else {
+                    state.media_pool.offers(&state, offer).await.offers
+                };
+                offers
+                    .into_iter()
+                    .filter(|offer| needs_adaptive_software_prepare(offer))
+                    .map(|row| row.node_id)
+                    .collect()
+            }
+            Err(_) => std::collections::HashSet::new(),
+        }
+    } else {
+        std::collections::HashSet::new()
+    };
+    // The ordinary catalog names the preferred owner. Only the initial
+    // local owner may try one second, positively compatible hardware peer,
+    // and only after its own actual pre-native capacity refusal.
+    #[cfg(target_os = "linux")]
+    let software_owns_start = adaptive_software_offers.contains(&state.node_id);
+    #[cfg(not(target_os = "linux"))]
+    let software_owns_start = false;
+    let compatible_hardware_peers: std::collections::HashSet<_> =
+        if exact_local_hardware && !software_owns_start {
+            let exact = remote_request
+                .candidate_catalog
+                .as_ref()
+                .expect("checked candidate");
+            quality_catalog
+                .as_ref()
+                .into_iter()
+                .flat_map(|catalog| &catalog.candidates)
+                .filter(|row| {
+                    row.node_id != state.node_id
+                        && row.dispatch_supported
+                        && !row.partial
+                        && row.candidate.decoder_compatible
+                        && row.candidate.id == exact.candidate.id
+                        && row.candidate.recipe_digest == exact.candidate.recipe_digest
+                        && row.candidate.planned_codec == exact.candidate.planned_codec
+                        && row.binding.as_ref() == Some(&exact.binding)
+                })
+                .map(|row| row.node_id.as_str())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+    let mut initial_hardware = if compatible_hardware_peers.is_empty() {
+        None
+    } else {
+        crate::vodserve::InitialHardwareStart::local(placement_deadline)
+            .and_then(|start| Some((start.grant_cutoff_unix_ms()?, start)))
+    };
     crate::media_pool::mark_create_phase("placement");
 
     let mut started = None;
     let mut last_error = None;
+    #[cfg(target_os = "linux")]
+    let mut adaptive_selection: Option<AdaptiveOriginPrepared> = None;
+    #[cfg(target_os = "linux")]
+    let mut adaptive_context: Option<AdaptiveOriginContext> = None;
     // A refused plan is refuted for every candidate (review S1); a start
     // with no binding is confirmed at Authority once before a remote owner
     // takes it (review S2).
     let mut placement_ended = false;
     let mut unbound_confirmed = false;
-    for candidate in owner_candidates {
+    #[cfg(target_os = "linux")]
+    let consider_local_trial =
+        if !exact_fel && owner_candidates.as_slice() == [state.node_id.as_str()] {
+            state.live_tv.local_dvr_trial_authority()
+        } else {
+            None
+        };
+    let mut pending_candidates = std::collections::VecDeque::from(owner_candidates);
+    while let Some(candidate) = pending_candidates.pop_front() {
         if tokio::time::Instant::now() >= placement_deadline {
             last_error = Some(create_still_starting(
                 "media worker placement exceeded its common deadline",
             ));
             break;
         }
+        if initial_hardware
+            .as_ref()
+            .is_some_and(|(_, start)| !start.entry_is_live())
+        {
+            last_error = Some(create_still_starting(HARDWARE_CUTOFF_EXPIRED));
+            break;
+        }
+        let initial_hardware_cutoff = initial_hardware.as_ref().map(|(cutoff, _)| *cutoff);
+        #[cfg(target_os = "linux")]
+        let adaptive_quote = if initial_hardware_cutoff.is_none()
+            && (exact_fel || adaptive_software_offers.contains(&candidate))
+        {
+            tokio::time::timeout_at(
+                placement_deadline,
+                state.media_pool.adaptive_worker_quote(&state, &candidate),
+            )
+            .await
+            .map_err(|_| {
+                ApiError::ServiceUnavailable(
+                    "adaptive worker quote exceeded the original placement deadline".into(),
+                )
+            })?
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if initial_hardware_cutoff.is_none()
+            && (exact_fel || adaptive_software_offers.contains(&candidate))
+            && adaptive_quote.is_none()
+        {
+            last_error = Some(ApiError::ServiceUnavailable(format!(
+                "media worker {candidate} has no current adaptive admission quote"
+            )));
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(quote) = adaptive_quote {
+            // A peer this create could never grant is passed over BEFORE
+            // Claim or Register, so no remote P/M is charged and the next
+            // candidate -- local included -- places exactly as it would
+            // without that peer.
+            if let Some(error) = adaptive_retry::remote_candidate_refusal(
+                &state.node_id,
+                &candidate,
+                placement_deadline,
+            ) {
+                last_error = Some(error);
+                continue;
+            }
+            // The root claim has entered the versioned attempt protocol.
+            // A failed or uncertain result never falls through to legacy.
+            request_guard.disarm();
+            let selection = crate::admission::CONSIDER_LOCAL_PLAYBACK_TRIAL
+                .scope(
+                    consider_local_trial.clone(),
+                    prepare_adaptive_origin(
+                        &state,
+                        &mut adaptive_context,
+                        &candidate,
+                        quote,
+                        source.as_ref().expect("adaptive source was checked"),
+                        planning_snapshot
+                            .as_ref()
+                            .expect("adaptive snapshot was checked"),
+                        &remote_request,
+                        &request_claim_id,
+                        &incarnation_id,
+                        &fingerprint,
+                        &recovery_epoch,
+                        activation_predecessor.as_ref(),
+                        expected_predecessor_incarnation_id.as_deref(),
+                        recorded_ask_revision,
+                        original_claim_deadline_ms,
+                        placement_deadline,
+                        crate::media_sessions::AdaptivePreparePurpose::Create,
+                    ),
+                )
+                .await;
+            let mut selection = match selection {
+                Ok(selection) => {
+                    if candidate != state.node_id {
+                        crate::media_pool::record_remote_placement(
+                            crate::media_pool::RemotePlacementOutcome::Placed,
+                        );
+                    }
+                    selection
+                }
+                Err(AdaptiveOriginFailure::NextWorker(error)) => {
+                    last_error = Some(error);
+                    continue;
+                }
+                Err(
+                    AdaptiveOriginFailure::Hold(error)
+                    | AdaptiveOriginFailure::SettledDeferredFelCapacity(error),
+                ) => return Err(error),
+            };
+            // The parsed preview's actual capacities were checked before
+            // retention. Admit the second and final origin holder BEFORE
+            // cloning preview/recipe-derived data into the create frame.
+            adaptive_origin_funding = Some(
+                selection
+                    ._reply_permit
+                    .as_mut()
+                    .ok_or_else(|| {
+                        ApiError::ServiceUnavailable(
+                            "adaptive origin response funding is absent".into(),
+                        )
+                    })?
+                    .fork_origin()
+                    .map_err(|_| {
+                        ApiError::ServiceUnavailable(
+                            "adaptive origin response handoff refused".into(),
+                        )
+                    })?,
+            );
+            let info = selection.preview.clone();
+            let generation = selection.worker.serving_generation;
+            adaptive_selection = Some(selection);
+            started = Some((candidate, info, None, Some(generation), None));
+            break;
+        }
+        #[cfg(target_os = "linux")]
+        if adaptive_context.is_some() {
+            last_error = Some(ApiError::ServiceUnavailable(
+                "adaptive request has no further eligible quoted worker".into(),
+            ));
+            continue;
+        }
+        let mut initial_hardware_busy = false;
         let result = if candidate == state.node_id {
             if !ingress_serving_authority.is_current(ingress_serving_generation) {
                 last_error = Some(create_owner_transition(
@@ -4861,16 +6551,18 @@ async fn create_with_purpose_attempt(
             };
             let worker_serving_authority = ingress_serving_authority.clone();
             let worker_plan = start_plan.clone();
+            let initial_hardware = initial_hardware.as_ref().map(|(_, start)| start.clone());
             let mut start_task = crate::media_pool::spawn_create_worker(async move {
-                let started = transcode
-                    .create_cluster_session(
-                        &worker_request,
-                        &worker_recovery,
-                        &user_name,
-                        placement_deadline,
-                        admitted_serving_generation,
-                        worker_plan.as_deref(),
-                    )
+                let worker_start = transcode.create_cluster_session(
+                    &worker_request,
+                    &worker_recovery,
+                    &user_name,
+                    placement_deadline,
+                    admitted_serving_generation,
+                    worker_plan.as_deref(),
+                );
+                let started = crate::vodserve::INITIAL_HARDWARE_START
+                    .scope(initial_hardware, worker_start)
                     .await?;
                 let crate::transcode::ClusterSessionStart {
                     mut info,
@@ -4918,7 +6610,11 @@ async fn create_with_purpose_attempt(
                 ))
             });
             match tokio::time::timeout_at(placement_deadline, &mut start_task).await {
-                Ok(Ok(result)) => result.map_err(|error| session_start_error(id, error)),
+                Ok(Ok(result)) => result.map_err(|error| {
+                    initial_hardware_busy =
+                        crate::transcode::is_initial_hardware_capacity_error(&error);
+                    session_start_error(id, error)
+                }),
                 Ok(Err(error)) => Err(ApiError::Internal(format!(
                     "local media worker task failed: {error}"
                 ))),
@@ -4939,6 +6635,12 @@ async fn create_with_purpose_attempt(
                 }
             }
         } else {
+            if initial_hardware_cutoff.is_some()
+                && !ingress_serving_authority.is_current(ingress_serving_generation)
+            {
+                last_error = Some(create_owner_transition(HARDWARE_INGRESS_LOST));
+                break;
+            }
             if remote_request.candidate_catalog.is_none() && !unbound_confirmed {
                 if let Some(plan) = start_plan.as_deref() {
                     if let Err(error) =
@@ -4955,21 +6657,74 @@ async fn create_with_purpose_attempt(
                 .retained_output_receiver(&candidate)
                 .await
                 .then_some(1);
-            // A reply lost in transit leaves the worker holding a session keyed
-            // by this create's incarnation (the worker request's id). Asking the
-            // same worker again recovers that session (`Recovered`) instead of
-            // placing a second producer elsewhere, so the claim keeps one owner.
-            let remote_start = crate::media_sessions::start_remote_recovering_lost_reply(
-                placement_deadline,
-                || {
-                    state.media_sessions.start_remote(
+            let remote_upgrade = if processed_upgrade_applies
+                && library_channel.is_none()
+                && state
+                    .media_pool
+                    .remote_processed_upgrade_receiver(&candidate)
+                    .await
+            {
+                super::processed_upgrade::RemoteUpgrade::from_ingress(
+                    &request,
+                    hdr10_requested,
+                    candidate_auto_policy,
+                    identity.as_ref(),
+                    network_prior.as_ref(),
+                    link_receipts::requested_receipt(&headers),
+                )
+            } else {
+                None
+            };
+            let remote_start = if let Some((cutoff, start)) = initial_hardware.as_ref() {
+                if !ingress_serving_authority.is_current(ingress_serving_generation) {
+                    last_error = Some(create_owner_transition(HARDWARE_INGRESS_LOST));
+                    break;
+                }
+                if start.grant_cutoff_unix_ms().is_none() {
+                    last_error = Some(create_still_starting(HARDWARE_CUTOFF_EXPIRED));
+                    break;
+                }
+                // Only typed local Busy transfers this one attempt. A lost
+                // hardware peer reply ends placement with ownership unsettled.
+                state
+                    .media_sessions
+                    .start_remote(
                         &candidate,
                         &remote_request,
+                        None,
                         placement_deadline,
+                        Some(*cutoff),
+                        || {
+                            use crate::media_sessions::RemoteStartFailure;
+                            if !ingress_serving_authority.is_current(ingress_serving_generation) {
+                                return Err(RemoteStartFailure::IngressFenced);
+                            }
+                            // Recheck strict grant authority without minting a later wire cutoff.
+                            if start.grant_cutoff_unix_ms().is_none() {
+                                return Err(RemoteStartFailure::OriginalDeadlineExpired);
+                            }
+                            Ok(())
+                        },
                     )
-                },
-            )
-            .await;
+                    .await
+            } else {
+                // Ordinary remote creation can recover a lost reply from
+                // the same worker under this request's original incarnation.
+                crate::media_sessions::start_remote_recovering_lost_reply(
+                    placement_deadline,
+                    || {
+                        state.media_sessions.start_remote(
+                            &candidate,
+                            &remote_request,
+                            remote_upgrade.as_ref(),
+                            placement_deadline,
+                            None,
+                            || Ok(()),
+                        )
+                    },
+                )
+                .await
+            };
             if let Err(failure) = &remote_start {
                 placement_ended = super::start_plan::ends_placement(failure);
             }
@@ -5022,6 +6777,12 @@ async fn create_with_purpose_attempt(
                         format!("media worker {candidate} cannot take this start"),
                     ))
                 }
+                Err(crate::media_sessions::RemoteStartFailure::IngressFenced) => {
+                    Err(create_owner_transition(HARDWARE_INGRESS_LOST))
+                }
+                Err(crate::media_sessions::RemoteStartFailure::OriginalDeadlineExpired) => {
+                    Err(create_still_starting(HARDWARE_CUTOFF_EXPIRED))
+                }
                 Err(crate::media_sessions::RemoteStartFailure::Transport(error)) => {
                     Err(create_owner_transition(format!(
                         "media worker {candidate} could not start the session: {error:?}"
@@ -5037,8 +6798,53 @@ async fn create_with_purpose_attempt(
                 ),
             }
         };
+        let hardware_peer = if let Some((_, start)) = initial_hardware
+            .as_ref()
+            .filter(|_| candidate == state.node_id)
+        {
+            initial_hardware_peer_after_busy(
+                initial_hardware_busy,
+                || ingress_serving_authority.is_current(ingress_serving_generation),
+                async {
+                    start.grant_cutoff_unix_ms()?;
+                    let source = source.as_ref()?;
+                    let offer = MediaOfferRequest::new(
+                        source,
+                        height,
+                        (request.start_seconds * 1_000.0).round().max(0.0) as i64,
+                        request.audio_index,
+                        request.subtitle_burn,
+                        request.hdr10,
+                        crate::transcode::split_copy_eligible(&request, source),
+                    )
+                    .ok()?;
+                    tokio::time::timeout_at(
+                        placement_deadline,
+                        state.media_pool.offers(&state, offer),
+                    )
+                    .await
+                    .ok()?
+                    .offers
+                    .into_iter()
+                    .find(|offer| {
+                        offer.eligible
+                            && offer.initial_hardware_vod
+                            && compatible_hardware_peers.contains(offer.node_id.as_str())
+                    })
+                    .map(|offer| offer.node_id)
+                },
+            )
+            .await?
+        } else {
+            None
+        };
         match result {
-            Ok((info, guard, serving_generation, degraded)) if info.is_valid() => {
+            Ok((info, guard, serving_generation, degraded))
+                if info.is_valid()
+                    && (initial_hardware_cutoff.is_none()
+                        || candidate == state.node_id
+                        || info.vod) =>
+            {
                 started = Some((candidate, info, guard, serving_generation, degraded));
                 break;
             }
@@ -5053,6 +6859,9 @@ async fn create_with_purpose_attempt(
                 last_error = Some(ApiError::ServiceUnavailable(format!(
                     "media worker {candidate} returned an invalid start contract"
                 )));
+                if initial_hardware_cutoff.is_some() {
+                    break;
+                }
             }
             Err(error) => {
                 tracing::debug!(
@@ -5063,6 +6872,26 @@ async fn create_with_purpose_attempt(
                 if placement_ended {
                     break;
                 }
+                if let Some((_, start)) = initial_hardware.as_ref() {
+                    if !initial_hardware_busy || candidate != state.node_id {
+                        break;
+                    }
+                    if !start.entry_is_live() {
+                        last_error = Some(create_still_starting(HARDWARE_CUTOFF_EXPIRED));
+                        break;
+                    }
+                    if let Some(peer) =
+                        hardware_peer.filter(|_| start.grant_cutoff_unix_ms().is_some())
+                    {
+                        pending_candidates.push_back(peer);
+                    } else {
+                        // Busy precedes all local producer/reader effects.
+                        // Without a signed peer, ordinary local admission may
+                        // still proceed on the original claim and cutoff.
+                        initial_hardware = None;
+                        pending_candidates.push_back(candidate);
+                    }
+                }
             }
         }
     }
@@ -5072,6 +6901,43 @@ async fn create_with_purpose_attempt(
         return Err(last_error
             .unwrap_or_else(|| create_owner_transition("no eligible media worker was available")));
     };
+    #[cfg(target_os = "linux")]
+    let adaptive_selected = adaptive_selection.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let adaptive_selected = false;
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = adaptive_selection.as_ref() {
+        incarnation_id = selected.claim.key.route_incarnation_id.to_string();
+        let parsed: RemoteStartRequest = serde_json::from_str(&selected.selected_recipe_json)?;
+        if parsed
+            .requested_heap_bytes()
+            .and_then(|n| n.checked_add(std::mem::size_of::<RemoteStartRequest>()))
+            .is_none_or(|n| {
+                n > plurx_core::adaptive_resources::runtime::attempt_root::ENVELOPE_BYTES
+            })
+        {
+            return Err(ApiError::ServiceUnavailable(
+                "adaptive origin decoded recipe exceeds its actual capacity partition".into(),
+            ));
+        }
+        if parsed.request.is_exact_adaptive_fel() {
+            let actual = parsed.candidate_catalog.as_ref().ok_or_else(|| {
+                ApiError::Conflict("the selected FEL worker has no actual candidate".into())
+            })?;
+            let context = request
+                .candidate_context
+                .as_mut()
+                .ok_or_else(|| ApiError::Conflict("the selected FEL intent disappeared".into()))?;
+            context.candidate_id = actual.candidate.id;
+            context.recipe_digest = actual.candidate.recipe_digest;
+            context.selected_candidate = actual.candidate.clone();
+            context.owner_node_id = Some(selected.worker.node_id.clone());
+            // Any origin link receipt is tied to the old worker's exact
+            // identity and cannot be transferred to this output.
+            link_source_binding = None;
+        }
+        remote_request = parsed;
+    }
     request_guard.disarm();
     if let Some(reason) = degraded_processing {
         // The worker served the ordinary request the processed candidate
@@ -5117,7 +6983,7 @@ async fn create_with_purpose_attempt(
             "the ingress node lost serving authority during worker placement".to_owned(),
         ));
     }
-    if owner_node_id == state.node_id {
+    if owner_node_id == state.node_id && !adaptive_selected {
         let provisional_pin_ms =
             i64::try_from(REMOTE_ACTIVATION_CONFIRMATION_WINDOW.as_millis()).unwrap_or(i64::MAX);
         if !pin_shared_session_for_local_start(
@@ -5149,35 +7015,37 @@ async fn create_with_purpose_attempt(
             "the ingress node lost serving authority before owner assignment".to_owned(),
         ));
     }
-    match tokio::time::timeout(
-        OWNER_ASSIGNMENT_DEADLINE,
-        state.store.assign_media_session_request_owner(
-            &plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id },
-            &request_claim_id,
-            &incarnation_id,
-            &owner_node_id,
-            unix_ms(),
-        ),
-    )
-    .await
-    {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => {
-            // The armed guard aborts the exact worker and fails this claim.
-            return Err(ApiError::ServiceUnavailable(
-                "session ownership changed while placement was being committed".to_owned(),
-            ));
-        }
-        Ok(Err(error)) => {
-            return Err(session_store_error(
-                "assigning the media-session owner",
-                error,
-            ));
-        }
-        Err(_) => {
-            return Err(ApiError::ServiceUnavailable(
-                "session ownership assignment timed out".to_owned(),
-            ));
+    if !adaptive_selected {
+        match tokio::time::timeout(
+            OWNER_ASSIGNMENT_DEADLINE,
+            state.store.assign_media_session_request_owner(
+                &plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id },
+                &request_claim_id,
+                &incarnation_id,
+                &owner_node_id,
+                unix_ms(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                // The armed guard aborts the exact worker and fails this claim.
+                return Err(ApiError::ServiceUnavailable(
+                    "session ownership changed while placement was being committed".to_owned(),
+                ));
+            }
+            Ok(Err(error)) => {
+                return Err(session_store_error(
+                    "assigning the media-session owner",
+                    error,
+                ));
+            }
+            Err(_) => {
+                return Err(ApiError::ServiceUnavailable(
+                    "session ownership assignment timed out".to_owned(),
+                ));
+            }
         }
     }
     if !ingress_serving_authority.is_current(ingress_serving_generation) {
@@ -5251,6 +7119,10 @@ async fn create_with_purpose_attempt(
         };
     remote_request.retained_output = info.retained_output.clone();
     recipe_json = serde_json::to_string(&remote_request)?;
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = adaptive_selection.as_ref() {
+        recipe_json = selected.selected_recipe_json.clone();
+    }
     let measured_candidate_outputs = if let (true, Some(_), Some(catalog)) = (
         quality_negotiated,
         candidate_decoder_caps.as_ref(),
@@ -5412,9 +7284,33 @@ async fn create_with_purpose_attempt(
         media_origin_ms: (info.media_origin_seconds * 1_000.0).round() as i64,
         now_ms: activation_now_ms,
     };
-    let publication_activation = activation.clone();
-    let mut publication_guard =
-        ActivationPublicationGuard::new(state.clone(), publication_activation.clone());
+    #[cfg(target_os = "linux")]
+    if adaptive_selected
+        && crate::transcode::adaptive_attempts::origin_activation_requested_bytes(&activation)
+            .is_none_or(|n| {
+                n > plurx_core::adaptive_resources::runtime::attempt_root::CONTROL_BYTES
+            })
+    {
+        return Err(ApiError::ServiceUnavailable(
+            "adaptive origin activation actual capacities exceed its paid copy partition".into(),
+        ));
+    }
+    // Actual adapter holders are: original activation, publication copy,
+    // temporary guard copy (dropped immediately for adaptive), captured task
+    // copy, and adoption copy. Five live adapter DTOs at most; eight paid
+    // partitions leave explicit policy headroom, not extra proof for Store
+    // command/cache graphs. EVERY clone checks actual capacities first.
+    let publication_activation = clone_origin_activation(&activation, adaptive_selected)?;
+    let mut publication_guard = ActivationPublicationGuard::new(
+        state.clone(),
+        clone_origin_activation(&publication_activation, adaptive_selected)?,
+    );
+    // An adopted adaptive route remains blocked until this ingress publishes
+    // it. Its original worker owns any uncertain Adopt and cleanup; the
+    // legacy guard must not independently abort that same route on timeout.
+    if adaptive_selected {
+        publication_guard.disarm();
+    }
     // The detached owner keeps both serving serialization and exact worker
     // cleanup until the route is publishable or its fixed activation lease
     // expires. The Store future itself may outlive its caller, so every first
@@ -5429,7 +7325,52 @@ async fn create_with_purpose_attempt(
     // cancelled caller.
     let activation_counts = plurx_core::store::current_http_store_operations().unwrap_or_default();
     let activation_deadline = activation_lease_deadline(&publication_activation);
-    let mut activation_task = if owner_node_id == state.node_id {
+    // An adopted route is owned at its attempt's epoch (the ordinal), not 1.
+    #[cfg(target_os = "linux")]
+    let adoption_key = adaptive_selection
+        .as_ref()
+        .map(|selected| selected.claim.key.clone());
+    #[cfg(not(target_os = "linux"))]
+    let adoption_key: Option<plurx_core::store::adaptive_resource_attempts::AttemptKey> = None;
+    #[cfg(target_os = "linux")]
+    let adaptive_activation_task = if let Some(mut selected) = adaptive_selection {
+        let funding = selected._reply_permit.take();
+        if origin_activation_frame_bytes().is_none_or(|n| {
+            n > plurx_core::adaptive_resources::runtime::attempt_root::COORDINATOR_BYTES
+        }) {
+            return Err(ApiError::ServiceUnavailable(
+                "adaptive origin activation frame exceeds its paid partition".into(),
+            ));
+        }
+        let activation_state = state.clone();
+        let deadline = activation_lease_deadline(&activation);
+        let activation = clone_origin_activation(&activation, true)?;
+        let future = run_funded_origin_activation(
+            activation_state,
+            selected,
+            activation,
+            deadline,
+            activation_counts.clone(),
+        );
+        if std::mem::size_of_val(&future)
+            > plurx_core::adaptive_resources::runtime::attempt_root::COORDINATOR_BYTES
+        {
+            return Err(ApiError::ServiceUnavailable(
+                "adaptive origin activation frame exceeds its paid partition".into(),
+            ));
+        }
+        Some(tokio::spawn(FundedActivation {
+            future: Some(Box::pin(future)),
+            _funding: funding,
+        }))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let adaptive_activation_task: Option<tokio::task::JoinHandle<Result<(), ApiError>>> = None;
+    let mut activation_task = if let Some(task) = adaptive_activation_task {
+        task
+    } else if owner_node_id == state.node_id {
         let activation_state = state.clone();
         let activation_authority = ingress_serving_authority.clone();
         tokio::spawn(plurx_core::store::scope_http_store_operations(
@@ -5605,8 +7546,10 @@ async fn create_with_purpose_attempt(
     })?
     .map_err(|error| session_store_error("publishing the media-session response", error))?
     .filter(|route| {
-        let exact = route_matches_activation(route, &publication_activation)
-            && route.publication_ready_at_ms == 0;
+        let exact = adoption_key.as_ref().map_or_else(
+            || route_matches_activation(route, &publication_activation),
+            |key| route_matches_adoption(route, &publication_activation, key),
+        ) && route.publication_ready_at_ms == 0;
         if !exact {
             tracing::warn!(
                 target: "plurxd::http::hls",
@@ -5700,7 +7643,11 @@ async fn create_with_purpose_attempt(
     }
     crate::media_pool::mark_create_phase("registration");
     publication_guard.disarm();
-    Ok(Json(response))
+    Ok(FundedStartReply {
+        response,
+        #[cfg(target_os = "linux")]
+        funding: adaptive_origin_funding.take(),
+    })
 }
 
 pub(super) fn resolved_replay_is_live(route: &MediaSessionRoute, now_ms: i64) -> bool {
@@ -5713,13 +7660,35 @@ pub(super) fn route_matches_activation(
     route: &MediaSessionRoute,
     activation: &MediaSessionActivation,
 ) -> bool {
+    route_matches_activation_at(route, activation, 1)
+}
+
+/// An adaptive route is minted by its attempt's Register at the attempt's
+/// owner epoch, which the attempt contract fixes to its ordinal: a retried
+/// candidate's first epoch is 2 or 3. Every other identity field is exact.
+pub(super) fn route_matches_adoption(
+    route: &MediaSessionRoute,
+    activation: &MediaSessionActivation,
+    key: &plurx_core::store::adaptive_resource_attempts::AttemptKey,
+) -> bool {
+    activation.incarnation_id == key.route_incarnation_id.to_string()
+        && activation.session_id == key.session_id.to_string()
+        && activation.owner_node_id == key.worker_node_id
+        && route_matches_activation_at(route, activation, key.owner_epoch)
+}
+
+fn route_matches_activation_at(
+    route: &MediaSessionRoute,
+    activation: &MediaSessionActivation,
+    owner_epoch: i64,
+) -> bool {
     route.incarnation_id == activation.incarnation_id
         && route.session_id == activation.session_id
         && route.principal == activation.principal
         && route.playback_id == activation.playback_id
         && route.request_fingerprint == activation.request_fingerprint
         && route.owner_node_id == activation.owner_node_id
-        && route.owner_epoch == 1
+        && route.owner_epoch == owner_epoch
         && route.state == "active"
         && route.lease_expires_at_ms > unix_ms()
         && route.recipe_json == activation.recipe_json
@@ -6456,7 +8425,7 @@ pub(super) async fn settle_activation_predecessor(
 }
 
 pub(super) async fn settle_armed_activation_handoff(
-    state: &AppState,
+    state: &impl ActivationServices,
     predecessor_incarnation: String,
     successor: MediaSessionRoute,
     authority: crate::serving_fence::ServingAuthority,
@@ -6527,7 +8496,7 @@ pub(super) enum ActivationHandoffVerdict {
 }
 
 pub(super) async fn complete_activation_handoff_until(
-    state: &AppState,
+    state: &impl ActivationServices,
     successor: &MediaSessionRoute,
     proof: MediaSessionProjectionCompletion,
     authority: &crate::serving_fence::ServingAuthority,
@@ -6548,7 +8517,7 @@ pub(super) async fn complete_activation_handoff_until(
         };
         match tokio::time::timeout_at(
             attempt_deadline,
-            state.store.complete_media_session_handoff(
+            state.store().complete_media_session_handoff(
                 &successor.incarnation_id,
                 &successor.owner_node_id,
                 successor.owner_epoch,
@@ -6560,7 +8529,7 @@ pub(super) async fn complete_activation_handoff_until(
         {
             Ok(Ok(Some(route))) => {
                 drop(serving_transition);
-                state.media_sessions.cache_route(route).await;
+                state.media_sessions().cache_route(route).await;
                 return ActivationHandoffVerdict::Ready;
             }
             Ok(Ok(None)) => {
@@ -6570,7 +8539,7 @@ pub(super) async fn complete_activation_handoff_until(
                 if let Ok(Ok(Some(route))) = tokio::time::timeout_at(
                     attempt_deadline,
                     state
-                        .store
+                        .store()
                         .media_session_route_by_incarnation(&successor.incarnation_id),
                 )
                 .await
@@ -6603,7 +8572,7 @@ pub(super) async fn complete_activation_handoff_until(
 }
 
 pub(super) async fn project_activation_predecessor_until(
-    state: &AppState,
+    state: &impl ActivationServices,
     predecessor_incarnation: &str,
     deadline: tokio::time::Instant,
 ) -> bool {
@@ -6626,7 +8595,7 @@ enum PredecessorProjection {
 }
 
 async fn project_activation_predecessor_while_current(
-    state: &AppState,
+    state: &impl ActivationServices,
     predecessor_incarnation: &str,
     deadline: tokio::time::Instant,
     successor: Option<&MediaSessionRoute>,
@@ -6641,7 +8610,7 @@ async fn project_activation_predecessor_while_current(
             if let Ok(Ok(Some(current))) = tokio::time::timeout_at(
                 read_deadline,
                 state
-                    .store
+                    .store()
                     .media_session_route_by_incarnation(&successor.incarnation_id),
             )
             .await
@@ -6659,7 +8628,7 @@ async fn project_activation_predecessor_while_current(
         let route = tokio::time::timeout_at(
             read_deadline,
             state
-                .store
+                .store()
                 .media_session_route_by_incarnation(predecessor_incarnation),
         )
         .await;
@@ -6698,7 +8667,7 @@ async fn project_activation_predecessor_while_current(
                     Ok(Ok(()))
                 ) {
                     if let Some(proof) = state
-                        .media_sessions
+                        .media_sessions()
                         .complete_terminal_projection(
                             &route,
                             MediaSessionProjectionCompletion::PredecessorAcknowledged,
@@ -6706,7 +8675,7 @@ async fn project_activation_predecessor_while_current(
                         .await
                         .filter(|proof| proof.terminal_projection_complete())
                     {
-                        state.transcode.complete_session_release_durable(&proof);
+                        state.transcode().complete_session_release_durable(&proof);
                         return PredecessorProjection::Acknowledged;
                     }
                 }
@@ -6723,21 +8692,23 @@ async fn project_activation_predecessor_while_current(
 /// Same teardown with an honest reason: a client DELETE is a release, not a
 /// supersession, and the VOD tombstone cause keys off this string.
 pub(super) async fn stop_owned_session_because(
-    state: &AppState,
+    state: &impl ActivationServices,
     route: &MediaSessionRoute,
     terminal: crate::vodserve::Terminal,
     reason: &'static str,
 ) -> Result<(), PeerTransportError> {
-    if route.owner_node_id == state.node_id {
+    if route.owner_node_id == state.node_id() {
         state
-            .transcode
+            .transcode()
             .begin_session_terminal(&route.session_id, terminal, reason)
             .await;
-        state.transcode.complete_session_release(&route.session_id);
+        state
+            .transcode()
+            .complete_session_release(&route.session_id);
         Ok(())
     } else {
         state
-            .media_sessions
+            .media_sessions()
             .abort_remote(
                 &route.owner_node_id,
                 &RemoteAbortRequest {
@@ -6907,6 +8878,12 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "vod_subtitle_track_missing",
             ),
+            // The track exists but no decoder can read it (teletext, ARIB,
+            // TTML, an unclassified codec). Picking another track is the fix.
+            "vod_subtitle_undeliverable" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "vod_subtitle_undeliverable",
+            ),
             "vod_invalid_height" => (StatusCode::BAD_REQUEST, "vod_invalid_height"),
             "vod_recipe_unresolved" => (StatusCode::INTERNAL_SERVER_ERROR, "vod_recipe_unresolved"),
             "vod_reopen_required" => (StatusCode::CONFLICT, "vod_reopen_required"),
@@ -7059,24 +9036,26 @@ impl PreparedSourcePlayback {
     /// Validate declared bytes from this held object's selected copy head
     /// against the exact prepared recipe and client. This does not certify
     /// the whole elementary stream; the common kernel/Trace check each range.
-    pub(crate) fn validate_copy_head(&self, init: &plurx_core::fmp4::Init) -> Result<(), ApiError> {
+    pub(crate) fn validate_copy_head(
+        &self,
+        init: &plurx_core::fmp4::Init,
+    ) -> Result<(), CopyHeadRefusal> {
         let facts = plurx_core::fmp4::copy_video_sample_entry_facts(init)
-            .map_err(|_| copy_head_rescan_required())?;
+            .map_err(|error| CopyHeadRefusal::HeadUnreadable(error.to_string()))?;
         self.validate_copy_head_facts(&facts)
     }
     /// [`Self::validate_copy_head`] over the head's parsed sample-entry facts.
     pub(crate) fn validate_copy_head_facts(
         &self,
         facts: &plurx_core::fmp4::CopyVideoSampleEntryFacts,
-    ) -> Result<(), ApiError> {
-        let refused = copy_head_rescan_required;
+    ) -> Result<(), CopyHeadRefusal> {
         let crate::transcode::SessionKind::Copy {
             preserve_dolby_vision,
             convert_dolby_vision,
             ..
         } = self.resolved.request.kind
         else {
-            return Err(refused());
+            return Err(CopyHeadRefusal::NotACopy);
         };
         validate_prepared_copy_head(
             &self.file,
@@ -7084,7 +9063,6 @@ impl PreparedSourcePlayback {
             (preserve_dolby_vision, convert_dolby_vision),
             facts,
         )
-        .map_err(|()| refused())
     }
     pub(crate) fn fingerprint(&self) -> &str {
         self.source_invocation_fingerprint
@@ -7527,8 +9505,237 @@ pub(crate) async fn prepare_source_playback<
     })
 }
 
+/// What a rescan of the file could do about a refused copy head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyHeadRefusalClass {
+    /// The scan row lacks the fact the head is compared with. A rescan can
+    /// record it.
+    ScanFactMissing,
+    /// The file's own container declaration is one this copy cannot carry:
+    /// it disagrees with the scan of the same fenced bytes, or it is outside
+    /// what the copy delivers. A rescan reads the same bytes again.
+    SourceDeclaration,
+    /// The head is what the scan promised; this client's capabilities do not
+    /// admit it.
+    Client,
+}
+
+/// The one condition that refused a copy head, with what the head declared
+/// (`head`) and what the prepared playback expected (`scan` for a fact of the
+/// scan row, `expected` for one derived from the delivery).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyHeadRefusal {
+    /// The head's video sample entry could not be read at all.
+    HeadUnreadable(String),
+    /// The prepared playback is not a copy.
+    NotACopy,
+    /// The head declares a codec profile no copy delivers.
+    CodecProfileUnknown {
+        codec: plurx_core::fmp4::VideoCodec,
+        profile_idc: u8,
+    },
+    /// The head declares an empty picture.
+    EmptyRaster {
+        width: u16,
+        height: u16,
+    },
+    Codec {
+        head: &'static str,
+        scan: Option<String>,
+    },
+    Profile {
+        head: &'static str,
+        scan: Option<String>,
+    },
+    Width {
+        head: u16,
+        scan: Option<i64>,
+    },
+    Height {
+        head: u16,
+        scan: Option<i64>,
+    },
+    BitDepth {
+        head: u8,
+        scan: Option<i64>,
+    },
+    /// Only 4:2:0 (`chroma_format_idc` 1) is delivered.
+    ChromaFormat {
+        head: u8,
+    },
+    /// Whether the head carries a Dolby Vision configuration record, against
+    /// whether this delivery preserves the source's Dolby Vision.
+    DolbyVisionConfig {
+        head: bool,
+        expected: bool,
+    },
+    /// A Dolby Vision delivery whose scan row names no profile.
+    DolbyVisionProfileMissing,
+    /// The delivered dynamic range is not one a copy head is checked for.
+    DeliveredRangeUnknown {
+        range: &'static str,
+    },
+    /// The head's H.273 transfer code (`None`: no `colr` box) against the
+    /// transfer the delivery needs (`None`: the base layer's is unknown).
+    Transfer {
+        head: Option<u16>,
+        expected: Option<plurx_core::playback::Transfer>,
+    },
+    /// No video entry of the client's capabilities admits this head.
+    ClientDecoder {
+        codec: &'static str,
+        profile: &'static str,
+        width: u16,
+        height: u16,
+        dolby_vision_profile: Option<u8>,
+        transfer: Option<plurx_core::playback::Transfer>,
+    },
+    /// The HEVC sample entry's four bytes are not a tag.
+    SampleEntryUnreadable {
+        head: [u8; 4],
+    },
+    /// A Dolby Vision sample entry on a delivery that is not Dolby Vision.
+    DolbyVisionSampleEntry {
+        head: String,
+    },
+    /// The client names the HEVC sample entries it plays and this is not one.
+    ClientSampleEntry {
+        head: String,
+        accepted: Vec<String>,
+    },
+}
+
+impl CopyHeadRefusal {
+    /// The condition's stable name: a closed identifier for logs and replies.
+    pub(crate) fn condition(&self) -> &'static str {
+        match self {
+            Self::HeadUnreadable(_) => "head_unreadable",
+            Self::NotACopy => "not_a_copy",
+            Self::CodecProfileUnknown { .. } => "codec_profile_unknown",
+            Self::EmptyRaster { .. } => "empty_raster",
+            Self::Codec { .. } => "codec",
+            Self::Profile { .. } => "profile",
+            Self::Width { .. } => "width",
+            Self::Height { .. } => "height",
+            Self::BitDepth { .. } => "bit_depth",
+            Self::ChromaFormat { .. } => "chroma_format",
+            Self::DolbyVisionConfig { .. } => "dolby_vision_config",
+            Self::DolbyVisionProfileMissing => "dolby_vision_profile_missing",
+            Self::DeliveredRangeUnknown { .. } => "delivered_range_unknown",
+            Self::Transfer { .. } => "transfer",
+            Self::ClientDecoder { .. } => "client_decoder",
+            Self::SampleEntryUnreadable { .. } => "sample_entry_unreadable",
+            Self::DolbyVisionSampleEntry { .. } => "dolby_vision_sample_entry",
+            Self::ClientSampleEntry { .. } => "client_sample_entry",
+        }
+    }
+
+    /// The Source holds a fence on the scanned object while it copies, so a
+    /// head that disagrees with a recorded scan fact disagrees with the same
+    /// bytes the scan read: only a fact the scan never recorded is a rescan's
+    /// to supply.
+    pub(crate) fn class(&self) -> CopyHeadRefusalClass {
+        use CopyHeadRefusalClass::{Client, ScanFactMissing, SourceDeclaration};
+        match self {
+            Self::Codec { scan: None, .. }
+            | Self::Profile { scan: None, .. }
+            | Self::Width { scan: None, .. }
+            | Self::Height { scan: None, .. }
+            | Self::BitDepth { scan: None, .. }
+            | Self::DolbyVisionProfileMissing => ScanFactMissing,
+            Self::NotACopy | Self::ClientDecoder { .. } | Self::ClientSampleEntry { .. } => Client,
+            Self::HeadUnreadable(_)
+            | Self::CodecProfileUnknown { .. }
+            | Self::EmptyRaster { .. }
+            | Self::Codec { .. }
+            | Self::Profile { .. }
+            | Self::Width { .. }
+            | Self::Height { .. }
+            | Self::BitDepth { .. }
+            | Self::ChromaFormat { .. }
+            | Self::DolbyVisionConfig { .. }
+            | Self::DeliveredRangeUnknown { .. }
+            | Self::Transfer { .. }
+            | Self::SampleEntryUnreadable { .. }
+            | Self::DolbyVisionSampleEntry { .. } => SourceDeclaration,
+        }
+    }
+}
+
+impl std::fmt::Display for CopyHeadRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn scan<T: std::fmt::Display>(value: &Option<T>) -> String {
+            value
+                .as_ref()
+                .map_or_else(|| "not recorded".to_owned(), ToString::to_string)
+        }
+        write!(f, "{}: ", self.condition())?;
+        match self {
+            Self::HeadUnreadable(error) => write!(f, "{error}"),
+            Self::NotACopy => f.write_str("the prepared playback is not a copy"),
+            Self::CodecProfileUnknown { codec, profile_idc } => {
+                write!(f, "head declares {codec:?} profile_idc {profile_idc}")
+            }
+            Self::EmptyRaster { width, height } => write!(f, "head declares {width}x{height}"),
+            Self::Codec { head, scan: row } => {
+                write!(f, "head codec {head}, scan codec {}", scan(row))
+            }
+            Self::Profile { head, scan: row } => {
+                write!(f, "head profile {head}, scan profile {}", scan(row))
+            }
+            Self::Width { head, scan: row } => {
+                write!(f, "head width {head}, scan width {}", scan(row))
+            }
+            Self::Height { head, scan: row } => {
+                write!(f, "head height {head}, scan height {}", scan(row))
+            }
+            Self::BitDepth { head, scan: row } => {
+                write!(f, "head depth {head}, scan depth {}", scan(row))
+            }
+            Self::ChromaFormat { head } => {
+                write!(f, "head chroma_format_idc {head}, expected 1 (4:2:0)")
+            }
+            Self::DolbyVisionConfig { head, expected } => write!(
+                f,
+                "head Dolby Vision record present {head}, delivery expects {expected}"
+            ),
+            Self::DolbyVisionProfileMissing => {
+                f.write_str("the scan names no profile for this Dolby Vision delivery")
+            }
+            Self::DeliveredRangeUnknown { range } => write!(f, "delivered range {range:?}"),
+            Self::Transfer { head, expected } => write!(
+                f,
+                "head transfer code {}, delivery expects {}",
+                head.map_or_else(|| "absent".to_owned(), |code| code.to_string()),
+                expected.map_or_else(|| "an unknown base".to_owned(), |t| format!("{t:?}")),
+            ),
+            Self::ClientDecoder {
+                codec,
+                profile,
+                width,
+                height,
+                dolby_vision_profile,
+                transfer,
+            } => write!(
+                f,
+                "no client video entry admits {codec} {profile} {width}x{height} \
+                 dolby_vision_profile={dolby_vision_profile:?} transfer={transfer:?}"
+            ),
+            Self::SampleEntryUnreadable { head } => write!(f, "head sample entry bytes {head:?}"),
+            Self::DolbyVisionSampleEntry { head } => write!(
+                f,
+                "head sample entry {head} on a delivery that is not Dolby Vision"
+            ),
+            Self::ClientSampleEntry { head, accepted } => {
+                write!(f, "head sample entry {head}, client accepts {accepted:?}")
+            }
+        }
+    }
+}
+
 /// Checks only declared decoder configuration/raster/color. Missing facts do
-/// not acquire an optimistic source or decoder qualification.
+/// not acquire an optimistic source or decoder qualification. Each condition
+/// refuses with its own [`CopyHeadRefusal`].
 ///
 /// A Dolby Vision delivery (a preserve, or the Profile 7 → 8.1 conversion,
 /// which also preserves) is checked against the client's Dolby Vision claim
@@ -7539,20 +9746,12 @@ pub(crate) async fn prepare_source_playback<
 /// transfer is accepted as is. A `dvh1`/`dvhe` sample entry is admitted by
 /// that same Dolby Vision claim: `hls_hevc_sample_entries` can only name the
 /// plain `hvc1`/`hev1` entries.
-fn copy_head_rescan_required() -> ApiError {
-    ApiError::typed(
-        StatusCode::CONFLICT,
-        "vod_source_rescan_required",
-        "The held Source copy head differs from its prepared playback facts",
-    )
-}
-
 fn validate_prepared_copy_head(
     file: &MediaFile,
     caps: &plurx_core::playback::DeviceCaps,
     (preserve_dolby_vision, convert_dolby_vision): (bool, bool),
     facts: &plurx_core::fmp4::CopyVideoSampleEntryFacts,
-) -> Result<(), ()> {
+) -> Result<(), CopyHeadRefusal> {
     use plurx_core::{
         fmp4::VideoCodec,
         playback::{PlaybackMethod, Transfer},
@@ -7566,8 +9765,22 @@ fn validate_prepared_copy_head(
         (VideoCodec::H264, 110) => ("h264", "high10"),
         (VideoCodec::Hevc, 1) => ("hevc", "main"),
         (VideoCodec::Hevc, 2) => ("hevc", "main10"),
-        _ => return Err(()),
+        (codec, profile_idc) => {
+            return Err(CopyHeadRefusal::CodecProfileUnknown { codec, profile_idc })
+        }
     };
+    if facts.width == 0 || facts.height == 0 {
+        return Err(CopyHeadRefusal::EmptyRaster {
+            width: facts.width,
+            height: facts.height,
+        });
+    }
+    if file.video_codec.as_deref() != Some(codec) {
+        return Err(CopyHeadRefusal::Codec {
+            head: codec,
+            scan: file.video_codec.clone(),
+        });
+    }
     let normalized_profile = file.video_profile.as_deref().map(|profile| {
         profile
             .chars()
@@ -7581,24 +9794,47 @@ fn validate_prepared_copy_head(
     let profile_matches = normalized_profile.as_deref().is_some_and(|value| {
         value == profile || (profile == "baseline" && value == "constrainedbaseline")
     });
+    if !profile_matches {
+        return Err(CopyHeadRefusal::Profile {
+            head: profile,
+            scan: file.video_profile.clone(),
+        });
+    }
     // A copy delivers the source's own pictures, and the Start reports the
     // scanned source height as its output, so the geometry checked here is
     // the source's. The plan's resolved height is a rung (an explicit ask
     // snapped, or Auto under this node's transcode ceiling, which a Dolby
     // Vision reshape keeps below 2160) that a processed upgrade encodes to;
     // it never names a copy's geometry and is not an input here.
-    if file.video_codec.as_deref() != Some(codec)
-        || !profile_matches
-        || file.width != Some(i64::from(facts.width))
-        || file.height != Some(i64::from(facts.height))
-        || file.bit_depth != Some(i64::from(facts.bit_depth))
-        || facts.chroma_format_idc != 1
-        || facts.width == 0
-        || facts.height == 0
-        || facts.dolby_vision_config
-            != (preserve_dolby_vision && plurx_core::playback::is_dolby_vision(file))
-    {
-        return Err(());
+    if file.width != Some(i64::from(facts.width)) {
+        return Err(CopyHeadRefusal::Width {
+            head: facts.width,
+            scan: file.width,
+        });
+    }
+    if file.height != Some(i64::from(facts.height)) {
+        return Err(CopyHeadRefusal::Height {
+            head: facts.height,
+            scan: file.height,
+        });
+    }
+    if file.bit_depth != Some(i64::from(facts.bit_depth)) {
+        return Err(CopyHeadRefusal::BitDepth {
+            head: facts.bit_depth,
+            scan: file.bit_depth,
+        });
+    }
+    if facts.chroma_format_idc != 1 {
+        return Err(CopyHeadRefusal::ChromaFormat {
+            head: facts.chroma_format_idc,
+        });
+    }
+    let dolby_vision_config = preserve_dolby_vision && plurx_core::playback::is_dolby_vision(file);
+    if facts.dolby_vision_config != dolby_vision_config {
+        return Err(CopyHeadRefusal::DolbyVisionConfig {
+            head: facts.dolby_vision_config,
+            expected: dolby_vision_config,
+        });
     }
     // `None`: the copied sample entry carries no `colr` box. A stream copy
     // writes one only when the source's colour is specified; otherwise the
@@ -7626,7 +9862,7 @@ fn validate_prepared_copy_head(
                 preserve_dolby_vision,
                 convert_dolby_vision,
             )
-            .ok_or(())?,
+            .ok_or(CopyHeadRefusal::DolbyVisionProfileMissing)?,
         ),
         _ => None,
     };
@@ -7635,7 +9871,7 @@ fn validate_prepared_copy_head(
         "hlg" => Some(Transfer::Hlg),
         "sdr" => Some(Transfer::Sdr),
         "dolby_vision" => dolby_vision_base_transfer(file),
-        _ => return Err(()),
+        range => return Err(CopyHeadRefusal::DeliveredRangeUnknown { range }),
     };
     // A head that makes no transfer claim: no `colr` box at all, or H.273
     // code 2 ("unspecified"). Many SDR encodes ship this way (an HDTV H.264
@@ -7653,7 +9889,12 @@ fn validate_prepared_copy_head(
         // Profile 5 alone has no compatible base; its head declares the
         // transfer. Every other Dolby Vision head must carry its known base.
         (None, _) if dolby_vision_profile == Some(5) => {}
-        _ => return Err(()),
+        _ => {
+            return Err(CopyHeadRefusal::Transfer {
+                head: transfer,
+                expected: expected_transfer,
+            })
+        }
     }
     if !caps.video.iter().any(|entry| {
         entry.codec == codec
@@ -7665,23 +9906,39 @@ fn validate_prepared_copy_head(
                 None => actual_transfer.is_some_and(|actual| entry.present.contains(&actual)),
             }
     }) {
-        return Err(());
+        return Err(CopyHeadRefusal::ClientDecoder {
+            codec,
+            profile,
+            width: facts.width,
+            height: facts.height,
+            dolby_vision_profile,
+            transfer: actual_transfer,
+        });
     }
     if codec == "hevc" {
-        let tag = std::str::from_utf8(&facts.sample_entry).map_err(|_| ())?;
+        let tag = std::str::from_utf8(&facts.sample_entry).map_err(|_| {
+            CopyHeadRefusal::SampleEntryUnreadable {
+                head: facts.sample_entry,
+            }
+        })?;
         let dolby_vision_entry = matches!(tag, "dvh1" | "dvhe");
         if dolby_vision_entry {
             // Only a Dolby Vision delivery may carry a Dolby Vision sample
             // entry, and the profile claim checked above is what admits it.
             if dolby_vision_profile.is_none() {
-                return Err(());
+                return Err(CopyHeadRefusal::DolbyVisionSampleEntry {
+                    head: tag.to_owned(),
+                });
             }
-        } else if caps
+        } else if let Some(accepted) = caps
             .hls_hevc_sample_entries
             .as_ref()
-            .is_some_and(|entries| !entries.iter().any(|entry| entry == tag))
+            .filter(|entries| !entries.iter().any(|entry| entry == tag))
         {
-            return Err(());
+            return Err(CopyHeadRefusal::ClientSampleEntry {
+                head: tag.to_owned(),
+                accepted: accepted.clone(),
+            });
         }
     }
     Ok(())
@@ -7750,6 +10007,378 @@ mod source_fingerprint_tests;
 
 #[cfg(test)]
 mod compatibility_service_policy_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod funded_origin_response_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn origin_recipe() -> RemoteStartRequest {
+        RemoteStartRequest {
+            retained_output: None,
+            retained_output_receiver: None,
+            candidate_catalog: None,
+            candidate_id: None,
+            presentation_target: None,
+            decoder_caps: None,
+            protocol_version: crate::media_pool::PROTOCOL_VERSION,
+            incarnation_id: "00000000-0000-4000-8000-0000000000a1".to_owned(),
+            principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
+            source_size: 123_456,
+            source_mtime: 1_700_000_000,
+            typeless_playlist: true,
+            library_channel: None,
+            request: crate::transcode::SessionRequest {
+                split_audio: false,
+                vod_copy_layout: None,
+                rolling_hls_layout: None,
+                dv_processing_destination: None,
+                dv_refit_digest: None,
+                source_telemetry: None,
+                retain_output: None,
+                continuous_media: None,
+                quality_catalog: None,
+                candidate_context: None,
+                vod_only: false,
+                passive_vod: false,
+                finite_bitrate_limit_bps: None,
+                control_sequence: None,
+                file_id: 11,
+                playback_id: "player-a".to_owned(),
+                request_id: Some("00000000-0000-4000-8000-0000000000a1".to_owned()),
+                automatic: true,
+                previous_session_id: None,
+                reopen_reason: None,
+                kind: crate::transcode::SessionKind::Transcode { height: 720 },
+                start_seconds: 12.5,
+                audio_index: Some(1),
+                audio_delivery: None,
+                audio_claim: None,
+                subtitle_burn: None,
+                audio_offset_ms: 0,
+                hdr10: false,
+                presentation: crate::transcode::Presentation::Vod,
+                block_budget_secs: None,
+                transport: None,
+                accepted_processed_ask: None,
+            },
+        }
+    }
+
+    #[test]
+    fn origin_recipe_checks_actual_capacity_before_reservation_or_first_clone() {
+        let mut recipe = origin_recipe();
+        recipe
+            .request
+            .playback_id
+            .reserve(plurx_core::adaptive_resources::runtime::attempt_root::ENVELOPE_BYTES);
+        assert!(
+            serde_json::to_vec(&recipe).expect("small wire value").len() < 4096,
+            "small serialized length cannot hide the original heap capacity"
+        );
+        let reserved = std::cell::Cell::new(false);
+        let result = clone_adaptive_origin_recipe(&recipe, || {
+            reserved.set(true);
+            Err("reservation must not run for the oversized original".into())
+        });
+        assert!(result.is_err());
+        assert!(
+            !reserved.get(),
+            "actual source capacity is checked before reservation and clone"
+        );
+        let bounded = origin_recipe();
+        assert!(clone_adaptive_origin_recipe(&bounded, || {
+            reserved.set(true);
+            Err("fixed original reply records are full".into())
+        })
+        .is_err());
+        assert!(
+            reserved.get(),
+            "a bounded original still requires paid admission before clone"
+        );
+    }
+
+    struct CompletedActivation {
+        output: Option<ApiError>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl std::future::Future for CompletedActivation {
+        type Output = Result<(), ApiError>;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            std::task::Poll::Ready(Err(self.output.take().expect("same original rich result")))
+        }
+    }
+    impl Drop for CompletedActivation {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn unobserved_completed_activation_keeps_actual_error_backing_charged() {
+        let (_dir, runtime, mut root, client) =
+            plurx_core::adaptive_resources::runtime::attempt_root::bookkeeping_fixture().await;
+        let before = runtime.accounting().expect("actual paid root").used;
+        let permit = client.reserve_reply().expect("original activation custody");
+        let others: Vec<_> = (1..64)
+            .map(|_| client.reserve_reply().expect("remaining paid records"))
+            .collect();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(FundedActivation {
+            future: Some(Box::pin(CompletedActivation {
+                output: Some(ApiError::typed_detail(
+                    StatusCode::CONFLICT,
+                    "original-activation",
+                    "same rich output",
+                    serde_json::json!({"reason": "x".repeat(4096)}),
+                )),
+                dropped: Arc::clone(&dropped),
+            })),
+            _funding: Some(permit),
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("original task actually completes");
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "actual F and its Box are destroyed at Ready"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            client.reserve_reply().is_err(),
+            "unobserved JoinHandle retains the actual funded error backing after F destruction"
+        );
+        assert_eq!(runtime.accounting().expect("same charge").used, before);
+        drop(task); // Models cancellation of ingress without observing output.
+        let reuse = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(permit) = client.reserve_reply() {
+                    break permit;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("actual unobserved output destruction permits reuse");
+        drop((reuse, others, client));
+        root.shutdown(std::time::Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("original root closes");
+    }
+
+    #[tokio::test]
+    async fn activation_error_preserves_wire_contract_and_oversize_failure_is_scalar() {
+        let (_dir, _runtime, mut root, client) =
+            plurx_core::adaptive_resources::runtime::attempt_root::bookkeeping_fixture().await;
+        let error = ApiError::TypedRetry {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "activation-retry",
+            message: "same original error".into(),
+            retry_after_seconds: 3,
+        };
+        let error = FundedActivation {
+            future: Some(Box::pin(std::future::ready(Err(error)))),
+            _funding: Some(client.reserve_reply().expect("paid original result")),
+        }
+        .await
+        .expect_err("same original error");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .expect("retry header"),
+            "3"
+        );
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("real response body")
+            .to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("same wire shape"),
+            serde_json::json!({"code": "activation-retry", "message": "same original error"})
+        );
+        drop(body);
+        let oversized = ApiError::ServiceUnavailable(
+            "x".repeat(plurx_core::adaptive_resources::runtime::attempt_root::REPLY_WIRE_BYTES),
+        );
+        let error = FundedActivation {
+            future: Some(Box::pin(std::future::ready(Err(oversized)))),
+            _funding: Some(client.reserve_reply().expect("paid oversize result")),
+        }
+        .await
+        .expect_err("fixed response limit refuses actual backing");
+        assert!(
+            matches!(error, ApiError::AdaptiveOriginUnavailable),
+            "failed publication cannot leave a heap-owning output after its permit dies"
+        );
+        drop((error, client));
+        root.shutdown(std::time::Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("original root closes");
+    }
+
+    #[tokio::test]
+    async fn oversize_activation_fallback_http_body_keeps_exact_static_backing_after_root_release()
+    {
+        let (_dir, runtime, mut root, client) =
+            plurx_core::adaptive_resources::runtime::attempt_root::bookkeeping_fixture().await;
+        let oversized = ApiError::ServiceUnavailable(
+            "x".repeat(plurx_core::adaptive_resources::runtime::attempt_root::REPLY_WIRE_BYTES),
+        );
+        let error = FundedActivation {
+            future: Some(Box::pin(std::future::ready(Err(oversized)))),
+            _funding: Some(client.reserve_reply().expect("paid original error output")),
+        }
+        .await
+        .expect_err("actual serialized error exceeds its paid backing limit");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let fallback = response
+            .into_body()
+            .collect()
+            .await
+            .expect("actual fallback body")
+            .to_bytes();
+        let original_static = &crate::http::error::ADAPTIVE_ORIGIN_UNAVAILABLE_JSON;
+        assert_eq!(
+            fallback.as_ref(),
+            original_static.as_slice(),
+            "same fallback wire contract"
+        );
+        assert_eq!(fallback.as_ptr(), original_static.as_ptr(),
+            "actual fallback transport uses static backing, not a fresh unprotected heap allocation");
+        drop(client);
+        root.shutdown(std::time::Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("original root closes while only static fallback bytes remain");
+        assert!(runtime
+            .accounting()
+            .expect("actual support released")
+            .attempt_support
+            .is_none());
+        assert_eq!(fallback.as_ptr(), original_static.as_ptr());
+        drop(fallback);
+    }
+
+    struct ActualActivation {
+        dropped: Arc<AtomicBool>,
+    }
+    impl std::future::Future for ActualActivation {
+        type Output = Result<(), ApiError>;
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            std::task::Poll::Pending
+        }
+    }
+    impl Drop for ActualActivation {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_adapter_retains_actual_activation_and_http_backing_until_last_alias() {
+        let (_dir, runtime, mut root, client) =
+            plurx_core::adaptive_resources::runtime::attempt_root::bookkeeping_fixture().await;
+        let before = runtime.accounting().expect("actual paid root").used;
+        let mut activation_permit = client.reserve_reply().expect("one paid original response");
+        let response_permit = activation_permit
+            .fork_origin()
+            .expect("one explicit origin handoff");
+        assert!(
+            activation_permit.fork_origin().is_err(),
+            "cannot manufacture a third holder"
+        );
+        let dropped = Arc::new(AtomicBool::new(false));
+        let activation = FundedActivation {
+            future: Some(Box::pin(ActualActivation {
+                dropped: Arc::clone(&dropped),
+            })),
+            _funding: Some(activation_permit),
+        };
+        let response: StartResponse = serde_json::from_value(serde_json::json!({
+            "session_id": "funded-session", "playlist_url": "/api/v1/hls/funded-session/index.m3u8",
+            "duration_ms": 1000, "start_seconds": 0.0, "height": 360, "encoder": "software", "vod": true, "ladder": []
+        })).expect("actual ordinary wire DTO");
+        let expected = serde_json::to_value(&response).expect("same ordinary JSON representation");
+        let response = FundedStartReply {
+            response,
+            funding: Some(response_permit),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("actual axum transport body")
+            .to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("same wire JSON"),
+            expected
+        );
+        let escaped = bytes.slice(1..4);
+        drop(bytes);
+        let others: Vec<_> = (1..64)
+            .map(|_| client.reserve_reply().expect("other fixed reply records"))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!dropped.load(Ordering::Acquire));
+        assert!(
+            client.reserve_reply().is_err(),
+            "actual activation capture keeps the original record"
+        );
+        drop(activation);
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "actual future/Box destruction precedes its funding alias"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            client.reserve_reply().is_err(),
+            "HTTP backing alias still blocks actual header/backing destruction"
+        );
+        assert_eq!(
+            runtime.accounting().expect("same fixed charge").used,
+            before
+        );
+        drop(escaped);
+        let reuse = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(permit) = client.reserve_reply() {
+                    break permit;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("actual final backing destruction permits reuse");
+        drop((reuse, others, client));
+        root.shutdown(std::time::Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("same original root fully closes");
+        assert!(runtime
+            .accounting()
+            .expect("actual support released")
+            .attempt_support
+            .is_none());
+    }
+}
 
 #[cfg(test)]
 mod source_presentation_origin_tests {
@@ -7988,6 +10617,86 @@ mod source_copy_head_tests {
     /// the given Dolby Vision profiles enumerated.
     fn dolby_vision_caps(profiles: &[u8]) -> plurx_core::playback::DeviceCaps {
         serde_json::from_value(serde_json::json!({"v":2,"video":[{"codec":"hevc","profiles":["main","main10"],"max_height":2160,"max_width":3840,"present":["sdr","pq"],"dv_profiles":profiles}],"hls_hevc_sample_entries":["hvc1"],"dv_transport":"hls"})).expect("Dolby Vision capabilities fixture")
+    }
+    /// Production 2026-11-28: Air (M6 file 7020, Dolby Vision Profile 5).
+    /// Its `hvcC` header bytes 17 and 18 declare 8-bit while its SPS and the
+    /// scan row say 10-bit. The shared start refused it at
+    /// `growing.copy_head_caps` as `source_rescan_required` with no reason,
+    /// although a rescan reads 10-bit again and the header stays 8-bit.
+    #[test]
+    fn copy_head_depth_mismatch_names_its_condition_and_is_not_a_rescan() {
+        use crate::transcode::source_actor::SourceWorkerError;
+        let source = dolby_vision_file(5, 0, "Dolby Vision · Profile 5");
+        let caps = dolby_vision_caps(&[5]);
+        let mut head = dolby_vision_head(*b"dvh1", 16);
+        validate_prepared_copy_head(&source, &caps, (true, false), &head)
+            .expect("the same head at the scanned depth passes every condition");
+        head.bit_depth = 8;
+        let refusal = validate_prepared_copy_head(&source, &caps, (true, false), &head)
+            .expect_err("an 8-bit header over a 10-bit scan refuses");
+        assert_eq!(
+            refusal,
+            CopyHeadRefusal::BitDepth {
+                head: 8,
+                scan: Some(10)
+            }
+        );
+        assert_eq!(refusal.condition(), "bit_depth");
+        assert_eq!(
+            refusal.to_string(),
+            "bit_depth: head depth 8, scan depth 10"
+        );
+        assert_eq!(refusal.class(), CopyHeadRefusalClass::SourceDeclaration);
+        let class = SourceWorkerError::from(&refusal);
+        assert_eq!(
+            class,
+            SourceWorkerError::SourceDeclarationUnsupported("bit_depth")
+        );
+        assert_ne!(class, SourceWorkerError::RescanRequired);
+    }
+    /// `RescanRequired` is true only for a fact the scan never recorded, and
+    /// a client that cannot take the scanned head is refused as unsupported.
+    #[test]
+    fn copy_head_refusal_classes_say_what_a_rescan_can_change() {
+        use crate::transcode::source_actor::SourceWorkerError;
+        let caps = caps();
+        let good = facts();
+        let mut unscanned = file();
+        unscanned.bit_depth = None;
+        let refusal = validate_prepared_copy_head(&unscanned, &caps, (false, false), &good)
+            .expect_err("a scan row with no depth cannot confirm the head");
+        assert_eq!(
+            refusal,
+            CopyHeadRefusal::BitDepth {
+                head: 8,
+                scan: None
+            }
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "bit_depth: head depth 8, scan depth not recorded"
+        );
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::RescanRequired
+        );
+        let mut narrow = caps.clone();
+        narrow.video[0].max_width = Some(1280);
+        let refusal = validate_prepared_copy_head(&file(), &narrow, (false, false), &good)
+            .expect_err("the client's geometry claim does not admit the head");
+        assert_eq!(refusal.condition(), "client_decoder");
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::Unsupported
+        );
+        let mut chroma = good.clone();
+        chroma.chroma_format_idc = 2;
+        let refusal = validate_prepared_copy_head(&file(), &caps, (false, false), &chroma)
+            .expect_err("only 4:2:0 is delivered");
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::SourceDeclarationUnsupported("chroma_format")
+        );
     }
     #[test]
     fn source_copy_head_admits_profile8_preserve_for_a_client_that_enumerates_8() {

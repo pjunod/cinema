@@ -158,6 +158,7 @@ import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.PlaybackTarget
 import tv.plurx.app.ui.catchingUnlessCancelled
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.ui.components.EnhancementJobRef
 import tv.plurx.app.ui.components.LoadingBox
 import tv.plurx.app.ui.components.MediaFact
 import tv.plurx.app.ui.components.MediaFactChip
@@ -176,7 +177,9 @@ import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Surface
 
-private data class Plan(
+// Each accepted load owns a new controller, even when a refreshed session's
+// decision fields match and only its newly generated HLS master has changed.
+private class Plan(
     override val title: String,
     val subtitle: String?,
     val releaseDate: String?,
@@ -651,7 +654,20 @@ fun PlayerScreen(
                 retainedSubtitle = playbackSubtitle,
                 progressiveCaptionIntent = progressiveCaptionIntent,
                 subtitleTextIntent = subtitleTextIntent,
-                onSubtitleChanged = { playbackSubtitle = SubtitleChoice(it) },
+                onSubtitleChanged = { playbackSubtitle = it },
+                onStoredPlan = refresh@{ incumbent, choice, id, embeddedIndex ->
+                    val previous = plan ?: return@refresh
+                    val refreshed = loadPlan(vm, itemId, fileId, PreplayTracks(playbackAudio, SubtitleChoice(null)),
+                        requestedQuality, presentationTarget, playbackAudioOffset, admittedDisplayPeak)
+                    if (plan !== previous || !incumbent.progressiveCaptions.ownsAI(choice)) return@refresh
+                    val stored = refreshed.subtitles.singleOrNull { it.matchesAITrack(id, embeddedIndex) } ?: return@refresh
+                    choice.storedTrack = stored
+                    resumeAt = incumbent.positionForPlaybackIntent()
+                    startReason = "ai-subtitles"
+                    attemptOpenedAtMs = monotonicNowMs()
+                    progressiveCaptionIntent.prepareOwnerTransfer()
+                    plan = refreshed
+                },
                 onReload = { position, reason, quality ->
                     progressiveCaptionIntent.prepareOwnerTransfer()
                     resumeAt = position
@@ -826,7 +842,8 @@ private fun PlayerContent(
     retainedSubtitle: SubtitleChoice?,
     progressiveCaptionIntent: ProgressiveCaptionIntent,
     subtitleTextIntent: SubtitleTextTranslationIntent,
-    onSubtitleChanged: (Long?) -> Unit,
+    onSubtitleChanged: (SubtitleChoice) -> Unit,
+    onStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     onReload: (Long, String, PlaybackQuality) -> Unit,
     onPlayNext: (PlaybackTarget) -> Unit,
     onExit: () -> Unit,
@@ -870,6 +887,7 @@ private fun PlayerContent(
             retainedSubtitle = retainedSubtitle,
             progressiveCaptionIntent = progressiveCaptionIntent,
             subtitleTextIntent = subtitleTextIntent,
+            refreshStoredPlan = onStoredPlan,
             replan = onReload,
         )
     }
@@ -1240,9 +1258,9 @@ private fun PlayerContent(
             }
         }
         if (plan.subtitles.isNotEmpty()) {
-            result += OwnedTrack("subtitles", "subtitles-off", "Off", controller.selectedSubtitle == null && controller.progressiveCaptions.selected == null) { if (controller.switchSubtitle(null)) { onSubtitleChanged(null); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }
+            result += OwnedTrack("subtitles", "subtitles-off", "Off", controller.selectedSubtitle == null && controller.progressiveCaptions.selected == null && !controller.progressiveCaptions.aiSelected) { if (controller.switchSubtitle(null)) { onSubtitleChanged(SubtitleChoice(null)); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }
             plan.subtitles.forEach { track -> result += OwnedTrack("subtitles", "server-subtitle:${track.index}", track.title ?: track.language ?: "Subtitle ${track.index}", controller.selectedSubtitle == track.index) {
-                if (controller.switchSubtitle(track.index)) { onSubtitleChanged(track.index); RemoteOutcome.Applied } else RemoteOutcome.Unavailable
+                if (controller.switchSubtitle(track.index)) { onSubtitleChanged(SubtitleChoice(track.index, track.downloaded_subtitle_id)); RemoteOutcome.Applied } else RemoteOutcome.Unavailable
             } }
         } else {
             val text = controller.player.currentTracks.groups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
@@ -1520,6 +1538,7 @@ private fun PlayerContent(
     // else happened to recompose — in practice the 0.0 s of the wait's start.
     var waitRunwayMs by remember(controller) { mutableLongStateOf(0L) }
     LaunchedEffect(controller) {
+        controller.resumeAISubtitles(onSubtitleChanged)
         while (true) {
             if (pendingMs == null) positionMs = controller.realPosition()
             waitRunwayMs = (controller.player.bufferedPosition - controller.player.currentPosition)
@@ -1721,6 +1740,17 @@ private fun PlayerContent(
             ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
         }
 
+        // A job reference, never message text: the sheet reads the job itself.
+        var enhancementJob by remember { mutableStateOf<EnhancementJobRef?>(null) }
+        enhancementJob?.let { job ->
+            tv.plurx.app.ui.components.EnhancementWorkSheet(
+                jobId = job.id,
+                load = vm::enhancementWork,
+                prioritize = vm::prioritizeEnhancementWork,
+                cancel = vm::cancelEnhancementWork,
+                onDismiss = { enhancementJob = null },
+            )
+        }
         if (playbackTransportOnScreen(isInPip, controlsVisible, panel, statsMode, blockingFault != null)) {
             Controls(
                 diagnosticGeneration = controller.diagnosticAuthorizationGeneration,
@@ -1763,6 +1793,8 @@ private fun PlayerContent(
                     toneMapPeakNits = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_nits,
                     toneMapPeakSource = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_source,
                 ),
+                enhancementStatus = controller.enhancementStatus,
+                onViewJob = { enhancementJob = EnhancementJobRef(it) },
                 onTransportHeight = { transportHeightPx = it },
                 // The arrow is the `close` control, not the BACK key: `Back`
                 // in `Transport` is `Hide`, so the arrow hid the chrome it was
@@ -1818,9 +1850,7 @@ private fun PlayerContent(
                 selectedServerAudio = controller.selectedAudio,
                 selectedServerSubtitle = controller.selectedSubtitle,
                 progressiveCaptions = controller.progressiveCaptions,
-                onGenerateCaptions = { onSubtitleChanged(null); controller.generateCaptions(it) },
-                subtitleTextTranslation = controller.subtitleTextTranslation,
-                onUseTranslatedCaption = { onSubtitleChanged(it); controller.reloadTranslatedCaption() },
+                onAISubtitles = { route, language -> onSubtitleChanged(SubtitleChoice(null)); controller.toggleAISubtitles(route, language, onSubtitleChanged) },
                 onServerAudio = {
                     onAudioChanged(it)
                     controller.switchAudio(it)
@@ -1829,7 +1859,8 @@ private fun PlayerContent(
                     focus(panelOpener)
                 },
                 onServerSubtitle = {
-                    if (controller.switchSubtitle(it)) onSubtitleChanged(it)
+                    if (controller.switchSubtitle(it)) onSubtitleChanged(SubtitleChoice(it,
+                        plan.subtitles.firstOrNull { track -> track.index == it }?.downloaded_subtitle_id))
                     panel = null
                     poke()
                     focus(panelOpener)
@@ -1999,6 +2030,9 @@ internal fun Controls(
     initialFocus: PlayerControlId = PlayerControlId.PlayPause,
     focusRequestTicket: Int = 0,
     mediaFacts: List<MediaFact> = emptyList(),
+    /** The pending upgrade's stage; its one chip sits with the facts until active or declined. */
+    enhancementStatus: tv.plurx.app.data.EnhancementStatus? = null,
+    onViewJob: ((String) -> Unit)? = null,
     markerAvailable: Boolean = false,
     focus: PlayerControlFocus? = null,
     lastFocusedControl: PlayerControlId = PlayerControlId.PlayPause,
@@ -2127,12 +2161,13 @@ internal fun Controls(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (mediaFacts.isNotEmpty()) {
+            if (mediaFacts.isNotEmpty() || enhancementStatus != null) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     mediaFacts.forEach { fact -> MediaFactChip(fact) }
+                    enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
             }
 
@@ -2431,7 +2466,10 @@ private fun PlayerInfo(
     // show that.
     val surfaceRevision = controller.surfaceRevision
     val surfaceHistory = remember(surfaceRevision) { controller.surfaceHistory }
-    val selectedAudio = player.audioFormat?.let(::audioLabel)
+    val selectedAudio = player.audioFormat?.let { format ->
+        val playing = audioLabel(format)
+        controller.confirmedSplitAudio?.let { "$playing · a$it" } ?: playing
+    }
         ?: plan.audio.firstOrNull { it.index == controller.selectedAudio }?.let(::serverAudioLabel)
         ?: plan.audio.firstOrNull { it.default }?.let(::serverAudioLabel)
     val selectedSubtitle = controller.progressiveCaptions.selected?.let {

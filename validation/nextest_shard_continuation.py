@@ -21,6 +21,7 @@ import tarfile
 import urllib.request
 import zipfile
 
+from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as r
 from validation import rust_units as units
@@ -107,6 +108,9 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # requested lane (docs/ci/REQUESTED-LANE.md): job conditions now key on
 # `lane_requested` and the merge train's named-test path is gone; every
 # compile and test command, image and resource bound is unchanged.
+# rust_units.py re-reviewed: a shard now gives its tests a temp directory on
+# the checkout's filesystem instead of the container overlay, which resource
+# custody refuses; the nextest commands, filters and bounds are unchanged.
 # main-fast-lane.yml re-reviewed for the TV navigation evidence retention
 # (90 -> 14 days on its upload step); no compile or test step changes.
 # main-fast-lane.yml re-reviewed for worker_control_proof moving into the
@@ -116,12 +120,18 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # rust-unit-inputs.toml re-reviewed for main a264d328b (#1986): one new
 # [[dynamic]] declaration for media_identity_reads_go_through_media_io's
 # source walk; no shard, recipe or existing declaration changes.
-HARNESS = {'.config/nextest.toml': 'b68e6d071b1e441727237de221cb60ac32e78f0ddff3d9636d9004f1e8d38c81',
- '.github/workflows/main-fast-lane.yml': '1d145bca0a46ba2d1173ccb4f274fdb7cfcf6e55fa322ecbb4c0251e84020b3f',
- '.github/workflows/rust-units.yml': '9bac3e8aebfe7fc16025588bef9283799f3c396a68c318f4efcf559422488548',
+# PR #1640 changes the Rust recipe to JUnit outcomes and requires positive
+# coverage before promotion. Both continuation sides still require the exact
+# reviewed recipe; receipts from the preceding recipe cannot cross this change.
+# Adaptive fixtures retain the bound static FFprobe and checkout-backed
+# scratch directory from the previous recipe. JUnit outcomes and positive
+# coverage still use the reviewed current-main continuation contract.
+HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
+ '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
+ '.github/workflows/rust-units.yml': '82fd109fd1d782e42afbda7464b142e4fc27cbb34218aff24e3cb05ca5cc195f',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
- 'validation/rust_units.py': 'ddab14543f580d1f5ed5005c438d705f78fba156d62d1fd5b71bed9792422294'}
+ 'validation/rust_units.py': '7d2eba726a0c6d90b19c47500a65b70f715c5f64836dcca676693349d5de8fb6'}
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
@@ -130,6 +140,7 @@ MANUAL_SCOPE_ENV = '        env:\n          GITHUB_TOKEN: ${{ github.token }}\n 
 
 def projected_main_workflow(raw):
     r.require(isinstance(raw, bytes), 'Missing main-lane workflow source')
+    raw = mirror_guard.strip(raw)
     projected = raw.replace(MANUAL_SCOPE_ENV.encode(), MAIN_SCOPE_ENV.encode()) if raw.count(MANUAL_SCOPE_ENV.encode()) == 1 else raw
     plumbing = b"          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n          PLURX_PAPERWORK_CONTINUATION: preliminary\n"
     if b'PLURX_PAPERWORK_CONTINUATION' in projected:
@@ -532,8 +543,8 @@ def authenticate(api, record, binding, candidate, repository, *, current_run=Non
               'Dynamic-only Rust selection needs its own continuation contract')
     outcomes, logs, plan, universe = authenticate_observed(
         api, record, repository, prior, run_id, selected, current_run=current_run)
-    # A shard receipt is not an outcome source; authenticated original status
-    # rows remain authoritative, including all failures and abnormal exits.
+    # A shard receipt is not an outcome source; authenticated original JUnit
+    # frames remain authoritative, including all failures and abnormal exits.
     invalidated = reviewed_changes(record, candidate, universe)
     retired = reviewed_retirements(record, outcomes)
     retained = sorted(test for test, value in outcomes.items() if value == 'PASS' and test not in invalidated)
@@ -551,7 +562,7 @@ def authenticate(api, record, binding, candidate, repository, *, current_run=Non
 
 
 def authenticate_observed(api, record, repository, prior, run_id, selected, *, current_run=None):
-    """Verify the exact selected archive, raw statuses, and shard/target census."""
+    """Verify the exact selected archive, JUnit outcomes, and shard/target census."""
     artifacts = api.pages(f'/actions/runs/{run_id}/artifacts')
     by_id = {item['id']: item for item in artifacts}
     r.require(len(by_id) == len(artifacts), 'Duplicate nextest artifact metadata')
@@ -559,15 +570,14 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
     r.require(plan_meta['name'] == f'rust-units-plan-{run_id}' and plan_meta['run_id'] == run_id,
               'Original nextest plan identity differs')
     plan = artifact(api, plan_meta, 'plan.json')
-    r.require(set(plan) == {'schema', 'run', 'head', 'base', 'shards', 'crates', 'absent',
+    r.require(set(plan) == {'schema', 'run', 'head', 'base', 'shards', 'crates',
                             'filters', 'serial_filters'}, 'Unknown original nextest plan fields')
     r.require(plan['run'] == run_id and plan['head'] == prior and set(plan['crates']) == selected
               and all(not row['adopted'] and not row.get('only') and not row.get('exact')
                       for row in plan['crates'].values()), 'Incomplete original selected-crate census')
     r.require(isinstance(record['crate_artifacts'], dict)
               and set(record['crate_artifacts']) == selected, 'Missing selected crate receipts')
-    r.require(plan['shards'] in range(1, units.MAX_SHARDS + 1)
-              and not plan.get('absent'), 'Invalid or absent original plan bodies')
+    r.require(plan['shards'] in range(1, units.MAX_SHARDS + 1), 'Invalid original shard count')
     config = units.Config.load(units.Tree(prior).text(str(units.CONFIG)))
     auth = units.Authenticator(ForgeView(api), current_run if current_run is not None else int(os.environ['GITHUB_RUN_ID']), config)
     jobs = api.pages(f'/actions/runs/{run_id}/jobs')
@@ -591,11 +601,12 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
             r.require(job['run_id'] == run_id and job['repo_id'] == repository and job['attempt'] == 1,
                       'Original shard execution identity differs')
             if job['id'] not in logs:
-                environment_witness(auth.log(job['id']).encode())
-                rows = strict_outcomes(auth.log(job['id']).encode())
+                log = auth.log(job['id'])
+                environment_witness(log.encode())
+                rows = units.logged_outcomes(log)
                 r.require(not set(rows) & set(outcomes), 'Body executed in multiple original shards')
                 outcomes.update(rows)
-                logs[job['id']] = retention.digest(auth.log(job['id']).encode())
+                logs[job['id']] = retention.digest(log.encode())
                 log_rows[job['id']] = rows
         planned = set(plan['crates'][crate]['remaining'] + plan['crates'][crate]['serial'])
         r.require(all(units.crate_of(identity.split(' ', 1)[0]) == crate for identity in planned),
@@ -629,7 +640,7 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
                     r.require(identity not in declared and units.crate_of(identity.split(' ', 1)[0]) == crate,
                               'Duplicate or foreign shard body')
                     declared[identity] = status
-        r.require(declared == log_rows[job['id']], 'Shard JSON contradicts original raw statuses')
+        r.require(declared == log_rows[job['id']], 'Shard JSON contradicts original JUnit outcomes')
         shards.append(shard)
     logged_by_index = {shard['index']: log_rows[auth.job(run_id, shard['job'],
                        {'success', 'failure'}, 'shard')['id']] for shard in shards}

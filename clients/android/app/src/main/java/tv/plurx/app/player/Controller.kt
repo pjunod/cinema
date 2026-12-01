@@ -102,8 +102,11 @@ import java.util.UUID
  * "Off". Distinct from no wrapper at all, which means nobody has chosen yet
  * and the server's own pick still applies.
  */
-@JvmInline
-value class SubtitleChoice(val index: Long?)
+data class SubtitleChoice(val index: Long?, val downloadedId: String? = null) {
+    internal fun resolve(tracks: List<SubTrack>): Long? = if (downloadedId != null) {
+        tracks.singleOrNull { it.downloaded_subtitle_id == downloadedId }?.index
+    } else index?.takeIf { wanted -> tracks.any { it.index == wanted } }
+}
 
 /**
  * Bridges plurx's delivery plan to one ExoPlayer, executing the mode the
@@ -145,8 +148,9 @@ class Controller internal constructor(
     initialAudioOffsetMs: Long = 0,
     retainedAudio: Long? = null,
     retainedSubtitle: SubtitleChoice? = null,
-    progressiveCaptionIntent: ProgressiveCaptionIntent = ProgressiveCaptionIntent(),
+    private val progressiveCaptionIntent: ProgressiveCaptionIntent = ProgressiveCaptionIntent(),
     subtitleTextIntent: SubtitleTextTranslationIntent = SubtitleTextTranslationIntent(),
+    private val refreshStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     private val replan: (Long, String, PlaybackQuality) -> Unit,
 ) {
     internal val diagnosticAuthorizationGeneration = Session.playbackAuthorization().generation
@@ -342,13 +346,15 @@ class Controller internal constructor(
      * `Always` against a server configured for `Auto`.
      */
     var selectedSubtitle: Long? = run {
+        val pendingAI = progressiveCaptionIntent.ai
+        val stored = pendingAI?.storedTrack
         val selected = when {
+            stored != null -> plan.subtitles.singleOrNull {
+                it.matchesAITrack(stored.downloaded_subtitle_id, stored.index)
+            }?.index
+            pendingAI != null -> null
             retainedSubtitle == null -> autoSubtitleSelection(plan.subtitles)
-            // "Off" is a choice; only a track that vanished falls back to policy.
-            retainedSubtitle.index == null -> null
-            else -> retainedSubtitle.index.takeIf { index ->
-                plan.subtitles.any { it.index == index }
-            }
+            else -> retainedSubtitle.resolve(plan.subtitles)
         }
         val track = plan.subtitles.firstOrNull { it.index == selected }
         selected.takeUnless {
@@ -708,6 +714,25 @@ class Controller internal constructor(
         directPlaybackEnhancement(plan.mode, plan.deliveredDynamicRange, plan.enhancement),
     )
     private var processingSkip: tv.plurx.app.data.ProcessingSkip? by mutableStateOf(null)
+
+    /**
+     * The pending upgrade's stage from the last control response. It is only
+     * ever shown for the generation [effectiveProcessingGeneration] currently
+     * holds, so every place that clears that generation (a seek, a new
+     * session, a stop) also hides it; [clearEnhancementStatus] drops it too.
+     */
+    private var reportedEnhancementStatus: tv.plurx.app.data.EnhancementStatus? by mutableStateOf(null)
+
+    /**
+     * What the player's one enhancement chip shows: a pending stage for the
+     * current generation while no processing report is current. The chip is
+     * gone once the upgrade is active (a current [effectiveProcessing]) or
+     * declined.
+     */
+    val enhancementStatus: tv.plurx.app.data.EnhancementStatus?
+        get() = reportedEnhancementStatus?.takeIf {
+            it.generation == effectiveProcessingGeneration && effectiveProcessing == null && it.chipWord != null
+        }
     var enhancement: tv.plurx.app.data.PlaybackEnhancement?
         get() = baseEnhancement?.explainingSkip(processingSkip, effectiveProcessingGeneration)
         private set(value) { baseEnhancement = value; processingSkip = null }
@@ -1105,9 +1130,13 @@ class Controller internal constructor(
     internal val progressiveCaptions = ProgressiveCaptions(
         api = { vm.api() }, scope = scope, cleanupScope = vm.viewModelScope,
         fileId = plan.fileId, intent = progressiveCaptionIntent,
-        sourceAudio = { selectedAudio }, sourcePosition = ::realPosition,
+        sourceAudio = { selectedAudio ?: plan.audio.singleOrNull()?.index }, sourcePosition = ::realPosition,
+        aiPosition = ::positionForPlaybackIntent,
         playerPosition = ::playerTimelinePositionMs, player = { player },
-        authorized = { Session.playbackAuthorization().generation == diagnosticAuthorizationGeneration },
+        authorized = run {
+            val generation = diagnosticAuthorizationGeneration
+            { Session.playbackAuthorization().generation == generation }
+        },
     )
 
     internal val subtitleTextTranslation = SubtitleTextTranslation(
@@ -1124,6 +1153,78 @@ class Controller internal constructor(
         if (!playbackControlBootstrapFence.isActive()) return
         if (!switchSubtitle(null, clearProgressive = false)) return
         progressiveCaptions.select(selection)
+    }
+
+    internal fun toggleAISubtitles(route: String = "auto", language: String? = null, onStoredTrack: (SubtitleChoice) -> Unit) {
+        if (!playbackControlBootstrapFence.isActive()) return
+        if (progressiveCaptions.aiSelected && route == "auto") {
+            switchSubtitle(null)
+            return
+        }
+        if (!switchSubtitle(null, clearProgressive = false)) return
+        persistAIStoredTrack = onStoredTrack
+        progressiveCaptions.startAI(route, language, ::useStoredAISubtitle)
+    }
+
+    internal fun resumeAISubtitles(onStoredTrack: (SubtitleChoice) -> Unit) {
+        persistAIStoredTrack = onStoredTrack
+        progressiveCaptions.resumeAI(::useStoredAISubtitle)
+    }
+
+    private var aiHandoffRequested: AISubtitlePlayback? = null
+    private var persistAIStoredTrack: ((SubtitleChoice) -> Unit)? = null
+    private var renderedAIRecipe: PlaybackRecipeOwnership.Claim? = null
+    private var readyEmbeddedAIRecipe: PlaybackRecipeOwnership.Claim? = null
+
+    private suspend fun useStoredAISubtitle(
+        choice: AISubtitlePlayback, id: String?, embeddedIndex: Long?,
+    ): Boolean {
+        if (!progressiveCaptions.ownsAI(choice)) return false
+        val existing = plan.subtitles.singleOrNull { it.matchesAITrack(id, embeddedIndex) }
+        if (existing != null) {
+            choice.storedTrack = existing
+            if (aiHandoffRequested !== choice && selectedSubtitle != existing.index) {
+                if (!switchSubtitle(existing.index, clearProgressive = false)) return false
+                aiHandoffRequested = choice
+            }
+            if (acknowledgeStoredAISubtitle()) return true
+            // A published decision row alone cannot prove the attached native
+            // master contains it. Once the master actually arrives, a missing
+            // rendition may use the same single refresh as a missing plan row.
+            val playlist = (player.currentManifest as? HlsManifest)?.multivariantPlaylist
+            if (id == null || directTransport || playlist == null ||
+                playlist.storedSubtitleFormatId(id) != null) return false
+        }
+        if (choice.requestStoredReplan()) scope.launch {
+            try { refreshStoredPlan(this@Controller, choice, id, embeddedIndex) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* The incumbent continues to show live cues. */ }
+        }
+        return false
+    }
+
+    private fun acknowledgeStoredAISubtitle(): Boolean {
+        val choice = progressiveCaptionIntent.ai ?: return false
+        val requested = choice.storedTrack ?: return false
+        if (!progressiveCaptions.ownsAI(choice) || textSelectionArmed) return false
+        val applied = selectionRecipe?.takeIf { recipeOwnership.canPresent(it) } ?: return false
+        val selected = trackFor(applied.recipe.subtitleIndex) ?: return false
+        if (!selected.matchesAITrack(requested.downloaded_subtitle_id, requested.index)) return false
+        if (applied.recipe.subtitleDelivery == SubtitleDelivery.Burn) {
+            if (renderedAIRecipe != applied) return false
+        } else {
+            if (!player.currentTracks.isTypeSelected(C.TRACK_TYPE_TEXT)) return false
+            if (selected.downloaded_subtitle_id != null && storedTextTarget(selected)?.let { (group, index) ->
+                player.currentTracks.groups.any { it.mediaTrackGroup == group && it.isTrackSelected(index) }
+            } != true) return false
+            if (applied.recipe.subtitleDelivery == SubtitleDelivery.NativeSession &&
+                selected.downloaded_subtitle_id == null && readyEmbeddedAIRecipe != applied) return false
+        }
+        val persist = persistAIStoredTrack ?: return false
+        persist(SubtitleChoice(selected.index, selected.downloaded_subtitle_id))
+        progressiveCaptions.off()
+        progressiveCaptions.loadAIOptions()
+        return true
     }
 
     private val pgsOverlay = AndroidPGSOverlayController(
@@ -1442,6 +1543,10 @@ class Controller internal constructor(
 
         /** Media3 calls this after output, unlike its pre-render metadata hook. */
         override fun onRenderedFirstFrame() {
+            if (progressiveCaptions.aiSelected) {
+                renderedAIRecipe = recipeOwnership.attached
+                acknowledgeStoredAISubtitle()
+            }
             establishedPlayback = true
             openStallTracker.reset()
             lastTimeToFirstFrameMs = playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs
@@ -1457,6 +1562,7 @@ class Controller internal constructor(
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            confirmSplitAudio(tracks)
             applyTextSelection()
             applyAudioSelection()
             completeRecipeExecution()
@@ -1637,6 +1743,7 @@ class Controller internal constructor(
         if (textSelectionArmed || audioSelectionArmed) return
         val recipe = selectionRecipe ?: return
         if (!recipeOwnership.selectionApplied(recipe)) return
+        acknowledgeStoredAISubtitle()
         val execution = recipeExecution ?: return
         if (execution.recipe != recipe || !recipeOwnership.canPresent(recipe) ||
             !playbackIntent.isCurrent(execution.sequence)
@@ -2383,21 +2490,86 @@ class Controller internal constructor(
         continuousAttempt = null
     }
 
+    private data class PendingSplitAudio(
+        val epoch: Long,
+        val session: String,
+        val player: ExoPlayer,
+        val authorization: Long,
+        val sequence: Long,
+        val recipe: PlaybackRecipeOwnership.Claim,
+        val option: SplitHlsAudio.Option,
+    )
+    private var pendingSplitAudio: PendingSplitAudio? = null
+    var confirmedSplitAudio by mutableStateOf<Long?>(null)
+        private set
+
+    private fun splitAudioOptions(tracks: Tracks = player.currentTracks): List<SplitHlsAudio.Option>? {
+        val session = sessionId ?: return emptyList()
+        val master = (player.currentManifest as? HlsManifest)?.multivariantPlaylist ?: return emptyList()
+        val origin = Session.playbackAuthorization().origin
+        fun owns(url: String) = preparedPlaylistOwnership(url, origin, session) == PreparedPlaylistOwnership.Owned
+        if (!owns(master.baseUri)) return emptyList()
+        return SplitHlsAudio.options(master, tracks, ::owns)
+    }
+
+    private fun confirmSplitAudio(tracks: Tracks) {
+        val observed = splitAudioOptions(tracks)?.singleOrNull { it.selected }
+        confirmedSplitAudio = observed?.sourceIndex
+        val pending = pendingSplitAudio ?: return
+        if (player !== pending.player || sessionId != pending.session || mediaMutationEpoch != pending.epoch ||
+            pending.authorization != Session.playbackAuthorization().generation ||
+            !playbackIntent.isCurrent(pending.sequence) || currentRecipe() != pending.recipe
+        ) {
+            pendingSplitAudio = null
+            return
+        }
+        if (observed?.sourceIndex != pending.option.sourceIndex ||
+            observed.group != pending.option.group || observed.index != pending.option.index
+        ) return
+        val transport = recipeOwnership.attachedTransport ?: return
+        pendingSplitAudio = null
+        recipeOwnership.attach(pending.recipe, transport)
+        armTrackSelections(pending.recipe)
+        markIntentExecuted(pending.sequence, pending.recipe, inPlace = true)
+    }
+
     fun switchAudio(index: Long) {
         if (!playbackControlBootstrapFence.isActive()) return
         if (index == selectedAudio) return
         val position = positionForPlaybackIntent()
+        val inheritedSeek = playbackIntent.needsSeekForInPlaceSelection()
+        val attached = recipeOwnership.attached
+        val attachedSession = sessionId
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         progressiveCaptions.off()
         selectedAudio = index
         refreshAutoCatalogForViewerRecipe()
         val pending = playbackIntent.beginSeek(position, position)
-        currentRecipe()
+        val recipe = currentRecipe()
         sampleTargetPresentationDeadline()
         val publicationEpoch = mediaMutationEpoch
+        val incumbent = player
+        val authorization = Session.playbackAuthorization().generation
         scope.launch {
-            if (publishIntent(pending, publicationEpoch = publicationEpoch)) restartAt(position, "audio")
+            if (!publishIntent(pending, publicationEpoch = publicationEpoch) ||
+                authorization != Session.playbackAuthorization().generation
+            ) return@launch
+            val sameMedia = attached?.recipe?.copy(audioIndex = index)?.hasSameMedia(recipe.recipe) == true
+            val alternate = if (!inheritedSeek && sameMedia && attachedSession != null &&
+                sessionId == attachedSession && player === incumbent && recipeOwnership.attached == attached
+            ) splitAudioOptions()?.singleOrNull { it.sourceIndex == index } else null
+            if (alternate == null || attachedSession == null) {
+                restartAt(position, "audio")
+                return@launch
+            }
+            pendingSplitAudio = PendingSplitAudio(publicationEpoch, attachedSession, incumbent, authorization,
+                pending.sequence, recipe, alternate)
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(alternate.group, alternate.index))
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .build()
+            confirmSplitAudio(player.currentTracks)
         }
     }
 
@@ -3095,8 +3267,12 @@ class Controller internal constructor(
     /** All downloaded tracks attach once, so selecting them stays an in-place renderer change. */
     private fun directMediaItem(uri: String): MediaItem = MediaItem.Builder().setUri(uri)
         .setSubtitleConfigurations(plan.subtitles.filter { it.source == "downloaded" && it.text }.map { track ->
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(Session.url(fileContext.path("subs/${track.index}.vtt"))))
-                .setId(downloadedCaptionId(track.index)).setMimeType(androidx.media3.common.MimeTypes.TEXT_VTT)
+            val id = track.downloaded_subtitle_id
+            val path = if (id != null && fileContext.reference == null)
+                fileContext.path("subs/stored.vtt", mapOf("track_id" to id))
+            else fileContext.path("subs/${track.index}.vtt")
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(Session.url(path)))
+                .setId(downloadedCaptionId(track.index, id)).setMimeType(androidx.media3.common.MimeTypes.TEXT_VTT)
                 .setLanguage(track.language).setLabel(track.title).build()
         }).build()
 
@@ -3142,12 +3318,17 @@ class Controller internal constructor(
                 .build()
             return
         }
-        val downloaded = trackFor(index)?.takeIf { it.source == "downloaded" && directTransport }
+        val downloaded = trackFor(index)?.takeIf { it.source == "downloaded" &&
+            (directTransport || it.downloaded_subtitle_id != null && fileContext.reference == null) }
         val target = if (downloaded != null) {
-            player.currentTracks.groups.asSequence().filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
-                (0 until group.length).asSequence().filter { group.getTrackFormat(it).id == downloadedCaptionId(index) }
-                    .map { group.mediaTrackGroup to it }
-            }.singleOrNull()
+            storedTextTarget(downloaded) ?: run {
+                // The master can predate publication of this track. Suppress a
+                // manifest default while the requested identity is unavailable.
+                if (!player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                return
+            }
         } else {
             val ordinal = if (recipe.subtitleDelivery == SubtitleDelivery.NativeSession) {
                 nativeSubtitleOrdinal(index, plan.subtitles)
@@ -3165,42 +3346,47 @@ class Controller internal constructor(
             .build()
     }
 
-    /**
-     * Pin the audio track the server said would play.
-     *
-     * Only direct play needs this, and only direct play may have it: the raw
-     * file carries every stream, so ExoPlayer picks one — and it picks with
-     * `setPreferredAudioLanguage`, a client-side language preference that can
-     * disagree with the server's `select_tracks` (the dual-audio anime rule
-     * selects Japanese original audio against an English preference). Leaving
-     * that unpinned would make the detail screen's default marker, and any
-     * pre-play choice the server answered with a `direct` verdict, describe a
-     * track other than the one on the speakers.
-     *
-     * Every other transport already delivers exactly one audio stream — the
-     * one the plan's `?audio=` or the session body's `audio` selected — so an
-     * override there would index into a list of one.
-     */
+    private fun storedTextTarget(track: SubTrack): Pair<TrackGroup, Int>? {
+        val id = track.downloaded_subtitle_id
+        val formatId = if (directTransport) downloadedCaptionId(track.index, id) else {
+            if (id == null) return null
+            val playlist = (player.currentManifest as? HlsManifest)?.multivariantPlaylist ?: return null
+            playlist.storedSubtitleFormatId(id) ?: return null
+        }
+        return player.currentTracks.exactTextTrack(formatId)
+    }
+
+    /** Pin the resolved soundtrack using the track identity the attached transport exposes. */
     private fun applyAudioSelection() {
         if (!audioSelectionArmed) return
         val index = selectionRecipe?.recipe?.audioIndex
-        if (index == null || !directTransport) {
-            audioSelectionArmed = false
-            return
+        val target = if (directTransport) {
+            if (index == null) {
+                audioSelectionArmed = false
+                return
+            }
+            val ordinal = embeddedAudioTrackIndex(index, plan.audio, embeddedLanguages(C.TRACK_TYPE_AUDIO))
+            ordinal?.let { trackAt(C.TRACK_TYPE_AUDIO, it) } ?: return
+        } else {
+            if (player.currentManifest == null && player.currentTracks.isEmpty) return
+            val options = splitAudioOptions() ?: return
+            val option = options.singleOrNull { it.sourceIndex == index }
+                ?: options.singleOrNull { it.default }
+            if (option == null) {
+                audioSelectionArmed = false
+                return
+            }
+            option.group to option.index
         }
-        val ordinal = embeddedAudioTrackIndex(index, plan.audio, embeddedLanguages(C.TRACK_TYPE_AUDIO))
-        // Nothing to select yet — the media is still being prepared, or the
-        // player never published this track. Stay armed and let the next
-        // onTracksChanged retry; ExoPlayer's own pick is the honest fallback
-        // for a track that is genuinely not there.
-        val target = ordinal?.let { trackAt(C.TRACK_TYPE_AUDIO, it) } ?: return
         audioSelectionArmed = !player.currentTracks.groups.any {
             it.mediaTrackGroup == target.first && it.isTrackSelected(target.second)
         }
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .setOverrideForType(TrackSelectionOverride(target.first, target.second))
-            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-            .build()
+        if (audioSelectionArmed) {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(target.first, target.second))
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .build()
+        }
     }
 
     /** The player's tracks of one type, flattened in publication order. */
@@ -3449,6 +3635,7 @@ class Controller internal constructor(
         val claim = playbackControlBootstrapFence.claim(hls.session_id)
         effectiveProcessing = null
         effectiveProcessingGeneration = null
+        reportedEnhancementStatus = null
         // Session-level, so it is taken even from a session the server does
         // not consider controllable; a processed delivery's badges stay hidden
         // there anyway because no effective-processing report can arrive.
@@ -3476,10 +3663,11 @@ class Controller internal constructor(
                 observe = ::playbackControlObservation,
                 linkReceipt = { if (playbackControlBootstrapFence.isCurrent(claim, sessionId)) currentLinkReceipt() else null },
                 onSubtitleReady = ::retryNativeSubtitleAfterReadiness,
-                onProcessingGeneration = { generation, report, skip ->
+                onProcessingGeneration = { generation, report, skip, status ->
                     effectiveProcessing = report?.takeIf { it.matches(generation, deliveredRange) }
                     effectiveProcessingGeneration = generation
                     processingSkip = skip?.takeIf { it.matches(generation) }
+                    reportedEnhancementStatus = status?.takeIf { effectiveProcessing == null && it.generation == generation }
                 },
                 onSubtitleUnavailable = {
                     if (selectedSubtitle != null) raiseDegradedNotice(SUBTITLE_UNAVAILABLE_NOTICE)
@@ -3597,6 +3785,8 @@ class Controller internal constructor(
                 restore = {
                     textSelectionArmed = true
                     applyTextSelection()
+                    readyEmbeddedAIRecipe = selectionRecipe
+                    acknowledgeStoredAISubtitle()
                 },
             )
         }
@@ -5846,6 +6036,8 @@ class Controller internal constructor(
             sessionId = successorSession
             startStatusPolling(successorSession)
         }
+        // The staged player may already have selected its tracks before we listened.
+        confirmSplitAudio(successor.currentTracks)
         // MediaSession.setPlayer waits for the successor's own proven frame
         // (settleCommitOnFirstFrame): until then the system transport keeps
         // the predecessor, which stays paused and is the rollback authority.
@@ -6046,6 +6238,7 @@ class Controller internal constructor(
         retiredPlayer = failedSuccessor
         retiredParkedAtMs = monotonicNowMs()
         player = predecessor.player
+        confirmSplitAudio(predecessor.player.currentTracks)
         mediaSessionRebindAwaitsFrame = false
         rebindMediaSessionTransport()
         preparedVideoSurfaces?.expose(predecessor.player) { collectRetiredPlayer() }
@@ -7089,17 +7282,11 @@ internal fun TrackMenu(
     onServerAudio: (Long) -> Unit,
     onServerSubtitle: (Long?) -> Unit,
     progressiveCaptions: ProgressiveCaptions,
-    onGenerateCaptions: (ProgressiveCaptionSelection) -> Unit,
-    subtitleTextTranslation: SubtitleTextTranslation,
-    onUseTranslatedCaption: (Long) -> Unit,
+    onAISubtitles: (String, String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    LaunchedEffect(progressiveCaptions, subtitleTextTranslation) {
-        progressiveCaptions.loadOptions(); subtitleTextTranslation.loadOptions()
-    }
-    var textSource by remember { mutableStateOf<tv.plurx.app.data.SubtitleTextSource?>(null) }
-    var textSourceLanguage by remember { mutableStateOf("") }
-    var captionLanguageTask by remember { mutableStateOf<CaptionMenuTask?>(null) }
+    LaunchedEffect(progressiveCaptions) { progressiveCaptions.loadAIOptions() }
+    var choosingSpokenLanguage by remember { mutableStateOf(false) }
     val tracks = player.currentTracks
     val audio = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
     val text = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
@@ -7180,8 +7367,8 @@ internal fun TrackMenu(
                 val serverOwnsSubtitles = serverSubtitles.isNotEmpty()
                 TrackRow(
                     label = "Off",
-                    selected = progressiveCaptions.selected == null && selectedServerSubtitle == null &&
-                        (serverOwnsSubtitles || !tracks.isTypeSelected(C.TRACK_TYPE_TEXT)),
+                    selected = progressiveCaptions.selected == null && !progressiveCaptions.aiSelected &&
+                        selectedServerSubtitle == null && (serverOwnsSubtitles || !tracks.isTypeSelected(C.TRACK_TYPE_TEXT)),
                     enabled = true,
                     modifier = initialFocusModifier(enabled = true),
                 ) {
@@ -7225,98 +7412,30 @@ internal fun TrackMenu(
                 }
             }
 
-            Text("Generate captions", style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(top = 14.dp, bottom = 4.dp))
-            CaptionMenuTask.entries.forEach { task ->
-                val profile = progressiveCaptions.options?.let { options -> runCatching {
-                    captionPreferredProfile(options.models, options.default_profile_id, task.wireValue,
-                        progressiveCaptions.selected?.profileId)
-                }.getOrNull() }
-                TrackRow(task.label, progressiveCaptions.selected?.task == task.wireValue, enabled = profile != null) {
-                    val known = progressiveCaptions.options?.audio_tracks?.singleOrNull { it.audio_ordinal == selectedServerAudio }
-                        ?.normalized_language?.takeIf { it in profile!!.input_languages }
-                    if (known != null) { onGenerateCaptions(ProgressiveCaptionSelection(task.wireValue, known, profile!!.profile_id)); onDismiss() }
-                    else captionLanguageTask = task
+            if (progressiveCaptions.aiSelected || progressiveCaptions.aiOptions?.let {
+                    it.allowed && it.existing_index == null && it.route != null
+                } == true) {
+                val label = if (progressiveCaptions.aiSelected) "Stop AI subtitles" else "AI subtitles"
+                TrackRow(label, progressiveCaptions.aiSelected, true) {
+                    onAISubtitles("auto", null)
+                    onDismiss()
                 }
-            }
-            captionLanguageTask?.let { task ->
-                Text("Choose the language spoken in the selected audio track", style = MaterialTheme.typography.bodySmall)
-                val languageProfile = progressiveCaptions.options?.let { options -> runCatching {
-                    captionPreferredProfile(options.models, options.default_profile_id, task.wireValue,
-                        progressiveCaptions.selected?.profileId)
-                }.getOrNull() }
-                languageProfile?.input_languages?.forEach { language ->
-                    TrackRow(languageName(language) ?: language, false, true) {
-                        onGenerateCaptions(ProgressiveCaptionSelection(task.wireValue, language, languageProfile.profile_id)); onDismiss()
-                    }
-                }
-            }
-            Text(progressiveCaptions.status, color = Muted, style = MaterialTheme.typography.bodySmall)
-            if (progressiveCaptions.selected != null) {
-                if (progressiveCaptions.options?.permissions?.stop == true) {
-                    TrackRow("Stop generation for everyone", false, true, onClick = progressiveCaptions::stop)
-                    val op = progressiveCaptions.operation
-                    val target = op?.let { runCatching { captionRetryTarget(it) }.getOrNull() }
-                    if (progressiveCaptions.hasPendingRetry) TrackRow("Resolve previous retry", false, true,
-                        onClick = progressiveCaptions::retry)
-                    else if (target != null) TrackRow("Resume / retry generation", false, true) { progressiveCaptions.retry(target) }
-                    else if (op == null) TrackRow("Retry generation request", false, true, onClick = progressiveCaptions::retry)
-                    op?.let { observed -> observed.failed_ranges.forEach { range ->
-                        if (observed.state == "partial" && range.retryable) {
-                            val rangeTarget = captionRetryTarget(observed, range)
-                            TrackRow("Retry failed range ${range.core_index + 1}", false, true) { progressiveCaptions.retry(rangeTarget) }
-                        } else if (!range.retryable) {
-                            Text("Range ${range.core_index + 1}: ${captionRangeFailureMessage(range.reason)}")
-                        }
-                    } }
-                    if (op?.failed_ranges_next_cursor != null) TrackRow("More failed ranges", false, true,
-                        onClick = progressiveCaptions::loadMoreFailedRanges)
-                }
-                TrackRow("Caption delay: ${progressiveCaptions.offsetMs} ms (−250 ms)", false, true) {
-                    progressiveCaptions.setOffset(progressiveCaptions.offsetMs - 250)
-                }
-                TrackRow("Caption delay: +250 ms", false, true) {
-                    progressiveCaptions.setOffset(progressiveCaptions.offsetMs + 250)
-                }
-                TrackRow("Reset caption delay", false, true) { progressiveCaptions.setOffset(0) }
-            }
-
-            Text("Translate an existing subtitle to English", style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(top = 14.dp, bottom = 4.dp))
-            subtitleTextTranslation.options?.subtitles?.forEach { source ->
-                TrackRow(source.title ?: source.language ?: "Subtitle ${source.index}", false,
-                    source.text_eligible && subtitleTextTranslation.options?.permissions?.create == true && !subtitleTextTranslation.busy) {
-                    val language = source.language?.takeIf { it.matches(Regex("[a-zA-Z]{2,3}")) }
-                    if (language != null) subtitleTextTranslation.translate(source.index, language)
-                    else { textSource = source; textSourceLanguage = "" }
-                }
-            }
-            textSource?.let { source ->
-                Text("Choose the language of this text subtitle", style = MaterialTheme.typography.bodySmall)
-                val languages = subtitleTextTranslation.options?.input_languages.orEmpty()
-                if (languages.isNotEmpty()) languages.forEach { language ->
-                    TrackRow(languageName(language) ?: language, false, true) {
-                        subtitleTextTranslation.translate(source.index, language); textSource = null
-                    }
-                } else {
-                    androidx.compose.material3.OutlinedTextField(value = textSourceLanguage,
-                        onValueChange = { textSourceLanguage = it.take(3) }, label = { Text("Source language code (2–3 letters)") })
-                    TrackRow("Translate this text subtitle", false, textSourceLanguage.matches(Regex("[a-zA-Z]{2,3}"))) {
-                        subtitleTextTranslation.translate(source.index, textSourceLanguage); textSource = null
-                    }
-                }
-            }
-            Text(subtitleTextTranslation.status, color = Muted, style = MaterialTheme.typography.bodySmall)
-            if (subtitleTextTranslation.options?.subtitles?.any { !it.text_eligible } == true) {
-                Text("Bitmap subtitles cannot use text translation. Generate or translate captions from audio instead.",
+                Text(if (progressiveCaptions.aiSelected) progressiveCaptions.status
+                    else progressiveCaptions.aiOptions?.label.orEmpty(),
                     color = Muted, style = MaterialTheme.typography.bodySmall)
-            }
-            if (subtitleTextTranslation.busy) TrackRow("Stop subtitle text translation", false, true,
-                onClick = subtitleTextTranslation::stop)
-            if (subtitleTextTranslation.job?.retryable == true) TrackRow("Retry subtitle text translation", false, !subtitleTextTranslation.submitting,
-                onClick = subtitleTextTranslation::retry)
-            if (subtitleTextTranslation.canUse) TrackRow("Use English translated subtitle", false, true) {
-                subtitleTextTranslation.use(onUseTranslatedCaption)
+                if (progressiveCaptions.aiSelected) {
+                    if (progressiveCaptions.aiRoute == "text") {
+                        TrackRow("Use the audio instead", false, true) { onAISubtitles("audio", null); onDismiss() }
+                    }
+                    TrackRow("Wrong language?", false, true) { choosingSpokenLanguage = !choosingSpokenLanguage }
+                    if (choosingSpokenLanguage) {
+                        listOf("en", "de", "es", "fr", "it", "pt", "ja", "ko", "zh", "ar", "tr").forEach { language ->
+                            TrackRow(languageName(language) ?: language, false, true) { onAISubtitles("audio", language); onDismiss() }
+                        }
+                    }
+                    TrackRow("Earlier by 250 ms", false, true) { progressiveCaptions.setOffset(progressiveCaptions.offsetMs - 250) }
+                    TrackRow("Later by 250 ms", false, true) { progressiveCaptions.setOffset(progressiveCaptions.offsetMs + 250) }
+                }
             }
 
             if (audio.isEmpty() && text.isEmpty() && serverAudio.isEmpty() && serverSubtitles.isEmpty()) {
@@ -7390,7 +7509,8 @@ internal fun serverAudioLabel(track: AudioTrack): String = listOfNotNull(
     track.codec.uppercase(),
 ).distinct().joinToString(" · ").ifBlank { "Audio" }
 
-internal fun serverSubtitleLabel(track: SubTrack): String = listOfNotNull(
+internal fun serverSubtitleLabel(track: SubTrack): String =
+    if (track.ai) (languageName(track.language) ?: "English") + " · AI" else listOfNotNull(
     languageName(track.language),
     track.title,
     if (isForcedSubtitle(track)) "Forced" else null,

@@ -4,6 +4,30 @@
 const SHARED_ARTWORK=(()=>{
   const ASSET=15*1024*1024,PIXELS=16*1024*1024;
   let proofs=new WeakMap();const importRetirements=new Map();
+  const posters=new Map(),posterLimit=12*1024*1024;
+  const libraryLabels=new Map(),freshnessMs=30000;
+  function recent(provedAt){const age=Date.now()-provedAt;return age>=0&&age<=freshnessMs;}
+  let posterBytes=0;
+  function removePoster(key){
+    const entry=posters.get(key);
+    if(entry){posterBytes-=entry.blob.size;posters.delete(key);}
+  }
+  function takePoster(key){
+    const entry=posters.get(key);
+    if(entry){posters.delete(key);posters.set(key,entry);}
+    return entry;
+  }
+  function rememberPoster(key,entry){
+    if(entry.blob.size>posterLimit)return;
+    removePoster(key);
+    while(posters.size>=128||posterBytes+entry.blob.size>posterLimit)removePoster(posters.keys().next().value);
+    posters.set(key,entry);posterBytes+=entry.blob.size;
+  }
+  function posterKey(ctx){
+    if(!ctx.row.cache_key||!recent(ctx.capture.provedAt))return null;
+    const {auth,origin}=ctx.capture;
+    return JSON.stringify([auth,origin,ctx.key,ctx.row.cache_key]);
+  }
   const canvasOwners=new WeakMap(),contexts=new Map(),latest=new Map(),jobs=new Set(),unresolved=new Set(),observed=new Set(),metadataJobs=new Set();
   let observer=null,rescan=false;
   let serial=0;
@@ -23,15 +47,24 @@ const SHARED_ARTWORK=(()=>{
     const id="(?:0|[1-9][0-9]{0,18})",uuid="[0-9a-f-]{36}";
     if(!new RegExp(`^/shared/(?:libraries|continue-watching|imports/${uuid}/(?:libraries|continue-watching|items/${id}(?:/children)?|libraries/${id}/items))$`).test(url.pathname))throw new Error("Invalid Shared metadata route");
     if(url.pathname.startsWith("/shared/imports/")){const parts=url.pathname.split("/");sharedCatalogueUuid(parts[3]);if(parts[4]==="items"||parts[4]==="libraries"&&parts.length>5)sharedCatalogueId(parts[5]);}
-    const allowed=url.pathname.includes("/items")?["q","cursor","limit"]:url.pathname.endsWith("continue-watching")?["limit"]:[];
+    const allowed=/\/libraries\/[0-9]+\/items$/.test(url.pathname)?["q","cursor","limit","sort","show"]:url.pathname.includes("/items")?["q","cursor","limit"]:url.pathname.endsWith("continue-watching")?["limit"]:[];
     for(const key of url.searchParams.keys())if(!allowed.includes(key)||url.searchParams.getAll(key).length!==1)throw new Error("Invalid Shared metadata query");
-    const limit=url.searchParams.get("limit"),q=url.searchParams.get("q"),cursor=url.searchParams.get("cursor");
-    if(limit!==null&&!/^(?:100|200)$/.test(limit)||q!==null&&(q.length>512||/[\u0000-\u001f\u007f]/.test(q))||cursor!==null&&(!cursor||cursor.length>4096))throw new Error("Invalid Shared metadata query");
+    const limit=url.searchParams.get("limit"),q=url.searchParams.get("q"),cursor=url.searchParams.get("cursor"),sort=url.searchParams.get("sort"),show=url.searchParams.get("show");
+    if(sort!==null&&!["added","year","resolution"].includes(sort)||show!==null&&!["unwatched","inprogress","watched"].includes(show))throw new Error("Invalid Shared metadata query");
+    if(limit!==null&&!/^(?:12|100|200)$/.test(limit)||q!==null&&(q.length>512||/[\u0000-\u001f\u007f]/.test(q))||cursor!==null&&(!cursor||cursor.length>4096))throw new Error("Invalid Shared metadata query");
     return path;
   }
-  async function metadata(path,capture){
+  async function metadata(path,capture,reuseLibraryLabels=false){
     metadataPath(path);if(!current(capture))throw new Error("stale shared catalogue");
-    const operation={capture,importId:path.startsWith("/shared/imports/")?path.split("/")[3]:null,controller:new AbortController(),reader:null};metadataJobs.add(operation);
+    const importId=path.startsWith("/shared/imports/")?path.split("/")[3]:null;
+    const isLibraryLabels=importId&&path===`/shared/imports/${importId}/libraries`;
+    if(isLibraryLabels&&reuseLibraryLabels){
+      // The route already fetched current assignments. Reuse display labels
+      // while the item page still performs its own authorized catalogue read.
+      const saved=libraryLabels.get(importId);
+      if(saved&&saved.auth===capture.auth&&saved.origin===capture.origin&&recent(saved.provedAt))return saved.reply;
+    }
+    const operation={capture,importId,controller:new AbortController(),reader:null};metadataJobs.add(operation);
     try{
     const expected=new URL(origin(capture)+"/api/v1"+path).href,response=await api(path,{raw:true,signal:operation.controller.signal});
     if(operation.controller.signal.aborted||!current(capture)||response.redirected||response.url!==expected){await response.body?.cancel();throw new Error("stale or redirected Shared metadata");}
@@ -42,9 +75,14 @@ const SHARED_ARTWORK=(()=>{
     catch(error){await reader.cancel().catch(()=>{});throw error;}finally{operation.reader=null;reader.releaseLock();}
     if(operation.controller.signal.aborted||!current(capture))throw new Error("stale shared catalogue");
     const bytes=new Uint8Array(length);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
-    const reply=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)),proof=Object.freeze({...capture});
+    const reply=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)),proof=Object.freeze({...capture,provedAt:Date.now()});
     const record=item=>{if(item&&typeof item==="object"&&item.source==="shared")proofs.set(item,Object.freeze({...proof,sourceRetirement:importRetirements.get(item.reference?.import_id)||0}));};
     record(reply.item);if(Array.isArray(reply.items)){for(const row of reply.items){record(row);record(row?.item);}}
+    if(isLibraryLabels&&length<=65536){
+      libraryLabels.delete(importId);
+      if(libraryLabels.size>=32)libraryLabels.delete(libraryLabels.keys().next().value);
+      libraryLabels.set(importId,{reply,auth:proof.auth,origin:proof.origin,provedAt:proof.provedAt});
+    }
     return reply;
     }finally{metadataJobs.delete(operation);}
   }
@@ -52,7 +90,8 @@ const SHARED_ARTWORK=(()=>{
     const values=item.art??[];if(!Array.isArray(values)||values.length>8)throw new Error("Invalid Shared artwork");
     const seen=new Set(),prefix=`/api/v1/shared/imports/${ref.import_id}/art/`;
     const copied=values.map(row=>{if(!row||!["poster","backdrop"].includes(row.kind)||!["original","w300","w500","w780"].includes(row.variant)||typeof row.url!=="string"||!row.url.startsWith(prefix)||!/^[A-Za-z0-9_-]{272}$/.test(row.url.slice(prefix.length)))throw new Error("Invalid Shared artwork");
-      const key=row.kind+"|"+row.variant;if(seen.has(key))throw new Error("Duplicate Shared artwork");seen.add(key);return Object.freeze({kind:row.kind,variant:row.variant,url:row.url});});
+      const key=row.kind+"|"+row.variant;if(seen.has(key))throw new Error("Duplicate Shared artwork");seen.add(key);const cache_key=row.kind==="poster"&&row.variant==="w300"&&typeof row.cache_key==="string"&&/^[0-9a-f]{64}$/.test(row.cache_key)?row.cache_key:null;
+      return Object.freeze({kind:row.kind,variant:row.variant,url:row.url,cache_key});});
     for(const [key,kind,variant]of [["poster_url","poster","w300"],["backdrop_url","backdrop","w780"]]){
       const alias=item[key];if(alias!==null&&alias!==undefined&&!copied.some(row=>row.kind===kind&&row.variant===variant&&row.url===alias))throw new Error("Invalid Shared artwork alias");}
     return copied;
@@ -65,7 +104,12 @@ const SHARED_ARTWORK=(()=>{
     if(job.canvasLease){try{if(!owns)throw new Error("Canvas ownership changed");job.canvas.width=0;job.canvas.height=0;if(job.canvas.width!==0||job.canvas.height!==0)throw new Error("Canvas retirement unconfirmed");job.canvasLease.release();}catch(error){unresolved.add({resource:job.canvas,lease:job.canvasLease});}job.canvasLease=null;}
     if(owns){delete job.canvas.dataset.sharedArtReady;canvasOwners.delete(job.canvas);}jobs.delete(job);
   }
-  function retire(importId=null){if(importId===null){proofs=new WeakMap();importRetirements.clear();}else{if(importRetirements.size>=8192&&!importRetirements.has(importId)){retire();return;}importRetirements.set(importId,(importRetirements.get(importId)||0)+1);}
+  function retire(importId=null,keepPosters=false){
+    if(!keepPosters){
+      if(importId===null)libraryLabels.clear();else libraryLabels.delete(importId);
+      for(const [key,entry] of posters)if(importId===null||entry.importId===importId)removePoster(key);
+    }
+    if(importId===null){proofs=new WeakMap();importRetirements.clear();}else{if(importRetirements.size>=8192&&!importRetirements.has(importId)){retire();return;}importRetirements.set(importId,(importRetirements.get(importId)||0)+1);}
     for(const operation of metadataJobs)if(importId===null||operation.importId===importId){operation.controller.abort();void operation.reader?.cancel().catch(()=>{});}if(importId===null){observer?.disconnect();observed.clear();}
     for(const job of [...jobs])if(importId===null||job.ctx.reference.import_id===importId)retireJob(job);
     for(const [id,ctx]of contexts)if(importId===null||ctx.reference.import_id===importId){contexts.delete(id);if(latest.get(ctx.key)===ctx)latest.delete(ctx.key);}}
@@ -76,7 +120,7 @@ const SHARED_ARTWORK=(()=>{
     if(!row)return "";const proof=proofs.get(item);if(!proof||proof.sourceRetirement!==(importRetirements.get(ref.import_id)||0)||!capture||!equal(proof,capture)||!current(capture))throw new Error("Artwork requires authenticated B metadata");
     origin(capture);const key=JSON.stringify([ref.import_id,ref.server_id,ref.catalogue_epoch,ref.library_id,ref.item_id,backdrop]);
     let ctx=latest.get(key);
-    if(!ctx||ctx.row.url!==row.url||!equal(ctx.capture,capture)){
+    if(!ctx||ctx.row.url!==row.url||ctx.row.cache_key!==row.cache_key||!equal(ctx.capture,capture)){
       if(ctx){for(const job of [...jobs])if(job.ctx===ctx)retireJob(job);contexts.delete(ctx.id);}
       if(contexts.size>=8192)throw new Error("Shared artwork presentation capacity reached");
       ctx=Object.freeze({id:"sa-"+(++serial),key,reference:ref,row,capture:Object.freeze({...proof}),maximum:backdrop?780:300});contexts.set(ctx.id,ctx);latest.set(key,ctx);
@@ -110,10 +154,7 @@ const SHARED_ARTWORK=(()=>{
   }
   // Retry-After is whole seconds from B; bounded so a bad header cannot park a poster.
   function retryAfterMs(value){const n=/^\d{1,3}$/.test(value??"")?Number(value):1;return Math.min(n,10)*1000;}
-  async function load(job){
-    let credit=null;
-    try{
-      if(!live(job.ctx)||typeof createImageBitmap!=="function")throw new Error("Shared artwork decoder unavailable");credit=compressed.take(ASSET*2);job.canvas.dataset.sharedArtAttempted="true";
+  async function download(job){
       const target=origin(job.ctx.capture)+job.ctx.row.url;
       /** @type {RequestInit} */
       const init={headers:{authorization:"Bearer "+job.ctx.capture.token},signal:job.controller.signal,credentials:"omit",redirect:"error",cache:"no-store"};
@@ -134,16 +175,29 @@ const SHARED_ARTWORK=(()=>{
       try{for(;;){const part=await reader.read();if(part.done)break;if(!live(job.ctx)||job.controller.signal.aborted||part.value.byteLength>ASSET-length)throw new Error("Shared artwork response unavailable");buffer.set(part.value,length);length+=part.value.byteLength;}}
       catch(error){await reader.cancel().catch(()=>{});throw error;}finally{job.reader=null;reader.releaseLock();}
       if(!length||!live(job.ctx)||job.controller.signal.aborted)throw new Error("stale Shared artwork");
-      const bounds=dimensions(buffer.subarray(0,length),mime),scale=Math.min(1,job.ctx.maximum/Math.max(bounds.width,bounds.height));
+      const bytes=buffer.subarray(0,length);
+      return {blob:new Blob([bytes],{type:mime}),bounds:dimensions(bytes,mime),importId:job.ctx.reference.import_id,cacheKey:response.headers.get("x-plurx-art-cache-key")};
+  }
+  async function load(job){
+    let credit=null;
+    try{
+      if(!live(job.ctx)||typeof createImageBitmap!=="function")throw new Error("Shared artwork decoder unavailable");
+      const key=posterKey(job.ctx),cached=key?takePoster(key):null;
+      credit=compressed.take(cached?cached.blob.size:ASSET*2);
+      job.canvas.dataset.sharedArtAttempted="true";
+      const entry=cached||await download(job),bounds=entry.bounds;
+      if(!live(job.ctx)||job.controller.signal.aborted)throw new Error("stale Shared artwork");
+      const scale=Math.min(1,job.ctx.maximum/Math.max(bounds.width,bounds.height));
       // Eight bytes per output pixel is a logical allowance. Browser backing
       // formats/decoder workspace are opaque and need separate runtime evidence.
       job.bitmapLease=pixels.take(job.ctx.maximum*job.ctx.maximum*8);
-      job.bitmap=await createImageBitmap(new Blob([buffer.subarray(0,length)],{type:mime}),{resizeWidth:Math.max(1,Math.floor(bounds.width*scale)),resizeHeight:Math.max(1,Math.floor(bounds.height*scale)),resizeQuality:"high"});
+      job.bitmap=await createImageBitmap(entry.blob,{resizeWidth:Math.max(1,Math.floor(bounds.width*scale)),resizeHeight:Math.max(1,Math.floor(bounds.height*scale)),resizeQuality:"high"});
       if(!live(job.ctx)||job.controller.signal.aborted||job.bitmap.width<1||job.bitmap.height<1||job.bitmap.width>job.ctx.maximum||job.bitmap.height>job.ctx.maximum)throw new Error("Shared artwork decoder changed dimensions");
       job.canvasLease=pixels.take(job.bitmap.width*job.bitmap.height*8);job.canvas.width=job.bitmap.width;job.canvas.height=job.bitmap.height;
       const draw=job.canvas.getContext("2d",{colorSpace:"srgb"});if(!draw)throw new Error("Shared artwork canvas unavailable");draw.drawImage(job.bitmap,0,0);
       job.bitmap.close();if(job.bitmap.width!==0||job.bitmap.height!==0)throw new Error("Bitmap retirement unconfirmed");job.bitmap=null;job.bitmapLease.release();job.bitmapLease=null;
-      if(!live(job.ctx)||job.controller.signal.aborted)throw new Error("stale Shared artwork");job.canvas.dataset.sharedArtReady="true";
+      if(!live(job.ctx)||job.controller.signal.aborted)throw new Error("stale Shared artwork");if(!cached&&key&&entry.cacheKey===job.ctx.row.cache_key&&posterKey(job.ctx)===key)rememberPoster(key,entry);
+      job.canvas.dataset.sharedArtReady="true";
     }catch(error){const owns=canvasOwners.get(job.canvas)===job,cancelled=job.controller.signal.aborted;retireJob(job);if(owns){if(cancelled||!credit&&error.sharedArtCapacity)delete job.canvas.dataset.sharedArtAttempted;else job.canvas.dataset.sharedArtAttempted="true";}}
     finally{credit?.release();if(!job.bitmap&&job.bitmapLease){job.bitmapLease.release();job.bitmapLease=null;}if(credit)schedule();}
   }
@@ -161,6 +215,6 @@ const SHARED_ARTWORK=(()=>{
       const job={canvas,ctx,controller:new AbortController(),response:null,reader:null,bitmap:null,bitmapLease:null,canvasLease:null};canvasOwners.set(canvas,job);jobs.add(job);void load(job);
     }
   }
-  return Object.freeze({metadata,markup,hydrate,retire,snapshot(){return {compressed:compressed.snapshot(),pixels:pixels.snapshot(),jobs:jobs.size,contexts:contexts.size,unresolved:unresolved.size,metadata:metadataJobs.size};}});
+  return Object.freeze({metadata,markup,hydrate,retire,snapshot(){return {compressed:compressed.snapshot(),pixels:pixels.snapshot(),jobs:jobs.size,contexts:contexts.size,unresolved:unresolved.size,metadata:metadataJobs.size,posterBytes};}});
 })();
-function sharedArtworkRetire(){SHARED_ARTWORK.retire();}
+function sharedArtworkRetire(keepPosters=false){SHARED_ARTWORK.retire(null,keepPosters);}

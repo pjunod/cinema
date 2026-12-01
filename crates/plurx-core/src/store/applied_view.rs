@@ -97,6 +97,10 @@ pub const SHARING_WATCH_TABLES: &[&str] = &[
     "sharing_assignments",
 ];
 
+/// Tables that invalidate the finite trial's capture census once applied.
+#[cfg(target_os = "linux")]
+pub(super) const DVR_TRIAL_WATCH_TABLES: [&str; 2] = ["dvr_recordings", "dvr_rules"];
+
 /// Registered tables whose revision moves on a deleted row only: every
 /// active device rewrites its token each minute, and only a removed token
 /// ends a recipient's authority (its idle expiry is a time term).
@@ -110,6 +114,9 @@ pub const WORK_WATCH_TABLES: &[&str] = &["offline_source_probes", "offline_packa
 #[cfg(feature = "hiqlite-store")]
 pub const PEER_AUTH_WATCH_TABLES: &[&str] = &["cluster_node_activity_keys"];
 
+/// A durable library receipt's terminal status changes in its waiter row.
+pub const LIBRARY_RECEIPT_WATCH_TABLE: &str = "background_job_waiters";
+
 /// Every table the applied mark registers, in slot order.
 pub fn applied_mark_tables() -> impl Iterator<Item = &'static str> {
     let tables = APPLIED_VIEW_TABLES.iter().chain(SHARING_WATCH_TABLES);
@@ -118,7 +125,13 @@ pub fn applied_mark_tables() -> impl Iterator<Item = &'static str> {
     let tables = tables.chain(WORK_WATCH_TABLES);
     #[cfg(feature = "hiqlite-store")]
     let tables = tables.chain(PEER_AUTH_WATCH_TABLES);
-    tables.copied()
+    let tables = tables.copied().chain([LIBRARY_RECEIPT_WATCH_TABLE]);
+    #[cfg(feature = "hiqlite-store")]
+    let tables = tables.chain(["cluster_node_capabilities"]);
+    // Linux DVR trial watches follow every shared slot.
+    #[cfg(target_os = "linux")]
+    let tables = tables.chain(DVR_TRIAL_WATCH_TABLES);
+    tables
 }
 
 /// A table observer's wait for its next look. Armed before the
@@ -526,6 +539,8 @@ impl TableFloors {
 /// trigger's `WHEN` requires of the firing statement (`None`: any write
 /// arms). A census over every trigger definition keeps this list true.
 pub(crate) const SETTINGS_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
+    // The compatibility state trigger mirrors legacy subtitle settings.
+    ("ai_subtitle_compat_state", None),
     // `subtitle_translation_settings_saved` (subtitle_translation.sql).
     ("subtitle_translation_commands", None),
     // `subtitle_managed_config_write` (subtitle_managed_schema.sql):
@@ -1129,7 +1144,7 @@ impl AppliedView {
     }
 
     /// Arm a [`SharingWatch`] over `tables` (each from
-    /// [`SHARING_WATCH_TABLES`] or [`APPLIED_VIEW_TABLES`]).
+    /// [`applied_mark_tables`]).
     #[must_use]
     pub fn sharing_watch(&self, tables: &[&str]) -> SharingWatch {
         self.watch(tables)
@@ -1718,13 +1733,29 @@ mod tests {
         );
         #[cfg(feature = "hiqlite-store")]
         {
-            assert_eq!(tables.len(), 20);
+            // 22 shared slots; on Linux the finite DVR trial's two capture
+            // census watches (34eecfab4) follow every one of them.
+            let linux_trial_slots = if cfg!(target_os = "linux") { 2 } else { 0 };
+            assert_eq!(tables.len(), 22 + linux_trial_slots);
             assert_eq!(
                 &tables[17..19],
                 &["offline_source_probes", "offline_packages"]
             );
             assert_eq!(tables[19], "cluster_node_activity_keys");
+            assert_eq!(tables[20], "background_job_waiters");
+            assert_eq!(tables[21], "cluster_node_capabilities");
         }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            &tables[tables.len() - 2..],
+            &super::DVR_TRIAL_WATCH_TABLES,
+            "the DVR trial watches follow every shared slot"
+        );
+        #[cfg(not(feature = "hiqlite-store"))]
+        assert_eq!(
+            tables[tables.len() - if cfg!(target_os = "linux") { 3 } else { 1 }],
+            "background_job_waiters"
+        );
         assert!(tables.len() <= 32, "fork applied mark slot capacity");
         assert!(
             !super::TableWatch::Interval.unchanged(),

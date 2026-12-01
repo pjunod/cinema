@@ -267,6 +267,31 @@ def renderer_facts(mapper, target_nits=None):
     return {"kind": kind, "label": mapper, "target_nits": nits}
 
 
+PENDING_STAGES = {"first_frame": "starting", "qualifying": "qualifying", "preparing": "preparing"}
+
+
+def pending_enhancement(session):
+    """The pending upgrade's stage for this generation (`enhancementStatusFromWire`).
+
+    One pill while an upgrade is pending and no processing report is current;
+    None once it is active or declined (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md).
+    """
+    if not isinstance(session, dict):
+        return None
+    status = session.get("enhancement_status")
+    control = session.get("control")
+    generation = control.get("generation") if isinstance(control, dict) else None
+    if not isinstance(status, dict) or not isinstance(generation, str) or not generation \
+            or status.get("generation") != generation or status.get("stage") not in PENDING_STAGES \
+            or session.get("effective_processing"):
+        return None
+    blocking = status.get("blocking") if isinstance(status.get("blocking"), dict) else {}
+    waits = {"job": "waiting for the title scan", "slot_trial": "a short trial in a processing slot, not a job",
+             "awaiting_first_frame": "waiting for the first frame"}.get(blocking.get("type"))
+    return {"stage": status["stage"], "label": f"Enhancement · {PENDING_STAGES[status['stage']]}", "waits": waits}
+
+
 def video_facts(decision, session, mapper, target_nits=None):
     return {"source": source_facts(decision), "enhancement": server_enhancement(session),
+            "pending": pending_enhancement(session),
             "renderer": renderer_facts(mapper, target_nits), "provenance": provenance_facts(session)}

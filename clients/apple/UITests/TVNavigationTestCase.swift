@@ -71,10 +71,14 @@ class TVNavigationTestCase: XCTestCase {
         let address = app.textFields.firstMatch
         reachForSetup(address, in: app, limit: 8)
         assertFocus(address, in: app, context: "Fixture server address")
-        let previous = address.value as? String ?? ""
+        // An empty tvOS text field exposes its placeholder as its value. Delete
+        // only real text before entering the fixture address.
+        let value = address.value as? String ?? ""
+        let previous = value == address.placeholderValue ? "" : value
         remote.press(.select)
         typeInSystemKeyboard(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + origin, in: app)
         dismissKeyboard(in: app)
+        XCTAssertEqual(app.textFields.firstMatch.value as? String, origin, "The fixture address must be committed")
         let connect = app.buttons["Connect"]
         reachForSetup(connect, in: app, limit: 8)
         assertFocus(connect, in: app, context: "Connect to fixture server")

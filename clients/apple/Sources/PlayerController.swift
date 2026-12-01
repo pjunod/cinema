@@ -24,14 +24,7 @@ final class PlayerController: ObservableObject {
     struct MediaSelectionPreparation {
         var native: @MainActor (Int?, [SubtitleTrack], AVPlayerItem) async -> PreparedNativeSelection = {
             index, tracks, item in
-            let group = try? await item.asset.loadMediaSelectionGroup(for: .legible)
-            return PreparedNativeSelection(
-                hasSubtitleOptions: group?.options.contains { $0.mediaType == .subtitle } ?? false,
-                apply: {
-                    guard let group else { return index == nil }
-                    return PlayerController.selectNativeSubtitle(index, tracks: tracks, in: group, of: item)
-                }
-            )
+            await prepareNative(index, tracks, item, exact: false)
         }
         var audio: @MainActor (String, AVPlayerItem) async -> (@MainActor () -> Void)? = { language, item in
             guard let group = try? await item.asset.loadMediaSelectionGroup(for: .audible) else { return nil }
@@ -41,6 +34,21 @@ final class PlayerController: ObservableObject {
             )
             guard let option = preferred.first else { return nil }
             return { item.select(option, in: group) }
+        }
+        var exactNative: @MainActor (Int, [SubtitleTrack], AVPlayerItem) async -> PreparedNativeSelection = {
+            index, tracks, item in await prepareNative(index, tracks, item, exact: true)
+        }
+
+        @MainActor private static func prepareNative(_ index: Int?, _ tracks: [SubtitleTrack],
+                                                      _ item: AVPlayerItem, exact: Bool) async -> PreparedNativeSelection {
+            let group = try? await item.asset.loadMediaSelectionGroup(for: .legible)
+            return PreparedNativeSelection(
+                hasSubtitleOptions: group?.options.contains { $0.mediaType == .subtitle } ?? false,
+                apply: {
+                    guard let group else { return index == nil }
+                    return PlayerController.selectNativeSubtitle(index, tracks: tracks, in: group, of: item, exact: exact)
+                }
+            )
         }
     }
 
@@ -178,6 +186,11 @@ final class PlayerController: ObservableObject {
         self.resumeNow = resumeNow
         self.waitResumeSample = waitResumeSample
         textTranslationObservation = subtitleTextTranslation.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        captionOutputObservation = progressiveCaptions.$selected.removeDuplicates().dropFirst().sink { [weak self] selected in
+            guard let self else { return }
+            if !selected { self.manualStoredAIChoice = nil }
+            self.player.allowsExternalPlayback = !selected && !self.pgsOverlayIsActive
+        }
         progressiveCaptionObservation = progressiveCaptions.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
@@ -521,14 +534,28 @@ final class PlayerController: ObservableObject {
     let subtitleTextTranslation = SubtitleTextTranslation()
     private var textTranslationObservation: AnyCancellable?
     private var progressiveCaptionObservation: AnyCancellable?
+    private var captionOutputObservation: AnyCancellable?
     private var progressiveCaptionTask: Task<Void, Never>?
+    private var manualStoredAIChoice: (viewer: String, request: UUID)?
+    // New ordinary sessions have fresh catalogs. Carry the handoff identity
+    // until a different subtitle choice takes ownership.
+    private var handedOffSubtitleID: String?
     var progressiveCaptionOutputSelected: Bool { progressiveCaptions.selected || progressiveCaptionTask != nil }
     var captionIntent: CaptionIntent {
         if progressiveCaptions.selected { return .progressive(progressiveCaptions.assetId) }
         return selectedSubtitle.map(CaptionIntent.source) ?? .off
     }
-    @Published private(set) var selectedSubtitle: Int?
+    @Published private(set) var selectedSubtitle: Int? {
+        didSet { if oldValue != selectedSubtitle { handedOffSubtitleID = nil } }
+    }
     @Published private(set) var selectedAudio: Int?
+    private var pendingSplitAudio: Int?
+    @Published private var confirmedSplitAudio: (item: ObjectIdentifier, index: Int)?
+    var selectedSplitAudioRendition: String? {
+        guard let item = player.currentItem, let confirmedSplitAudio,
+              confirmedSplitAudio.item == ObjectIdentifier(item) else { return nil }
+        return "a\(confirmedSplitAudio.index)"
+    }
     @Published private(set) var selectedHeight: Int?
     /// `nil` height means either Auto or Original. Keep the viewer's explicit
     /// no-encode choice distinct so control and replacement bodies do not
@@ -565,6 +592,11 @@ final class PlayerController: ObservableObject {
     private var processingSkip: ProcessingSkip? {
         didSet { projectPlaybackEnhancement() }
     }
+    /// The pending upgrade's stage for the current control generation, which
+    /// the player's one enhancement chip shows. It is a readout like
+    /// `processingSkip`: nothing here decides, starts or waits on anything.
+    /// A new session answer drops it with the previous session's skip report.
+    @Published private(set) var enhancementStatus: EnhancementStatus?
     private func projectPlaybackEnhancement() {
         let projected = basePlaybackEnhancement?.explainingSkip(
             processingSkip, generation: effectiveProcessingGeneration)
@@ -573,6 +605,7 @@ final class PlayerController: ObservableObject {
     /// A new session answer replaces the old one and its skip report.
     private func adoptPlaybackEnhancement(_ enhancement: PlaybackEnhancement?) {
         processingSkip = nil
+        if enhancementStatus != nil { enhancementStatus = nil }
         basePlaybackEnhancement = enhancement
     }
     @Published private(set) var deliveredRange: String?
@@ -2057,6 +2090,7 @@ final class PlayerController: ObservableObject {
         invalidateResumeAttempt(outcome: "viewer-action")
         let superseded = viewerActionEpoch
         viewerActionEpoch &+= 1
+        pendingSplitAudio = nil
         autoTransferPressure.clear(notBeforeMs: PlaybackControlSession.monotonicMs())
         latestAutoCompletedTransfer = nil
         autoMildSamples = 0
@@ -2925,6 +2959,21 @@ final class PlayerController: ObservableObject {
             showPlaybackNotice(Self.hdrSubtitleNotice)
             return
         }
+        if let viewer = progressiveCaptions.aiPlaybackId, let index,
+           let track = subtitles.first(where: { $0.index == index }), track.isNativeHLS,
+           let id = track.downloadedSubtitleId {
+            let request = UUID(), action = viewerActionEpoch
+            manualStoredAIChoice = (viewer, request)
+            Task {
+                guard viewerActionEpoch == action, progressiveCaptions.aiPlaybackId == viewer else { return }
+                if !(await useStoredAISubtitle(id, embeddedIndex: nil, manualRequest: request)),
+                   viewerActionEpoch == action, progressiveCaptions.aiPlaybackId == viewer,
+                   manualStoredAIChoice?.request == request {
+                    showPlaybackNotice("That saved subtitle track could not be turned on.")
+                }
+            }
+            return
+        }
         // Only an admitted subtitle choice can displace generated captions.
         retireProgressiveCaptionSelection()
         progressiveCaptions.deselect()
@@ -3082,12 +3131,52 @@ final class PlayerController: ObservableObject {
     }
 
     func selectAudio(_ index: Int) {
+        guard index != selectedAudio || pendingSplitAudio != nil else { return }
+        _ = beginViewerAction()
         guard index != selectedAudio else { return }
-        let actionEpoch = beginViewerAction()
+        let credentials = Session.shared.playbackAuthorization
+        if let sessionId, let item = player.currentItem, let path = activeMediaPath,
+           let url = Session.shared.url(path),
+           SplitHLSAudio.ownsMaster(url, origin: credentials.origin, session: sessionId),
+           seekState.pendingMs == nil, !isChangingStream, !recipeRevision.needsReopen {
+            let attempt = snapshotAttempt()
+            let isOwner = {
+                !Task.isCancelled && self.started && self.player.currentItem === item
+                    && self.sessionId == sessionId && self.activeMediaPath == path
+                    && self.attemptStillCurrent(attempt, fence: .splitAudioSelectionOwner)
+                    && Session.shared.playbackAuthorization.generation == credentials.generation
+            }
+            pendingSplitAudio = index
+            Task {
+                let selected = await selectSplitHLSAudio(index, in: item, url: url,
+                                                         token: credentials.token, isOwner: isOwner)
+                guard attemptStillCurrent(attempt, fence: .splitAudioSelectionCompletion),
+                      pendingSplitAudio == index
+                else { return }
+                pendingSplitAudio = nil
+                guard isOwner() else { return }
+                if selected {
+                    selectedAudio = index
+                    audioOverride = index
+                    confirmedSplitAudio = (ObjectIdentifier(item), index)
+                    configureProgressiveCaptions()
+                    refreshAutoCatalogForViewerRecipe()
+                    retainControlSequence(await playbackControl.reportIntent())
+                } else {
+                    reopenWithAudio(index)
+                }
+            }
+            return
+        }
+        reopenWithAudio(index)
+    }
+
+    private func reopenWithAudio(_ index: Int) {
         let destination = seekState.absolute(
             positionForPlaybackIntent(),
             durationMs: knownDurationMs
         )
+        let attempt = snapshotAttempt()
         currentMs = destination.target
         selectedAudio = index
         configureProgressiveCaptions()
@@ -3103,11 +3192,41 @@ final class PlayerController: ObservableObject {
         audioOverride = index
         Task {
             retainControlSequence(await playbackControl.reportIntent())
-            guard actionEpoch == viewerActionEpoch,
-                  destination.generation == seekState.generation,
+            guard attemptStillCurrent(attempt, fence: .audioReopenAfterControl),
                   selectedAudio == index
             else { return }
             await reopen(at: destination.target)
+        }
+    }
+
+    private func selectSplitHLSAudio(_ index: Int, in item: AVPlayerItem, url: URL,
+                                     token: String?, isOwner: () -> Bool) async -> Bool {
+        guard isOwner() else { return false }
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = 2
+        let loader = URLSession(configuration: configuration, delegate: AutoVODPlaylistRedirectRefusal(), delegateQueue: nil)
+        defer { loader.invalidateAndCancel() }
+        do {
+            let (bytes, response) = try await loader.bytes(for: request)
+            guard let response = response as? HTTPURLResponse, response.statusCode == 200,
+                  response.url == url, response.expectedContentLength <= 65_536 else { return false }
+            var body = Data()
+            for try await byte in bytes {
+                guard !Task.isCancelled, body.count < 65_536 else { return false }
+                body.append(byte)
+            }
+            guard let text = String(data: body, encoding: .utf8),
+                  let name = SplitHLSAudio.names(in: text)[index],
+                  let group = try await item.asset.loadMediaSelectionGroup(for: .audible)
+            else { return false }
+            let matches = group.options.filter { $0.displayName == name }
+            guard matches.count == 1, let option = matches.first, isOwner() else { return false }
+            item.select(option, in: group)
+            return item.currentMediaSelection.selectedMediaOption(in: group) == option
+        } catch {
+            return false
         }
     }
 
@@ -3549,6 +3668,7 @@ final class PlayerController: ObservableObject {
     }
 
     func stop(deactivateAudioSession: Bool = true) {
+        handedOffSubtitleID = nil
         progressiveCaptionTask?.cancel(); progressiveCaptionTask = nil
         progressiveCaptions.retire()
         subtitleTextTranslation.retire()
@@ -3984,8 +4104,10 @@ final class PlayerController: ObservableObject {
             guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
                   attemptStillCurrent(layoutAttempt, fence: .autoInitialLayout) else { return }
             let target = presentationTarget
-            let playbackDecision = try await Caps.PresentationContext.$target.withValue(target) {
-                try await requestPlaybackDecision(model, try contextForFile(file), request.selection, request.quality)
+            let playbackDecision = try await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display) {
+                try await Caps.PresentationContext.$target.withValue(target) {
+                    try await requestPlaybackDecision(model, try contextForFile(file), request.selection, request.quality)
+                }
             }
             let decision = playbackDecision.decision
             guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
@@ -4048,7 +4170,7 @@ final class PlayerController: ObservableObject {
     }
 
     private func reopen(at position: Int, intent: PlayerOpenIntent = .normal,
-                        applied: ((Bool) -> Void)? = nil) async {
+                        captionIncumbent: AVPlayerItem? = nil, applied: ((Bool) -> Void)? = nil) async {
         var attached = false
         defer { applied?(attached) }
         #if os(iOS)
@@ -4065,7 +4187,7 @@ final class PlayerController: ObservableObject {
         // just deleted — but never discard one either: a request that lands
         // mid-change is remembered and replayed as the single trailing reopen.
         guard let decision, started else { return }
-        let lifecycle = lifecycleGeneration
+        let lifecycle = lifecycleGeneration, incumbentSession = sessionId
         guard let next = reopenQueue.request(
             position,
             intent: intent,
@@ -4079,6 +4201,17 @@ final class PlayerController: ObservableObject {
                 && !isChangingStream && !recipeRevision.needsReopen
         } catch {
             guard isCurrentLifecycle(lifecycle) else { return }
+            if let captionIncumbent, player.currentItem === captionIncumbent,
+               sessionId == incumbentSession, !isChangingStream,
+               Self.refusalSurfaceOutcome(for: error)?.source != "auth_401_403",
+               Self.refusalSurfaceOutcome(for: error)?.source != "media_owner_lost_410" {
+                // The failed caption refresh restored the playable incumbent. A
+                // seek or quality change queued during create still owns its turn.
+                if let next = reopenQueue.takePending() {
+                    await reopen(at: next.positionMs, intent: next.intent)
+                }
+                return
+            }
             reopenQueue.clear()
             if player.currentItem != nil,
                !(error is PlaybackPreparationError && seekState.pendingMs != nil) {
@@ -4192,9 +4325,10 @@ final class PlayerController: ObservableObject {
         // Captured once: `selectedSubtitle` may change while the awaits below
         // run, and the difference is reconciled when this open completes (P1-2).
         let requestedSubtitle = selectedSubtitle
+        let needsStoredProof = handedOffSubtitleID != nil
         let route = Self.nativeSessionRoute(
             decision: decision, height: requestedHeight, audioOverride: requestedAudioOverride,
-            subtitle: requestedSubtitle, subtitleReadiness: subtitleReadiness,
+            subtitle: needsStoredProof ? nil : requestedSubtitle, subtitleReadiness: subtitleReadiness,
             wantsRenditions: wantsNativeSubtitleRenditions, forceCompatibilityTranscode: forceCompatibilityTranscode
         )
         let burnSubtitle = route.burn
@@ -4286,7 +4420,8 @@ final class PlayerController: ObservableObject {
             }
             if model.displayAwareAuto, model.displayAwareAutoProtocol == "route-v1",
                decision.displayAwareAutoProtocol == "route-v1" {
-                let envelopeSelection = Self.nativeIntentSelection(playbackControlSelection())
+                var envelopeSelection = Self.nativeIntentSelection(playbackControlSelection())
+                if needsStoredProof { envelopeSelection.subtitles = SubtitleSelection(mode: .off, track: nil) }
                 if let prior = autoEnvelopeSelection, prior != envelopeSelection {
                     autoRecipeRevision = min(autoRecipeRevision + 1, 9_007_199_254_740_991)
                 }
@@ -4700,7 +4835,6 @@ final class PlayerController: ObservableObject {
         retireProgressiveCaptionSelection()
         guard started, let model, fileId > 0 else { return }
         let lifecycle = lifecycleGeneration
-        subtitleTextTranslation.configure(api: model.requireAPI(), fileId: fileId)
         progressiveCaptions.configure(api: model.requireAPI(), fileId: fileId, sourceAudioIndex: selectedAudio,
             now: { [weak self] in
                 guard let self else { return (0, 0, 1, true) }
@@ -4718,11 +4852,30 @@ final class PlayerController: ObservableObject {
 
     /// Explicit local caption output is chosen by the player UI before entry.
     func selectProgressiveCaptions(_ task: CaptionTask) {
+        prepareProgressiveCaptionSelection {
+            self.progressiveCaptions.request(task)
+        }
+    }
+
+    func selectAISubtitles(route: String = "auto", language: String? = nil) {
+        if progressiveCaptions.selected && route == "auto" { selectSubtitle(nil); return }
+        guard progressiveCaptions.aiOptions?.canStart == true else { return }
+        prepareProgressiveCaptionSelection(replacingAI: true) {
+            self.progressiveCaptions.requestAI(route: route, language: language, canOfferStored: { [weak self] in
+                self?.isChangingStream == false
+            }) { [weak self] id, embeddedIndex in
+                await self?.useStoredAISubtitle(id, embeddedIndex: embeddedIndex) ?? false
+            }
+        }
+    }
+
+    private func prepareProgressiveCaptionSelection(replacingAI: Bool = false, _ select: @escaping () -> Bool) {
         guard started, !player.isExternalPlaybackActive else {
             showPlaybackNotice("Return playback to this device to show progressive captions.")
             return
         }
         retireProgressiveCaptionSelection()
+        if replacingAI { progressiveCaptions.deselect() }
         let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
         let captionAttempt = snapshotAttempt()
         let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
@@ -4739,7 +4892,84 @@ final class PlayerController: ObservableObject {
                 showPlaybackNotice("Captions were not selected because subtitle removal did not attach. Try again after the stream change finishes.")
                 return
             }
-            if progressiveCaptions.request(task) { player.allowsExternalPlayback = false }
+            if select() { player.allowsExternalPlayback = false }
+        }
+    }
+
+    private func useStoredAISubtitle(_ id: String?, embeddedIndex: Int?, manualRequest: UUID? = nil) async -> Bool {
+        guard started, !isChangingStream, !player.isExternalPlaybackActive,
+              let model, let context = fileContext, let incumbent = player.currentItem,
+              let viewer = progressiveCaptions.aiPlaybackId else { return false }
+        let lifecycle = lifecycleGeneration, action = viewerActionEpoch
+        let principal = Session.shared.playbackAuthorization.generation
+        func ownsSelection() -> Bool {
+            !Task.isCancelled && isCurrentLifecycle(lifecycle) && viewerActionEpoch == action
+                && Session.shared.playbackAuthorization.generation == principal
+                && progressiveCaptions.aiPlaybackId == viewer && !player.isExternalPlaybackActive
+                && manualRequest == (manualStoredAIChoice?.viewer == viewer ? manualStoredAIChoice?.request : nil)
+        }
+        guard ownsSelection() else { return false }
+        do {
+            let quality: PlaybackQuality = selectedHeight.map(Self.initialQuality(height:)) ?? (selectedQualityIsOriginal ? .original : .auto)
+            let refreshed = try await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display) {
+                try await requestPlaybackDecision(model, context,
+                    PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: PrePlaySelection.subtitleOff), quality)
+            }
+            guard ownsSelection(), !isChangingStream, player.currentItem === incumbent,
+                  refreshed.decision.fileId == fileId, let tracks = refreshed.decision.subtitles else { return false }
+            decision?.subtitles = tracks
+            guard let track = tracks.first(where: { track in
+                id.map { track.downloadedSubtitleId == $0 }
+                    ?? (track.downloadedSubtitleId == nil && track.index == embeddedIndex)
+            }) else { return false }
+            guard track.isNativeHLS else {
+                // Only a download match can identify a legacy embedded track
+                // that needs the ordinary burn/HDR selection policy.
+                guard progressiveCaptions.aiRoute == "download", track.downloadedSubtitleId == nil else { return false }
+                selectSubtitle(track.index)
+                return selectedSubtitle == track.index
+            }
+            // A predecessor can have the same option name for a different
+            // stored track. Ask for a fresh master with native selection Off;
+            // keep rendering live cues throughout the physical replacement.
+            let refresh = Task {
+                guard ownsSelection(), !isChangingStream, player.currentItem === incumbent else { return }
+                let wantedRenditions = wantsNativeSubtitleRenditions
+                wantsNativeSubtitleRenditions = true
+                await reopen(at: positionForPlaybackIntent(), captionIncumbent: incumbent)
+                if isCurrentLifecycle(lifecycle), player.currentItem === incumbent, selectedSubtitle == nil {
+                    wantsNativeSubtitleRenditions = wantedRenditions
+                }
+            }
+            await refresh.value
+            guard ownsSelection(), !isChangingStream, let item = player.currentItem, item !== incumbent else { return false }
+            if let id {
+                // NAME and LANGUAGE can both be reused between the decision and
+                // session creation. Bind the actual item's option to its owner's
+                // immutable catalog before releasing the live caption viewer.
+                guard await itemProvesStoredRendition(item, id: id, index: track.index, tracks: tracks),
+                      ownsSelection(), !isChangingStream, player.currentItem === item else { return false }
+            }
+            let selection = await mediaSelectionPreparation.exactNative(track.index, tracks, item)
+            guard ownsSelection(), !isChangingStream, player.currentItem === item,
+                  selection.apply() else { return false }
+            let committed = beginViewerAction()
+            selectedSubtitle = track.index
+            handedOffSubtitleID = id
+            wantsNativeSubtitleRenditions = true
+            progressiveCaptions.deselect()
+            refreshAutoCatalogForViewerRecipe()
+            if let target = seekState.pendingMs, seekState.requiresMediaPresentation {
+                issueSeek(to: target, generation: seekState.generation, owningActionEpoch: committed)
+            } else {
+                Task {
+                    guard isCurrentLifecycle(lifecycle), viewerActionEpoch == committed else { return }
+                    retainControlSequence(await playbackControl.reportIntent())
+                }
+            }
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -4783,11 +5013,14 @@ final class PlayerController: ObservableObject {
         guard started, result.fileId == String(fileId), let model, let context = fileContext else { return }
         _ = beginViewerAction()
         let captionAttempt = snapshotAttempt(), lifecycle = lifecycleGeneration
+        let admitted = decisionCaps?.display
         Task {
             do {
                 let quality: PlaybackQuality = selectedHeight.map(Self.initialQuality(height:)) ?? (selectedQualityIsOriginal ? .original : .auto)
-                let refreshed = try await requestPlaybackDecision(model, context,
-                    PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff), quality)
+                let refreshed = try await Caps.PresentationContext.$admittedDisplay.withValue(admitted) {
+                    try await requestPlaybackDecision(model, context,
+                        PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff), quality)
+                }
                 guard !Task.isCancelled, isCurrentLifecycle(lifecycle), attemptStillCurrent(captionAttempt, fence: .translatedCaptionDecision),
                       refreshed.decision.fileId == fileId else { return }
                 guard let index = Self.translatedTextCaptionIndex(result, fileId: fileId, tracks: refreshed.decision.subtitles ?? []) else {
@@ -8515,7 +8748,8 @@ final class PlayerController: ObservableObject {
     static func nativeSubtitleOptionIndex(
         ordinal: Int,
         tracks: [SubtitleTrack],
-        options: [SubtitleRenditionOption]
+        options: [SubtitleRenditionOption],
+        exact: Bool = false
     ) -> Int? {
         let natives = tracks.filter(\.isNativeHLS)
         guard natives.indices.contains(ordinal) else { return nil }
@@ -8524,15 +8758,81 @@ final class PlayerController: ObservableObject {
         guard names.indices.contains(ordinal) else { return nil }
         let name = quotedAttributeValue(names[ordinal])
         let tag = languageCode(subtitleLanguageTag(track.language))
-        if let match = options.firstIndex(where: {
-            $0.displayName == name && languageCode($0.languageTag) == tag
-        }) {
-            return match
+        let named = options.indices.filter {
+            options[$0].displayName == name && languageCode(options[$0].languageTag) == tag
         }
+        // A saved track retains its identity after the AI viewer releases its
+        // overlay. A same-language fallback during a later prepared replacement
+        // could silently select another rendition.
+        if exact || track.downloadedSubtitleId != nil { return named.count == 1 ? named.first : nil }
+        if let match = named.first { return match }
         if let match = options.firstIndex(where: { $0.displayName == name }) { return match }
         let sameLanguage = options.indices.filter { languageCode(options[$0].languageTag) == tag }
         if sameLanguage.count == 1 { return sameLanguage[0] }
         return options.indices.contains(ordinal) ? ordinal : nil
+    }
+
+    /// Read the capability of this actual asset, including a private-TLS asset
+    /// that AVFoundation reaches through the app's loopback media proxy.
+    private func itemProvesStoredRendition(_ item: AVPlayerItem, id: String, index: Int, tracks: [SubtitleTrack]) async -> Bool {
+        guard let assetURL = (item.asset as? AVURLAsset)?.url, let sessionId, let model,
+              let track = tracks.first(where: { $0.index == index }), track.downloadedSubtitleId == id,
+              let ordinal = Self.nativeSubtitleOrdinal(index, in: tracks) else { return false }
+        let masterURL = assetURL.host == "127.0.0.1"
+            ? PlayerTrustProxy.shared.originalURL(for: assetURL) ?? assetURL : assetURL
+        guard ["http", "https"].contains(masterURL.scheme?.lowercased() ?? ""),
+              masterURL.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "hls",
+              masterURL.deletingLastPathComponent().lastPathComponent == sessionId,
+              ["master.m3u8", "index.m3u8"].contains(masterURL.lastPathComponent),
+              let master = try? await model.requireAPI().attachedSubtitleMaster(at: masterURL) else { return false }
+        return Self.masterProvesStoredRendition(master, id: id, name: Self.subtitleRenditionNames(tracks)[ordinal],
+                                               language: Self.subtitleLanguageTag(track.language))
+    }
+
+    /// Accept the AVFoundation name/language pair only when the master binds it uniquely to the
+    /// stored ID in a local subtitle child's URI. Titles may contain commas.
+    static func masterProvesStoredRendition(_ master: String, id: String, name: String, language: String) -> Bool {
+        let lines = master.components(separatedBy: .newlines)
+        let media = "#EXT-X-MEDIA:"
+        let variant = "#EXT-X-STREAM-INF:"
+        guard lines.first == "#EXTM3U" else { return false }
+        var matches = 0, linked = false
+        for line in lines {
+            if line.hasPrefix(variant) {
+                guard let fields = hlsAttributes(String(line.dropFirst(variant.count))) else { return false }
+                linked = linked || fields["SUBTITLES"] == "subs"
+            } else if line.hasPrefix(media) {
+                guard let fields = hlsAttributes(String(line.dropFirst(media.count))) else { return false }
+                guard fields["TYPE"] == "SUBTITLES", fields["NAME"] == name else { continue }
+                guard fields["LANGUAGE"]?.caseInsensitiveCompare(language) == .orderedSame else { return false }
+                guard fields["GROUP-ID"] == "subs", let uri = fields["URI"],
+                      let child = URLComponents(string: uri), child.scheme == nil, child.host == nil,
+                      child.fragment == nil, child.queryItems == [URLQueryItem(name: "track_id", value: id)],
+                      child.percentEncodedPath.range(of: #"^subs/[0-9]+/(index|prepared)\.m3u8$"#,
+                          options: .regularExpression) != nil else { return false }
+                matches += 1
+            }
+        }
+        return matches == 1 && linked
+    }
+
+    private static func hlsAttributes(_ list: String) -> [String: String]? {
+        let scanner = Scanner(string: list)
+        scanner.charactersToBeSkipped = nil
+        var fields = [String: String]()
+        while !scanner.isAtEnd {
+            guard let key = scanner.scanUpToString("="), scanner.scanString("=") != nil,
+                  fields[key] == nil else { return nil }
+            if scanner.scanString("\"") != nil {
+                fields[key] = scanner.scanUpToString("\"") ?? ""
+                guard scanner.scanString("\"") != nil else { return nil }
+            } else {
+                guard let value = scanner.scanUpToString(",") else { return nil }
+                fields[key] = value
+            }
+            if !scanner.isAtEnd && scanner.scanString(",") == nil { return nil }
+        }
+        return fields
     }
 
     /// Every rendition `NAME` the master advertises, in master order — the
@@ -8545,12 +8845,18 @@ final class PlayerController: ObservableObject {
     /// matching replaced.
     static func subtitleRenditionNames(_ tracks: [SubtitleTrack]) -> [String] {
         var seen: [String: Int] = [:]
+        var emitted: Set<String> = []
         var names: [String] = []
         for (position, track) in tracks.enumerated() where track.isNativeHLS {
-            let base = subtitleRenditionName(track, position: position)
-            let count = (seen[base] ?? 0) + 1
+            let base = quotedAttributeValue(subtitleRenditionName(track, position: position))
+            var count = seen[base] ?? 0
+            var candidate: String
+            repeat {
+                count += 1
+                candidate = count == 1 ? base : "\(base) (\(count))"
+            } while !emitted.insert(candidate).inserted
             seen[base] = count
-            names.append(count == 1 ? base : "\(base) (\(count))")
+            names.append(candidate)
         }
         return names
     }
@@ -8559,11 +8865,11 @@ final class PlayerController: ObservableObject {
     /// characters that cannot appear in one are rewritten before emission and
     /// a title containing them reaches AVFoundation already rewritten.
     static func quotedAttributeValue(_ value: String) -> String {
-        String(value.map { character -> Character in
+        String(value.unicodeScalars.map { character -> Character in
             switch character {
             case "\"": return "'"
             case "\r", "\n": return " "
-            default: return character
+            default: return Character(character)
             }
         })
     }
@@ -8695,7 +9001,20 @@ final class PlayerController: ObservableObject {
     ) async -> Bool {
         guard let item, started, player.currentItem === item,
               expectedActionEpoch == viewerActionEpoch else { return false }
-        let selection = await mediaSelectionPreparation.native(index, subtitles, item)
+        let tracks = subtitles
+        let missingStoredIdentity: Bool
+        let selection: PreparedNativeSelection
+        if let index, let id = handedOffSubtitleID {
+            missingStoredIdentity = !(await itemProvesStoredRendition(item, id: id, index: index, tracks: tracks))
+            if missingStoredIdentity {
+                selection = await mediaSelectionPreparation.native(nil, tracks, item)
+            } else {
+                selection = await mediaSelectionPreparation.exactNative(index, tracks, item)
+            }
+        } else {
+            missingStoredIdentity = false
+            selection = await mediaSelectionPreparation.native(index, tracks, item)
+        }
         guard !Task.isCancelled, started,
               player.currentItem === item,
               Self.subtitleMutationIsCurrent(
@@ -8703,7 +9022,7 @@ final class PlayerController: ObservableObject {
                 currentActionEpoch: viewerActionEpoch
               )
         else { return false }
-        if selection.apply() { return true }
+        if selection.apply() && !missingStoredIdentity { return true }
         // Off never fails: without a legible group nothing is being rendered.
         guard let index else { return true }
         // "Has a legible group" is not "advertises subtitle renditions".
@@ -8722,7 +9041,8 @@ final class PlayerController: ObservableObject {
         _ index: Int?,
         tracks: [SubtitleTrack],
         in group: AVMediaSelectionGroup,
-        of item: AVPlayerItem
+        of item: AVPlayerItem,
+        exact: Bool = false
     ) -> Bool {
         // Only subtitle options are ours: AVFoundation can also expose a
         // closed-caption option that no rendition in the master authored.
@@ -8743,10 +9063,12 @@ final class PlayerController: ObservableObject {
             guard let position = Self.nativeSubtitleOptionIndex(
                 ordinal: ordinal,
                 tracks: tracks,
-                options: descriptors
+                options: descriptors,
+                exact: exact
             ), options.indices.contains(position) else { return }
             item.select(options[position], in: group)
-            resolved = true
+            let saved = tracks.first { $0.index == index }?.downloadedSubtitleId != nil
+            resolved = !(exact || saved) || item.currentMediaSelection.selectedMediaOption(in: group) == options[position]
         }
         return eligible && resolved
     }
@@ -8784,19 +9106,16 @@ final class PlayerController: ObservableObject {
         return true
     }
 
-    /// The audible half of owning media selection (P2-8). An HLS session
-    /// carries one muxed audio track — the server already chose it, and
-    /// `selectAudio` reopens to change it — but a direct-play file can carry
-    /// several, and with automatic criteria off nothing else would honor the
-    /// viewer's language there. Best effort: no match leaves AVPlayer's own
-    /// default in place, which is what mismatched criteria used to produce.
+    /// Honor the viewer's preferred language on a direct-play file. The
+    /// server selects HLS startup audio, and explicit split audio changes use
+    /// the matched audible option on the attached HLS item.
     private func applyPreferredAudioSelection(to item: AVPlayerItem, expectedActionEpoch: Int) async {
-        guard audioOverride == nil, prePlaySelection.audioIndex == nil,
+        guard sessionId == nil, audioOverride == nil, prePlaySelection.audioIndex == nil,
               started, player.currentItem === item,
               expectedActionEpoch == viewerActionEpoch else { return }
         let apply = await mediaSelectionPreparation.audio(audioLanguage, item)
-        guard !Task.isCancelled, started, player.currentItem === item, audioOverride == nil,
-              prePlaySelection.audioIndex == nil,
+        guard !Task.isCancelled, started, player.currentItem === item, sessionId == nil,
+              audioOverride == nil, prePlaySelection.audioIndex == nil,
               expectedActionEpoch == viewerActionEpoch else { return }
         apply?()
     }
@@ -9443,13 +9762,15 @@ extension PlayerController {
                 guard let self, self.selectedSubtitle != nil else { return }
                 self.showPlaybackNotice("That subtitle could not be prepared. Playback was kept unchanged.")
             },
-            onProcessingGeneration: { [weak self] generation, report, skip in
+            onProcessingGeneration: { [weak self] generation, report, skip, status in
                 guard let self else { return }
                 self.effectiveProcessing = report.flatMap {
                     $0.matches(generation: generation, delivered: self.deliveredRange) ? $0 : nil
                 }
                 self.effectiveProcessingGeneration = generation
                 self.processingSkip = skip.flatMap { $0.matches(generation: generation) ? $0 : nil }
+                let current = status.flatMap { $0.matches(generation: generation) ? $0 : nil }
+                if self.enhancementStatus != current { self.enhancementStatus = current }
             },
             // Deliberately ungated at this call site. Everything that could
             // refuse a staging — one already live, one already settled, a
@@ -9653,11 +9974,14 @@ extension PlayerController {
                                         subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff)
         let catalogAttempt = snapshotAttempt()
         let target = presentationTarget
+        let admitted = decisionCaps?.display
         Task { @MainActor [weak self] in
             let incumbentReceipt = self?.decision?.fileId == fileId ? self?.currentLinkReceipt() : nil
-            let fresh = try? await Caps.PresentationContext.$target.withValue(target) {
-                try await PlaybackLinkRequestContext.$receipt.withValue(incumbentReceipt) {
-                    try await model.playbackDecision(fileId: fileId, selection: selection, quality: .auto, audioOffsetMs: 0, fileContext: fileContext)
+            let fresh = try? await Caps.PresentationContext.$admittedDisplay.withValue(admitted) {
+                try await Caps.PresentationContext.$target.withValue(target) {
+                    try await PlaybackLinkRequestContext.$receipt.withValue(incumbentReceipt) {
+                        try await model.playbackDecision(fileId: fileId, selection: selection, quality: .auto, audioOffsetMs: 0, fileContext: fileContext)
+                    }
                 }
             }
             guard let self, self.started,
@@ -9720,6 +10044,7 @@ extension PlayerController {
         let selection = PrePlaySelection(audioIndex: selectedAudio,
             subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff)
         let receipt = currentLinkReceipt()
+        let admitted = decisionCaps?.display
         let refresh = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -9729,10 +10054,12 @@ extension PlayerController {
                     self.autoCostRefreshDeadlineTask = nil
                 }
             }
-            let fresh = try? await Caps.PresentationContext.$target.withValue(owner.target) {
-                try await PlaybackLinkRequestContext.$receipt.withValue(receipt) {
-                    try await model.playbackDecision(fileId: owner.file, selection: selection,
-                        quality: .auto, audioOffsetMs: 0, fileContext: context)
+            let fresh = try? await Caps.PresentationContext.$admittedDisplay.withValue(admitted) {
+                try await Caps.PresentationContext.$target.withValue(owner.target) {
+                    try await PlaybackLinkRequestContext.$receipt.withValue(receipt) {
+                        try await model.playbackDecision(fileId: owner.file, selection: selection,
+                            quality: .auto, audioOffsetMs: 0, fileContext: context)
+                    }
                 }
             }
             guard !Task.isCancelled, self.autoCostRefreshGeneration == generation,

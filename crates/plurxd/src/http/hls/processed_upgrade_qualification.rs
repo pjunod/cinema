@@ -481,7 +481,7 @@ async fn resolve_current(
     };
     let current = state
         .transcode
-        .processed_planning_authority(&fresh)
+        .processed_planning_authority(&fresh, None)
         .await
         .map_err(|_| ())?;
     if current.as_ref().is_none_or(|current| {

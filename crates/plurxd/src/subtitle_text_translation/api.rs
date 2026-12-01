@@ -1,35 +1,20 @@
 //! Closed, authenticated DTOs for translating existing text subtitles.
-use super::{artifacts, config, ADAPTER_CONTRACT, CATALOG_REVISION, MODEL_ID};
+use super::{artifacts, ADAPTER_CONTRACT, MODEL_ID};
 use crate::{
-    http::{
-        error::ApiError,
-        extract::{AdminUser, AuthUser},
-    },
+    http::{error::ApiError, extract::AuthUser},
     state::AppState,
 };
 use axum::{
     extract::{Path, State},
     Json,
 };
-use plurx_core::store::{
-    background_jobs::{
-        BackgroundJob, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, JobState,
-    },
-    background_jobs_transcription::{artifact_key, ModelAction},
+use plurx_core::store::background_jobs::{
+    BackgroundJob, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, JobState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ModelRequest {
-    version: u8,
-    request_id: String,
-    node_id: String,
-    boot_id: String,
-    model_id: String,
-}
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateRequest {
@@ -40,6 +25,30 @@ pub(crate) struct CreateRequest {
     source_language: String,
     target_language: String,
     model_id: String,
+    #[serde(skip)]
+    expected_input_sha256: Option<String>,
+    #[serde(skip)]
+    from_ai_intent: bool,
+}
+impl CreateRequest {
+    pub(crate) fn ai_start(
+        id: String,
+        file: &plurx_core::domain::MediaFile,
+        language: String,
+        expected_input_sha256: Option<String>,
+    ) -> Self {
+        Self {
+            version: 1,
+            request_id: id,
+            source_size: file.size.to_string(),
+            source_mtime: file.mtime.to_string(),
+            source_language: language,
+            target_language: "en".into(),
+            model_id: MODEL_ID.into(),
+            expected_input_sha256,
+            from_ai_intent: true,
+        }
+    }
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -61,91 +70,8 @@ fn request(version: u8, id: &str) -> Result<(), ApiError> {
     }
     Ok(())
 }
-pub(crate) async fn settings(
-    _user: AuthUser,
-    State(state): State<AppState>,
-) -> Result<Json<config::Snapshot>, ApiError> {
-    Ok(Json(config::read(&state).await?))
-}
-pub(crate) async fn update_settings(
-    _user: AdminUser,
-    State(state): State<AppState>,
-    Json(input): Json<config::UpdateRequest>,
-) -> Result<Json<config::Snapshot>, ApiError> {
-    Ok(Json(config::save(&state, input).await?))
-}
-pub(crate) async fn models(
-    _user: AuthUser,
-    State(state): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        json!({"version":1,"catalog":artifacts::catalog_public(),"workers":super::workers(&state).await?,"server_now_ms":crate::state::clock_ms()}),
-    ))
-}
-pub(crate) async fn options(
-    AuthUser(user): AuthUser,
-    State(state): State<AppState>,
-    Path(file_id): Path<i64>,
-) -> Result<Json<Value>, ApiError> {
-    let file = state
-        .store
-        .get_file(file_id)
-        .await?
-        .ok_or(ApiError::NotFound("file"))?;
-    Ok(Json(
-        json!({"version":1,"file_id":file.id.to_string(),"source_size":file.size.to_string(),"source_mtime":file.mtime.to_string(),"subtitles":file.subtitle_streams.iter().map(|track|json!({"index":track.index,"language":track.language,"title":track.title,"downloaded_subtitle_id":file.downloaded_subtitle(track.index).map(|caption|caption.stable_id()),"text_eligible":!plurx_core::tracks::is_bitmap_subtitle(&track.codec)})).collect::<Vec<_>>(),"configuration":config::read(&state).await?,"model_id":MODEL_ID,"input_languages":artifacts::catalog_public()["input_languages"],"workers":super::workers(&state).await?,"permissions":{"read":true,"create":user.is_admin},"server_now_ms":crate::state::clock_ms()}),
-    ))
-}
-async fn model_action(
-    state: &AppState,
-    user_id: i64,
-    input: ModelRequest,
-    action: ModelAction,
-) -> Result<Json<Value>, ApiError> {
-    request(input.version, &input.request_id)?;
-    let digest =
-        plurx_core::store::subtitle_translation::digest(&json!({"action":action,"body":input}))?;
-    if let Some(reply) = replay(state, user_id, &input.request_id, &digest).await? {
-        return Ok(Json(reply));
-    }
-    if input.model_id != MODEL_ID
-        || input.node_id != state.node_id
-        || input.boot_id != state.subtitle_models.boot_id
-    {
-        return Err(conflict(
-            "worker_changed",
-            "Refresh the current worker before model setup",
-        ));
-    }
-
-    let payload = JobPayload::SubtitleTextModelOperation {
-        action,
-        model_id: MODEL_ID.into(),
-        catalog_revision: CATALOG_REVISION.into(),
-        model_sha256: artifacts::expected_bundle_digest(),
-        adapter_contract: ADAPTER_CONTRACT.into(),
-        target_node_id: state.node_id.clone(),
-        target_boot_id: state.subtitle_models.boot_id.clone(),
-        admin_user_id: user_id,
-    };
-    enqueue(state, user_id, &input.request_id, digest, payload).await
-}
-pub(crate) async fn install(
-    AdminUser(user): AdminUser,
-    State(state): State<AppState>,
-    Json(input): Json<ModelRequest>,
-) -> Result<Json<Value>, ApiError> {
-    model_action(&state, user.id, input, ModelAction::Install).await
-}
-pub(crate) async fn verify(
-    AdminUser(user): AdminUser,
-    State(state): State<AppState>,
-    Json(input): Json<ModelRequest>,
-) -> Result<Json<Value>, ApiError> {
-    model_action(&state, user.id, input, ModelAction::Verify).await
-}
 pub(crate) async fn create(
-    AdminUser(user): AdminUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path((file_id, index)): Path<(i64, i64)>,
     Json(input): Json<CreateRequest>,
@@ -162,7 +88,12 @@ pub(crate) async fn create(
             "Choose English text translation with the supported model".into(),
         ));
     }
-    if !config::read(&state).await?.enabled {
+    crate::ai_subtitles::may_start(&state, &user).await?;
+    if !crate::ai_subtitles::settings::read(&state)
+        .await?
+        .settings
+        .translate_text
+    {
         return Err(conflict(
             "disabled",
             "Enable text subtitle translation in Settings",
@@ -174,16 +105,87 @@ pub(crate) async fn create(
         .get_file(file_id)
         .await?
         .ok_or(ApiError::NotFound("file"))?;
+    if input.source_size != file.size.to_string() || input.source_mtime != file.mtime.to_string() {
+        return Err(conflict("source_changed", "The media source changed"));
+    }
+    // Pre-upgrade intents had no input digest. An embedded ordinal is
+    // stable within the media revision, but a downloaded ordinal is not.
+    // This is the same file snapshot submission consumes, after receipt replay.
+    if input.from_ai_intent
+        && input.expected_input_sha256.is_none()
+        && (file.downloaded_subtitle(index).is_some()
+            || usize::try_from(index)
+                .ok()
+                .and_then(|i| file.subtitle_streams.get(i))
+                .is_none())
+    {
+        return Err(conflict(
+            "subtitle_changed",
+            "The selected subtitle track needs a new request",
+        ));
+    }
+    submit(
+        &state,
+        &file,
+        index,
+        language,
+        Submission {
+            actor: user.id,
+            request_id: &input.request_id,
+            digest,
+            expected_input_sha256: input.expected_input_sha256.as_deref(),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn schedule(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    index: i64,
+    language: String,
+) -> Result<Json<Value>, ApiError> {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let digest = plurx_core::store::subtitle_translation::digest(&json!({
+        "file_id":file.id, "source_size":file.size, "source_mtime":file.mtime,
+        "index":index, "language":language, "target":"en",
+    }))?;
+    submit(
+        state,
+        file,
+        index,
+        language,
+        Submission {
+            actor: 0,
+            request_id: &request_id,
+            digest,
+            expected_input_sha256: None,
+        },
+    )
+    .await
+}
+
+struct Submission<'a> {
+    actor: i64,
+    request_id: &'a str,
+    digest: String,
+    expected_input_sha256: Option<&'a str>,
+}
+
+async fn submit(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    index: i64,
+    language: String,
+    request: Submission<'_>,
+) -> Result<Json<Value>, ApiError> {
     if file.downloaded_subtitles.len() >= plurx_core::store::MAX_DOWNLOADED_SUBTITLES {
         return Err(conflict(
             "quota_exceeded",
             "This source already has the maximum number of acquired or generated captions",
         ));
     }
-    if input.source_size != file.size.to_string() || input.source_mtime != file.mtime.to_string() {
-        return Err(conflict("source_changed", "The media source changed"));
-    }
-    if !super::workers(&state)
+    if !super::workers(state)
         .await?
         .iter()
         .any(|worker| worker["status"] == "verified")
@@ -193,21 +195,48 @@ pub(crate) async fn create(
             "Install and test the text translation model in Settings",
         ));
     }
-    let bytes = super::input_bytes(&state, &file, index)
-        .await
-        .map_err(|_| {
-            invalid(
-                "subtitle_unavailable",
-                "A complete text subtitle is required",
-            )
-        })?;
+    let bytes = super::input_bytes(state, file, index).await.map_err(|_| {
+        invalid(
+            "subtitle_unavailable",
+            "A complete text subtitle is required",
+        )
+    })?;
 
-    let payload = JobPayload::SubtitleTextTranslateArtifact {
-        file_id,
+    let input_sha256 = hex::encode(Sha256::digest(bytes));
+    if request
+        .expected_input_sha256
+        .is_some_and(|expected| expected != input_sha256)
+    {
+        return Err(conflict(
+            "subtitle_changed",
+            "The selected subtitle track changed",
+        ));
+    }
+    let payload =
+        translation_payload(state, file, index, language, input_sha256, request.actor).await?;
+    enqueue(
+        state,
+        request.actor,
+        request.request_id,
+        request.digest,
+        payload,
+    )
+    .await
+}
+pub(crate) async fn translation_payload(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    index: i64,
+    language: String,
+    input_sha256: String,
+    actor: i64,
+) -> Result<JobPayload, ApiError> {
+    Ok(JobPayload::SubtitleTextTranslateArtifact {
+        file_id: file.id,
         source_size: file.size,
         source_mtime: file.mtime,
         subtitle_index: index,
-        input_sha256: hex::encode(Sha256::digest(bytes)),
+        input_sha256,
         engine_sha256: super::engine_identity()
             .await
             .map_err(|_| ApiError::ServiceUnavailable("Text engine identity unavailable".into()))?
@@ -218,12 +247,12 @@ pub(crate) async fn create(
         model_sha256: artifacts::expected_bundle_digest(),
         adapter_contract: ADAPTER_CONTRACT.into(),
         target_node_id: state.node_id.clone(),
-        admin_user_id: user.id,
-    };
-    enqueue(&state, user.id, &input.request_id, digest, payload).await
+        admin_user_id: actor,
+    })
 }
+
 pub(crate) async fn retry(
-    AdminUser(user): AdminUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path(job_id): Path<String>,
     Json(input): Json<RetryRequest>,
@@ -253,6 +282,7 @@ pub(crate) async fn retry(
             source_mtime,
             subtitle_index,
             input_sha256,
+            engine_sha256,
             admin_user_id,
             target_node_id,
             ..
@@ -263,11 +293,17 @@ pub(crate) async fn retry(
             source_mtime,
             subtitle_index,
             input_sha256,
+            engine_sha256,
             admin_user_id,
             target_node_id,
             ..
         } => {
-            if !config::read(&state).await?.enabled {
+            crate::ai_subtitles::may_start(&state, &user).await?;
+            if !crate::ai_subtitles::settings::read(&state)
+                .await?
+                .settings
+                .translate_text
+            {
                 return Err(conflict(
                     "disabled",
                     "Enable text subtitle translation in Settings",
@@ -305,6 +341,12 @@ pub(crate) async fn retry(
                     "The source subtitle changed; start a new translation",
                 ));
             }
+            *engine_sha256 = super::engine_identity()
+                .await
+                .map_err(|_| {
+                    ApiError::ServiceUnavailable("Text engine identity unavailable".into())
+                })?
+                .0;
             *admin_user_id = user.id;
             *target_node_id = state.node_id.clone();
         }
@@ -314,6 +356,10 @@ pub(crate) async fn retry(
             target_boot_id,
             ..
         } => {
+            // Model setup stays admin-only, whatever `who` allows.
+            if !user.is_admin {
+                return Err(ApiError::Forbidden);
+            }
             *admin_user_id = user.id;
             *target_node_id = state.node_id.clone();
             *target_boot_id = state.subtitle_models.boot_id.clone();
@@ -398,6 +444,13 @@ async fn enqueue(
                 "This request identity was already used for a different action",
             ))
         }
+        EnqueueOutcome::UserQuota => {
+            return Err(ApiError::typed(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "ai_subtitles_busy",
+                "You already have two AI subtitle jobs in progress",
+            ));
+        }
         EnqueueOutcome::QueueFull => {
             return Err(ApiError::ServiceUnavailable(
                 "Text translation queue is full".into(),
@@ -451,13 +504,14 @@ async fn projection(
         if let JobPayload::SubtitleTextTranslate { file_id, .. }
         | JobPayload::SubtitleTextTranslateArtifact { file_id, .. } = payload
         {
-            if let Some(file) = state.store.get_file(*file_id).await? {
-                let key = artifact_key(payload)?;
+            if let (Some(file), Some(key)) =
+                (state.store.get_file(*file_id).await?, &job.result_ref)
+            {
                 for track in &file.subtitle_streams {
                     if file
                         .downloaded_subtitle(track.index)
                         .and_then(|caption| caption.text_translation.as_ref())
-                        .is_some_and(|origin| origin.artifact_key == key)
+                        .is_some_and(|origin| origin.artifact_key == *key)
                     {
                         result = json!({"file_id":file_id.to_string(),"subtitle_index":track.index,"downloaded_subtitle_id":key,"language":"en"});
                         break;

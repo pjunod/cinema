@@ -1,0 +1,7 @@
+[[fixes]]
+id = "linux-player.cinema-companion-attachment-uuid"
+commits = ["abc7cfc27ada93e63ebb348529a34477c70095b7"]
+source = "clients/linux-player/packaging/attach-apt-release.py"
+source_anchor = "def companion_assets(records, origin):"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_companion_assets_use_scoped_attachment_ids(self):"

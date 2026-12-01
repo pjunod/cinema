@@ -163,13 +163,41 @@ test("companion panel Libraries and Help actions are reachable and activate thei
  }finally{await browser.close();}
 });
 
+test("Integrations stays open when a focused header search receives an autofill-like input",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  for(const layout of ["classic","catalog","theater","meridian"]){
+   const {page,errors,requests}=await fixture(browser,{layout,admin:true});
+   await page.goto("http://meridian.test/#/settings/integrations");
+   await page.getByRole("heading",{name:"Integrations",exact:true}).waitFor();
+   const field=page.locator("#q");
+   await field.focus();
+   await field.evaluate(q=>{
+    q.value="fixture-admin";
+    q.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertReplacementText"}));
+   });
+   await page.evaluate(()=>new Promise(resolve=>setTimeout(resolve,450)));
+   assert.equal(new URL(page.url()).hash,"#/settings/integrations",layout);
+   assert.equal(requests.some(r=>r.key==="/search"),false,layout);
+   await field.fill("The Far Shore");
+   if(layout==="classic") await page.getByRole("button",{name:"Submit search"}).click();
+   else await field.press("Enter");
+   await page.waitForURL("**/#/search/The%20Far%20Shore");
+   await page.waitForSelector("#search-results");
+   assertClean(errors);
+   await page.close();
+  }
+ }finally{await browser.close();}
+});
+
 test("phone search stays visible and focused across repeated query routes",async()=>{
  const browser=await chromium.launch({headless:true});
  try{
   const {page,errors}=await fixture(browser,{viewport:{width:390,height:844}});await page.goto("http://meridian.test/#/");await page.waitForSelector(".md-home .btnplay");
   await page.locator('.md-bottom button').filter({hasText:/^Search$/}).click();
   for(const value of ["Far","Far Shore",""]){
-   await page.locator("#q").fill(value);await page.waitForFunction(value=>getQ()===value&&!!document.querySelector(value?'#search-results':'.md-home .btnplay'),value);
+   await page.locator("#q").fill(value);if(value==="Far")await page.locator("#q").press("Enter");
+   await page.waitForFunction(value=>getQ()===value&&!!document.querySelector(value?'#search-results':'.md-home .btnplay'),value);
    assert.equal(await page.evaluate(()=>{const q=document.getElementById('q');return document.activeElement===q&&q.getClientRects().length>0;}),true,"search remains visible and focused after "+JSON.stringify(value));
    assert.equal(await page.locator("#q").inputValue(),value);
    assert.equal(await page.evaluate(()=>document.getElementById('q').selectionStart),value.length);

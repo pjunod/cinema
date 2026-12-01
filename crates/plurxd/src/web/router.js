@@ -63,7 +63,7 @@ async function render(){
   const generation=++PAGE_RENDER_GENERATION;
   CinemaRemote.clear();
   cinemaRemoteRouteChanged();
-  if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
+  if(typeof sharedArtworkRetire==="function")sharedArtworkRetire(true);
   if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
   if(typeof sharingRouteChanged==="function")sharingRouteChanged();
   if(WATCH)closePlayer({routeLeave:true});
@@ -104,6 +104,7 @@ async function render(){
     else if(h.startsWith("#/read/")) await viewReader(h.split("/")[2],h.split("/")[3]);
     else if(h==="#/shared"||h.startsWith("#/shared/")) await viewSharedCatalogue(generation);
     else if(h.startsWith("#/item/")) await viewItem(h.split("/")[2]);
+    else if(h.startsWith("#/enhancement-work/")) await viewEnhancementWork(decodeURIComponent(h.split("/")[2]||""),generation);
     else if(h.startsWith("#/library/")) await viewLibrary(h.split("/")[2]);
     else if(h.startsWith("#/list/")) await viewList(h.split("/")[2]);
     else if(h==="#/tags") await viewTags();

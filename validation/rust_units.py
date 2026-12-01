@@ -13,10 +13,10 @@ Four steps, one module (docs/ci/RUST-UNIT-FANOUT.md is the operating guide):
   dropped. Anything that cannot be authenticated is simply not adopted.
 * ``plan`` / ``shard`` build one cargo-nextest archive of the due crates and
   run it in ``hash:i/N`` partitions on idle runners.
-* ``verdict`` / ``baseline`` / ``gate`` prove the partitions covered the plan
-  exactly once, publish per-crate receipts, and classify any failure by
-  running it on the merge-base: a test that fails there too is a pre-existing
-  failure on main, reported and not blocking; anything else blocks.
+* ``verdict`` / ``gate`` require a positive pass for every due case, either
+  authenticated under the same key or executed in this run. Missing and
+  skipped cases are incomplete; failures block promotion. ``baseline`` runs
+  failures on the merge-base to diagnose their origin, never to waive them.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 
 from validation.runner import matches
@@ -48,6 +50,10 @@ SCHEMA = 1
 KEY_VERSION = "rust-units-key-v1"
 CONFIG = Path("validation/rust-unit-inputs.toml")
 STATE = Path("target/rust-units")
+JUNIT_REPORT = Path("target/nextest/ci/rust-units.xml")
+JUNIT_MAX_BYTES = 32 * 1024 * 1024
+EVIDENCE_CASE = "rust-units case "
+EVIDENCE_END = "rust-units invocation "
 NEXTEST_VERSION = "0.9.151"
 # Partitioning: one shard until a selection is worth splitting, then about this
 # many tests per shard, never more shards than the x64 `general` pool holds.
@@ -73,7 +79,7 @@ TASK_LINE = re.compile(r"received task \d+ of job (?:rust_units\.)?([A-Za-z0-9_-
 CRATE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
-# nextest's per-test status lines, as printed with --color never. Newer
+# Human-readable nextest output for merge-base diagnostics only. Newer
 # releases may insert a "(done/total)" counter after the duration.
 STATUS_LINE = re.compile(
     r"^\s*(PASS|LEAK|FAIL|SIGSEGV|SIGABRT|SIGKILL|SIGBUS|TIMEOUT|LEAK-FAIL|ABORT)"
@@ -529,8 +535,8 @@ def validate_receipt(receipt, crate, key):
             "receipt has no run identity", NotAdopted)
 
 
-def logged_outcomes(log):
-    """{test id: 'PASS' | 'FAIL'} from nextest status lines in a job log."""
+def baseline_outcomes(log):
+    """Read nextest console statuses for diagnostic merge-base classification."""
     outcomes = {}
     for line in log.splitlines():
         # Forgejo prefixes each line with an RFC 3339 timestamp.
@@ -540,6 +546,53 @@ def logged_outcomes(log):
             status, binary, test = found.groups()
             # LEAK is a pass whose test left handles open (nextest's default).
             outcomes[f"{binary} {test}"] = "PASS" if status in ("PASS", "LEAK") else "FAIL"
+    return outcomes
+
+
+def merge_outcomes(outcomes, incoming):
+    repeated = outcomes.keys() & incoming.keys()
+    require(not repeated, f"duplicate Rust unit outcomes: {sorted(repeated)[:5]}")
+    outcomes.update(incoming)
+
+
+def verify_exit(returncode, outcomes):
+    """Require nextest's documented exit to agree with the completed cases."""
+    if "FAIL" in outcomes.values():
+        expected = 100
+    elif "PASS" in outcomes.values():
+        expected = 0
+    else:
+        expected = 4
+    require(type(returncode) is int and returncode == expected,
+            f"nextest exit {returncode} disagrees with its case outcomes (expected {expected})")
+
+
+def evidence_digest(outcomes):
+    return digest_lines(f"{status} {test}" for test, status in sorted(outcomes.items()))
+
+
+def logged_outcomes(log):
+    """Accept only complete result frames written by the shard's JUnit consumer."""
+    outcomes, invocation = {}, {}
+    for line in log.split("\n"):
+        line = re.sub(r"^\d{4}-\d\d-\d\dT[0-9:.]+Z ", "", line)
+        if line.startswith(EVIDENCE_CASE):
+            record = json.loads(line[len(EVIDENCE_CASE):])
+            require(isinstance(record, list) and len(record) == 2, "malformed Rust unit case record")
+            test, status = record
+            require(isinstance(test, str) and test.isprintable() and " " in test
+                    and status in ("PASS", "FAIL", "SKIP"), "malformed Rust unit case evidence")
+            merge_outcomes(invocation, {test: status})
+        elif line.startswith(EVIDENCE_END):
+            record = json.loads(line[len(EVIDENCE_END):])
+            require(isinstance(record, list) and len(record) == 3, "malformed Rust unit invocation summary")
+            returncode, count, sha256 = record
+            require(type(count) is int and count == len(invocation) and sha256 == evidence_digest(invocation),
+                    "incomplete or corrupt Rust unit invocation evidence")
+            verify_exit(returncode, invocation)
+            merge_outcomes(outcomes, invocation)
+            invocation = {}
+    require(not invocation, "Rust unit case evidence is missing its invocation summary")
     return outcomes
 
 
@@ -628,7 +681,7 @@ class Authenticator:
     A receipt is the producer's claim. It is adopted only when the forge
     confirms the run belongs to this repository and was for the receipt's
     commit, the publishing job uploaded exactly that artifact, every adopted
-    pass appears as a nextest PASS line in a named evidence job's own log,
+    pass appears in a completed JUnit evidence frame in a named shard's log,
     and the key — recomputed by *this* code from the receipt's commit —
     equals the key being looked up. Because the key covers this module, the
     workflow and the CI image, a run whose harness differs can never match.
@@ -640,6 +693,7 @@ class Authenticator:
         self._keys = {}
         self._jobs = {}
         self._logs = {}
+        self._outcomes = {}
         self._workflows = {}
 
     def key_at(self, commit, crate):
@@ -706,7 +760,10 @@ class Authenticator:
         logged = {}
         for job_name in receipt["evidence_jobs"]:
             job = self.job(run, job_name, {"success", "failure"}, "shard")
-            logged.update(logged_outcomes(self.log(job["id"])))
+            job_id = job["id"]
+            if job_id not in self._outcomes:
+                self._outcomes[job_id] = logged_outcomes(self.log(job_id))
+            merge_outcomes(logged, self._outcomes[job_id])
         passed = {test for test in receipt["passed"] if logged.get(test) == "PASS"}
         failed = {test for test in receipt["failed"] if logged.get(test) == "FAIL"}
         return {"run": run, "commit": receipt["commit"], "listing": receipt.get("listing"),
@@ -766,12 +823,28 @@ def nextest_suites(listing):
     Tests the profile's `default-filter` excludes are left out entirely:
     nextest never runs them, so they are not part of any crate's listing.
     """
+    require(isinstance(listing, dict) and isinstance(listing.get("rust-suites"), dict),
+            "nextest listing must contain a rust-suites object")
     suites = {}
-    for binary_id, suite in listing.get("rust-suites", {}).items():
-        cases = suite.get("testcases", {})
-        suites[binary_id] = {
-            name: bool(case.get("ignored")) for name, case in cases.items()
-            if (case.get("filter-match") or {}).get("reason") != "default-filter"}
+    for binary_id, suite in listing["rust-suites"].items():
+        require(isinstance(binary_id, str) and binary_id and isinstance(suite, dict),
+                "nextest listing contains an invalid suite")
+        require(isinstance(suite.get("testcases"), dict),
+                f"{binary_id}: nextest suite must contain a testcases object")
+        suites[binary_id] = {}
+        for name, case in suite["testcases"].items():
+            require(isinstance(name, str) and name and isinstance(case, dict)
+                    and type(case.get("ignored")) is bool,
+                    f"{binary_id}: malformed nextest testcase")
+            match = case.get("filter-match")
+            require(match is None or isinstance(match, dict),
+                    f"{binary_id} {name}: malformed nextest filter result")
+            if match and match.get("reason") == "default-filter":
+                require(match.get("status") == "mismatch",
+                        f"{binary_id} {name}: invalid default-filter exclusion")
+                continue
+            suites[binary_id][name] = case["ignored"]
+
     return suites
 
 
@@ -828,6 +901,8 @@ def make_plan(selection_doc, pending, listing, config, run):
     suites = nextest_suites(listing)
     crates, partitioned, serial_all = {}, [], []
     for crate, entry in sorted(pending["crates"].items()):
+        require(any(crate_of(binary_id) == crate for binary_id in suites),
+                f"{crate}: pending crate is absent from the nextest listing")
         tests, serial = crate_tests(suites, crate, set(config.serial_ignored.get(crate, ())))
         missing = set(config.serial_ignored.get(crate, ())) - {t.split(" ", 1)[1] for t in serial}
         require(not missing, f"{crate}: declared serial ignored tests not found: {sorted(missing)}")
@@ -860,28 +935,82 @@ def make_plan(selection_doc, pending, listing, config, run):
 # Running a shard
 
 
-def run_nextest(command):
-    """Run nextest, echo its output into the job log, and read each outcome
-    from the same status lines a later run authenticates against."""
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, errors="replace", bufsize=1)
+def require_junit_totals(element, tests, failures, errors):
+    for name, count in (("tests", tests), ("failures", failures), ("errors", errors)):
+        require(element.get(name) == str(count), f"nextest JUnit {element.tag} {name} count disagrees with cases")
+
+
+def junit_outcomes(report):
+    """Read final cases from pinned nextest's JUnit report, never case output."""
+    with report.open("rb") as stream:
+        data = stream.read(JUNIT_MAX_BYTES + 1)
+    require(len(data) <= JUNIT_MAX_BYTES, "nextest JUnit report exceeds its bound")
+    require(b"<!DOCTYPE" not in data, "unexpected nextest JUnit document type")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as error:
+        raise UnitsError(f"invalid nextest JUnit report: {error}") from error
+    require(root.tag == "testsuites", "invalid nextest JUnit report root")
     outcomes = {}
-    for line in process.stdout:
-        sys.stdout.write(line)
-        outcomes.update(logged_outcomes(line))
-    return process.wait(), outcomes
+    failures = errors = 0
+    seen_suites = set()
+    for suite in root:
+        binary = suite.get("name", "")
+        require(suite.tag == "testsuite" and binary and binary.isprintable() and " " not in binary
+                and binary not in seen_suites, "invalid or duplicate nextest JUnit suite")
+        seen_suites.add(binary)
+        cases = {}
+        suite_failures = suite_errors = 0
+        for case in suite:
+            name = case.get("name", "")
+            require(case.tag == "testcase" and case.get("classname") == binary and name and name.isprintable(),
+                    f"{binary}: invalid nextest JUnit case")
+            tags = [child.tag for child in case if child.tag not in ("system-out", "system-err")]
+            require(not tags or tags in (["failure"], ["error"], ["skipped"]),
+                    f"{binary} {name}: invalid or repeated nextest JUnit outcome")
+            tag = tags[0] if tags else None
+            suite_failures += tag == "failure"
+            suite_errors += tag == "error"
+            status = {None: "PASS", "failure": "FAIL", "error": "FAIL", "skipped": "SKIP"}[tag]
+            merge_outcomes(cases, {f"{binary} {name}": status})
+        require_junit_totals(suite, len(cases), suite_failures, suite_errors)
+        failures += suite_failures
+        errors += suite_errors
+        merge_outcomes(outcomes, cases)
+    require_junit_totals(root, len(outcomes), failures, errors)
+    return outcomes
+
+
+def run_nextest(command):
+    """Validate a fresh nextest report and log only its reconciled results as evidence."""
+    JUNIT_REPORT.unlink(missing_ok=True)
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace", bufsize=1) as process:
+        for line in process.stdout:
+            # Diagnostic output includes captured test text. Keep each line
+            # in an escaped field so it cannot inject a case or summary.
+            print("nextest: " + json.dumps(line.rstrip("\n")))
+        returncode = process.wait()
+    require(returncode in (0, 4, 100), f"nextest could not run (exit {returncode})")
+    # Nextest can exit before its reporter starts for an empty partition.
+    require(JUNIT_REPORT.is_file() or returncode == 4, "nextest did not publish its JUnit report")
+    outcomes = junit_outcomes(JUNIT_REPORT) if JUNIT_REPORT.is_file() else {}
+    verify_exit(returncode, outcomes)
+    for test, status in sorted(outcomes.items()):
+        print(EVIDENCE_CASE + json.dumps([test, status], separators=(",", ":")))
+    print(EVIDENCE_END + json.dumps([returncode, len(outcomes), evidence_digest(outcomes)], separators=(",", ":")))
+    return returncode, outcomes
 
 
 EXTRACT = STATE / "extract"
 
 
 def nextest_command(archive, filters, extra):
-    # Extract into the workspace so the JUnit report outlives the run, and
-    # remap the workspace so `CARGO_MANIFEST_DIR` and fixtures resolve here.
+    # Extract into the workspace and remap it so `CARGO_MANIFEST_DIR` and fixtures resolve here.
     command = ["cargo-nextest", "nextest", "run", "--archive-file", str(archive),
                "--workspace-remap", str(Path.cwd()), "--extract-to", str(EXTRACT.resolve()),
                "--extract-overwrite",
-               "--profile", "ci", "--no-fail-fast", "--color", "never", *extra]
+               "--profile", "ci", "--no-fail-fast", "--no-tests=fail", "--retries", "0", "--color", "never", *extra]
     for expression in filters:
         command += ["-E", expression]
     return command
@@ -949,11 +1078,33 @@ def require_test_disk(directory=None, statvfs=os.statvfs):
     print(f"test disk: {free / 2**30:.1f} GiB free at {directory} (need {needed / 2**30:.1f} GiB)")
 
 
+def use_checkout_test_tmp():
+    """Create this shard's private scratch on the checkout filesystem.
+
+    The runner's /tmp is an overlay. Custody fixtures need the local
+    disk behind the checkout.
+    """
+    state = STATE.resolve()
+    state.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="shard-tmp-", dir=state))
+    os.environ["TMPDIR"] = str(directory)
+    tempfile.tempdir = None
+    return directory
+
+
 def run_shard(plan_path, archive, index, threads):
     plan = read_json(plan_path)
     count = plan["shards"]
     require(1 <= index <= count, f"shard {index} is outside 1..{count}")
-    require_test_disk()
+    test_tmp = use_checkout_test_tmp()
+    try:
+        return run_shard_tests(plan, archive, index, count, threads, test_tmp)
+    finally:
+        shutil.rmtree(test_tmp, ignore_errors=True)
+
+
+def run_shard_tests(plan, archive, index, count, threads, test_tmp):
+    require_test_disk(test_tmp)
     bound_cpus()
     outcomes = {}
     runs = []
@@ -971,9 +1122,7 @@ def run_shard(plan_path, archive, index, threads):
         returncode, seen = run_nextest(command)
         print(f"::endgroup::\nnextest {label} exited {returncode} after "
               f"{time.monotonic() - started:.0f}s")
-        # 0: all passed; 100: tests failed; 4: no tests matched this partition.
-        require(returncode in (0, 4, 100), f"nextest {label} could not run (exit {returncode})")
-        outcomes.update(seen)
+        merge_outcomes(outcomes, seen)
     planned = {t for crate in plan["crates"].values() for t in crate["remaining"] + crate["serial"]}
     unexpected = sorted(set(outcomes) - planned)
     require(not unexpected, f"shard ran tests outside the plan: {unexpected[:5]}")
@@ -982,7 +1131,7 @@ def run_shard(plan_path, archive, index, threads):
         mine = {t: o for t, o in outcomes.items() if crate_of(t.split(" ", 1)[0]) == crate}
         results[crate] = {"passed": sorted(t for t, o in mine.items() if o == "PASS"),
                           "failed": sorted(t for t, o in mine.items() if o == "FAIL"),
-                          "skipped": []}
+                          "skipped": sorted(t for t, o in mine.items() if o == "SKIP")}
     receipt = {"schema": SCHEMA, "producer": "validation.rust_units", "run": plan["run"],
                "index": index, "shards": count, "head": plan["head"],
                "job": JOB_SHARD.format(index=index), "results": results}
@@ -990,7 +1139,7 @@ def run_shard(plan_path, archive, index, threads):
     failed = sum(len(r["failed"]) for r in results.values())
     passed = sum(len(r["passed"]) for r in results.values())
     print(f"shard {index}/{count}: {passed} passed, {failed} failed "
-          "(the verdict job judges failures against the merge-base)")
+          "(every required case needs a positive pass)")
     return receipt
 
 
@@ -1001,7 +1150,8 @@ def run_shard(plan_path, archive, index, threads):
 def collect(plan, receipts):
     """Outcomes of every planned test, and what keeps the run from being complete.
 
-    Complete means one receipt per shard and every planned test exactly once.
+    Complete means one receipt per shard and every planned test exactly once
+    with a non-skipped outcome. Failed outcomes remain visible to the gate.
     Integrity problems (a receipt from another plan, a test in two shards)
     raise; a missing shard or test is returned so the passes that did run can
     still be published.
@@ -1030,6 +1180,9 @@ def collect(plan, receipts):
     missing = sorted(planned - set(outcome))
     if missing:
         problems.append(f"{len(missing)} planned tests did not run, e.g. {missing[:5]}")
+    skipped = sorted(test for test, status in outcome.items() if status == "skipped")
+    if skipped:
+        problems.append(f"{len(skipped)} planned tests were skipped without a positive pass, e.g. {skipped[:5]}")
     return outcome, problems
 
 
@@ -1182,19 +1335,19 @@ def command_baseline_filter(args):
 
 
 def command_classify(args):
-    """Failures that also fail at the merge-base are pre-existing; others block."""
+    """Classify failure provenance for diagnostics, never promotion authority."""
     failures = read_json(args.failures)
     head_failures = failures["failures"]
     base_outcomes = {}
     if Path(args.log).exists():
-        base_outcomes = logged_outcomes(Path(args.log).read_text(encoding="utf-8", errors="replace"))
+        base_outcomes = baseline_outcomes(Path(args.log).read_text(encoding="utf-8", errors="replace"))
     pre_existing, new = {}, {}
     for crate, tests in sorted(head_failures.items()):
         for test in tests:
             (pre_existing if base_outcomes.get(test) == "FAIL" else new).setdefault(crate, []).append(test)
     lines = ["Rust units: failures checked at merge-base " + failures["base"][:12] + "."]
     for crate, tests in sorted(pre_existing.items()):
-        lines += [f"- pre-existing on main (`{crate}`, not blocking): `{t}`" for t in tests]
+        lines += [f"- pre-existing on main (`{crate}`, diagnostic only): `{t}`" for t in tests]
     for crate, tests in sorted(new.items()):
         for test in tests:
             state = ("passes at the merge-base" if base_outcomes.get(test) == "PASS"

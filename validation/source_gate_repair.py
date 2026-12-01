@@ -86,10 +86,14 @@ WORKFLOW = 'ci.yml'
 # Re-reviewed for the bounded legacy Store deadline (120 -> 150 minutes).
 # Resource bounds, retained evidence and test commands are unchanged.
 # The source-lease workflow uses the consolidated reader and rollout checks.
-# Re-reviewed for official image Store validation: exact shards and lineage
-# are required on direct main dispatches. Promotion source evidence stays serial.
-# Official Rust target partitions preserve the reviewed legacy continuation recipe.
-WORKFLOW_SHA256 = '0054bda4cdbb464d3f07819ba78e7f10a112612ae74f3cae1752bf131503f64c'
+# Package smoke uses a per-architecture deadline and a stable runner group.
+# Direct main image dispatches and fresh native promotions require complete
+# Store shards and schema lineage. Retained Store units use the legacy path.
+# Official Rust partitions leave the reviewed legacy continuation recipe intact.
+# Native ARM smoke allows the measured FFmpeg startup time.
+# Cluster daemon CI gives the complete serial activity suite time to finish.
+# The empty legacy matrix preserves the job name used by retained receipts.
+WORKFLOW_SHA256 = '1b5917a7df4b0fa4c8a404aeeb628e92b3385c86a48754a84f3c95ee2f2ade92'
 
 
 def prior_run(api, value, binding, repository, *, current_run=None):

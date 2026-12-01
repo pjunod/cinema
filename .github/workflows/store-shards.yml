@@ -12,7 +12,17 @@ on:
         description: Validated rollout mode selected by the caller.
         required: true
         type: string
+      shard-timeout-minutes:
+        type: number
+        default: '40'
+      measure-coverage:
+        description: Collect line data from the existing Store and lineage test executions.
+        type: boolean
+        default: false
     outputs:
+      tested_sha:
+        description: Commit whose complete Store inventory passed the shard union check.
+        value: ${{ jobs.aggregate.outputs.tested_sha }}
       official_verified:
         description: Complete Store union and schema lineage passed for the official image.
         value: ${{ jobs.aggregate.outputs.official_verified }}
@@ -31,6 +41,9 @@ on:
         options:
           - shadow
           - accelerated
+      shard-timeout-minutes:
+        type: number
+        default: '40'
 
 jobs:
   shard:
@@ -43,9 +56,8 @@ jobs:
     # `validation/runner-fleet.toml` now says what the fleet carries and
     # `make operations-check` rejects a label no rostered runner answers to.
     runs-on: [ci-nonvoter-store]
-    # The official legacy suite hit 150 minutes while still passing cases.
-    # Give each serial partition a cold-build budget below the runner's 3h cap.
-    timeout-minutes: ${{ inputs.execution-mode == 'official-image' && 175 || 40 }}
+    # Each full partition gets a cold-build budget below the runner's 3h cap.
+    timeout-minutes: ${{ inputs.shard-timeout-minutes }}
     continue-on-error: ${{ inputs.execution-mode == 'shadow' }}
     env:
       # The shard count lives here once and both `validation.store_shard`
@@ -95,14 +107,27 @@ jobs:
           build-args: |
             PLURX_BUILD_REF=${{ github.sha }}
             PLURX_BUILD_SHA=${{ github.sha }}
+            PLURX_MEASURE_COVERAGE=${{ inputs.measure-coverage }}
           cache-from: ${{ steps.buildx-cache.outputs.local != 'true' && format('type=gha,scope=cluster-store-shard-{0}', matrix.shard_index) || '' }}
           cache-to: ${{ steps.buildx-cache.outputs.local != 'true' && format('type=gha,mode=max,scope=cluster-store-shard-{0}', matrix.shard_index) || '' }}
+      - name: Install matching LLVM report tools
+        if: inputs.measure-coverage && steps.build_store_binary.outcome == 'success'
+        uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        with:
+          components: llvm-tools-preview
+      - name: Prepare a fresh Store profile directory
+        if: inputs.measure-coverage && steps.build_store_binary.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          profile_dir="$(mktemp -d "$RUNNER_TEMP/store-coverage.XXXXXX")"
+          printf 'STORE_COVERAGE_WORK=%s\nLLVM_PROFILE_FILE=%s/%%p-%%m.profraw\n' "$profile_dir" "$profile_dir" >> "$GITHUB_ENV"
       # `validation.store_shard run` launches the binary with RUST_MIN_STACK
       # raised to 8 MiB (TEST_THREAD_STACK_BYTES): this is a debug build, and
       # the replicated migration tests from old markers overflow libtest's
       # 2 MiB default and abort the whole shard.
       #
-      # The separate schema-lineage binary runs in the official lineage
+      # The separate schema-lineage binary runs in the full lineage
       # job, the legacy Store lane and the cluster-store backstop.
       - name: Run the assigned Store tests once
         id: store_shard
@@ -135,6 +160,31 @@ jobs:
             target/validation/cluster-store-shard-${{ matrix.shard_index }}-receipt.json
           if-no-files-found: error
           retention-days: 14
+      - name: Export the Store shard's exact line data
+        if: inputs.measure-coverage && steps.store_shard.outcome == 'success'
+        run: >-
+          python3 -m validation.coverage_profiles export --work "$STORE_COVERAGE_WORK"
+          --object store-contract-export/store_contract --rustc-vv store-contract-export/rustc-vv.txt
+          --source-root /src --output "$STORE_COVERAGE_WORK/coverage.lcov"
+      - name: Bind the Store profile to this run and source
+        if: inputs.measure-coverage && steps.store_shard.outcome == 'success'
+        env:
+          COVERAGE_SHARD: ${{ matrix.shard_index }}
+        run: python3 -m validation.coverage_report stamp "$STORE_COVERAGE_WORK/coverage.lcov" "store-$COVERAGE_SHARD"
+      - name: Retain the Store shard coverage
+        if: inputs.measure-coverage && steps.store_shard.outcome == 'success'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-coverage-store-${{ matrix.shard_index }}
+          path: |
+            ${{ env.STORE_COVERAGE_WORK }}/coverage.lcov
+            ${{ env.STORE_COVERAGE_WORK }}/profile.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Remove the Store shard profile scratch directory
+        if: always() && inputs.measure-coverage && env.STORE_COVERAGE_WORK != ''
+        run: rm -rf -- "$STORE_COVERAGE_WORK"
       - name: Bound persistent BuildKit state
         if: always() && steps.buildx-cache.outputs.local == 'true'
         env:
@@ -150,7 +200,7 @@ jobs:
   lineage:
     name: replicated Store schema lineage
     needs: shard
-    if: github.server_url != 'https://github.com' && (inputs.execution-mode == 'official-image')
+    if: github.server_url != 'https://github.com' && (inputs.execution-mode == 'official-image' || inputs.execution-mode == 'promotion')
     runs-on: [ci-nonvoter-store]
     timeout-minutes: 90
     steps:
@@ -162,12 +212,38 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-store-legacy
-      - name: Verify the full schema-lineage bridge
+      - name: Prepare schema-lineage profile capture
+        if: inputs.measure-coverage
         shell: bash
         run: |
           set -euo pipefail
+          rustup component add llvm-tools-preview --toolchain 1.97.1
+          profile_dir="$(mktemp -d "$RUNNER_TEMP/lineage-coverage.XXXXXX")"
+          echo "STORE_COVERAGE_WORK=$profile_dir" >> "$GITHUB_ENV"
+      - name: Verify the full schema-lineage bridge
+        if: '!inputs.measure-coverage'
+        shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
+          PLURX_EXPECT_TEST_NAMES: narrow_schema_lineage_bridge_preserves_and_refuses
+        run: |
+          set -euo pipefail
           mkdir -p target/validation
-          RUST_MIN_STACK=8388608 cargo test --locked -p plurx-core \
+          scripts/require-test-count cargo test --locked -p plurx-core \
+            --features cluster-read-cost-validation,hiqlite-contract-tests \
+            --test schema_lineage_upgrade -- --test-threads=1 \
+            2>&1 | tee target/validation/cluster-store-lineage.log
+      - name: Verify the full schema-lineage bridge and record its profiles
+        if: inputs.measure-coverage
+        shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
+          PLURX_EXPECT_TEST_NAMES: narrow_schema_lineage_bridge_preserves_and_refuses
+        run: |
+          set -euo pipefail
+          mkdir -p target/validation
+          scripts/require-test-count python3 -m validation.coverage_profiles capture \
+            --work "$STORE_COVERAGE_WORK" -- test --locked -p plurx-core \
             --features cluster-read-cost-validation,hiqlite-contract-tests \
             --test schema_lineage_upgrade -- --test-threads=1 \
             2>&1 | tee target/validation/cluster-store-lineage.log
@@ -179,6 +255,28 @@ jobs:
           path: target/validation/cluster-store-lineage.log
           if-no-files-found: error
           retention-days: 14
+      - name: Export schema-lineage coverage
+        if: inputs.measure-coverage
+        run: >-
+          python3 -m validation.coverage_profiles export --work "$STORE_COVERAGE_WORK"
+          --output "$STORE_COVERAGE_WORK/coverage.lcov"
+      - name: Bind the lineage profile to this run and source
+        if: inputs.measure-coverage
+        run: python3 -m validation.coverage_report stamp "$STORE_COVERAGE_WORK/coverage.lcov" lineage
+      - name: Retain schema-lineage coverage
+        if: inputs.measure-coverage
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-coverage-lineage
+          path: |
+            ${{ env.STORE_COVERAGE_WORK }}/coverage.lcov
+            ${{ env.STORE_COVERAGE_WORK }}/profile.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Remove schema-lineage profile scratch directory
+        if: always() && inputs.measure-coverage && env.STORE_COVERAGE_WORK != ''
+        run: rm -rf -- "$STORE_COVERAGE_WORK"
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
@@ -192,6 +290,7 @@ jobs:
     needs: [shard, lineage]
     outputs:
       official_verified: ${{ steps.official.outputs.verified }}
+      tested_sha: ${{ steps.validate_store_shards.outputs.tested_sha }}
     if: github.server_url != 'https://github.com' && (always())
     runs-on: [self-hosted, Linux, X64, lab, general]
     container:
@@ -224,12 +323,13 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           mkdir -p target/validation
           python3 -m validation.store_shard validate \
             --receipts-directory target/validation/store-shards \
             --output target/validation/cluster-store-shard-aggregate.json \
             2>&1 | tee target/validation/cluster-store-shard-aggregate.log
+          echo "tested_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Retain the Store shard aggregate
         if: always()
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -249,7 +349,7 @@ jobs:
         run: exit 1
       - name: Require and record the official Store evidence
         id: official
-        if: inputs.execution-mode == 'official-image'
+        if: inputs.execution-mode == 'official-image' || inputs.execution-mode == 'promotion'
         env:
           LINEAGE_RESULT: ${{ needs.lineage.result }}
         run: |

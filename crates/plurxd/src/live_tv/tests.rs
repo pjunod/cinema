@@ -472,6 +472,7 @@ fn test_session(directory: PathBuf, generation: i64) -> Arc<LiveTvSession> {
             newest_listed: None,
             media_sequence: 0,
             publication: None,
+            output_progress: LiveTvOutputProgress::default(),
             encoder: "software".into(),
             error: None,
             terminal_error: None,
@@ -529,6 +530,7 @@ async fn register_test_session_at(
             newest_listed: None,
             media_sequence: 0,
             publication: None,
+            output_progress: LiveTvOutputProgress::default(),
             encoder: "software".into(),
             error: None,
             terminal_error: None,
@@ -918,15 +920,14 @@ async fn a_full_owner_evicts_this_viewers_stray_and_nobody_elses() {
     .await;
     // Slots are transports now: each of these holds a tuner of its own,
     // so evicting any one of them would free one.
-    for session in [
+    let _feeds = [
         &mine_idle,
         &mine_fresh,
         &mine_starting,
         &mine_provisional,
         &theirs_idle,
-    ] {
-        give_own_transport(&manager, session);
-    }
+    ]
+    .map(|session| give_own_transport(&manager, session).1);
 
     let chosen = manager
         .registry
@@ -983,22 +984,23 @@ async fn a_full_owner_evicts_this_viewers_stray_and_nobody_elses() {
 fn give_own_transport(
     manager: &Arc<LiveTvManager>,
     session: &Arc<LiveTvSession>,
-) -> Arc<dvr::DvrTransport> {
-    let transport = test_viewer_transport(manager, session);
+) -> (Arc<dvr::DvrTransport>, dvr::ViewerFeed) {
+    let (transport, feed) = test_viewer_transport(manager, session);
     manager
         .registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .transports
         .insert(session.capability.clone(), Arc::clone(&transport));
-    transport
+    (transport, feed)
 }
 
 /// A viewer transport for `session`'s channel with that session attached.
+/// The test retains the feed to stand in for the FFmpeg input pump.
 fn test_viewer_transport(
     manager: &Arc<LiveTvManager>,
     session: &Arc<LiveTvSession>,
-) -> Arc<dvr::DvrTransport> {
+) -> (Arc<dvr::DvrTransport>, dvr::ViewerFeed) {
     let transport = dvr::DvrTransport::new(dvr::TransportInit {
         channel: session.channel.clone(),
         generation: session.request.config_generation,
@@ -1010,19 +1012,23 @@ fn test_viewer_transport(
         metrics: Arc::clone(&manager.metrics),
         seats: 1,
     });
-    join_test_transport(session, &transport);
-    transport
+    let feed = join_test_transport(session, &transport);
+    (transport, feed)
 }
 
-fn join_test_transport(session: &Arc<LiveTvSession>, transport: &Arc<dvr::DvrTransport>) {
+fn join_test_transport(
+    session: &Arc<LiveTvSession>,
+    transport: &Arc<dvr::DvrTransport>,
+) -> dvr::ViewerFeed {
     if !session.seat_reserved.load(Ordering::Acquire) {
         session.hold_seat_on(Arc::clone(transport));
     }
-    let (consumer, _feed) =
+    let (consumer, feed) =
         dvr::ViewerConsumer::new(session.capability.clone(), session.cancel.clone());
     session
         .attach_consumer(consumer)
         .expect("a live transport takes the viewer");
+    feed
 }
 
 fn test_seat(channel_id: &str) -> TransportSeat<'_> {
@@ -1053,7 +1059,7 @@ async fn stray_eviction_only_when_a_new_transport_is_needed() {
         0,
     )
     .await;
-    let transport = test_viewer_transport(&manager, &stray);
+    let (transport, _stray_feed) = test_viewer_transport(&manager, &stray);
     manager
         .registry
         .lock()
@@ -1094,7 +1100,7 @@ async fn stray_eviction_only_when_a_new_transport_is_needed() {
     .await;
     sibling.hold_seat_on(Arc::clone(&transport));
     assert!(transport.reserve_seat());
-    join_test_transport(&sibling, &transport);
+    let _sibling_feed = join_test_transport(&sibling, &transport);
     assert!(matches!(
         decide("4.1"),
         ViewerAdmission::Refuse(LiveTvError::Capacity(_))
@@ -1111,7 +1117,7 @@ async fn a_retired_id_evicts_a_session_in_any_phase() {
     // rule can reach it.
     let provisional =
         register_test_session_at(&manager, 7, &id, LiveTvSessionPhase::Provisional, now, 0).await;
-    give_own_transport(&manager, &provisional);
+    let (_transport, _feed) = give_own_transport(&manager, &provisional);
 
     assert!(
         manager
@@ -1563,7 +1569,7 @@ async fn the_settings_observer_reads_only_while_a_transport_is_held() {
     // A transport opens (`start_local` and the DVR wake the observer where
     // they insert one): once a second while it is held.
     let session = test_session(root.path().join("live-tv-observed"), 2);
-    let transport = give_own_transport(&manager, &session);
+    let (transport, _feed) = give_own_transport(&manager, &session);
     manager.wake_settings_observer();
     tokio::time::sleep(Duration::from_millis(10_500)).await;
     let live = observer_reads(&manager) - 2;
@@ -2585,6 +2591,15 @@ async fn a_warm_start_that_disagrees_restarts_cold_and_never_publishes_the_wrong
     .expect("restarted start");
     assert!(requested.elapsed() < STARTUP_FEEDING_TIMEOUT);
 
+    let rows = manager.activities();
+    assert_eq!(rows.len(), 1);
+    let service = rows[0].output_service.expect("restarted worker service");
+    assert_eq!(service.generation, 2);
+    assert_eq!(service.phase, WorkPhase::InputPaced);
+    assert_eq!(
+        service.committed_segment_bytes,
+        (b"transport-stream".len() + b"transport-stream-two".len()) as u64
+    );
     let delivery = provisional.delivery.expect("delivery");
     assert_eq!(delivery.source.video_codec.as_deref(), Some("h264"));
     assert_eq!(delivery.source.height, Some(180));
@@ -4484,6 +4499,8 @@ async fn run_session_to_its_end(manager: &Arc<LiveTvManager>, session: &Arc<Live
         Arc::clone(session),
         guide_config(session.request.config_generation),
         LiveStartKind::Cold,
+        #[cfg(target_os = "linux")]
+        None,
     )
     .await;
 }
@@ -5739,8 +5756,8 @@ fn live_capabilities_are_canonical_and_owner_bound() {
 
 #[test]
 fn live_playlist_accepts_only_the_closed_numeric_inventory() {
-    let parsed =
-        parse_playlist_bytes(&live_playlist(41, MAX_LISTED_SEGMENTS)).expect("bounded playlist");
+    let playlist = live_playlist(41, MAX_LISTED_SEGMENTS);
+    let parsed = parse_playlist_bytes(&playlist).expect("bounded playlist");
     assert_eq!(parsed.media_sequence, 41);
     assert_eq!(parsed.target_duration, 1);
     assert_eq!(parsed.listed_seconds, 24.0);
@@ -5779,6 +5796,7 @@ fn the_start_is_answered_at_the_second_listed_segment() {
             listed_seconds,
             target_duration,
             init: None,
+            listed_segment_bytes: Vec::new(),
             segments: (0..files)
                 .map(|offset| {
                     let sequence = 10 + offset as u64;
@@ -5884,6 +5902,7 @@ fn progress_is_the_newest_listed_segment_not_the_window_sliding() {
                 listed_seconds: listed as f64,
                 target_duration: 1,
                 init: None,
+                listed_segment_bytes: Vec::new(),
                 segments: HashMap::new(),
             },
             now,
@@ -5991,7 +6010,19 @@ async fn live_scratch_keeps_playing_during_http_uploads_and_pending_playlist() {
         })
         .await
         .expect("two overlapping uploads");
-        for _ in 0..3 {
+        let session = test_session(temp.path().to_owned(), 1);
+        let observed_at = tokio::time::Instant::now();
+        let sample = |inventory, elapsed| {
+            let now = observed_at + Duration::from_secs(elapsed);
+            let mut state = session.state.lock().expect("session state");
+            record_producer_inventory(&mut state, inventory, now);
+            state.record_output_service(1, now);
+            state
+                .output_progress
+                .snapshot(now.into_std())
+                .expect("verified output service")
+        };
+        for elapsed in 0..3 {
             let inventory = inspect_scratch(temp.path())
                 .await
                 .expect("live scan")
@@ -5999,6 +6030,11 @@ async fn live_scratch_keeps_playing_during_http_uploads_and_pending_playlist() {
             assert_eq!(inventory.media_sequence, 10);
             assert_eq!(inventory.newest_listed(), Some(12));
             assert_eq!(inventory.segments.len(), 3);
+            let service = sample(inventory, elapsed);
+            assert_eq!(service.generation, 1);
+            assert_eq!(service.phase, WorkPhase::InputPaced);
+            assert_eq!(service.committed_segment_bytes, 27);
+            assert_eq!(service.sample_age_ms, elapsed * 1000);
         }
         segment.write_all(b"done").await.expect("finish segment");
         let mut response = Vec::new();
@@ -6014,6 +6050,33 @@ async fn live_scratch_keeps_playing_during_http_uploads_and_pending_playlist() {
         assert_eq!(inventory.media_sequence, 11);
         assert_eq!(inventory.newest_listed(), Some(13));
         assert_eq!(inventory.segments.len(), 4);
+        assert_eq!(sample(inventory, 3).committed_segment_bytes, 35);
+
+        client
+            .put(format!("{base}/segment-000015.{extension}"))
+            .body("after-gap")
+            .send()
+            .await
+            .expect("segment after discontinuity")
+            .error_for_status()
+            .expect("committed after discontinuity");
+        let discontinuous = playlist(12).replace(
+            "#EXTINF:1.000000,\nsegment-000014",
+            "#EXT-X-DISCONTINUITY\n#EXTINF:1.000000,\nsegment-000015",
+        );
+        client
+            .put(format!("{base}/index.m3u8"))
+            .body(discontinuous)
+            .send()
+            .await
+            .expect("discontinuous playlist")
+            .error_for_status()
+            .expect("published discontinuous playlist");
+        let inventory = inspect_scratch(temp.path())
+            .await
+            .expect("discontinuous scan")
+            .expect("published discontinuity");
+        assert_eq!(sample(inventory, 4).committed_segment_bytes, 44);
         assert!(sink.failure().is_none());
     }
 }
@@ -8289,7 +8352,7 @@ async fn a_lagging_view_does_not_close_a_held_transport() {
         0,
     )
     .await;
-    let _transport = give_own_transport(&manager, &session);
+    let (_transport, _feed) = give_own_transport(&manager, &session);
     assert_eq!(manager.transports_held(), 1);
     let shutdown = CancellationToken::new();
     let (recordings, _) = super::webhook::channel();

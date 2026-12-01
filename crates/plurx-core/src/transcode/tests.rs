@@ -2819,3 +2819,104 @@ fn split_copy_video_is_the_muxed_copy_video_without_any_audio_input() {
         ))
     );
 }
+
+/// A DVB image subtitle picked for burn-in on an SDR delivery gets the bitmap
+/// overlay graph, and that graph — the production arguments, not a copy of
+/// them — draws the cue when ffmpeg runs it over a real `dvb_subtitle`
+/// stream. The deny-list classifier called DVB text, which handed the stream
+/// to libass's `subtitles=` filter instead.
+#[test]
+fn a_dvb_subtitle_burn_composites_its_bitmaps_on_an_sdr_delivery() {
+    let fixture = crate::testfixtures::dvb_subtitle_source();
+    let burn = SubtitleBurn::for_codec(0, "dvb_subtitle").expect("DVB is an image format");
+    assert!(burn.bitmap, "DVB must take the overlay graph");
+    assert!(
+        SubtitleBurn::for_codec(0, "dvb_teletext").is_err(),
+        "a codec no decoder reads must not build any graph"
+    );
+
+    let mut source = file(None);
+    source.path = fixture.clone();
+    source.container = Some("mpegts".into());
+    source.video_codec = Some("mpeg2video".into());
+    source.video_profile = None;
+    source.width = Some(640);
+    source.height = Some(360);
+    source.bit_depth = Some(8);
+    source.bitrate = Some(1_000_000);
+    let options = TranscodeOptions {
+        pipeline: Pipeline::Cpu,
+        target_height: 360,
+        subtitle_burn: Some(burn),
+        ..Default::default()
+    };
+    let args = hls_args(
+        &source,
+        Encoder::Software,
+        &options,
+        Pacing::unpaced(),
+        "/tmp/session",
+    );
+    let graph = &args[args
+        .iter()
+        .position(|arg| arg == "-filter_complex")
+        .expect("a bitmap burn is a composite graph")
+        + 1];
+    assert!(graph.contains("[0:s:0]scale=640:360"), "{graph}");
+    assert!(graph.contains("overlay"), "{graph}");
+    assert!(
+        !graph.contains("subtitles="),
+        "never libass over an image: {graph}"
+    );
+    let output = graph
+        .rsplit('[')
+        .next()
+        .map(|label| format!("[{label}"))
+        .expect("the graph names its output");
+
+    // Run exactly that graph over the fixture and read the frames back.
+    let frames = crate::testfixtures::run(
+        std::process::Command::new(crate::testfixtures::ffmpeg())
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&fixture)
+            .args(["-filter_complex", graph, "-map", &output])
+            .args([
+                "-frames:v",
+                "60",
+                "-pix_fmt",
+                "gray",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]),
+    );
+    let size = 640 * 360;
+    let lit_rows = |frame: &[u8]| -> Vec<usize> {
+        frame
+            .iter()
+            .enumerate()
+            .filter(|(_, luma)| **luma > 64)
+            .map(|(offset, _)| offset / 640)
+            .collect()
+    };
+    let frames: Vec<&[u8]> = frames.chunks_exact(size).collect();
+    assert_eq!(frames.len(), 60, "three seconds at 25 fps, the first 60");
+    assert!(
+        lit_rows(frames[10]).is_empty(),
+        "before the cue the black picture is untouched"
+    );
+    let cue = lit_rows(frames[50]);
+    assert!(
+        !cue.is_empty(),
+        "the DVB cue must be drawn into the picture"
+    );
+    // The authored cue sits at 82% of its 1920×1080 canvas. Scaled to the
+    // 640×360 output it lands in the bottom fifth; unscaled it would be off
+    // the picture entirely.
+    assert!(
+        cue.iter().all(|row| (288..360).contains(row)),
+        "cue rows {:?}..{:?}",
+        cue.first(),
+        cue.last()
+    );
+}

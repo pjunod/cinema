@@ -254,6 +254,11 @@ reason = "PR #822 landed with a class-qualified Python Regression-Test field, te
 # The API supplied the PR title verbatim rather than Forgejo's canonical merge
 # subject. This pins its real immutable two-parent landing, without excusing any
 # trailer: history still resolves every Regression-Test against this exact tree.
+
+[[errata]]
+commit = "ca3753828c58f54ed691a7c340227efc50eee63b"
+reason = "PR #1921 (FEL reference composition milestone 5.3) was merged into effort/fel-reference-composition through the raw merge API with the default title-only message, so landing ca3753828 carries none of the Regression-Test lines in the pull request description. The description names tests/operations/test_fel_reference_composer.py::test_hand_computed_vectors for corrective commit 523486ef (fix(dv): refuse FEL coefficients outside clause 5.3.3's ranges in the reference) and tests/operations/test_fel_compose_stage.py::test_shader_matches_reference_code_for_code. Both resolve in ca3753828's own tree. Effort development gate run 9458 passed on the merged head 64e6cb5c; gate run 9563 for PR #1943 exposed the omission at history-check. This landing-specific erratum records the missing message fields without rewriting history, moving the boundary or exempting later landings, which carry their lines in the merge message."
+
 [[landings]]
 commit = "5630baf52634fc7610254238f0ca35d77425577d"
 tree = "83af8af5c2d07f2a3eb59b9fe8da245338166877"
@@ -822,3 +827,11 @@ reason = """The #1984 landing omitted the pull request's regression field. The p
 [[errata]]
 commit = "410832db8db32dbe38331b27335ef69ec9e3ee26"
 reason = """The #1888 landing omitted the pull request's regression fields for the source identity, publication cleanup, capacity refusal and recovery cases. The pull request names crates/plurxd/src/vod/tests/split_copy.rs::split_copy_video_key_binds_the_exact_source_object, crates/plurxd/src/vod/tests/split_copy.rs::split_family_requires_one_source_object, crates/plurxd/src/renditiondir.rs::a_failed_publish_leaves_no_temporary_bytes, crates/plurxd/src/vod/tests/split_copy.rs::split_copy_video_refuses_a_full_cache_without_residue_then_converges, and crates/plurxd/src/vod/tests/split_copy.rs::split_copy_video_converges_after_a_crash_before_rename_without_touching_a_reader. The inherited corrective commits are 194b9322, 77b2a7ca and 6f4171f3. Full main image qualification run 9727 reported the omission. All 5 listed tests resolve in the landing tree and current main."""
+
+[[errata]]
+commit = "9ac590543804c8909dde1b8ff4081ff395364053"
+reason = """The T4 merge for #2003 into effort/ai-subtitles combined two test names into a Regression-Test field that could not resolve. The existing regressions are crates/plurx-core/tests/subtitle_translation_contract.rs::four_hour_caption_over_the_inline_cap_retains_a_stored_track and crates/plurxd/src/subtitle_translation/api_http_tests.rs::create_reuses_the_recipe_and_stop_releases_only_the_requesting_viewer. Both passed on the merged source and resolve in the merge tree. This record supplies the precise paths for the immutable merge message."""
+
+[[errata]]
+commit = "152c727fccd4eae9725e7e285279662dda83e45e"
+reason = """The T6 merge for #2008 copied the speech-tier regression from corrective commit ce09bf530b4bf89613d748c42790a5a00be305a8 with the wrong source path. The test is crates/plurxd/src/subtitle_translation/runtime.rs::context_attributed_speech_leaves_core_empty_but_silent_recognizer_still_fails. Its companion crates/plurx-core/src/store/subtitle_text_translation.rs::scheduled_text_publication_requires_ahead_of_time_at_claim_and_publish was referenced correctly. Both resolve in the immutable merge tree. Full qualification run 9838 reported the wrong path."""

@@ -89,6 +89,7 @@ async fn input_with_observer(
         cache_hits: AtomicU64::new(0),
         read_failed: std::sync::atomic::AtomicBool::new(false),
         physical_read_failed: std::sync::atomic::AtomicBool::new(false),
+        read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
         cached_bytes: std::sync::atomic::AtomicUsize::new(0),
         read_gate,
     });
@@ -168,6 +169,7 @@ async fn companion_read_window_tracks_selected_purpose_at_physical_read() {
         cache_hits: AtomicU64::new(0),
         read_failed: std::sync::atomic::AtomicBool::new(false),
         physical_read_failed: std::sync::atomic::AtomicBool::new(false),
+        read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
         cached_bytes: std::sync::atomic::AtomicUsize::new(0),
         read_gate: Some(Arc::clone(&gate)),
     });
@@ -264,9 +266,66 @@ async fn bounded_sequential_window_charges_once_and_seek_replaces_it() {
 }
 
 #[tokio::test]
+async fn vod_inputs_sharing_an_avi_source_do_not_spend_the_burst_on_read_ahead() {
+    let length = 4 * SOURCE_WINDOW_MAX;
+    let bytes = (0..length)
+        .map(|offset| (offset % 251) as u8)
+        .collect::<Vec<_>>();
+    let burst = 3 * SOURCE_WINDOW_MAX;
+    let (observer, owner) = SourceObserver::transfer_fixture(burst as u64);
+    let (input, _file, _budget) =
+        input_with_observer(&bytes, SOURCE_WINDOW_MAX, None, Some(observer)).await;
+    let projections = owner.accept_projections();
+    let path = std::path::Path::new("/media/episode.avi");
+    let single_input = ["-i", "/dev/fd/3", "-i", "/media/subtitles.mks"].map(str::to_owned);
+    let single_args = input.vod_producer_args(&single_input, path, &[3, 4]);
+    assert_eq!(single_args[1], input.url());
+    assert_eq!(single_args[3], "/media/subtitles.mks");
+    assert_eq!(input.observation().window_bytes, SOURCE_WINDOW_MAX);
+
+    let video_and_audio = ["-i", "/dev/fd/3", "-i", "/dev/fd/4"].map(str::to_owned);
+    let args = input.vod_producer_args(&video_and_audio, path, &[3, 4]);
+    assert_eq!(args[1], input.url());
+    assert_eq!(args[3], input.url());
+
+    // Each AVI demuxer probes the header, seeks to the index, and then
+    // returns to the first packets. Exercise the range starts seen in that
+    // order, including the index probe's second offset.
+    let index = length - 1_516_052;
+    let offsets = [
+        0,
+        index,
+        10_252,
+        index + 8,
+        10_252,
+        0,
+        index,
+        10_252,
+        index + 8,
+        10_252,
+    ];
+    for offset in offsets {
+        let chunk = read_source(&input.state, offset as u64, (length - offset) as u64)
+            .await
+            .expect("AVI startup range");
+        assert_eq!(chunk, &bytes[offset..offset + SOURCE_HTTP_CHUNK]);
+    }
+
+    assert_eq!(
+        input.observation().source_bytes,
+        (offsets.len() * SOURCE_HTTP_CHUNK) as u64,
+        "the independent opens share one budget without charging a speculative window per seek"
+    );
+    input.close_and_wait().await.expect("close source");
+    projections.abort();
+}
+
+#[tokio::test]
 async fn qualification_control_caps_window_and_cache_refuses_source_change() {
     let bytes = vec![7; 2 * 1024 * 1024];
     let (input, file, _) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
+    #[cfg(unix)]
+    assert!(input.source_object_version().is_some());
     let input = input
         .with_read_window(SOURCE_WINDOW_CONTROL)
         .expect("control window");
@@ -280,6 +339,8 @@ async fn qualification_control_caps_window_and_cache_refuses_source_change() {
     assert_eq!(input.observation().window_bytes, SOURCE_WINDOW_CONTROL);
     file.set_len((bytes.len() + 1) as u64)
         .expect("source replacement mutation");
+    #[cfg(unix)]
+    assert!(input.source_object_version().is_none());
     assert!(read_source(
         &input.state,
         SOURCE_HTTP_CHUNK as u64,
@@ -539,11 +600,16 @@ async fn census_input_ceiling_is_immutable_and_cannot_borrow_a_later_inputs_budg
         .expect("bounded source read");
     assert_eq!(first.len(), SOURCE_HTTP_CHUNK);
     assert_eq!(census.observation().source_bytes, SOURCE_HTTP_CHUNK as u64);
+    assert!(!census.source_read_ceiling_exhausted());
     assert!(
         read_source(&census.state, SOURCE_HTTP_CHUNK as u64, bytes.len() as u64)
             .await
             .is_err()
     );
+    // The census tells a spent ceiling (the same reads spend it again) from
+    // a read the moment stopped.
+    assert!(census.source_read_ceiling_exhausted());
+    assert!(!census.source_physical_read_failed());
     let (primary, _primary_file, _primary_budget) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
     assert_ne!(primary.url(), census.url());
     assert_eq!(
@@ -559,6 +625,7 @@ async fn census_input_ceiling_is_immutable_and_cannot_borrow_a_later_inputs_budg
             .is_err(),
         "late census URL never sees primary allowance"
     );
+    assert!(!primary.source_read_ceiling_exhausted());
     census.close_and_wait().await.expect("join census input");
     primary.close_and_wait().await.expect("join primary input");
 }

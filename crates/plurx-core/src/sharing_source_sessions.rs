@@ -12,6 +12,10 @@ pub type SourceAdmissionError = crate::error::StoreError;
 pub enum SourceAdmissionMembers {}
 #[cfg(not(feature = "hiqlite-store"))]
 impl SourceAdmissionMembers {
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        match *self {}
+    }
+
     pub fn write_guard(
         &self,
         _now_ms: i64,
@@ -22,6 +26,21 @@ impl SourceAdmissionMembers {
         match *self {}
     }
     pub(crate) fn actual_local_raft_id(&self) -> u64 {
+        match *self {}
+    }
+    pub(crate) fn route_read_guard(
+        &self,
+        _now_ms: i64,
+    ) -> Result<(String, String, i64, i64), SourceAdmissionError> {
+        match *self {}
+    }
+    pub(crate) fn route_read_heartbeats_current(_: i64, _: i64, _: i64) -> bool {
+        false
+    }
+    pub(crate) fn refreshed_after_heartbeat(&self, _fresh: &Self) -> bool {
+        match *self {}
+    }
+    pub(crate) fn same_preparation_floor(&self, _fresh: &Self) -> bool {
         match *self {}
     }
 }
@@ -138,6 +157,22 @@ pub struct SourceBindingHandle {
     pub(crate) released: bool,
 }
 impl SourceBindingHandle {
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self.principal.requested_heap_bytes()?;
+        for capacity in [
+            self.request_id.capacity(),
+            self.request_fingerprint.capacity(),
+            self.playback_id.capacity(),
+            self.library_id.requested_heap_bytes()?,
+            self.item_id.requested_heap_bytes()?,
+            self.file_id.requested_heap_bytes()?,
+            self.file_revision.requested_heap_bytes()?,
+        ] {
+            bytes = bytes.checked_add(capacity)?;
+        }
+        Some(bytes)
+    }
+
     pub fn incarnation_id(&self) -> Uuid {
         self.incarnation_id
     }
@@ -236,6 +271,15 @@ pub struct SourceDispatchAssignment {
     pub(crate) members: SourceAdmissionMembers,
 }
 impl SourceDispatchAssignment {
+    /// Dynamic heap capacities owned by this assignment and its nested
+    /// membership snapshot. The caller counts inline layout and shared Arcs.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        self.binding
+            .requested_heap_bytes()?
+            .checked_add(self.owner_node_id.capacity())?
+            .checked_add(self.members.requested_heap_bytes()?)
+    }
+
     pub fn binding(&self) -> &SourceBindingHandle {
         &self.binding
     }
@@ -317,6 +361,15 @@ pub struct SourceIngressAdmissionPermission {
     pub(crate) members: SourceAdmissionMembers,
 }
 impl SourceIngressAdmissionPermission {
+    /// Dynamic heap capacities retained by this ingress capability, including
+    /// its independently cloned membership snapshot. The caller counts inline
+    /// layout and shared owners separately.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        self.assignment
+            .requested_heap_bytes()?
+            .checked_add(self.members.requested_heap_bytes()?)
+    }
+
     pub fn assignment(&self) -> &SourceDispatchAssignment {
         &self.assignment
     }
@@ -325,6 +378,49 @@ impl SourceIngressAdmissionPermission {
     }
     pub fn validate_observation_freshness(&self, now_ms: i64) -> Result<(), SourceAdmissionError> {
         self.members.write_guard(now_ms, 1, 2, 3).map(|_| ())
+    }
+}
+
+/// A dispatched Source incarnation this node owned under a driver registry
+/// boot it has since superseded: the binding's request names this node, the
+/// custody ledger routes to this node under `dead_boot`, and this node's live
+/// membership now publishes a different boot. Only the Store constructs it.
+/// It authorizes settling what that dead process left behind (seal, boot
+/// supersession, the guarded release), never Start, media or Register.
+#[derive(Clone)]
+pub struct SupersededSourceIncarnation {
+    pub(crate) assignment: SourceDispatchAssignment,
+    pub(crate) dead_boot: Uuid,
+    pub(crate) initial_credential_hash: String,
+    pub(crate) grant_token_hash: Option<String>,
+    pub(crate) published: Option<(Uuid, i64)>,
+}
+impl SupersededSourceIncarnation {
+    pub fn assignment(&self) -> &SourceDispatchAssignment {
+        &self.assignment
+    }
+    /// The registry boot the dead process routed this incarnation under.
+    pub fn dead_boot(&self) -> Uuid {
+        self.dead_boot
+    }
+    /// Whether the binding was already released, by this path or another.
+    pub fn released(&self) -> bool {
+        self.assignment.binding.released
+    }
+    pub fn initial_credential_hash(&self) -> &str {
+        &self.initial_credential_hash
+    }
+    /// The same credential test the ingress route lookup applies: the
+    /// invocation's initial credential, or the grant's current one.
+    pub fn credential_matches(&self, hash: &str) -> bool {
+        is_hash(hash)
+            && (self.initial_credential_hash == hash
+                || self.grant_token_hash.as_deref() == Some(hash))
+    }
+    /// The session id and control epoch the dead process published, when
+    /// its Start resolved.
+    pub fn published(&self) -> Option<(Uuid, i64)> {
+        self.published
     }
 }
 
@@ -339,11 +435,100 @@ impl SourceSessionWriteAuthority {
     pub fn assignment(&self) -> &SourceDispatchAssignment {
         &self.assignment
     }
+    /// Immutable association for reobserving this assigned startup. It carries
+    /// no permission to serve, spawn, assign, or extend the original claim.
+    pub fn preparation_scope(&self) -> SourcePreparationScope {
+        SourcePreparationScope {
+            assignment: self.assignment.clone(),
+            request: self.intent.request.clone(),
+        }
+    }
     /// Required again after commit and before actual queue admission. This
     /// checks the original snapshot clock, not current grant or physical work.
     pub fn validate_observation_freshness(&self, now_ms: i64) -> Result<(), SourceAdmissionError> {
         self.assignment.validate_observation_freshness(now_ms)
     }
+}
+
+/// Retained startup identity, never a serving or physical-admission capability.
+#[derive(Clone)]
+pub struct SourcePreparationScope {
+    pub(crate) assignment: SourceDispatchAssignment,
+    request: SourceSessionRequest,
+}
+impl SourcePreparationScope {
+    pub fn refresh(&self) -> SourcePreparationRefresh {
+        SourcePreparationRefresh {
+            scope: self.clone(),
+            previous: None,
+            attempts: 0,
+        }
+    }
+    pub fn matches_assignment(&self, assignment: &SourceDispatchAssignment) -> bool {
+        self.assignment.same_identity(assignment)
+    }
+    pub(crate) fn matches(&self, authority: &SourceSessionWriteAuthority) -> bool {
+        let request = &authority.intent.request;
+        self.assignment.same_identity(&authority.assignment)
+            && self
+                .assignment
+                .members
+                .same_preparation_floor(&authority.assignment.members)
+            && self.request.claim_expires_at_ms == request.claim_expires_at_ms
+            && self.request.credential_hash == request.credential_hash
+            && self.request.ingress_registry_boot_id == request.ingress_registry_boot_id
+    }
+}
+
+/// Four bounded observations of one immutable startup. Another attempt is
+/// possible only after an assertion admitted nothing and a benign heartbeat
+/// advanced the same complete membership floor.
+pub struct SourcePreparationRefresh {
+    pub(crate) scope: SourcePreparationScope,
+    previous: Option<SourceAdmissionMembers>,
+    attempts: u8,
+}
+impl SourcePreparationRefresh {
+    pub(crate) fn begin(&mut self, members: &SourceAdmissionMembers) -> bool {
+        if self.attempts >= 4
+            || !self
+                .scope
+                .assignment
+                .members
+                .same_preparation_floor(members)
+            || (self.attempts > 0
+                && !self
+                    .previous
+                    .as_ref()
+                    .is_some_and(|old| old.refreshed_after_heartbeat(members)))
+        {
+            self.attempts = 4;
+            self.previous = None;
+            return false;
+        }
+        self.attempts += 1;
+        self.previous = None;
+        true
+    }
+    pub(crate) fn refused(&mut self, members: &SourceAdmissionMembers) {
+        self.previous = Some(members.clone());
+    }
+}
+
+/// Which assertion rejected this attempt without admitting new work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourcePreparationPhase {
+    Activation,
+    Preparation,
+}
+
+pub enum SourcePreparationAuthorityRead {
+    Ready(Box<SourceSessionWriteAuthority>),
+    /// This assertion admitted nothing. Refresh still requires an exact
+    /// same-floor heartbeat; this variant alone never permits another attempt.
+    NoAdmission(SourcePreparationPhase),
+    Unavailable,
+    Capacity,
 }
 
 pub enum SourceWriteAuthorityRead {
@@ -361,20 +546,50 @@ pub struct SourceOwnedRouteAuthority {
     pub(crate) session_id: String,
     pub(crate) lease_expires_at_ms: i64,
     pub(crate) lease_revision: i64,
+    pub(crate) renewal: crate::domain::MediaSessionRenewal,
 }
 impl SourceOwnedRouteAuthority {
+    /// Copy the observed renewal tuple only for this exact dispatch lineage.
+    /// A snapshot does not refresh its authority; the Store still checks freshness.
+    pub fn renewal_snapshot_for(
+        &self,
+        assignment: &SourceDispatchAssignment,
+    ) -> Option<crate::domain::MediaSessionRenewal> {
+        if !self.assignment.same_identity(assignment) {
+            return None;
+        }
+        let mut renewal = self.renewal.clone();
+        // Preserve the caller-assignment boundary checked again by the Store.
+        renewal.incarnation_id = assignment.binding.incarnation_id.to_string();
+        Some(renewal)
+    }
+
     pub fn validate_observation_freshness(&self, now_ms: i64) -> Result<(), SourceAdmissionError> {
         self.assignment.validate_observation_freshness(now_ms)
     }
     /// Whether `fresh` is this same owned route after another renewal by the
     /// same owner advanced its lease revision. The renewal guard pins the
     /// exact lease a proof observed, so two renewals by one owner race; the
-    /// loser may retry against `fresh`. Any other difference is a real change
-    /// of authority and must not be retried.
+    /// loser may retry against `fresh`.
     pub fn renewed_by_same_owner(&self, fresh: &Self) -> bool {
         self.assignment.same_identity(&fresh.assignment)
             && self.session_id == fresh.session_id
             && fresh.lease_revision > self.lease_revision
+    }
+
+    /// A heartbeat can commit after the old observation without changing this
+    /// route or lease. Only a fresh proof of the same healthy floor can then
+    /// authorize another guarded renewal.
+    pub fn same_lease_after_heartbeat(&self, fresh: &Self) -> bool {
+        self.assignment.same_identity(&fresh.assignment)
+            && self.session_id == fresh.session_id
+            && self.lease_revision == fresh.lease_revision
+            && self.lease_expires_at_ms == fresh.lease_expires_at_ms
+            && self.renewal.owner_epoch == fresh.renewal.owner_epoch
+            && self
+                .assignment
+                .members
+                .refreshed_after_heartbeat(&fresh.assignment.members)
     }
 }
 pub enum SourceOwnedRouteAuthorityRead {

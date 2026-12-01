@@ -19,7 +19,7 @@ use super::error::ApiError;
 use super::extract::AdminUser;
 use super::peer_transport::exact_auth_from_headers;
 use crate::media_pool::{
-    local_offer, local_snapshot, MediaDirectoryDiagnostics, MediaOffer, MediaOfferRequest,
+    local_offer, local_snapshot, MediaDirectoryDiagnostics, MediaOfferRequest,
     PlacementDiagnostics, OFFERS_PATH, SNAPSHOT_PATH,
 };
 use crate::media_sessions::MEDIA_BODY_READ_BUFFER;
@@ -86,10 +86,24 @@ pub(crate) async fn snapshot(
     StatusCode,
 > {
     authorize(&state, &headers, "GET", SNAPSHOT_PATH, &[]).await?;
-    Ok((
+    Ok(advertised_snapshot(&state).await)
+}
+
+/// The authenticated peer answer. The advertised quote is identity and
+/// readiness only (`local_snapshot` withholds it while not accepting, not
+/// ready or in maintenance). The origin's remaining create budget reaches
+/// this worker only through the causal Register/Grant exchange, checked under
+/// strict cluster policy.
+async fn advertised_snapshot(
+    state: &AppState,
+) -> (
+    [(HeaderName, &'static str); 1],
+    Json<crate::media_pool::MediaNodeSnapshot>,
+) {
+    (
         private_no_store_headers(),
-        Json(local_snapshot(&state).await),
-    ))
+        Json(local_snapshot(state).await),
+    )
 }
 
 fn private_no_store_headers() -> [(HeaderName, &'static str); 1] {
@@ -519,13 +533,22 @@ pub(crate) async fn offers(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<MediaOffer>, StatusCode> {
+) -> Result<Response, StatusCode> {
     authorize(&state, &headers, "POST", OFFERS_PATH, &body).await?;
     let request = serde_json::from_slice::<MediaOfferRequest>(&body)
         .ok()
         .filter(MediaOfferRequest::is_valid)
         .ok_or(StatusCode::BAD_REQUEST)?;
-    Ok(Json(local_offer(&state, &request).await))
+    let mut offer = local_offer(&state, &request).await;
+    if offer.finite_service.is_some() || offer.initial_hardware_vod {
+        let body = serde_json::to_vec(&offer).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Ok(signed) = signed_peer_json(&state, &headers, OFFERS_PATH, body) {
+            return Ok(signed);
+        }
+        offer.finite_service = None;
+        offer.initial_hardware_vod = false;
+    }
+    Ok(Json(offer).into_response())
 }
 
 pub(crate) async fn shared_cache_canary(
@@ -608,17 +631,21 @@ pub(crate) async fn subtitle_range(
         StatusCode::CONFLICT
     })?;
     let body = serde_json::to_vec(&answer).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let auth = exact_auth_from_headers(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    signed_peer_json(&state, &headers, crate::subtitle_ranges::PATH, body)
+}
+
+fn signed_peer_json(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<Response, StatusCode> {
+    let auth = exact_auth_from_headers(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let payload = super::peer_transport::signed_response_payload(StatusCode::OK.as_u16(), &body);
     let signature = state
         .cluster
         .authentication()
-        .sign_exact_response(
-            &auth.node_id,
-            &auth.nonce,
-            crate::subtitle_ranges::PATH,
-            &payload,
-        )
+        .sign_exact_response(&auth.node_id, &auth.nonce, path, &payload)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Response::builder()
         .status(StatusCode::OK)
@@ -725,6 +752,48 @@ mod tests {
         };
         source::testing::write_manifest(&root, 7, stamp, vec![track]);
         (base, root, artifact)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn peer_snapshot_advertises_the_local_adaptive_quote_unchanged() {
+        // A real custody runtime opened by the production startup path, on a
+        // real selected singleton Store: the peer answer must carry exactly
+        // the quote this node computes, and nothing else may strip it.
+        let base = crate::test_tempdir().expect("fixture root");
+        let mut config = plurx_core::config::Config::default();
+        config.storage.data_dir = base.path().join("database");
+        let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture Raft port");
+        let api = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture API port");
+        config.cluster.raft_bind = raft.local_addr().expect("Raft address");
+        config.cluster.api_bind = api.local_addr().expect("API address");
+        config.cluster.advertise_host = "localhost".into();
+        drop((raft, api));
+        crate::canonicalize_storage_roots(&mut config).expect("storage preflight");
+        let mut selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
+            .await
+            .expect("actual selected local voter");
+        let runtime = crate::resource_runtime::open_before_cleanup(&mut selected, &config)
+            .await
+            .expect("production custody startup")
+            .expect("Linux custody runtime");
+        let mut state = crate::http::internal_media_sessions::output_capture_test_state();
+        state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
+        let local = local_snapshot(&state)
+            .await
+            .adaptive_worker_quote
+            .expect("a ready, accepting node quotes its custody owner");
+        assert_eq!(local.owner_id, runtime.owner().owner_id);
+        let (headers, Json(advertised)) = advertised_snapshot(&state).await;
+        assert_eq!(headers, private_no_store_headers());
+        assert_eq!(advertised.adaptive_worker_quote, Some(local));
+        // The same handler still refuses an unauthenticated caller.
+        assert_eq!(
+            snapshot(State(state.clone()), HeaderMap::new()).await.err(),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        drop(state);
+        drop(selected);
     }
 
     #[test]

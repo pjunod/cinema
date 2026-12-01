@@ -613,8 +613,17 @@ function subtitleReadinessUnavailableNotice(player,delivery){
   return true;
 }
 function nativeHlsSubtitleOrdinal(player,index){
-  const native=(player&&player.subs||[]).filter(s=>s.native===true);
-  return native.findIndex(s=>s.index===index);
+  const track=player?.subs?.find(track=>track.index===index);
+  if(!track?.native)return -1;
+  // A local decision and its later HLS create can see different catalogs.
+  // Select a remembered saved track through the ID-bound sidecar on this file.
+  if((player.fileContext==null||player.fileContext.source_ref?.kind==="local")&&track.downloaded_subtitle_id
+    &&player.preplay?.subtitleTrackId===track.downloaded_subtitle_id)return -1;
+  // Refreshing the file's catalog does not add renditions to the attached HLS master.
+  const native=player.mediaAttachment?.nativeSubtitles||player.subs.filter(track=>track.native===true);
+  return native.findIndex(rendition=>track.downloaded_subtitle_id
+    ? rendition.downloaded_subtitle_id===track.downloaded_subtitle_id
+    : rendition.index===index&&!rendition.downloaded_subtitle_id);
 }
 // Re-selecting a subtitle rendition asks the HLS engine for the current
 // segment again. Video stays attached throughout; this is subtitle I/O only.
@@ -812,7 +821,13 @@ function startPlaybackControl(v,p,bootstrap){
           const skip=processingSkipFromWire(response?.processing_skip,reporter.bootstrap.generation);
           const skipChanged=JSON.stringify(p.processingSkip)!==JSON.stringify(skip);
           p.processingSkip=skip;
-          if((processingChanged||skipChanged)&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
+          // An active report ends the pending stage even before the owner
+          // drops it: the picture the chip promised is on screen.
+          const status=processing||typeof enhancementStatusFromWire!=="function"?null
+            :enhancementStatusFromWire(response?.enhancement_status,reporter.bootstrap.generation);
+          const statusChanged=JSON.stringify(p.enhancementStatus||null)!==JSON.stringify(status);
+          p.enhancementStatus=status;
+          if((processingChanged||skipChanged||statusChanged)&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
         }
         p.controlLastRequest=request;
         settlePlaybackControlWaiters(p,request,response,error);
@@ -1293,6 +1308,7 @@ function attachSession(v, t, info, wantSec){
   // A new session has no skipped upgrade yet. Without this, the first control
   // exchange saw undefined -> null as a change and repainted the panel.
   t.processingSkip=null;
+  t.enhancementStatus=null;
   if(t===PLAYER) renderPlayerInfo();
   markPlaybackControlSeekExecuted(t,wantSec||0);
   return into + (t.offset||0);

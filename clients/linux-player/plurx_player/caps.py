@@ -10,8 +10,8 @@ where docs/clients/LINUX-PLAYER-PLAN.md section 3.2 says otherwise:
 * ``display`` carries no ``max_nits``: on the preserved route the player maps
   locally at the compositor's target, so the server never display-targets
   this client, and a guessed peak would be an over-claim.
-* audio is every codec mpv decodes, never passthrough, at most 8 channels:
-  mpv decodes and downmixes to the real sink.
+* Audio decoders describe mpv. Scoped Cinema also snapshots the active
+  PipeWire output route when it requests a playback session.
 * no subtitle overlays in v1; text subtitles load as sidecar tracks.
 """
 
@@ -36,7 +36,19 @@ def control_capabilities(native_dovi=False):
             "dual_player_preparation": False}
 
 
-def device_caps(build, native_dovi=False):
+def device_caps(build, native_dovi=False, split_truehd=False, route=None):
+    # Report only encoded formats advertised at the session's start.
+    carrier_rates = route.encoded_rates if route else ()
+    encoded_48k = {codec for codec, rate in carrier_rates if rate == 48000}
+    pcm_channels = 8
+    transports = ["progressive", "hls"]
+    if split_truehd:
+        transports.append("hls-split-av-v1")
+        pcm_channels = min(16, route.pcm_channels or 2) if route else 2
+        # mpv sends 48 kHz TrueHD in an eight-channel IEC carrier at 192 kHz.
+        encoded_48k.discard("truehd")
+        if ("truehd", 192000) in carrier_rates:
+            encoded_48k.add("truehd")
     return {
         "v": 2,
         "client": {"kind": "linux-player", "build": build[:48],
@@ -49,14 +61,16 @@ def device_caps(build, native_dovi=False):
         ],
         "audio": list(AUDIO_CODECS),
         "audio_sinks": [
-            {"codec": codec, "max_channels": 8, "passthrough": False,
-             "sample_rates_hz": list(SAMPLE_RATES_HZ)}
+            {"codec": codec, "max_channels": 8 if codec in encoded_48k else pcm_channels,
+             "passthrough": codec in encoded_48k,
+             "sample_rates_hz": [48000] if codec in encoded_48k else list(SAMPLE_RATES_HZ)}
             for codec in AUDIO_CODECS
         ],
         "containers": list(CONTAINERS),
-        "transports": ["progressive", "hls"],
+        "transports": transports,
         "progressive_hevc_sample_entries": ["hvc1"],
         "hls_hevc_sample_entries": ["hvc1", "hev1"],
+        **({"hls_truehd_sample_entry": "mlpa"} if split_truehd else {}),
         "subtitle_overlays": [],
         "dv_transport": "hls",
         "display": {"hdr": True, "dolby_vision": native_dovi},

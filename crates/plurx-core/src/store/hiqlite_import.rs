@@ -92,6 +92,11 @@ pub struct SqliteImportReport {
     pub imported_rows: u64,
     pub search_rows: u64,
     pub tables: Vec<SqliteImportTableDigest>,
+    /// Hardware/software companion records accepted from a verified adjunct
+    /// schema. False means conservative normalized import, not lossless replay
+    /// of an untrusted Automatic record. Numeric limits are always retained.
+    #[serde(default)]
+    pub capacity_provenance_preserved: [bool; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -115,6 +120,19 @@ struct TablePlan {
 #[derive(Clone, Copy)]
 enum ImportFilter {
     ExcludeInstanceId,
+    SettingsProvenance { hardware: bool, software: bool },
+}
+
+impl TablePlan {
+    fn capacity_provenance(mut self, metadata: &SourceMetadata) -> Self {
+        if self.name == "settings" {
+            self.import_filter = Some(ImportFilter::SettingsProvenance {
+                hardware: metadata.hardware_provenance,
+                software: metadata.software_provenance,
+            });
+        }
+        self
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -166,6 +184,8 @@ struct SourceMetadata {
     schema_version: i64,
     instance_id: String,
     instance_updated_at: i64,
+    hardware_provenance: bool,
+    software_provenance: bool,
 }
 
 enum SourceChunk {
@@ -418,6 +438,36 @@ const TABLES: &[TablePlan] = &[
         parent_first: false,
     },
     TablePlan {
+        // Import before background_jobs: the range enqueue trigger needs its parent.
+        name: "subtitle_translation_operations",
+        columns: &[
+            "id",
+            "recipe_key",
+            "file_id",
+            "source_json",
+            "profile_json",
+            "audio_index",
+            "spoken_language",
+            "duration_ms",
+            "target_node_id",
+            "operation_epoch",
+            "view_revision",
+            "state",
+            "stopped",
+            "asset_id",
+            "preparation_job_id",
+            "reason",
+            "retryable",
+            "created_at_ms",
+            "updated_at_ms",
+        ],
+        order_by: "id",
+        minimum_schema: 112,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
         name: "background_jobs",
         columns: &[
             "id",
@@ -451,6 +501,26 @@ const TABLES: &[TablePlan] = &[
         ],
         order_by: "id",
         minimum_schema: super::background_jobs::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_ranges",
+        columns: &[
+            "operation_id",
+            "operation_epoch",
+            "core_index",
+            "range_revision",
+            "state",
+            "job_id",
+            "attempts",
+            "reason",
+            "retryable",
+            "updated_at_ms",
+        ],
+        order_by: "operation_id, operation_epoch, core_index",
+        minimum_schema: 112,
         import_filter: None,
         sealed_columns: &[],
         parent_first: false,
@@ -835,6 +905,134 @@ const TABLES: &[TablePlan] = &[
         ],
         order_by: "id",
         minimum_schema: 5,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_assets",
+        columns: &[
+            "id",
+            "operation_id",
+            "file_id",
+            "source_json",
+            "source_sha256",
+            "profile_json",
+            "profile_id",
+            "audio_index",
+            "spoken_language",
+            "duration_ms",
+            "core_count",
+            "manifest_revision",
+            "accepted_bytes",
+            "created_at_ms",
+            "last_read_at_ms",
+            "retired_at_ms",
+        ],
+        order_by: "id",
+        minimum_schema: 112,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_segments",
+        columns: &[
+            "asset_id",
+            "core_index",
+            "segment_id",
+            "publication_id",
+            "digest",
+            "body",
+            "start_ms",
+            "end_ms",
+            "accepted_revision",
+            "created_at_ms",
+        ],
+        order_by: "asset_id, core_index",
+        minimum_schema: 112,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_stored_tracks",
+        columns: &[
+            "asset_id",
+            "file_id",
+            "source_size",
+            "source_mtime",
+            "caption_json",
+        ],
+        order_by: "asset_id",
+        minimum_schema: super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_demands",
+        columns: &[
+            "id",
+            "operation_id",
+            "operation_epoch",
+            "user_id",
+            "playback_id",
+            "generation",
+            "position_ms",
+            "playback_rate",
+            "paused",
+            "released",
+            "expires_at_ms",
+            "created_at_ms",
+            "updated_at_ms",
+            "continuity_id",
+        ],
+        order_by: "id",
+        minimum_schema: 112,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_range_continuities",
+        columns: &["job_id", "fence", "demand_id", "continuity_id"],
+        order_by: "job_id, fence, demand_id",
+        minimum_schema: 119,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_requests",
+        columns: &[
+            "user_id",
+            "request_id",
+            "body_digest",
+            "outcome_json",
+            "created_at_ms",
+            "expires_at_ms",
+        ],
+        order_by: "user_id, request_id",
+        minimum_schema: 112,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_finish_demands",
+        columns: &["operation_id", "requested_by"],
+        order_by: "operation_id",
+        minimum_schema: super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "subtitle_translation_schedule_exclusions",
+        columns: &["file_id", "source_size", "source_mtime"],
+        order_by: "file_id",
+        minimum_schema: super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA,
         import_filter: None,
         sealed_columns: &[],
         parent_first: false,
@@ -1535,6 +1733,7 @@ const TABLES: &[TablePlan] = &[
             "last_access_at",
             "expires_at",
             "audio_recipe",
+            "subtitle_cache_identity",
         ],
         order_by: "id",
         minimum_schema: 14,
@@ -2779,7 +2978,44 @@ impl HiqliteAuthStore {
         self.import_instance_setting(&metadata).await?;
 
         for table in TABLES {
-            self.import_table(&source, schema_version, *table).await?;
+            if table.name == "subtitle_translation_ranges" && schema_version >= table.minimum_schema
+            {
+                // Replaying the queue initialized range projections in this empty target.
+                // Restore the source rows and their exact revisions before verifying parity.
+                self.client()
+                    .execute(
+                        "import_sqlite_backup_inner",
+                        "DELETE FROM subtitle_translation_ranges WHERE true",
+                        params!(),
+                    )
+                    .await?;
+            }
+            if table.name == "settings" {
+                // Import targets are exclusively owned and discarded after any failure.
+                // Keep raw settings rows identical to the backup until parity is proven.
+                self.client()
+                    .execute(
+                        "import_sqlite_backup_inner",
+                        super::ai_subtitle_compat::BEGIN_MIRROR,
+                        params!(),
+                    )
+                    .await?;
+            }
+            self.import_table(
+                &source,
+                schema_version,
+                table.capacity_provenance(&metadata),
+            )
+            .await?;
+            if table.name == "settings" {
+                self.client()
+                    .execute(
+                        "import_sqlite_backup_inner",
+                        super::ai_subtitle_compat::END_MIRROR,
+                        params!(),
+                    )
+                    .await?;
+            }
         }
 
         // This CAS counter is derived coordination state, not application
@@ -2821,8 +3057,9 @@ impl HiqliteAuthStore {
         let mut tables = Vec::with_capacity(TABLES.len());
         let mut imported_rows = 0_u64;
         for table in TABLES {
-            let source_digest = source.digest(*table, schema_version).await?;
-            let target_digest = self.target_digest(*table).await?;
+            let table = table.capacity_provenance(&metadata);
+            let source_digest = source.digest(table, schema_version).await?;
+            let target_digest = self.target_digest(table).await?;
             if source_digest != target_digest {
                 return Err(import_error(format!(
                     "table {} failed SQLite-to-Hiqlite parity (source rows {}, target rows {}); discard the incoming target",
@@ -2842,6 +3079,14 @@ impl HiqliteAuthStore {
             });
         }
 
+        self.client()
+            .execute(
+                "import_sqlite_backup_inner",
+                super::ai_subtitle_compat::seed(),
+                params!(),
+            )
+            .await?;
+
         if schema_version < super::background_jobs::SQLITE_INTRODUCED_SCHEMA {
             // Triggers were installed at bootstrap; now capture the imported
             // legacy rows in the same finite schema-defined snapshot.
@@ -2859,6 +3104,17 @@ impl HiqliteAuthStore {
                 )
                 .await?;
         }
+        if schema_version < super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
+            // A read-only backup predates the SQLite migration that ended legacy
+            // speech jobs. Apply the same transition after verifying copied rows.
+            self.client()
+                .execute(
+                    "import_sqlite_backup_inner",
+                    super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS,
+                    params!(),
+                )
+                .await?;
+        }
 
         if identity_allocator {
             self.client().execute("import_sqlite_backup_inner", "UPDATE item_identity_watermark SET high_water=max(high_water,$1) WHERE singleton=1 AND importing=1",params!(source_watermark.unwrap_or(0))).await?;
@@ -2871,6 +3127,10 @@ impl HiqliteAuthStore {
             imported_rows,
             search_rows,
             tables,
+            capacity_provenance_preserved: [
+                metadata.hardware_provenance,
+                metadata.software_provenance,
+            ],
         })
     }
 
@@ -3170,7 +3430,7 @@ fn target_parity_page(
     let keys = parity_key_columns(table);
     let cursor_projection = keys.join(", ");
     let mut query_params = cursor.to_vec();
-    let filter = if cursor.is_empty() {
+    let mut filter = if cursor.is_empty() {
         String::new()
     } else {
         if cursor.len() != keys.len() {
@@ -3187,6 +3447,13 @@ fn target_parity_page(
             .join(", ");
         format!(" WHERE ({cursor_projection}) > ({placeholders})")
     };
+    if let Some(provenance) = provenance_filter_sql(table) {
+        if filter.is_empty() {
+            filter = format!(" WHERE {provenance}");
+        } else {
+            filter.push_str(&format!(" AND {provenance}"));
+        }
+    }
     query_params.push(Param::Integer(PARITY_PAGE_ROWS));
     let limit = query_params.len();
     Ok((
@@ -3271,6 +3538,7 @@ fn open_validated_source(
     }
     verify_source(&source)?;
     verify_source_dv_recovery_guards(&source, schema_version)?;
+    verify_source_m7_history(&source)?;
     let (instance_id, instance_updated_at) = source
         .query_row(
             "SELECT value, updated_at FROM settings WHERE key = ?1",
@@ -3278,6 +3546,10 @@ fn open_validated_source(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|error| import_error(format!("reading source instance.id: {error}")))?;
+    // Only the recognized adjunct schema+marker and EXACT bound imported
+    // numeric bytes can preserve a companion. Unversioned/partial backups
+    // retain their legacy numeric ceilings, never replay stale Automatic.
+    let (hardware_provenance, software_provenance) = source_capacity_provenance(&source)?;
     Ok((
         source,
         SourceMetadata {
@@ -3285,8 +3557,27 @@ fn open_validated_source(
             schema_version,
             instance_id,
             instance_updated_at,
+            hardware_provenance,
+            software_provenance,
         },
     ))
+}
+
+fn source_capacity_provenance(source: &Connection) -> Result<(bool, bool), StoreError> {
+    let snapshot = super::resource_settings_schema::sqlite_snapshot(source)?;
+    Ok(snapshot.map_or((false, false), |snapshot| {
+        let report = crate::resource_settings::ResourceSettings::from_snapshot(&snapshot.values);
+        (
+            report.hardware_sessions.provenance_valid
+                && snapshot
+                    .values
+                    .contains_key(keys::MAX_HW_SESSIONS_PROVENANCE),
+            report.software_pool_threads.provenance_valid
+                && snapshot
+                    .values
+                    .contains_key(keys::SW_POOL_THREADS_PROVENANCE),
+        )
+    }))
 }
 
 fn source_schema_version(source: &Connection) -> Result<i64, StoreError> {
@@ -3389,6 +3680,41 @@ fn source_count(
         .map_err(|error| import_error(format!("counting source table {}: {error}", table.name)))
 }
 
+/// M7 outcomes use title revisions. Import cannot copy those records until
+/// it can carry the title demands and their revision allocator together.
+fn verify_source_m7_history(source: &Connection) -> Result<(), StoreError> {
+    for table in [
+        "dv_m7_candidate_attempts_v1",
+        "dv_m7_title_outcomes_v1",
+        "dv_m7_rate_supersessions_v1",
+    ] {
+        let exists: bool = source
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(|error| import_error(format!("checking M7 source table {table}: {error}")))?;
+        if exists {
+            let populated: bool = source
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| {
+                    import_error(format!("checking M7 source records in {table}: {error}"))
+                })?;
+            if populated {
+                return Err(import_error(format!(
+                    "SQLite backup contains M7 records in {table}; continue using the source SQLite installation until M7 history can be imported"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Count the source rows whose sealed columns are not envelopes this build can
 /// parse.
 ///
@@ -3461,7 +3787,13 @@ fn import_select_sql(table: TablePlan, schema_version: i64) -> String {
     let filter = import_filter_sql(table)
         .map(|filter| format!(" WHERE {filter}"))
         .unwrap_or_default();
-    let order_by = source_order_by(table, schema_version);
+    // Numeric keys precede all companions, including across chunk boundaries.
+    // Parity hashing deliberately retains canonical key ordering instead.
+    let order_by = if table.name == "settings" {
+        "CASE WHEN key IN ('transcode.max_hw_sessions.provenance','transcode.software_pool_threads.provenance') THEN 1 ELSE 0 END,key"
+    } else {
+        source_order_by(table, schema_version)
+    };
     format!(
         "SELECT {projection} FROM {}{filter} ORDER BY {order_by} LIMIT ?1 OFFSET ?2",
         table.name
@@ -3476,9 +3808,39 @@ fn source_order_by(table: TablePlan, schema_version: i64) -> &'static str {
     }
 }
 
+fn provenance_filter_sql(table: TablePlan) -> Option<String> {
+    let Some(ImportFilter::SettingsProvenance { hardware, software }) = table.import_filter else {
+        return None;
+    };
+    let excluded = [
+        (hardware, keys::MAX_HW_SESSIONS_PROVENANCE),
+        (software, keys::SW_POOL_THREADS_PROVENANCE),
+    ]
+    .into_iter()
+    .filter_map(|(keep, key)| (!keep).then_some(format!("'{key}'")))
+    .collect::<Vec<_>>();
+    (!excluded.is_empty()).then(|| format!("key NOT IN ({})", excluded.join(",")))
+}
+
 fn import_filter_sql(table: TablePlan) -> Option<String> {
-    table.import_filter.map(|ImportFilter::ExcludeInstanceId| {
-        format!("key <> '{}'", keys::INSTANCE_ID.replace('\'', "''"))
+    table.import_filter.map(|filter| {
+        let mut excluded = vec![keys::INSTANCE_ID];
+        if let ImportFilter::SettingsProvenance { hardware, software } = filter {
+            if !hardware {
+                excluded.push(keys::MAX_HW_SESSIONS_PROVENANCE);
+            }
+            if !software {
+                excluded.push(keys::SW_POOL_THREADS_PROVENANCE);
+            }
+        }
+        format!(
+            "key NOT IN ({})",
+            excluded
+                .iter()
+                .map(|key| format!("'{}'", key.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
     })
 }
 
@@ -3596,8 +3958,11 @@ fn source_digest(
     }
     let projection = json_projection(table, schema_version, false);
     let order_by = source_order_by(table, schema_version);
+    let filter = provenance_filter_sql(table)
+        .map(|filter| format!(" WHERE {filter}"))
+        .unwrap_or_default();
     let sql = format!(
-        "SELECT json_array({projection}) AS value FROM {} ORDER BY {order_by}",
+        "SELECT json_array({projection}) AS value FROM {}{filter} ORDER BY {order_by}",
         table.name
     );
     let mut statement = source
@@ -3628,6 +3993,8 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
             if table.name == "watch_state" && *column == "manual_origin" {
                 // Origin is mutation context, never restored authority. Replaying
                 // it could advance an otherwise fenced binding during import.
+                "NULL".to_owned()
+            } else if table.name == "subtitle_translation_demands" && *column == "continuity_id" && schema_version < 119 {
                 "NULL".to_owned()
             } else if table.name == "watch_state" && *column == "manual_revision" && schema_version < 101 {
                 "0".to_owned()
@@ -3794,6 +4161,9 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
                 || (table.name == "offline_packages"
                     && *column == "audio_recipe"
                     && schema_version < super::sqlite::OFFLINE_AUDIO_RECIPE_SCHEMA)
+                || (table.name == "offline_packages"
+                    && *column == "subtitle_cache_identity"
+                    && schema_version < super::sqlite::OFFLINE_STORED_SUBTITLE_SCHEMA)
             {
                 "NULL".to_owned()
             } else if table.name == "offline_packages"
@@ -3914,5 +4284,8 @@ impl From<&mut Row<'_>> for ParityPageRow {
     }
 }
 
+#[cfg(test)]
+#[path = "hiqlite_import/resource_settings_tests.rs"]
+mod resource_settings_tests;
 #[cfg(test)]
 mod tests;

@@ -82,10 +82,17 @@ def publish_result(root, output, commit, archive_sha256):
         or measured.get("report_sha256") != file_sha256(report)
     ):
         raise ValueError("campaign success/source/report digest validation failed")
+    sources = {report: measured["report_sha256"]}
+    if "profile_sha256" in measured:
+        profile = root / "campaign/coverage.lcov"
+        if profile.is_symlink() or not profile.is_file():
+            raise ValueError("campaign line report must be a regular owned file")
+        sources[profile] = measured["profile_sha256"]
+    sources[receipt] = hashlib.sha256(receipt_bytes).hexdigest()
     staged = []
     published = []
     try:
-        for source in (report, receipt):
+        for source, expected in sources.items():
             descriptor, name = tempfile.mkstemp(prefix=".unit-coverage-publish-", dir=output)
             staging = Path(name)
             staged.append(staging)
@@ -93,7 +100,6 @@ def publish_result(root, output, commit, archive_sha256):
                 shutil.copyfileobj(original, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
-            expected = measured["report_sha256"] if source == report else hashlib.sha256(receipt_bytes).hexdigest()
             if file_sha256(staging) != expected:
                 raise ValueError("coverage publication bytes changed after validation")
             target = output / source.name
@@ -208,14 +214,19 @@ def logged(args, *, env, log):
             raise
 
 
-def campaign_script(commit, digest, epoch, native):
+def campaign_script(commit, digest, epoch, native, qualification=False):
+    distribution = 'debian' if qualification else 'ubuntu'
+    version = '12' if qualification else '24.04'
+    ffmpeg = '8' if qualification else '6'
+    packages = PACKAGES.removesuffix(' ffmpeg') if qualification else PACKAGES
+    flags = ' --qualification' if qualification else ' --native' if native else ''
     # Inputs below are generated hex/integer identities, never shell text from callers.
     return f"""set -euo pipefail
 . /etc/os-release
-test "$ID" = ubuntu && test "$VERSION_ID" = 24.04
+test "$ID" = {distribution} && test "$VERSION_ID" = {version}
 apt-get -o Acquire::Retries=3 update
-apt-get -o Acquire::Retries=3 install -y --no-install-recommends {PACKAGES}
-ffmpeg -version | head -n 1 | grep -E '^ffmpeg version 6[.]'
+apt-get -o Acquire::Retries=3 install -y --no-install-recommends {packages}
+ffmpeg -version | head -n 1 | grep -E '^ffmpeg version n?{ffmpeg}[.]'
 python3 - <<'PYTHON'
 import ipaddress,json,shutil,subprocess
 private=[ipaddress.ip_network(x) for x in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')]
@@ -226,7 +237,7 @@ assert any(a.get('local') == '{FIXTURE_IP}' for i in addresses for a in i['addr_
 for path in ('/workspace/noirr/plurx','/opt/coverage-cache','/opt/coverage-output'):
     assert shutil.disk_usage(path).free >= 25 * 1024**3, 'coverage requires25 GiB before compilation: '+path
 PYTHON
-python3 scripts/unit_coverage/campaign.py --source-archive /opt/coverage-output/source.tgz --source-sha256 {digest} --source-commit {commit} --source-epoch {epoch} --output /opt/coverage-output/campaign{' --native' if native else ''}
+python3 scripts/unit_coverage/campaign.py --source-archive /opt/coverage-output/source.tgz --source-sha256 {digest} --source-commit {commit} --source-epoch {epoch} --output /opt/coverage-output/campaign{flags}
 """
 
 
@@ -238,7 +249,7 @@ def execute(args):
     if output == cache or output.is_relative_to(cache) or cache.is_relative_to(output):
         raise ValueError("--output must be separate from the compiler cache")
     output.mkdir(parents=True, exist_ok=True)
-    if any((output / name).exists() or (output / name).is_symlink() for name in ("cov.json", "receipt.json")):
+    if any((output / name).exists() or (output / name).is_symlink() for name in ("cov.json", "coverage.lcov", "receipt.json")):
         raise ValueError("--output already has published coverage; use a fresh run-attempt output")
     for path in (cache, output):
         if any(character in str(path) for character in (",", "\n", "\r", "\0")):
@@ -346,7 +357,8 @@ def execute(args):
                 if not inspection["Internal"] or inspection["Labels"].get(OWNER_LABEL) != owner:
                     raise ValueError("CGNAT network isolation/ownership mismatch")
                 bootstrap = root / "bootstrap.sh"
-                bootstrap.write_text(campaign_script(commit, digest, epoch, args.native))
+                bootstrap.write_text(campaign_script(commit, digest, epoch, args.native,
+                                                     getattr(args, "qualification", False)))
                 record["status"] = "running"
                 write_receipt(receipt, record)
                 print(f"unit-coverage: {commit}; receipts and full log: {root}", flush=True)
@@ -401,7 +413,8 @@ def execute(args):
                 record.update(status="failed", error=f"coverage publication: {caught}")
                 write_receipt(receipt, record)
                 raise
-            record["published"] = [str(output / name) for name in ("cov.json", "receipt.json")]
+            record["published"] = [str(output / name) for name in ("cov.json", "coverage.lcov", "receipt.json")
+                               if (output / name).is_file()]
             write_receipt(receipt, record)
         print(f"unit-coverage: complete; {receipt}", flush=True)
     finally:
@@ -413,7 +426,9 @@ def main():
     parser.add_argument("--image", required=True)
     parser.add_argument("--cache-root", type=Path, required=True, help="prepared rust-1.97.1 root from ci-cargo-cache-prepare")
     parser.add_argument("--output", type=Path, required=True, help="retained receipts/source root outside compiler cache")
-    parser.add_argument("--native", action="store_true")
+    corpus = parser.add_mutually_exclusive_group()
+    corpus.add_argument("--native", action="store_true")
+    corpus.add_argument("--qualification", action="store_true")
     args = parser.parse_args()
 
     def interrupt(_number, _frame):

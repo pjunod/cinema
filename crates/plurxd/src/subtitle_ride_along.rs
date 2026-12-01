@@ -53,7 +53,9 @@ use crate::subtitle_source::{
     MANIFEST_VERSION, MAX_TRACK_BYTES,
 };
 
-/// The codec name the probe reports for a PGS track.
+/// The codec name the probe reports for a PGS track, for the tests' probes.
+/// Production code classifies through `plurx_core::tracks::subtitle_kind`.
+#[cfg(test)]
 pub(crate) const PGS_CODEC: &str = "hdmv_pgs_subtitle";
 /// The kinds emitted by the held-fd probe. Unknown and unsupported bitmap
 /// codecs never enter a ride-along plan.
@@ -95,11 +97,19 @@ pub(crate) fn eligible_tracks_from_probe(raw: &str) -> Vec<ProbedTrack> {
         if stream.get("codec_type").and_then(serde_json::Value::as_str) != Some("subtitle") {
             continue;
         }
-        let kind = match stream.get("codec_name").and_then(serde_json::Value::as_str) {
-            Some(PGS_CODEC) => Some(ProbedKind::Pgs),
-            Some("subrip" | "mov_text" | "webvtt" | "text") => Some(ProbedKind::Text),
-            Some("ass" | "ssa") => Some(ProbedKind::TextStyled),
-            _ => None,
+        // The shared classification decides; ride-along keeps no codec list
+        // of its own to disagree with the track list and the burn plan.
+        let codec = stream
+            .get("codec_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let kind = match plurx_core::tracks::subtitle_kind(codec) {
+            plurx_core::tracks::SubtitleKind::Pgs => Some(ProbedKind::Pgs),
+            plurx_core::tracks::SubtitleKind::NativeText
+            | plurx_core::tracks::SubtitleKind::Text => Some(ProbedKind::Text),
+            plurx_core::tracks::SubtitleKind::StyledText => Some(ProbedKind::TextStyled),
+            plurx_core::tracks::SubtitleKind::Bitmap
+            | plurx_core::tracks::SubtitleKind::Undeliverable => None,
         };
         if let Some(kind) = kind {
             eligible.push(ProbedTrack {

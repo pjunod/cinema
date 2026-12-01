@@ -271,6 +271,9 @@ struct InputState {
     /// or the object ended early. Unlike a revoked budget, an exhausted pause
     /// or a closed service, retrying the same bytes may fail the same way.
     physical_read_failed: std::sync::atomic::AtomicBool,
+    /// A read was refused because the input's sealed read ceiling was spent.
+    /// The same reads of the same file spend it the same way.
+    read_ceiling_exhausted: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     read_gate: Option<Arc<tests::ReadGate>>,
 }
@@ -410,6 +413,7 @@ impl SourceInput {
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             read_failed: std::sync::atomic::AtomicBool::new(false),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_gate: None,
@@ -478,6 +482,7 @@ impl SourceInput {
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             read_failed: std::sync::atomic::AtomicBool::new(false),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_gate: None,
@@ -531,6 +536,7 @@ impl SourceInput {
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             read_failed: std::sync::atomic::AtomicBool::new(false),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_gate: None,
@@ -603,10 +609,35 @@ impl SourceInput {
     /// one transport chunk; their exact HTTP Range length remains the bound.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn without_prefetch(self) -> Self {
+        self.limit_to_transport_chunk();
+        self
+    }
+
+    fn limit_to_transport_chunk(&self) {
         self.state
             .window_bytes
             .store(SOURCE_HTTP_CHUNK, std::sync::atomic::Ordering::SeqCst);
-        self
+    }
+
+    pub(crate) fn vod_producer_args(
+        &self,
+        args: &[String],
+        source: &std::path::Path,
+        original_descriptors: &[i32],
+    ) -> Vec<String> {
+        let args = source_args(args, source, original_descriptors, Some(self.url()));
+        // Independent demuxers can alternate header, index and media reads on
+        // this one source. A seek discards the shared window, but its issued
+        // bytes still count against the startup burst and the transfer grant.
+        if args
+            .windows(2)
+            .filter(|pair| pair[0] == "-i" && pair[1] == self.url())
+            .count()
+            > 1
+        {
+            self.limit_to_transport_chunk();
+        }
+        args
     }
     /// Internal qualification control; no host tuning or Developer switch.
     /// Set before passing the URL to a child. Both candidates remain bounded.
@@ -707,7 +738,11 @@ impl SourceInput {
     pub(crate) fn url(&self) -> &str {
         &self.url
     }
-    #[cfg(target_os = "linux")]
+    /// Byte length of the held source this input serves.
+    pub(crate) fn source_len(&self) -> u64 {
+        self.state.len
+    }
+    #[cfg(unix)]
     pub(crate) fn source_object_version(&self) -> Option<String> {
         // The fence's lock is held across each positioned read of the source
         // (`read_source`), so on a hung mount it is held for as long as the
@@ -727,11 +762,15 @@ impl SourceInput {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Whether a failed read was the storage itself (see `physical_read_failed`).
-    // Only the Linux complete-title scan classifies its reads.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn source_physical_read_failed(&self) -> bool {
         self.state
             .physical_read_failed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Whether a read was refused at the input's sealed read ceiling.
+    pub(crate) fn source_read_ceiling_exhausted(&self) -> bool {
+        self.state
+            .read_ceiling_exhausted
             .load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Publish only for this physical input's lifetime. A cached rendition may
@@ -765,6 +804,18 @@ impl SourceInput {
         self.observer_publication = Some(publication);
         Some(update)
     }
+    #[cfg(unix)]
+    pub(crate) fn has_background_budget(
+        &self,
+        expected: Arc<crate::background_jobs::SourceReadBudget>,
+    ) -> bool {
+        let expected: Arc<dyn SourceInputByteBudget> = expected;
+        self.state
+            .background_budget
+            .as_ref()
+            .is_some_and(|budget| Arc::ptr_eq(budget, &expected))
+    }
+
     pub(crate) fn foreground_observer(&self) -> Option<SourceObserver> {
         self.state.observer.clone()
     }
@@ -799,19 +850,30 @@ impl SourceInput {
                 tracing::warn!(%error,"source input listener owner ended; joining descriptor reads");
             }
         }
-        let permit = Arc::clone(&self.state.read_slot)
-            .acquire_owned()
+        let result = async {
+            let permit = Arc::clone(&self.state.read_slot)
+                .acquire_owned()
+                .await
+                .map_err(std::io::Error::other)?;
+            let state = Arc::clone(&self.state);
+            plurx_core::media_io::blocking(move || {
+                let _permit = permit;
+                drop(state.source.lock().expect("source input").take());
+                drop(state.custody.lock().expect("source custody").take());
+            })
             .await
-            .map_err(std::io::Error::other)?;
-        let state = Arc::clone(&self.state);
-        plurx_core::media_io::blocking(move || {
-            let _permit = permit;
-            drop(state.source.lock().expect("source input").take());
-            drop(state.custody.lock().expect("source custody").take());
-        })
-        .await
-        .map_err(std::io::Error::other)?;
-        Ok(())
+            .map_err(std::io::Error::other)
+        }
+        .await;
+        if let Err(error) = &result {
+            if let Some(keeper) = plurx_core::process::bounded::original_keeper() {
+                keeper.retain_uncertainty(
+                    plurx_core::process::bounded::OriginalWorkUncertainty::RuntimeUnavailable,
+                );
+            }
+            tracing::warn!(%error, "original source input closure remains uncertain");
+        }
+        result
     }
     pub(crate) fn cleanup_pending(mut self) {
         drop(self.observer_publication.take());
@@ -985,6 +1047,16 @@ async fn read_source(
         {
             bootstrap
                 .refused_read
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if state
+            .read_ceiling
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .saturating_sub(budget.operation_used)
+            == 0
+        {
+            state
+                .read_ceiling_exhausted
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         return Err(std::io::Error::other(

@@ -1,6 +1,17 @@
 use crate::transcode::VodCopyLayout;
 use crate::vodserve::StagedProcessedPredecessor;
 
+struct PreparedEncodingAdmission<'a> {
+    permit: &'a mut Option<crate::vodencode::EncodePermit>,
+    #[cfg(target_os = "linux")]
+    deadline: tokio::time::Instant,
+    #[cfg(target_os = "linux")]
+    original_cutoff: Option<(
+        &'a plurx_core::cluster::clock::ContinuousDeadline,
+        &'a std::sync::atomic::AtomicBool,
+    )>,
+}
+
 /// Evidence and ownership retained together for one Source preparation.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct SourceProcessedInput<'a> {
@@ -856,13 +867,17 @@ impl TranscodeManager {
     /// rung) has no binding: the current snapshot must still be the source
     /// revision its catalog query was accepted for. The trial and the FEL
     /// qualification continuation both decide authority here.
+    ///
+    /// `deadline` bounds the planning read, such as an original peer
+    /// preparation's cutoff; `None` takes the create-stage default.
     pub(crate) async fn processed_planning_authority(
         &self,
         request: &SessionRequest,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Option<plurx_core::store::PlaybackPlanningSnapshot>, String> {
         if request.candidate_context.is_some() {
             return self
-                .validate_candidate_planning_binding(request, None, None)
+                .validate_candidate_planning_binding(request, deadline, None)
                 .await;
         }
         let Some(query) = request
@@ -873,7 +888,7 @@ impl TranscodeManager {
             return Ok(None);
         };
         let snapshot = self
-            .revalidated_planning_snapshot(request.file_id, None)
+            .revalidated_planning_snapshot(request.file_id, deadline)
             .await?;
         Ok(snapshot.filter(|snapshot| {
             snapshot.file.id == query.file_id
@@ -1211,7 +1226,9 @@ impl TranscodeManager {
                     let live_recovery_reason = vod_refusal(&error)
                         .and_then(|(code, _)| LiveRecoveryReason::from_refusal(code));
                     if let Some(reason) = live_recovery_reason {
-                        if !req.vod_only && live_recovery_enabled {
+                        let exact_peer = crate::vodserve::initial_hardware_start()
+                            .is_some_and(|start| start.peer);
+                        if !req.vod_only && live_recovery_enabled && !exact_peer {
                             tracing::warn!(
                                 target: "plurxd::transcode",
                                 file_id = req.file_id,
@@ -1837,7 +1854,7 @@ impl TranscodeManager {
                                     })
                                 })
                             })
-                            .map(crate::decode_facts::mastering::source_mastering_minimum)
+                            .map(plurx_core::transcode::dv_processing::source_mastering_minimum)
                             .transpose()?
                             .flatten()
                             .or(held_minimum)
@@ -1888,7 +1905,7 @@ impl TranscodeManager {
                             })
                         });
                     stream
-                        .map(crate::decode_facts::mastering::source_mastering_metadata)
+                        .map(plurx_core::transcode::dv_processing::source_mastering_metadata)
                         .transpose()?
                         .flatten()
                         .or(held_mastering)
@@ -1968,7 +1985,7 @@ impl TranscodeManager {
             });
         if sdr {
             let minimum = stream
-                .map(crate::decode_facts::mastering::source_mastering_minimum)
+                .map(plurx_core::transcode::dv_processing::source_mastering_minimum)
                 .transpose()?
                 .flatten();
             if minimum.is_some() {
@@ -1978,7 +1995,7 @@ impl TranscodeManager {
             return Self::display_target_policy_with_source(enabled, display, probe, None, minimum);
         }
         let mastering = stream
-            .map(crate::decode_facts::mastering::source_mastering_metadata)
+            .map(plurx_core::transcode::dv_processing::source_mastering_metadata)
             .transpose()?
             .flatten();
         if mastering.is_some() {
@@ -2772,6 +2789,24 @@ impl TranscodeManager {
         recovery: &SessionRecoveryIdentity,
         hdr10_intent: bool,
     ) -> Result<Option<ProcessedUpgradeTrial>, String> {
+        self.prepare_processed_upgrade_before(session_id, request, recovery, hdr10_intent, None)
+            .await
+    }
+
+    /// `peer_cutoff` is an original peer preparation's continuous deadline and
+    /// its pending flag; it bounds planning, admission and launch to the
+    /// original Start and disables root reuse for that exact peer attempt.
+    pub(crate) async fn prepare_processed_upgrade_before(
+        &self,
+        session_id: &str,
+        request: &SessionRequest,
+        recovery: &SessionRecoveryIdentity,
+        hdr10_intent: bool,
+        peer_cutoff: Option<(
+            &plurx_core::cluster::clock::ContinuousDeadline,
+            &std::sync::atomic::AtomicBool,
+        )>,
+    ) -> Result<Option<ProcessedUpgradeTrial>, String> {
         let Some(ask) = request.processed_upgrade_ask() else {
             return Ok(None);
         };
@@ -2783,6 +2818,7 @@ impl TranscodeManager {
             &ask,
             None,
             None,
+            peer_cutoff,
         )
         .await
     }
@@ -2822,6 +2858,7 @@ impl TranscodeManager {
                     authority,
                 }),
                 Some(deadline),
+                None,
             )
             .await?
             .ok_or("Source processed upgrade no longer applies")?;
@@ -2841,6 +2878,10 @@ impl TranscodeManager {
         original: &ProcessedUpgradeAsk,
         source: Option<SourceProcessedInput<'_>>,
         source_deadline: Option<tokio::time::Instant>,
+        peer_cutoff: Option<(
+            &plurx_core::cluster::clock::ContinuousDeadline,
+            &std::sync::atomic::AtomicBool,
+        )>,
     ) -> Result<Option<ProcessedUpgradeTrial>, String> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -2852,12 +2893,22 @@ impl TranscodeManager {
                 original,
                 source,
                 source_deadline,
+                peer_cutoff,
             );
             Ok(None)
         }
         #[cfg(target_os = "linux")]
         {
             use plurx_core::transcode::dv_processing::DvDestination;
+            let cutoff = peer_cutoff
+                .map(|(original, _)| {
+                    original.entry_remaining()?;
+                    original
+                        .monotonic_cutoff()
+                        .map(tokio::time::Instant::from_std)
+                })
+                .transpose()
+                .map_err(|error| error.to_string())?;
             let planning = if source.is_some() {
                 self.store
                     .playback_planning_snapshot(request.file_id, &super::QUALITY_PLANNING_KEYS)
@@ -2865,7 +2916,8 @@ impl TranscodeManager {
                     .map_err(|error| error.to_string())?
                     .ok_or("Source processed planning file missing")?
             } else {
-                let Some(planning) = self.processed_planning_authority(request).await? else {
+                let Some(planning) = self.processed_planning_authority(request, cutoff).await?
+                else {
                     return Ok(None);
                 };
                 planning
@@ -2880,6 +2932,8 @@ impl TranscodeManager {
                     true,
                 ),
             );
+            let peer_preparation = peer_cutoff.is_some();
+            let continuous = peer_cutoff;
             let Some(destination) = Self::processed_upgrade_gates_with_ask(
                 request,
                 &planning,
@@ -2900,13 +2954,12 @@ impl TranscodeManager {
             let Ok(_preparation_slot) =
                 Arc::clone(&self.processed_preparation_slot).try_acquire_owned()
             else {
-                return Err("another processed preparation already holds this node's slot".into());
+                let message = "another processed preparation already holds this node's slot";
+                return Err(vod_refusal_error("processed_worker_capacity", message));
             };
-            // The upgrade runs after the viewer's first frame, outside any
-            // create budget: one bounded trial, the same 8 s the in-create
-            // qualification was allowed at most.
             let deadline = tokio::time::Instant::now() + PROCESSED_UPGRADE_TRIAL_BUDGET;
             let deadline = source_deadline.map_or(deadline, |bound| deadline.min(bound));
+            let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
             let mut file = planning.file.clone();
             file.audio_offset_ms = if file.audio_streams.is_empty() {
                 0
@@ -2990,7 +3043,7 @@ impl TranscodeManager {
                 .catalog_query
                 .as_ref()
                 .and_then(|query| self.processed_hint_key(&planning, query));
-            let reused = if let Some(scope) = reuse_scope {
+            let reused = if let Some(scope) = reuse_scope.filter(|_| !peer_preparation) {
                 let captured = if source.is_some() {
                     self.vod
                         .capture_source_processed_root(
@@ -3063,7 +3116,8 @@ impl TranscodeManager {
                     let Ok(instance_allowance) =
                         Arc::clone(&self.processed_instance_slots).try_acquire_owned()
                     else {
-                        return Err("this node's processed graph instances are all in use".into());
+                        let message = "this node's processed graph instances are all in use";
+                        return Err(vod_refusal_error("processed_worker_capacity", message));
                     };
                     let mut credit = None;
                     let Some(encoding) = self
@@ -3072,7 +3126,11 @@ impl TranscodeManager {
                             &file,
                             source_evidence,
                             Some(super::planning_hwaccel_preference(&planning)),
-                            Some((&mut credit, deadline)),
+                            Some(PreparedEncodingAdmission {
+                                permit: &mut credit,
+                                deadline,
+                                original_cutoff: continuous,
+                            }),
                             None,
                             processed_work.as_ref(),
                         )
@@ -3088,7 +3146,7 @@ impl TranscodeManager {
                     crate::vodserve::PreparedRootAdmission {
                         reuse_scope,
                         reused_parent: None,
-                        instance_allowance: Some(Arc::new(instance_allowance)),
+                        instance_allowance: Some(Arc::new(instance_allowance.into())),
                         instance_nonce: Some(*uuid::Uuid::new_v4().as_bytes()),
                         encoding,
                         permit,
@@ -3113,7 +3171,7 @@ impl TranscodeManager {
                 );
             }
             let digest = encoding.processed_candidate_digest(&file, &binding)?;
-            if original.names_processed && digest != original.recipe_digest {
+            if !peer_preparation && original.names_processed && digest != original.recipe_digest {
                 return Err(vod_refusal_error(
                     "candidate_recipe_changed",
                     "processed candidate inputs changed during qualification",
@@ -3413,10 +3471,7 @@ impl TranscodeManager {
             &plurx_core::sharing_source_sessions::SourceSessionWriteAuthority,
         )>,
         hwaccel: Option<&str>,
-        prepared_admission: Option<(
-            &mut Option<crate::vodencode::EncodePermit>,
-            tokio::time::Instant,
-        )>,
+        prepared_admission: Option<PreparedEncodingAdmission<'_>>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
         processed_work: Option<&SourceProcessedWork>,
     ) -> Result<Option<Arc<crate::vodencode::Encoding>>, String> {
@@ -3457,10 +3512,7 @@ impl TranscodeManager {
             &plurx_core::sharing_source_sessions::SourceSessionWriteAuthority,
         )>,
         hwaccel: Option<&str>,
-        mut prepared_admission: Option<(
-            &mut Option<crate::vodencode::EncodePermit>,
-            tokio::time::Instant,
-        )>,
+        mut prepared_admission: Option<PreparedEncodingAdmission<'_>>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
         processed_work: Option<&SourceProcessedWork>,
     ) -> Result<Option<Arc<crate::vodencode::Encoding>>, String> {
@@ -3482,7 +3534,13 @@ impl TranscodeManager {
             ));
         }
         #[cfg(target_os = "linux")]
-        let processing_deadline = prepared_admission.as_ref().map(|(_, deadline)| *deadline);
+        let processing_deadline = prepared_admission
+            .as_ref()
+            .map(|admission| admission.deadline);
+        #[cfg(target_os = "linux")]
+        let processed_cutoff = prepared_admission
+            .as_ref()
+            .and_then(|admission| admission.original_cutoff);
         if req
             .continuous_media
             .as_ref()
@@ -3663,10 +3721,10 @@ impl TranscodeManager {
                             "the requested subtitle track no longer exists",
                         )
                     })?;
-                Ok::<_, String>(plurx_core::transcode::SubtitleBurn {
-                    subtitle_index: index,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
-                })
+                plurx_core::transcode::SubtitleBurn::for_codec(index, &stream.codec)
+                    .map_err(|refusal| {
+                        vod_refusal_error("vod_subtitle_undeliverable", refusal.to_string())
+                    })
             })
             .transpose()?;
         if let Some(burn) = &subtitle_burn {
@@ -4277,7 +4335,16 @@ impl TranscodeManager {
                     } else { plurx_core::transcode::dv_processing::DvProcessingMode::BaseRpu };
                     // One live FEL reconstruction per worker. A second play falls
                     // back to its ordinary route with this reason.
-                    let reconstruction_slot = self.acquire_reconstruction_slot(destination).await?;
+                    let reconstruction_slot = if let Some(deadline) = processing_deadline.filter(|_| processed_cutoff.is_some()) {
+                        tokio::time::timeout_at(deadline, self.acquire_reconstruction_slot(destination))
+                            .await
+                            .map_err(|_| "the original FEL preparation deadline expired")?
+                            .map_err(|reason| vod_refusal_error("processed_worker_capacity", reason))?
+                    } else {
+                        self.acquire_reconstruction_slot(destination).await.map_err(|reason| {
+                            if processed_trial { vod_refusal_error("processed_worker_capacity", reason) } else { reason }
+                        })?
+                    };
                     let preparation_budget = self.vod_settings(req).await?
                         .ok_or("DV processing requires the VOD preparation budget")?.block_budget;
                     let mut processed_options = retained.1.clone();
@@ -4326,9 +4393,9 @@ impl TranscodeManager {
                         std::path::Path::new(&plurx_core::transcode::vaapi_device()).exists(),
                         crate::ffmpeg::has_hevc_main10_vaapi_decode().await,
                     );
-                    let source_mastering = crate::decode_facts::mastering::source_mastering_metadata(stream);
-                    let source_mastering_minimum = crate::decode_facts::mastering::source_mastering_minimum(stream);
-                    let source_master_metadata = crate::decode_facts::mastering::source_master_metadata(stream);
+                    let source_mastering = plurx_core::transcode::dv_processing::source_mastering_metadata(stream);
+                    let source_mastering_minimum = plurx_core::transcode::dv_processing::source_mastering_minimum(stream);
+                    let source_master_metadata = plurx_core::transcode::dv_processing::source_master_metadata(stream);
                     let display_target = processed_work.and_then(|work| work.ask.display_target)
                         .or_else(|| request_ask.as_ref().filter(|_| processed_trial).and_then(|ask| ask.display_target));
                     // Recheck against the exact stored document compared with
@@ -4359,7 +4426,7 @@ impl TranscodeManager {
                             return Err("complete-title display-target scan changed during preparation".into());
                         }
                     }
-                    let runtime = RuntimeRecipe { tools, source, source_offsets, source_frame_probe,
+                    let mut runtime = RuntimeRecipe { adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
                         source_tick, source_origin, native_bl, source_clock, preferences,
                         display_target,
                         display: processed_work.and_then(|work| work.ask.canonical_caps.as_ref()).or_else(|| request_ask.as_ref().and_then(|ask| ask.canonical_caps.as_ref())).and_then(|caps| caps.display.clone()),
@@ -4371,7 +4438,8 @@ impl TranscodeManager {
                         runtime_cache: self.runtime_cache.clone(),
                         shader_cache: Arc::new(tempfile::Builder::new().prefix("dv-shader-cache-")
                             .tempdir_in(&self.runtime_cache).map_err(|e| e.to_string())?),
-                        prepared: std::sync::Mutex::new(None), window_run: Default::default(), failure_episode, preparation_budget,
+                        prepared: std::sync::Mutex::new(None), verified_output_grid: None,
+                        window_run: Default::default(), failure_episode, preparation_budget,
                         report_revision: std::sync::atomic::AtomicU64::new(0),
                         published_receipt: std::sync::Mutex::new(None) };
                     let helper_threads = crate::dv_segment::streaming_helper_cpu_threads(mode, renderer_decode);
@@ -4384,13 +4452,20 @@ impl TranscodeManager {
                     let bundle = crate::vodencode::admit_processed_trial(&self.admissions,
                         self.max_hw_sessions().await, software_budget, &processed_resources,
                         admission_deadline.into_std()).await
-                        .map_err(|unadmittable| if unadmittable {
-                            format!("DV processing needs {} CPU threads ({helper_threads} renderer, {} encoder) \
-                                 and this server's software encoder budget is {software_budget}",
-                                processed_resources.cpu_threads, processed_resources.cpu_threads - helper_threads)
-                        } else {
-                            format!("DV processing needs a GPU slot and {} CPU threads that other work holds",
-                                processed_resources.cpu_threads)
+                        .map_err(|unadmittable| {
+                            let message = if unadmittable {
+                                format!("DV processing needs {} CPU threads ({helper_threads} renderer, {} encoder) \
+                                     and this server's software encoder budget is {software_budget}",
+                                    processed_resources.cpu_threads, processed_resources.cpu_threads - helper_threads)
+                            } else {
+                                format!("DV processing needs a GPU slot and {} CPU threads that other work holds",
+                                    processed_resources.cpu_threads)
+                            };
+                            if processed_trial {
+                                vod_refusal_error("processed_worker_capacity", message)
+                            } else {
+                                message
+                            }
                         })?;
                     let segment_plan = grid.plan(file.duration_ms.ok_or("held source duration unavailable")?, 0);
                     let at = ((req.start_seconds.max(0.0) * f64::from(grid.numerator)) as u64
@@ -4407,6 +4482,9 @@ impl TranscodeManager {
                     if processed_work.is_some_and(|work| work.cancel.is_cancelled()) {
                         return Err("Source processed preparation cancelled".to_owned());
                     }
+                    if let Some((original, _)) = processed_cutoff {
+                        original.entry_remaining().map_err(|error| error.to_string())?;
+                    }
                     if let Some(work) = processed_work {
                         work.authority.current_preparation(&work.assignment).await
                             .map_err(|_| "Source preparation authority changed before processed launch".to_owned())?;
@@ -4422,7 +4500,8 @@ impl TranscodeManager {
                         entry, &executable.path, admission,
                         processed_work.map_or_else(|| Arc::new(crate::prodrun::ProducerSlot::new()), |work| Arc::clone(&work.producer)),
                         processed_work.map_or_else(tokio_util::sync::CancellationToken::new, |work| work.cancel.clone()), None,
-                        input, if processed_work.is_some() { None } else { processing_deadline }, Some(source_open_started.elapsed()), &[]).await {
+                        input, if processed_work.is_some() { None } else { processing_deadline }, Some(source_open_started.elapsed()),
+                        processed_cutoff.map(|(_, pending)| pending), &[]).await {
                             // This awaited owner still holds the frozen graph's
                             // admission. Dropping it never reaches this branch;
                             // normal cancellation makes no backend claim.
@@ -4438,6 +4517,9 @@ impl TranscodeManager {
                     if selected.destination() != destination {
                         return Err("completed processing plan destination changed".into());
                     }
+                    // The completed-window validator checked each encoded
+                    // sample duration and the exact presentation grid.
+                    runtime.verified_output_grid = Some(grid);
                     Ok::<_, String>(((processed_plan, processed_options, processed_resources,
                         DvSelection::Selected(Box::new(selected)), Some(Arc::new(runtime))), credit))
                 }.await;
@@ -4448,9 +4530,11 @@ impl TranscodeManager {
                     // ordinary start, not an ordinary recipe nobody asked for.
                     Err(reason) => {
                         // Waiting answers stay recognisable to the upgrade:
-                        // a pending measurement, or another play's slot.
+                        // a pending measurement, another play's slot, or an
+                        // adaptive capacity refusal a peer may still take.
                         if pending_fel_qualification(&reason).is_some()
-                            || Self::is_reconstruction_slot_busy(&reason) { return Err(reason); }
+                            || Self::is_reconstruction_slot_busy(&reason)
+                            || super::vod_refusal(&reason).is_some_and(|(code, _)| code == "processed_worker_capacity") { return Err(reason); }
                         return Err(format!("processed window refused: {reason}"));
                     }
                 }
@@ -4459,8 +4543,14 @@ impl TranscodeManager {
             retained
         };
         let mut encoding = crate::vodencode::Encoding {
+            #[cfg(target_os = "linux")]
+            planning_metadata: None,
+            #[cfg(target_os = "linux")]
+            placement_request_digest: None,
             source_clock,
             shared_audio,
+            #[cfg(unix)]
+            prepared_truehd: None,
             source_object_version,
             dv_processing,
             #[cfg(target_os = "linux")]
@@ -4513,7 +4603,7 @@ impl TranscodeManager {
             }
         }
         let encoding = Arc::new(encoding);
-        if let Some((sink, _)) = prepared_admission.as_mut() { **sink = prepared_credit; }
+        if let Some(admission) = prepared_admission.as_mut() { *admission.permit = prepared_credit; }
         Ok(Some(encoding))
         }.await;
         result
@@ -4647,10 +4737,26 @@ impl TranscodeManager {
         // its source proof would exceed the memory allowance.
         let mut remaining_proof_bytes = 64_usize * 1024 * 1024;
         let mut soundtracks = Vec::with_capacity(requests.len());
+        let defer_capacity_check = matches!(
+            req.vod_copy_layout,
+            Some(VodCopyLayout::PendingV1 | VodCopyLayout::SplitV1 { .. })
+        );
         for batch in requests.chunks(4) {
             let mut preparations = Vec::with_capacity(batch.len());
             for audio in batch {
-                preparations.push(Box::pin(self.prepare_vod_encoding(audio, file)));
+                // The finalized video plan can replace this provisional AAC
+                // recipe with a prepared source copy. Check encoder capacity
+                // when the assembled split group admits its encoded roles.
+                preparations.push(Box::pin(async {
+                    if defer_capacity_check {
+                        self.prepare_vod_encoding_with_source(
+                            audio, file, None, None, None, None, None,
+                        )
+                        .await
+                    } else {
+                        self.prepare_vod_encoding(audio, file).await
+                    }
+                }));
             }
             let outcomes = futures_util::future::join_all(preparations).await;
             for (request, outcome) in batch.iter().zip(outcomes) {
@@ -5006,7 +5112,7 @@ impl TranscodeManager {
     /// Shared correctness validation for fresh one-shot qualification and an
     /// exact staged predecessor. Catalog speed/ranking observations do not
     /// decide whether already admitted physical capacity can be retained.
-    async fn validate_processed_root(
+    pub(crate) async fn validate_processed_root(
         &self,
         req: &SessionRequest,
         context: &CandidateExecutionContext,
@@ -5254,6 +5360,15 @@ impl TranscodeManager {
                 plan,
             )
             .await?;
+        if crate::vodserve::initial_hardware_start().is_some_and(|start| start.peer)
+            && !encoding
+                .as_ref()
+                .is_some_and(|encoding| encoding.resources.hardware_slot)
+        {
+            return Err(catalog_input_error(
+                "the exact peer recipe is no longer hardware-encoded",
+            ));
+        }
         let processed_dv_profile = encoding
             .as_ref()
             .filter(|encoding| encoding.preserves_processed_dv())
@@ -5529,7 +5644,7 @@ impl TranscodeManager {
             .await;
     }
 
-    pub(super) async fn vod_settings(
+    pub(crate) async fn vod_settings(
         &self,
         req: &SessionRequest,
     ) -> Result<Option<crate::vodserve::VodSettings>, String> {
@@ -5698,6 +5813,21 @@ impl TranscodeManager {
     ) -> Option<VodResponsePublication<Vec<u8>>> {
         self.vod_playlist_with_acquisition_start(session_id, None)
             .await
+    }
+
+    /// Subtitle playlists follow the owner's picture timeline even when a
+    /// role-split attachment keeps the scalar media playlist private.
+    pub(crate) async fn vod_subtitle_timeline(
+        &self,
+        session_id: &str,
+    ) -> Option<VodResponsePublication<Vec<u8>>> {
+        self.vod
+            .source_subtitle_timeline(session_id)
+            .await
+            .map(|publication| VodResponsePublication {
+                result: publication.result,
+                owner: MediaResponseOwner(MediaResponseOwnerKind::Vod(publication.owner)),
+            })
     }
 
     pub(crate) async fn vod_playlist_with_acquisition_start(
@@ -6556,6 +6686,23 @@ impl TranscodeManager {
                 };
                 file
             };
+            if (file.size, file.mtime) != (remote.source_size, remote.source_mtime) {
+                return false;
+            }
+            // Recovery only has an ordinal in legacy burn recipes. An embedded
+            // stream belongs to the source revision; a downloaded ordinal can
+            // change independently of that revision.
+            if !first_capture
+                && req.subtitle_burn.is_some_and(|index| {
+                    file.downloaded_subtitle(index).is_some()
+                        || !file
+                            .subtitle_streams
+                            .iter()
+                            .any(|track| track.index == index)
+                })
+            {
+                return false;
+            }
             if req.vod_copy_layout.is_none()
                 && split_copy_eligible(&req, &file)
                 && legacy_playlist.is_some_and(|playlist| {
@@ -7698,7 +7845,7 @@ mod display_target_policy_tests {
         };
         let display = DisplayCaps::default();
         let document = serde_json::json!({"frames":[{"stream_index":7,"side_data_list":[{"side_data_type":"Mastering display metadata","min_luminance":"1/10000"}]}]});
-        let minimum = crate::decode_facts::mastering::source_mastering_minimum_from_frames(
+        let minimum = plurx_core::transcode::dv_processing::source_mastering_minimum_from_frames(
             &serde_json::Value::Null,
             &document,
             7,
@@ -7899,7 +8046,7 @@ mod display_target_policy_tests {
             "red_x":"34000/50000","red_y":"16000/50000","green_x":"13250/50000","green_y":"34500/50000",
             "blue_x":"7500/50000","blue_y":"3000/50000","white_point_x":"15635/50000","white_point_y":"16450/50000",
             "min_luminance":"1/10000","max_luminance":"10000000/10000"}]});
-        let source = crate::decode_facts::mastering::source_mastering_from_frames(
+        let source = plurx_core::transcode::dv_processing::source_mastering_from_frames(
             &serde_json::Value::Null,
             &serde_json::json!({"frames":[frame]}),
             7,

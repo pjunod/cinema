@@ -1,25 +1,44 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import base64
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
-import textwrap
 import unittest
+from unittest.mock import Mock, patch
+import zipfile
+
+from validation import coverage_publication
 
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class PublishBadgeCase(unittest.TestCase):
+    def test_coverage_landing_must_be_on_the_first_parent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            subprocess.run(["git", "init", "-q", repository], check=True)
+
+            def git(*args, data=None):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.test",
+                     "-C", repository, *args], input=data, text=True,
+                ).strip()
+
+            tree = git("mktree", data="")
+            base = git("commit-tree", tree, "-m", "base")
+            landing = git("commit-tree", tree, "-p", base, "-m", "landing")
+            unrelated = git("commit-tree", tree, "-p", base, "-m", "unrelated")
+            main = git("commit-tree", tree, "-p", landing, "-p", unrelated, "-m", "main")
+            self.assertTrue(coverage_publication.on_first_parent(repository, landing, main))
+            self.assertFalse(coverage_publication.on_first_parent(repository, unrelated, main))
+
     def test_coverage_publication_refreshes_value_and_date_and_preserves_on_invalid_input(self):
-        workflow = (ROOT / ".github/workflows/coverage.yml").read_text()
-        step = workflow.split("      - name: Publish the unit coverage badge\n", 1)[1]
-        command = textwrap.dedent(step.split("        run: |\n", 1)[1].split("      - name:", 1)[0])
-        env = dict(os.environ)
-        env.pop("GITHUB_TOKEN", None)
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             remote = directory / "remote.git"
@@ -28,77 +47,155 @@ class PublishBadgeCase(unittest.TestCase):
             subprocess.run(["git", "init", "-q", source], check=True)
             subprocess.run(["git", "-C", source, "remote", "add", "origin", remote], check=True)
             (source / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
-            env.update(GITHUB_WORKSPACE=str(source), GITHUB_RUN_ID="publication", GITHUB_RUN_ATTEMPT="1")
-            receipt = source / "target/unit-coverage-publication-1/receipt.json"
-            receipt.parent.mkdir(parents=True)
+
+            landing, head, base, tree = [value * 40 for value in "abcd"]
+            branch = "effort/coverage-fixture"
+            repo = "example/cinema"
+            env = {**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+                   "GITHUB_SHA": landing, "GITHUB_REPOSITORY": repo, "GITHUB_TOKEN": "fixture",
+                   "GITHUB_API_URL": "https://forge.example/api/v1", "GIT_ALLOW_PROTOCOL": "file"}
+            pull = {"number": 19, "state": "closed", "merged": True, "merge_commit_sha": landing,
+                    "base": {"ref": "main", "repo": {"id": 8}},
+                    "head": {"ref": "refs/pull/19/head", "label": "example:" + branch,
+                             "sha": head, "repo": {"id": 8}}}
+            run = {"id": 32, "status": "success", "workflow_id": "ci.yml",
+                   "trigger_event": "workflow_dispatch", "repository": {"id": 8}, "commit_sha": head,
+                   "prettyref": branch,
+                   "event_payload": json.dumps({"ref": "refs/heads/" + branch, "inputs": {
+                       "measure_coverage": "true", "promotion_pr": "19",
+                       "promotion_head_sha": head, "promotion_base_sha": base,
+                   }})}
+            common = {"run_id": 32, "repo_id": 8, "status": "success", "attempt": 1}
+            measure = {**common, "name": "Rust coverage report", "id": 2}
+            gate = {**common, "name": "Main promotion gate", "id": 3}
+            tips = {"commit": {"id": landing}}
+            api = Mock(root=env["GITHUB_API_URL"] + "/repos/" + repo)
+            artifact_name = "rust-qualification-coverage-32-1"
+            report_name = "rust-qualification-coverage-report-32-1"
+            current = "f" * 40
+            history = {(landing, landing)}
 
             def git(*args):
                 return subprocess.check_output(
                     ["git", f"--git-dir={remote}", *args], text=True
                 ).strip()
 
-            def publish(value, measured_at=None):
-                # Real workflow input shape, using fixture identities and exact
-                # integer counters; the publisher sanitizes the linked receipt.
-                if type(value) in (int, float) and 0 <= value <= 100:
-                    receipt.write_text(json.dumps({
-                        "schema": 1, "status": "passed", "source_commit": "a" * 40,
-                        "source_sha256": "b" * 64, "report_sha256": "c" * 64,
-                        "measured_at_utc": measured_at or datetime.now(timezone.utc).isoformat(),
-                        "line_coverage": {"count": 10000, "covered": round(value * 100)},
-                    }))
-                (source / "cov.json").write_text(json.dumps({
-                    "data": [{"totals": {"lines": {"percent": value}}}]
-                }))
-                return subprocess.run(
-                    ["bash", "-c", command], cwd=source, env=env,
-                    capture_output=True, text=True,
-                )
+            previous_override = None
 
-            # Execute the actual workflow shell and publisher against a bare
-            # remote: both the value and visible date must survive publication.
-            for percent, color in ((42.14, "yellow"), (91.25, "brightgreen"), (0, "red")):
-                with self.subTest(percent=percent):
-                    before = datetime.now(timezone.utc).date().isoformat()
-                    result = publish(percent)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    after = datetime.now(timezone.utc).date().isoformat()
+            def get(path, query=None):
+                if path == "/contents/coverage-receipt.json":
+                    self.assertEqual(query, {"ref": "badges"})
+                    try:
+                        receipt = git("show", "badges:coverage-receipt.json")
+                    except subprocess.CalledProcessError:
+                        raise coverage_publication.receipts.ReceiptHTTPError(404, path) from None
+                    if previous_override:
+                        status = {**json.loads(receipt), "landing_commit": previous_override}
+                        receipt = json.dumps(status)
+                    return {"encoding": "base64", "content": base64.b64encode(receipt.encode()).decode()}
+                return {
+                    "": {"id": 8, "full_name": repo}, "/branches/main": tips,
+                    "/pulls/19": pull, "/actions/runs/32": run,
+                }[path]
+
+            api.get.side_effect = get
+
+            def publish(covered=8500, *, source_tree=tree, corpus=None, corrupt=False,
+                        log_job="rust_coverage_report", corrupt_report=False, wrong_report_digest=False,
+                        report_count=10000, expose_report=True):
+                report = {
+                    "data": [{"totals": {"lines": {"count": report_count, "covered": covered}}}],
+                }
+                report_payload = json.dumps(report).encode()
+                record = {
+                    "schema": 1, "status": "passed", "source_commit": head,
+                    "source_sha256": "e" * 64,
+                    "report_sha256": "f" * 64 if wrong_report_digest else hashlib.sha256(report_payload).hexdigest(),
+                    "measured_at_utc": "2026-10-29T00:30:00+02:00",
+                    "line_coverage": {"count": 10000, "covered": covered, "percent": 100},
+                    "corpus": coverage_publication.COVERAGE_CORPUS if corpus is None else corpus,
+                }
+                artifacts = []
+                downloads = {}
+                log = f"received task 86 of job {log_job}, triggered by event: workflow_dispatch\n"
+                for ident, name, member, payload, corrupt_archive in (
+                    (45, artifact_name, "receipt.json", json.dumps(record).encode(), corrupt),
+                    (46, report_name, "cov.json", report_payload, corrupt_report),
+                ):
+                    if ident == 46 and not expose_report:
+                        continue
+                    buffer = io.BytesIO()
+                    with zipfile.ZipFile(buffer, "w") as archive:
+                        archive.writestr(member, payload)
+                    raw = buffer.getvalue()
+                    path = f"/actions/artifacts/{ident}/zip"
+                    artifacts.append({"id": ident, "name": name, "run_id": 32, "expired": False,
+                                      "archive_download_url": api.root + path, "size_in_bytes": len(raw)})
+                    downloads[path] = bytes(len(raw)) if corrupt_archive else raw
+                    log += (f"SHA256 hash of uploaded artifact zip is {hashlib.sha256(raw).hexdigest()}\n"
+                            f"Artifact {name} has been successfully uploaded! "
+                            f"Final size is {len(raw)} bytes. Artifact ID is {ident}\n")
+                downloads["/actions/jobs/2/logs"] = log.encode()
+                api.pages.side_effect = lambda route, *args, **kwargs: {
+                    "/actions/runs": [run], "/actions/runs/32/jobs": [measure, gate],
+                    "/actions/runs/32/artifacts": artifacts,
+                }[route]
+                api.bytes.side_effect = downloads.__getitem__
+                with patch.object(coverage_publication.receipts, "API", return_value=api), \
+                     patch.object(coverage_publication.qualification, "_ensure_task_history_tips"), \
+                     patch.object(coverage_publication, "on_first_parent",
+                                  side_effect=lambda _, ancestor, tip: (ancestor, tip) in history), \
+                     patch.object(coverage_publication, "commit_fields",
+                                  return_value=("Merge pull request 'fixture' (#19) from effort/coverage-fixture into main",
+                                                [base, head], tree)), \
+                     patch.object(coverage_publication.qualification, "git_object",
+                                  side_effect=lambda _, ref: landing if ref == "HEAD" else source_tree):
+                    coverage_publication.publish(env, source)
+
+            for covered, color in ((4214, "yellow"), (9126, "brightgreen"), (0, "red"), (8500, "green")):
+                with self.subTest(covered=covered):
+                    publish(covered)
                     endpoint = json.loads(git("show", "badges:coverage.json"))
-                    self.assertIn(endpoint["message"], {
-                        f"{percent:.1f}% · {before} UTC",
-                        f"{percent:.1f}% · {after} UTC",
-                    })
+                    self.assertEqual(endpoint["message"], f"{covered / 100:.1f}% · 2026-10-28 UTC")
                     self.assertEqual(endpoint["color"], color)
                     provenance = json.loads(git("show", "badges:coverage-receipt.json"))
-                    self.assertEqual(provenance["source_commit"], "a" * 40)
-                    self.assertEqual(provenance["line_coverage"]["covered"], round(percent * 100))
-                    svg = git("show", "badges:coverage.svg")
-                    self.assertIn(endpoint["message"], svg)
+                    self.assertEqual(provenance["source_commit"], head)
+                    self.assertEqual(provenance["landing_commit"], landing)
+                    self.assertEqual(provenance["line_coverage"]["covered"], covered)
+                    self.assertIn(endpoint["message"], git("show", "badges:coverage.svg"))
                     self.assertEqual(git("rev-parse", "badges"), git("rev-parse", "codex/badges"))
 
-            # A timezone offset crossing midnight must label the same UTC
-            # day as the sanitized provenance committed beside the badge.
-            shifted = publish(85, "2026-10-29T00:30:00+02:00")
-            self.assertEqual(shifted.returncode, 0, shifted.stderr)
-            endpoint = json.loads(git("show", "badges:coverage.json"))
-            provenance = json.loads(git("show", "badges:coverage-receipt.json"))
-            self.assertEqual(endpoint["message"], "85.0% · 2026-10-28 UTC")
-            self.assertTrue(provenance["measured_at_utc"].startswith("2026-10-28T22:30:00"))
-
             last_good = git("rev-parse", "badges")
-            for invalid in (None, "83.6", -1, 101):
+            for invalid in ({"covered": -1}, {"covered": 10001}, {"corpus": ["default-workspace"]},
+                            {"source_tree": "f" * 40}, {"corrupt": True}, {"log_job": "badge"},
+                            {"corrupt_report": True}, {"wrong_report_digest": True},
+                            {"report_count": 10001}, {"report_count": 10000.0}, {"expose_report": False}):
                 with self.subTest(invalid=invalid):
-                    result = publish(invalid)
-                    self.assertNotEqual(result.returncode, 0)
+                    publish(**invalid)
                     self.assertEqual(git("rev-parse", "badges"), last_good)
-            # A push failure must fail the workflow instead of silently leaving
-            # the previous percentage on a green run.
+            gate["attempt"] = 2
+            publish()
+            self.assertEqual(git("rev-parse", "badges"), last_good)
+            gate["attempt"] = 1
+            tips["commit"]["id"] = current
+            publish()
+            self.assertEqual(git("rev-parse", "badges"), last_good)
+            history.add((landing, current))
+            publish(6200)
+            latest = git("rev-parse", "badges")
+            self.assertNotEqual(latest, last_good)
+            previous_override = current
+            publish(6300)
+            self.assertEqual(git("rev-parse", "badges"), latest)
+            previous_override = None
+            tips["commit"]["id"] = landing
+
             subprocess.run(
                 ["git", "-C", source, "remote", "set-url", "origin", directory / "missing.git"],
                 check=True,
             )
-            self.assertNotEqual(publish(85).returncode, 0)
-            self.assertEqual(git("rev-parse", "badges"), last_good)
+            with self.assertRaises(subprocess.CalledProcessError):
+                publish()
 
     def test_publishes_renderable_svg_json_and_preview_alias(self):
         with tempfile.TemporaryDirectory() as temporary:

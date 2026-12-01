@@ -1,4 +1,5 @@
 use super::*;
+use crate::decode_facts::WithSourceScope as _;
 
 impl TranscodeManager {
     /// The representative comparison uses the same resolved movie plan as
@@ -267,7 +268,7 @@ impl TranscodeManager {
         )
     }
 
-    fn resolve_movie_plan_with_processing_context(
+    pub(super) fn resolve_movie_plan_with_processing_context(
         &self,
         file: &plurx_core::domain::MediaFile,
         options: &TranscodeOptions,
@@ -569,7 +570,15 @@ impl TranscodeManager {
         String,
     > {
         let source = crate::fragment_index_cluster::open_source_playback_fence(file, None).await?;
-        let handle = Arc::new(source.handle);
+        let handle = match source.handle {
+            crate::fragment_index_cluster::SourceHandle::Legacy(file) => Arc::new(file),
+            #[cfg(unix)]
+            crate::fragment_index_cluster::SourceHandle::Retained(_) => {
+                return Err(
+                    "display frame probe requires its original retained-source adapter".into(),
+                );
+            }
+        };
         let prepared = self
             .probe_vod_source_once(file, Arc::clone(&handle))
             .await?
@@ -617,7 +626,7 @@ impl TranscodeManager {
     ) -> Result<Option<plurx_core::transcode::dv_processing::DvSourceMastering>, String> {
         let (stream, frames) = self.held_mastering_probe_for_policy(file, stored).await?;
         crate::vodencode::dv_runtime::held_source_mastering(
-            crate::decode_facts::mastering::source_mastering_metadata(&stream),
+            plurx_core::transcode::dv_processing::source_mastering_metadata(&stream),
             frames.as_deref(),
             None,
         )
@@ -632,7 +641,7 @@ impl TranscodeManager {
     ) -> Result<Option<u32>, String> {
         let (stream, frames) = self.held_mastering_probe_for_policy(file, stored).await?;
         crate::vodencode::dv_runtime::held_source_minimum(
-            crate::decode_facts::mastering::source_mastering_minimum(&stream),
+            plurx_core::transcode::dv_processing::source_mastering_minimum(&stream),
             frames.as_deref(),
             None,
         )
@@ -1080,15 +1089,12 @@ impl TranscodeManager {
         });
         Tracks {
             audio_index: audio_override.or(selection.audio_index),
+            // An undeliverable selection plans no burn: session creation
+            // refuses it plainly (`vod_subtitle_undeliverable`) rather than
+            // this plan building a graph nothing can decode.
             subtitle_burn: burn_index.and_then(|idx| {
-                let codec = file
-                    .subtitle_streams
-                    .get(idx as usize)
-                    .map(|s| s.codec.clone())?;
-                Some(plurx_core::transcode::SubtitleBurn {
-                    subtitle_index: idx,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&codec),
-                })
+                let stream = file.subtitle_streams.get(idx as usize)?;
+                plurx_core::transcode::SubtitleBurn::for_codec(idx, &stream.codec).ok()
             }),
         }
     }
