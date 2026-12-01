@@ -3,6 +3,8 @@ package tv.plurx.app.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -175,10 +177,12 @@ private fun SharedSourceGroup(assignments: List<SharedLibraryAssignment>, histor
 @Composable
 private fun SharedLibraryItems(route: SharedBrowseRoute.Library, onItem: (SharedPlaybackReference) -> Boolean) {
     var q by rememberEntryPresentation("shared:q", route) { mutableStateOf("") }
-    var browse by rememberEntryPresentation("shared:browse", route) { mutableStateOf(SharedBrowseAccumulator()) }
-    var loadedQuery by rememberEntryPresentation("shared:loaded-query", route) { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var error by rememberEntryPresentation("shared:error", route) { mutableStateOf<String?>(null) }
+    // Keep the query and scroll position across Back. A new visit gets fresh
+    // catalogue authority before any retained poster can be shown.
+    var browse by remember(route) { mutableStateOf(SharedBrowseAccumulator()) }
+    var loadedQuery by remember(route) { mutableStateOf<String?>(null) }
+    var loading by remember(route) { mutableStateOf(true) }
+    var error by remember(route) { mutableStateOf<String?>(null) }
     var generation by remember { mutableLongStateOf(0) }
     val scope = rememberCoroutineScope()
     val remoteNavigation = LocalRemoteNavigation.current
@@ -192,7 +196,11 @@ private fun SharedLibraryItems(route: SharedBrowseRoute.Library, onItem: (Shared
     suspend fun load(reset: Boolean) {
         val requestedQuery = q
         val resetQuery = reset || loadedQuery != requestedQuery
-        if (resetQuery) { generation++; browse = SharedBrowseAccumulator(); loadedQuery = requestedQuery }
+        if (resetQuery) {
+            generation++
+            browse = SharedBrowseAccumulator()
+            loadedQuery = null
+        }
         val expected = generation
         val cursor = if (resetQuery) null else browse.nextCursor
         loading = true
@@ -200,31 +208,40 @@ private fun SharedLibraryItems(route: SharedBrowseRoute.Library, onItem: (Shared
             val client = SharedLibraryClient.create()
             val page = client.page(route.row.identity, route.parent, requestedQuery, cursor)
             client.requireCurrent()
-            if (generation == expected && q == requestedQuery) { browse = browse.append(page, cursor, route.row.identity); error = null }
+            if (generation == expected && q == requestedQuery) {
+                browse = browse.append(page, cursor, route.row.identity)
+                loadedQuery = requestedQuery
+                error = null
+            }
         } catch (failure: Exception) { if (failure is kotlinx.coroutines.CancellationException) throw failure; if (generation == expected) error = failure.message ?: "Shared titles unavailable" }
         finally { if (generation == expected) loading = false }
     }
-    LaunchedEffect(q) { if (loadedQuery != q || browse.items.isEmpty()) load(true) }
-    val grid = androidx.compose.foundation.lazy.rememberLazyListState()
-    val currentItems by rememberUpdatedState(browse.items)
+    LaunchedEffect(q) { load(true) }
+    val savedGrid = rememberEntryPresentation("shared:scroll", route) { LazyListState() }
+    val loadingGrid = rememberLazyListState()
+    val currentQuery = loadedQuery == q
+    val grid = if (currentQuery) savedGrid else loadingGrid
+    val visibleItems = if (currentQuery) browse.items else emptyList()
+    val nextPage = currentQuery && browse.nextCursor != null
+    val currentItems by rememberUpdatedState(visibleItems)
     val itemOffset = 2 + if (error != null) 1 else 0
-    RemoteOrder(listOf("shared:back") + browse.items.take(16380).map { "shared-item:" + it.reference } + (if (browse.nextCursor != null) listOf("shared:more") else emptyList()) + "shared:refresh") { key ->
+    RemoteOrder(listOf("shared:back") + visibleItems.take(16380).map { "shared-item:" + it.reference } + (if (nextPage) listOf("shared:more") else emptyList()) + "shared:refresh") { key ->
         val index = currentItems.indexOfFirst { "shared-item:" + it.reference == key }
         val footer = itemOffset + currentItems.size + (if (loading) 1 else 0) + (if (!loading && error == null && currentItems.isEmpty()) 1 else 0)
-        val target = when { index >= 0 -> itemOffset + index; key == "shared:more" && browse.nextCursor != null -> footer; key == "shared:refresh" -> footer + if (browse.nextCursor != null) 1 else 0; else -> null }
+        val target = when { index >= 0 -> itemOffset + index; key == "shared:more" && nextPage -> footer; key == "shared:refresh" -> footer + if (nextPage) 1 else 0; else -> null }
         if (target != null) scope.launch { grid.scrollToItem(target) }
     }
     LazyColumn(state = grid, verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { Text(route.title, style = MaterialTheme.typography.headlineMedium); Text("Source · ${route.row.sourceName}") }
         item { OutlinedTextField(value = q, onValueChange = { q = it }, label = { Text("Find a title") }) }
         error?.let { item { Text(it) } }
-        items(browse.items, key = { it.id }) { item -> Button(modifier = Modifier.remoteAction("shared-item:" + item.reference, item.title, enabled = browse.items.indexOf(item) < 16380) { if (onItem(item.reference)) RemoteOutcome.Applied else RemoteOutcome.Unavailable }, onClick = { onItem(item.reference) }) {
+        items(visibleItems, key = { it.id }) { item -> Button(modifier = Modifier.remoteAction("shared-item:" + item.reference, item.title, enabled = visibleItems.indexOf(item) < 16380) { if (onItem(item.reference)) RemoteOutcome.Applied else RemoteOutcome.Unavailable }, onClick = { onItem(item.reference) }) {
             SharedArtworkImage(item.artworkSubject, modifier = Modifier.size(width = 72.dp, height = 108.dp))
             Text("${item.title} · ${item.kind} · ${route.row.sourceName}")
         } }
         if (loading) item { CircularProgressIndicator() }
-        if (!loading && error == null && browse.items.isEmpty()) item { Text("No matching titles in this Shared library.") }
-        if (browse.nextCursor != null) item { Button(modifier = Modifier.remoteAction("shared:more", "Load more", enabled = !loading) { scope.launch { load(false) }; RemoteOutcome.Applied }, enabled = !loading, onClick = { scope.launch { load(false) } }) { Text("Load more") } }
+        if (!loading && error == null && visibleItems.isEmpty()) item { Text("No matching titles in this Shared library.") }
+        if (nextPage) item { Button(modifier = Modifier.remoteAction("shared:more", "Load more", enabled = !loading) { scope.launch { load(false) }; RemoteOutcome.Applied }, enabled = !loading, onClick = { scope.launch { load(false) } }) { Text("Load more") } }
         item { TextButton(modifier = Modifier.remoteAction("shared:refresh", "Refresh list", enabled = !loading) { scope.launch { load(true) }; RemoteOutcome.Applied }, enabled = !loading, onClick = { scope.launch { load(true) } }) { Text("Refresh list") } }
     }
 }
