@@ -742,6 +742,7 @@ impl SourceInput {
     pub(crate) fn source_len(&self) -> u64 {
         self.state.len
     }
+    #[cfg(unix)]
     pub(crate) fn source_object_version(&self) -> Option<String> {
         // The fence's lock is held across each positioned read of the source
         // (`read_source`), so on a hung mount it is held for as long as the

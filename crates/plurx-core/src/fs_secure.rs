@@ -571,7 +571,6 @@ impl SecureDirectory {
                         | libc::O_EXCL
                         | libc::O_NOFOLLOW
                         | libc::O_CLOEXEC,
-                    // openat takes the mode through a C variadic argument.
                     0o600 as libc::c_uint,
                 )
             };
@@ -3680,6 +3679,38 @@ mod tests {
             .await
             .expect("bounded removal");
         assert!(!tree.exists());
+    }
+
+    #[tokio::test]
+    async fn private_child_creation_is_exclusive() {
+        let root = tempfile::tempdir().expect("private stage");
+        let path = std::fs::canonicalize(root.path()).expect("canonical stage path");
+        let stage = SecureDirectory::open(&path)
+            .await
+            .expect("stage capability");
+        let mut writer = stage.create_write_child("spool").await.expect("new spool");
+        let mode = writer
+            .metadata()
+            .await
+            .expect("spool metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o177, 0);
+        writer
+            .write_all(b"first writer")
+            .await
+            .expect("spool contents");
+        writer.flush().await.expect("flush spool");
+
+        let error = stage
+            .create_write_child("spool")
+            .await
+            .expect_err("existing spool");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(path.join("spool")).expect("read spool"),
+            b"first writer"
+        );
     }
 
     #[tokio::test]

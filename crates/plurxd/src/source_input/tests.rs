@@ -324,6 +324,8 @@ async fn vod_inputs_sharing_an_avi_source_do_not_spend_the_burst_on_read_ahead()
 async fn qualification_control_caps_window_and_cache_refuses_source_change() {
     let bytes = vec![7; 2 * 1024 * 1024];
     let (input, file, _) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
+    #[cfg(unix)]
+    assert!(input.source_object_version().is_some());
     let input = input
         .with_read_window(SOURCE_WINDOW_CONTROL)
         .expect("control window");
@@ -337,6 +339,8 @@ async fn qualification_control_caps_window_and_cache_refuses_source_change() {
     assert_eq!(input.observation().window_bytes, SOURCE_WINDOW_CONTROL);
     file.set_len((bytes.len() + 1) as u64)
         .expect("source replacement mutation");
+    #[cfg(unix)]
+    assert!(input.source_object_version().is_none());
     assert!(read_source(
         &input.state,
         SOURCE_HTTP_CHUNK as u64,

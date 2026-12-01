@@ -1019,7 +1019,7 @@
         "anchor": "async fn background_work_loop_with_ready(",
         "scope": "item",
         "item": "impl JobManager > fn background_work_loop_with_ready",
-        "item_sha256": "4421b26edbaa8c3e0af69e08d21f98390e89d46e3688e2c114731f18f0b09b41"
+        "item_sha256": "f0abb310a40e7083541c05334870d8c0ae81f359af59e12b3d91521d555c7fb1"
       },
       {
         "table": "same-file dependency of step: library_lifecycle.rs fn one",
