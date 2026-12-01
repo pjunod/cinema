@@ -125,7 +125,7 @@ jobs:
             ef53|58465342|9123683e|2fc12fc1) ;;
             *) echo "::error::The job volume cannot hold the durable Store fixture"; exit 1 ;;
           esac
-          unset RUST_MIN_STACK
+          export RUST_MIN_STACK=8388608
           ulimit -c 0
           test "$(git rev-parse HEAD)" = 498947294e25dbdc10e1f656e689f7252a454e4c
           mkdir -p target/store-import-diagnostic
