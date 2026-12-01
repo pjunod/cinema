@@ -7091,12 +7091,13 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
         let catalog = body.selection_catalog_request(&source, &caps, scope);
         let mut request = body.into_request(source.id, 2160);
         request.audio_claim = catalog.audio_claim.as_ref().map(|claim| {
-            serde_json::from_value::<AudioClaim>(serde_json::to_value(claim).unwrap()).unwrap()
+            serde_json::from_value::<AudioClaim>(serde_json::to_value(claim).expect("serialize audio claim"))
+                .expect("deserialize audio claim")
         });
         reconcile_request_audio(Some(&source), &mut request);
         reconcile_claimless_copy_audio(Some(&source), Some(&profile), &mut request);
         let SessionKind::Copy { aac, .. } = request.kind else { panic!("expected Copy") };
-        let contract = catalog.copy_contract.unwrap();
+        let contract = catalog.copy_contract.expect("muxed copy contract");
         assert_eq!(contract.0, aac);
         assert_eq!(aac, expected.is_none());
         assert_eq!(
@@ -7183,7 +7184,8 @@ fn muxed_hls_fingerprint_uses_client_evidence_before_track_resolution() {
     assert_eq!(make_body(equivalent).muxed_audio_intent(), Some(before.clone()));
 
     let mut request = make_body(caps.clone()).into_request(7, 2160);
-    request.audio_claim = plurx_core::playback::audio::AudioClaim::from_caps(&caps).unwrap();
+    request.audio_claim = plurx_core::playback::audio::AudioClaim::from_caps(&caps)
+        .expect("valid ordinary audio capabilities");
     request.audio_index = Some(0);
     let fingerprint = request.durable_intent_fingerprint_with_muxed_audio(&principal, None, &before);
     request.audio_index = Some(4);
