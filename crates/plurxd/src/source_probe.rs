@@ -95,6 +95,9 @@ use plurx_core::{
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::state::box_background_work;
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -200,8 +203,6 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels_after = 0;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let levels_backoff = levels_work::Backoff::default();
     #[cfg(target_os = "linux")]
     let mut live_title_after = 0;
     loop {
@@ -242,13 +243,15 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         #[cfg(target_os = "linux")]
         if title.is_none() && !shutdown.is_cancelled() {
             let requested = state.transcode.playback_qualification_requested();
-            let admission = title_work::TitleTask::start(
-                &state,
-                &boot,
-                &mut title_cursor,
-                &mut live_title_after,
-                title_work::TitleDispatch::Playback,
-            );
+            let admission = box_background_work(|| {
+                title_work::TitleTask::start(
+                    &state,
+                    &boot,
+                    &mut title_cursor,
+                    &mut live_title_after,
+                    title_work::TitleDispatch::Playback,
+                )
+            });
             match drive_playback_admission(admission, requested, &mut refit, &shutdown).await {
                 Some(Ok(work)) => title = work,
                 Some(Err(error)) => {
@@ -294,13 +297,15 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         #[cfg(target_os = "linux")]
         if title.is_none() && refit.is_none() && !yielded && !shutdown.is_cancelled() {
             if let Some(file_id) = state.transcode.take_due_native_fel_prewarm() {
-                match title_work::TitleTask::start(
-                    &state,
-                    &boot,
-                    &mut title_cursor,
-                    &mut live_title_after,
-                    title_work::TitleDispatch::NativePrewarm(file_id),
-                )
+                match box_background_work(|| {
+                    title_work::TitleTask::start(
+                        &state,
+                        &boot,
+                        &mut title_cursor,
+                        &mut live_title_after,
+                        title_work::TitleDispatch::NativePrewarm(file_id),
+                    )
+                })
                 .await
                 {
                     Ok(work) => title = work,
@@ -314,14 +319,16 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if title.is_none() && refit.is_none() && !yielded && !shutdown.is_cancelled() {
             match prepared.next(state.store.as_ref(), now_ms()).await {
-                Ok(Some(file_id)) => match title_work::TitleTask::start(
-                    &state,
-                    &boot,
-                    &mut title_cursor,
-                    #[cfg(target_os = "linux")]
-                    &mut live_title_after,
-                    title_work::TitleDispatch::Prepared(file_id),
-                )
+                Ok(Some(file_id)) => match box_background_work(|| {
+                    title_work::TitleTask::start(
+                        &state,
+                        &boot,
+                        &mut title_cursor,
+                        #[cfg(target_os = "linux")]
+                        &mut live_title_after,
+                        title_work::TitleDispatch::Prepared(file_id),
+                    )
+                })
                 .await
                 {
                     Ok(Some(work)) => title = Some(work),
@@ -377,14 +384,16 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                                 continue;
                             }
                             match kind {
-                                JobKind::DvTitleScan => match title_work::TitleTask::start(
-                                    &state,
-                                    &boot,
-                                    &mut title_cursor,
-                                    #[cfg(target_os = "linux")]
-                                    &mut live_title_after,
-                                    title_work::TitleDispatch::Prioritized(&jobs),
-                                )
+                                JobKind::DvTitleScan => match box_background_work(|| {
+                                    title_work::TitleTask::start(
+                                        &state,
+                                        &boot,
+                                        &mut title_cursor,
+                                        #[cfg(target_os = "linux")]
+                                        &mut live_title_after,
+                                        title_work::TitleDispatch::Prioritized(&jobs),
+                                    )
+                                })
                                 .await
                                 {
                                     Ok(work) => title = work,
@@ -392,12 +401,14 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                                         tracing::warn!(%error, "prioritized title demand unavailable")
                                     }
                                 },
-                                JobKind::DvRefit => match refit_work::RefitTask::start_turn(
-                                    &state,
-                                    &boot,
-                                    &mut refit_after,
-                                    Some(&jobs),
-                                )
+                                JobKind::DvRefit => match box_background_work(|| {
+                                    refit_work::RefitTask::start_turn(
+                                        &state,
+                                        &boot,
+                                        &mut refit_after,
+                                        Some(&jobs),
+                                    )
+                                })
                                 .await
                                 {
                                     Ok(work) => refit = work,
@@ -426,14 +437,16 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             }
             prefer_prioritized = title.is_none() && refit.is_none();
             if title.is_none() && refit.is_none() {
-                match title_work::TitleTask::start(
-                    &state,
-                    &boot,
-                    &mut title_cursor,
-                    #[cfg(target_os = "linux")]
-                    &mut live_title_after,
-                    title_work::TitleDispatch::Maintenance,
-                )
+                match box_background_work(|| {
+                    title_work::TitleTask::start(
+                        &state,
+                        &boot,
+                        &mut title_cursor,
+                        #[cfg(target_os = "linux")]
+                        &mut live_title_after,
+                        title_work::TitleDispatch::Maintenance,
+                    )
+                })
                 .await
                 {
                     Ok(work) => title = work,
@@ -447,9 +460,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 }
             }
             if title.is_none() && refit.is_none() && levels.is_none() {
-                match levels_work::LevelsTask::start(&state, &mut levels_after, &levels_backoff)
-                    .await
-                {
+                match levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await {
                     Ok(work) => levels = work,
                     Err(error) => tracing::warn!(%error, "DV levels demand unavailable"),
                 }
@@ -933,8 +944,9 @@ async fn execute(
 /// collector. Cooperative completion joins the original child and pipes.
 /// Abrupt Drop retains the original admission in their actual cleanup tasks
 /// and persistently fences readiness as Unknown; it proves no native absence.
-/// This is the runner for admitted work with no job row (and so no source
-/// fence); `run_source_admitted_probe` adds the fence for job-owned scans.
+/// Non-Linux source scans and cancellation tests use this runner. Linux
+/// source scans use the pause controller in `run_source_admitted_probe`.
+#[cfg(any(test, not(target_os = "linux")))]
 async fn run_admitted_probe<F, T, E>(
     transcode: &crate::transcode::TranscodeManager,
     admission: &Arc<crate::transcode::FragmentAdmission>,
