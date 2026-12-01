@@ -905,6 +905,9 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "delivery_intents",
     "enqueue_delivery",
     "background_job",
+    "prioritize_enhancement_job",
+    "enhancement_job_priority",
+    "prioritized_enhancement_jobs",
     "background_staging_jobs",
     "enqueue_job",
     "enqueue_job_fenced",
@@ -1208,6 +1211,25 @@ where
             .validation_reset_contract_state()
             .await
             .expect("reset replicated contract state");
+        contract(Arc::new(store), "hiqlite-3-voter").await;
+    }
+}
+
+/// Exercise a newly bootstrapped fixture without applying the shared reset.
+/// These cases own their seeded jobs and do not depend on the reset catalogue.
+async fn for_each_fresh_backend<F, Fut>(mut contract: F)
+where
+    F: FnMut(Arc<dyn Store>, &'static str) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    for fixture in sqlite_fixtures() {
+        contract(Arc::clone(&fixture.store), fixture.name).await;
+    }
+    #[cfg(feature = "hiqlite-contract-tests")]
+    {
+        let _case = HIQLITE_CASE.lock().await;
+        let cluster = ContractCluster::start().await;
+        let store = open_contract_hiqlite_store(&cluster).await;
         contract(Arc::new(store), "hiqlite-3-voter").await;
     }
 }
@@ -23022,10 +23044,12 @@ fn contract_inventory_matches_every_store_method() {
     // Named in BACKGROUND_JOB_METHODS and exercised on both backends by
     // dv_title_jobs::title_prepare_request_*. No new trait or supertrait of
     // `Store`.
-    // 666 -> 668: DV levels discovery reads the current job for a file
+    // 666 -> 669: set and read the exact enhancement queue preference and
+    // list its queued candidates. Admission and preemption use job priority.
+    // 669 -> 671: DV levels discovery reads the current job for a file
     // generation and publishes under its claim. Both methods are exercised
     // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
-    assert_eq!(declared.len(), 668, "review the Store method count");
+    assert_eq!(declared.len(), 671, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

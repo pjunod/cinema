@@ -320,6 +320,9 @@ interface PlurxApi {
     @GET("enhancement-work/{id}")
     suspend fun enhancementWork(@Path("id") id: String): EnhancementWork
 
+    @POST("cluster/jobs/{id}/prioritize")
+    suspend fun prioritizeClusterJob(@Path("id") id: String): Response<ResponseBody>
+
     @POST("cluster/jobs/{id}/cancel")
     suspend fun cancelClusterJob(@Path("id") id: String, @Body body: PrepareEnhancementsBody = PrepareEnhancementsBody()): Response<ResponseBody>
 
