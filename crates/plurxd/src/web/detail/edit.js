@@ -75,6 +75,136 @@ async function saveEdit(id){
   }catch(e){ if(err) err.textContent=e.message; }
 }
 
+function fixMatchButton(page, adminClass=""){
+  if(!page.canFixMatch) return "";
+  const item=page.item;
+  return ` <button type="button" class="ghost sm ${adminClass}"
+    data-item-id="${esc(exactWireId(item))}" data-tmdb-id="${esc(item.tmdb_id??"")}"
+    data-item-kind="${esc(item.kind)}" onclick="openFixMatch(this)">Fix Match</button>`;
+}
+
+function openFixMatch(button){
+  const {itemId,tmdbId,itemKind}=button.dataset;
+  const url=`/items/${encodeURIComponent(itemId)}/fix-match`;
+  const currentId=tmdbId?Number(tmdbId):null;
+  const dialog=curationDialog("fix-match","Fix Match",`
+    <form>
+      <p class="hint">Search TMDB for the correct ${itemKind==="show"?"series":"movie"}.
+        ${currentId?`Current match: TMDB ${esc(currentId)}.`:""}</p>
+      <label>Title or TMDB ID <input name="title" type="search" placeholder="Title (year) or tmdb:12345"
+        maxlength="200" autocomplete="off" required autofocus></label>
+      <div data-match-results></div>
+      <p data-match-status role="status"></p>
+      <p data-match-error class="err" role="alert"></p>
+      <div class="row" style="justify-content:flex-end">
+        <button type="submit" class="ghost sm">Search</button>
+        <button type="button" class="primary sm" data-apply-match disabled>Apply match</button>
+      </div>
+    </form>`);
+  const form=dialog.querySelector("form");
+  const input=/** @type {HTMLInputElement} */(form.elements.namedItem("title"));
+  const lookup=/** @type {HTMLButtonElement} */(form.querySelector('button[type="submit"]'));
+  const apply=/** @type {HTMLButtonElement} */(form.querySelector("[data-apply-match]"));
+  const results=form.querySelector("[data-match-results]");
+  const status=form.querySelector("[data-match-status]");
+  const error=form.querySelector("[data-match-error]");
+  const controller=new AbortController();
+  dialog.addEventListener("close",()=>controller.abort(),{once:true});
+  let candidate=null;
+  const clearResults=()=>{
+    candidate=null;
+    results.replaceChildren();
+    status.textContent="";
+    error.textContent="";
+    apply.disabled=true;
+  };
+  input.addEventListener("input",clearResults);
+  form.addEventListener("submit",async event=>{
+    event.preventDefault();
+    if(lookup.disabled) return;
+    clearResults();
+    const query=input.value.trim();
+    if(!query) return;
+    const byId=/^tmdb:/i.test(query);
+    const tmdbId=Number(query.slice(5));
+    if(byId&&(!/^tmdb:[0-9]+$/i.test(query)||!Number.isSafeInteger(tmdbId)||tmdbId<=0)){
+      error.textContent="Enter a positive TMDB ID after tmdb:.";
+      return;
+    }
+    const titleYear=/^(.+)\s+\(([0-9]{4})\)$/.exec(query);
+    const params=byId?new URLSearchParams({tmdb_id:String(tmdbId)})
+      :new URLSearchParams({query:titleYear?titleYear[1]:query});
+    if(!byId&&titleYear) params.set("year",titleYear[2]);
+    input.readOnly=true;
+    lookup.disabled=true;
+    status.textContent="Searching TMDB…";
+    try{
+      const response=await api(`${url}?${params}`,{signal:controller.signal});
+      if(!dialog.open) return;
+      const matches=byId?[response]:response;
+      if(!matches.length){
+        status.textContent="No matches found.";
+        return;
+      }
+      status.textContent=itemKind==="show"
+        ?"Your selection applies to the series and its episodes."
+        :"Your selection applies to every version of this movie.";
+      const choices=document.createElement("fieldset");
+      const legend=document.createElement("legend");
+      legend.textContent="Select a match";
+      choices.append(legend);
+      for(const match of matches){
+        const label=document.createElement("label");
+        const option=document.createElement("input");
+        option.type="radio";
+        option.name="match";
+        const name=match.year?`${match.title} (${match.year})`:match.title;
+        label.append(option,` ${name} · TMDB ${match.tmdb_id}`);
+        option.addEventListener("change",()=>{
+          candidate=match;
+          apply.disabled=false;
+        });
+        choices.append(label);
+      }
+      results.append(choices);
+    }catch(e){
+      if(dialog.open){
+        status.textContent="";
+        error.textContent=e.message;
+      }
+    }finally{
+      input.readOnly=false;
+      lookup.disabled=false;
+    }
+  });
+  apply.addEventListener("click",async ()=>{
+    if(!candidate||lookup.disabled) return;
+    const choices=results.querySelector("fieldset");
+    if(choices) choices.disabled=true;
+    input.readOnly=true;
+    lookup.disabled=true;
+    apply.disabled=true;
+    error.textContent="";
+    try{
+      const match=await api(url,{method:"POST",signal:controller.signal,
+        body:{tmdb_id:candidate.tmdb_id,expected_tmdb_id:currentId}});
+      if(!dialog.open) return;
+      dialog.close();
+      toast(match.metadata_needs_refresh
+        ?`Matched to ${match.title}. Some metadata still needs a refresh.`
+        :`Matched to ${match.title}`);
+      render();
+    }catch(e){
+      if(dialog.open) error.textContent=e.message;
+    }finally{
+      if(choices) choices.disabled=false;
+      input.readOnly=false;
+      lookup.disabled=false;
+      apply.disabled=false;
+    }
+  });
+}
+
 // The mark-watched control(s) for a detail page. A movie or episode is binary,
 // so it gets one button that flips it. A show, season, or folder is not: it can
 // sit at seven of ten, where "Mark watched" and "Mark unwatched" both do

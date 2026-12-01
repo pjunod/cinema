@@ -2,7 +2,7 @@
 //!
 //! Movie and show items are owned by their provider agent: a hand edit there
 //! would be silently clobbered by the next refresh, so this endpoint refuses
-//! them until the fix-match UI (REQ-META-5) exists. Home libraries have no
+//! them. Movie and TV identities are corrected through Fix Match. Home libraries have no
 //! agent, so the DB is the only truth there and editing is safe by
 //! construction (docs/features/HOMEVIDEO-PLAN.md §2, §8.2).
 

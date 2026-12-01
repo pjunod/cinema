@@ -1052,6 +1052,8 @@ node does not hold, `409` while a session is reading the published artifact.
 | DELETE | `/api/v1/libraries/{id}` | admin | Deletes the library |
 | PUT | `/api/v1/libraries/{id}/schedule` | admin | Sets automatic intervals without scanning |
 | POST | `/api/v1/libraries/{id}/scan` | admin | Starts a background scan |
+| POST | `/api/v1/libraries/{id}/files` | admin | Index one existing server-side file under this library |
+| GET | `/api/v1/libraries/{id}/files/requests/{request_id}` | admin | Read the result of an Add File request |
 | POST | `/api/v1/libraries/{id}/identity-repairs/preview` | admin | Builds one bounded, catalogue-only duplicate-show repair preview |
 | GET | `/api/v1/libraries/{id}/identity-repairs/{plan_id}` | admin who created the preview | Reads the node-local preview/apply status |
 | POST | `/api/v1/libraries/{id}/identity-repairs/{plan_id}/apply` | admin who created the preview | Applies the exact fingerprinted plan under the library scan lease |
@@ -1062,6 +1064,8 @@ node does not hold, `409` while a session is reading the published artifact.
 | GET | `/api/v1/scan/requests/{id}` | scoped key: `status:read`, or the creating `scan:trigger` key | Polls one targeted-scan request |
 | GET | `/api/v1/items/{id}` | bearer | Item detail: item, ancestors, children, files, editions, reading. Each video file carries its Dolby Vision record (`dv_profile`, `dv_level`, `dv_bl_compat_id`, `dv_el_present`, and `dv_el_kind` `fel`/`mel` once the complete-title scan found it), `dv_facts` (those facts as the one line every client shows as sent, e.g. "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base"). How a version plays on the caller's own device is `POST /files/{id}/picture`; the item route no longer lists every signed-in device |
 | PATCH | `/api/v1/items/{id}` | admin | Hand-edits metadata — **home libraries only** |
+| GET | `/api/v1/items/{id}/fix-match` | admin | Look up TMDB candidates for a movie or series |
+| POST | `/api/v1/items/{id}/fix-match` | admin | Apply a verified TMDB match to a movie or series |
 | POST | `/api/v1/items/{id}/reanalyze` | admin | Re-runs ffprobe over every file on the item |
 | POST | `/api/v1/items/{id}/m7/reevaluate` | admin | Clears eligible settled M7 outcomes for the idle sweep. Returns 409 without M7 configuration. |
 | POST | `/api/v1/items/{id}/refresh-artwork` | admin | Forces an artwork re-fetch for the item and its ancestors |
@@ -1190,6 +1194,17 @@ serializer drops it and includes a `future_server_field` in `server`, so
 clients must tolerate both absent-optional and unknown-extra keys.
 
 ### 6.3 The targeted-scan seam
+
+Cinema's **Settings → Libraries → Add File** uses the admin route
+`POST /api/v1/libraries/{id}/files` with `{"path":"/media/movies/Film.mkv"}`.
+Supply an absolute path to an existing regular file in the selected library.
+Cinema indexes that file in place and uses the library's normal naming rules.
+The response is `202` with `status: "queued"` and `request_id`, or `200` with
+`status: "scanned"` and a one-file report in `files`. A `placed` result
+includes a top-level `item_id_text` for opening the resulting item. A
+`skipped` or `missing` result means Cinema did not index the file. Poll
+`GET /api/v1/libraries/{id}/files/requests/{request_id}` for the same result.
+The optional `wait_ms` query parameter limits how long to wait for completion.
 
 `POST /api/v1/scan` is how Curator says "index exactly this path". It is
 deliberately **not** under `/libraries/{id}`: the caller knows a filesystem
@@ -1447,6 +1462,16 @@ production catalogue repair by itself.
 and show items are owned by their metadata agent, and a hand edit would be
 overwritten by the next refresh. Its fields are doubly optional — absent means
 "leave alone", `null` means "clear".
+
+**Fix Match** is an admin action for TMDB-backed movie and series entries.
+`GET /api/v1/items/{id}/fix-match?query=Film&year=2021` returns up to eight
+candidates with `tmdb_id`, `title`, and `year`. The year is optional.
+`?tmdb_id=1234` looks up one candidate by ID. Apply the selection with
+`POST /api/v1/items/{id}/fix-match` and a body such as
+`{"tmdb_id":1234,"expected_tmdb_id":null}`. Set `expected_tmdb_id` to the ID
+the item currently displays, or `null` for an unmatched item. A stale ID
+returns 409. The item retains its file associations and watch history, and
+the response includes the selected match and `metadata_needs_refresh`.
 
 `POST /items/{id}/reanalyze` re-runs ffprobe over **every** file on the item,
 not only the failed ones, synchronously, and returns

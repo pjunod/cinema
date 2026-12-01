@@ -73,6 +73,8 @@ pub mod classification;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_sharing;
 pub use classification::ClassificationStore;
+mod tmdb_match;
+pub use tmdb_match::TmdbMatchChange;
 mod downloaded_subtitles;
 mod dv_conversion;
 mod field_order_backfill;
@@ -5700,6 +5702,12 @@ pub trait FencedPublicationStore: Send + Sync + 'static {
         lease: &Lease,
         replacement: &Lease,
     ) -> Result<(), StoreError>;
+    async fn replace_tmdb_match_fenced(
+        &self,
+        change: &TmdbMatchChange,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError>;
     async fn apply_series_tmdb_hint_fenced(
         &self,
         library_id: i64,

@@ -195,6 +195,57 @@ impl FencedPublicationStore for SqliteStore {
         .await
     }
 
+    async fn replace_tmdb_match_fenced(
+        &self,
+        change: &crate::store::TmdbMatchChange,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError> {
+        use crate::store::tmdb_match::{clear_match_ratings, REPLACE_MATCH, REPLACE_MATCH_UPDATE};
+
+        let change = change.clone();
+        self.with_fenced_conn(lease, replacement, move |conn| {
+            let selection = change.selection;
+            for table in [
+                "library_annotations_ratings",
+                "library_annotations_rating_fetches",
+            ] {
+                conn.execute(
+                    &clear_match_ratings(table, ""),
+                    params![
+                        change.item_id,
+                        change.library_id,
+                        change.kind.as_str(),
+                        change.expected_tmdb_id
+                    ],
+                )?;
+            }
+            let genres = serde_json::to_string(&selection.genres)
+                .map_err(|error| StoreError::Database(error.to_string()))?;
+            let now = conn.query_row("SELECT unixepoch()", [], |row| row.get::<_, i64>(0))?;
+            Ok(conn.execute(
+                &format!("{REPLACE_MATCH}{REPLACE_MATCH_UPDATE}"),
+                params![
+                    change.item_id,
+                    change.library_id,
+                    change.kind.as_str(),
+                    change.expected_tmdb_id,
+                    selection.title,
+                    sort_title_for(&selection.title),
+                    selection.tmdb_id,
+                    selection.year,
+                    selection.overview,
+                    selection.imdb_id,
+                    selection.air_date,
+                    selection.runtime_ms,
+                    genres,
+                    now,
+                ],
+            )? > 0)
+        })
+        .await
+    }
+
     async fn apply_series_tmdb_hint_fenced(
         &self,
         library_id: i64,
@@ -1510,6 +1561,144 @@ mod tests {
     use crate::cluster::coordination::LeaseClaim;
     use crate::domain::{LibraryKind, NewLibrary};
     use crate::store::{CoordinationStore, LibraryStore, MediaStore};
+
+    #[tokio::test]
+    async fn fix_match_replaces_show_metadata_in_place_and_refuses_stale_confirmation() {
+        use crate::metadata::tmdb::Match;
+        use crate::store::TmdbMatchChange;
+
+        let store = SqliteStore::open_in_memory().expect("store");
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Series".to_owned(),
+                kind: LibraryKind::Shows,
+                paths: vec![PathBuf::from("/media/series")],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let insert = |kind, parent_id, title: &str, season_number, episode_number| NewItem {
+            library_id: library.id,
+            kind,
+            parent_id,
+            title: title.to_owned(),
+            year: None,
+            season_number,
+            episode_number,
+        };
+        let show = store
+            .insert_item(&insert(ItemKind::Show, None, "Wrong show", None, None))
+            .await
+            .expect("show");
+        let season = store
+            .insert_item(&insert(
+                ItemKind::Season,
+                Some(show),
+                "Season 1",
+                Some(1),
+                None,
+            ))
+            .await
+            .expect("season");
+        let episode = store
+            .insert_item(&insert(
+                ItemKind::Episode,
+                Some(season),
+                "Wrong episode",
+                Some(1),
+                Some(2),
+            ))
+            .await
+            .expect("episode");
+        let other = store
+            .insert_item(&insert(ItemKind::Show, None, "Other show", None, None))
+            .await
+            .expect("other show");
+        for id in [show, season, episode, other] {
+            store
+                .apply_metadata(
+                    id,
+                    &MetadataPatch {
+                        tmdb_id: Some(12),
+                        overview: Some("Wrong overview".to_owned()),
+                        poster_path: Some("poster.jpg".to_owned()),
+                        enriched: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("seed past metadata");
+        }
+        let resource = format!("scan:library:{}", library.id);
+        let now = crate::cluster::coordination::unix_ms().expect("current time");
+        let LeaseClaim::Acquired(lease) = store
+            .acquire_lease(&resource, "node-a", now, now + 120_000)
+            .await
+            .expect("job lease")
+        else {
+            panic!("could not acquire job lease")
+        };
+        let change = TmdbMatchChange {
+            item_id: show,
+            library_id: library.id,
+            kind: ItemKind::Show,
+            expected_tmdb_id: Some(12),
+            selection: Match {
+                tmdb_id: 34,
+                title: "Correct show".to_owned(),
+                year: Some(2022),
+                ..Default::default()
+            },
+        };
+        let successor = lease.publication_successor().expect("lease successor");
+        assert!(store
+            .replace_tmdb_match_fenced(&change, &lease, &successor)
+            .await
+            .expect("replace match"));
+        let replaced = store
+            .get_item(show)
+            .await
+            .expect("read show")
+            .expect("show remains");
+        assert_eq!(replaced.title, "Correct show");
+        assert_eq!(replaced.tmdb_id, Some(34));
+        assert_eq!(replaced.year, Some(2022));
+        assert!(replaced.overview.is_none() && replaced.poster_path.is_none());
+
+        let child = store
+            .get_item(episode)
+            .await
+            .expect("read episode")
+            .expect("episode remains");
+        assert_eq!(child.parent_id, Some(season));
+        assert_eq!(child.episode_number, Some(2));
+        assert_eq!(child.title, "Episode 2");
+        assert!(child.overview.is_none() && child.poster_path.is_none());
+        let untouched = store
+            .get_item(other)
+            .await
+            .expect("read other show")
+            .expect("other show remains");
+        assert_eq!(untouched.tmdb_id, Some(12));
+        assert_eq!(untouched.poster_path.as_deref(), Some("poster.jpg"));
+
+        let mut stale = change;
+        stale.selection.tmdb_id = 56;
+        let next = successor.publication_successor().expect("next lease");
+        assert!(!store
+            .replace_tmdb_match_fenced(&stale, &successor, &next)
+            .await
+            .expect("refuse stale confirmation"));
+        assert_eq!(
+            store
+                .get_item(show)
+                .await
+                .expect("read show")
+                .expect("show")
+                .tmdb_id,
+            Some(34)
+        );
+    }
 
     #[tokio::test]
     async fn conditional_book_publication_composes_both_fences_and_snapshot_cas() {
