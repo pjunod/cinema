@@ -33,13 +33,14 @@
   "source_date_epoch": 1795997840,
   "source_offer": {
     "license_notices_sha256": "ab8a88f03cf730fac0dec29828d5aa1ce873513b6c71812612eea2c78de04236",
-    "source_archive": "plurx-cinema-jellyfin-runtime_8.1.3-1+plurx2_sources.tar.gz",
-    "source_archive_sha256": "5e27ae92734c9e5baf29976e160e28865196fdd8a2c75849cb6be7a723a46889"
+    "source_archive": "plurx-cinema-jellyfin-runtime_8.1.3-1+plurx3_sources.tar.gz",
+    "source_archive_sha256": "21de191847ed7cfb3eac2d145c757df0ea3e4733118c5c7a989b9f24f787128b"
   },
   "tools_sha256": {
     "usr/lib/plurx/cinema-jellyfin/bin/ffmpeg": "e3ded4a8b9c516f9044e16c50debeee7a3224c5d0407d053c19c2902145342c6",
     "usr/lib/plurx/cinema-jellyfin/bin/ffprobe": "a40875e634058805501205fb11832039b5f09a20424787434691756f1dbd9486",
-    "usr/lib/plurx/cinema-jellyfin/ffmpeg": "b656b28690b44050faa6d195b7f86155b7de7d66a302942532d12887b2dd123f",
-    "usr/lib/plurx/cinema-jellyfin/ffprobe": "b656b28690b44050faa6d195b7f86155b7de7d66a302942532d12887b2dd123f"
+    "usr/lib/plurx/cinema-jellyfin/ffmpeg": "a3d8aa9f8cb7ff47c8b0352d9a3ef86ad69284a67b7a55f6b368510768a07c0b",
+    "usr/lib/plurx/cinema-jellyfin/ffprobe": "a3d8aa9f8cb7ff47c8b0352d9a3ef86ad69284a67b7a55f6b368510768a07c0b",
+    "usr/lib/plurx/cinema-jellyfin/sealed-ffprobe": "809af21f21509cca179eced0f0fab42caf1549e223c09f48a660463321bd2759"
   }
 }
