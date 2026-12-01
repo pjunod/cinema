@@ -607,6 +607,7 @@ async fn join_trial_voter(
             command
                 .current_dir(&data)
                 .env_remove("PLURX_NATIVE_CGROUP_ROOT")
+                .env_remove("PLURX_NATIVE_CGROUP_LEAF_LIMITS")
                 .env("PLURX_FFMPEG", ffmpeg)
                 .env("PLURX_FFPROBE", ffprobe);
         });
