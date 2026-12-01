@@ -1,0 +1,166 @@
+name: ci diagnostic - official daemon ordered descriptor ownership
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Exact reviewed diagnostic commit on the branch below
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ordered_daemon_fd_witness:
+    name: official daemon ordered descriptor ownership (diagnostic)
+    if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/codex/official-daemon-ordered-fd-ci'
+    runs-on: [ci-nonvoter-heavy-amd64, ci-nonvoter-compile-amd64]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # Explicit steps: at most 16m setup, 50m witness and 6m finalization.
+    # Eight more minutes cover ordinary runner initialization/post actions.
+    timeout-minutes: 80
+    env:
+      CARGO_BUILD_JOBS: "1"
+      RUST_TEST_THREADS: "2"
+      RUST_MIN_STACK: "8388608"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        timeout-minutes: 1
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - name: Require fresh Forgejo job volumes
+        timeout-minutes: 1
+        id: mount
+        run: |
+          set -eu
+          # Verify paired randomly named Docker volumes, owned and removed by
+          # Forgejo when BindWorkdir=false and ReuseContainers=false.
+          ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
+          import os
+          import re
+          import sys
+
+          def ephemeral_workspace(workspace, act_path, mountinfo, env):
+              if env.get("ACT") != "true" or env.get("FORGEJO_ACTIONS") != "true":
+                  return False
+              records = [line.split() for line in mountinfo.splitlines()]
+              def direct(path):
+                  rows = [r for r in records if len(r) >= 10 and r[4] == path]
+                  return rows[0] if len(rows) == 1 else None
+              work, act = direct(workspace), direct(act_path)
+              if work is None or act is None or work[0] == act[0]:
+                  return False
+              match = re.fullmatch(r"/var/lib/docker/volumes/([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != "/var/lib/docker/volumes/" + match[1] + "-env/_data":
+                  return False
+              try:
+                  wi, ai = work.index("-"), act.index("-")
+                  return (wi >= 6 and ai >= 6 and wi + 3 < len(work) and ai + 3 < len(act)
+                          and work[0].isdigit() and act[0].isdigit() and work[2] == act[2]
+                          and work[wi + 1:wi + 3] == act[ai + 1:ai + 3]
+                          and "rw" in work[5].split(",") and "rw" in act[5].split(","))
+              except (ValueError, IndexError):
+                  return False
+
+          with open("/proc/self/mountinfo", encoding="utf-8") as mounted:
+              ephemeral = ephemeral_workspace(os.path.realpath(sys.argv[1]),
+                  os.path.realpath("/var/run/act"), mounted.read(), os.environ)
+          print("yes" if ephemeral else "no")
+          PYTHON
+          )"
+          if [ "$ephemeral" != yes ]; then
+            echo '::error::Diagnostic requires paired ephemeral Forgejo job volumes'
+            exit 1
+          fi
+          printf 'ephemeral=true\n' >> "$GITHUB_OUTPUT"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the exact dispatch commit before setup
+        timeout-minutes: 1
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$GITHUB_SHA" = "$EXPECTED_SHA"
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        timeout-minutes: 3
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/rust-native-deps
+        timeout-minutes: 3
+        with:
+          desktop: "true"
+      - uses: ./.github/actions/ffmpeg
+        timeout-minutes: 2
+        with:
+          major: "8"
+          binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
+      - id: cargo-cache
+        timeout-minutes: 2
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: rust-gate
+      - name: Build one daemon target and measure the ordered failure prefix
+        timeout-minutes: 50
+        id: witness
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: timeout --signal=TERM --kill-after=20s 49m python3 -m validation.official_daemon_ordered_fd
+      - name: Keep private sanitized descriptor observations
+        timeout-minutes: 3
+        if: always() && steps.mount.outputs.ephemeral == 'true' && steps.witness.outputs.private_root == 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
+        with:
+          name: official-daemon-ordered-fd-witness
+          path: |
+            target/official-daemon-ordered-fd/identity.json
+            target/official-daemon-ordered-fd/observations.jsonl
+            target/official-daemon-ordered-fd/verdict.json
+            target/official-daemon-ordered-fd/binary.sha256
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Enforce persistent Cargo bounds
+        timeout-minutes: 3
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
