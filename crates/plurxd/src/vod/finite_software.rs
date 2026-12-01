@@ -1510,6 +1510,30 @@ async fn build_inner(
                 *failed_attempt_trial_refusal = Some(reason);
                 return Err(message);
             }
+            // Replicated exclusion can outlive the earlier local sample.
+            // Recheck the same compiled epoch under the original trial clock
+            // before asking the resource ledger to reserve physical work.
+            let refreshed = tokio::select! {
+                biased;
+                () = stop.cancelled() => Err(TrialRefusal::UnprotectedIncumbent),
+                () = tokio::time::sleep_until(cutoff.into()) => Err(TrialRefusal::DeadlineBudget),
+                result = refresh_compiled_epoch() => {
+                    result.map_err(|_| TrialRefusal::InsufficientEvidence)
+                }
+            };
+            if let Err(reason) = refreshed {
+                *failed_attempt_trial_refusal = Some(reason);
+                return Err(format!("refreshing held finite trial capacity: {reason:?}"));
+            }
+            if stop.is_cancelled() {
+                *failed_attempt_trial_refusal = Some(TrialRefusal::UnprotectedIncumbent);
+                return Err("durable trial lost capture exclusion during capacity refresh".into());
+            }
+            tracing::debug!(
+                target: "plurxd::vodserve::finite_startup",
+                distributed = stop.is_distributed(),
+                "durable trial ownership and current capacity verified before reservation"
+            );
         }
     }
     if trial.is_none() && !successor_generation {
