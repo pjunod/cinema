@@ -1522,11 +1522,32 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the empty native identity extension from a historical Store fixture.
+fn rewind_empty_native_identity_to_v151(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("native identity ordinal");
+    if version != 152 {
+        return;
+    }
+    within_fixture_savepoint(conn, || {
+        let identities: i64 = conn
+            .query_row("SELECT count(*) FROM storage_identity", [], |r| r.get(0))
+            .expect("native identity row count");
+        assert_eq!(
+            identities, 0,
+            "historical fixture must not discard a native identity"
+        );
+        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=151;")
+            .expect("rewind the unused native identity extension");
+    });
+}
+
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the title Prepare request
-    // (v151) is the newest, then the AI authority overlay and older ones.
+    // Rewind the native identity extension before the published v151 title tail.
+    rewind_empty_native_identity_to_v151(conn);
     rewind_title_v4_to_v150(conn);
     within_fixture_savepoint(conn, || {
         // The lease rewind also removes the v148 AI overlay. Keep the

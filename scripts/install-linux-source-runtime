@@ -294,6 +294,8 @@ def prepare(stage, args, packager):
         tray = Path(release["tray"])
     tools = nfpm_tool(stage, architecture)
     env["PATH"] = str(tools) + os.pathsep + env["PATH"]
+    if packager == "deb" and architecture == "amd64" and platform.freedesktop_os_release()["ID"] == "ubuntu":
+        env["PLURX_PKG_USE_CINEMA_MEDIA"] = "1"
     packages = stage / "packages"
     run([ROOT / "scripts/package-linux", "--arch", architecture, "--version", version,
          "--binary", binary, "--control-dir", controls, "--desktop-binary", tray,

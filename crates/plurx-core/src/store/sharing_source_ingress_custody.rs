@@ -336,6 +336,7 @@ async fn replace_closed<T: Backend>(
 }
 fn admission_guard(
     assignment: &SourceDispatchAssignment,
+    boot_node_id: &str,
     boot: Uuid,
     members: &SourceAuthority,
 ) -> Result<(String, Vec<super::sharing::Value>), StoreError> {
@@ -346,7 +347,10 @@ fn admission_guard(
     let (guard, roster, cutoff, observed) =
         members.write_guard(now, 1, 2, 3).map_err(|_| invalid())?;
     if let Some(local) = members.local() {
-        if local.boot_id != boot || local.node_id != assignment.owner_node_id() {
+        if local.boot_id != boot
+            || local.node_id != boot_node_id
+            || local.node_id != assignment.owner_node_id()
+        {
             return Err(invalid());
         }
         return Ok((guard, vec![roster.into(), cutoff.into(), observed.into()]));
@@ -362,7 +366,7 @@ fn admission_guard(
     let floor = "0".to_owned();
     let boot = format!(
         "EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id={} AND n.removed_at IS NULL AND c.capability={})",
-        quote(assignment.owner_node_id()),
+        quote(boot_node_id),
         quote(&format!("sharing_ingress_boot_v1:{boot}"))
     );
     Ok((
@@ -437,7 +441,7 @@ async fn ingress_admission<T: Backend>(
     {
         return Ok(None);
     }
-    let (floor, values) = admission_guard(assignment, boot, members)?;
+    let (floor, values) = admission_guard(assignment, assignment.owner_node_id(), boot, members)?;
     let mut check = assertion(&format!(
         "{} AND {} AND ({floor})",
         source_guard(assignment),
@@ -619,8 +623,12 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
             CustodyMutation::Refused => Ok(SourceCustodyWrite::Refused),
             CustodyMutation::Replay => Ok(SourceCustodyWrite::ExactReplay),
             CustodyMutation::Applied => {
-                let (guard, values) =
-                    admission_guard(assignment, registration.boot_id, fresh_members)?;
+                let (guard, values) = admission_guard(
+                    assignment,
+                    &registration.node_id,
+                    registration.boot_id,
+                    fresh_members,
+                )?;
                 replace(self, assignment, &snapshot, &next, &guard, values).await
             }
         }
