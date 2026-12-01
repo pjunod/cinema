@@ -4454,16 +4454,72 @@ pub(crate) fn encoder_executable_path() -> Option<std::path::PathBuf> {
 }
 
 fn resolve_executable_path(bin: &str) -> Option<std::path::PathBuf> {
-    let path = std::path::Path::new(bin);
-    if path.components().count() > 1 {
-        return std::fs::canonicalize(path).ok();
+    resolve_executable_in_path(bin, std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_executable_in_path(
+    bin: &str,
+    search: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let name = std::path::Path::new(bin);
+    let bare = name.file_name() == Some(name.as_os_str());
+    #[cfg(windows)]
+    if !bare && name.is_dir() {
+        return None;
     }
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
-        .map(|directory| directory.join(bin))
-        .find(|candidate| candidate.is_file())
-        .and_then(|candidate| std::fs::canonicalize(candidate).ok())
+    #[cfg(windows)]
+    let with_exe = name.with_extension("exe");
+    #[cfg(windows)]
+    let name = if name.extension().is_none() && name.file_name().is_some() {
+        &with_exe
+    } else {
+        name
+    };
+    if !bare {
+        return executable_file(name);
+    }
+    std::env::split_paths(search?).find_map(|dir| executable_file(&dir.join(name)))
+}
+
+fn executable_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = std::fs::canonicalize(path).ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let filename = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: filename remains a NUL-terminated path for this call.
+        if unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                filename.as_ptr(),
+                libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        } != 0
+        {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_EXECUTE;
+        let ext = path.extension()?;
+        if !["exe", "com", "bat", "cmd"]
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        {
+            return None;
+        }
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_EXECUTE)
+            .open(&path)
+            .ok()?;
+    }
+    Some(path)
 }
 
 /// Does this build carry a given bitstream filter? Matched on a whole line of

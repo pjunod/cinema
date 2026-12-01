@@ -882,8 +882,9 @@ async fn v6_rebuild_preserves_everything() {
     // v148 brings the same viewer authority to source-lease arbitration.
     // v149 freezes the byte identity of offline stored subtitles.
     // v150 repairs the legacy settings fold for previously upgraded installations.
+    // v151 keeps a viewer's Prepare request on the title demand row.
     assert_eq!(
-        version, 150,
+        version, 151,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2304,7 +2305,7 @@ fn published_v144_m7_history_survives_the_ai_subtitle_upgrade() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .expect("upgraded version"),
-        150
+        SQLITE_SCHEMA_VERSION
     );
     dv_m7_attempts::verify_sqlite(&db).expect("same M7 attempts and supersessions");
     dv_m7_outcomes::verify_sqlite(&db).expect("same M7 outcomes");

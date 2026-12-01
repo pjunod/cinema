@@ -2,25 +2,20 @@
 //! once and records which display-metadata levels it carries
 //! (`plurx_dv_levels_v1`), for the Playback info `In the file` row.
 //!
-//! A reporter. It never touches the title scan, its scanner digest, its demand
-//! or any job row, and nothing it records reaches a decision. It shares the
-//! title lane (one child at a time, yielding to ordinary probes) and runs only
-//! on the node holding the cluster-jobs singleton, the node that already runs
-//! title scans and probes, so each title is read by one node. A duplicate read
-//! after a leadership change is harmless: the graft is idempotent and fenced
-//! to the source revision it read.
+//! Each source generation has one durable job. Its claim owns the background
+//! source budget until the stream copy and input bridge have both joined.
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use std::{
-    collections::HashMap,
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
-
+use crate::background_jobs::{claim_with_resolution, ActiveBackgroundJob};
+use crate::fragment_index_cluster::{open_source_playback_fence, SourceFence};
 use plurx_core::domain::MediaFile;
 use plurx_core::error::StoreError;
 use plurx_core::scan::dv_levels::{AnnexBSplitter, DvLevelsAccumulator, DvLevelsRecord};
+use plurx_core::store::background_jobs::{
+    BackgroundJob, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload, JobRequest,
+    JobSettlement, JobState, REQUEST_RETENTION_MS,
+};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::source_input::SourceInput;
@@ -37,39 +32,13 @@ const READ_CHUNK: usize = 1 << 20;
 /// A read that did not finish is retried after 15 min, doubling to a day.
 const RETRY_FIRST: Duration = Duration::from_secs(15 * 60);
 const RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
-/// After this many unfinished reads the title is recorded as unreadable,
-/// with the last reason, so it is never re-read without end.
-const MAX_ATTEMPTS: u32 = 5;
-/// How many sources one start looks past while earlier ones wait out a retry.
-const PAGE: i64 = 32;
+/// Inspect one source per maintenance tick, even when the whole library is blocked.
+const PAGE: i64 = 1;
 
-/// Unfinished reads per source, kept by the one lane owner. A restart forgets
-/// it, which costs at most one early retry per source.
-#[derive(Clone, Default)]
-pub(super) struct Backoff(Arc<Mutex<HashMap<i64, (u32, Instant)>>>);
-
-impl Backoff {
-    fn due(&self, file_id: i64) -> bool {
-        self.0
-            .lock()
-            .expect("levels backoff")
-            .get(&file_id)
-            .is_none_or(|(_, not_before)| Instant::now() >= *not_before)
-    }
-    /// Records an unfinished read; `true` once the attempts are spent.
-    fn failed(&self, file_id: i64) -> bool {
-        let mut map = self.0.lock().expect("levels backoff");
-        let entry = map.entry(file_id).or_insert((0, Instant::now()));
-        entry.0 += 1;
-        let delay = RETRY_FIRST
-            .saturating_mul(1 << (entry.0 - 1).min(16))
-            .min(RETRY_MAX);
-        entry.1 = Instant::now() + delay;
-        entry.0 >= MAX_ATTEMPTS
-    }
-    fn settled(&self, file_id: i64) {
-        self.0.lock().expect("levels backoff").remove(&file_id);
-    }
+fn retry_delay(failed_attempts: i64) -> Duration {
+    RETRY_FIRST
+        .saturating_mul(1 << failed_attempts.clamp(0, 16))
+        .min(RETRY_MAX)
 }
 
 pub(super) struct LevelsTask {
@@ -85,7 +54,7 @@ impl LevelsTask {
     pub(super) async fn start(
         state: &AppState,
         after: &mut i64,
-        backoff: &Backoff,
+        boot: &str,
     ) -> Result<Option<Self>, StoreError> {
         if !state
             .jobs
@@ -96,13 +65,8 @@ impl LevelsTask {
             return Ok(None);
         }
         let page = state.store.files_missing_dv_levels(*after, PAGE).await?;
-        let Some(last) = page.last().map(|file| file.id) else {
+        let Some(file) = page.into_iter().next() else {
             *after = 0;
-            return Ok(None);
-        };
-        let Some(file) = page.into_iter().find(|file| backoff.due(file.id)) else {
-            // Everything on this page is waiting out a retry; look further next tick.
-            *after = last;
             return Ok(None);
         };
         let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
@@ -115,13 +79,78 @@ impl LevelsTask {
             return Ok(None);
         };
         *after = file.id;
+        // A voter with a missing or stale mount must leave the shared job
+        // available to a peer that can read this generation.
+        let Ok(source) = open_source_playback_fence(&file, None).await else {
+            return Ok(None);
+        };
+        let Some(ffmpeg) = crate::ffmpeg::encoder_executable_path() else {
+            return Ok(None);
+        };
+        let Some(job) = candidate(state, &file).await? else {
+            return Ok(None);
+        };
+        let now = super::now_ms();
+        if job.not_before_ms > now
+            || job.state == JobState::Cancelling
+            || job
+                .token
+                .as_ref()
+                .is_some_and(|token| token.lease_expires_ms > now)
+        {
+            return Ok(None);
+        }
+        if state
+            .store
+            .claim_verdict(&job.id, JobKind::DvLevelsScan, &state.node_id, now)
+            .await?
+            .is_some_and(|verdict| verdict.block.is_some())
+        {
+            return Ok(None);
+        }
+        let Some((job, deadline)) = claim_with_resolution(
+            state.store.as_ref(),
+            &job,
+            ClaimJob {
+                job_id: job.id.clone(),
+                expected_revision: job.revision,
+                node_id: state.node_id.clone(),
+                boot_id: boot.to_owned(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::DvLevelsScan,
+                payload_version: 1,
+                now_ms: now,
+                dispatched_at_ms: now,
+            },
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let token = job
+            .token
+            .clone()
+            .ok_or_else(|| StoreError::Task("claimed levels job has no token".into()))?;
+        let active = ActiveBackgroundJob::start(
+            Arc::clone(&state.store),
+            state.jobs.execution_authority(),
+            token,
+            deadline,
+            JobKind::DvLevelsScan,
+        )
+        .await?;
         let cancel = CancellationToken::new();
         let work = Box::pin(run(
             state.clone(),
-            file,
+            LevelsRead {
+                file,
+                source,
+                ffmpeg,
+            },
             Arc::new(admission),
             cancel.clone(),
-            backoff.clone(),
+            job,
+            active,
         ));
         Ok(Some(Self {
             work,
@@ -131,8 +160,7 @@ impl LevelsTask {
         }))
     }
 
-    /// The lowest-priority lane: any locally runnable ordinary probe takes
-    /// it, and so does losing the cluster-jobs singleton.
+    /// An ordinary probe or loss of voter authority preempts a levels read.
     pub(super) async fn should_yield(&mut self, state: &AppState) -> Result<bool, StoreError> {
         if !state
             .jobs
@@ -153,67 +181,155 @@ impl LevelsTask {
     }
 }
 
+async fn candidate(
+    state: &AppState,
+    file: &MediaFile,
+) -> Result<Option<BackgroundJob>, StoreError> {
+    let key = format!("dv-levels-v1:{}:{}:{}", file.id, file.size, file.mtime);
+    if let Some(existing) = state.store.active_dv_levels_job(&key).await? {
+        return Ok(Some(existing));
+    }
+    let request = uuid::Uuid::new_v4().to_string();
+    let now = super::now_ms();
+    let outcome = state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::DvLevelsScan {
+                file_id: file.id,
+                source_size: file.size,
+                source_mtime: file.mtime,
+            },
+            dedupe_key: key.clone(),
+            priority: 0,
+            not_before_ms: now,
+            now_ms: now,
+            request: JobRequest {
+                scope: "dv-levels".into(),
+                request_id: request,
+                request_digest: hex::encode(Sha256::digest(key.as_bytes())),
+                consumer_kind: "dv_levels_scan".into(),
+                consumer_ref: file.id.to_string(),
+                target_node_id: None,
+                // Discovery renews demand only for still-missing catalogue records.
+                // A removed or replaced source eventually releases a queued waiter.
+                deadline_ms: Some(now.saturating_add(REQUEST_RETENTION_MS)),
+                retain_identity: false,
+            },
+        })
+        .await?;
+    match outcome {
+        EnqueueOutcome::Accepted { job_id, .. }
+        | EnqueueOutcome::Existing {
+            job_id,
+            cancelled: false,
+            ..
+        } => state.store.background_job(&job_id).await,
+        _ => Ok(None),
+    }
+}
+
+struct LevelsRead {
+    file: MediaFile,
+    source: SourceFence,
+    ffmpeg: std::path::PathBuf,
+}
+
 async fn run(
     state: AppState,
-    file: MediaFile,
+    input: LevelsRead,
     admission: Arc<crate::transcode::FragmentAdmission>,
-    cancel: CancellationToken,
-    backoff: Backoff,
+    shutdown: CancellationToken,
+    job: BackgroundJob,
+    active: ActiveBackgroundJob,
 ) -> bool {
-    // The admitted runner keeps the admission as the child's original-work
-    // owner and cancels the read when the admission is wanted elsewhere.
-    // Stopping the lane cancels it too, so `cancel` is also its shutdown.
-    let read = super::run_admitted_probe(
+    let fence = active.fence();
+    let cancel = fence.loss_token().child_token();
+    let file = &input.file;
+    let read = super::run_source_admitted_probe(
         &state.transcode,
         &admission,
         &cancel,
-        &cancel,
+        &shutdown,
         None,
-        read_levels(&state, &file),
+        &fence,
+        || async {
+            crate::fragment_index_cluster::inspect_source(file)
+                .await
+                .as_deref()
+                == Ok(input.source.object_version())
+        },
+        read_levels(&state, &input, fence.source_budget()),
     )
     .await;
-    // The child is reaped; the lane's slot goes back before the graft.
-    drop(admission);
-    if cancel.is_cancelled() {
-        // A yielded or stopped read says nothing about the title.
-        return true;
-    }
-    let record = match read {
-        // A complete, clean read is the verdict, with levels or without.
-        Ok(record) => {
-            backoff.settled(file.id);
-            record
+    let now = super::now_ms();
+    let outcome = match read {
+        _ if cancel.is_cancelled() || shutdown.is_cancelled() => Err(JobSettlement::Yield {
+            error_code: Some("levels_preempted".into()),
+            checkpoint: None,
+            not_before_ms: now,
+        }),
+        Ok(record) => Ok(record),
+        Err(TitleScanError::SourceInterrupted(error)) => {
+            tracing::debug!(file_id=file.id,%error,"DV levels source temporarily unavailable");
+            Err(JobSettlement::Yield {
+                error_code: Some("levels_source_interrupted".into()),
+                checkpoint: None,
+                not_before_ms: now
+                    .saturating_add(retry_delay(job.failed_attempts).as_millis() as i64),
+            })
         }
-        // Anything else (contention, storage trouble, a timeout, a changed
-        // source, a stream copy that exited or was killed) is retried with
-        // backoff, and recorded as unreadable once the attempts are spent.
+        Err(error) if job.failed_attempts + 1 >= job.attempt_limit => {
+            Ok(DvLevelsRecord::unreadable(format!(
+                "{} reads did not finish; last: {error}",
+                job.failed_attempts + 1
+            )))
+        }
         Err(error) => {
-            if !backoff.failed(file.id) {
-                tracing::debug!(file_id = file.id, %error, "DV levels read deferred");
-                return true;
-            }
-            backoff.settled(file.id);
-            DvLevelsRecord::unreadable(format!(
-                "{MAX_ATTEMPTS} reads did not finish; last: {error}"
-            ))
+            tracing::debug!(file_id=file.id,%error,"DV levels read deferred");
+            Err(JobSettlement::Retry {
+                error_code: "levels_read_failed".into(),
+                not_before_ms: now
+                    .saturating_add(retry_delay(job.failed_attempts).as_millis() as i64),
+            })
         }
     };
-    match state
-        .store
-        .merge_file_probe_dv_levels(file.id, file.size, file.mtime, &record)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => tracing::debug!(file_id = file.id, "source changed before DV levels graft"),
-        Err(error) => tracing::warn!(file_id = file.id, %error, "DV levels graft failed"),
+    let settlement = match outcome {
+        Ok(record) => match fence.publish_dv_levels(&record).await {
+            Ok(true) => None,
+            Ok(false) => Some(JobSettlement::Stop {
+                error_code: "levels_source_changed".into(),
+            }),
+            Err(error) => {
+                tracing::warn!(file_id=file.id,%error,"DV levels publication unavailable");
+                None
+            }
+        },
+        Err(settlement) => Some(settlement),
+    };
+    if let Some(settlement) = settlement {
+        if let Err(error) = fence.settle(settlement).await {
+            tracing::warn!(file_id=file.id,%error,"DV levels settlement unavailable");
+        }
     }
+    active.finish().await;
+    drop(admission);
     true
 }
 
 #[cfg(unix)]
-async fn read_levels(state: &AppState, file: &MediaFile) -> Result<DvLevelsRecord, TitleScanError> {
+async fn read_levels(
+    state: &AppState,
+    input: &LevelsRead,
+    budget: Arc<crate::background_jobs::SourceReadBudget>,
+) -> Result<DvLevelsRecord, TitleScanError> {
     use crate::producer_spawn::{ChildStdio, ChildStdios, Descriptors};
 
+    let LevelsRead {
+        file,
+        source,
+        ffmpeg,
+    } = input;
     let document = state
         .store
         .get_file_probe_json(file.id)
@@ -223,49 +339,32 @@ async fn read_levels(state: &AppState, file: &MediaFile) -> Result<DvLevelsRecor
     let document: serde_json::Value =
         serde_json::from_str(&document).map_err(|error| error.to_string())?;
     let index = selected_video_index(&document).ok_or("unknown selected video stream")?;
-    let source = crate::fragment_index_cluster::open_source_playback_fence(file, None)
-        .await
-        .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
-    let input = match crate::background_jobs::source_budget() {
-        Some(budget) => Some(
-            SourceInput::open_background_held(
-                crate::fragment_index_cluster::SourceFence::clone_held(
-                    &source.handle,
-                    source.object_version(),
-                )
-                .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?,
-                crate::http::stream::file_content_type(&file.path),
-                budget,
-            )
-            .await
-            .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?,
-        ),
-        None => None,
-    };
-    let descriptor = if cfg!(target_os = "linux") {
-        "/proc/self/fd/3"
-    } else {
-        "/dev/fd/3"
-    };
     let (reader, writer) =
         std::io::pipe().map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
     let writer: std::fs::File = std::os::fd::OwnedFd::from(writer).into();
-    let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
-    command.args(stream_copy_args(
-        input.as_ref().map_or(descriptor, SourceInput::url),
-        index,
-    ));
-    let manifest =
-        Descriptors::from_files(input.is_none().then_some(&source.handle), None, None, false)
-            .prepare(
-                &mut command,
-                ChildStdios {
-                    stdin: ChildStdio::Null,
-                    stdout: ChildStdio::File(&writer),
-                    stderr: ChildStdio::Piped,
-                },
-            )
-            .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
+    let mut command = tokio::process::Command::new(ffmpeg);
+    let manifest = Descriptors::from_files(None, None, None, false)
+        .prepare(
+            &mut command,
+            ChildStdios {
+                stdin: ChildStdio::Null,
+                stdout: ChildStdio::File(&writer),
+                stderr: ChildStdio::Piped,
+            },
+        )
+        .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
+    let input = SourceInput::open_background_held(
+        crate::fragment_index_cluster::SourceFence::clone_held(
+            &source.handle,
+            source.object_version(),
+        )
+        .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?,
+        crate::http::stream::file_content_type(&file.path),
+        budget,
+    )
+    .await
+    .map_err(TitleScanError::SourceInterrupted)?;
+    command.args(stream_copy_args(input.url(), index));
     // The reader drains the pipe while the child runs; it sees EOF once the
     // child has exited and the parent's write end below is dropped.
     let folding = tokio::task::spawn_blocking(move || fold(reader));
@@ -281,24 +380,15 @@ async fn read_levels(state: &AppState, file: &MediaFile) -> Result<DvLevelsRecor
         writer,
         Some(manifest),
     );
-    let output = if input.is_some() {
-        plurx_core::process::source_lifetime::mediated(output).await
-    } else {
-        output.await
-    };
-    // The command holds the pipe's write end until it is dropped.
+    let output = plurx_core::process::source_lifetime::mediated(output).await;
     drop(command);
-    let read = source_read(input.as_ref());
-    if let Some(input) = input {
-        input
-            .close_and_wait()
-            .await
-            .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
-    }
+    let read = source_read(Some(&input));
+    let closed = input.close_and_wait().await;
     let accumulator = folding
         .await
         .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?
         .map_err(TitleScanError::SourceInterrupted)?;
+    closed.map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
     verdict(output, read)?;
     if !source.unchanged().await || source.reopen(file).await.is_err() {
         return Err(TitleScanError::SourceInterrupted(
@@ -384,7 +474,11 @@ fn verdict(
 }
 
 #[cfg(not(unix))]
-async fn read_levels(_: &AppState, _: &MediaFile) -> Result<DvLevelsRecord, TitleScanError> {
+async fn read_levels(
+    _: &AppState,
+    _: &LevelsRead,
+    _: Arc<crate::background_jobs::SourceReadBudget>,
+) -> Result<DvLevelsRecord, TitleScanError> {
     Err(TitleScanError::SourceInterrupted(
         "the DV levels read needs a Unix descriptor handoff".into(),
     ))
@@ -406,6 +500,7 @@ mod tests {
         use plurx_core::store::{SqliteStore, Store};
         use plurx_core::transcode::{EncoderCaps, Pipeline};
 
+        crate::transcode::require_ffmpeg();
         let dir = crate::test_tempdir().expect("scratch");
         let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
         store
@@ -455,10 +550,13 @@ mod tests {
             })
             .await
             .expect("item");
-        let path = dir.path().join("levels.mkv");
-        tokio::fs::write(&path, b"not a stream")
-            .await
-            .expect("source");
+        let path = dir.path().join("levels.mp4");
+        tokio::fs::write(
+            &path,
+            include_bytes!("../../../plurx-core/tests/fixtures/dv-runtime/authored.mp4"),
+        )
+        .await
+        .expect("source");
         let metadata = tokio::fs::metadata(&path).await.expect("metadata");
         let mtime = metadata
             .modified()
@@ -488,7 +586,7 @@ mod tests {
             )
             .await
             .expect("DV source");
-        let backoff = Backoff::default();
+        let boot = uuid::Uuid::new_v4().to_string();
 
         // Another owner holds the one software slot: no read starts and the
         // source stays next in line.
@@ -498,7 +596,7 @@ mod tests {
             .await
             .expect("the competing title admission");
         let mut after = 0;
-        assert!(LevelsTask::start(&state, &mut after, &backoff)
+        assert!(LevelsTask::start(&state, &mut after, &boot)
             .await
             .expect("start")
             .is_none());
@@ -506,7 +604,28 @@ mod tests {
         drop(other);
         assert_eq!(state.transcode.test_software_threads_in_use(), 0);
 
-        let task = LevelsTask::start(&state, &mut after, &backoff)
+        let elsewhere = dir.path().join("offline.mp4");
+        tokio::fs::rename(&path, &elsewhere)
+            .await
+            .expect("hide local source");
+        assert!(LevelsTask::start(&state, &mut after, &boot)
+            .await
+            .expect("missing local source")
+            .is_none());
+        assert!(after > 0);
+        let key = format!("dv-levels-v1:{after}:{}:{mtime}", metadata.len());
+        assert!(store
+            .active_dv_levels_job(&key)
+            .await
+            .expect("job lookup")
+            .is_none());
+        assert_eq!(state.transcode.test_software_threads_in_use(), 0);
+        tokio::fs::rename(&elsewhere, &path)
+            .await
+            .expect("restore local source");
+        after = 0;
+
+        let task = LevelsTask::start(&state, &mut after, &boot)
             .await
             .expect("start")
             .expect("an admitted levels read");
@@ -519,7 +638,25 @@ mod tests {
             state.transcode.admit_fragment().await.is_none(),
             "the read owns the lane while it runs"
         );
+        assert!(store
+            .source_io_holders(super::super::now_ms())
+            .await
+            .expect("source holders")
+            .iter()
+            .any(|held| held.kind == "dv_levels_scan"
+                && held.active_occupancy
+                && held.priority == "maintenance"));
         assert!(task.work.await, "the lane's work settles");
+        let document = store
+            .get_file_probe_json(after)
+            .await
+            .expect("stored document")
+            .expect("document");
+        assert!(
+            matches!(DvLevelsRecord::from_probe_json(&document),Some(DvLevelsRecord::Recorded{rpus,..}) if rpus>0),
+            "real budgeted stream produced its RPU record"
+        );
+
         assert_eq!(state.transcode.test_software_threads_in_use(), 0);
         assert!(
             state.transcode.admit_fragment().await.is_some(),
@@ -568,25 +705,11 @@ mod tests {
         assert!(levels.contains(&1), "{levels:?}");
     }
 
-    /// An unfinished read waits out a growing delay and is recorded as
-    /// unreadable only after the attempts are spent; a finished one clears it.
     #[test]
-    fn unfinished_reads_back_off_and_end_after_the_attempt_cap() {
-        let backoff = Backoff::default();
-        assert!(backoff.due(7));
-        for attempt in 1..MAX_ATTEMPTS {
-            assert!(!backoff.failed(7), "attempt {attempt} is retried");
-            assert!(!backoff.due(7), "not re-read straight away");
-        }
-        assert!(backoff.failed(7), "the last attempt records it");
-        assert!(backoff.due(8), "other sources are unaffected");
-        backoff.settled(7);
-        assert!(backoff.due(7));
-        let (_, not_before) = {
-            backoff.failed(9);
-            *backoff.0.lock().expect("map").get(&9).expect("entry")
-        };
-        assert!(not_before >= Instant::now() + RETRY_FIRST - Duration::from_secs(1));
+    fn unfinished_reads_back_off_using_the_durable_attempt_count() {
+        assert_eq!(retry_delay(0), RETRY_FIRST);
+        assert_eq!(retry_delay(1), RETRY_FIRST * 2);
+        assert_eq!(retry_delay(100), RETRY_MAX);
     }
 
     #[test]

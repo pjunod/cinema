@@ -85,6 +85,10 @@ function playbackFileSuffix(suffix){
 function localPlaybackFileWorkSuffix(suffix){
   if(["ai-subtitles","subtitles/search","subtitle-text-translation/options","subs/stored.vtt"].includes(suffix))return true;
   if(typeof suffix==="string"&&/^subtitles\/(0|[1-9][0-9]{0,5})(?:\/timing)?$/.test(suffix))return true;
+  // The item window's Prepare: a request on this server's own title scan.
+  if(suffix==="enhancements/prepare")return true;
+  // The item window's Picture row, a read-only answer for this device.
+  if(suffix==="picture")return true;
   // JobPayload::SubtitleTextTranslate validates this source index at 0..=1023.
   const match=typeof suffix==="string"&&/^subtitles\/(0|[1-9][0-9]{0,3})\/translation$/.exec(suffix);
   return !!match&&Number(match[1])<=1023;
