@@ -7077,12 +7077,13 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
     let digest = |index, contract, delivery: Option<&AudioDelivery>| copy_candidate_recipe_digest(
         &source, Some(index), 0, None, contract, None, None, None, (3840, 2160), delivery,
     );
-    for (index, split, expected) in [
-        (3, false, Some("truehd")),
-        (5, false, Some("dts")),
-        (7, false, None),
-        (3, true, None),
-        (5, true, None),
+    for (index, split, expected_aac, expected) in [
+        (3, false, false, Some("truehd")),
+        (5, false, false, Some("dts")),
+        (7, false, true, None),
+        (3, true, true, None),
+        // Decoder-only DTS retains the legacy copy contract without a muxed claim.
+        (5, true, false, None),
     ] {
         let body = CreateSession {
             copy: Some(true), audio: Some(index), split_audio: Some(split), ..bare_create()
@@ -7098,11 +7099,12 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
         reconcile_claimless_copy_audio(Some(&source), Some(&profile), &mut request);
         let SessionKind::Copy { aac, .. } = request.kind else { panic!("expected Copy") };
         let contract = catalog.copy_contract.expect("muxed copy contract");
-        assert_eq!(contract.0, aac);
-        assert_eq!(aac, expected.is_none());
+        assert_eq!(contract.0, aac, "catalog for track {index}, split={split}");
+        assert_eq!(aac, expected_aac, "AAC for track {index}, split={split}");
         assert_eq!(
             request.audio_delivery.as_ref().and_then(AudioDelivery::muxed_fmp4_copy_codec),
             expected,
+            "muxed copy claim for track {index}, split={split}",
         );
         let args = plurx_core::transcode::hls_copy_args_with_audio_delivery(
             &source, 0.0, request.audio_index, aac, plurx_core::transcode::Pacing::unpaced(),
@@ -7112,7 +7114,7 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
         assert!(args.windows(2).any(|pair| pair == ["-map", &format!("0:a:{index}?")]));
         assert_eq!(
             args.windows(2).any(|pair| pair == ["-c:a", "copy"]),
-            expected.is_some(),
+            !expected_aac,
         );
         assert_eq!(
             args.windows(2).any(|pair| pair == ["-hls_segment_options", "strict=experimental"]),
