@@ -8,6 +8,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.RequestBody.Companion.toRequestBody
+import kotlin.time.TimeSource
+import kotlin.time.Duration.Companion.seconds
 import okhttp3.MediaType.Companion.toMediaType
 import tv.plurx.app.BuildConfig
 
@@ -193,6 +195,7 @@ internal sealed interface SharedArtworkSubject {
     val generation: Long
     fun requireCurrent()
     fun descriptor(backdrop: Boolean): SharedArtworkDescriptor?
+    fun posterCacheKey(descriptor: SharedArtworkDescriptor): String?
     suspend fun read(descriptor: SharedArtworkDescriptor): SharedArtworkPayload
 }
 internal sealed interface SharedArtworkReadPlan {
@@ -203,6 +206,7 @@ internal sealed interface SharedArtworkReadPlan {
 }
 private class CapturedSharedArtwork(private val auth: Session.PlaybackAuthorization, private val transport: OkHttpClient,
     item: SharedLibraryItem) : SharedArtworkSubject {
+    private val metadataReceived = TimeSource.Monotonic.markNow()
     private val descriptors = item.art.orEmpty().toList()
     private val poster = item.poster_url
     private val backdropUrl = item.backdrop_url
@@ -215,6 +219,13 @@ private class CapturedSharedArtwork(private val auth: Session.PlaybackAuthorizat
         requireCurrent(); val path = if (backdrop) backdropUrl else poster
         return descriptors.firstOrNull { it.url == path && it.kind == (if (backdrop) "backdrop" else "poster") && it.variant == (if (backdrop) "w780" else "w300") }
     }
+    override fun posterCacheKey(descriptor: SharedArtworkDescriptor): String? {
+        requireCurrent()
+        val revision = descriptor.posterRevision ?: return null
+        if (metadataReceived.elapsedNow() > 30.seconds) return null
+        return "$key|$revision"
+    }
+
     override suspend fun read(descriptor: SharedArtworkDescriptor): SharedArtworkPayload {
         requireCurrent(); descriptor.validate(reference); require(descriptor in descriptors)
         val url = auth.origin.toHttpUrl().newBuilder().encodedPath(descriptor.url).build()

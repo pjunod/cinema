@@ -1,0 +1,15 @@
+[[fixes]]
+id = "sharing.verified-poster-reuse"
+commits = ["35e6b394e3a8d9473ceb6ec6b6e195853bcfdf05"]
+source = "clients/apple/Sources/SharedArtwork.swift"
+source_anchor = "SharedPosterCache.shared.image(for: cacheKey)"
+test = "clients/apple/Tests/SharedArtworkTests.swift"
+test_anchor = "func testVerifiedPosterSurvivesLocatorRotationAndIsScopedToAccount()"
+
+[[fixes]]
+id = "sharing.poster-revision-same-second-replacement"
+commits = ["56371711552bbb9d6c9414c3b80a750ea3804f5c"]
+source = "crates/plurx-core/src/sharing_catalogue_details.rs"
+source_anchor = "pub fn poster_revision(&self, updated_at: i64, filename: &str) -> String"
+test = "crates/plurx-core/src/sharing_catalogue_details.rs"
+test_anchor = "fn sharing_poster_revision_changes_for_same_second_replacements()"
