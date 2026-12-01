@@ -936,7 +936,7 @@ where
                     && *plan_sha256 == fixed_probe::engine_task_plan_sha256(task)?
                     && (1..=250).contains(closed_file_prefix)
                     && usize::from(*closed_file_prefix) <= task.file_slots.len() => {
-                    validate_engine_prelaunch_join(value, *join_operation_id)?;
+                    validate_engine_prelaunch_join(value, envelopes.clone(), *join_operation_id)?;
                     validate_unentered_planning_roots(
                         value, [task.version_root_member_id, task.dependency_root_member_id],
                     )?;
@@ -1397,31 +1397,80 @@ fn validate_unentered_probe_child<'a>(
     Ok(())
 }
 
-fn validate_engine_prelaunch_join(settlement: &Settlement, join: Id) -> Result<(), CustodyError> {
+fn validate_engine_prelaunch_join<'a>(
+    settlement: &Settlement,
+    mut envelopes: impl Iterator<Item = EnvelopeRef<'a>> + Clone,
+    join: Id,
+) -> Result<(), CustodyError> {
     validate_registered_join_operation(settlement, join)?;
-    let mut probe_joins = settlement
+    let mut probes = settlement
         .members
         .iter()
         .filter_map(|disposition| match disposition {
             MemberDisposition::Closed {
                 fact:
                     ClosedFact::FixedProbeDiscoverTaskV1 {
-                        join_operation_id, ..
-                    }
-                    | ClosedFact::FixedProbeDiscoverTaskV2 {
+                        task,
+                        join_operation_id,
+                        ..
+                    },
+                ..
+            } => Some((*join_operation_id, Some(task))),
+            MemberDisposition::Closed {
+                fact:
+                    ClosedFact::FixedProbeDiscoverTaskV2 {
                         join_operation_id, ..
                     },
                 ..
-            } => Some(*join_operation_id),
+            } => Some((*join_operation_id, None)),
             _ => None,
         });
-    let probe_join = probe_joins.next().ok_or_else(codec::invalid)?;
+    let (probe_join, legacy_probe) = probes.next().ok_or_else(codec::invalid)?;
     if probe_join == join
         || probe_join == settlement.operation_id
         || probe_join.uuid().is_nil()
-        || probe_joins.next().is_some()
+        || probes.next().is_some()
     {
         return Err(codec::invalid());
+    }
+    if let Some(task) = legacy_probe {
+        // The mixed row requires positive probe, root and source closure.
+        // Existing V1-only rows keep their historical validation rules.
+        if ![task.version_root_member_id, task.document_root_member_id]
+            .into_iter()
+            .all(|root| planning_root_joined(settlement, envelopes.clone(), root))
+        {
+            return Err(codec::invalid());
+        }
+        let (source, observed) = envelopes
+            .find_map(|envelope| match (envelope.planned, envelope.observed) {
+                (
+                    MemberPlan::FixedProbeDiscoverSourceV1 { source, .. },
+                    Some(Observed::FixedProbeDiscoverSourceV1 { source: observed }),
+                ) if source.member_id == task.source_member_id => Some((source, observed)),
+                _ => None,
+            })
+            .ok_or_else(codec::invalid)?;
+        let [parent, child] = source.planned_copies.as_slice() else {
+            return Err(codec::invalid());
+        };
+        if !matches!(child.owner, CopyOwner::OwnedRoot { root_member_id, .. }
+            if root_member_id == task.document_root_member_id)
+            || !observed.copies.contains(parent)
+            || !observed.copies.contains(child)
+            || !settlement.members.iter().any(|member| matches!(member,
+                MemberDisposition::Closed {
+                    member_id, fact: ClosedFact::FixedProbeDiscoverSourceV1 { copies, .. },
+                } if *member_id == task.source_member_id
+                    && matches!(copies.as_slice(), [
+                        CopyClosed::ActualOwnedClose { copy: actual_parent, operation_id: parent_close },
+                        CopyClosed::ActualOwnedClose { copy: actual_child, operation_id: child_close },
+                    ] if actual_parent == parent && !parent_close.uuid().is_nil()
+                        && actual_child == child && *child_close == task.document_close_operation_id)
+            ))
+        {
+            return Err(codec::invalid());
+        }
     }
     Ok(())
 }

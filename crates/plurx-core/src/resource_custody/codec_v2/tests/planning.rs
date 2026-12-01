@@ -445,6 +445,150 @@ fn seven_member_planning_audit_roundtrips_and_settles_exact_original_owners() {
 }
 
 #[test]
+fn mixed_engine_prelaunch_requires_original_joined_probe_roots_and_source() {
+    let (manifest, mut envelopes, mut settlement) = planning_fixture();
+    let engine = manifest
+        .members
+        .iter()
+        .find_map(|member| match member {
+            MemberPlan::FixedPlanningEngineTaskV1 { task, .. } => Some(task),
+            _ => None,
+        })
+        .unwrap();
+    let probe = manifest
+        .members
+        .iter()
+        .find_map(|member| match member {
+            MemberPlan::FixedProbeDiscoverTaskV1 { task, .. } => Some(task),
+            _ => None,
+        })
+        .unwrap();
+    let unentered_roots = [
+        engine.version_root_member_id,
+        engine.dependency_root_member_id,
+    ];
+    let settle = settlement.operation_id;
+    let engine_join = id();
+    let mut probe_join = None;
+    for (envelope, disposition) in envelopes.iter_mut().zip(&mut settlement.members) {
+        let MemberDisposition::Closed { member_id, fact } = disposition else {
+            panic!("all closed")
+        };
+        match &envelope.planned {
+            MemberPlan::LegacyV1 { planned } if unentered_roots.contains(member_id) => {
+                envelope.observed = None;
+                *fact = ClosedFact::LegacyNeverAcquiredV1 {
+                    planned: planned.clone(),
+                    operation_id: settle,
+                };
+            }
+            MemberPlan::FixedPlanningEngineTaskV1 { .. } => {
+                envelope.observed = None;
+                *fact = ClosedFact::FixedPlanningEnginePrelaunchRefusedV1 {
+                    member_id: engine.member_id,
+                    plan_sha256: engine_task_plan_sha256(engine).unwrap(),
+                    join_operation_id: engine_join,
+                    closed_file_prefix: 2,
+                };
+            }
+            MemberPlan::FixedProbeDiscoverSourceV1 { .. } => {
+                let ClosedFact::FixedProbeDiscoverSourceV1 { copies, .. } = fact else {
+                    panic!("original source close")
+                };
+                let CopyClosed::ActualOwnedClose { operation_id, .. } = &mut copies[1] else {
+                    panic!("document close")
+                };
+                *operation_id = probe.document_close_operation_id;
+            }
+            MemberPlan::FixedProbeDiscoverTaskV1 { .. } => {
+                let ClosedFact::FixedProbeDiscoverTaskV1 {
+                    join_operation_id, ..
+                } = fact
+                else {
+                    panic!("original probe join")
+                };
+                probe_join = Some(*join_operation_id);
+            }
+            _ => {}
+        }
+    }
+    validate_settlement(&manifest, &envelopes, &settlement).expect("original mixed settlement");
+    validate_planning_settlement_size(&settlement).unwrap();
+    let encoded = codec::encode(&settlement).unwrap();
+    assert_eq!(codec::decode::<Settlement>(&encoded).unwrap(), settlement);
+
+    let original = settlement.clone();
+    let source = settlement
+        .members
+        .iter_mut()
+        .find_map(|member| match member {
+            MemberDisposition::Closed {
+                fact: ClosedFact::FixedProbeDiscoverSourceV1 { copies, .. },
+                ..
+            } => Some(copies),
+            _ => None,
+        })
+        .unwrap();
+    let CopyClosed::ActualOwnedClose { copy, .. } = &source[1] else {
+        panic!("original document close");
+    };
+    source[1] = CopyClosed::ProvenNeverAcquired {
+        copy: copy.clone(),
+        operation_id: settle,
+    };
+    let mut absent_source = envelopes.clone();
+    let child = absent_source
+        .iter_mut()
+        .find_map(|envelope| match envelope.observed.as_mut() {
+            Some(Observed::FixedProbeDiscoverSourceV1 { source }) => Some(source),
+            _ => None,
+        })
+        .unwrap();
+    child.copies.truncate(1);
+    assert!(validate_settlement(&manifest, &absent_source, &settlement).is_err());
+
+    settlement = original;
+    let mut absent_root = envelopes.clone();
+    let probe_root = absent_root
+        .iter_mut()
+        .find(|envelope| envelope.planned.member_id() == probe.version_root_member_id.uuid())
+        .unwrap();
+    let MemberPlan::LegacyV1 { planned } = &probe_root.planned else {
+        panic!("original probe root")
+    };
+    probe_root.observed = None;
+    let mut missing_root = settlement.clone();
+    let root = missing_root.members.iter_mut().find(|member| matches!(member,
+        MemberDisposition::Closed { member_id, .. } if *member_id == probe.version_root_member_id
+    )).unwrap();
+    *root = MemberDisposition::Closed {
+        member_id: probe.version_root_member_id,
+        fact: ClosedFact::LegacyNeverAcquiredV1 {
+            planned: planned.clone(),
+            operation_id: settle,
+        },
+    };
+    assert!(validate_settlement(&manifest, &absent_root, &missing_root).is_err());
+    let mut aliased_join = settlement;
+    let join = aliased_join
+        .members
+        .iter_mut()
+        .find_map(|member| match member {
+            MemberDisposition::Closed {
+                fact:
+                    ClosedFact::FixedPlanningEnginePrelaunchRefusedV1 {
+                        join_operation_id, ..
+                    },
+                ..
+            } => Some(join_operation_id),
+            _ => None,
+        })
+        .unwrap();
+    *join = probe_join.unwrap();
+    assert!(validate_settlement(&manifest, &envelopes, &aliased_join).is_err());
+}
+
+#[test]
 fn refinement_manifest_requires_an_independent_arm_and_exact_sibling_source_copy() {
     let (mut manifest, envelopes, settlement) = planning_fixture();
     let original_bytes = codec::encode(&manifest).unwrap();
