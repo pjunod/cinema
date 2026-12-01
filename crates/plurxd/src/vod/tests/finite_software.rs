@@ -1990,7 +1990,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
                         .await
                         .expect("same actual selected recipe");
                     let pending = serve
-                        .build_adaptive_recipe(prepared, &settings, application_bytes, None)
+                        .build_adaptive_recipe(prepared, &settings, application_bytes, None, None)
                         .await
                         .unwrap_or_else(|error| {
                             panic!("actual original finite pending: {}", error.message)
@@ -2028,6 +2028,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
                     successor: None,
                 },
                 application_bytes,
+                None,
                 None,
             )
             .await
@@ -2171,6 +2172,7 @@ async fn original_driver_pending(
                 successor: None,
             },
             application_bytes,
+            None,
             None,
         )
         .await

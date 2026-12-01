@@ -2532,6 +2532,7 @@ impl HiqliteAuthStore {
         store.install_offloaded_schema(None).await?;
         store.install_storage_domain_pending_schema(None).await?;
         store.install_adaptive_source_scope(None).await?;
+        store.install_adaptive_trial_domain(None).await?;
         store.install_encoded_output_publications(None).await?;
         store.install_dv_refit_schema(None).await?;
         store.install_analysis_source_scope_schema(None).await?;
@@ -2763,6 +2764,7 @@ impl HiqliteAuthStore {
                     self.install_storage_domain_pending_schema(admission)
                         .await?;
                     self.install_adaptive_source_scope(admission).await?;
+                    self.install_adaptive_trial_domain(admission).await?;
                     self.install_encoded_output_publications(admission).await?;
                     self.install_dv_refit_schema(admission).await?;
                     self.install_analysis_source_scope_schema(admission).await?;
@@ -6091,7 +6093,8 @@ impl HiqliteAuthStore {
         // The source catalogue depends on the attempt schema, which becomes
         // installable only after the owning membership initializer.
         self.install_adaptive_attempt_schema(admission).await?;
-        self.install_adaptive_source_scope(admission).await
+        self.install_adaptive_source_scope(admission).await?;
+        self.install_adaptive_trial_domain(admission).await
     }
 
     pub(crate) async fn install_adaptive_attempt_schema(
@@ -6250,6 +6253,52 @@ impl HiqliteAuthStore {
         attempted?;
         Err(StoreError::Migration(
             "adaptive source authority installation did not settle".into(),
+        ))
+    }
+
+    async fn install_adaptive_trial_domain(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::adaptive_resource_attempts::{
+            trial_domain, AdaptiveResourceAttemptStore, AttemptSchemaReadiness,
+        };
+        if self.adaptive_attempt_schema().await? != AttemptSchemaReadiness::Ready {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let read = || async {
+            self.client()
+                // authority: settle trial-domain installation against the committed catalogue.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "install_adaptive_trial_domain",
+                    trial_domain::CATALOG_SQL,
+                    params!(),
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| (row.name, row.sql))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let rows = read().await?;
+        if trial_domain::catalog_is_exact(&rows) {
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            return Err(StoreError::Migration(
+                "adaptive trial domain catalogue is partial or incompatible".into(),
+            ));
+        }
+        let statements = trial_domain::objects().map(|(_, sql)| (sql.to_owned(), params!()));
+        let attempted = self.schema_migration_transaction(statements).await;
+        if trial_domain::catalog_is_exact(&read().await?) {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "adaptive trial domain installation did not settle".into(),
         ))
     }
 

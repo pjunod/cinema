@@ -56,6 +56,14 @@ macro_rules! impl_attempt_store {
             > {
                 crate::store::adaptive_resource_attempts::transactions::claim(self, input).await
             }
+            async fn hold_adaptive_trial_domain(
+                &self,
+                claim: &crate::store::adaptive_resource_attempts::AttemptClaim,
+                now_ms: i64,
+            ) -> Result<bool, crate::error::StoreError> {
+                crate::store::adaptive_resource_attempts::trial_domain::hold(self, claim, now_ms)
+                    .await
+            }
             async fn record_adaptive_prepared(
                 &self,
                 input: &crate::store::adaptive_resource_attempts::PreparedAttempt,
@@ -186,11 +194,11 @@ pub(crate) trait Backend: Send + Sync {
     ) -> Result<Option<MediaSessionActivationOutcome>, StoreError>;
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<String, StoreError> {
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(|_| invalid())
 }
 
-fn payload<T: Serialize>(action: &str, value: &T) -> Result<String, StoreError> {
+pub(super) fn payload<T: Serialize>(action: &str, value: &T) -> Result<String, StoreError> {
     let mut digest = Sha256::new();
     digest.update(b"plurx/adaptive-resource-operation/v1\0");
     digest.update(action.as_bytes());
@@ -199,7 +207,7 @@ fn payload<T: Serialize>(action: &str, value: &T) -> Result<String, StoreError> 
     Ok(hex::encode(digest.finalize()))
 }
 
-fn request_predicate(binding: &RequestBinding, alias: &str) -> String {
+pub(super) fn request_predicate(binding: &RequestBinding, alias: &str) -> String {
     format!(
         "{alias}.owner_key={} AND {alias}.request_id={} AND {alias}.request_incarnation_id={}",
         quote(&binding.principal.owner_key()),
@@ -608,23 +616,29 @@ fn advance_attempt(operation: &Operation<'_>, extra: &str) -> String {
 
 /// Assert before acquisition as well as adoption. Preserve ordinary semantics:
 /// an absent historical desired ask is tolerated, a different one is not.
-fn playback_context(binding: &RequestBinding, layout: Layout) -> Vec<String> {
+pub(super) fn playback_context_conditions(binding: &RequestBinding, layout: Layout) -> Vec<String> {
     let owner = quote(&binding.principal.owner_key());
     let playback = quote(&binding.playback_id);
     let predecessor = binding
         .expected_predecessor_incarnation_id
         .map_or_else(|| "NULL".into(), |id| quote(&id.to_string()));
     let pointer_owner = layout.owner("pointer");
-    let mut statements = vec![schema::assertion(&format!("(SELECT current_incarnation_id FROM media_playback_pointers pointer WHERE {pointer_owner}={owner} AND pointer.playback_id={playback}) IS {predecessor}"))];
+    let mut conditions = vec![format!("(SELECT current_incarnation_id FROM media_playback_pointers pointer WHERE {pointer_owner}={owner} AND pointer.playback_id={playback}) IS {predecessor}")];
     if let Some(epoch) = binding.expected_predecessor_owner_epoch {
         let predecessor_owner = layout.owner("p");
-        statements.push(schema::assertion(&format!("EXISTS(SELECT 1 FROM media_sessions p WHERE p.incarnation_id={predecessor} AND {predecessor_owner}={owner} AND p.user_id={} AND p.playback_id={playback} AND p.owner_epoch={epoch} AND p.state='active' AND p.publication_ready_at_ms=0)",binding.principal.local_user_id().unwrap_or(0))));
+        conditions.push(format!("EXISTS(SELECT 1 FROM media_sessions p WHERE p.incarnation_id={predecessor} AND {predecessor_owner}={owner} AND p.user_id={} AND p.playback_id={playback} AND p.owner_epoch={epoch} AND p.state='active' AND p.publication_ready_at_ms=0)",binding.principal.local_user_id().unwrap_or(0)));
     }
     if let Some(revision) = binding.expected_desired_revision {
         let desired_owner = layout.owner("desired");
-        statements.push(schema::assertion(&format!("NOT EXISTS(SELECT 1 FROM media_playback_desired desired WHERE {desired_owner}={owner} AND desired.playback_id={playback} AND desired.revision!={revision})")));
+        conditions.push(format!("NOT EXISTS(SELECT 1 FROM media_playback_desired desired WHERE {desired_owner}={owner} AND desired.playback_id={playback} AND desired.revision!={revision})"));
     }
-    statements
+    conditions
+}
+
+fn playback_context(binding: &RequestBinding, layout: Layout) -> impl Iterator<Item = String> {
+    playback_context_conditions(binding, layout)
+        .into_iter()
+        .map(|condition| schema::assertion(&condition))
 }
 
 async fn execute<B: Backend>(
@@ -633,6 +647,9 @@ async fn execute<B: Backend>(
     mut statements: Vec<String>,
 ) -> Result<AttemptMutation, StoreError> {
     operation.finish(&mut statements)?;
+    if operation.durable_action() == "close" {
+        statements.extend(trial_domain::release(store, operation.binding, operation.key).await?);
+    }
     store.attempt_transaction(statements).await?;
     // A later authoritative snapshot may already contain another legitimate
     // operation. The immutable operation record confirms OUR exact commit.

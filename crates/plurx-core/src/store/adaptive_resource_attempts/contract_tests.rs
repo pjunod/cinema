@@ -128,6 +128,10 @@ struct AttemptFixture {
 
 impl AttemptFixture {
     async fn new(store: &dyn Store) -> Self {
+        Self::new_with_deadline(store, 20_000).await
+    }
+
+    async fn new_with_deadline(store: &dyn Store, original_deadline_ms: i64) -> Self {
         assert_eq!(
             store.adaptive_attempt_schema().await.expect("authority"),
             AttemptSchemaReadiness::Ready
@@ -159,7 +163,7 @@ impl AttemptFixture {
             source_scope: None,
             settings_digest: "c".repeat(64),
             intent_digest: "d".repeat(64),
-            original_deadline_ms: 20_000,
+            original_deadline_ms,
             expected_predecessor_incarnation_id: None,
             expected_predecessor_owner_epoch: None,
             expected_desired_revision: None,
@@ -1395,14 +1399,43 @@ async fn adaptive_shared_source_mapping_waits_for_exact_close_and_preserves_lega
 
         let mut current = AttemptFixture::new(store.as_ref()).await;
         current.claim.domains = scope.attempt_domains(&current.claim.key.worker_node_id);
-        current.claim.binding.source_scope = Some(scope);
+        current.claim.binding.source_scope = Some(scope.clone());
         current.claim.binding.planning_generation = snapshot.generation;
+        let mut rival = AttemptFixture::new_with_deadline(store.as_ref(), 30_000).await;
+        rival.claim.domains = scope.attempt_domains(&rival.claim.key.worker_node_id);
+        rival.claim.binding.source_scope = Some(scope);
+        rival.claim.binding.planning_generation = snapshot.generation;
         let claimed = applied(
             store
                 .claim_adaptive_attempt(&current.claim)
                 .await
                 .expect("mapped claim"),
         );
+        let rival_claimed = applied(
+            store
+                .claim_adaptive_attempt(&rival.claim)
+                .await
+                .expect("independent mapped request"),
+        );
+        let mut forged = current.claim.clone();
+        forged.worker_instance_id = Uuid::new_v4();
+        assert!(!store
+            .hold_adaptive_trial_domain(&forged, 10_002)
+            .await
+            .expect("forged worker is refused"));
+        assert!(store
+            .hold_adaptive_trial_domain(&current.claim, 10_002)
+            .await
+            .expect("mapped trial hold"));
+        assert!(store
+            .hold_adaptive_trial_domain(&current.claim, 10_003)
+            .await
+            .expect("replay original ownership"));
+        assert!(!store
+            .hold_adaptive_trial_domain(&rival.claim, 10_004)
+            .await
+            .expect("cross-request exclusion"));
+
         let mut prepared = current.prepared(&claimed);
         assert!(
             store.record_adaptive_prepared(&prepared).await.is_err(),
@@ -1481,22 +1514,47 @@ async fn adaptive_shared_source_mapping_waits_for_exact_close_and_preserves_lega
             [mapping("shared-a"), sibling_mapping.clone()]
         );
 
-        for (fixture, current) in [(current, ready), (legacy, old)] {
+        let original_claim = current.claim.clone();
+        let rival_claim = rival.claim.clone();
+        assert!(!store
+            .hold_adaptive_trial_domain(&rival.claim, 20_000)
+            .await
+            .expect("expired incumbent remains exclusive"));
+        for (fixture, current) in [(current, ready), (legacy, old), (rival, rival_claimed)] {
+            let original = fixture.claim.key == original_claim.key;
+            let contender = fixture.claim.binding.original_deadline_ms == 30_000;
+            let now = if contender { 30_001 } else { 20_001 };
+            if contender {
+                assert!(store
+                    .hold_adaptive_trial_domain(&fixture.claim, 20_004)
+                    .await
+                    .expect("exact Close released trial ownership"));
+                assert!(!store
+                    .hold_adaptive_trial_domain(&original_claim, 10_006)
+                    .await
+                    .expect("closed original cannot reacquire"));
+            }
             let fence = AttemptFence {
                 context: MutationContext {
                     operation_id: Uuid::new_v4(),
                     expected_request_sequence: current.sequence,
                     expected_attempt_sequence: current.attempts[0].sequence,
-                    now_ms: 20_001,
+                    now_ms: now,
                 },
                 binding: fixture.claim.binding.clone(),
                 key: fixture.claim.key.clone(),
                 cancel_request: true,
             };
             let cleaning = applied(store.fence_adaptive_attempt(&fence).await.expect("fence"));
+            if original {
+                assert!(!store
+                    .hold_adaptive_trial_domain(&rival_claim, now + 1)
+                    .await
+                    .expect("fenced incumbent remains exclusive"));
+            }
             assert_eq!(
                 store
-                    .apply_pending_storage_domains(20_002)
+                    .apply_pending_storage_domains(now + 1)
                     .await
                     .expect("unclosed map"),
                 StorageDomainApply::Waiting { revision },
@@ -1506,7 +1564,7 @@ async fn adaptive_shared_source_mapping_waits_for_exact_close_and_preserves_lega
                     operation_id: Uuid::new_v4(),
                     expected_request_sequence: cleaning.sequence,
                     expected_attempt_sequence: cleaning.attempts[0].sequence,
-                    now_ms: 20_003,
+                    now_ms: now + 2,
                 },
                 binding: fixture.claim.binding,
                 key: fixture.claim.key,
@@ -1528,7 +1586,7 @@ async fn adaptive_shared_source_mapping_waits_for_exact_close_and_preserves_lega
         }
         assert_eq!(
             store
-                .apply_pending_storage_domains(20_004)
+                .apply_pending_storage_domains(30_004)
                 .await
                 .expect("apply after Close"),
             StorageDomainApply::Applied { revision },

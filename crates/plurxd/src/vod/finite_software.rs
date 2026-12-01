@@ -7,6 +7,8 @@ use plurx_core::adaptive_resources::runtime::finite_vod::{
     FiniteApplicationLease, FiniteClientStateLease, FiniteFile, FiniteMetadataLease, FiniteOutput,
     FiniteWriterOutcome, SoftwareVodControl, SoftwareVodEvent, SoftwareVodEvents, SoftwareVodOwner,
 };
+use plurx_core::resource_policy::TrialRefusal;
+use plurx_core::store::adaptive_resource_attempts::AttemptClaim;
 use plurx_core::transcode::{DecodeBackend, Encoder};
 use std::sync::atomic::AtomicU8;
 
@@ -37,6 +39,55 @@ fn speculative_capacity_refusal(refusal: plurx_core::adaptive_resources::Admissi
             | AdmissionRefusal::TrialAlreadyHeld
             | AdmissionRefusal::LedgerFull
     )
+}
+
+async fn hold_shared_trial_domain(
+    store: &dyn Store,
+    claim: &AttemptClaim,
+    original: &plurx_core::cluster::clock::ContinuousDeadline,
+    cutoff: Instant,
+    stop: &crate::admission::PlaybackTrialStop,
+) -> Result<(), (String, TrialRefusal)> {
+    let deadline = || {
+        (
+            "shared source trial startup deadline elapsed".to_owned(),
+            TrialRefusal::DeadlineBudget,
+        )
+    };
+    let cancelled = || {
+        (
+            "shared source trial lost capture exclusion".to_owned(),
+            TrialRefusal::UnprotectedIncumbent,
+        )
+    };
+    let check_entry = || {
+        if stop.is_cancelled() {
+            return Err(cancelled());
+        }
+        if Instant::now() >= cutoff || original.entry_remaining().is_err() {
+            return Err(deadline());
+        }
+        Ok(())
+    };
+    check_entry()?;
+    let held = tokio::select! {
+        biased;
+        () = stop.cancelled() => return Err(cancelled()),
+        () = tokio::time::sleep_until(cutoff.into()) => return Err(deadline()),
+        result = store.hold_adaptive_trial_domain(claim, crate::media_sessions::unix_ms()) => {
+            result.map_err(|error| (
+                format!("proving shared source trial ownership: {error}"),
+                TrialRefusal::InvalidEvidence,
+            ))?
+        }
+    };
+    if !held {
+        return Err((
+            "shared source trial domain unavailable".to_owned(),
+            TrialRefusal::UnprotectedIncumbent,
+        ));
+    }
+    check_entry()
 }
 
 pub(crate) struct FiniteTrialRun {
@@ -917,6 +968,7 @@ pub(super) async fn build(
         admission,
         None,
         None,
+        None,
         &mut ignored,
         &mut ignored_trial_refusal,
     )
@@ -940,6 +992,7 @@ pub(super) async fn build_attempt(
     admission: &crate::vodencode::FiniteAdmissionRequest,
     application_owner_bytes: usize,
     continuous_entry_deadline: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+    trial_claim: Option<&AttemptClaim>,
 ) -> Result<(Arc<Rendition>, FiniteApplicationLease), super::shared::AdaptiveBuildFailure> {
     let mut cleanup = None;
     let mut trial_refusal = None;
@@ -953,6 +1006,7 @@ pub(super) async fn build_attempt(
         admission,
         Some(application_owner_bytes),
         continuous_entry_deadline,
+        trial_claim,
         &mut cleanup,
         &mut trial_refusal,
     )
@@ -1096,6 +1150,7 @@ async fn build_inner(
     admission: &crate::vodencode::FiniteAdmissionRequest,
     application_owner_bytes: Option<usize>,
     continuous_entry_deadline: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+    trial_claim: Option<&AttemptClaim>,
     failed_attempt_cleanup: &mut Option<super::shared::PreparedAttemptCleanup>,
     failed_attempt_trial_refusal: &mut Option<plurx_core::resource_policy::TrialRefusal>,
 ) -> Result<(Arc<Rendition>, Option<FiniteApplicationLease>), String> {
@@ -1420,6 +1475,29 @@ async fn build_inner(
         );
     })
     .ok();
+    if let Some((permit, stop)) = &trial {
+        if let Some(claim) = trial_claim.filter(|claim| {
+            claim
+                .binding
+                .source_scope
+                .as_ref()
+                .is_some_and(|scope| scope.has_shared_trial_domain())
+        }) {
+            let original = request
+                .continuous_entry_deadline
+                .as_ref()
+                .expect("trial requires the original continuous deadline");
+            let cutoff = permit.startup_by().min(admission_deadline);
+            // A timed-out or cancelled Store call may still commit. Leave the
+            // claim with the original coordinator, whose exact close settles it.
+            if let Err((message, reason)) =
+                hold_shared_trial_domain(shared.store.as_ref(), claim, original, cutoff, stop).await
+            {
+                *failed_attempt_trial_refusal = Some(reason);
+                return Err(message);
+            }
+        }
+    }
     if trial.is_none() && !successor_generation {
         refresh_compiled_epoch().await.map_err(|refusal| {
             crate::transcode::vod_refusal_error(

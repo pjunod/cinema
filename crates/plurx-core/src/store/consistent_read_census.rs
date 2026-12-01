@@ -70,7 +70,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Source leases check the lease shape and the contract readiness: two more.
     // M7 startup verifies committed attempt, supersession, and outcome schema shapes.
     // Offline subtitle receipt and rolling AI policy upgrades each check committed shape.
-    ("hiqlite.rs", 99),
+    // Exclusive adaptive trial domains verify the committed sidecar catalogue.
+    ("hiqlite.rs", 100),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -614,6 +615,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("storage_domain_pending_schema_version", STARTUP),
     ("install_adaptive_attempt_schema", STARTUP),
     ("install_adaptive_source_scope", STARTUP),
+    ("install_adaptive_trial_domain", STARTUP),
     ("install_encoded_output_publications", STARTUP),
     ("install_resource_settings_schema", STARTUP),
     (

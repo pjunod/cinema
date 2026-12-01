@@ -961,6 +961,7 @@ impl VodServe {
         settings: &VodSettings,
         application_owner_bytes: usize,
         continuous_entry_deadline: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+        trial_claim: Option<&plurx_core::store::adaptive_resource_attempts::AttemptClaim>,
     ) -> Result<shared::PreparedAttemptRendition, shared::AdaptiveBuildFailure> {
         let PreparedAdaptiveRecipe {
             key,
@@ -988,6 +989,7 @@ impl VodServe {
                 },
                 application_owner_bytes,
                 continuous_entry_deadline,
+                trial_claim,
             )
             .await
     }

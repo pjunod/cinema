@@ -416,6 +416,104 @@ async fn run_singleton_trial(with_capture: bool) {
     .await;
 }
 
+const TRIAL_DOMAIN: &str = "singleton-shared-media";
+const STORAGE_DOMAINS: &str = "/api/v1/cluster/work/storage-domains";
+
+struct TrialDomain {
+    database: PathBuf,
+}
+
+impl TrialDomain {
+    async fn configure(viewer: &Viewer<'_>, data: &Path, media: &Path) -> Self {
+        let state = get_json(viewer.client, viewer.base, viewer.token, STORAGE_DOMAINS).await;
+        let library = state["libraries"]
+            .as_array()
+            .expect("libraries with configurable storage roots")
+            .iter()
+            .find(|library| library["name"] == "Adaptive")
+            .expect("scanned trial library");
+        viewer
+            .client
+            .put(format!("{}{STORAGE_DOMAINS}", viewer.base))
+            .bearer_auth(viewer.token)
+            .json(&json!([{
+                "library_id": library["id"],
+                "root_path": media.to_str().expect("fixture source root"),
+                "domain_id": TRIAL_DOMAIN
+            }]))
+            .send()
+            .await
+            .expect("save the explicit shared source mapping")
+            .error_for_status()
+            .expect("shared source mapping accepted");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state = get_json(viewer.client, viewer.base, viewer.token, STORAGE_DOMAINS).await;
+            if state["mappings"].as_array().is_some_and(|mappings| {
+                mappings
+                    .iter()
+                    .any(|mapping| mapping["domain_id"] == TRIAL_DOMAIN)
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shared domain not applied: {state}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Self {
+            database: data.join("hiqlite/state_machine/db/plurx.db"),
+        }
+    }
+
+    fn connect(&self) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_with_flags(
+            &self.database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("read only the isolated singleton Store");
+        conn.busy_timeout(Duration::from_millis(100))
+            .expect("bound the fixture read");
+        conn
+    }
+
+    fn original_holder(&self) -> Option<String> {
+        use rusqlite::OptionalExtension;
+        self.connect()
+            .query_row(
+                "SELECT attempt_id FROM adaptive_trial_domain_holds WHERE domain_key=?1",
+                [format!("source_io:{TRIAL_DOMAIN}")],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("read the exact shared-domain claim")
+    }
+
+    async fn wait_for_release(&self, holder: &str, phase: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if self.original_holder().is_none() {
+                let (actual, session): (String, String) = self
+                    .connect()
+                    .query_row(
+                        "SELECT phase, session_id FROM media_resource_attempts WHERE attempt_id=?1",
+                        [holder],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("original trial attempt after the domain was released");
+                assert_eq!(actual, phase, "domain released from the wrong phase");
+                return session;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "original shared-domain claim still held"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 async fn run_singleton_trial_variant(variant: TrialVariant) {
     let with_capture = variant == TrialVariant::Capture;
     static DELEGATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -522,6 +620,12 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
         base: &base,
         token,
     };
+    // Keep the incumbent performance case as the unmapped control.
+    let trial_domain = if variant == TrialVariant::BesideIncumbent {
+        None
+    } else {
+        Some(TrialDomain::configure(&viewer, &data, &media).await)
+    };
     let capture = if with_capture {
         Some(CaptureFixture::start(&viewer, &ffmpeg, root.path()).await)
     } else {
@@ -552,7 +656,14 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
 
     if let Some(capture) = capture {
         capture
-            .preempt_native_trial(&viewer, &mut node, file_id, &delegated, &output)
+            .preempt_native_trial(
+                &viewer,
+                &mut node,
+                file_id,
+                &delegated,
+                &output,
+                trial_domain.as_ref().expect("mapped capture trial"),
+            )
             .await;
         return;
     }
@@ -587,7 +698,29 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
     // Same exact source and byte recipe, but a new viewer attempt. A
     // surviving retained output or a normal fallback cannot emit this
     // milestone, which is before the durable Winner may publish.
-    let trial = viewer.start(file_id, "qualified-native-trial", &node).await;
+    let domain = trial_domain.as_ref().expect("mapped standalone trial");
+    let (trial, holder) = tokio::join!(
+        viewer.start(file_id, "qualified-native-trial", &node),
+        async {
+            let deadline = Instant::now() + VIEWER_PREPARATION_BUDGET;
+            loop {
+                if node.diagnostics().contains(TRIAL_ENTERED)
+                    && native_leaves(&delegated).any(|leaf| populated(&leaf))
+                {
+                    break domain
+                        .original_holder()
+                        .expect("native trial must hold its mapped domain");
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the mapped native trial never entered"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    );
+    let session = domain.wait_for_release(&holder, "adopted").await;
+    assert_eq!(trial["session_id"].as_str(), Some(session.as_str()));
     assert_ne!(trial["session_id"], ordinary["session_id"]);
     assert_eq!(
         node.diagnostics().matches(TRIAL_VERIFIED).count(),
@@ -894,6 +1027,7 @@ impl CaptureFixture {
         file_id: i64,
         delegated: &Path,
         output: &Path,
+        domain: &TrialDomain,
     ) {
         let request = viewer.request_start(file_id, "dvr-preempts-trial");
         tokio::pin!(request);
@@ -912,6 +1046,9 @@ impl CaptureFixture {
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             };
+            let holder = domain
+                .original_holder()
+                .expect("active trial must hold its mapped domain");
             assert!(
                 output.is_dir(),
                 "the new trial must own the same rendition key"
@@ -957,9 +1094,9 @@ impl CaptureFixture {
                 "{recording}\n{}",
                 node.diagnostics()
             );
-            (leaf, recording)
+            (leaf, recording, holder)
         };
-        let (response, (leaf, recording)) = tokio::join!(&mut request, capture_intent);
+        let (response, (leaf, recording, holder)) = tokio::join!(&mut request, capture_intent);
         assert_eq!(
             response.status(),
             StatusCode::SERVICE_UNAVAILABLE,
@@ -978,6 +1115,7 @@ impl CaptureFixture {
         );
         wait_original_removal(node, delegated, output, false).await;
         assert!(!leaf.try_exists().expect("observe original cgroup removal"));
+        domain.wait_for_release(&holder, "closed").await;
 
         let id = recording["id"].as_str().expect("original recording id");
         let route = format!("/api/v1/dvr/recordings/{id}");

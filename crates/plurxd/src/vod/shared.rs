@@ -1628,6 +1628,7 @@ impl Shared {
         admission: crate::vodencode::FiniteAdmissionRequest,
         application_owner_bytes: usize,
         continuous_entry_deadline: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+        trial_claim: Option<&plurx_core::store::adaptive_resource_attempts::AttemptClaim>,
     ) -> Result<PreparedAttemptRendition, AdaptiveBuildFailure> {
         let build_guard = self
             .rendition_build_gate(&key)
@@ -1665,6 +1666,7 @@ impl Shared {
             &admission,
             application_owner_bytes,
             continuous_entry_deadline,
+            trial_claim,
         )
         .await?;
         let cleanup = rendition

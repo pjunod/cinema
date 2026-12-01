@@ -2543,6 +2543,7 @@ impl super::TranscodeManager {
                 &settings,
                 requested_application_bytes,
                 continuous_entry_deadline,
+                Some(&request.claim),
             )
             .await;
         let pending = match built {
