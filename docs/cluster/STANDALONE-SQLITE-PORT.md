@@ -1,6 +1,7 @@
 # Standalone SQLite — port onto the cluster facade
 
-**Status:** open — slices 1, 1b, 1c and 2 merged. Slice 3 wires daemon startup.
+**Status:** open · Native storage, sharing, facade and startup are on the
+integration branch. Slice 4 qualifies the SDK-free default build.
 **Effort:** `E-0E89B1BBA5`, superseding [PR #1397](http://forge.lan:3000/noirr/plurx/pulls/1397).
 **Integration branch:** `effort/standalone-sqlite-v2`, cut from main `957e0cd8b`.
 
@@ -76,9 +77,18 @@ and redoes the daemon wiring at the facade.
   backend selection through shutdown. The native backup provider uses the
   running SQLite Store, and the existing restore command recognizes native
   archives by their manifest.
-- **Cargo.** plurxd `default = []`, `cluster = ["plurx-core/hiqlite-store",
-  "dep:hiqlite", "dep:hiqlite-wal"]`. CI builds both. A check proves the
-  default normal/build graph names no `hiqlite`, `hiqlite-wal` or `openraft`.
+- **Cargo.** `cargo build --locked -p plurxd` builds standalone. Fleet
+  containers select `--features cluster` for membership, replication and
+  offline Raft diagnostics. Apple and Windows native builds use the Cargo
+  default. The effort and promotion gates compile both daemon modes.
+  `make standalone-graph-check` checks the default normal and build edges
+  of the daemon, controller and tray across all targets. Each graph must omit
+  `hiqlite`, `hiqlite-wal` and `openraft`.
+- **Test entry points.** `cargo test --locked -p plurxd --test standalone_startup`
+  launches the default executable on disposable storage. It scans H.264
+  media, serves a direct start and records the start with local authority.
+  `make unit` selects the cluster feature for the existing replicated
+  fixtures and their SQLite counterparts.
 
 **Where `cfg(feature = "cluster")` may appear:** `cluster.rs` and its
 children, store selection in `main.rs`/`state.rs`, plurx-core

@@ -15,7 +15,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{stream, StreamExt};
-use plurx_core::cluster::membership::ArtworkPeerAuth;
+use plurx_core::cluster::membership_types::ArtworkPeerAuth;
 use plurx_core::domain::Item;
 use plurx_core::error::StoreError;
 use plurx_core::store::ArtworkInventoryItem;
@@ -2904,7 +2904,7 @@ fn artwork_tick(view: ArtworkMembershipView) -> ArtworkTick {
 /// Read the three answers, asking only as many questions as the tick needs.
 async fn observe_artwork_membership(
     cluster: &crate::cluster::Cluster,
-) -> Result<ArtworkMembershipView, plurx_core::cluster::membership::MembershipError> {
+) -> Result<ArtworkMembershipView, plurx_core::cluster::membership_types::MembershipError> {
     if cluster.confirm_active_voter().await? {
         return Ok(ArtworkMembershipView {
             active_voter: true,

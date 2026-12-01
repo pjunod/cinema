@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{FutureExt, StreamExt};
-use plurx_core::{cluster::membership::ActivityPeer, playback_principal::PlaybackPrincipal};
+use plurx_core::{cluster::membership_types::ActivityPeer, playback_principal::PlaybackPrincipal};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -1637,7 +1637,7 @@ async fn authenticate(
     headers: &HeaderMap,
     path: &'static str,
     body: &[u8],
-) -> Result<plurx_core::cluster::membership::InternalPeerAuth, ApiError> {
+) -> Result<plurx_core::cluster::membership_types::InternalPeerAuth, ApiError> {
     let auth = crate::http::peer_transport::exact_auth_from_headers(headers)
         .ok_or(ApiError::Unauthorized)?;
     if body.len() > MAX_WIRE_BYTES
@@ -1661,7 +1661,7 @@ async fn authenticate(
 }
 async fn signed(
     state: &AppState,
-    auth: &plurx_core::cluster::membership::InternalPeerAuth,
+    auth: &plurx_core::cluster::membership_types::InternalPeerAuth,
     path: &'static str,
     status: StatusCode,
     body: Vec<u8>,

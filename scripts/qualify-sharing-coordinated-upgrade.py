@@ -572,7 +572,7 @@ def main():
     targets = [args.target_dir / "historical", args.target_dir / "candidate"]
     build(baseline_source, targets[0], ["-p", "plurxd", "--bin", "plurxd"], args.source_dir / "historical-build.log")
     build(candidate_source, targets[1], ["-p", "plurx-core", "--features", "hiqlite-store", "--example", "qualify_sharing_upgrade"], args.source_dir / "helper-build.log")
-    build(candidate_source, targets[1], ["-p", "plurxd", "--bin", "plurxd"], args.source_dir / "candidate-build.log")
+    build(candidate_source, targets[1], ["-p", "plurxd", "--features", "cluster", "--bin", "plurxd"], args.source_dir / "candidate-build.log")
     old_binary, new_binary = targets[0].resolve() / "debug/plurxd", targets[1].resolve() / "debug/plurxd"
     helper = targets[1].resolve() / "debug/examples/qualify_sharing_upgrade"
     receipt["binary_sha256"] = {"historical": hashlib.sha256(old_binary.read_bytes()).hexdigest(),

@@ -29,9 +29,11 @@ use sha2::{Digest, Sha256};
 
 use crate::cluster::coordination::{removed_job_owner_key, ClusterJobAuthority};
 use crate::domain::{OfflinePackage, OfflineRemovalPlanEntry, OfflineRemovalReport};
+#[cfg(test)]
+use crate::store::CacheAdminMutationClaim;
 use crate::store::{
-    ArtworkRepairFence, CacheAdminMutationClaim, Store, AUTH_LEARNER_PROTOCOL, AUTH_PROTOCOL_MAX,
-    AUTH_PROTOCOL_MIN, AUTH_SCHEMA_VERSION,
+    ArtworkRepairFence, Store, AUTH_LEARNER_PROTOCOL, AUTH_PROTOCOL_MAX, AUTH_PROTOCOL_MIN,
+    AUTH_SCHEMA_VERSION,
 };
 
 use super::clock::{
@@ -57,21 +59,24 @@ macro_rules! committed_voter_ids {
     };
 }
 
-use super::membership_types::short_hostname;
+#[cfg(test)]
+use super::membership_types::bounded_local_operation_expiry;
 pub use super::membership_types::{
-    normalize_internal_http_base, system_short_hostname, UNKNOWN_HOSTNAME,
+    normalize_internal_http_base, system_short_hostname, MAX_CACHE_ADMIN_REVOCATION_PEERS,
+    MAX_OPERATIONS_PEERS, UNKNOWN_HOSTNAME,
 };
 pub use super::membership_types::{
     roster_clause, ActivityPeer, ActivityPeerAuth, ArtworkPeerAuth, ArtworkRepairClaim,
     CacheAdminExclusionAdmission, CacheAdminRevocationCleanupOutcome, CacheAdminRevocationLease,
     ClockLeadershipIdentity, ClockPeerRoster, ClusterAvailability, ClusterCapacityStatus,
     ClusterNodeRecord, ClusterOperationCleanupOutcome, ClusterOperationLease,
-    ClusterProtocolStatus, ClusterRecoveryStatus, FinalizeJoinRequest, IngressCustodyMembers,
-    InternalPeerAuth, IssuedJoinToken, LocalServingRole, MembershipError, MembershipMetricsSample,
-    MembershipStatus, NodeRole, PassiveMembershipMetricsView, PeerAuthAdmissionRefusal,
-    ProtocolChange, RedeemJoinRequest, SharingJoinCapabilities, SharingMemberFloor,
-    ShutdownHandoff, SourceAdmissionMembers,
+    ClusterProtocolStatus, ClusterRecoveryStatus, ClusterRole, FinalizeJoinRequest,
+    IngressCustodyMembers, InternalPeerAuth, IssuedJoinToken, LocalServingRole, MembershipError,
+    MembershipMetricsSample, MembershipStatus, NodeRole, PassiveMembershipMetricsView,
+    PeerAuthAdmissionRefusal, ProtocolChange, RedeemJoinRequest, SharingJoinCapabilities,
+    SharingMemberFloor, ShutdownHandoff, SourceAdmissionMembers,
 };
+use super::membership_types::{short_hostname, MAX_COMMITTED_ROSTER_MEMBERS};
 
 mod access;
 pub use access::{
@@ -320,24 +325,6 @@ const fn emulate_pre_learner_protocol_heartbeat() -> bool {
     false
 }
 
-/// What a cluster member was *admitted* as.
-///
-/// This is the durable admission record, not the effective role. Whether a
-/// process may act as a voter right now is decided by live committed Raft
-/// membership ([`MembershipManager::local_node_is_committed_voter`]); this
-/// enum only says which protocol admitted it and therefore what its own
-/// startup is allowed to do. Anything that reads it to decide about leadership
-/// or singleton work is a bug — a learner can be promoted while it runs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ClusterRole {
-    /// Carries a vote, may become leader, may run leader-singleton work.
-    #[default]
-    Voter,
-    /// Receives replication and nothing else.
-    Learner,
-}
-
 /// Which committed role both ends of an internal peer proof must hold.
 ///
 /// The distinction is the peer *directory* each surface is served from, not a
@@ -485,19 +472,6 @@ impl Drop for LocalMaintenancePublication<'_> {
 }
 
 impl ClusterRole {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Voter => "voter",
-            Self::Learner => "learner",
-        }
-    }
-
-    #[must_use]
-    pub fn is_learner(self) -> bool {
-        matches!(self, Self::Learner)
-    }
-
     /// Read a role back out of replicated SQL.
     ///
     /// The column is additive and nullable, so every row written before this
@@ -1124,19 +1098,7 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
 const ACTIVITY_AUTH_WINDOW_MS: i64 = crate::cluster::timing::proofs::ACTIVITY_AUTH_WINDOW_MS;
 const ACTIVITY_AUTH_CONTEXT: &[u8] = b"plurx-internal-activity-v1";
 const INTERNAL_PEER_AUTH_CONTEXT: &[u8] = b"plurx-internal-peer-request-v1";
-/// A committed roster larger than this is not a bounded operations surface.
-/// Fail closed instead of truncating identities or materializing an
-/// arbitrarily large replicated directory. This is deliberately larger than
-/// the operations probe limit: every committed identity still has to render,
-/// while only the first eight are probed.
-const MAX_COMMITTED_ROSTER_MEMBERS: usize = 64;
 const MAX_ACTIVITY_PEERS: usize = MAX_COMMITTED_ROSTER_MEMBERS;
-/// Maximum remote peers in a cache-admin revocation barrier. Unlike the
-/// diagnostics probe budget below, credential invalidation must cover every
-/// committed member other than the local node.
-pub const MAX_CACHE_ADMIN_REVOCATION_PEERS: usize = MAX_COMMITTED_ROSTER_MEMBERS - 1;
-/// The operations page is one bounded fan-out, not a general cluster crawler.
-pub const MAX_OPERATIONS_PEERS: usize = 8;
 const OPERATIONS_PEERS_SQL: &str = "SELECT node.node_id, node.raft_id, node.last_seen_at, \
             http.public_http_url \
      FROM cluster_nodes node \
@@ -4590,57 +4552,6 @@ impl CacheAdminRevocationLease {
     /// replaced; its successor carries a new id and a new expiry.
     fn successor(&self) -> Result<Self, MembershipError> {
         MembershipManager::prepare_cache_admin_revocation_claim(&self.node_id, self.duration)
-    }
-
-    #[must_use]
-    pub fn mutation_claim(&self) -> &CacheAdminMutationClaim {
-        &self.claim
-    }
-
-    /// Exact identifier carried by the peer Begin protocol so acknowledgers
-    /// can prove this same lease has reached their local applied state.
-    #[must_use]
-    pub fn claim_id(&self) -> &str {
-        self.claim.as_str()
-    }
-}
-
-impl ClusterOperationLease {
-    /// Bound a process-local admission fence by both the requested operator
-    /// window and the already-committed replicated expiry. Time spent waiting
-    /// for consensus consumes the lease instead of moving this deadline.
-    #[must_use]
-    pub fn preparation_expiry_unix_ms(&self, requested: Duration) -> Option<u64> {
-        bounded_local_operation_expiry(unix_ms().ok()?, requested, self.expires_at_unix_ms)
-    }
-}
-
-fn bounded_local_operation_expiry(
-    now_unix_ms: i64,
-    requested: Duration,
-    replicated_expiry_unix_ms: i64,
-) -> Option<u64> {
-    let requested_ms = i64::try_from(requested.as_millis()).unwrap_or(i64::MAX);
-    let local_expiry = now_unix_ms
-        .saturating_add(requested_ms)
-        .min(replicated_expiry_unix_ms);
-    (local_expiry > now_unix_ms)
-        .then(|| u64::try_from(local_expiry).ok())
-        .flatten()
-}
-
-impl ArtworkRepairClaim {
-    /// Receiver-local deadline for the side effect. Time spent obtaining the
-    /// replicated fence consumes the lease.
-    #[must_use]
-    pub fn deadline(&self) -> Instant {
-        self.deadline
-    }
-
-    /// Replicated proof every provider mutation must compare atomically.
-    #[must_use]
-    pub fn fence(&self) -> &ArtworkRepairFence {
-        &self.fence
     }
 }
 

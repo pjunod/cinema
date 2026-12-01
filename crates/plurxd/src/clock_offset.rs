@@ -4,7 +4,7 @@ use crate::settings_changes::{Proved, SettingsChangeSource};
 use crate::state::AppState;
 use futures_util::{stream, StreamExt};
 use plurx_core::cluster::clock::{ClockDecisionTicket, PeerClockOffset, CLOCK_OBSERVATION_MAX_AGE};
-use plurx_core::cluster::membership::{
+use plurx_core::cluster::membership_types::{
     normalize_internal_http_base, ClockLeadershipIdentity, ClockPeerRoster, MembershipError,
 };
 use plurx_core::error::StoreError;
@@ -498,7 +498,7 @@ impl ClockObserver {
         &self,
         barrier: &LearnerClockBarrier,
         completed: ClockDecisionTicket,
-        auth: &plurx_core::cluster::membership::InternalPeerAuth,
+        auth: &plurx_core::cluster::membership_types::InternalPeerAuth,
     ) -> Result<(), ()> {
         if auth.node_id != barrier.learner_id {
             return Err(());
@@ -1184,7 +1184,7 @@ mod tests {
 
     fn roster_of(members: &[u64], log: u64) -> ClockPeerRoster {
         use plurx_core::cluster::clock::ClockMembershipIdentity;
-        use plurx_core::cluster::membership::ActivityPeer;
+        use plurx_core::cluster::membership_types::ActivityPeer;
         ClockPeerRoster {
             membership: Some(ClockMembershipIdentity {
                 local_node: 1,
@@ -1355,7 +1355,7 @@ mod tests {
 
     #[test]
     fn k06_clock_directory_binds_raft_and_normalized_origin() {
-        use plurx_core::cluster::membership::ActivityPeer;
+        use plurx_core::cluster::membership_types::ActivityPeer;
         let mut roster = ClockPeerRoster {
             membership: None,
             peers: vec![ActivityPeer {

@@ -20,8 +20,8 @@ use axum::{
 };
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use plurx_core::cluster::{
-    membership::MembershipStatus,
-    migration::status::{ReplicationBackend, ReplicationHealth},
+    membership_types::MembershipStatus,
+    replication_status::{ReplicationBackend, ReplicationHealth},
 };
 use plurx_desktop_control::protocol::{
     DaemonIdentityV1, ExitClass, Operation, ProcessIdentityV1, ShutdownCommitRequestV1,
@@ -855,7 +855,7 @@ fn topology_allowed(
         && status.capacity.non_voting_replicas == 0
         && status.nodes.len() == 1
         && local.is_voter
-        && local.role == plurx_core::cluster::membership::NodeRole::Voter;
+        && local.role == plurx_core::cluster::membership_types::NodeRole::Voter;
     if sole_voter || (rolling_safe && candidate == Some(node)) {
         Ok(())
     } else {

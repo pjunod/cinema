@@ -228,9 +228,11 @@ pub(crate) const CONTRACT: &str = concat!(
     root_service_admission!()
 );
 /// SQLite schema version before the expand and after it.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const PRE_LEASE_VERSION: usize = 139;
 pub(crate) const EXPANDED_VERSION: usize = 140;
 /// The SQLite schema that first carries `source_leases` (import plans).
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = EXPANDED_VERSION as i64;
 
 /// How long past its expiry a lease still holds capacity: absorbs a renewal
@@ -308,6 +310,7 @@ pub(crate) fn lease_id_valid(lease_id: &str) -> bool {
 // Include the objects the lease migrations replace or remove. Validating
 // each extension in isolation could accept a published predecessor beside
 // leases that depend on the new admission and resource views.
+#[cfg(any(test, feature = "hiqlite-store"))]
 const REWRITTEN_OBJECTS: &[&str] = &[
     "analysis_required_resources",
     "background_job_claim_effects",
@@ -333,6 +336,7 @@ const REWRITTEN_OBJECTS: &[&str] = &[
     "source_io_occupancy",
 ];
 
+#[cfg(feature = "hiqlite-store")]
 pub(crate) fn shape_sql() -> String {
     format!(
         "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL
@@ -342,6 +346,7 @@ pub(crate) fn shape_sql() -> String {
 }
 
 /// Statements of an extension text, one per `-- next statement`.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn statements(sql: &str) -> Vec<String> {
     sql.split("-- next statement")
         .map(str::trim)
@@ -350,6 +355,7 @@ pub(crate) fn statements(sql: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 fn shape(catalogue: &[(String, String)]) -> Vec<(String, String)> {
     catalogue
         .iter()
@@ -400,9 +406,11 @@ pub(crate) fn accepts_extension_shape(
         || installed == variant(&CONTRACTED_CATALOGUE)
 }
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 static EXPANDED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
     shape(&super::sqlite::catalogue_through(EXPANDED_VERSION).expect("expanded catalogue"))
 });
+#[cfg(any(test, feature = "hiqlite-store"))]
 static CONTRACTED: LazyLock<Vec<(String, String)>> =
     LazyLock::new(|| shape(&contracted_catalogue().expect("contracted catalogue")));
 
@@ -416,6 +424,7 @@ pub(crate) fn contracted_catalogue() -> Result<Vec<(String, String)>, StoreError
 /// `None`: no lease objects (v1 only). `Some(2)`: expanded. `Some(3)`:
 /// contracted. An installed generation requires the exact objects written by
 /// its migration, including the views and triggers borrowed from earlier steps.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn version(installed: &[(String, String)]) -> Result<Option<i64>, StoreError> {
     let installed = shape(installed);
     if !installed

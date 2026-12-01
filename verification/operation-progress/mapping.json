@@ -362,8 +362,8 @@
         "source": "crates/plurxd/src/main.rs",
         "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
         "scope": "item",
-        "item": "#![cfg_attr(plurx_dv_segment_probe, allow(dead_code))] #![cfg_attr(test, allow(clippy::disallowed_methods))] file > fn spawn_background_loops",
-        "item_sha256": "11d02899b9ef33232f2a96a7bad545057766ea66a38fddb80bd9b5d3a0633f2c"
+        "item": "#![cfg_attr(plurx_dv_segment_probe, allow(dead_code))] #![cfg_attr(test, allow(clippy::disallowed_methods))] #![cfg(not(all(test, not(feature = \"cluster\"))))] file > fn spawn_background_loops",
+        "item_sha256": "8cbaaf58ffc56acecb4cd713bdff0c3350c86b57705f7121401a8f87c2da4d93"
       },
       {
         "table": "45 completion trigger updates waiter and parent job",
@@ -656,10 +656,10 @@
       {
         "table": "same-file dependency of release, start_with_policy: job_lease.rs fn new",
         "source": "crates/plurxd/src/job_lease.rs",
-        "anchor": "pub(crate) fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {",
+        "anchor": "pub(crate) fn new(role: plurx_core::cluster::membership_types::ClusterRole) -> Self {",
         "scope": "item",
         "item": "impl AdmittedRoleJobAuthority > fn new",
-        "item_sha256": "19c234f23a889165393f015976d40ff16a781b90790ced473fb9eb967eb786df"
+        "item_sha256": "857b1dbc0a5ebd8c4364d7170249d5a17e3942283b454de834654d6a1bcc8fa2"
       },
       {
         "table": "same-file dependency of ActiveJobLease, release, start_with_policy: job_lease.rs fn revoke",

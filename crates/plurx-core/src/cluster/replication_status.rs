@@ -6,13 +6,6 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "hiqlite-store")]
-pub use super::migration::status::{
-    PassiveRaftMetricsView, SnapshotTransportStatus, WalStatusSnapshot,
-};
-#[cfg(feature = "hiqlite-store")]
-pub use hiqlite::{AppendTimingSnapshot, DB_READ_POOL_WAIT_BOUNDS_NANOS};
-
 /// The durable backend serving this daemon process.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,3 +74,64 @@ impl ReplicationStatus {
         }
     }
 }
+
+/// One coherent local Raft sample. `last_applied_index` is intentionally
+/// not described as a commit index: OpenRaft's local watch does not prove a
+/// quorum watermark on a follower.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassiveRaftSample {
+    pub node_id: u64,
+    pub current_term: u64,
+    pub leader_id: Option<u64>,
+    pub last_applied_index: Option<u64>,
+    pub leader_known: bool,
+    pub is_leader: bool,
+}
+
+/// Privacy-safe projection of the latest quorum-confirmed commit proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuorumWatermarkSample {
+    pub committed_index: u64,
+    pub apply_lag_entries: Option<u64>,
+}
+
+/// Fixed-cardinality sizes sampled from this process's local Hiqlite tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateMachineBytes {
+    pub db: u64,
+    pub wal: u64,
+    pub snapshots: u64,
+    pub logs: u64,
+}
+
+/// Store-free view consumed by the Prometheus handler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassiveRaftMetricsView {
+    pub local_source: bool,
+    pub sample: Option<PassiveRaftSample>,
+    pub age_seconds: Option<u64>,
+    pub valid: bool,
+    pub errors: u64,
+    pub leader_changes: u64,
+    pub watermark_source: bool,
+    /// `true` only when this proof is bound to this process's local Raft
+    /// term, leader observation, epoch, and applied index. A remote
+    /// authority-only proof must never be used for a bounded replica read.
+    pub watermark_requires_local_binding: bool,
+    pub watermark: Option<QuorumWatermarkSample>,
+    pub watermark_age_millis: Option<u64>,
+    pub watermark_valid: bool,
+    /// The current watermark source implements this binary's bounded
+    /// local-read protocol. False keeps rolling upgrades on Authority.
+    pub watermark_local_reads_supported: bool,
+    pub watermark_errors: u64,
+    pub snapshot_metrics: Option<DbSnapshotMetricsSnapshot>,
+    pub state_machine_bytes: Option<StateMachineBytes>,
+}
+
+mod diagnostics;
+pub use diagnostics::{
+    DbSnapshotHistogram, DbSnapshotLastOutcome, DbSnapshotMetricsSnapshot, SnapshotTransportPhase,
+    SnapshotTransportStatus, WalRuntimeState, WalStatusSnapshot,
+    DB_SNAPSHOT_HISTOGRAM_BOUNDS_NANOS,
+};

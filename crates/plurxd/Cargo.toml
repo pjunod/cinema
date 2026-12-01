@@ -19,16 +19,12 @@ repository.workspace = true
 # Separate-process daemon tests bind several loopback listeners, launch real
 # voters, and create media with ffmpeg. Keep them out of the ordinary unit lane;
 # validation targets enable them explicitly where those contracts belong.
-cluster-integration-tests = []
+cluster-integration-tests = ["cluster"]
 
-# The cluster facade's Raft backend (`src/cluster.rs`): Hiqlite/OpenRaft
-# membership, replication and peer calls. Without it the facade has only its
-# standalone backend. In `default` until store selection and the dependency
-# flip land (`docs/cluster/STANDALONE-SQLITE-PORT.md`, slices 3 and 4), so the
-# build and its dependency graph are unchanged; `--no-default-features`
-# checks how far the standalone build reaches.
-cluster = []
-default = ["cluster"]
+# Select this for daemons that are deployed as cluster members. Standalone
+# builds use native SQLite without the Raft storage dependencies.
+cluster = ["plurx-core/hiqlite-store", "dep:hiqlite", "dep:hiqlite-wal"]
+default = []
 
 [dependencies]
 # Production FEL disk RPU authoring and verified readback.
@@ -61,10 +57,10 @@ hyper-util = { version = "0.1", features = [
     "service",
 ] }
 clap = { workspace = true }
-plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
+plurx-core = { path = "../plurx-core" }
 plurx-worker-control = { path = "../plurx-worker-control" }
-hiqlite = { workspace = true }
-hiqlite-wal = { workspace = true }
+hiqlite = { workspace = true, optional = true }
+hiqlite-wal = { workspace = true, optional = true }
 plurx-compat-plex = { path = "../plurx-compat-plex" }
 plurx-compat-jellyfin = { path = "../plurx-compat-jellyfin" }
 serde_urlencoded = { workspace = true }
@@ -169,6 +165,10 @@ required-features = ["cluster-integration-tests"]
 [[test]]
 name = "live_tv_two_node"
 required-features = ["cluster-integration-tests"]
+
+[[test]]
+name = "sharing_daemon_restart"
+required-features = ["cluster"]
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 wat = "=1.261.0"

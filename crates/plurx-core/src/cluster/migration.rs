@@ -5889,10 +5889,8 @@ pub mod status {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     pub use hiqlite::{
-        BoundedWalError, DbSnapshotHistogram, DbSnapshotLastOutcome, DbSnapshotMetricsSnapshot,
-        SnapshotTransportObservation, SnapshotTransportPhase, SnapshotTransportStatus,
-        WalRecoveryObservation, WalRuntimeState, WalStatusSnapshot,
-        DB_SNAPSHOT_HISTOGRAM_BOUNDS_NANOS,
+        BoundedWalError, SnapshotTransportObservation, SnapshotTransportPhase,
+        SnapshotTransportStatus, WalRecoveryObservation, WalRuntimeState, WalStatusSnapshot,
     };
     use hiqlite::{
         Client, DbQuorumWatermark, LocalDbRaftMetrics, LocalDbRaftSnapshot, LocalDbSnapshotMetrics,
@@ -5941,7 +5939,10 @@ pub mod status {
     const QUORUM_CONFIRMATIONS: usize = 6;
 
     pub use crate::cluster::replication_status::{
-        ReplicationBackend, ReplicationHealth, ReplicationStatus,
+        DbSnapshotHistogram, DbSnapshotLastOutcome, DbSnapshotMetricsSnapshot,
+        PassiveRaftMetricsView, PassiveRaftSample, QuorumWatermarkSample, ReplicationBackend,
+        ReplicationHealth, ReplicationStatus, StateMachineBytes,
+        DB_SNAPSHOT_HISTOGRAM_BOUNDS_NANOS,
     };
 
     /// Backend-neutral facts needed to classify one replicated-store sample.
@@ -5962,60 +5963,6 @@ pub mod status {
         /// Leader-known match index for every other voter. `None` means the leader
         /// has not observed that voter at any index yet. Followers have no map.
         pub peer_matched_indexes: Option<Vec<Option<u64>>>,
-    }
-
-    /// One coherent local Raft sample. `last_applied_index` is intentionally
-    /// not described as a commit index: OpenRaft's local watch does not prove a
-    /// quorum watermark on a follower.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct PassiveRaftSample {
-        pub node_id: u64,
-        pub current_term: u64,
-        pub leader_id: Option<u64>,
-        pub last_applied_index: Option<u64>,
-        pub leader_known: bool,
-        pub is_leader: bool,
-    }
-
-    /// Privacy-safe projection of the latest quorum-confirmed commit proof.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct QuorumWatermarkSample {
-        pub committed_index: u64,
-        pub apply_lag_entries: Option<u64>,
-    }
-
-    /// Fixed-cardinality sizes sampled from this process's local Hiqlite tree.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct StateMachineBytes {
-        pub db: u64,
-        pub wal: u64,
-        pub snapshots: u64,
-        pub logs: u64,
-    }
-
-    /// Store-free view consumed by the Prometheus handler.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct PassiveRaftMetricsView {
-        pub local_source: bool,
-        pub sample: Option<PassiveRaftSample>,
-        pub age_seconds: Option<u64>,
-        pub valid: bool,
-        pub errors: u64,
-        pub leader_changes: u64,
-        pub watermark_source: bool,
-        /// `true` only when this proof is bound to this process's local Raft
-        /// term, leader observation, epoch, and applied index. A remote
-        /// authority-only proof must never be used for a bounded replica read.
-        pub watermark_requires_local_binding: bool,
-        pub watermark: Option<QuorumWatermarkSample>,
-        pub watermark_age_millis: Option<u64>,
-        pub watermark_valid: bool,
-        /// The current watermark source implements this binary's bounded
-        /// local-read protocol. False keeps rolling upgrades on Authority.
-        pub watermark_local_reads_supported: bool,
-        pub watermark_errors: u64,
-        pub snapshot_metrics: Option<DbSnapshotMetricsSnapshot>,
-        pub state_machine_bytes: Option<StateMachineBytes>,
     }
 
     /// One quorum proof, captured while this node was eligible to serve on it.
@@ -6918,7 +6865,9 @@ pub mod status {
                             && watermark_local_read_protocol_version
                                 == hiqlite::DB_LOCAL_READ_PROTOCOL_VERSION,
                         watermark_errors,
-                        snapshot_metrics: self.snapshot_metrics.map(|metrics| metrics.snapshot()),
+                        snapshot_metrics: self
+                            .snapshot_metrics
+                            .map(|metrics| metrics.snapshot().into()),
                         state_machine_bytes: state_machine_bytes_present.then_some(
                             StateMachineBytes {
                                 db: state_machine_db_bytes,
