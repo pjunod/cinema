@@ -8,6 +8,7 @@ use crate::adaptive_resources::physical_graph::{
 };
 use crate::process::fixed_planning_engine::{
     package::FixedEnginePackage, FixedEngineNativeCompletion, FixedEngineNativeFailure,
+    FixedEnginePrelaunchClose,
 };
 use crate::process::fixed_probe::{
     AdmittedProbeCompletion, AdmittedProbeNativeFailure, DecodeFactError,
@@ -37,6 +38,7 @@ pub(super) struct PlanningTasks {
     engine_report: Option<FixedEngineReportData>,
     pub(super) probe_closed: Option<FixedProbeNativeClosure>,
     pub(super) engine_closed: Option<FixedEngineNativeClosure>,
+    pub(super) engine_prelaunch_close: Option<FixedEnginePrelaunchClose>,
     /// Bounded audit observations captured at join, before report data
     /// moves to M. They stay charged under P until its settlement.
     pub(super) probe_observed: Option<v2::FixedProbeDiscoverTaskObservedV1>,
@@ -75,6 +77,8 @@ pub(super) enum PlanningNativeState {
     Uncertain,
     /// Both original closures and their audit observations are retained.
     Joined,
+    /// The probe joined and the original engine closed after preflight refused.
+    EnginePrelaunchRefused,
     /// Entered and nothing pending, but a closure is missing (bookkeeping
     /// defect). Refused without a durable hold.
     Incomplete,
@@ -98,6 +102,7 @@ impl PlanningTasks {
             || self.engine_report.is_some()
             || self.probe_closed.is_some()
             || self.engine_closed.is_some()
+            || self.engine_prelaunch_close.is_some()
             || self.probe_observed.is_some()
             || self.engine_observed.is_some()
             || self.source.is_some()
@@ -136,6 +141,7 @@ impl PlanningTasks {
             || self.engine_report.is_some()
             || self.probe_closed.is_some()
             || self.engine_closed.is_some()
+            || self.engine_prelaunch_close.is_some()
             || self.probe_observed.is_some()
             || self.engine_observed.is_some()
             || self.root_observations.iter().any(|o| o.committed)
@@ -192,6 +198,13 @@ impl PlanningTasks {
             || self.source.is_some()
         {
             PlanningNativeState::Pending
+        } else if self.probe_closed.is_some()
+            && self.probe_observed.is_some()
+            && self.engine_prelaunch_close.is_some()
+            && self.engine_closed.is_none()
+            && self.engine_observed.is_none()
+        {
+            PlanningNativeState::EnginePrelaunchRefused
         } else if self.probe_closed.is_some()
             && self.engine_closed.is_some()
             && self.probe_observed.is_some()
@@ -616,6 +629,7 @@ impl PreparedPlanningTasks {
             engine_report: None,
             probe_closed: None,
             engine_closed: None,
+            engine_prelaunch_close: None,
             unknown: false,
             entered: false,
             probe_join_operation: None,
@@ -1012,7 +1026,7 @@ impl NodeResourceRuntime {
                     task.engine_never_entered = Some(JoinedPlanningTaskNeverEntered(absent));
                     None
                 }
-                Ok(EngineTaskOutcome::Native(Err(failure))) => {
+                Ok(EngineTaskOutcome::Native(Err(mut failure))) => {
                     tracing::debug!(
                         phase = ?failure.phase,
                         kind = ?failure.error.kind(),
@@ -1023,12 +1037,19 @@ impl NodeResourceRuntime {
                         "original planning engine native failure: phase={:?}, error={:?}",
                         failure.phase, failure.error
                     );
-                    task.engine_failure = Some(failure);
-                    task.unknown = true;
-                    hold_error = self
-                        .retain_planning_uncertainty(binding)
-                        .err()
-                        .or(hold_error);
+                    if let Some(close) = failure
+                        .take_prelaunch_close()
+                        .filter(|_| task.probe_closed.is_some() && task.probe_observed.is_some())
+                    {
+                        task.engine_prelaunch_close = Some(close);
+                    } else {
+                        task.engine_failure = Some(failure);
+                        task.unknown = true;
+                        hold_error = self
+                            .retain_planning_uncertainty(binding)
+                            .err()
+                            .or(hold_error);
+                    }
                     None
                 }
                 _ => {
@@ -1063,6 +1084,12 @@ impl NodeResourceRuntime {
         // turn partial completion into a successful planning report.
         if task.unknown {
             return Err(hold_error.unwrap_or(OperationError::State));
+        }
+        if task.engine_prelaunch_close.is_some() {
+            // A positively closed probe alone cannot publish a planning report.
+            task.probe_report = None;
+            task.source = None;
+            return Err(OperationError::State);
         }
         let probe = task.probe_report.take().ok_or(OperationError::State)?;
         let engine = task.engine_report.take().ok_or(OperationError::State)?;

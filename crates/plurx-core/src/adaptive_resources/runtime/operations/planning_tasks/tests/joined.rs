@@ -176,6 +176,118 @@ async fn ordinary_planning_keeps_its_engine_when_a_sealed_package_is_installed()
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires the isolated native cgroup, audited package and authored HEVC control"]
+async fn sealed_engine_prelaunch_drift_settles_after_the_original_probe_joins() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir().expect("durable test scratch");
+    let delegated =
+        PathBuf::from(std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private native cgroup"));
+    let ffmpeg = native_tool(
+        "PLURX_TEST_AUDITED_FFMPEG",
+        "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+    );
+    let ffprobe = bound_ffprobe();
+    let source = PathBuf::from(
+        std::env::var_os("PLURX_QUAL_FEL_AUTHORED_SOURCE").expect("authored HEVC control"),
+    );
+    let metadata = std::fs::metadata(&source).expect("original source metadata");
+    let mut runtime = fixture_runtime(root.path());
+    let startup = Arc::get_mut(&mut runtime).expect("unshared runtime at startup");
+    startup.rendition_root = Some(root.path().to_owned());
+    startup
+        .configure_finite_native_root(Some(delegated.clone()), None)
+        .expect("inspect dedicated planning parent");
+    startup
+        .configure_fixed_planning_engine_package(ffmpeg.to_str().expect("audited locator"))
+        .expect("load audited package");
+    startup.change_expected_dependency_for_test();
+
+    let mut request = fixture_request(
+        root.path(),
+        ffprobe.to_string_lossy().into_owned(),
+        ffmpeg.to_string_lossy().into_owned(),
+    );
+    request.source.path = source;
+    request.source.scanner_size = i64::try_from(metadata.len()).unwrap();
+    request.source.scanner_mtime = metadata.mtime();
+    request.selected_stream = ProbeStreamSelection::Absolute(0);
+    request.prearm_hevc_configuration = true;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut owner = runtime
+        .prepare_adaptive_fixed_planning_probe(request, deadline)
+        .await
+        .expect("reserve original contained probe and engine");
+    let application = owner.take_application_lease(64).expect("original M alias");
+    let selection = plan::original_preparation_for_test(&owner);
+    owner
+        .prepare_inputs(deadline)
+        .await
+        .expect("acquire original source");
+    assert!(owner.collect_and_refine(deadline).await.is_err());
+    let identities = runtime
+        .fixture_joined_probe_identities(&selection)
+        .await
+        .expect("three original probe roots positively joined");
+    assert_ne!(identities[0], identities[1]);
+    assert_ne!(identities[0], identities[2]);
+    assert_ne!(identities[1], identities[2]);
+    {
+        let bundle = selection.state.lock().await;
+        let tasks = bundle.roles[0].planning_tasks.as_ref().unwrap();
+        assert_eq!(
+            tasks.native_state(),
+            PlanningNativeState::EnginePrelaunchRefused
+        );
+        let proof = tasks.engine_prelaunch_close.as_ref().unwrap();
+        assert_eq!(
+            proof.closed_file_prefix(),
+            2,
+            "producer and first provider closed"
+        );
+        assert!(tasks.engine_observed.is_none());
+    }
+    assert!(
+        !std::fs::read_dir(&delegated).unwrap().any(|child| {
+            child
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("plurx-")
+        }),
+        "all original native leaves are gone"
+    );
+    owner
+        .finish_native(deadline)
+        .await
+        .expect("journal settles original P");
+    assert_only_m_survives(&runtime, &selection).await;
+    assert_eq!(runtime.accounting().unwrap().used.processes, 0);
+
+    let mut cleanup = owner.into_cleanup();
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(20),
+        cleanup.finish_retirement(deadline),
+    )
+    .await;
+    assert!(
+        !matches!(blocked, Ok(Ok(()))),
+        "the actual M alias retains its charge"
+    );
+    drop(application);
+    drop(selection);
+    cleanup
+        .finish_retirement(deadline)
+        .await
+        .expect("original M closes");
+    assert!(cleanup.known_closed());
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        ResourceVector::default()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn joined_planning_native_settles_seven_members_once_and_keeps_m_until_last_alias() {
     let root = tempfile::tempdir().expect("durable test scratch");

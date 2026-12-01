@@ -181,6 +181,17 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(super) fn change_expected_dependency_for_test(&mut self) {
+        let package = self
+            .native_root
+            .as_mut()
+            .and_then(|root| root.engine_package.as_mut())
+            .and_then(Arc::get_mut)
+            .expect("unique installed test package");
+        package.change_expected_dependency_for_test();
+    }
+
     pub(super) fn fixed_planning_engine_package(&self) -> Option<Arc<FixedEnginePackage>> {
         self.native_root.as_ref()?.engine_package.clone()
     }

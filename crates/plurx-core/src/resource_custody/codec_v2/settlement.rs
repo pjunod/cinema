@@ -318,6 +318,14 @@ pub(crate) enum ClosedFact {
         plan_sha256: String,
         join_operation_id: Id,
     },
+    /// Preflight closed the original file-slot prefix and hash buffer before
+    /// either native root or its pipes entered. The remaining slots were unused.
+    FixedPlanningEnginePrelaunchRefusedV1 {
+        member_id: Id,
+        plan_sha256: String,
+        join_operation_id: Id,
+        closed_file_prefix: u16,
+    },
     FixedPlanningEngineTaskNeverAcquiredV1 {
         task: FixedPlanningEngineTaskV1,
         operation_id: Id,
@@ -920,6 +928,21 @@ where
                 }
                 (
                     MemberPlan::FixedPlanningEngineTaskV1 { task, .. },
+                    ClosedFact::FixedPlanningEnginePrelaunchRefusedV1 {
+                        member_id, plan_sha256, join_operation_id, closed_file_prefix,
+                    },
+                ) if *member_id == task.member_id && envelope.observed.is_none()
+                    && !join_operation_id.uuid().is_nil()
+                    && *plan_sha256 == fixed_probe::engine_task_plan_sha256(task)?
+                    && (1..=250).contains(closed_file_prefix)
+                    && usize::from(*closed_file_prefix) <= task.file_slots.len() => {
+                    validate_engine_prelaunch_join(value, *join_operation_id)?;
+                    validate_unentered_planning_roots(
+                        value, [task.version_root_member_id, task.dependency_root_member_id],
+                    )?;
+                }
+                (
+                    MemberPlan::FixedPlanningEngineTaskV1 { task, .. },
                     ClosedFact::FixedPlanningEngineTaskNeverAcquiredV1 { task: closed, operation_id },
                 ) if task == closed
                     && envelope.observed.is_none()
@@ -1374,6 +1397,35 @@ fn validate_unentered_probe_child<'a>(
     Ok(())
 }
 
+fn validate_engine_prelaunch_join(settlement: &Settlement, join: Id) -> Result<(), CustodyError> {
+    validate_registered_join_operation(settlement, join)?;
+    let mut probe_joins = settlement
+        .members
+        .iter()
+        .filter_map(|disposition| match disposition {
+            MemberDisposition::Closed {
+                fact:
+                    ClosedFact::FixedProbeDiscoverTaskV1 {
+                        join_operation_id, ..
+                    }
+                    | ClosedFact::FixedProbeDiscoverTaskV2 {
+                        join_operation_id, ..
+                    },
+                ..
+            } => Some(*join_operation_id),
+            _ => None,
+        });
+    let probe_join = probe_joins.next().ok_or_else(codec::invalid)?;
+    if probe_join == join
+        || probe_join == settlement.operation_id
+        || probe_join.uuid().is_nil()
+        || probe_joins.next().is_some()
+    {
+        return Err(codec::invalid());
+    }
+    Ok(())
+}
+
 fn validate_registered_join_operation(
     settlement: &Settlement,
     join: Id,
@@ -1383,7 +1435,8 @@ fn validate_registered_join_operation(
     if join == settlement.operation_id || settlement.members.iter().filter(|member| matches!(member,
         MemberDisposition::Closed { fact: ClosedFact::FixedProbeDiscoverTaskNeverEnteredV1 { join_operation_id, .. }
             | ClosedFact::FixedProbeDiscoverTaskNeverEnteredV2 { join_operation_id, .. }
-            | ClosedFact::FixedPlanningEngineTaskNeverEnteredV1 { join_operation_id, .. }, .. }
+            | ClosedFact::FixedPlanningEngineTaskNeverEnteredV1 { join_operation_id, .. }
+            | ClosedFact::FixedPlanningEnginePrelaunchRefusedV1 { join_operation_id, .. }, .. }
                 if *join_operation_id == join)).count() != 1 { return Err(codec::invalid()); }
     Ok(())
 }

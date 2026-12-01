@@ -211,6 +211,18 @@ pub(crate) struct FixedEngineNativeCompletion {
     pub(crate) hash_buffer: FixedEngineHashBufferClosed,
 }
 
+/// Both version and dependency roots stayed unentered. The engine collector
+/// matched and positively closed every File it opened, in the original plan's
+/// contiguous file-slot prefix, and released its charged hash buffer.
+pub(crate) struct FixedEnginePrelaunchClose {
+    closed_file_prefix: u16,
+}
+impl FixedEnginePrelaunchClose {
+    pub(crate) fn closed_file_prefix(&self) -> u16 {
+        self.closed_file_prefix
+    }
+}
+
 /// An error is kept in the original P task book. This type intentionally has
 /// no clone or positive-close conversion: a partially entered native command
 /// must remain charged until its original handles are resolved.
@@ -225,6 +237,7 @@ pub(crate) struct FixedEngineNativeFailure {
     hash_buffer: Option<FixedEngineHashBufferClosed>,
     live_file: Option<BoundEngineFile>,
     held_package: Option<PreparedEnginePackage>,
+    prelaunch_close: Option<FixedEnginePrelaunchClose>,
     sealed_command: Option<Box<native::SealedEngineCustody>>,
     live_hash_buffer: Option<BoundHashBuffer>,
     cleanup_closed_file: Option<(Uuid, Uuid, PathBuf)>,
@@ -391,6 +404,7 @@ impl FixedEngineNativeFailure {
             hash_buffer: None,
             live_file: None,
             held_package: None,
+            prelaunch_close: None,
             sealed_command: None,
             live_hash_buffer: None,
             cleanup_closed_file: None,
@@ -442,6 +456,69 @@ impl FixedEngineNativeFailure {
             self.uncertain_native_fds.push(raw);
         }
         self
+    }
+
+    pub(crate) fn take_prelaunch_close(&mut self) -> Option<FixedEnginePrelaunchClose> {
+        self.prelaunch_close.take()
+    }
+
+    /// Called only when the admitted package's preflight refused, before
+    /// either engine root or any of its pipes could have entered.
+    fn close_refused_package(&mut self, task: &FixedPlanningEngineTaskV1) -> io::Result<()> {
+        let package = self
+            .held_package
+            .as_mut()
+            .ok_or_else(|| io::Error::other("original engine package custody is missing"))?;
+        let producer = self
+            .live_file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("original engine producer custody is missing"))?;
+        let buffer = package
+            .buffer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("original engine hash buffer custody is missing"))?;
+        let original_files =
+            std::iter::once(producer).chain(package.files.iter().map(|file| &file.owner));
+        let used = package.files.len() + 1;
+        if used > task.file_slots.len()
+            || used > FIXED_PLANNING_ENGINE_MAX_OBJECTS
+            || original_files.zip(&task.file_slots).any(|(file, slot)| {
+                file.owner_id != slot.owner_id.uuid()
+                    || file.close_operation_id != slot.close_operation_id.uuid()
+            })
+            || buffer.owner_id != task.hash_buffer_owner_id.uuid()
+            || buffer.close_operation_id != task.hash_buffer_close_operation_id.uuid()
+        {
+            return Err(io::Error::other(
+                "preflight file custody differs from its original plan",
+            ));
+        }
+        let closed_file_prefix = u16::try_from(used).map_err(io::Error::other)?;
+        let producer = self
+            .live_file
+            .take()
+            .expect("original producer verified above");
+        for file in std::iter::once(producer).chain(package.files.drain(..).map(|file| file.owner))
+        {
+            if let Err((error, raw)) = checked_close_owned_fd(file.file.into()) {
+                self.uncertain_native_fds.push(raw);
+                // Continue closing the other original handles, but withhold
+                // the proof if any checked close was indeterminate.
+                self.error = error;
+            }
+        }
+        let package = self
+            .held_package
+            .take()
+            .expect("original package verified above");
+        self.hash_buffer = package.buffer.map(BoundHashBuffer::checked_close);
+        if !self.uncertain_native_fds.is_empty() {
+            return Err(io::Error::other(
+                "an original preflight descriptor close was uncertain",
+            ));
+        }
+        self.prelaunch_close = Some(FixedEnginePrelaunchClose { closed_file_prefix });
+        Ok(())
     }
 
     /// Maintenance may retry this on the already-entered original P owner.
@@ -1396,13 +1473,17 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
             deadline,
             continuous.as_ref(),
         ) {
-            return Err(FixedEngineNativeFailure::at(
+            let mut failure = FixedEngineNativeFailure::at(
                 error,
                 FixedEngineFailurePhase::BeforeNativeEntry,
                 None,
             )
             .with_live_file(producer_file)
-            .with_held_package(held_package));
+            .with_held_package(held_package);
+            if let Err(error) = failure.close_refused_package(&task) {
+                tracing::warn!(%error, "original sealed engine preflight cleanup is uncertain");
+            }
+            return Err(failure);
         }
     }
     let sealed = native_factory
@@ -1774,9 +1855,13 @@ mod tests {
                 .with_live_file(producer)
                 .with_held_package(Some(held));
         failure
-            .retry_cleanup(deadline)
-            .await
+            .close_refused_package(&task)
             .expect("close originals");
+        let proof = failure
+            .take_prelaunch_close()
+            .expect("checked original close");
+        assert_eq!(proof.closed_file_prefix(), 3);
+        assert!(failure.take_prelaunch_close().is_none());
         assert!(failure.live_file.is_none() && failure.held_package.is_none());
         assert!(failure.command.is_none() && failure.uncertain_native_fds.is_empty());
         assert!(failure.hash_buffer.is_some());

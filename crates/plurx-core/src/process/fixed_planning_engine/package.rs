@@ -46,6 +46,16 @@ pub(crate) struct FixedEnginePackage {
 }
 
 impl FixedEnginePackage {
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) fn change_expected_dependency_for_test(&mut self) {
+        let (_, digest) = self
+            .objects
+            .iter_mut()
+            .find(|(path, _)| **path != self.producer)
+            .expect("audited package includes a system provider");
+        digest[0] ^= 1;
+    }
+
     pub(crate) fn interpreter(&self) -> &Path {
         &self.interpreter
     }
