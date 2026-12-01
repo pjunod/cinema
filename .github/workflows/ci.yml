@@ -630,7 +630,7 @@ jobs:
           done
       - name: Capture mounted runner workspace owner
         run: |
-          # Forgejo v13.1.0 provisions paired random job volumes and deletes
+          # Forgejo provisions paired random job volumes and deletes
           # both on cleanup (BindWorkdir=false, ReuseContainers=false).
           # Persistent host binds still require their actual non-root owner.
           ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
@@ -648,8 +648,9 @@ jobs:
               work, act = direct(workspace), direct(act_path)
               if work is None or act is None or work[0] == act[0]:
                   return False
-              match = re.fullmatch(r"/var/lib/docker/volumes/([0-9a-f]{32})/_data", work[3])
-              if match is None or act[3] != "/var/lib/docker/volumes/" + match[1] + "-env/_data":
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
                   return False
               try:
                   wi, ai = work.index("-"), act.index("-")
@@ -1482,7 +1483,7 @@ jobs:
           done
       - name: Capture mounted runner workspace owner
         run: |
-          # Forgejo v13.1.0 provisions paired random job volumes and deletes
+          # Forgejo provisions paired random job volumes and deletes
           # both on cleanup (BindWorkdir=false, ReuseContainers=false).
           # Persistent host binds still require their actual non-root owner.
           ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
@@ -1500,8 +1501,9 @@ jobs:
               work, act = direct(workspace), direct(act_path)
               if work is None or act is None or work[0] == act[0]:
                   return False
-              match = re.fullmatch(r"/var/lib/docker/volumes/([0-9a-f]{32})/_data", work[3])
-              if match is None or act[3] != "/var/lib/docker/volumes/" + match[1] + "-env/_data":
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
                   return False
               try:
                   wi, ai = work.index("-"), act.index("-")
@@ -1664,7 +1666,7 @@ jobs:
           done
       - name: Capture mounted runner workspace owner
         run: |
-          # Forgejo v13.1.0 provisions paired random job volumes and deletes
+          # Forgejo provisions paired random job volumes and deletes
           # both on cleanup (BindWorkdir=false, ReuseContainers=false).
           # Persistent host binds still require their actual non-root owner.
           ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
@@ -1682,8 +1684,9 @@ jobs:
               work, act = direct(workspace), direct(act_path)
               if work is None or act is None or work[0] == act[0]:
                   return False
-              match = re.fullmatch(r"/var/lib/docker/volumes/([0-9a-f]{32})/_data", work[3])
-              if match is None or act[3] != "/var/lib/docker/volumes/" + match[1] + "-env/_data":
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
                   return False
               try:
                   wi, ai = work.index("-"), act.index("-")
@@ -1834,7 +1837,7 @@ jobs:
           done
       - name: Capture mounted runner workspace owner
         run: |
-          # Forgejo v13.1.0 provisions paired random job volumes and deletes
+          # Forgejo provisions paired random job volumes and deletes
           # both on cleanup (BindWorkdir=false, ReuseContainers=false).
           # Persistent host binds still require their actual non-root owner.
           ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
@@ -1852,8 +1855,9 @@ jobs:
               work, act = direct(workspace), direct(act_path)
               if work is None or act is None or work[0] == act[0]:
                   return False
-              match = re.fullmatch(r"/var/lib/docker/volumes/([0-9a-f]{32})/_data", work[3])
-              if match is None or act[3] != "/var/lib/docker/volumes/" + match[1] + "-env/_data":
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
                   return False
               try:
                   wi, ai = work.index("-"), act.index("-")

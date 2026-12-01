@@ -1,6 +1,8 @@
 //! Exact-auth worker endpoints for cluster-owned HLS sessions.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -1460,37 +1462,45 @@ pub(crate) async fn relay(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(mut request) = serde_json::from_slice::<RelayRequest>(&body)
+    let Some(request) = serde_json::from_slice::<RelayRequest>(&body)
         .ok()
         .filter(RelayRequest::is_valid)
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let authorization = if matches!(
-        &request.resource,
-        RelayResource::Delete | RelayResource::PassivePresence { .. }
-    ) {
-        authorize(&state, &headers, RELAY_PATH, &body).await
-    } else {
+    let authorization = if request.resource.is_read() {
         authorize_read(&state, &headers, RELAY_PATH, &body).await
+    } else {
+        authorize(&state, &headers, RELAY_PATH, &body).await
     };
     if let Err(status) = authorization {
         return status.into_response();
     }
+    relay_authorized(&state, request).await
+}
+
+async fn relay_authorized(state: &AppState, mut request: RelayRequest) -> Response {
     // There is no relay capability/version negotiation yet. A legacy sender
     // can supply Range without the newer If-Range proof, so the receiver must
     // independently downgrade every unversioned relay to a full response.
     // Exact authentication was checked against the original wire body above.
     request = sanitize_unversioned_relay(request);
-    let now = Instant::now();
+    let now = tokio::time::Instant::now().into_std();
     let Some(budget) = request.owner_budget_at(unix_ms()) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let request_deadline = now + budget;
-    let media_resource = !matches!(
-        &request.resource,
-        RelayResource::Status | RelayResource::Delete | RelayResource::PassivePresence { .. }
-    );
+    if request.resource.is_read() {
+        super::hls::fence::hold_for_outage_resolution(state, Some(request_deadline)).await;
+        if !state.cluster.authority().state().ready {
+            return super::hls::serving_fenced_error().into_response();
+        }
+        if tokio::time::Instant::now().into_std() >= request_deadline {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+    let media_resource =
+        request.resource.is_read() && !matches!(request.resource, RelayResource::Status);
     let resolution = if media_resource {
         state
             .media_sessions
@@ -1536,7 +1546,7 @@ pub(crate) async fn relay(
     {
         return status.into_response();
     }
-    super::hls::relay_local(&state, request).await
+    super::hls::relay_local(state, request, request_deadline).await
 }
 
 fn sanitize_unversioned_relay(mut request: RelayRequest) -> RelayRequest {
@@ -2447,6 +2457,54 @@ mod tests {
         assert_ne!(recovered_generation, first_generation);
         assert!(authority.is_current(recovered_generation));
         assert!(!authority.is_current(first_generation));
+    }
+
+    #[tokio::test]
+    async fn relayed_hls_read_waits_for_owner_recovery_before_resolving_the_route() {
+        let (_app, state) = super::super::tests::test_app_with_state();
+        let _owner = tokio::spawn(
+            std::sync::Arc::clone(&state.transcode)
+                .serving_fence_loop(state.cluster.test_fence().subscribe()),
+        );
+        state.transcode.outage_owner_started().await;
+        state.cluster.test_fence().validation_set_ready(false).await;
+
+        let request = || RelayRequest {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resource: RelayResource::Status,
+            deadline_unix_ms: unix_ms().saturating_add(4_000),
+            headers: Default::default(),
+        };
+        {
+            let read = relay_authorized(&state, request());
+            tokio::pin!(read);
+            assert!(
+                futures_util::poll!(read.as_mut()).is_pending(),
+                "the relay must wait while its owner is fenced"
+            );
+            state.cluster.test_fence().validation_set_ready(true).await;
+            // The recovered owner must consult the real Store before reporting
+            // absence. The route deadline uses both standard and Tokio clocks.
+            assert_eq!(read.await.status(), StatusCode::NOT_FOUND);
+        }
+
+        state.cluster.test_fence().validation_set_ready(false).await;
+        tokio::time::pause();
+        let mut short_request = request();
+        let allowance = plurx_core::cluster::timing::media::RELAY_DEADLINE_CLOCK_SKEW_ALLOWANCE;
+        let held_budget = Duration::from_millis(250);
+        let wire_budget = allowance + held_budget;
+        short_request.deadline_unix_ms = unix_ms().saturating_add(wire_budget.as_millis() as i64);
+        let held_read = relay_authorized(&state, short_request);
+        tokio::pin!(held_read);
+        assert!(futures_util::poll!(held_read.as_mut()).is_pending());
+        // Allow for Tokio's millisecond timer rounding without allowing the
+        // held read to wait for the five-second outage grace.
+        let response = tokio::time::timeout(held_budget + Duration::from_millis(2), held_read)
+            .await
+            .expect("held read must finish within its wire budget");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(relay_error_body(response).await["code"], "serving_fenced");
     }
 
     #[tokio::test]
