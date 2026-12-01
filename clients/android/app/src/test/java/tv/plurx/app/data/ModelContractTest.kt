@@ -177,6 +177,9 @@ class ModelContractTest {
         assertEquals("On a node", work.stages[1].detail)
         assertEquals(1000L, work.stages[0].at_ms)
         assertTrue(work.admin!!.cancellable)
+        assertEquals(false, work.admin?.prioritizable)
+        val queued = json.decodeFromString<EnhancementWork>("""{"job_id":"j","state":"queued","admin":{"prioritizable":true}}""")
+        assertTrue(queued.admin!!.prioritizable)
         val viewer = json.decodeFromString<EnhancementWork>("""{"job_id":"j","admin":null}""")
         assertNull(viewer.admin)
     }

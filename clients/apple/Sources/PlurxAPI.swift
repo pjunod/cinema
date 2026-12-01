@@ -564,6 +564,13 @@ struct PlurxAPI {
         return try await get("enhancement-work/\(encoded)")
     }
 
+    /// Admin only: move a queued enhancement ahead of ordinary analysis.
+    func prioritizeClusterJob(id: String) async throws {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: allowed) ?? id
+        try await postNoContent("cluster/jobs/\(encoded)/prioritize", body: EmptyBody())
+    }
+
     /// Admin only: idempotent cooperative cancellation.
     func cancelClusterJob(id: String) async throws {
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
