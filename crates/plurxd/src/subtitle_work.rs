@@ -223,14 +223,16 @@ impl JobManager {
             return false;
         };
         let cancellation = original.pressure.cancel.clone();
-        self.run_subtitle_work(
-            job,
-            active,
-            transcode.runtime_cache_dir(),
-            Some((transcode, &admission)),
-            original,
-            cancellation,
-        )
+        box_background_work(|| {
+            self.run_subtitle_work(
+                job,
+                active,
+                transcode.runtime_cache_dir(),
+                Some((transcode, &admission)),
+                original,
+                cancellation,
+            )
+        })
         .await;
         true
     }
@@ -291,8 +293,10 @@ impl JobManager {
         // cleanup from this same worker, which still owns the job and permit.
         let _demand = cancellation.clone().drop_guard();
         tokio::spawn(async move {
-            jobs.run_subtitle_work(job, active, &runtime_cache, None, original, cancellation)
-                .await
+            box_background_work(|| {
+                jobs.run_subtitle_work(job, active, &runtime_cache, None, original, cancellation)
+            })
+            .await
         })
         .await
         .unwrap_or(false)
@@ -356,12 +360,14 @@ impl JobManager {
                     fence.source_budget(),
                     plurx_core::process::bounded::cancellable(
                         cancellation.clone(),
-                        self.resolve_durable_subtitle(
-                            &request,
-                            runtime_cache,
-                            &fence,
-                            &cancellation,
-                        ),
+                        box_background_work(|| {
+                            self.resolve_durable_subtitle(
+                                &request,
+                                runtime_cache,
+                                &fence,
+                                &cancellation,
+                            )
+                        }),
                     ),
                 );
                 let work = bounded::with_original_work_keeper(keeper, work);

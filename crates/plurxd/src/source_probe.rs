@@ -95,6 +95,9 @@ use plurx_core::{
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::state::box_background_work;
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -214,13 +217,15 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         #[cfg(target_os = "linux")]
         if title.is_none() && !shutdown.is_cancelled() {
             let requested = state.transcode.playback_qualification_requested();
-            let admission = title_work::TitleTask::start(
-                &state,
-                &boot,
-                &mut title_cursor,
-                &mut live_title_after,
-                title_work::TitleDispatch::Playback,
-            );
+            let admission = box_background_work(|| {
+                title_work::TitleTask::start(
+                    &state,
+                    &boot,
+                    &mut title_cursor,
+                    &mut live_title_after,
+                    title_work::TitleDispatch::Playback,
+                )
+            });
             match drive_playback_admission(admission, requested, &mut refit, &shutdown).await {
                 Some(Ok(work)) => title = work,
                 Some(Err(error)) => {
@@ -266,13 +271,15 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         #[cfg(target_os = "linux")]
         if title.is_none() && refit.is_none() && !yielded && !shutdown.is_cancelled() {
             if let Some(file_id) = state.transcode.take_due_native_fel_prewarm() {
-                match title_work::TitleTask::start(
-                    &state,
-                    &boot,
-                    &mut title_cursor,
-                    &mut live_title_after,
-                    title_work::TitleDispatch::NativePrewarm(file_id),
-                )
+                match box_background_work(|| {
+                    title_work::TitleTask::start(
+                        &state,
+                        &boot,
+                        &mut title_cursor,
+                        &mut live_title_after,
+                        title_work::TitleDispatch::NativePrewarm(file_id),
+                    )
+                })
                 .await
                 {
                     Ok(work) => title = work,
@@ -286,14 +293,16 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if title.is_none() && refit.is_none() && !yielded && !shutdown.is_cancelled() {
             match prepared.next(state.store.as_ref(), now_ms()).await {
-                Ok(Some(file_id)) => match title_work::TitleTask::start(
-                    &state,
-                    &boot,
-                    &mut title_cursor,
-                    #[cfg(target_os = "linux")]
-                    &mut live_title_after,
-                    title_work::TitleDispatch::Prepared(file_id),
-                )
+                Ok(Some(file_id)) => match box_background_work(|| {
+                    title_work::TitleTask::start(
+                        &state,
+                        &boot,
+                        &mut title_cursor,
+                        #[cfg(target_os = "linux")]
+                        &mut live_title_after,
+                        title_work::TitleDispatch::Prepared(file_id),
+                    )
+                })
                 .await
                 {
                     Ok(Some(work)) => title = Some(work),
@@ -333,14 +342,16 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             && !published
             && !shutdown.is_cancelled()
         {
-            match title_work::TitleTask::start(
-                &state,
-                &boot,
-                &mut title_cursor,
-                #[cfg(target_os = "linux")]
-                &mut live_title_after,
-                title_work::TitleDispatch::Maintenance,
-            )
+            match box_background_work(|| {
+                title_work::TitleTask::start(
+                    &state,
+                    &boot,
+                    &mut title_cursor,
+                    #[cfg(target_os = "linux")]
+                    &mut live_title_after,
+                    title_work::TitleDispatch::Maintenance,
+                )
+            })
             .await
             {
                 Ok(work) => title = work,

@@ -16,7 +16,7 @@ use plurx_core::playback::picture::{
     picture_outlook, DeliveredPicture, PictureFacts, PictureOutlook, SourcePicture, TitleScan,
     UpgradeOutlook,
 };
-use plurx_core::playback::{Decision, DeviceCaps, PlaybackMethod};
+use plurx_core::playback::{Decision, DeviceCaps};
 use plurx_core::store::background_jobs::{JobKind, JobState};
 
 use crate::state::AppState;
@@ -121,6 +121,7 @@ async fn upgrade_outlook(
     caps: Option<&DeviceCaps>,
     probe_json: Option<&str>,
 ) -> UpgradeOutlook {
+    use plurx_core::playback::PlaybackMethod;
     use plurx_core::transcode::dv_processing::{
         processed_destination, DvDestination, ProcessedDestination,
     };
