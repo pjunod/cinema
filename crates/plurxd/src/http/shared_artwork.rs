@@ -198,6 +198,27 @@ pub(super) fn asset_response(
     );
     Ok(response)
 }
+pub(super) fn poster_cache_key(
+    summary: &plurx_core::sharing::ImportSummary,
+    kind: plurx_core::sharing_artwork::ArtKind,
+    variant: ArtVariant,
+    revision: Option<&str>,
+) -> Option<String> {
+    use plurx_core::sharing_artwork::ArtKind;
+    use sha2::{Digest, Sha256};
+
+    if kind != ArtKind::Poster || variant != ArtVariant::W300 {
+        return None;
+    }
+    Some(hex::encode(Sha256::digest(format!(
+        "shared-poster-v1:{}:{}:{}:{}",
+        summary.remote_grant_id?,
+        summary.lifecycle_generation,
+        summary.assignment_generation,
+        revision.filter(|value| crate::sharing_client::valid_poster_revision(value))?
+    ))))
+}
+
 pub(super) async fn source(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -224,6 +245,13 @@ pub(super) async fn source(
             || !super::shared_library::source_art_scope_current(&state,&reference).await
             || key.verify_art(&resource,grant,clock_ms()).is_err() {return Err(missing());}
         let mut response=asset_response(asset.bytes.clone(),asset.digest,asset.mime,reference.variant,lease)?;
+        if reference.kind == plurx_core::sharing_artwork::ArtKind::Poster && reference.variant == ArtVariant::W300 {
+            let revision = key.poster_revision(selection.revision(), selection.filename());
+            response.headers_mut().insert(
+                crate::sharing_client::POSTER_REVISION_HEADER,
+                HeaderValue::from_str(&revision).map_err(|_| unavailable())?,
+            );
+        }
         super::shared_library::attach_source_art_authority(&mut response,&reference);
         Ok(response)
     }).await.map_err(|_| unavailable())?
@@ -297,6 +325,17 @@ pub(super) async fn receiver(
             .map_err(|_| missing())?;
         let mut response =
             asset_response(asset.bytes, asset.digest, asset.mime, source.variant, lease)?;
+        if let Some(cache_key) = poster_cache_key(
+            &summary,
+            source.kind,
+            source.variant,
+            asset.poster_revision.as_deref(),
+        ) {
+            response.headers_mut().insert(
+                "x-plurx-art-cache-key",
+                HeaderValue::from_str(&cache_key).map_err(|_| unavailable())?,
+            );
+        }
         super::shared_library::attach_receiver_art_authority(
             &state,
             &token,
@@ -316,6 +355,7 @@ pub(super) async fn source_records(
     state: &AppState,
     grant: uuid::Uuid,
     records: Vec<plurx_core::sharing_catalogue::SourceCatalogueRecord>,
+    poster_revisions: bool,
 ) -> Result<Vec<plurx_core::sharing_catalogue::SourceCatalogueItem>, super::error::ApiError> {
     use plurx_core::sharing_artwork::{
         artwork_expiry, ArtKind, ArtVariant, SourceArtReference, SourceArtwork,
@@ -343,14 +383,19 @@ pub(super) async fn source_records(
                 (ArtKind::Poster, record.poster_filename),
                 (ArtKind::Backdrop, record.backdrop_filename),
             ] {
-                if filename.as_deref().is_none_or(|name| {
-                    name.is_empty()
-                        || name.starts_with('.')
-                        || !name
+                let Some(filename) = filename.as_deref().filter(|name| {
+                    !name.is_empty()
+                        && !name.starts_with('.')
+                        && name
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                }) {
+                }) else {
                     continue;
+                };
+                if poster_revisions && kind == ArtKind::Poster {
+                    item.poster_revision = record
+                        .updated_at
+                        .map(|revision| key.poster_revision(revision, filename));
                 }
                 for variant in [
                     ArtVariant::Original,
@@ -443,11 +488,12 @@ fn disk_filename(
 /// What the receiver last proved against the Source for one artwork view. The
 /// disk file is named by its digest, so the digest has to be known before the
 /// file can be found; it comes from here, never from the file itself.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SnapshotRecord {
     digest: [u8; 32],
     mime: &'static str,
     used: u64,
+    poster_revision: Option<String>,
 }
 static SNAPSHOT_INDEX: LazyLock<Mutex<std::collections::HashMap<[u8; 32], SnapshotRecord>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -476,7 +522,7 @@ fn snapshot_view(
     .map_err(|_| unavailable())?;
     Ok(Sha256::digest(view).into())
 }
-fn remember_snapshot(view: [u8; 32], digest: [u8; 32], mime: &'static str) {
+fn remember_snapshot(view: [u8; 32], asset: &crate::sharing_client::PeerArtwork) {
     let mut index = SNAPSHOT_INDEX.lock().expect("art snapshot index");
     if index.len() >= DISK_ENTRIES && !index.contains_key(&view) {
         if let Some(oldest) = index.iter().min_by_key(|(_, r)| r.used).map(|(k, _)| *k) {
@@ -484,7 +530,15 @@ fn remember_snapshot(view: [u8; 32], digest: [u8; 32], mime: &'static str) {
         }
     }
     let used = SNAPSHOT_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    index.insert(view, SnapshotRecord { digest, mime, used });
+    index.insert(
+        view,
+        SnapshotRecord {
+            digest: asset.digest,
+            mime: asset.mime,
+            used,
+            poster_revision: asset.poster_revision.clone(),
+        },
+    );
 }
 /// Choose verified local bytes before issuing an image fetch. The caller
 /// checks `artwork_authority` first and attaches the live response proof afterward.
@@ -519,10 +573,11 @@ async fn read_disk_snapshot(
 ) -> Option<crate::sharing_client::PeerArtwork> {
     let source = reference.source.reference_unverified().ok()?;
     let view = snapshot_view(reference, &source).ok()?;
-    let record = *SNAPSHOT_INDEX
+    let record = SNAPSHOT_INDEX
         .lock()
         .expect("art snapshot index")
-        .get(&view)?;
+        .get(&view)?
+        .clone();
     let filename = disk_filename(reference, &source, record.digest).ok()?;
     let root = state.runtime_cache_dir.join("sharing-art-v1");
     let read = async {
@@ -561,6 +616,7 @@ async fn read_disk_snapshot(
                 bytes: axum::body::Bytes::from(bytes),
                 digest,
                 mime: record.mime,
+                poster_revision: record.poster_revision,
             })
         }
         _ => {
@@ -585,7 +641,6 @@ async fn publish_disk_snapshot(
         .map_err(|_| unavailable())?;
     let filename = disk_filename(reference, &source, asset.digest)?;
     let view = snapshot_view(reference, &source)?;
-    let mime = asset.mime;
     let root = state.runtime_cache_dir.join("sharing-art-v1");
     let bytes = asset.bytes.clone();
     let digest = asset.digest;
@@ -715,7 +770,7 @@ async fn publish_disk_snapshot(
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
-    remember_snapshot(view, digest, mime);
+    remember_snapshot(view, asset);
     Ok(())
 }
 
@@ -809,7 +864,7 @@ mod tests {
                     library_id: SourceId::parse("1").expect("lib"),
                     item_id: SourceId::parse("1").expect("item"),
                     kind: ArtKind::Poster,
-                    variant: ArtVariant::Original,
+                    variant: ArtVariant::W300,
                     expires_at_ms: artwork_expiry(now).expect("expiry"),
                 },
                 now,
@@ -830,6 +885,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         let bytes = axum::body::Bytes::from(vec![42u8; 2 * 1024 * 1024]);
         let asset = crate::sharing_client::PeerArtwork {
+            poster_revision: Some("a".repeat(64)),
             digest: Sha256::digest(&bytes).into(),
             bytes,
             mime: "image/png",
@@ -842,6 +898,15 @@ mod tests {
         )
         .await
         .expect("publish");
+
+        let cached = read_disk_snapshot(
+            &state,
+            &reference,
+            ArtBodyLease::receiver().expect("permit"),
+        )
+        .await
+        .expect("verified poster");
+        assert_eq!(cached.poster_revision, asset.poster_revision);
         let root = directory.path().join("sharing-art-v1");
         let original = std::fs::read_dir(&root)
             .expect("entries")
@@ -900,6 +965,7 @@ mod tests {
             reference.user_id = user;
             let state = state.clone();
             let asset = crate::sharing_client::PeerArtwork {
+                poster_revision: None,
                 bytes: asset.bytes.clone(),
                 digest: asset.digest,
                 mime: asset.mime,
@@ -1189,6 +1255,7 @@ mod tests {
         png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         let bytes = axum::body::Bytes::from(png);
         let asset = crate::sharing_client::PeerArtwork {
+            poster_revision: None,
             digest: Sha256::digest(&bytes).into(),
             bytes: bytes.clone(),
             mime: "image/png",

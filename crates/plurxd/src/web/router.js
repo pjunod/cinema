@@ -63,7 +63,7 @@ async function render(){
   const generation=++PAGE_RENDER_GENERATION;
   CinemaRemote.clear();
   cinemaRemoteRouteChanged();
-  if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
+  if(typeof sharedArtworkRetire==="function")sharedArtworkRetire(true);
   if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
   if(typeof sharingRouteChanged==="function")sharingRouteChanged();
   if(WATCH)closePlayer({routeLeave:true});

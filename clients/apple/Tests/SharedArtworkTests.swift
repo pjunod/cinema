@@ -8,12 +8,15 @@ import UniformTypeIdentifiers
 private final class ArtworkHTTP: URLProtocol {
     static var respond: ((URLRequest) throws -> (String, Data)?)!
     static var stopped: (() -> Void)?
+    static var cacheKey: String?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         do {
             guard let (mime, data) = try Self.respond(request) else { return }
-            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": mime])!, cacheStoragePolicy: .notAllowed)
+            var headers = ["Content-Type": mime]
+            if let key = Self.cacheKey, mime == "image/png" { headers["X-Plurx-Art-Cache-Key"] = key }
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: headers)!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
@@ -24,7 +27,7 @@ final class SharedArtworkTests: XCTestCase {
     private var reference: SharedPlaybackReference { source.reference("9223372036854775807") }
     private var url: String { "/api/v1/shared/imports/\(source.importId)/art/" + String(repeating: "A", count: 272) }
     override func setUp() { Session.shared.setCredentials(origin: "https://b.test", token: "art-bearer") }
-    override func tearDown() { ArtworkHTTP.respond = nil; ArtworkHTTP.stopped = nil; Session.shared.setCredentials(origin: "", token: nil) }
+    override func tearDown() { ArtworkHTTP.respond = nil; ArtworkHTTP.stopped = nil; ArtworkHTTP.cacheKey = nil; Session.shared.setCredentials(origin: "", token: nil) }
     func testClosedArtworkGrammarAliasesAndSourceContainment() throws {
         let row = SharedArtworkDescriptor(kind: "poster", variant: "w300", url: url)
         try SharedArtworkDescriptor.validate([row], poster: url, backdrop: nil, reference: reference)
@@ -87,6 +90,56 @@ final class SharedArtworkTests: XCTestCase {
         Session.shared.setCredentials(origin: "https://b.test", token: "replacement")
         do { _ = try await subject.read(descriptor); XCTFail("old artwork context accepted") } catch {}
         XCTAssertEqual(reads, 1)
+    }
+
+    @MainActor
+    func testVerifiedPosterSurvivesLocatorRotationAndIsScopedToAccount() async throws {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let ref = try JSONSerialization.jsonObject(with: encoder.encode(reference))
+        let revision = String(repeating: "a", count: 64)
+        let image = png()
+        var poster = url
+        var networkReads = 0
+        ArtworkHTTP.cacheKey = revision
+        ArtworkHTTP.respond = { request in
+            if request.url?.path == poster {
+                networkReads += 1
+                return ("image/png", image)
+            }
+            let detail: [String: Any] = [
+                "item": ["source": "shared", "reference": ref, "title": "Source A", "kind": "movie",
+                         "genres": [], "poster_url": poster,
+                         "art": [["kind": "poster", "variant": "w300", "url": poster, "cache_key": revision]]],
+                "files": [], "delivery_status": "unavailable"
+            ]
+            return ("application/json", try JSONSerialization.data(withJSONObject: detail))
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ArtworkHTTP.self]
+        let transport = URLSession(configuration: config)
+        let client = try SharedLibraryClient(testTransport: transport)
+        let first = try await client.detail(reference).item.artworkSubject
+        let firstImage = SharedArtworkImageState()
+        await firstImage.load(first, backdrop: false)
+        XCTAssertNotNil(firstImage.image)
+        firstImage.stop()
+
+        poster = String(url.dropLast()) + "B"
+        let rotated = try await client.detail(reference).item.artworkSubject
+        let secondImage = SharedArtworkImageState()
+        await secondImage.load(rotated, backdrop: false)
+        XCTAssertNotNil(secondImage.image)
+        XCTAssertEqual(networkReads, 1)
+
+        Session.shared.setCredentials(origin: "https://b.test", token: "replacement")
+        let nextClient = try SharedLibraryClient(testTransport: transport)
+        let nextSubject = try await nextClient.detail(reference).item.artworkSubject
+        let nextImage = SharedArtworkImageState()
+        await nextImage.load(nextSubject, backdrop: false)
+        XCTAssertNotNil(nextImage.image)
+        XCTAssertEqual(networkReads, 2)
+        XCTAssertNil(secondImage.image)
     }
 
     func testActualInFlightTaskCancellationRetiresURLSessionAndAdmission() async throws {
