@@ -11,21 +11,28 @@ ENV PLURX_BUILD_REF=${PLURX_BUILD_REF}
 ARG PLURX_BUILD_SHA=""
 ENV PLURX_BUILD_SHA=${PLURX_BUILD_SHA}
 ARG TARGETARCH
+ARG PLURX_MEASURE_COVERAGE=false
 WORKDIR /src
 COPY . .
 # Cache-mounted target dir: touch every workspace file so cargo never trusts a stale
 # workspace-crate rlib by mtime (see the same note in Dockerfile).
 RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=plurx-target-store-contract-${TARGETARCH},sharing=locked,target=/src/target-store-contract \
+    set -eu; \
+    export CARGO_TARGET_DIR=/src/target-store-contract; \
+    if [ "$PLURX_MEASURE_COVERAGE" = true ]; then \
+        export CARGO_TARGET_DIR=/src/target-store-contract/coverage; \
+        export RUSTFLAGS='-Cinstrument-coverage --cfg=coverage'; \
+    fi; \
     find crates vendor -type f -exec touch {} + \
-    && mkdir -p /src/target-store-contract/debug/deps \
-    && find /src/target-store-contract/debug/deps -maxdepth 1 \
+    && mkdir -p /src/target-store-contract/debug/deps "$CARGO_TARGET_DIR/debug/deps" \
+    && find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 \
         -type f -name 'store_contract-*' -delete \
-    && CARGO_TARGET_DIR=/src/target-store-contract cargo test --locked \
+    && cargo test --locked \
         -p plurx-core \
         --features cluster-read-cost-validation,hiqlite-contract-tests \
         --test store_contract --no-run \
-    && set -- $(find /src/target-store-contract/debug/deps -maxdepth 1 \
+    && set -- $(find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 \
         -type f -perm -0100 -name 'store_contract-*' -print) \
     && test "$#" -eq 1 \
     && cp "$1" /store_contract \

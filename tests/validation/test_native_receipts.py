@@ -412,6 +412,36 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 with self.assertRaisesRegex(ReceiptError, 'Legacy native receipt cannot prove a named timeout'):
                     native.verify_tv_cases({**receipt, 'schema': 1}, log, 'a' * 40)
 
+    def test_named_runner_termination_retains_only_reconciled_passes(self):
+        receipt = self.receipt()
+        restart = 'Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.'
+        log = self.log().rsplit('\n', 2)[0] + '\n' + restart + '\n'
+        failure = {'targetName': 'plurx-tvOSUITests', 'testIdentifierString': 'Suite/testTwo()',
+                   'failureText': 'Test crashed with signal term.'}
+        receipt['test_summary']['testFailures'] = [failure]
+        with patch.object(native, 'required_tests', return_value=receipt['required_tests']), \
+                patch.object(native, 'full_source_digest', return_value='digest'):
+            self.assertEqual(native.verify_tv_cases(receipt, log, 'a' * 40), {'Suite/testOne'})
+            for broken in (log.replace(restart, ''), restart + '\n' + log, log + self.log()):
+                with self.subTest(log=broken), self.assertRaises(ReceiptError):
+                    native.verify_tv_cases(receipt, broken, 'a' * 40)
+            other_signal = {**failure, 'failureText': 'Test crashed with signal kill.'}
+            for failures in ([], [failure, failure], [{**failure, 'targetName': 'other'}],
+                             [{**failure, 'testIdentifierString': 'Suite/testOne()'}],
+                             [other_signal], [failure, other_signal], [other_signal, failure]):
+                with self.subTest(failures=failures), self.assertRaises(ReceiptError):
+                    wrong = {**receipt['test_summary'], 'testFailures': failures}
+                    native.verify_tv_cases({**receipt, 'test_summary': wrong}, log, 'a' * 40)
+
+            legacy = {**receipt, 'case_results': {}, 'error': 'Native named outcomes and result summary disagree'}
+            runner, old_parser = b'pinned runner', b'pinned parser before termination support'
+            with patch.object(native, 'CASE_RUNNER_SHA256', hashlib.sha256(runner).hexdigest()), \
+                    patch.object(native, 'CASE_TIMEOUT_TRANSCRIPT_SHA256', hashlib.sha256(old_parser).hexdigest()), \
+                    patch.object(native.subprocess, 'check_output', side_effect=[runner, old_parser, runner, b'new parser']):
+                self.assertEqual(native.verify_tv_cases(legacy, log, 'a' * 40), {'Suite/testOne'})
+                with self.assertRaisesRegex(ReceiptError, 'Unsupported producer'):
+                    native.verify_tv_cases(legacy, log, 'a' * 40)
+
     def test_legacy_failed_source_requires_the_exact_reviewed_full_producer(self):
         receipt = self.receipt()
         receipt['schema'] = 1

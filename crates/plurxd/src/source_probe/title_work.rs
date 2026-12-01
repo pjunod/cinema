@@ -10,7 +10,11 @@ mod m7_settlement_tests;
 mod tests;
 
 use super::{dv_title::TitleScanError, now_ms, snapshot};
-use crate::{background_jobs::ActiveBackgroundJob, dv_tools::ToolSet, state::AppState};
+use crate::{
+    background_jobs::ActiveBackgroundJob,
+    dv_tools::ToolSet,
+    state::{box_background_work, AppState},
+};
 use plurx_core::{
     error::StoreError,
     store::{
@@ -31,7 +35,72 @@ pub(super) enum TitleDispatch {
     /// Dispatched only by the Linux native FEL prewarm.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NativePrewarm(i64),
+    /// A viewer's Prepare request (`dv_title_prepared_files`): one targeted
+    /// title like the prewarm, under maintenance's ordinary admission.
+    Prepared(i64),
     Maintenance,
+}
+
+impl TitleDispatch {
+    /// Only live viewer demand takes the companion admission class and
+    /// foreground priority. Prepared and prewarm work never does.
+    pub(super) fn viewer(self) -> bool {
+        self == Self::Playback
+    }
+}
+
+/// Whether an ordinary (non-viewer) turn may take `demand`. Live work is
+/// considered independently; an ordinary turn must not acquire its more
+/// permissive companion class or claim a retained FEL head another node owns.
+fn ordinary_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
+    !demand.playback_requested
+        && demand
+            .fel_head_target
+            .as_deref()
+            .is_none_or(|node| node == node_id)
+}
+
+/// How long this node leaves a requested title it could not start alone.
+const PREPARED_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Node-local walk over the cluster's Prepare requests, oldest expiry first,
+/// with a short backoff for a title this node could not start (its lane was
+/// busy, another node owns the scan, the index pass reads it next).
+#[derive(Default)]
+pub(super) struct PreparedCursor {
+    after: (i64, i64),
+    deferred: std::collections::HashMap<i64, std::time::Instant>,
+}
+
+impl PreparedCursor {
+    /// The next requested file this node has not deferred.
+    pub(super) async fn next(
+        &mut self,
+        store: &dyn plurx_core::store::Store,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let now = std::time::Instant::now();
+        self.deferred.retain(|_, until| *until > now);
+        let page = store
+            .dv_title_prepared_files(self.after, now_ms, 16)
+            .await?;
+        if page.is_empty() {
+            self.after = (0, 0);
+            return Ok(None);
+        }
+        for title in page {
+            self.after = (title.prepare_until_ms, title.revision);
+            if !self.deferred.contains_key(&title.file_id) {
+                return Ok(Some(title.file_id));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn defer(&mut self, file_id: i64) {
+        self.deferred
+            .insert(file_id, std::time::Instant::now() + PREPARED_BACKOFF);
+    }
 }
 
 pub(super) struct TitleTask {
@@ -67,7 +136,7 @@ impl TitleTask {
         #[cfg(target_os = "linux")] live_after: &mut i64,
         dispatch: TitleDispatch,
     ) -> Result<Option<Self>, StoreError> {
-        let playback_only = dispatch == TitleDispatch::Playback;
+        let playback_only = dispatch.viewer();
         let authority = state.jobs.execution_authority();
         if !authority.may_execute_job(JobKind::DvTitleScan).await {
             return Ok(None);
@@ -207,6 +276,16 @@ impl TitleTask {
                     .collect();
                 (demands, None)
             }
+            // Targeted like the prewarm, without its FEL head request.
+            TitleDispatch::Prepared(file_id) => {
+                let demands = state
+                    .store
+                    .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
+                    .await?
+                    .into_iter()
+                    .collect();
+                (demands, None)
+            }
             TitleDispatch::Maintenance => {
                 let (demands, after) = maintenance
                     .next_page(state.store.as_ref(), &scanner, generation, now_ms())
@@ -235,18 +314,8 @@ impl TitleTask {
                 if !scanner_matches {
                     continue;
                 }
-            } else {
-                // Live work was considered independently above; an ordinary
-                // turn must not acquire its more permissive companion class
-                // or claim a retained FEL head assigned to another node.
-                if demand.playback_requested
-                    || demand
-                        .fel_head_target
-                        .as_deref()
-                        .is_some_and(|node| node != state.node_id)
-                {
-                    continue;
-                }
+            } else if !ordinary_turn_may_take(&demand, &state.node_id) {
+                continue;
             }
             let Some(file) = eligible_file(state, &demand, fel.as_deref()).await? else {
                 continue;
@@ -465,19 +534,23 @@ impl TitleTask {
             let playback_requested = demand.playback_requested;
             #[cfg(target_os = "linux")]
             let task_tools = Arc::clone(&tools);
-            let work = execute(
-                state.clone(),
-                file,
-                demand,
-                reused,
-                tools,
-                admission,
-                job,
-                active,
-                cancel.clone(),
-            );
+            // Idle admission also pays for stack slots in this branch. Keep
+            // construction of the owned job outside the admission poll frame.
+            let work = box_background_work(|| {
+                execute(
+                    state.clone(),
+                    file,
+                    demand,
+                    reused,
+                    tools,
+                    admission,
+                    job,
+                    active,
+                    cancel.clone(),
+                )
+            });
             return Ok(Some(Self {
-                work: Box::pin(work),
+                work,
                 cancel,
                 job_id: id,
                 probe_pipeline,
@@ -973,17 +1046,19 @@ async fn execute(
             ),
         ),
         #[cfg(target_os = "linux")]
-        qualify_owned(
-            &state,
-            &file,
-            &demand,
-            &tools,
-            &admission,
-            &cancel,
-            &shutdown,
-            &fence,
-            &source_version,
-        ),
+        box_background_work(|| {
+            qualify_owned(
+                &state,
+                &file,
+                &demand,
+                &tools,
+                &admission,
+                &cancel,
+                &shutdown,
+                &fence,
+                &source_version,
+            )
+        }),
         #[cfg(not(target_os = "linux"))]
         std::future::ready(()),
     )
@@ -1191,13 +1266,15 @@ async fn qualify_owned(
                 .await;
                 if verdict.is_ok() {
                     if let Some(version) = source_version.as_deref() {
-                        let prepared = Box::pin(state.transcode.prepare_native_fel_head(
-                            file,
-                            version,
-                            Arc::new(tools.clone()),
-                            admission,
-                            &qualification,
-                        ))
+                        let prepared = box_background_work(|| {
+                            state.transcode.prepare_native_fel_head(
+                                file,
+                                version,
+                                Arc::new(tools.clone()),
+                                admission,
+                                &qualification,
+                            )
+                        })
                         .await;
                         if let Err(reason) = prepared {
                             tracing::debug!(target: "plurxd::dv", file_id = file.id, %reason,

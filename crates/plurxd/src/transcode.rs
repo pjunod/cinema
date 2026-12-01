@@ -113,6 +113,11 @@ static PROBE_CHANGED_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 /// wait: a viewer is watching a stall while this runs.
 const MIXED_RECOVERY_CAPACITY_WAIT: Duration = Duration::from_secs(5);
 
+/// An initial hardware owner can defer to a compatible peer after a Busy
+/// result. Give an incumbent background worker a bounded chance to yield
+/// before returning Busy, within the start's existing placement deadline.
+pub(crate) const INITIAL_HARDWARE_BACKGROUND_YIELD: Duration = Duration::from_secs(5);
+
 // split: begin planning
 #[cfg(target_os = "linux")]
 #[path = "transcode/adaptive_attempts.rs"]

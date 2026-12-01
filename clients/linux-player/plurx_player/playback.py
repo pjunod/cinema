@@ -939,7 +939,8 @@ class Playback:
         # An answered exchange states the current report (or that there is
         # none); a failed one says nothing, so the last report for this
         # generation stands until it is superseded rather than flickering off.
-        previous = {key: self.session.pop(key, None) for key in ("effective_processing", "processing_skip")}
+        previous = {key: self.session.pop(key, None)
+                    for key in ("effective_processing", "processing_skip", "enhancement_status")}
         try:
             status, body = self.http.request("POST", control["url"], self.control_body(),
                                              auth=False, timeout=4.5)
@@ -952,6 +953,7 @@ class Playback:
                 and body.get("generation") == control.get("generation"):
             self.session["effective_processing"] = body.get("effective_processing")
             self.session["processing_skip"] = body.get("processing_skip")
+            self.session["enhancement_status"] = body.get("enhancement_status")
         elif status is None or status != 200:
             if status is not None:
                 self.log(f"control exchange answered {status}: {error_text(body, '')}")

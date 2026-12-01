@@ -2220,15 +2220,14 @@ assert.equal(context.ACT_TIMER, null);
             effort_apple,
         )
 
-        # The coverage workflow owns measurement and publication independently
-        # of the manually dispatched full-CI sweep.
+        # The post-merge publisher is independent of the test pipeline.
         self.assertNotIn("coverage", workflow_job_blocks(".github/workflows/ci.yml"))
 
         readme = read("README.md")
         for badge in (
-            "../badges-pr-ci/ci.svg",
-            "../badges-pr-lint/lint.svg",
-            "../badges/coverage.svg",
+            "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-ci/ci.svg",
+            "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-lint/lint.svg",
+            "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges/coverage.svg",
         ):
             self.assertIn(badge, readme)
         self.assertEqual(
@@ -2251,11 +2250,17 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("raw.githubusercontent.com/pjunod/plurx/badges", readme)
 
         badge = workflow_job_blocks(".github/workflows/ci.yml")["badge"]
-        self.assertIn("if: always()", badge)
+        self.assertIn(
+            "if: !cancelled() && github.ref == 'refs/heads/main'",
+            badge,
+        )
         self.assertIn("scripts/publish-badge", badge)
         self.assertIn("--branch badges-ci", badge)
+        self.assertIn("      - rust_compile\n", badge)
+        self.assertIn("RUST_COMPILE_RESULT: ${{ needs.rust_compile.result }}", badge)
         self.assertIn("--message \"$message\"", badge)
         self.assertIn("success|skipped", badge)
+        self.assertIn("message=failing; fill='#e05d44'; color=red", badge)
 
         fast_gate = workflow_job_blocks(".github/workflows/main-fast-lane.yml")[
             "promotion_gate"
@@ -2379,8 +2384,12 @@ assert.equal(context.ACT_TIMER, null);
         lint_job = workflow_job_blocks(".github/workflows/lint.yml")["lint"]
         lint_steps = workflow_step_blocks(lint_job)
         self.assertIn("continue-on-error: true", lint_steps["Run rustfmt and Clippy"])
-        self.assertIn("if: always()", lint_steps["Publish the lint result"])
+        self.assertIn(
+            "if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}",
+            lint_steps["Publish the lint result"],
+        )
         self.assertIn("--branch badges-lint", lint_steps["Publish the lint result"])
+        self.assertIn("message=failing; fill='#e05d44'; color=red", lint_steps["Publish the lint result"])
         self.assertIn(
             "if: steps.lint.outcome != 'success'",
             lint_steps["Preserve the lint verdict"],
@@ -2431,55 +2440,55 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_coverage_refreshes_on_main_without_full_ci(self):
         workflow = read(".github/workflows/coverage.yml")
-        trigger = workflow.split("\non:\n", 1)[1].split("\nenv:", 1)[0]
-        self.assertNotIn("  push:", trigger)
-        self.assertIn("  workflow_dispatch:", trigger)
-        self.assertNotIn("pull_request", trigger)
-        self.assertNotIn("paths", trigger)
+        self.assertIn("  push:\n    branches: [main]", workflow)
+        self.assertIn("  workflow_dispatch:", workflow)
+        self.assertNotIn("schedule:", workflow)
+        self.assertNotIn("pull_request:", workflow)
         self.assertIn("group: coverage-main", workflow)
-        self.assertIn("cancel-in-progress: true", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
         jobs = workflow_job_blocks(".github/workflows/coverage.yml")
         self.assertEqual(set(jobs), {"coverage"})
-        coverage = jobs["coverage"]
-        self.assertEqual(workflow_job_needs(coverage), ())
-        self.assertIn("if: github.ref == 'refs/heads/main'", coverage)
-        self.assertIn("ref: main", coverage)
-        self.assertIn("persist-credentials: false", coverage)
-        self.assertIn("components: llvm-tools-preview", coverage)
-        self.assertIn("lane: coverage", coverage)
-        self.assertIn("scripts/unit-coverage --image", coverage)
-        self.assertIn('cp -- "$output/cov.json" cov.json', coverage)
-        steps = workflow_step_blocks(coverage)
-        publish = steps["Publish the unit coverage badge"]
-        self.assertNotIn("continue-on-error", publish)
-        self.assertNotIn("if: always()", publish)
-        self.assertIn("scripts/publish-badge", publish)
-        self.assertIn("--branch badges", publish)
-        self.assertIn("--alias codex/badges", publish)
-        self.assertIn("measured_at_utc", publish)
-        self.assertIn("astimezone(timezone.utc)", publish)
-        self.assertIn('--receipt "$receipt"', publish)
-        self.assertIn('--message "${msg}% · ${measured_on} UTC"', publish)
-        self.assertLess(
-            coverage.index("Measure line coverage"),
-            coverage.index("Publish the unit coverage badge"),
-        )
-        self.assertIn("Enforce persistent Cargo bounds", steps)
-        for path in (ROOT / ".github/workflows").glob("*.yml"):
-            if path.name != "coverage.yml":
-                self.assertNotIn("--filename coverage", path.read_text())
+        self.assertEqual(workflow_job_needs(jobs["coverage"]), ())
+        self.assertIn("if: github.ref == 'refs/heads/main'", jobs["coverage"])
+        self.assertIn("ref: ${{ github.sha }}", jobs["coverage"])
+        self.assertIn("persist-credentials: false", jobs["coverage"])
+        self.assertIn("python3 -m validation.coverage_publication", jobs["coverage"])
+        self.assertNotIn("scripts/unit-coverage", workflow)
+        self.assertNotIn("cargo test", workflow)
 
     def test_coverage_uses_general_runner_with_pinned_ffmpeg_container(self):
-        # Retain this historical regression anchor through the host-wrapper move.
-        coverage = workflow_job_blocks(".github/workflows/coverage.yml")["coverage"]
-        self.assertIn("runs-on: [self-hosted, Linux, X64, lab, unit-memory-16g]\n", coverage)
-        self.assertNotIn("    container:", coverage)
-        self.assertIn("timeout-minutes: 240", coverage)
-        self.assertIn('CARGO_BUILD_JOBS: "1"', coverage)
-        self.assertIn('RUST_TEST_THREADS: "2"', coverage)
-        self.assertRegex(coverage, r"COVERAGE_IMAGE: ubuntu@sha256:[0-9a-f]{64}")
-        measure = workflow_step_blocks(coverage)["Measure line coverage"]
-        self.assertIn('--cache-root "${{ steps.cargo-cache.outputs.cache-root }}"', measure)
+        # Keep the existing historical regression anchor.
+        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        measure = jobs["rust_coverage"]
+        self.assertIn("runs-on: [ci-nonvoter-heavy-amd64]\n", measure)
+        self.assertNotIn("    container:", measure)
+        self.assertIn("timeout-minutes: 240", measure)
+        self.assertIn("needs.scope.outputs.measure_coverage == 'true'", measure)
+        self.assertIn("scripts/unit-coverage --qualification", measure)
+        self.assertIn('lane: coverage', measure)
+        image_digest = re.search(r"plurx-ci@sha256:[0-9a-f]{64}", jobs["check"])[0]
+        self.assertIn(image_digest, measure)
+        self.assertIn("if-no-files-found: error", measure)
+        self.assertIn("rust-coverage-workspace", measure)
+        report = jobs["rust_coverage_report"]
+        self.assertEqual(workflow_job_needs(report), ("scope", "rust_coverage", "cluster_store", "cluster_daemon"))
+        self.assertIn("rust-qualification-coverage-report-", report)
+        self.assertIn("validation.coverage_report", report)
+        self.assertNotIn("cargo test", report)
+        self.assertIn("measure-coverage: ${{ needs.scope.outputs.measure_coverage == 'true' }}",
+                      jobs["cluster_store_shards"])
+        default = workflow_step_blocks(jobs["check"])["Run format, Clippy, unit, and SQLite contracts"]
+        self.assertIn("needs.scope.outputs.measure_coverage != 'true'", default)
+        self.assertIn("make ci-rust-gate", default)
+        other = workflow_step_blocks(jobs["check"])["Run the non-coverage Rust qualification checks"]
+        self.assertIn("needs.scope.outputs.measure_coverage == 'true'", other)
+        self.assertIn("cargo test --doc", other)
+        self.assertNotIn("instrument-coverage", other)
+        self.assertIn("needs.rust_coverage_report.result", jobs["pr_gate"])
+        self.assertIn("rust_coverage_report", workflow_job_needs(jobs["pr_gate"]))
+        for workflow in ("main-fast-lane.yml", "rust-units.yml"):
+            self.assertNotIn("scripts/unit-coverage", read(".github/workflows/" + workflow))
+            self.assertNotIn("instrument-coverage", read(".github/workflows/" + workflow))
         wrapper = read("scripts/unit-coverage")
         for package in ("libssl-dev", "libgtk-4-dev", "libdbus-1-dev", "ffmpeg"):
             self.assertIn(package, wrapper)
@@ -2487,7 +2496,7 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn(resource, wrapper)
         campaign = read("scripts/unit_coverage/campaign.py")
         self.assertIn("LLVM_COV = '0.9.1'", campaign)
-        self.assertIn("ffmpeg version n?6", campaign)
+        self.assertIn("expected_ffmpeg = 8 if self.qualification else 6", campaign)
         self.assertIn("'--no-fail-fast'", campaign)
         self.assertIn("PLURX_SHARING_FIXTURE_IP", campaign)
         self.assertIn("cluster-integration-tests", campaign)
@@ -2498,6 +2507,15 @@ assert.equal(context.ACT_TIMER, null);
             "  workflow_dispatch:\n", 1
         )[1].split("\nenv:", 1)[0]
         self.assertTrue(dispatch.startswith("    inputs:\n"))
+        coverage_input = (
+            "      measure_coverage:\n"
+            "        type: boolean\n"
+            "        description: Measure Rust coverage during a fresh full promotion qualification\n"
+            "        required: false\n"
+            "        default: false\n"
+        )
+        self.assertIn(coverage_input, dispatch)
+        dispatch = dispatch.replace(coverage_input, "")
         starts = list(re.finditer(r"(?m)^      ([a-z_][a-z0-9_]*):\n", dispatch))
         descriptions = {
             "retained_units_sha256": "Authenticated digest-addressed retained unit proof; no suite replay",
@@ -3431,7 +3449,7 @@ assert.equal(context.ACT_TIMER, null);
         # contracts from the dead-Raft-core exit (10af9426b) and the two
         # generation-odd restore/install contracts from patch 27 (88b29a2fc).
         self.assertIn("PLURX_EXPECT_TEST_COUNT=17", snapshot_metrics[0])
-        self.assertIn("run: make cluster-daemon-check", workflow)
+        self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', workflow)
 
     def test_split_cluster_lanes_execute_and_propagate_the_exact_inventory(self):
         workflow = read(".github/workflows/ci.yml")
@@ -3573,6 +3591,15 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn("--memory 20g --memory-swap 20g --cpus 4", options)
         self.assertIn("--cpuset-cpus 0-3 --pids-limit 4096", options)
+        run = workflow_step_blocks(job)["Run real-daemon activation and activity contracts"]
+        self.assertEqual(workflow_step_scalar(run, "shell"), "bash")
+        commands = workflow_step_literal(run, "run")
+        self.assertIn('workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"', commands)
+        self.assertIn('scratch="$(mktemp -d -- "$workspace/.plurx-cluster-daemon.XXXXXXXX")"', commands)
+        self.assertIn("""trap 'rm -rf --one-file-system -- "$scratch"' EXIT""", commands)
+        self.assertIn("""read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")""", commands)
+        self.assertIn("  ef53|58465342|9123683e|2fc12fc1) ;;", commands)
+        self.assertEqual(commands[-1], 'TMPDIR="$scratch" make cluster-daemon-check')
 
     def test_release_package_smoke_binds_the_host_identity_its_unit_binds(self):
         # v0.9.1's Linux packages failed their install smoke because plurxd,
@@ -3590,9 +3617,9 @@ assert.equal(context.ACT_TIMER, null);
     def test_full_unit_suite_has_dedicated_bounded_resident_capacity(self):
         job = workflow_job_blocks(".github/workflows/ci.yml")["check"]
         header = job.split("    steps:\n", 1)[0]
-        self.assertIn(
-            "    runs-on: [ci-nonvoter-heavy-amd64]\n",
-            header,
+        self.assertEqual(
+            self_hosted_label_sets(header),
+            [("ci-nonvoter-heavy-amd64",), ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64")],
         )
         self.assertIn(
             "      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096\n",
@@ -3727,6 +3754,21 @@ assert.equal(context.ACT_TIMER, null);
         check = jobs["check"]
         self.assertIn("name: Rust unit and SQLite contracts", check)
         self.assertIn("matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}", check)
+        self.assertEqual(len(runner_fleet_module.RUST_PARTITION_RUNS_ON.findall(check)), 1)
+        core_and_store, stock_docker = self_hosted_label_sets(check)
+        heavy = ("ci-nonvoter-heavy-amd64",)
+        stock = (*heavy, "ci-nonvoter-compile-amd64")
+        for mode, partition, expected in (("official-image", "core", heavy),
+                                          ("official-image", "store", heavy),
+                                          ("official-image", "daemon", stock),
+                                          ("official-image", "future", stock),
+                                          ("legacy", None, stock), ("accelerated", None, stock)):
+            with self.subTest(mode=mode, partition=partition):
+                selected = (core_and_store if mode == "official-image" and partition in ("core", "store")
+                            else stock_docker)
+                self.assertEqual(selected, expected)
+                self.assertTrue(runner_fleet_module.eligible(set(stock), set(selected)))
+                self.assertEqual(runner_fleet_module.eligible(set(heavy), set(selected)), expected == heavy)
         steps = workflow_step_blocks(check)
         self.assertIn("!matrix.partition && inputs.workspace_rust_evidence == ''",
                       steps["Run format, Clippy, unit, and SQLite contracts"])
@@ -4374,7 +4416,7 @@ assert.equal(context.ACT_TIMER, null);
             "  python3 -m validation.qualification_unit_continuation --compile-units wal",
             "else", "  make cluster-wal-check", "fi",
         ])
-        self.assertIn("run: make cluster-daemon-check", daemon)
+        self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', daemon)
         self.assertIn("name: Verify the cluster fixture generator", daemon)
         self.assertIn("command -v ffmpeg", daemon)
         self.assertNotIn("spikes/hiqlite-m0/target", workflow)
@@ -5087,7 +5129,8 @@ assert.equal(context.ACT_TIMER, null);
                 ):
                     expected = apple
                 elif path == ".github/workflows/ci.yml" and name == "check":
-                    expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
+                    self.assertIsNotNone(runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch(runs_on.group(0)))
+                    continue
                 elif path == ".github/workflows/ci.yml" and name == "cluster_daemon":
                     # The pinned image retains shipped FFmpeg 8; placement is
                     # the bounded nonvoter compile pool.
@@ -5096,8 +5139,8 @@ assert.equal(context.ACT_TIMER, null);
                     "web_layout", "vod_web"
                 }:
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
-                elif path == ".github/workflows/coverage.yml" and name == "coverage":
-                    expected = local("Linux", "X64", "lab", "unit-memory-16g")
+                elif path == ".github/workflows/ci.yml" and name == "rust_coverage":
+                    expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif path == ".github/workflows/ci.yml" and name == "package_smoke":
                     expected = "    runs-on: ${{ fromJSON(matrix.runs_on) }}"
                 elif path == ".github/workflows/ci.yml" and name == "publish_main":
@@ -5515,11 +5558,9 @@ assert.equal(context.ACT_TIMER, null);
             value = values[0]
             if re.fullmatch(r"\[[^\]]+\]", value):
                 return [tuple(part.strip().strip("\"'") for part in value[1:-1].split(","))]
-            if value == "${{ fromJSON(matrix.runs_on) }}":
-                found = [
-                    tuple(json.loads(literal))
-                    for literal in re.findall(r"(?m)^ +runs_on: '(\[[^']*\])'$", block)
-                ]
+            if (value == "${{ fromJSON(matrix.runs_on) }}"
+                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)):
+                found = runner_fleet_module.workflow_label_sets(block)
             elif value == "${{ matrix.runner }}":
                 found = [(name,) for name in re.findall(r"(?m)^ +runner: (\S+)$", block)]
             elif re.fullmatch(r"(?:ubuntu|macos|windows)-[0-9a-z.-]+", value):
@@ -6084,11 +6125,12 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn('major: "6"', fast)
         self.assertIn("make fast-rust-gate", fast)
         self.assertNotIn("make unit", fast)
-        coverage = workflow_job_blocks(".github/workflows/coverage.yml")["coverage"]
-        self.assertRegex(coverage, r"COVERAGE_IMAGE: ubuntu@sha256:[0-9a-f]{64}")
-        self.assertIn("ffmpeg version n?6", read("scripts/unit_coverage/campaign.py"))
-        self.assertNotIn("plurx-ci@sha256:", coverage)
-        self.assertIn("scripts/unit-coverage --image", coverage)
+        coverage = jobs["rust_coverage"]
+        self.assertIn(f"IMAGE: {image}", coverage)
+        self.assertIn("scripts/unit-coverage --qualification --image", coverage)
+        campaign = read("scripts/unit_coverage/campaign.py")
+        self.assertIn("expected_ffmpeg = 8 if self.qualification else 6", campaign)
+        self.assertIn("qualification requires the CI image descriptor-bound ffprobe", campaign)
         action = read(".github/actions/ffmpeg/action.yml")
         self.assertIn('if [ -n "$WANT_BINARY" ]', action)
 

@@ -2627,6 +2627,39 @@ async fn cancelling_bounded_extraction_transfers_exact_child_to_reaper() {
     );
 }
 
+#[test]
+fn executable_resolution_skips_unusable_path_matches_and_refuses_explicit_directories() {
+    let root = crate::test_tempdir().expect("resolver fixture");
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    std::fs::create_dir(&first).expect("first search directory");
+    std::fs::create_dir(&second).expect("second search directory");
+    let search = std::env::join_paths([&first, &second]).expect("fixture search path");
+    let lookup = |name| resolve_executable_in_path(name, Some(&search));
+    let filename = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+    let blocked = first.join(&filename);
+    let runnable = second.join(&filename);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&blocked, b"not executable").expect("shadow file");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        crate::write_test_executable(&runnable, "#!/bin/sh\nexit 0\n", 0o700);
+    }
+    #[cfg(windows)]
+    {
+        std::fs::create_dir(&blocked).expect("directory shadowing tool");
+        let shell = std::env::var_os("COMSPEC").expect("Windows command processor");
+        std::fs::copy(shell, &runnable).expect("runnable tool");
+    }
+    assert_eq!(
+        lookup("ffmpeg"),
+        Some(runnable.canonicalize().expect("canonical tool"))
+    );
+    assert!(lookup(blocked.to_str().expect("fixture path")).is_none());
+    assert!(lookup(first.to_str().expect("fixture path")).is_none());
+}
+
 /// A Compose file with an unset variable hands the process `PLURX_FFMPEG=`,
 /// and spawning a binary named "" fails with an ENOENT that names nothing.
 #[test]
