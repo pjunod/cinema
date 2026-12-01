@@ -837,6 +837,7 @@ data class EnhancementWorkAdmin(
     val node_id: String? = null,
     val last_error_code: String? = null,
     val cancellable: Boolean = false,
+    val prioritizable: Boolean = false,
 )
 
 /** Body of `POST /files/{id}/enhancements/prepare`, which takes `{}`. */

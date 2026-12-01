@@ -1,0 +1,1 @@
+- **2026-11-30 · Shared library posters:** Codex added verified thumbnail reuse on web, Apple and Android.

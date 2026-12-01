@@ -28,6 +28,7 @@ struct EnhancementWork: Codable, Equatable {
         var nodeId: String?
         var lastErrorCode: String?
         var cancellable: Bool = false
+        var prioritizable: Bool?
     }
 
     /// Keep refreshing while the job can still change.
@@ -45,7 +46,9 @@ struct EnhancementWorkView: View {
     @EnvironmentObject private var model: AppModel
     @State private var work: EnhancementWork?
     @State private var error: String?
-    @State private var cancelling = false
+    @State private var action: JobAction?
+
+    private enum JobAction { case prioritize, cancel }
 
     var body: some View {
         ScrollView {
@@ -106,17 +109,30 @@ struct EnhancementWorkView: View {
         if let admin = work.admin {
             labelled("Node", admin.nodeId ?? "Unassigned")
             if let code = admin.lastErrorCode { labelled("Last error", code) }
+            if admin.prioritizable == true {
+                HairlineDivider()
+                Button {
+                    changeJob(.prioritize)
+                } label: {
+                    Text(action == .prioritize ? "Prioritizing…" : "Prioritize")
+                        .font(.system(size: FactMetrics.valueSize, weight: .semibold, design: .rounded))
+                        .foregroundStyle(action == .prioritize ? Palette.muted : Palette.accent)
+                }
+                .buttonStyle(.plain)
+                .disabled(action != nil)
+                .padding(.vertical, FactMetrics.rowPadding + 4)
+            }
             if admin.cancellable {
                 HairlineDivider()
                 Button {
-                    cancel()
+                    changeJob(.cancel)
                 } label: {
-                    Text(cancelling ? "Cancelling…" : "Cancel job")
+                    Text(action == .cancel ? "Cancelling…" : "Cancel job")
                         .font(.system(size: FactMetrics.valueSize, weight: .semibold, design: .rounded))
-                        .foregroundStyle(cancelling ? Palette.muted : Palette.accent)
+                        .foregroundStyle(action == .cancel ? Palette.muted : Palette.accent)
                 }
                 .buttonStyle(.plain)
-                .disabled(cancelling)
+                .disabled(action != nil)
                 .padding(.vertical, FactMetrics.rowPadding + 4)
             }
         }
@@ -153,17 +169,21 @@ struct EnhancementWorkView: View {
         }
     }
 
-    private func cancel() {
-        cancelling = true
+    private func changeJob(_ requested: JobAction) {
+        action = requested
         Task {
+            defer { action = nil }
             do {
-                try await model.requireAPI().cancelClusterJob(id: jobId)
-                error = nil
+                let api = try model.requireAPI()
+                switch requested {
+                case .prioritize: try await api.prioritizeClusterJob(id: jobId)
+                case .cancel: try await api.cancelClusterJob(id: jobId)
+                }
+                await refresh()
             } catch {
-                self.error = (error as? LocalizedError)?.errorDescription ?? "Couldn\u{2019}t cancel the job"
+                let fallback = requested == .prioritize ? "Couldn’t prioritize the job" : "Couldn’t cancel the job"
+                self.error = (error as? LocalizedError)?.errorDescription ?? fallback
             }
-            await refresh()
-            cancelling = false
         }
     }
 }

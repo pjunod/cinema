@@ -71,7 +71,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // M7 startup verifies committed attempt, supersession, and outcome schema shapes.
     // Offline subtitle receipt and rolling AI policy upgrades each check committed shape.
     // Generated HDR10+ (E-3EDECE2CA6) checks its table shape and marker: two more.
-    ("hiqlite.rs", 101),
+    // Enhancement admin priority settles its additive table in the committed catalogue.
+    ("hiqlite.rs", 102),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -632,6 +633,10 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("subtitle_text_translation_schema_version", STARTUP),
     ("subtitle_translation_schema_version", STARTUP),
     ("verify_compatibility", STARTUP),
+    (
+        "enhancement_admin_priority_schema",
+        "checks the committed catalogue during schema installation and local readiness until the additive table is visible",
+    ),
     // SQLite import and its verification: an operator command, never a request.
     ("import_instance_setting", IMPORT),
     ("import_sqlite_backup_inner", IMPORT),
