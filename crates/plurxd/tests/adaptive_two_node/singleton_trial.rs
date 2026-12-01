@@ -653,6 +653,16 @@ async fn scan_incumbent(
     }
 }
 
+fn rendition_output_paths(root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root)
+        .expect("read the isolated rendition root")
+        .map(|entry| entry.expect("rendition entry"))
+        // The daemon owns this cache index for its whole lifetime.
+        .filter(|entry| entry.file_name() != ".retained" && entry.path().is_dir())
+        .map(|entry| entry.path())
+        .collect()
+}
+
 async fn trial_beside_incumbent(
     viewer: &Viewer<'_>,
     node: &mut Daemon,
@@ -666,6 +676,10 @@ async fn trial_beside_incumbent(
         .await;
     viewer.verified_progress(&incumbent, node).await;
     let first = viewer.play_segment(&incumbent, 0).await;
+    let incumbent_outputs = rendition_output_paths(renditions);
+    let [incumbent_output] = incumbent_outputs.as_slice() else {
+        panic!("the incumbent must own exactly one rendition directory: {incumbent_outputs:?}");
+    };
     let incumbent_leaf = native_leaves(delegated)
         .find(|leaf| populated(leaf))
         .expect("the incumbent runs in its own original native leaf");
@@ -750,6 +764,13 @@ async fn trial_beside_incumbent(
         "the verified trial must retain its original leaf"
     );
     assert!(producer_limits(&incumbent_leaf) && producer_limits(&trial_leaf));
+    let original_outputs = rendition_output_paths(renditions);
+    let trial_output = original_outputs
+        .iter()
+        .find(|output| *output != incumbent_output)
+        .expect("the adopted trial has its own rendition directory");
+    assert_eq!(original_outputs.len(), 2);
+    assert!(original_outputs.contains(incumbent_output));
     viewer.play(&trial).await;
     // Both viewers are still served after adoption.
     let after = viewer.play_segment(&incumbent, 2).await;
@@ -760,15 +781,16 @@ async fn trial_beside_incumbent(
     viewer.stop(&trial, node).await;
     viewer.stop(&incumbent, node).await;
     let deadline = Instant::now() + Duration::from_secs(15);
-    while native_leaf_count(delegated) != 0
-        || std::fs::read_dir(renditions)
-            .expect("read the isolated rendition root")
-            .any(|entry| entry.expect("rendition entry").path().is_dir())
-    {
+    loop {
+        let leaves = native_leaf_count(delegated);
+        let remaining_outputs = rendition_output_paths(renditions);
+        if leaves == 0 && remaining_outputs.is_empty() {
+            break;
+        }
         node.assert_running("waiting for both original native closes");
         assert!(
             Instant::now() < deadline,
-            "original trial or incumbent cleanup remains unverified at {delegated:?} or {renditions:?}\n{}",
+            "original trial {trial_output:?} or incumbent {incumbent_output:?} cleanup remains unverified. Native leaves {leaves}, output directories {remaining_outputs:?}\n{}",
             node.diagnostics()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
