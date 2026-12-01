@@ -556,6 +556,14 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
   FROM active
 ), classified AS MATERIALIZED (
   SELECT *, CASE
+    WHEN json_extract(body,'$.payload.kind')='dv_levels_scan' AND NOT EXISTS(
+      SELECT 1 FROM files f WHERE f.id=json_extract(body,'$.payload.file_id')
+      AND f.size=json_extract(body,'$.payload.source_size') AND f.mtime=json_extract(body,'$.payload.source_mtime')
+      AND f.probe_json IS NOT NULL AND json_type(f.probe_json,'$.plurx_dv_levels_v1') IS NULL
+      AND f.video_codec='hevc' AND f.dv_profile IN (5,7,8) AND f.dv_rpu_present=1) THEN 'no_demand'
+    WHEN json_extract(body,'$.payload.kind')='dv_levels_scan' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='dv_levels_scan'
+        AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='dv_title_scan' AND NOT EXISTS(
       SELECT 1 FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
       WHERE d.revision=json_extract(body,'$.payload.probe_revision') AND d.file_id=json_extract(body,'$.payload.file_id')
@@ -1670,6 +1678,7 @@ pub enum JobKind {
     SemanticEmbedding,
     MediaProbe,
     DvTitleScan,
+    DvLevelsScan,
     /// F+ curve fit of a Profile 7 FEL title: decodes the whole title on the CPU.
     DvRefit,
 }
@@ -1701,7 +1710,7 @@ impl JobKind {
             | Self::MediaProbe
             | Self::DvTitleScan
             | Self::DvRefit => true,
-            Self::LibraryScan | Self::MetadataRefresh => false,
+            Self::LibraryScan | Self::MetadataRefresh | Self::DvLevelsScan => false,
         }
     }
 }
@@ -2041,6 +2050,11 @@ pub enum JobPayload {
         source_mtime: i64,
         coordinator: super::background_jobs_probe::ProbeCoordinator,
     },
+    DvLevelsScan {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+    },
     DvTitleScan {
         file_id: i64,
         source_size: i64,
@@ -2125,6 +2139,7 @@ impl JobPayload {
             Self::ArtworkDerivative { .. } => JobKind::ArtworkDerivative,
             Self::SemanticEmbedding { .. } => JobKind::SemanticEmbedding,
             Self::MediaProbe { .. } => JobKind::MediaProbe,
+            Self::DvLevelsScan { .. } => JobKind::DvLevelsScan,
             Self::DvTitleScan { .. } => JobKind::DvTitleScan,
             Self::DvRefit { .. } => JobKind::DvRefit,
         }
@@ -2492,6 +2507,11 @@ impl JobPayload {
                     && identifier(adapter_contract)
                     && identifier(target_node_id)
             }
+            Self::DvLevelsScan {
+                file_id,
+                source_size,
+                ..
+            } => *file_id > 0 && *source_size >= 0,
             Self::DvTitleScan {
                 file_id,
                 source_size,
@@ -3640,6 +3660,16 @@ pub trait BackgroundJobStore: Send + Sync {
         generation: i64,
         predecessors: &[String],
     ) -> Result<u64, StoreError>;
+    async fn active_dv_levels_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
+    async fn publish_dv_levels_job(
+        &self,
+        token: JobToken,
+        record: &crate::scan::dv_levels::DvLevelsRecord,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
     async fn publish_dv_title_job(
         &self,
         request: super::dv_title_jobs::PublishTitleJob,
@@ -4252,6 +4282,27 @@ pub(super) trait QueueSql: Send + Sync {
     ) -> Result<Option<Vec<String>>, StoreError> {
         Ok(None)
     }
+}
+
+/// The attempt's ownership, its payload, and the file's current source, in
+/// one snapshot: what publication requires of the writer.
+pub(super) fn file_job_ownership_sql(kind: &str, body: &str, file: &str) -> String {
+    format!(
+        r#"job.state='running' AND job.kind='{kind}' AND job.payload_version=1
+ AND job.owner_node_id=json_extract({body},'$.token.node_id') AND job.owner_boot_id=json_extract({body},'$.token.boot_id')
+ AND job.claim_id=json_extract({body},'$.token.claim_id') AND job.fence=json_extract({body},'$.token.fence')
+ AND job.revision=json_extract({body},'$.token.revision') AND job.revision<9223372036854775807
+ AND job.lease_expires_ms=json_extract({body},'$.token.lease_expires_ms') AND job.lease_expires_ms>json_extract({body},'$.now_ms')
+ AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||job.owner_node_id)
+ AND NOT EXISTS(SELECT 1 FROM background_job_required_resources r WHERE r.job_id=job.id
+  AND NOT EXISTS(SELECT 1 FROM background_job_reservations h WHERE h.job_id=job.id AND h.fence=job.fence
+   AND h.resource_key=r.resource_key AND h.expires_at_ms>=job.lease_expires_ms))
+ AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=job.id AND w.state='pending'
+  AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract({body},'$.now_ms')))
+ AND json_extract(job.payload_json,'$.file_id')={file}
+ AND EXISTS(SELECT 1 FROM files f WHERE f.id={file}
+  AND f.size=json_extract(job.payload_json,'$.source_size') AND f.mtime=json_extract(job.payload_json,'$.source_mtime'))"#
+    )
 }
 
 // Use the common job and waiter histories. This distinct job kind has no
@@ -5109,6 +5160,22 @@ LIMIT 1
         predecessors: &[String],
     ) -> Result<u64, StoreError> {
         super::dv_title_jobs::carry_forward(self, scanner, generation, predecessors).await
+    }
+    async fn active_dv_levels_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        // Candidate selection only. A stale miss reaches the atomic enqueue/dedupe decision.
+        let rows = self.queue_sql(format!("SELECT {JOB_JSON} AS result_json FROM background_jobs WHERE kind='dv_levels_scan' AND dedupe_key=$1 AND state IN ('queued','running','cancelling') LIMIT 1"), dedupe_key.to_owned(), false, false).await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+    async fn publish_dv_levels_job(
+        &self,
+        token: JobToken,
+        record: &crate::scan::dv_levels::DvLevelsRecord,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::dv_levels_jobs::publish(self, token, record, now_ms).await
     }
     async fn publish_dv_title_job(
         &self,

@@ -174,8 +174,6 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels_after = 0;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let levels_backoff = levels_work::Backoff::default();
     #[cfg(target_os = "linux")]
     let mut live_title_after = 0;
     loop {
@@ -355,9 +353,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 }
             }
             if title.is_none() && refit.is_none() && levels.is_none() {
-                match levels_work::LevelsTask::start(&state, &mut levels_after, &levels_backoff)
-                    .await
-                {
+                match levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await {
                     Ok(work) => levels = work,
                     Err(error) => tracing::warn!(%error, "DV levels demand unavailable"),
                 }
@@ -841,8 +837,9 @@ async fn execute(
 /// collector. Cooperative completion joins the original child and pipes.
 /// Abrupt Drop retains the original admission in their actual cleanup tasks
 /// and persistently fences readiness as Unknown; it proves no native absence.
-/// This is the runner for admitted work with no job row (and so no source
-/// fence); `run_source_admitted_probe` adds the fence for job-owned scans.
+/// Non-Linux source scans and cancellation tests use this runner. Linux
+/// source scans use the pause controller in `run_source_admitted_probe`.
+#[cfg(any(test, not(target_os = "linux")))]
 async fn run_admitted_probe<F, T, E>(
     transcode: &crate::transcode::TranscodeManager,
     admission: &Arc<crate::transcode::FragmentAdmission>,
