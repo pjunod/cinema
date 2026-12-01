@@ -888,6 +888,11 @@ pub(super) fn finish_upgrade_run(
     if run.displaced(outcome) {
         outcome = "displaced";
         run.wait_again(intent);
+    } else if matches!(outcome, "declined" | "not_applicable") {
+        // Some terminal paths (such as a native splice that never applied)
+        // have no detailed reason. Publish a decline for a still-current
+        // attempt. An already recorded, more specific reason takes precedence.
+        run.skipped("The enhanced stream could not be applied to this playback.");
     }
     crate::playback_control::record_processed_upgrade(outcome);
     drop(run);

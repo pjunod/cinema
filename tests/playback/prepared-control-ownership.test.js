@@ -79,7 +79,6 @@ function harness({ native = true, send = request => Promise.resolve(answer(reque
     setTimeout: setTimer, clearTimeout: clearTimer, performance: { now: () => now }, Date,
     ENDED_SLACK_SEC: 5, PERSISTENT_STALL_MS: 8000, SERVER: {}, PlaybackPolicy: { isPauseGraceExpiry: () => false },
     raisePlaybackSurface() {}, playbackSurfaceGeneration: () => null,
-    clearEffectiveProcessing(player) { player.effectiveProcessing = null; },
     hasPendingPlaybackOpen: () => false, playbackControlCapabilities: () => capabilities,
     playbackControlSelection: () => ({ quality: { mode: "auto" }, audio_track: 0,
       subtitle: { mode: "off", track: null }, audio_offset_ms: 0, codec: "auto", dynamic_range: "auto" }),
@@ -105,6 +104,8 @@ function harness({ native = true, send = request => Promise.resolve(answer(reque
   for (const name of ["PREPARED_RETIRE_MAX_MS", "PREPARED_RETIRE_IDLE_TIMEOUT_MS", "PREPARED_RETIRE_ADVANCING_FRAMES"])
     vm.runInContext(source("player/prepared-replacement.js", name), context);
   for (const [file, names] of [
+    ["detail/dynamic-range.js", ["clearEffectiveProcessing", "ENHANCEMENT_STAGES",
+      "enhancementStatusFromWire", "updateEnhancementStatus"]],
     ["player/stall-diagnosis.js", ["playbackOwnsAttachedMedia"]],
     ["player/session.js", ["playbackControlBufferedRange", "playbackControlObservationOverride", "playbackControlSnapshot"]],
     ["player/prepared-replacement.js", ["preparedState", "pendingPlaybackControlAcknowledgement",
@@ -941,3 +942,23 @@ for (const lost of [false, true]) for (const closing of [false, true])
     assert.equal(h.recovered.length, 0);
     assert.equal(h.reporter.stopped, true);
   });
+
+test("the accepted commit keeps the enhancement pending until its successor proves processing", async () => {
+  const bootstrap = { protocol: control.PROTOCOL, generation: "77777777-7777-4777-8777-777777777777",
+    url: `/api/v1/hls/${nextSession}/control`, control_epoch: 1,
+    next_exchange_ms: 1000, lease_timeout_ms: 300000 };
+  let processing = null;
+  const h = harness({ successorBootstrap: bootstrap, send: request =>
+    Promise.resolve(answer(request, { effective_processing: request.generation === bootstrap.generation
+      ? processing : null })) });
+  await flush();
+  h.p.enhancementStatus = { stage: "switching", actionId, sessionId: nextSession };
+  h.expose(); h.prove(); h.retire();
+  await h.advance(250); await h.advance(0);
+  assert.equal(h.p.controlReporter.bootstrap.generation, bootstrap.generation);
+  assert.equal(h.p.enhancementStatus.stage, "switching");
+  processing = { generation: bootstrap.generation, profile81_reconstructed: true };
+  await h.advance(1000);
+  assert.equal(h.p.effectiveProcessing, processing);
+  assert.equal(h.p.enhancementStatus, null);
+});

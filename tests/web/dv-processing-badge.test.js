@@ -165,7 +165,7 @@ test('every session attach replaces the enhancement; prepared swaps adopt the su
   const attach=directed.slice(start,directed.indexOf('\nfunction ',start+1));
   assert.match(attach,/t\.enhancement=playbackEnhancementFromWire\(info\.enhancement\);/);
   assert.match(fs.readFileSync(path.join(root,'player/prepared-replacement.js'),'utf8'),
-    /clearEffectiveProcessing\(p\);\n[^]*?p\.enhancement=state\.enhancement\|\|null;\n {2}p\.hls=state\.hls;/);
+    /clearEffectiveProcessing\(p,state\.actionId\);\n[^]*?p\.enhancement=state\.enhancement\|\|null;\n {2}p\.hls=state\.hls;/);
   assert.match(fs.readFileSync(path.join(root,'player/prepared-switch-measurement.js'),'utf8'),
     /p\.enhancement=predecessor\.enhancement\|\|null;/);
 });

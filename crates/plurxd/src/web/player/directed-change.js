@@ -755,8 +755,8 @@ async function applyReadySubtitleRevision(player,index,revision){
   track.mode="showing";
   player._subOff=off;
 }
-function startPlaybackControl(v,p,bootstrap){
-  stopPlaybackControl(p);
+function startPlaybackControl(v,p,bootstrap,preparedActionId=null){
+  stopPlaybackControl(p,preparedActionId);
   p.controlLastRequest=null;
   p.controlLastResponse=null;
   p.controlLastExchangeAt=null;
@@ -813,18 +813,19 @@ function startPlaybackControl(v,p,bootstrap){
           }
           if(pending) return;
         }
-        if(captured.intentGeneration===(p.controlIntentGeneration||0)){
-          const processing=effectiveHdrProcessing(response?.effective_processing,
+        if(response&&captured.intentGeneration===(p.controlIntentGeneration||0)){
+          const processing=effectiveHdrProcessing(response.effective_processing,
             reporter.bootstrap.generation,p.deliveredRange);
           const processingChanged=JSON.stringify(p.effectiveProcessing)!==JSON.stringify(processing);
           p.effectiveProcessing=processing;
           const skip=processingSkipFromWire(response?.processing_skip,reporter.bootstrap.generation);
           const skipChanged=JSON.stringify(p.processingSkip)!==JSON.stringify(skip);
           p.processingSkip=skip;
-          // An active report ends the pending stage even before the owner
-          // drops it: the picture the chip promised is on screen.
-          const status=processing||typeof enhancementStatusFromWire!=="function"?null
-            :enhancementStatusFromWire(response?.enhancement_status,reporter.bootstrap.generation);
+          const switchingTo=p.enhancementStatus?.sessionId;
+          const status=p.enhancementStatus||response.enhancement_status||skip
+            ?updateEnhancementStatus(p.enhancementStatus,response.enhancement_status,skip,
+              reporter.bootstrap.generation,processing&&(!switchingTo||switchingTo===p.sessionId))
+            :null;
           const statusChanged=JSON.stringify(p.enhancementStatus||null)!==JSON.stringify(status);
           p.enhancementStatus=status;
           if((processingChanged||skipChanged||statusChanged)&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();

@@ -40,7 +40,7 @@
  * @property {number|null} deliveredDvProfile
  * @property {any} [effectiveProcessing] the accepted current-generation DV processing report behind HDR10-E, or null
  * @property {any} [processingSkip] the current-generation optional-upgrade refusal shown as the FEL/RPU skip reason, or null
- * @property {any} [enhancementStatus] the current-generation pending-upgrade stage behind the one enhancement chip, or null
+ * @property {any} [enhancementStatus] the current enhancement stage or decline, including the prepared action across handoff
  * @property {{active:string[],details:{badge:string,active:boolean,text:string}[],requires_effective_processing:boolean,dv_metadata:object|null}|null} [enhancement] this session's server-computed DV enhancement (FEL / RPU / DYN), or null
  * @property {boolean} [copyHls]           the HLS session copies the video stream
  * @property {boolean} [vod]               the session answered with a VOD (fixed) playlist

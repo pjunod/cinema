@@ -80,6 +80,30 @@ fn an_upgrade_is_scheduled_only_by_its_own_sessions_first_frame() {
     assert!(!is_running(&session) && !is_waiting(&session));
 }
 
+#[test]
+fn terminal_upgrade_outcomes_publish_a_decline_for_the_current_attempt() {
+    for (outcome, reason) in [
+        ("declined", None),
+        ("not_applicable", None),
+        ("declined", Some("The encoder is busy.")),
+    ] {
+        let (_, session, generation) = waiting(11);
+        let (intent, run) = take_on_first_frame(11, &session).expect("its own first frame");
+        if let Some(reason) = reason {
+            run.skipped(reason);
+        }
+        assert_eq!(finish_upgrade_run(intent, run, outcome), outcome);
+        let status = enhancement_status(&session, &generation).expect("current stage");
+        assert_eq!(status.stage, "declined");
+        assert_eq!(
+            status.reason.as_deref(),
+            Some(reason.unwrap_or("The enhanced stream could not be applied to this playback."))
+        );
+        assert!(enhancement_status(&session, &uuid::Uuid::new_v4().to_string()).is_none());
+        cancel_for_session(&session);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_busy_reconstruction_slot_holds_the_waiting_upgrade_without_running_it() {

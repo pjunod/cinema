@@ -157,6 +157,12 @@ function queuePlaybackControlAcknowledgement(p,actionId,state,extra){
   }
   const ack=Object.assign({action_id:actionId,state},extra||{});
   queue.push(ack);
+  if((state==="failed"||state==="aborted")&&p.enhancementStatus?.actionId===actionId){
+    p.enhancementStatus={stage:"declined",reason:state==="failed"
+      ?"The enhanced stream could not take over playback."
+      :"The switch to the enhanced stream was cancelled."};
+    if(p===PLAYER) renderPlayerInfo();
+  }
   // Bounded, because an unsent queue is a leak with a wire cost. The oldest
   // goes first: a settlement nobody has managed to send in four preparations
   // is one the server's deadline has already reaped.
@@ -219,7 +225,7 @@ function settlePlaybackControlAcknowledgement(p,request){
         // successor reporter only after that callback has finished.
         setTimeout(()=>{
           if(PLAYER===p&&p.sessionId===pending.sessionId&&playbackOwnsAttachedMedia(p))
-            startPlaybackControl(document.getElementById("video"),p,pending.bootstrap);
+            startPlaybackControl(document.getElementById("video"),p,pending.bootstrap,pending.actionId);
         },0);
       }
     }
@@ -315,9 +321,18 @@ function handlePreparedReplacementAction(p,action){
   const existing=preparedState(p);
   if(existing&&existing.actionId===action.action_id) return existing;
   if(existing) abandonPreparedReplacement(p,"aborted","superseded by a newer preparation");
+  if(action.enhancement?.requires_effective_processing===true){
+    p.enhancementStatus={stage:"switching",actionId:action.action_id,sessionId:action.session_id};
+    if(p===PLAYER) renderPlayerInfo();
+  }
   const shared=preparedSharedSuccessor(p,action);
   if(shared===false) return null;
-  return beginPreparedReplacement(p,action,shared);
+  const state=beginPreparedReplacement(p,action,shared);
+  if(!state&&p.enhancementStatus?.actionId===action.action_id){
+    markPreparedSettlement(p,action.action_id);
+    queuePlaybackControlAcknowledgement(p,action.action_id,"failed");
+  }
+  return state;
 }
 // A Shared session's successor is B's own second B session. Its offer binds
 // whole through B's Shared Start grammar, under the accepted login, before a
@@ -1443,7 +1458,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   state.predecessor.controlObservation={element:retired,context};
   // Authoritative before visible, so anything that reads PLAYER.hls during the
   // swap reads the instance that owns the picture.
-  clearEffectiveProcessing(p);
+  clearEffectiveProcessing(p,state.actionId);
   // The successor's own enhancement, as its StartResponse reported it (null
   // when the server sent none); the predecessor's is kept for a rollback. The
   // report cleared above still gates any `requires_effective_processing` claim.

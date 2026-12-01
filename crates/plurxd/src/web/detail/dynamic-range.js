@@ -125,12 +125,13 @@ function effectiveProcessingDetail(report){
   const metadata=report.applied_operations.map(op=>names[op]).filter(Boolean).join(', ');
   return `${report.sdr_processed?`Dolby Vision–processed SDR (BT.709 gamma 2.4, ${report.applied_operations.includes('CreativeTrimApplication')?'creative trims applied':report.creative_trims_partial===true?'creative trims on some shots':'L1 only'})`:'Dolby Vision–enhanced HDR10'} · FEL used: ${report.fel_contributed?'yes':'no'}${metadata?` · Applied: ${metadata}`:''}`;
 }
-function clearEffectiveProcessing(p){
+function clearEffectiveProcessing(p,preparedActionId=null){
   if(!p) return;
-  const changed=!!p.effectiveProcessing||!!p.processingSkip||!!p.enhancementStatus;
+  const keepStatus=preparedActionId!=null&&p.enhancementStatus?.actionId===preparedActionId;
+  const changed=!!p.effectiveProcessing||!!p.processingSkip||(!keepStatus&&!!p.enhancementStatus);
   p.effectiveProcessing=null;
   p.processingSkip=null;
-  p.enhancementStatus=null;
+  if(!keepStatus) p.enhancementStatus=null;
   if(changed&&typeof PLAYER!=='undefined'&&p===PLAYER&&typeof renderPlayerInfo==='function') renderPlayerInfo();
 }
 // The Dolby Vision enhancement the server says this session's picture carries
@@ -173,11 +174,24 @@ function enhancementStatusFromWire(raw,generation){
   const blocking=raw.blocking&&["job","slot_trial","awaiting_first_frame"].includes(raw.blocking.type)?raw.blocking:null;
   return {stage:raw.stage,reason:raw.reason||null,reason_code:raw.reason_code||null,blocking};
 }
-const ENHANCEMENT_STAGE_WORDS={first_frame:"starting",qualifying:"qualifying",preparing:"preparing"};
+function updateEnhancementStatus(previous,wire,skip,generation,processing){
+  if(processing) return null;
+  if(skip) return {stage:"declined",reason:skip.reason};
+  const status=enhancementStatusFromWire(wire,generation);
+  if(status?.stage==="declined") return status;
+  // The prepared handoff owns its stage until it settles or the attached
+  // successor reports processing. The old session may still report its trial.
+  if(previous?.stage==="switching") return previous;
+  // Staging can complete between the owner's action and status reads. An
+  // omitted status says nothing about the result of a known upgrade.
+  return status||previous||null;
+}
+const ENHANCEMENT_STAGE_WORDS={first_frame:"starting",qualifying:"qualifying",preparing:"preparing",
+  switching:"switching",declined:"declined"};
 // One step per stage of the timeline, in the order the server moves through
 // them; the active step follows from `effective_processing`.
 function enhancementStagesHtml(status){
-  const order=["first_frame","qualifying","preparing","active"];
+  const order=["first_frame","qualifying","preparing","switching","active"];
   const at=order.indexOf(status.stage);
   const job=status.blocking?.type==="job"?status.blocking:null;
   const steps=[
@@ -185,19 +199,22 @@ function enhancementStagesHtml(status){
     ["qualifying","Qualifying",job?"Waiting for the title scan":"Checks the title’s measurement",
       job?.job_id?`<a class="r" href="#/enhancement-work/${encodeURIComponent(job.job_id)}">View job</a>`:""],
     ["preparing","Preparing",status.blocking?.type==="slot_trial"?"A short trial in a processing slot, not a job":"A short trial in a processing slot",""],
-    ["active","Active","Switches at a segment boundary",""]];
+    ["switching","Switching","Waiting for the enhanced stream to take over",""],
+    ["active","Active","The enhanced picture is playing",""]];
   return `<ol class="stages">${steps.map(([id,label,detail,link],i)=>
     `<li class="stg ${i<at?"done":i===at?"current":"todo"}"><span class="m" aria-hidden="true"></span><span>${esc(label)}<span class="d">${esc(detail)}</span></span>${link}</li>`).join("")}</ol>`;
 }
-// The player's one enhancement chip: only while an upgrade is pending, gone
-// once it is active or declined (the Info panel keeps the reasons).
+// The pending or declined upgrade. Once active, the playback badges carry
+// the result for the current stream.
 let ENHANCEMENT_STAGES_OPEN=false;
 function playerEnhancementChip(p){
   const status=p&&p.enhancementStatus;
   const word=status&&ENHANCEMENT_STAGE_WORDS[status.stage];
   if(!word) return "";
-  return `<details class="enh-stages"${ENHANCEMENT_STAGES_OPEN?" open":""} ontoggle="ENHANCEMENT_STAGES_OPEN=this.open"><summary class="vbadge enh pending" aria-label="Enhancement ${esc(word)}; show its stages"><span class="enh-ring" aria-hidden="true"></span>Enhancement · ${esc(word)}</summary><div class="enh-pop">${
-    enhancementStagesHtml(status)}${status.reason?`<p class="enh-reason">${esc(status.reason)}</p>`:""}</div></details>`;
+  const declined=status.stage==="declined";
+  const detail=declined?`<p class="enh-reason">${esc(status.reason||"The ordinary stream is still playing.")}</p>`
+    :enhancementStagesHtml(status)+(status.reason?`<p class="enh-reason">${esc(status.reason)}</p>`:"");
+  return `<details class="enh-stages"${ENHANCEMENT_STAGES_OPEN?" open":""} ontoggle="ENHANCEMENT_STAGES_OPEN=this.open"><summary class="vbadge enh${declined?"":" pending"}" aria-label="Enhancement ${esc(word)}; show details">${declined?"":'<span class="enh-ring" aria-hidden="true"></span>'}Enhancement · ${esc(word)}</summary><div class="enh-pop">${detail}</div></details>`;
 }
 function enhancementWithProcessingSkip(enhancement,raw,generation){
   const skip=processingSkipFromWire(raw,generation);

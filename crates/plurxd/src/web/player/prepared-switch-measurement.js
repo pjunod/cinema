@@ -207,7 +207,7 @@ function rollbackPreparedReplacement(p,state,successor){
   p.autoHeight=predecessor.autoHeight;
   p.encoder=predecessor.encoder;
   p.qualityCandidateId=predecessor.qualityCandidateId;
-  clearEffectiveProcessing(p);
+  clearEffectiveProcessing(p,state.actionId);
   p.deliveredRange=predecessor.deliveredRange;
   if(p.mediaAttachment){
     p.mediaAttachment.qualityRange=predecessor.qualityRange??null;
@@ -491,8 +491,8 @@ async function sendPlaybackControl(url,body,signal,linkReceipt=null){
   }
   return response.json();
 }
-function stopPlaybackControl(p){
-  clearEffectiveProcessing(p);
+function stopPlaybackControl(p,preparedActionId=null){
+  clearEffectiveProcessing(p,preparedActionId);
   // Settle first, then flush, then stop — in that order, because each step
   // destroys the means of the one before it. `abandonPreparedReplacement`
   // queues the settlement; `flushPreparedSettlement` is what actually gets it
