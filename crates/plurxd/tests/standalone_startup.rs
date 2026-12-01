@@ -158,7 +158,7 @@ async fn standalone_starts_real_playback_with_local_authority() {
         .arg("--config")
         .arg(&config)
         .arg("run")
-        .env("RUST_LOG", "info,plurxd::transcode::local_direct=debug")
+        .env("RUST_LOG", "info,plurxd::transcode=debug")
         .current_dir(root.path())
         .stdin(std::process::Stdio::null())
         .stderr(log.try_clone().expect("combined daemon log"))

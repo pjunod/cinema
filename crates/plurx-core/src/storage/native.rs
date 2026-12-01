@@ -530,15 +530,14 @@ mod tests {
     async fn a_single_node_cluster_root_is_moved_aside_intact_and_native_starts_empty() {
         let directory = tempfile::tempdir().expect("native directory");
         let data = directory.path();
-        std::fs::create_dir_all(data.join("hiqlite/state_machine/db")).expect("hiqlite root");
-        std::fs::write(
-            data.join("hiqlite/state_machine/db/plurx.db"),
-            b"replicated",
-        )
-        .expect("replicated image");
-        std::fs::write(data.join("hiqlite-activated.json"), b"marker").expect("marker");
-        std::fs::write(data.join(DATABASE_FILENAME), b"stale pre-activation source")
-            .expect("stale source");
+        crate::testfixtures::legacy_private_singleton(data);
+        let replica = "hiqlite/state_machine/db/plurx.db";
+        let activation = "hiqlite-activated.json";
+        let original_replica = std::fs::read(data.join(replica)).expect("original replica");
+        let original_activation =
+            std::fs::read(data.join(activation)).expect("original activation");
+        let original_rollback =
+            std::fs::read(data.join(DATABASE_FILENAME)).expect("original rollback source");
         std::fs::write(data.join("secret_raft"), b"raft").expect("raft secret");
         let key = data.join("credentials.key");
 
@@ -566,23 +565,23 @@ mod tests {
         assert_eq!(retired.len(), 1, "exactly one retired root");
         let retired = &retired[0];
         assert_eq!(
-            std::fs::read(retired.join("hiqlite/state_machine/db/plurx.db")).expect("kept"),
-            b"replicated"
+            std::fs::read(retired.join(replica)).expect("replica kept"),
+            original_replica
         );
         assert_eq!(
             std::fs::read(retired.join(DATABASE_FILENAME)).expect("stale source kept"),
-            b"stale pre-activation source"
+            original_rollback
         );
         assert_eq!(
-            std::fs::read(retired.join("hiqlite-activated.json")).expect("marker kept"),
-            b"marker"
+            std::fs::read(retired.join(activation)).expect("activation kept"),
+            original_activation
         );
         assert_eq!(
             std::fs::read(retired.join("secret_raft")).expect("secret kept"),
             b"raft"
         );
         assert!(!data.join("hiqlite").exists());
-        assert!(!data.join("hiqlite-activated.json").exists());
+        assert!(!data.join(activation).exists());
 
         let restarted = open_native_store_at(data, &key)
             .await

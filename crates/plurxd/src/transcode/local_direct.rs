@@ -244,7 +244,7 @@ impl TranscodeManager {
             .refresh_admission_capacity(deadline)
             .await
             .map_err(|error| {
-                tracing::debug!(?error, "local direct capacity observation refused");
+                tracing::debug!(target: "plurxd::transcode", ?error, "local direct capacity observation refused");
             })?;
         let request = Self::local_direct_request(binding, file, epoch).ok_or(())?;
         let mut protection = self
@@ -262,7 +262,7 @@ impl TranscodeManager {
                 runtime
                     .prepare_direct_source(request, deadline)
                     .map_err(|error| {
-                        tracing::debug!(?error, "local direct source reservation refused");
+                        tracing::debug!(target: "plurxd::transcode", ?error, "local direct source reservation refused");
                     })?;
             let owner = Arc::new(owner);
             let service_generation = if observe_service {
@@ -301,7 +301,7 @@ impl TranscodeManager {
         };
         let guard = LocalDirectGuard(entry);
         if let Err(error) = owner.open(deadline).await {
-            tracing::debug!(?error, "local direct source open refused");
+            tracing::debug!(target: "plurxd::transcode", ?error, "local direct source open refused");
             return Err(
                 if owner.known_open_error_kind() == Some(std::io::ErrorKind::NotFound) {
                     LocalDirectFailure::NotFound
