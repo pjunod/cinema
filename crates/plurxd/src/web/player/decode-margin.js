@@ -435,6 +435,7 @@ function beginPlaybackMediaAttachment(p,{sourceVideo=false}={}){
   if(typeof translationAttachmentWillChange==="function")translationAttachmentWillChange(p);
   if(typeof sharedCaptionAttachmentWillChange==="function")sharedCaptionAttachmentWillChange(p);
   clearEffectiveProcessing(p);
+  p.selectedAudioRendition=null;
   // A Shared direct session is read by exactly one attachment; any new one on
   // this player, whatever its route, ends it.
   if(p.sharedDirect)releaseSharedDirect(p);

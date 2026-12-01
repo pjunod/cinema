@@ -303,6 +303,9 @@ async fn prepared_copy_consumer(control: u8) {
         // The private 64 MiB reservation coexists with the incumbent's
         // already-materialized ordinary output in the shared retention budget.
         preparation_settings.output_budget_bytes = 128 << 20;
+    } else if control == 6 {
+        // Isolate the capacity check from any completed incumbent artifact.
+        playback_settings.completed_cache_bytes = 0;
     } else if control == 17 {
         preparation_settings.output_budget_bytes = 0;
     }
@@ -477,8 +480,16 @@ async fn prepared_copy_consumer(control: u8) {
         serve.shared.test_hooks().private_failures.lock().expect("clear fault").clear();
         drain_private_cleanup(&serve).await;
         assert_eq!(serve.shared.preparation_media.load(Relaxed), 0);
-        serve.shared.retained_artifacts.collect(base.path()).await;
-        assert!(serve.shared.retained_artifacts.test_capacity_snapshot().0 < held_capacity.0, "the partial retained charge releases only after source settlement");
+        // A collection pass can defer when another owner holds the collector.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                serve.shared.retained_artifacts.collect(base.path()).await;
+                if serve.shared.retained_artifacts.test_capacity_snapshot().0 == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("the partial retained charge releases after source settlement");
         serve.end("incumbent", Terminal::Deleted).await; active.finish().await;
         return;
     }

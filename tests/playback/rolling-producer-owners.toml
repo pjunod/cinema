@@ -5363,7 +5363,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/vod/tests/chunk_01.rs" = 7
 "crates/plurxd/src/vod/tests/chunk_02.rs" = 22
 "crates/plurxd/src/vod/tests/chunk_03.rs" = 45
-"crates/plurxd/src/vod/tests/copy_preparation.rs" = 12
+# The fixture bounds and polls retained cleanup before checking the released charge.
+"crates/plurxd/src/vod/tests/copy_preparation.rs" = 14
 "crates/plurxd/src/vod/tests/encoded_preparation.rs" = 1
 "crates/plurxd/src/vod/tests/finite_software.rs" = 7
 "crates/plurxd/src/vod/tests/finite_software/actor_application.rs" = 1
