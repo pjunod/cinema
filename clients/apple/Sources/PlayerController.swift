@@ -11222,7 +11222,8 @@ extension PlayerController: PreparedSuccessorHost {
             baseMs: baseMs, path: activeMediaPath,
             authenticated: activeMediaAuthenticated, height: sessionHeight, direct: isDirectPlayback,
             vod: isVOD, directTimeline: usesDirectTimeline,
-            status: sessionStatus, diagnostic: diagnosticSessionStatus, observedAt: diagnosticSessionStatusObservedAt)
+            status: sessionStatus, diagnostic: diagnosticSessionStatus, observedAt: diagnosticSessionStatusObservedAt,
+            hdr10PlusRows: hdr10PlusRows)
         let exposureAttempt = snapshotAttempt()
         sampleThePreparedSwitch()
         guard playbackSurface?.promote(successor) == true else { return .failedWithoutReopen }
@@ -11318,6 +11319,7 @@ extension PlayerController: PreparedSuccessorHost {
                 sessionStatus = incumbentState.status
                 diagnosticSessionStatus = incumbentState.diagnostic
                 diagnosticSessionStatusObservedAt = incumbentState.observedAt
+                hdr10PlusRows = incumbentState.hdr10PlusRows
                 installSeekVideoOutput(on: incumbent)
                 installItemObserver(for: incumbent)
                 applyDisplayCriteria(for: incumbent, generation: openGeneration)
