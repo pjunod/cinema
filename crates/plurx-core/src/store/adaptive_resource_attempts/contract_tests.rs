@@ -1799,7 +1799,9 @@ async fn three_voter_dvr_intent_waits_for_exact_trial_close_before_capture() {
                 .await
                 .expect_err("legacy SQL capture fails while the global trial is held");
             assert!(
-                legacy_error.to_string().contains("DVR capture admission conflicts with an adaptive trial"),
+                legacy_error
+                    .to_string()
+                    .contains("DVR capture admission conflicts with an adaptive trial"),
                 "{legacy_error}"
             );
             assert!(custody(&client, &row.id).await.is_empty());
@@ -1899,7 +1901,10 @@ async fn three_voter_dvr_intent_waits_for_exact_trial_close_before_capture() {
             );
 
             let mut successor_claim = capture;
-            let Command::ClaimCapture { capture, ingest_id, .. } = &mut successor_claim else {
+            let Command::ClaimCapture {
+                capture, ingest_id, ..
+            } = &mut successor_claim
+            else {
                 unreachable!("capture fixture");
             };
             capture.worker = Worker {
@@ -1937,39 +1942,57 @@ async fn three_voter_dvr_intent_waits_for_exact_trial_close_before_capture() {
             };
             let publish_now = second.expires_at_ms + 1;
             let Outcome::Record(Record::Capture(finalizing)) = trial
-                .live_tv_resource_command(Command::ClaimFinalizer {
-                    recording_id: row.id.clone(),
-                    worker: finalizer.clone(),
-                    storage_id: second.storage_id.clone(),
-                    legacy: None,
-                }, publish_now)
+                .live_tv_resource_command(
+                    Command::ClaimFinalizer {
+                        recording_id: row.id.clone(),
+                        worker: finalizer.clone(),
+                        storage_id: second.storage_id.clone(),
+                        legacy: None,
+                    },
+                    publish_now,
+                )
                 .await
                 .expect("remote finalizer takes the expired canonical capture")
             else {
                 panic!("expected the remote finalizer grant");
             };
             let published_path = "/recordings/finalized.ts".to_owned();
-            assert!(matches!(
-                trial.live_tv_resource_command(Command::PublishCapture {
-                    recording_id: row.id.clone(),
-                    worker: finalizer,
-                    epoch: finalizing.finalizer_epoch,
-                    path: published_path.clone(),
-                    bytes: 8192,
-                    gap_s: 0,
-                    stopped_by: None,
-                }, publish_now + 1)
+            assert_eq!(
+                trial
+                    .live_tv_resource_command(
+                        Command::PublishCapture {
+                            recording_id: row.id.clone(),
+                            worker: finalizer,
+                            epoch: finalizing.finalizer_epoch,
+                            path: published_path.clone(),
+                            bytes: 8192,
+                            gap_s: 0,
+                            stopped_by: None,
+                        },
+                        publish_now + 1
+                    )
+                    .await
+                    .expect("remote finalizer publishes while physical custody is unresolved"),
+                Outcome::Applied,
+            );
+            let published = rival
+                .get_dvr_recording(&row.id)
                 .await
-                .expect("remote finalizer publishes while physical custody is unresolved"),
-                Outcome::Record(Record::Capture(published)) if published.published_path == Some(published_path)
-            ));
+                .expect("read published DVR row")
+                .expect("recording");
             assert!(matches!(
-                rival.get_dvr_recording(&row.id).await.expect("read published DVR row").expect("recording").state,
+                published.state,
                 DvrState::Done | DvrState::Partial
             ));
-            assert!(dvr.delete_dvr_rule(&rule.id).await.expect("clear the enabled DVR rule"));
-            assert!(!rival.hold_adaptive_dvr_trial(&contender.claim, publish_now + 2)
-                .await.expect("apparent terminal publication does not settle either physical writer"));
+            assert_eq!(published.path.as_deref(), Some(published_path.as_str()));
+            assert!(dvr
+                .delete_dvr_rule(&rule.id)
+                .await
+                .expect("clear the enabled DVR rule"));
+            assert!(!rival
+                .hold_adaptive_dvr_trial(&contender.claim, publish_now + 2)
+                .await
+                .expect("apparent terminal publication does not settle either physical writer"));
 
             let detach = |epoch, worker| Command::DetachCapture {
                 recording_id: row.id.clone(),
@@ -1980,9 +2003,14 @@ async fn three_voter_dvr_intent_waits_for_exact_trial_close_before_capture() {
                 node_id: first.worker.node_id.clone(),
                 boot_id: Uuid::new_v4().to_string(),
             };
-            for wrong in [detach(first.epoch, wrong_boot), detach(second.epoch, first.worker.clone())] {
+            for wrong in [
+                detach(first.epoch, wrong_boot),
+                detach(second.epoch, first.worker.clone()),
+            ] {
                 assert_eq!(
-                    dvr.live_tv_resource_command(wrong, publish_now + 3).await.expect("commit a nonmatching detach without release"),
+                    dvr.live_tv_resource_command(wrong, publish_now + 3)
+                        .await
+                        .expect("commit a nonmatching detach without release"),
                     Outcome::Fenced,
                 );
             }
@@ -1991,21 +2019,34 @@ async fn three_voter_dvr_intent_waits_for_exact_trial_close_before_capture() {
                 [exact_custody(&first), exact_custody(&second)],
             );
             assert_eq!(
-                dvr.live_tv_resource_command(detach(first.epoch, first.worker.clone()), publish_now + 4)
-                    .await.expect("settle exact original physical writer after supersession"),
+                dvr.live_tv_resource_command(
+                    detach(first.epoch, first.worker.clone()),
+                    publish_now + 4
+                )
+                .await
+                .expect("settle exact original physical writer after supersession"),
                 Outcome::Fenced,
             );
             assert_eq!(custody(&client, &row.id).await, [exact_custody(&second)]);
-            assert!(!trial.hold_adaptive_dvr_trial(&contender.claim, publish_now + 5)
-                .await.expect("the replacement physical writer still owns its capture"));
+            assert!(!trial
+                .hold_adaptive_dvr_trial(&contender.claim, publish_now + 5)
+                .await
+                .expect("the replacement physical writer still owns its capture"));
             assert_eq!(
-                rival.live_tv_resource_command(detach(second.epoch, second.worker.clone()), publish_now + 6)
-                    .await.expect("settle exact successor physical writer"),
+                rival
+                    .live_tv_resource_command(
+                        detach(second.epoch, second.worker.clone()),
+                        publish_now + 6
+                    )
+                    .await
+                    .expect("settle exact successor physical writer"),
                 Outcome::Applied,
             );
             assert!(custody(&client, &row.id).await.is_empty());
-            assert!(!rival.hold_adaptive_dvr_trial(&contender.claim, publish_now + 7)
-                .await.expect("writer Detach leaves both transport owners outstanding"));
+            assert!(!rival
+                .hold_adaptive_dvr_trial(&contender.claim, publish_now + 7)
+                .await
+                .expect("writer Detach leaves both transport owners outstanding"));
 
             let release = |capture: &Capture, worker| Command::Release {
                 ingest_id: capture.ingest_id.clone(),
@@ -2031,14 +2072,19 @@ async fn three_voter_dvr_intent_waits_for_exact_trial_close_before_capture() {
                 transport_custody(&client, &second).await,
                 [exact_transport(&second)],
             );
-            assert!(!rival.hold_adaptive_dvr_trial(&contender.claim, publish_now + 10)
-                .await.expect("successor transport still holds physical custody"));
-            rival.live_tv_resource_command(release(&second, second.worker.clone()), publish_now + 11)
+            assert!(!rival
+                .hold_adaptive_dvr_trial(&contender.claim, publish_now + 10)
+                .await
+                .expect("successor transport still holds physical custody"));
+            rival
+                .live_tv_resource_command(release(&second, second.worker.clone()), publish_now + 11)
                 .await
                 .expect("exact successor transport closes");
             assert!(transport_custody(&client, &second).await.is_empty());
-            assert!(rival.hold_adaptive_dvr_trial(&contender.claim, publish_now + 12)
-                .await.expect("both writer and transport epochs settled and DVR census is clear"));
+            assert!(rival
+                .hold_adaptive_dvr_trial(&contender.claim, publish_now + 12)
+                .await
+                .expect("both writer and transport epochs settled and DVR census is clear"));
         })
     })
     .await;
