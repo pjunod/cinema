@@ -775,8 +775,18 @@ fn prometheus_scrape_has_no_store_operation() {
     assert!(!compact.contains("Client"));
     assert!(!compact.contains("ReplicationMonitor"));
     assert!(!compact.contains("LocalDbRaft"));
-    assert!(compact.contains("prometheus_cluster_activity_authority()"));
+    assert!(compact.contains("state.cluster_observations.replicated_store_prometheus()"));
     assert!(compact.contains("prometheus_cluster_activity()"));
+
+    let passive_store_metrics = include_str!("../../cluster.rs")
+        .split_once("pub(crate) fn replicated_store_prometheus")
+        .expect("passive cluster metrics")
+        .1
+        .split_once("pub(crate) fn timing_prometheus")
+        .expect("next passive observation")
+        .0;
+    assert!(passive_store_metrics.contains("prometheus_cluster_activity_authority()"));
+    assert!(!passive_store_metrics.contains(".store."));
 
     let substate = source
         .split_once("pub(crate) struct MetricsState")
