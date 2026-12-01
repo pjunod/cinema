@@ -174,10 +174,12 @@ It does not require attached devices and does not install apps on them.
 
 **How to read the result.** `uploaded` means the store accepted submission;
 `already uploaded; receipt exists` names a previous submission. Apple still
-processes the build before it appears in TestFlight. Configure internal
-TestFlight groups to receive new builds and configure the Play internal test
-audience in the stores. External beta review and production release remain
-separate actions. The local regression is
+processes the build before it appears in TestFlight. Apple beta uploads must
+be eligible for internal and external TestFlight. In App Store Connect, check
+the audience for each uploaded iOS and tvOS build before treating the release
+as ready for external review. Configure internal TestFlight groups to receive
+new builds and configure the Play internal test audience in the stores. External
+beta review and production release remain separate actions. The local regression is
 `python3 -m unittest tests.operations.test_mobile_channels`; it uses temporary
 Git repositories and a fake publisher, and performs no store upload.
 
@@ -413,7 +415,15 @@ scripts/ship --apple
 ```
 
 The playbook generates the Xcode project, archives both schemes, and exports
-each archive with `destination: upload`. It does not rerun test suites at
+each archive with `method = app-store-connect`, `destination = upload`, and
+`testFlightInternalTestingOnly = false`. Use these settings for every
+release-channel beta, including a signing retry. In Xcode Organizer, select
+**App Store Connect** to upload. Use **TestFlight Internal Only** for a build
+intentionally restricted to internal testers. Apple fixes the audience at
+upload time, so an internal-only build needs a new build number and upload
+before it can enter external review.
+
+The playbook does not rerun test suites at
 deployment time. The promotion lane supplies static and compilation evidence;
 complete unit and simulator suites run in the separate test sweep.
 The release controller injects the team ID while signing; neither `project.yml`
@@ -423,10 +433,11 @@ directory. The API key (App Store Connect → Users and Access → Integrations)
 survives 2FA prompts, which is the difference between automation and a job that
 waits for a phone.
 
-**Acceptance check:** the build appears under TestFlight → iOS Builds within
-~15 minutes with state "Ready to Submit", and no email arrives from Apple about
-missing Info.plist keys or an invalid binary. If email arrives, §4 is the list
-of keys it's probably about.
+**Acceptance check.** After processing, check both the iOS and tvOS builds in
+App Store Connect. The App Store Connect API should report
+`buildAudienceType = APP_STORE_ELIGIBLE`. In the TestFlight UI, the build
+should be selectable for an external group. If Apple reports a binary error,
+check the required keys in §4.
 
 ### 2.4 TestFlight
 
