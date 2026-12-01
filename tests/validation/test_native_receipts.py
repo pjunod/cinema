@@ -463,7 +463,7 @@ class NativeCaseReceiptTests(unittest.TestCase):
         with patch.object(native, 'regular_inputs'), \
                 patch.object(native, 'FAMILY_SPECS', {'tv_navigation': []}), \
                 patch.object(native, 'FIXTURE_TRANSITIONS',
-                             {path: (*pair, native.HISTORICAL_FIXTURE_INVALIDATIONS)}):
+                             {path: {pair: native.HISTORICAL_FIXTURE_INVALIDATIONS}}):
             with patch.object(native, 'git', side_effect=trees), \
                     patch.object(native.subprocess, 'check_output', side_effect=[old, new]):
                 self.assertEqual(native.case_input_compatibility('old', 'new'),
@@ -488,15 +488,14 @@ class NativeCaseReceiptTests(unittest.TestCase):
             timeline: {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'},
         }
         for path, journeys in affected.items():
-            self.assertEqual(native.FIXTURE_TRANSITIONS[path][2], journeys, path)
+            self.assertEqual(list(native.FIXTURE_TRANSITIONS[path].values()), [journeys], path)
 
         def contents(path, revision):
             return f'{path} {revision}'.encode()
 
         approved = {
-            path: (hashlib.sha256(contents(path, 'old')).hexdigest(),
-                   hashlib.sha256(contents(path, 'new')).hexdigest(),
-                   journeys)
+            path: {(hashlib.sha256(contents(path, 'old')).hexdigest(),
+                    hashlib.sha256(contents(path, 'new')).hexdigest()): journeys}
             for path, journeys in affected.items()
         }
         for changed in ({shared}, {meridian}, {timeline}, set(affected)):
@@ -517,6 +516,18 @@ class NativeCaseReceiptTests(unittest.TestCase):
                     patch.object(native.subprocess, 'check_output', side_effect=show):
                 self.assertEqual(native.case_input_compatibility('old', 'new'),
                                  set().union(*(affected[path] for path in changed)))
+
+    def test_live_navigation_transitions_keep_distinct_evidence_requirements(self):
+        path = 'clients/apple/UITests/TVLiveNavigationTests.swift'
+        historical = ('464293ad77eaabb18cd3e53eddfb0e99a44b8e8da20b07bfe1a83e209f373873',
+                      'ee78be532ccdd614ec4acd108b4191345b817f065d332de6ffa68cd768956846')
+        guide = ('94f6780e4f74ca7d54d055e4941667310f97d4399448613522fea91eb99de064',
+                 '262c0ce08352fa66582aeaa926f6cb47e8dae7311e904004677ca1c7e76e1371')
+        transitions = native.FIXTURE_TRANSITIONS[path]
+        self.assertEqual(transitions[historical], native.HISTORICAL_FIXTURE_INVALIDATIONS)
+        self.assertEqual(transitions[guide],
+                         {'TVLiveNavigationTests/testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive'})
+        self.assertNotIn((historical[0], guide[1]), transitions)
 
     def test_local_resume_plan_requires_reauthenticated_original_records(self):
         plan = {'scope': {'pr': 1}, 'current_commit': 'current', 'current_run': 2,
