@@ -69,6 +69,101 @@ fn ledger(cpu: Metric<u64>, memory: Metric<u64>) -> ResourceLedger {
 }
 
 #[test]
+fn uncapped_fixed_probe_charges_one_metadata_owner_until_its_release() {
+    let reserve_probe = |ledger: &ResourceLedger| {
+        let roles = [
+            FamilyRoleDemand {
+                role: FamilyRole::Video,
+                demand: demand(1, 1, 8),
+                retained: None,
+            },
+            FamilyRoleDemand {
+                role: FamilyRole::Companion,
+                demand: WorkloadDemand {
+                    resources: Metric::Known(ResourceVector {
+                        peak_memory_bytes: 12,
+                        ..ResourceVector::default()
+                    }),
+                    limit_epoch: 1,
+                    trial: false,
+                },
+                retained: None,
+            },
+        ];
+        ledger.reserve_families_claiming(
+            &[FamilyDemand {
+                identity: ledger.new_family().expect("planning family"),
+                roles: &roles,
+            }],
+            Some(&[
+                MemoryClaim::UnknownProducerPeak,
+                MemoryClaim::PlanningMetadata,
+            ]),
+        )
+    };
+    let uncapped = ledger(
+        Metric::Known(100),
+        Metric::Unknown(UnknownReason::Unbounded),
+    );
+    assert!(matches!(
+        reserve_single(
+            &uncapped,
+            FamilyRole::Companion,
+            demand(1, 1, 8),
+            Some(MemoryClaim::PlanningMetadata),
+        ),
+        Err(AdmissionRefusal::InvalidBundle)
+    ));
+    assert_eq!(
+        uncapped
+            .assess(demand(1, 1, 8))
+            .expect("ordinary assessment")
+            .refusal,
+        Some(AdmissionRefusal::InsufficientEvidence)
+    );
+    let mut held = reserve_probe(&uncapped).expect("first uncapped planning pair");
+    let metadata = held.pop().expect("metadata charge");
+    assert_eq!(
+        uncapped
+            .snapshot()
+            .expect("charged pair")
+            .used
+            .peak_memory_bytes,
+        20
+    );
+    drop(held);
+    assert_eq!(
+        uncapped
+            .snapshot()
+            .expect("retained metadata")
+            .used
+            .peak_memory_bytes,
+        12
+    );
+    assert!(matches!(
+        reserve_probe(&uncapped),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    drop(metadata);
+    drop(reserve_probe(&uncapped).expect("new pair after complete release"));
+    assert_eq!(uncapped.snapshot().expect("released").held, 0);
+
+    let missing = ledger(
+        Metric::Known(100),
+        Metric::Unknown(UnknownReason::Inaccessible),
+    );
+    assert!(matches!(
+        reserve_probe(&missing),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    let limited = ledger(Metric::Known(100), Metric::Known(19));
+    assert!(matches!(
+        reserve_probe(&limited),
+        Err(AdmissionRefusal::HardLimit(ResourceDimension::Memory))
+    ));
+}
+
+#[test]
 fn unknown_peak_batch_is_rejected_atomically() {
     let ledger = ledger(
         Metric::Known(100),

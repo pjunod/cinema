@@ -120,7 +120,8 @@ BUILD_SPECS = {
     # AI subtitles extends the Node inventory. The Raft stream ledger
     # changes the transport and WAL recipes. Native recipes stay unchanged.
     # Reviewed: adds only the pending-enhancement chip test to web-unit-check.
-    'Makefile': 'cd5e2ecdd8aef4385143a76adf3dabfcbb9e056053c0d6e9078538c8868cb978',
+    # PR #2145 adds the three slow-apply diagnostics tests to cluster-wal-check.
+    'Makefile': 'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
