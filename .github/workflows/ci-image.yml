@@ -72,6 +72,13 @@ jobs:
             ffmpeg -version | grep -E "^ffmpeg version n?8"
             test "$(readlink -f "$(command -v ffmpeg)")" = /usr/lib/jellyfin-ffmpeg/ffmpeg
             curl -q --version | sed -n 1p | grep -E "^curl 8\.([4-9]|[1-9][0-9])\."
+            # Exercise the debugger on its own child with the default container permissions.
+            probe="$(mktemp -d)"
+            printf "%s\n" "int main(void) { return 0; }" | cc -g -x c - -o "$probe/child"
+            DEBUGINFOD_URLS="" gdb -nx -batch -iex "set auto-load off" \
+              -ex "set disable-randomization off" -ex "break main" -ex run -ex "backtrace 1" \
+              --args "$probe/child" > "$probe/trace" 2>&1 || { cat "$probe/trace"; exit 1; }
+            grep -E "^#0[[:space:]]+main \(" "$probe/trace" || { cat "$probe/trace"; exit 1; }
             docker --version
             docker compose version
             autoconf --version | sed -n 1p

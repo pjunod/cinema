@@ -190,7 +190,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
          > /etc/apt/preferences.d/plurx-ci-curl \
     && apt-get -o Acquire::Retries=3 update \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-        autoconf automake build-essential clang cmake dbus-daemon git jq libssl-dev lld llvm \
+        autoconf automake build-essential clang cmake dbus-daemon gdb-minimal=13.1-3 git jq libssl-dev lld llvm \
         make nasm ninja-build openssl libgtk-4-dev libdbus-1-dev pkg-config procps python3 \
         curl=8.14.1-2+deb13u2~bpo13+1 libcurl4=8.14.1-2+deb13u2~bpo13+1 \
     && rm /etc/apt/sources.list.d/plurx-ci-backports.list \
