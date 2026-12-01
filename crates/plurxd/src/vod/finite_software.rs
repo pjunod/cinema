@@ -44,6 +44,7 @@ pub(crate) struct FiniteTrialRun {
     startup_by: Instant,
     stop: crate::admission::PlaybackTrialStop,
     requested: AtomicBool,
+    first_verified: AtomicBool,
     outcome: AtomicU8,
     changed: Notify,
 }
@@ -402,6 +403,35 @@ impl FiniteSoftwareProducer {
         permitted
             .then_some(())
             .ok_or_else(|| "the original finite trial cannot be adopted".into())
+    }
+
+    pub(super) async fn wait_for_first_trial_segment(&self) -> Result<(), String> {
+        let Some(trial) = self.trial.as_ref() else {
+            return Ok(());
+        };
+        loop {
+            let changed = trial.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if trial.stop.is_cancelled()
+                || trial.outcome.load(Acquire) == FiniteTrialRun::REFUSED
+                || Instant::now() >= trial.allocation.stop_by
+            {
+                return Err("the original finite trial was refused before Prepared".into());
+            }
+            if trial.first_verified.load(Acquire) {
+                return Ok(());
+            }
+            tokio::select! {
+                () = &mut changed => {}
+                () = trial.stop.cancelled() => {
+                    return Err("protected playback arrived before trial Prepared".into());
+                }
+                () = tokio::time::sleep_until(trial.allocation.stop_by.into()) => {
+                    return Err("the original finite trial reached its stop cutoff".into());
+                }
+            }
+        }
     }
 
     pub(super) async fn wait_prepared_trial(&self) -> Result<(), String> {
@@ -1418,6 +1448,7 @@ async fn build_inner(
         startup_by: permit.startup_by(),
         stop: stop.clone(),
         requested: AtomicBool::new(false),
+        first_verified: AtomicBool::new(false),
         outcome: AtomicU8::new(FiniteTrialRun::UNTRIED),
         changed: Notify::new(),
     });
@@ -2036,20 +2067,24 @@ async fn observe_prepared_trial(
                     return false;
                 }
                 if !materialized { continue; }
+                if !started
+                    && (!owner.trial_startup_work_verified() || Instant::now() >= first_output_by)
+                {
+                    return false;
+                }
+                let now = Instant::now();
+                if let TrialProgress::Abort(_) = monitor.poll(now, pressured) {
+                    return false;
+                }
                 if !started {
-                    if !owner.trial_startup_work_verified() || Instant::now() >= first_output_by {
-                        return false;
-                    }
                     started = true;
                     tracing::debug!(
                         target: "plurxd::vodserve",
                         rendition = %rendition.key,
                         "original finite trial verified its first segment"
                     );
-                }
-                let now = Instant::now();
-                if let TrialProgress::Abort(_) = monitor.poll(now, pressured) {
-                    return false;
+                    trial.first_verified.store(true, Release);
+                    trial.changed.notify_waiters();
                 }
                 rendition.recipe.encoding.as_ref()
                     .and_then(|encoding| encoding.resource_service_sample(now))

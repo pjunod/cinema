@@ -513,34 +513,33 @@ impl SoftwarePump {
             .validate_sources()
             .await
             .map_err(io::Error::other)?;
-        // The Initialized event exposes all three files together. Use the
-        // same charged I/O slot to sync their exact IDs before that event.
-        sync_files(
-            &self.output,
-            [
-                FiniteFile::EncodedProcessMetadata,
-                FiniteFile::IdentityMetadata,
-                FiniteFile::Init,
-            ],
-            init_deadline,
-        )
-        .await?;
-        self.output
-            .validate_sources()
-            .await
-            .map_err(io::Error::other)?;
-        tracing::debug!(
-            target: "plurx_core::adaptive_resources::finite_startup",
-            phase = "init_published",
-            "original finite producer startup"
-        );
         drop(served);
-        self.events
-            .send(initialized_event(&identity)?)
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "finite VOD observer dropped")
-            })?;
+        #[cfg(target_os = "linux")]
+        let defer_init = self.stop.trial_startup.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let defer_init = false;
+        let deferred_init = if defer_init {
+            // The trial is private until it verifies service. Its first
+            // segment can sync the same init files before either event.
+            Some(initialized_event(&identity)?)
+        } else {
+            sync_files(
+                &self.output,
+                [
+                    FiniteFile::EncodedProcessMetadata,
+                    FiniteFile::IdentityMetadata,
+                    FiniteFile::Init,
+                ],
+                init_deadline,
+            )
+            .await?;
+            self.output
+                .validate_sources()
+                .await
+                .map_err(io::Error::other)?;
+            announce_init(&self.events, initialized_event(&identity)?).await?;
+            None
+        };
         let generation = Generation {
             plan: self.plan.plan,
             index: None,
@@ -566,6 +565,7 @@ impl SoftwarePump {
             stop: &self.stop,
             complete,
             first_entry: self.plan.start_entry,
+            deferred_init: std::sync::Mutex::new(deferred_init),
             #[cfg(target_os = "linux")]
             telemetry: std::sync::Mutex::new(telemetry),
         };
@@ -598,6 +598,7 @@ struct FiniteSink<'a> {
     stop: &'a FiniteControl,
     complete: &'a AtomicBool,
     first_entry: u32,
+    deferred_init: std::sync::Mutex<Option<SoftwareVodEvent>>,
     #[cfg(target_os = "linux")]
     telemetry: std::sync::Mutex<FiniteTelemetry>,
 }
@@ -607,13 +608,35 @@ impl Sink for FiniteSink<'_> {
         let count = u64::try_from(bytes.len()).map_err(|_| overflow())?;
         let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
         let entered_publish = Instant::now();
-        publish(
-            self.output,
-            FiniteFile::Segment(entry),
-            &mut bytes,
-            Some(self.stop),
-        )
-        .await?;
+        let deferred_init = self
+            .deferred_init
+            .lock()
+            .map_err(|_| io::Error::other("finite init state unavailable"))?
+            .take();
+        let segment = FiniteFile::Segment(entry);
+        if let Some(initialized) = deferred_init {
+            if entry != self.first_entry {
+                return Err(invalid(
+                    "finite init cannot sync with a different first segment",
+                ));
+            }
+            publish(
+                self.output,
+                segment,
+                &mut bytes,
+                self.stop,
+                [
+                    FiniteFile::EncodedProcessMetadata,
+                    FiniteFile::IdentityMetadata,
+                    FiniteFile::Init,
+                    segment,
+                ],
+            )
+            .await?;
+            announce_init(self.events, initialized).await?;
+        } else {
+            publish(self.output, segment, &mut bytes, self.stop, [segment]).await?;
+        }
         if entry == self.first_entry {
             #[cfg(target_os = "linux")]
             self.stop.update_trial_startup(
@@ -657,25 +680,38 @@ impl Sink for FiniteSink<'_> {
     }
 }
 
+async fn announce_init(events: &EventSender, initialized: SoftwareVodEvent) -> io::Result<()> {
+    tracing::debug!(
+        target: "plurx_core::adaptive_resources::finite_startup",
+        phase = "init_published",
+        "original finite producer startup"
+    );
+    events
+        .send(initialized)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "finite VOD observer dropped"))
+}
+
 /// One bound for the whole segment: the queue, publication, sync queue and
 /// sync each wait out a reader's turn on the asset's single journaled I/O
 /// slot within it. Expiry surfaces as `TimedOut`, not as a sink fault.
 ///
-/// With `stop`, a requested owner stop ends the generation before each
+/// A requested owner stop ends the generation before each
 /// durable arm, as the generation's ordinary session-gone end. Output that
 /// cleanup removes at once is never published or synced after the request.
-async fn publish(
+async fn publish<const N: usize>(
     output: &FiniteOutput,
     file: FiniteFile,
     bytes: &mut Vec<u8>,
-    stop: Option<&FiniteControl>,
+    stop: &FiniteControl,
+    sync: [FiniteFile; N],
 ) -> io::Result<()> {
     output.validate_sources().await.map_err(io::Error::other)?;
     stopping(stop)?;
     let deadline = deadline()?;
     publish_file(output, file, bytes, deadline).await?;
     stopping(stop)?;
-    sync_files(output, [file], deadline).await?;
+    sync_files(output, sync, deadline).await?;
     output.validate_sources().await.map_err(io::Error::other)
 }
 
@@ -769,8 +805,8 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ProducerWaitTimed
     }
 }
 
-fn stopping(stop: Option<&FiniteControl>) -> io::Result<()> {
-    if stop.is_some_and(FiniteControl::requested) {
+fn stopping(stop: &FiniteControl) -> io::Result<()> {
+    if stop.requested() {
         // NotFound is the generation's session-gone end, reported as `Ran`.
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

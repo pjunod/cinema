@@ -750,11 +750,13 @@ impl PreparedAttemptRendition {
             self.original_driver_registered = true;
         }
         // Capture both immutable digests before waking the original trial.
-        // The coordinator may durably bind this blocked attempt while the
-        // trial observes service. A Prepare reply still requires acceptance.
+        // Keep the Store write off the first-output path. After the first
+        // verified segment the blocked binding can commit during the remaining
+        // service window. A Prepare reply still requires sustained evidence.
         let (prepared, output) = producer.prepare_adaptive_inputs(deadline).await?;
         if producer.request_trial() {
             self.rendition().kick();
+            producer.wait_for_first_trial_segment().await?;
         }
         if producer.original_driver_finished() {
             return Err("original adaptive driver ended before Prepared".into());
