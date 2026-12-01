@@ -31,6 +31,7 @@ WORKFLOW = ".github/workflows/official-daemon-ordered-fd-witness.yml"
 MONITOR = "validation/official_daemon_ordered_fd.py"
 MONITOR_TEST = "tests/validation/test_official_daemon_ordered_fd.py"
 REFERENCE = "fdfd1e6994538bddc80a50ee9b3a7fc8efbef842"
+PUBLISHED_DIAGNOSTIC = "222761fa2566f406365962904fcb3d8f6255ec53"
 DISCOVERY = "bbdf8512e30674c19caa263b2f874dafc2e588c389754ed8455554a6ba379d25"
 PREFIX = "fdd9e691aef9a9ad60e8cff217c7554052147446aba5f1ada034a7871fd6ee3e"
 PREFIX_SIZE = 1896
@@ -314,14 +315,23 @@ def run_target(file):
                       "Ordered descriptor probe did not complete its bounded test selection")
 
 
-def main():
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    parent = subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=ROOT, text=True).strip()
-    changes = subprocess.check_output(["git", "diff", "--name-only", "HEAD^", "HEAD"],
-                                      cwd=ROOT, text=True).splitlines()
+def reviewed_commit():
+    commit, parent, reference = subprocess.check_output(
+        ["git", "rev-parse", "HEAD", "HEAD^", "HEAD^^"], cwd=ROOT, text=True,
+    ).splitlines()
     workspace.require(commit == os.environ["EXPECTED_SHA"] == os.environ["GITHUB_SHA"]
-                      and parent == REFERENCE and sorted(changes) == sorted([WORKFLOW, MONITOR, MONITOR_TEST]),
-                      "Diagnostic requires exact reviewed workflow-only successor of official source")
+                      and parent == PUBLISHED_DIAGNOSTIC and reference == REFERENCE,
+                      "Diagnostic requires the exact reviewed lineage")
+    allowed = {WORKFLOW, MONITOR, MONITOR_TEST}
+    for base in (PUBLISHED_DIAGNOSTIC, REFERENCE):
+        changes = subprocess.check_output(["git", "diff", "--name-only", base, commit],
+                                          cwd=ROOT, text=True).splitlines()
+        workspace.require(set(changes) == allowed, "Diagnostic changed files outside its exact scope")
+    return commit
+
+
+def main():
+    commit = reviewed_commit()
     rustc = subprocess.check_output(["rustc", "-Vv"], cwd=ROOT, text=True)
     workspace.require({"release: 1.97.1", "host: x86_64-unknown-linux-gnu"}.issubset(rustc.splitlines()),
                       "Diagnostic requires exact stock Rust toolchain")

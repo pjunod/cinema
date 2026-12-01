@@ -1,15 +1,83 @@
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import time
 import unittest
 from unittest.mock import patch
 
 from validation import official_daemon_ordered_fd as witness
+
+
+class OrderedDaemonSourceScopeTests(unittest.TestCase):
+    def test_exact_landed_paired_mount_roots_and_rejections(self):
+        workflow = (witness.ROOT / witness.WORKFLOW).read_text()
+        start = workflow.index("          def ephemeral_workspace(")
+        end = workflow.index('          with open("/proc/self/mountinfo"', start)
+        scope = {"re": re}
+        exec(dedent(workflow[start:end]), scope)
+        check = scope["ephemeral_workspace"]
+        flags = {"ACT": "true", "FORGEJO_ACTIONS": "true"}
+        uuid = "a" * 32
+        work = "/workspace/noirr/plurx"
+        act = "/run/act"
+
+        def pair(work_root, act_root, *, env_uuid=uuid, env_flags=flags,
+                 device="8:1", mount="102", access="rw", storage="ext4", source="/dev/sda"):
+            info = (
+                f"101 8 8:1 {work_root}/volumes/{uuid}/_data {work} rw - ext4 /dev/sda rw\n"
+                f"{mount} 8 {device} {act_root}/volumes/{env_uuid}-env/_data "
+                f"{act} {access} - {storage} {source} rw\n"
+            )
+            return check(work, act, info, env_flags)
+
+        default, dedicated = "/var/lib/docker", "/docker"
+        self.assertTrue(pair(default, default))
+        self.assertTrue(pair(dedicated, dedicated))
+        checks = (
+            ("mixed roots", default, dedicated, {}),
+            ("persistent", "/srv/worktree", "/srv/worktree", {}),
+            ("lookalike", "/mnt/docker", "/mnt/docker", {}),
+            ("wrong token", dedicated, dedicated, {"env_uuid": "b" * 32}),
+            ("wrong actor", dedicated, dedicated, {"env_flags": {"ACT": "true"}}),
+            ("wrong device", dedicated, dedicated, {"device": "8:2"}),
+            ("same mount id", dedicated, dedicated, {"mount": "101"}),
+            ("read-only pair", dedicated, dedicated, {"access": "ro"}),
+            ("different filesystem", dedicated, dedicated, {"storage": "xfs"}),
+            ("different source", dedicated, dedicated, {"source": "/dev/sdb"}),
+        )
+        for title, first, second, options in checks:
+            with self.subTest(title=title):
+                self.assertFalse(pair(first, second, **options))
+
+    def test_reviewed_scope_requires_both_parent_links_and_only_diagnostic_files(self):
+        commit = "a" * 40
+        allowed = "\n".join([witness.WORKFLOW, witness.MONITOR, witness.MONITOR_TEST])
+        lineage = frozenset((witness.REFERENCE, witness.PUBLISHED_DIAGNOSTIC))
+        with patch.dict(os.environ, EXPECTED_SHA=commit, GITHUB_SHA=commit):
+            exact = f"{commit}\n{witness.PUBLISHED_DIAGNOSTIC}\n{witness.REFERENCE}\n"
+            with patch.object(witness.subprocess, "check_output",
+                              side_effect=[exact, allowed, allowed]) as git:
+                self.assertEqual(witness.reviewed_commit(), commit)
+                self.assertEqual(frozenset(call.args[0][3] for call in git.call_args_list[1:]),
+                                 lineage)
+            rejections = (
+                [f"{commit}\n{'b' * 40}\n{witness.REFERENCE}\n"],
+                [f"{commit}\n{witness.PUBLISHED_DIAGNOSTIC}\n{'b' * 40}\n"],
+                [exact, allowed + "\ncrates/plurxd/src/main.rs"],
+                [exact, allowed, allowed + "\nCargo.lock"],
+            )
+            for outputs in rejections:
+                with self.subTest(outputs=outputs), patch.object(
+                    witness.subprocess, "check_output", side_effect=outputs,
+                ):
+                    with self.assertRaises(RuntimeError):
+                        witness.reviewed_commit()
 
 
 FIXTURE = """
