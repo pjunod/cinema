@@ -3207,7 +3207,6 @@ pub trait LibraryChannelStore: Send + Sync + 'static {
 
 // Both backends inspect latent and active capture commitments in one snapshot.
 // Unknown states and unknown rule enablement conservatively withhold a trial.
-#[cfg(target_os = "linux")]
 const DVR_TRIAL_OBLIGATIONS_CLEAR_SQL: &str = "SELECT NOT (
     EXISTS(SELECT 1 FROM dvr_recordings WHERE state IS NULL OR state NOT IN
         ('done','partial','failed','missed','cancelled','deleted'))

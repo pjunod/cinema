@@ -291,8 +291,7 @@ pub(crate) async fn publish<B: Backend>(
         return Ok(None);
     }
     let binding = &input.binding;
-    let (attempt_ready, trial_domain_ready) =
-        readiness_with_trial_domain(store, trial_domain::applies(binding)).await?;
+    let (attempt_ready, trial_domain_ready) = readiness_with_trial_domain(store, true).await?;
     if attempt_ready != AttemptSchemaReadiness::Ready {
         return Ok(None);
     }

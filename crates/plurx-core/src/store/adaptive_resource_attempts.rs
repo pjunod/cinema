@@ -368,6 +368,13 @@ pub trait AdaptiveResourceAttemptStore: Send + Sync {
         claim: &AttemptClaim,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// Acquire the global DVR trial slot and any named source domains atomically.
+    /// A storage error leaves the acquisition outcome unknown.
+    async fn hold_adaptive_dvr_trial(
+        &self,
+        claim: &AttemptClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
     async fn record_adaptive_prepared(
         &self,
         prepared: &PreparedAttempt,

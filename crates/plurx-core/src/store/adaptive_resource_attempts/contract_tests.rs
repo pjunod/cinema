@@ -1598,3 +1598,228 @@ async fn adaptive_shared_source_mapping_waits_for_exact_close_and_preserves_lega
     })
     .await;
 }
+
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test]
+async fn three_voter_dvr_intent_waits_for_exact_trial_close_before_capture() {
+    use plurx_core::dvr::{DvrKeepMode, DvrMatchMode, DvrRule};
+    use plurx_core::live_tv_resource::{Capture, Command, Outcome, Record, Worker};
+
+    with_adaptive_cluster(|cluster| {
+        Box::pin(async move {
+            let [(trial_node, trial), (dvr_node, dvr), (rival_node, rival)] =
+                cluster.voter_stores().await;
+            dvr.put_settings(&[
+                ("live_tv.enabled", "1"),
+                ("live_tv.config_generation", "1"),
+                ("dvr.enabled", "1"),
+            ])
+            .await
+            .expect("enable recording on the DVR voter");
+
+            let mut original = AttemptFixture::new(trial.as_ref()).await;
+            original.claim.key.worker_node_id = trial_node;
+            let claimed = applied(
+                trial
+                    .claim_adaptive_attempt(&original.claim)
+                    .await
+                    .expect("original provisional claim"),
+            );
+            let mut contender = AttemptFixture::new_with_deadline(rival.as_ref(), 30_000).await;
+            contender.claim.key.worker_node_id = rival_node;
+            applied(
+                rival
+                    .claim_adaptive_attempt(&contender.claim)
+                    .await
+                    .expect("rival provisional claim"),
+            );
+
+            let mut wrong_worker = original.claim.clone();
+            wrong_worker.worker_instance_id = Uuid::new_v4();
+            assert!(!rival
+                .hold_adaptive_dvr_trial(&wrong_worker, 10_002)
+                .await
+                .expect("wrong worker cannot acquire"));
+            assert!(trial
+                .hold_adaptive_dvr_trial(&original.claim, 10_003)
+                .await
+                .expect("reserve original DVR exclusion"));
+            assert!(trial
+                .hold_adaptive_dvr_trial(&original.claim, 10_004)
+                .await
+                .expect("recover the same already committed hold"));
+            assert!(!rival
+                .hold_adaptive_dvr_trial(&contender.claim, 10_005)
+                .await
+                .expect("rival refuses before any DVR intent"));
+
+            let user_id = original
+                .claim
+                .binding
+                .principal
+                .local_user_id()
+                .expect("fixture uses the original local user");
+            let rule = DvrRule {
+                id: Uuid::new_v4().to_string(),
+                owner_user_id: user_id,
+                priority: 1,
+                name: "fixture DVR rule".into(),
+                match_mode: DvrMatchMode::Title,
+                match_value: "fixture dvr rule".into(),
+                channel_id: Some("dvr-channel".into()),
+                new_only: false,
+                keep_mode: DvrKeepMode::All,
+                keep_value: 0,
+                pad_start_s: 0,
+                pad_end_s: 0,
+                enabled: true,
+                created_at_ms: 10_006,
+                updated_at_ms: 10_006,
+            };
+            assert!(dvr
+                .put_dvr_rule(&rule)
+                .await
+                .expect("persist a rule while the old trial holds capture"));
+            assert_eq!(
+                rival
+                    .get_dvr_rule(&rule.id)
+                    .await
+                    .expect("read rule intent"),
+                Some(rule),
+            );
+
+            let mut row = contract_recording("dvr-intent", "dvr-channel", 10, user_id);
+            row.capture_start = 10;
+            row.origin = DvrOrigin::Manual;
+            assert_eq!(
+                dvr.insert_dvr_airing_if_absent(&row)
+                    .await
+                    .expect("persist a scheduled airing while the old trial holds capture"),
+                DvrInsertOutcome::Inserted,
+            );
+            let capture = Command::ClaimCapture {
+                capture: Capture {
+                    recording_id: row.id.clone(),
+                    epoch: 0,
+                    worker: Worker {
+                        node_id: dvr_node,
+                        boot_id: Uuid::new_v4().to_string(),
+                    },
+                    ingest_id: String::new(),
+                    ingest_epoch: 0,
+                    storage_id: "contract-dvr".into(),
+                    base_path: "/recordings/contract-dvr".into(),
+                    generation: 1,
+                    expires_at_ms: 0,
+                    stopped: false,
+                    deleted: false,
+                    finalizer: None,
+                    finalizer_epoch: 0,
+                    published_path: None,
+                },
+                ingest_id: Uuid::new_v4().to_string(),
+                limit: 1,
+                reserve: 0,
+                device_id: "dvr-device".into(),
+                channel_id: row.channel_id.clone(),
+            };
+            assert_eq!(
+                dvr.live_tv_resource_command(capture.clone(), 10_007)
+                    .await
+                    .expect("bound capture refuses under live trial"),
+                Outcome::Conflict,
+            );
+
+            let fence = AttemptFence {
+                context: MutationContext {
+                    operation_id: Uuid::new_v4(),
+                    expected_request_sequence: claimed.sequence,
+                    expected_attempt_sequence: claimed.attempts[0].sequence,
+                    now_ms: 20_001,
+                },
+                binding: original.claim.binding.clone(),
+                key: original.claim.key.clone(),
+                cancel_request: true,
+            };
+            let cleaning = applied(
+                trial
+                    .fence_adaptive_attempt(&fence)
+                    .await
+                    .expect("fence an expired trial while cleanup is unknown"),
+            );
+            let close = AttemptClose {
+                context: MutationContext {
+                    operation_id: Uuid::new_v4(),
+                    expected_request_sequence: cleaning.sequence,
+                    expected_attempt_sequence: cleaning.attempts[0].sequence,
+                    now_ms: 20_003,
+                },
+                binding: original.claim.binding.clone(),
+                key: original.claim.key.clone(),
+                worker_instance_id: original.claim.worker_instance_id,
+                serving_generation: original.claim.serving_generation,
+                cleanup_operation_id: fence.context.operation_id,
+            };
+            let mut wrong_close = close.clone();
+            wrong_close.worker_instance_id = wrong_worker.worker_instance_id;
+            assert_eq!(
+                rival
+                    .close_adaptive_attempt(&wrong_close)
+                    .await
+                    .expect("wrong Close"),
+                AttemptMutation::Refused(AttemptRefusal::StaleBinding),
+            );
+            assert_eq!(
+                dvr.live_tv_resource_command(capture.clone(), 20_004)
+                    .await
+                    .expect("expiry, fencing, and wrong Close leave capture blocked"),
+                Outcome::Conflict,
+            );
+            assert_eq!(
+                rival
+                    .get_dvr_recording(&row.id)
+                    .await
+                    .expect("read durable recording intent")
+                    .expect("recording intent survived")
+                    .state,
+                DvrState::Scheduled,
+            );
+
+            let closed = applied(
+                trial
+                    .close_adaptive_attempt(&close)
+                    .await
+                    .expect("commit original exact Close"),
+            );
+            assert_eq!(closed.attempts[0].phase, AttemptPhase::Closed);
+            assert!(matches!(
+                rival.close_adaptive_attempt(&close).await.expect("cross-voter Close replay"),
+                AttemptMutation::Replay(status) if status.attempts[0].phase == AttemptPhase::Closed
+            ));
+            assert!(!trial
+                .hold_adaptive_dvr_trial(&original.claim, 10_008)
+                .await
+                .expect("closed original cannot reacquire even with its original clock"));
+            assert!(!rival
+                .hold_adaptive_dvr_trial(&contender.claim, 20_005)
+                .await
+                .expect("durable DVR obligations block a fresh trial"));
+            assert!(matches!(
+                dvr.live_tv_resource_command(capture, 20_006)
+                    .await
+                    .expect("claim capture after exact Close"),
+                Outcome::Record(Record::Capture(capture)) if capture.recording_id == row.id
+            ));
+            assert_eq!(
+                trial
+                    .get_dvr_recording(&row.id)
+                    .await
+                    .expect("read committed capture from former trial voter")
+                    .expect("original recording")
+                    .state,
+                DvrState::Recording,
+            );
+        })
+    })
+    .await;
+}

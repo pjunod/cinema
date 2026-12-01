@@ -6260,12 +6260,9 @@ impl HiqliteAuthStore {
         &self,
         admission: SchemaMigrationAdmission<'_>,
     ) -> Result<(), StoreError> {
-        use super::adaptive_resource_attempts::{
-            trial_domain, AdaptiveResourceAttemptStore, AttemptSchemaReadiness,
-        };
-        if self.adaptive_attempt_schema().await? != AttemptSchemaReadiness::Ready {
-            return Ok(());
-        }
+        use super::adaptive_resource_attempts::trial_domain;
+        // Capture admission also reads the sidecar when adaptive attempts are
+        // unavailable. The sidecar's DDL is independent of the attempt schema.
         admit_schema_migration(admission)?;
         let read = || async {
             self.client()

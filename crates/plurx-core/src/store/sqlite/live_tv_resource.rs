@@ -1,17 +1,24 @@
 use super::SqliteStore;
 use crate::error::StoreError;
-use crate::live_tv_resource::{Backend, Snapshot, Statement, Value, SNAPSHOT_SQL};
+use crate::live_tv_resource::{snapshot_sql, Backend, LedgerSnapshot, Statement, Value};
 use async_trait::async_trait;
 
 #[async_trait]
 impl Backend for SqliteStore {
-    async fn read_ledger(&self, user_id: i64, key: &str, now: i64) -> Result<Snapshot, StoreError> {
+    async fn read_ledger(
+        &self,
+        user_id: i64,
+        key: &str,
+        now: i64,
+        check_trial: bool,
+    ) -> Result<LedgerSnapshot, StoreError> {
         let key = key.to_owned();
         self.with_conn(move |conn| {
-            let payload: String =
-                conn.query_row(SNAPSHOT_SQL, rusqlite::params![user_id, key, now], |row| {
-                    row.get(0)
-                })?;
+            let payload: String = conn.query_row(
+                snapshot_sql(check_trial).as_ref(),
+                rusqlite::params![user_id, key, now],
+                |row| row.get(0),
+            )?;
             serde_json::from_str(&payload)
                 .map_err(|e| StoreError::Database(format!("reading Live TV authority: {e}")))
         })

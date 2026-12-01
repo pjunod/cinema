@@ -1,14 +1,15 @@
-//! Exclusive ownership of the named source domains used by an adaptive trial.
+//! Exclusive ownership of the global DVR slot and named source domains used by adaptive trials.
 
 use super::{
     schema::{self, quote},
     source_scope,
     transactions::{self, encode, payload, request_predicate, Backend},
-    AdaptiveSourceScope, AttemptClaim, AttemptKey, RequestBinding,
+    AdaptiveSourceScope, AttemptClaim, AttemptKey,
 };
 use crate::{domain::MEDIA_SESSION_PUBLICATION_BLOCKED, error::StoreError};
 
 const TABLE: &str = "adaptive_trial_domain_holds";
+const DVR_DOMAIN: &str = "protected:dvr";
 pub(crate) const CATALOG_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND (name GLOB 'adaptive_trial_domain_*' OR tbl_name GLOB 'adaptive_trial_domain_*') ORDER BY name";
 const OBJECTS: &[(&str, &str)] = &[
     (TABLE, "CREATE TABLE adaptive_trial_domain_holds(domain_key TEXT PRIMARY KEY NOT NULL,attempt_id TEXT NOT NULL)"),
@@ -78,11 +79,17 @@ pub(super) fn named_keys(scope: &AdaptiveSourceScope) -> impl Iterator<Item = &s
         })
 }
 
-pub(super) fn applies(binding: &RequestBinding) -> bool {
-    binding
-        .source_scope
-        .as_ref()
-        .is_some_and(AdaptiveSourceScope::has_shared_trial_domain)
+fn dvr_hold_present() -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM {TABLE} WHERE domain_key={})",
+        quote(DVR_DOMAIN)
+    )
+}
+
+/// The live capture snapshot may grant admission only with exact schema and
+/// without an outstanding global trial. The table is installed independently.
+pub(crate) fn dvr_capture_unheld_guard() -> String {
+    format!("({}) AND NOT ({})", ready_guard(), dvr_hold_present())
 }
 
 pub(crate) async fn hold<B: Backend>(
@@ -90,12 +97,31 @@ pub(crate) async fn hold<B: Backend>(
     claim: &AttemptClaim,
     now_ms: i64,
 ) -> Result<bool, StoreError> {
+    hold_domains(store, claim, now_ms, false).await
+}
+
+pub(crate) async fn hold_dvr<B: Backend>(
+    store: &B,
+    claim: &AttemptClaim,
+    now_ms: i64,
+) -> Result<bool, StoreError> {
+    hold_domains(store, claim, now_ms, true).await
+}
+
+async fn hold_domains<B: Backend>(
+    store: &B,
+    claim: &AttemptClaim,
+    now_ms: i64,
+    protect_dvr: bool,
+) -> Result<bool, StoreError> {
     claim.validate()?;
     let binding = &claim.binding;
-    let Some(scope) = &binding.source_scope else {
-        return Ok(false);
-    };
-    let domains = named_keys(scope).collect::<Vec<_>>();
+    let scope = binding.source_scope.as_ref();
+    let domains = protect_dvr
+        .then_some(DVR_DOMAIN)
+        .into_iter()
+        .chain(scope.into_iter().flat_map(named_keys))
+        .collect::<Vec<_>>();
     let Some(user) = binding.principal.local_user_id().filter(|id| *id > 0) else {
         return Ok(false);
     };
@@ -113,7 +139,10 @@ pub(crate) async fn hold<B: Backend>(
     } else {
         "1".to_owned()
     };
-    let current_scope = source_scope::prepared_guard(scope, binding.planning_generation)?;
+    let current_scope = match scope {
+        Some(scope) => source_scope::prepared_guard(scope, binding.planning_generation)?,
+        None => "1".to_owned(),
+    };
     let attempt = quote(&key.attempt_id.to_string());
     let owner = quote(&binding.principal.owner_key());
     let request = quote(&binding.key.request_id);
@@ -161,6 +190,15 @@ pub(crate) async fn hold<B: Backend>(
             AND l.owner_node_id={worker} AND l.fence={epoch} AND l.expires_at_ms={deadline})"
     );
     let keys = quote(&encode(&domains)?);
+    let domain_key = quote(DVR_DOMAIN);
+    let own_dvr = format!(
+        "EXISTS(SELECT 1 FROM {TABLE} WHERE domain_key={domain_key} AND attempt_id={attempt})"
+    );
+    let overlaps = format!(
+        "EXISTS(SELECT 1 FROM {TABLE} WHERE domain_key IN
+           (SELECT value FROM json_each({keys})) AND attempt_id!={attempt})"
+    );
+    let available = format!("({eligible}) AND NOT ({overlaps})");
     let ready = ready_guard();
     let mut statements = vec![
         schema::assertion(&ready),
@@ -169,25 +207,56 @@ pub(crate) async fn hold<B: Backend>(
         // a Close without knowing about the sidecar.
         format!("DELETE FROM {TABLE} WHERE EXISTS(SELECT 1 FROM media_resource_attempts a WHERE a.attempt_id={TABLE}.attempt_id AND a.phase='closed')"),
     ];
+    let census = if protect_dvr {
+        let obligations = super::super::DVR_TRIAL_OBLIGATIONS_CLEAR_SQL;
+        // The legacy ledger can publish through a remote finalizer while an
+        // older capture may still own native work. Only a ledger with no
+        // capture history can currently prove the absence of that custody.
+        format!(
+            "({obligations}) AND NOT EXISTS(
+                SELECT 1 FROM live_tv_resource_records WHERE kind='capture'
+            )"
+        )
+    } else {
+        "1".to_owned()
+    };
+    let admission = if protect_dvr {
+        let fresh = format!("({available}) AND ({census}) AND NOT ({own_dvr})");
+        // Serialize fresh physical-entry authority with even a capture
+        // planner that took its snapshot before the global hold existed.
+        statements.push(schema::assertion(&format!(
+            "NOT ({fresh}) OR EXISTS(SELECT 1 FROM live_tv_resource_revision
+              WHERE singleton=1 AND revision<9223372036854775807)"
+        )));
+        statements.push(format!(
+            "UPDATE live_tv_resource_revision SET revision=revision+1
+             WHERE singleton=1 AND ({fresh})"
+        ));
+        fresh
+    } else {
+        available
+    };
     statements.push(format!(
         "INSERT INTO {TABLE}(domain_key,attempt_id)
-         SELECT value,{attempt} FROM json_each({keys})
-         WHERE ({eligible})
-           AND NOT EXISTS(SELECT 1 FROM {TABLE} WHERE domain_key IN
-             (SELECT value FROM json_each({keys})) AND attempt_id!={attempt})
+         SELECT value,{attempt} FROM json_each({keys}) WHERE ({admission})
          ON CONFLICT(domain_key) DO NOTHING"
     ));
     store.attempt_transaction(statements).await?;
 
+    let owns_reservation = if protect_dvr {
+        own_dvr
+    } else {
+        format!("EXISTS(SELECT 1 FROM {TABLE} WHERE attempt_id={attempt})")
+    };
     let rows = store
         .attempt_read(format!(
             "SELECT CASE
               WHEN NOT ({ready}) THEN 'unknown'
-              WHEN NOT EXISTS(SELECT 1 FROM {TABLE} WHERE attempt_id={attempt}) THEN 'refused'
+              WHEN NOT ({owns_reservation}) THEN 'refused'
               WHEN ({eligible}) AND
                    (SELECT count(*) FROM {TABLE} WHERE attempt_id={attempt} AND domain_key IN
                      (SELECT value FROM json_each({keys})))={}
-                THEN 'held'
+                THEN CASE WHEN ({census}) THEN 'held' ELSE 'refused' END
               ELSE 'unknown' END AS payload",
             domains.len()
         ))

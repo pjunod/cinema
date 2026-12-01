@@ -64,6 +64,16 @@ macro_rules! impl_attempt_store {
                 crate::store::adaptive_resource_attempts::trial_domain::hold(self, claim, now_ms)
                     .await
             }
+            async fn hold_adaptive_dvr_trial(
+                &self,
+                claim: &crate::store::adaptive_resource_attempts::AttemptClaim,
+                now_ms: i64,
+            ) -> Result<bool, crate::error::StoreError> {
+                crate::store::adaptive_resource_attempts::trial_domain::hold_dvr(
+                    self, claim, now_ms,
+                )
+                .await
+            }
             async fn record_adaptive_prepared(
                 &self,
                 input: &crate::store::adaptive_resource_attempts::PreparedAttempt,
@@ -968,8 +978,7 @@ pub(crate) async fn close<B: Backend>(
         action: "close",
         payload: payload("close", input)?,
     };
-    let (refusal, trial_domain_ready) =
-        admit_with_trial_domain(store, &operation, trial_domain::applies(&input.binding)).await?;
+    let (refusal, trial_domain_ready) = admit_with_trial_domain(store, &operation, true).await?;
     if let Some(result) = refusal {
         return Ok(result);
     }
@@ -1039,8 +1048,7 @@ pub(crate) async fn close_adopted<B: Backend>(
         action: "close-adopted",
         payload: payload("close-adopted", input)?,
     };
-    let (refusal, trial_domain_ready) =
-        admit_with_trial_domain(store, &operation, trial_domain::applies(&input.binding)).await?;
+    let (refusal, trial_domain_ready) = admit_with_trial_domain(store, &operation, true).await?;
     if let Some(result) = refusal {
         return Ok(result);
     }
