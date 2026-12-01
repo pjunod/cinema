@@ -1255,9 +1255,10 @@ mod tests {
         let truehd = source("truehd", 8);
         let dts = source("dts", 6);
         let claim = |caps: &DeviceCaps, input: &AudioStream, offset_ms| {
-            AudioClaim::for_muxed_copy(caps, Some(input), offset_ms).unwrap()
+            AudioClaim::for_muxed_copy(caps, Some(input), offset_ms)
+                .expect("valid audio capabilities")
         };
-        let truehd_claim = claim(&caps, &truehd, 0).unwrap();
+        let truehd_claim = claim(&caps, &truehd, 0).expect("qualified TrueHD claim");
         assert!(claim(&caps, &dts, 0).is_none());
         assert!(claim(&caps, &source("mlp", 6), 0).is_none());
         assert!(claim(&caps, &truehd, 20).is_none());
@@ -1301,8 +1302,8 @@ mod tests {
         caps.hls_audio_sample_entries.clear();
         assert!(claim(&caps, &truehd, 0).is_none());
 
-        let serialized = serde_json::to_string(&truehd_claim).unwrap();
-        let restored: AudioClaim = serde_json::from_str(&serialized).unwrap();
+        let serialized = serde_json::to_string(&truehd_claim).expect("serialize TrueHD claim");
+        let restored: AudioClaim = serde_json::from_str(&serialized).expect("restore TrueHD claim");
         assert_eq!(restored, truehd_claim);
         assert!(restored.without_muxed_copy().is_none());
         assert_eq!(
@@ -1310,7 +1311,7 @@ mod tests {
             Some(canonical_producer_claim()),
         );
         assert!(!serde_json::to_string(&canonical_producer_claim())
-            .unwrap()
+            .expect("serialize canonical producer claim")
             .contains("muxed_copy"));
     }
 

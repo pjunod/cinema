@@ -2742,9 +2742,18 @@ fn muxed_truehd_copy_relaxes_only_the_mp4_output() {
             expected
         );
         if expected {
-            let input = pipe.iter().position(|arg| arg == "-i").unwrap();
-            let strict = pipe.iter().position(|arg| arg == "-strict").unwrap();
-            let output = pipe.iter().position(|arg| arg == "-f").unwrap();
+            let input = pipe
+                .iter()
+                .position(|arg| arg == "-i")
+                .expect("input argument");
+            let strict = pipe
+                .iter()
+                .position(|arg| arg == "-strict")
+                .expect("TrueHD strictness argument");
+            let output = pipe
+                .iter()
+                .position(|arg| arg == "-f")
+                .expect("output format argument");
             assert!(input < strict && strict < output);
         }
     }
