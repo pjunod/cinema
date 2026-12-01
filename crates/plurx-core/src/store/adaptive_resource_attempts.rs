@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod codec;
+pub(crate) mod dvr_capture_custody;
 pub mod schema;
 pub(crate) mod source_scope;
 pub(crate) mod transactions;

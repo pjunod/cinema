@@ -400,10 +400,17 @@ async fn activated_hiqlite_singleton_adopts_a_native_vod_trial_beside_a_playing_
     run_singleton_trial_variant(TrialVariant::BesideIncumbent).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires native trial prerequisites and isolated IPv4 tuner fixture ports"]
+async fn three_voter_dvr_intent_closes_original_native_trial_before_capture_opens() {
+    run_singleton_trial_variant(TrialVariant::CrossVoterCapture).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrialVariant {
     Alone,
     Capture,
+    CrossVoterCapture,
     BesideIncumbent,
 }
 
@@ -417,6 +424,8 @@ async fn run_singleton_trial(with_capture: bool) {
 }
 
 const TRIAL_DOMAIN: &str = "singleton-shared-media";
+const DVR_TRIAL_DOMAIN: &str = "protected:dvr";
+const VOTER_RECORDING_ROOT: &str = "fixture-recordings";
 const STORAGE_DOMAINS: &str = "/api/v1/cluster/work/storage-domains";
 
 struct TrialDomain {
@@ -462,6 +471,10 @@ impl TrialDomain {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        Self::at_voter(data)
+    }
+
+    fn at_voter(data: &Path) -> Self {
         Self {
             database: data.join("hiqlite/state_machine/db/plurx.db"),
         }
@@ -479,15 +492,33 @@ impl TrialDomain {
     }
 
     fn original_holder(&self) -> Option<String> {
+        self.holder(&format!("source_io:{TRIAL_DOMAIN}"))
+    }
+
+    fn holder(&self, domain: &str) -> Option<String> {
         use rusqlite::OptionalExtension;
         self.connect()
             .query_row(
                 "SELECT attempt_id FROM adaptive_trial_domain_holds WHERE domain_key=?1",
-                [format!("source_io:{TRIAL_DOMAIN}")],
+                [domain],
                 |row| row.get(0),
             )
             .optional()
             .expect("read the exact shared-domain claim")
+    }
+
+    fn exact_dvr_close_observed(&self, holder: &str) -> bool {
+        self.connect()
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM media_resource_attempts WHERE attempt_id=?1 AND phase='closed'
+                 ) AND NOT EXISTS(
+                     SELECT 1 FROM adaptive_trial_domain_holds WHERE domain_key=?2
+                 )",
+                [holder, DVR_TRIAL_DOMAIN],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
     }
 
     async fn wait_for_release(&self, holder: &str, phase: &str) -> String {
@@ -520,8 +551,99 @@ impl TrialDomain {
     }
 }
 
+struct JoinedTrialVoter {
+    daemon: Daemon,
+    base: String,
+    data: PathBuf,
+}
+
+async fn join_trial_voter(
+    root: &Path,
+    origin: &Viewer<'_>,
+    name: &str,
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    recorder: bool,
+) -> JoinedTrialVoter {
+    let data = root.join(name);
+    std::fs::create_dir(&data).expect("private voter data");
+    let capture_root = data.join(VOTER_RECORDING_ROOT);
+    if recorder {
+        std::fs::create_dir(&capture_root).expect("recording voter's storage");
+    } else {
+        std::fs::write(&capture_root, "").expect("voter has no DVR storage mount");
+    }
+    let token = origin
+        .client
+        .post(format!("{}/api/v1/cluster/join-tokens", origin.base))
+        .bearer_auth(origin.token)
+        .json(&json!({"expires_in_seconds": 600}))
+        .send()
+        .await
+        .expect("issue actual voter join token")
+        .error_for_status()
+        .expect("join token issued")
+        .json::<Value>()
+        .await
+        .expect("join token response");
+    let token = token["token"].as_str().expect("join token");
+    let join_file = root.join(format!("{name}.join"));
+    std::fs::write(&join_file, format!("{token}\n")).expect("write original join token");
+    std::fs::set_permissions(&join_file, Permissions::from_mode(0o600))
+        .expect("private join token");
+    let mut ports = std::array::from_fn::<_, 3, _>(|_| ReservedPort::new());
+    let [http, raft, api] = std::array::from_fn(|index| ports[index].port);
+    let config = root.join(format!("{name}.toml"));
+    std::fs::write(
+        &config,
+        node_config(http, &data, raft, api, http, Some(&join_file)),
+    )
+    .expect("real joined voter config");
+    for port in &mut ports {
+        port.release();
+    }
+    let mut daemon =
+        Daemon::spawn_configured(&config, root.join(format!("{name}.log")), name, |command| {
+            command
+                .current_dir(&data)
+                .env_remove("PLURX_NATIVE_CGROUP_ROOT")
+                .env("PLURX_FFMPEG", ffmpeg)
+                .env("PLURX_FFPROBE", ffprobe);
+        });
+    wait_ready(origin.client, &mut daemon, http).await;
+    JoinedTrialVoter {
+        daemon,
+        base: format!("http://127.0.0.1:{http}"),
+        data,
+    }
+}
+
+async fn wait_for_trial_voters(origin: &Viewer<'_>, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let roster = get_json(
+            origin.client,
+            origin.base,
+            origin.token,
+            "/api/v1/cluster/nodes",
+        )
+        .await;
+        if roster["nodes"].as_array().is_some_and(|nodes| {
+            nodes.len() == count && nodes.iter().all(|node| node["is_voter"] == true)
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {count} committed voters: {roster}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn run_singleton_trial_variant(variant: TrialVariant) {
-    let with_capture = variant == TrialVariant::Capture;
+    let cross_voter = variant == TrialVariant::CrossVoterCapture;
+    let with_capture = variant == TrialVariant::Capture || cross_voter;
     static DELEGATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _owned_fixture_slot = DELEGATION.lock().await;
     let ffmpeg = required_path("PLURX_FFMPEG");
@@ -551,7 +673,11 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
         }
         None => ram.path().join("cache"),
     };
-    std::fs::create_dir(&data).expect("singleton data directory");
+    std::fs::create_dir(&data).expect("trial voter data directory");
+    if cross_voter {
+        std::fs::write(data.join(VOTER_RECORDING_ROOT), "")
+            .expect("trial voter has no DVR storage mount");
+    }
     std::fs::create_dir(&media).expect("singleton media directory");
     drop(SqliteStore::open(&data.join("plurx.db")).expect("legacy activation source"));
 
@@ -583,6 +709,9 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
         root.path().join("plurxd.log"),
         "native-singleton",
         |command| {
+            if cross_voter {
+                command.current_dir(&data);
+            }
             command
                 .env("PLURX_NATIVE_CGROUP_ROOT", &delegated)
                 .env("PLURX_FFMPEG", &ffmpeg)
@@ -620,11 +749,41 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
     assert_eq!(members.len(), 1, "exactly one member and no learners");
     assert_eq!(members[0]["node_id"], roster["local_node_id"]);
     assert_eq!(members[0]["is_voter"], true);
-    let file_id = scan_fixture(&client, &mut node, &base, token, &media, None).await;
     let viewer = Viewer {
         client: &client,
         base: &base,
         token,
+    };
+    let file_id = scan_fixture(&client, &mut node, &base, token, &media, None).await;
+    let (mut recorder, mut quorum_voter) = if cross_voter {
+        // Ordinary local placement still runs the production adaptive trial
+        // using the three-voter Store and the normal DVR scheduler.
+        viewer
+            .settings(json!({"cluster_media_pool_enabled": false}))
+            .await;
+        let recorder = join_trial_voter(
+            root.path(),
+            &viewer,
+            "native-dvr-b",
+            &ffmpeg,
+            &ffprobe,
+            true,
+        )
+        .await;
+        wait_for_trial_voters(&viewer, 2).await;
+        let quorum = join_trial_voter(
+            root.path(),
+            &viewer,
+            "native-quorum-c",
+            &ffmpeg,
+            &ffprobe,
+            false,
+        )
+        .await;
+        wait_for_trial_voters(&viewer, 3).await;
+        (Some(recorder), Some(quorum))
+    } else {
+        (None, None)
     };
     // Keep the incumbent performance case as the unmapped control.
     let trial_domain = if variant == TrialVariant::BesideIncumbent {
@@ -633,7 +792,21 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
         Some(TrialDomain::configure(&viewer, &data, &media).await)
     };
     let capture = if with_capture {
-        Some(CaptureFixture::start(&viewer, &ffmpeg, root.path()).await)
+        let capture_viewer = Viewer {
+            client: &client,
+            base: recorder
+                .as_ref()
+                .map_or(viewer.base, |voter| voter.base.as_str()),
+            token,
+        };
+        let capture_root = if cross_voter {
+            PathBuf::from(VOTER_RECORDING_ROOT)
+        } else {
+            let root = root.path().join("recordings");
+            std::fs::create_dir(&root).expect("private singleton DVR recordings");
+            root
+        };
+        Some(CaptureFixture::start(&capture_viewer, &ffmpeg, &capture_root).await)
     } else {
         None
     };
@@ -661,16 +834,21 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
     wait_original_removal(&mut node, &delegated, &output, true).await;
 
     if let Some(capture) = capture {
+        let target = NativeCaptureTarget {
+            file_id,
+            delegated: &delegated,
+            output: &output,
+            domain: trial_domain.as_ref().expect("mapped capture trial"),
+        };
         capture
-            .preempt_native_trial(
-                &viewer,
-                &mut node,
-                file_id,
-                &delegated,
-                &output,
-                trial_domain.as_ref().expect("mapped capture trial"),
-            )
+            .preempt_native_trial(&viewer, &mut node, recorder.as_mut(), target)
             .await;
+        if let Some(quorum) = quorum_voter.as_mut() {
+            quorum
+                .daemon
+                .assert_running("third voter sustained capture quorum");
+            wait_for_trial_voters(&viewer, 3).await;
+        }
         return;
     }
     if variant == TrialVariant::BesideIncumbent {
@@ -939,12 +1117,61 @@ async fn trial_beside_incumbent(
 struct TrialPaths {
     leaf: PathBuf,
     output: PathBuf,
+    exact_close: Option<(TrialDomain, String)>,
+}
+
+struct NativeCaptureTarget<'a> {
+    file_id: i64,
+    delegated: &'a Path,
+    output: &'a Path,
+    domain: &'a TrialDomain,
+}
+
+struct PausedTrialDaemon<'a> {
+    original: &'a Daemon,
+    pid: libc::pid_t,
+}
+
+impl<'a> PausedTrialDaemon<'a> {
+    async fn pause(original: &'a Daemon) -> Self {
+        let pid = libc::pid_t::try_from(original.child.id()).expect("owned trial daemon PID");
+        // Signal only the harness-owned daemon, leaving its native child
+        // running and its original continuous deadlines in force.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        let paused = Self { original, pid };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                .expect("inspect owned daemon stop");
+            if status.lines().any(|line| line.starts_with("State:\tT")) {
+                eprintln!("paused only trial daemon {pid} until voter B commits DVR intent");
+                return paused;
+            }
+            assert!(Instant::now() < deadline, "daemon never stopped: {status}");
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+impl Drop for PausedTrialDaemon<'_> {
+    fn drop(&mut self) {
+        let result = unsafe { libc::kill(self.pid, libc::SIGCONT) };
+        if result == 0 {
+            eprintln!("resumed original trial daemon {}", self.pid);
+        } else if !std::thread::panicking() {
+            panic!(
+                "could not resume original trial daemon: {}",
+                self.original.diagnostics()
+            );
+        }
+    }
 }
 
 struct CaptureFixture {
     channel_id: String,
     original: Arc<Mutex<Option<TrialPaths>>>,
     opens: Arc<AtomicU64>,
+    closed_tuner_processes: Arc<AtomicU64>,
     early_open: Arc<AtomicBool>,
 }
 
@@ -964,12 +1191,15 @@ impl CaptureFixture {
                 if original.as_ref().is_none_or(|paths| {
                     !matches!(paths.leaf.try_exists(), Ok(false))
                         || !matches!(paths.output.try_exists(), Ok(false))
+                        || paths.exact_close.as_ref().is_some_and(|(domain, holder)| {
+                            !domain.exact_dvr_close_observed(holder)
+                        })
                 }) {
                     early_open.store(true, Ordering::Release);
                 }
             })
         };
-        serve_fixture_device(
+        let closed_tuner_processes = serve_fixture_device(
             address.clone(),
             ffmpeg.to_owned(),
             Arc::clone(&opens),
@@ -984,12 +1214,10 @@ impl CaptureFixture {
                 "live_tv_enabled": true
             }))
             .await;
-        let recordings = root.join("recordings");
-        std::fs::create_dir(&recordings).expect("private DVR recordings directory");
         viewer
             .settings(json!({
                 "dvr_enabled": false,
-                "dvr_root": recordings,
+                "dvr_root": root,
                 "dvr_free_floor_gb": 0,
                 "dvr_pad_end_s": 0
             }))
@@ -1022,6 +1250,7 @@ impl CaptureFixture {
             channel_id,
             original,
             opens,
+            closed_tuner_processes,
             early_open,
         }
     }
@@ -1030,11 +1259,38 @@ impl CaptureFixture {
         self,
         viewer: &Viewer<'_>,
         node: &mut Daemon,
-        file_id: i64,
-        delegated: &Path,
-        output: &Path,
-        domain: &TrialDomain,
+        mut recorder: Option<&mut JoinedTrialVoter>,
+        target: NativeCaptureTarget<'_>,
     ) {
+        let NativeCaptureTarget {
+            file_id,
+            delegated,
+            output,
+            domain,
+        } = target;
+        let capture_base = recorder
+            .as_ref()
+            .map_or_else(|| viewer.base.to_owned(), |voter| voter.base.clone());
+        let capture_viewer = Viewer {
+            client: viewer.client,
+            base: &capture_base,
+            token: viewer.token,
+        };
+        let capture_voter = if let Some(voter) = recorder.as_ref() {
+            let roster = get_json(
+                capture_viewer.client,
+                capture_viewer.base,
+                capture_viewer.token,
+                "/api/v1/cluster/nodes",
+            )
+            .await;
+            let id = roster["local_node_id"]
+                .as_str()
+                .expect("recording voter identity");
+            Some((id.to_owned(), TrialDomain::at_voter(&voter.data)))
+        } else {
+            None
+        };
         let request = viewer.request_start(file_id, "dvr-preempts-trial");
         tokio::pin!(request);
         let capture_intent = async {
@@ -1059,47 +1315,93 @@ impl CaptureFixture {
                 output.is_dir(),
                 "the new trial must own the same rendition key"
             );
+            let paused = if capture_voter.is_some() {
+                Some(PausedTrialDaemon::pause(node).await)
+            } else {
+                None
+            };
+            let exact_close = capture_voter.as_ref().map(|(_, recorder_domain)| {
+                assert_eq!(
+                    domain.holder(DVR_TRIAL_DOMAIN).as_deref(),
+                    Some(holder.as_str()),
+                    "the active native producer must own the global DVR slot",
+                );
+                (
+                    TrialDomain {
+                        database: recorder_domain.database.clone(),
+                    },
+                    holder.clone(),
+                )
+            });
             *self.original.lock().expect("record the original paths") = Some(TrialPaths {
                 leaf: leaf.clone(),
                 output: output.to_owned(),
+                exact_close,
             });
             assert_eq!(self.opens.load(Ordering::Acquire), 0);
             // A real replicated write completes while the exact original
             // cgroup is still populated. No capture intent exists yet.
-            viewer.settings(json!({"dvr_pad_end_s": 3})).await;
-            assert!(
-                populated(&leaf),
-                "the Settings write must finish while the trial is active"
-            );
-            viewer.settings(json!({"dvr_enabled": true})).await;
-            let now = i64::try_from(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("wall clock")
-                    .as_secs(),
-            )
-            .expect("unix seconds");
-            let response = viewer
-                .client
-                .post(format!("{}/api/v1/dvr/recordings", viewer.base))
-                .bearer_auth(viewer.token)
-                .json(&json!({
-                    "channel_id": self.channel_id,
-                    "capture_start": now,
-                    "capture_end": now + 180,
-                    "title": "Native trial protected capture fixture"
-                }))
-                .send()
-                .await
-                .expect("schedule actual protected manual capture");
-            let status = response.status();
-            let recording: Value = response.json().await.expect("recording response");
-            assert_eq!(
-                status,
-                StatusCode::CREATED,
-                "{recording}\n{}",
-                node.diagnostics()
-            );
+            if paused.is_none() {
+                viewer.settings(json!({"dvr_pad_end_s": 3})).await;
+                assert!(
+                    populated(&leaf),
+                    "the Settings write must finish while the trial is active"
+                );
+            }
+            let capture_intent = async {
+                capture_viewer.settings(json!({"dvr_enabled": true})).await;
+                let now = i64::try_from(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .expect("wall clock")
+                        .as_secs(),
+                )
+                .expect("unix seconds");
+                let response = capture_viewer
+                    .client
+                    .post(format!("{}/api/v1/dvr/recordings", capture_viewer.base))
+                    .bearer_auth(capture_viewer.token)
+                    .json(&json!({
+                        "channel_id": self.channel_id,
+                        "capture_start": now,
+                        "capture_end": now + 180,
+                        "title": "Native trial protected capture fixture"
+                    }))
+                    .send()
+                    .await
+                    .expect("schedule actual protected manual capture");
+                let status = response.status();
+                let recording: Value = response.json().await.expect("recording response");
+                assert_eq!(
+                    status,
+                    StatusCode::CREATED,
+                    "{recording}\n{}",
+                    node.diagnostics()
+                );
+                recording
+            };
+            let recording = if let Some((_, observer)) = &capture_voter {
+                let recording = tokio::time::timeout(Duration::from_secs(6), capture_intent)
+                    .await
+                    .expect("remaining voters committed manual intent while A was paused");
+                assert!(
+                    populated(&leaf) && output.is_dir(),
+                    "B must commit while A owns physical work"
+                );
+                assert_eq!(
+                    observer.holder(DVR_TRIAL_DOMAIN).as_deref(),
+                    Some(holder.as_str())
+                );
+                assert_eq!(
+                    self.opens.load(Ordering::Acquire),
+                    0,
+                    "capture blocked under exact hold"
+                );
+                recording
+            } else {
+                capture_intent.await
+            };
+            drop(paused);
             (leaf, recording, holder)
         };
         let (response, (leaf, recording, holder)) = tokio::join!(&mut request, capture_intent);
@@ -1112,7 +1414,7 @@ impl CaptureFixture {
         );
         let diagnostics = node.diagnostics();
         assert!(
-            diagnostics.contains(PROTECTED_WAIT),
+            capture_voter.is_some() || diagnostics.contains(PROTECTED_WAIT),
             "protected demand did not meet the original trial\n{diagnostics}"
         );
         assert!(
@@ -1127,9 +1429,24 @@ impl CaptureFixture {
         let route = format!("/api/v1/dvr/recordings/{id}");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            node.assert_running("waiting for the original DVR scheduler capture");
-            let row = get_json(viewer.client, viewer.base, viewer.token, &route).await;
+            if let Some(voter) = recorder.as_deref_mut() {
+                voter
+                    .daemon
+                    .assert_running("waiting for voter B's physical recording");
+            } else {
+                node.assert_running("waiting for the original DVR scheduler capture");
+            }
+            let row = get_json(
+                capture_viewer.client,
+                capture_viewer.base,
+                capture_viewer.token,
+                &route,
+            )
+            .await;
             if row["state"] == "recording" && row["bytes"].as_i64().is_some_and(|bytes| bytes > 0) {
+                if let Some((owner, _)) = &capture_voter {
+                    assert_eq!(row["tuner_owner_node_id"].as_str(), Some(owner.as_str()));
+                }
                 break;
             }
             assert!(
@@ -1149,18 +1466,27 @@ impl CaptureFixture {
             "tuner opened before exact original cgroup removal"
         );
 
-        let response = viewer
+        let response = capture_viewer
             .client
-            .delete(format!("{}{route}", viewer.base))
-            .bearer_auth(viewer.token)
+            .delete(format!("{}{route}", capture_viewer.base))
+            .bearer_auth(capture_viewer.token)
             .send()
             .await
             .expect("request original DVR stop");
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let row = get_json(viewer.client, viewer.base, viewer.token, &route).await;
-            if matches!(row["state"].as_str(), Some("done" | "partial" | "failed")) {
+            let row = get_json(
+                capture_viewer.client,
+                capture_viewer.base,
+                capture_viewer.token,
+                &route,
+            )
+            .await;
+            if matches!(row["state"].as_str(), Some("done" | "partial" | "failed"))
+                && (capture_voter.is_none()
+                    || self.closed_tuner_processes.load(Ordering::Acquire) == 1)
+            {
                 break;
             }
             assert!(

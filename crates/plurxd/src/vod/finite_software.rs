@@ -41,7 +41,7 @@ fn speculative_capacity_refusal(refusal: plurx_core::adaptive_resources::Admissi
     )
 }
 
-async fn hold_shared_trial_domain(
+async fn hold_durable_trial_domain(
     store: &dyn Store,
     claim: &AttemptClaim,
     original: &plurx_core::cluster::clock::ContinuousDeadline,
@@ -50,13 +50,13 @@ async fn hold_shared_trial_domain(
 ) -> Result<(), (String, TrialRefusal)> {
     let deadline = || {
         (
-            "shared source trial startup deadline elapsed".to_owned(),
+            "durable trial startup deadline elapsed".to_owned(),
             TrialRefusal::DeadlineBudget,
         )
     };
     let cancelled = || {
         (
-            "shared source trial lost capture exclusion".to_owned(),
+            "durable trial lost capture exclusion".to_owned(),
             TrialRefusal::UnprotectedIncumbent,
         )
     };
@@ -74,16 +74,23 @@ async fn hold_shared_trial_domain(
         biased;
         () = stop.cancelled() => return Err(cancelled()),
         () = tokio::time::sleep_until(cutoff.into()) => return Err(deadline()),
-        result = store.hold_adaptive_trial_domain(claim, crate::media_sessions::unix_ms()) => {
+        result = async {
+            let now_ms = crate::media_sessions::unix_ms();
+            if stop.is_distributed() {
+                store.hold_adaptive_dvr_trial(claim, now_ms).await
+            } else {
+                store.hold_adaptive_trial_domain(claim, now_ms).await
+            }
+        } => {
             result.map_err(|error| (
-                format!("proving shared source trial ownership: {error}"),
+                format!("proving durable trial ownership: {error}"),
                 TrialRefusal::InvalidEvidence,
             ))?
         }
     };
     if !held {
         return Err((
-            "shared source trial domain unavailable".to_owned(),
+            "durable trial domain unavailable".to_owned(),
             TrialRefusal::UnprotectedIncumbent,
         ));
     }
@@ -373,7 +380,8 @@ impl FiniteSoftwareProducer {
 
     pub(super) fn activate_driver(&self) -> Result<(), String> {
         if let Some(trial) = self.trial.as_ref() {
-            if Instant::now() >= trial.allocation.adopt_by
+            if (trial.stop.is_distributed() && trial.stop.is_cancelled())
+                || Instant::now() >= trial.allocation.adopt_by
                 || trial
                     .outcome
                     .compare_exchange(
@@ -1456,7 +1464,10 @@ async fn build_inner(
             .map_err(|refusal| format!("core refused: {refusal:?}"))?
             .ok_or("fresh service observation already covers the recipe")?;
         let capture = authority
-            .capture_exclusion_before(permit.startup_by())
+            .capture_exclusion_before(
+                permit.startup_by(),
+                trial_claim.map(|claim| claim.serving_generation),
+            )
             .await
             .ok_or("capture exclusion unavailable before startup cutoff")?;
         let stop = compatibility
@@ -1478,11 +1489,12 @@ async fn build_inner(
     .ok();
     if let Some((permit, stop)) = &trial {
         if let Some(claim) = trial_claim.filter(|claim| {
-            claim
-                .binding
-                .source_scope
-                .as_ref()
-                .is_some_and(|scope| scope.has_shared_trial_domain())
+            stop.is_distributed()
+                || claim
+                    .binding
+                    .source_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.has_shared_trial_domain())
         }) {
             let original = request
                 .continuous_entry_deadline
@@ -1492,7 +1504,8 @@ async fn build_inner(
             // A timed-out or cancelled Store call may still commit. Leave the
             // claim with the original coordinator, whose exact close settles it.
             if let Err((message, reason)) =
-                hold_shared_trial_domain(shared.store.as_ref(), claim, original, cutoff, stop).await
+                hold_durable_trial_domain(shared.store.as_ref(), claim, original, cutoff, stop)
+                    .await
             {
                 *failed_attempt_trial_refusal = Some(reason);
                 return Err(message);

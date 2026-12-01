@@ -48,6 +48,7 @@ fn plan(source: &Connection) -> TablePlan {
             instance_updated_at: 0,
             hardware_provenance,
             software_provenance,
+            empty_modern_dvr_custody: false,
         })
 }
 

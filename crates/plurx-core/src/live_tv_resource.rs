@@ -344,6 +344,8 @@ pub(crate) struct Changes {
     pub publish: Option<(String, String, i64, i64, Option<i64>)>,
     pub progress: Option<(String, i64)>,
     pub claim: Option<(String, String, i64, String)>,
+    pub capture_closed: Option<(String, i64, Worker)>,
+    pub transport_closed: Option<(String, i64, Worker)>,
 }
 
 #[async_trait]
@@ -686,6 +688,12 @@ pub(crate) fn transition(
             epoch,
             worker,
         } => {
+            if *epoch <= 0 || !worker_valid(worker) {
+                return Ok((Outcome::Fenced, changes));
+            }
+            // The exact tuner HTTP body closed even if its renewable
+            // canonical record has already expired or been replaced.
+            changes.transport_closed = Some((ingest_id.clone(), *epoch, worker.clone()));
             let Some(Record::Ingest(i)) = current else {
                 return Ok((Outcome::Absent, changes));
             };
@@ -870,6 +878,12 @@ pub(crate) fn transition(
             epoch,
             worker,
         } => {
+            if *epoch <= 0 || !worker_valid(worker) {
+                return Ok((Outcome::Fenced, changes));
+            }
+            // The original writer has closed. A successor may already own
+            // the canonical row, but its custody is a different journal key.
+            changes.capture_closed = Some((recording_id.clone(), *epoch, worker.clone()));
             let Some(Record::Capture(c)) = current else {
                 return Ok((Outcome::Absent, changes));
             };
@@ -1154,7 +1168,13 @@ impl<T: Backend> LiveTvResourceStore for T {
             changes.publish = mutation.publish;
             changes.progress = mutation.progress;
             changes.claim = mutation.claim;
-            if changes.upsert.is_empty() && changes.remove.is_empty() && changes.progress.is_none()
+            changes.capture_closed = mutation.capture_closed;
+            changes.transport_closed = mutation.transport_closed;
+            if changes.upsert.is_empty()
+                && changes.remove.is_empty()
+                && changes.progress.is_none()
+                && changes.capture_closed.is_none()
+                && changes.transport_closed.is_none()
             {
                 return Ok(outcome);
             }
@@ -1282,6 +1302,35 @@ fn statements(
         (SELECT id FROM live_tv_resource_records WHERE live=0 AND expires_at_ms<=$1 ORDER BY expires_at_ms LIMIT 64)
         AND EXISTS (SELECT 1 FROM live_tv_resource_revision WHERE singleton=1 AND revision=$2 AND nonce=$3)".into(),
         values:vec![I(now),I(next),T(nonce.clone())]});
+    if let Some((recording, epoch, worker)) = changes.capture_closed {
+        use crate::store::adaptive_resource_attempts::trial_domain::DVR_CAPTURE_CUSTODY_TABLE;
+        out.push(Statement {
+            sql: format!("DELETE FROM {DVR_CAPTURE_CUSTODY_TABLE}
+                WHERE recording_id=$1 AND capture_epoch=$2 AND worker_node_id=$3 AND worker_boot_id=$4
+                AND legacy_unknown=0 AND EXISTS (SELECT 1 FROM live_tv_resource_revision
+                    WHERE singleton=1 AND revision=$5 AND nonce=$6)"),
+            values: vec![T(recording), I(epoch), T(worker.node_id), T(worker.boot_id), I(next), T(nonce.clone())],
+        });
+    }
+    if let Some((ingest, epoch, worker)) = changes.transport_closed {
+        use crate::store::adaptive_resource_attempts::trial_domain::DVR_CAPTURE_TRANSPORT_CUSTODY_TABLE;
+        out.push(Statement {
+            sql: format!(
+                "DELETE FROM {DVR_CAPTURE_TRANSPORT_CUSTODY_TABLE}
+                WHERE ingest_id=$1 AND ingest_epoch=$2 AND worker_node_id=$3 AND worker_boot_id=$4
+                AND EXISTS (SELECT 1 FROM live_tv_resource_revision
+                    WHERE singleton=1 AND revision=$5 AND nonce=$6)"
+            ),
+            values: vec![
+                T(ingest),
+                I(epoch),
+                T(worker.node_id),
+                T(worker.boot_id),
+                I(next),
+                T(nonce.clone()),
+            ],
+        });
+    }
     if let Some((id, worker, epoch, path)) = changes.claim {
         append_event(
             &mut out,

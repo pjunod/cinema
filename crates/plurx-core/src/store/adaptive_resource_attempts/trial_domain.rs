@@ -8,6 +8,11 @@ use super::{
 };
 use crate::{domain::MEDIA_SESSION_PUBLICATION_BLOCKED, error::StoreError};
 
+pub(crate) use super::dvr_capture_custody::{
+    ready_guard as dvr_capture_custody_ready_guard, TABLE as DVR_CAPTURE_CUSTODY_TABLE,
+    TRANSPORT_TABLE as DVR_CAPTURE_TRANSPORT_CUSTODY_TABLE,
+};
+
 const TABLE: &str = "adaptive_trial_domain_holds";
 const DVR_DOMAIN: &str = "protected:dvr";
 pub(crate) const CATALOG_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND (name GLOB 'adaptive_trial_domain_*' OR tbl_name GLOB 'adaptive_trial_domain_*') ORDER BY name";
@@ -79,7 +84,7 @@ pub(super) fn named_keys(scope: &AdaptiveSourceScope) -> impl Iterator<Item = &s
         })
 }
 
-fn dvr_hold_present() -> String {
+pub(crate) fn dvr_hold_present() -> String {
     format!(
         "EXISTS(SELECT 1 FROM {TABLE} WHERE domain_key={})",
         quote(DVR_DOMAIN)
@@ -89,7 +94,22 @@ fn dvr_hold_present() -> String {
 /// The live capture snapshot may grant admission only with exact schema and
 /// without an outstanding global trial. The table is installed independently.
 pub(crate) fn dvr_capture_unheld_guard() -> String {
-    format!("({}) AND NOT ({})", ready_guard(), dvr_hold_present())
+    format!(
+        "({}) AND ({}) AND NOT ({})",
+        ready_guard(),
+        dvr_capture_custody_ready_guard(),
+        dvr_hold_present()
+    )
+}
+
+/// A DVR trial needs both the original capture writer and each recording
+/// transport to have reported their exact physical terminal.
+pub(crate) fn dvr_trial_custody_quiescent_guard() -> String {
+    format!(
+        "({}) AND NOT EXISTS(SELECT 1 FROM {DVR_CAPTURE_CUSTODY_TABLE})
+              AND NOT EXISTS(SELECT 1 FROM {DVR_CAPTURE_TRANSPORT_CUSTODY_TABLE})",
+        dvr_capture_custody_ready_guard()
+    )
 }
 
 pub(crate) async fn hold<B: Backend>(
@@ -209,13 +229,10 @@ async fn hold_domains<B: Backend>(
     ];
     let census = if protect_dvr {
         let obligations = super::super::DVR_TRIAL_OBLIGATIONS_CLEAR_SQL;
-        // The legacy ledger can publish through a remote finalizer while an
-        // older capture may still own native work. Only a ledger with no
-        // capture history can currently prove the absence of that custody.
+        statements.push(schema::assertion(&dvr_capture_custody_ready_guard()));
         format!(
-            "({obligations}) AND NOT EXISTS(
-                SELECT 1 FROM live_tv_resource_records WHERE kind='capture'
-            )"
+            "({obligations}) AND ({})",
+            dvr_trial_custody_quiescent_guard()
         )
     } else {
         "1".to_owned()

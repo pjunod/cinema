@@ -1610,6 +1610,15 @@ impl TimedClient {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn dvr_trial_membership(&self) -> Option<hiqlite::LocalDbRaftMetrics> {
+        match &self.inner {
+            TimedClientInner::Connected(client) => client.local_db_raft_metrics().ok(),
+            #[cfg(test)]
+            TimedClientInner::Disconnected | TimedClientInner::InjectedConsistentRead(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn dvr_trial_watch(&self) -> Option<hiqlite::AppliedWatch> {
         let applied = self.inner().local_db_applied_mark().ok()?;
         let [recordings, rules] = super::applied_view::DVR_TRIAL_WATCH_TABLES;
@@ -2533,6 +2542,7 @@ impl HiqliteAuthStore {
         store.install_storage_domain_pending_schema(None).await?;
         store.install_adaptive_source_scope(None).await?;
         store.install_adaptive_trial_domain(None).await?;
+        store.install_dvr_capture_custody(None).await?;
         store.install_encoded_output_publications(None).await?;
         store.install_dv_refit_schema(None).await?;
         store.install_analysis_source_scope_schema(None).await?;
@@ -2765,6 +2775,7 @@ impl HiqliteAuthStore {
                         .await?;
                     self.install_adaptive_source_scope(admission).await?;
                     self.install_adaptive_trial_domain(admission).await?;
+                    self.install_dvr_capture_custody(admission).await?;
                     self.install_encoded_output_publications(admission).await?;
                     self.install_dv_refit_schema(admission).await?;
                     self.install_analysis_source_scope_schema(admission).await?;
@@ -6094,7 +6105,8 @@ impl HiqliteAuthStore {
         // installable only after the owning membership initializer.
         self.install_adaptive_attempt_schema(admission).await?;
         self.install_adaptive_source_scope(admission).await?;
-        self.install_adaptive_trial_domain(admission).await
+        self.install_adaptive_trial_domain(admission).await?;
+        self.install_dvr_capture_custody(admission).await
     }
 
     pub(crate) async fn install_adaptive_attempt_schema(
@@ -6296,6 +6308,49 @@ impl HiqliteAuthStore {
         attempted?;
         Err(StoreError::Migration(
             "adaptive trial domain installation did not settle".into(),
+        ))
+    }
+
+    async fn install_dvr_capture_custody(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::adaptive_resource_attempts::dvr_capture_custody;
+        // The canonical Live TV ledger and the adaptive trial sidecar are
+        // installed first. Journal seeding and grant triggers commit together.
+        admit_schema_migration(admission)?;
+        let read = || async {
+            self.client()
+                // authority: settle DVR custody installation against the committed catalogue.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "install_dvr_capture_custody",
+                    dvr_capture_custody::CATALOG_SQL,
+                    params!(),
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| (row.name, row.sql))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let rows = read().await?;
+        if dvr_capture_custody::catalog_is_exact(&rows) {
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            return Err(StoreError::Migration(
+                "DVR capture custody catalogue is partial or incompatible".into(),
+            ));
+        }
+        let statements = dvr_capture_custody::install_statements().map(|sql| (sql, params!()));
+        let attempted = self.schema_migration_transaction(statements).await;
+        if dvr_capture_custody::catalog_is_exact(&read().await?) {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "DVR capture custody installation did not settle".into(),
         ))
     }
 
