@@ -45,7 +45,7 @@ jobs:
         continue-on-error: true
         run: make fmt-check lint
       - name: Publish the lint result
-        if: always()
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           LINT_RESULT: ${{ steps.lint.outcome }}
@@ -59,11 +59,11 @@ jobs:
             --branch badges-lint \
             --alias codex/badges-lint \
             --filename lint \
-            --label lint \
+            --label 'main lint' \
             --message "$message" \
             --fill "$fill" \
             --json-color "$color" \
-            --label-width 27 \
+            --label-width 54 \
             --message-width 48
       - name: Preserve the lint verdict
         if: steps.lint.outcome != 'success'
