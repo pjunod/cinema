@@ -55,51 +55,89 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     release.verify(directory)
 
-    def test_daemon_runs_the_exact_cargo_target_under_private_checkout_scratch(self):
+    def test_all_partitions_use_private_checkout_scratch(self):
+        targets = {
+            "core": "plurx_core@src/lib.rs",
+            "store": "store_contract@tests/store_contract.rs",
+            "daemon": "plurxd@src/main.rs",
+        }
+        for name, target in targets.items():
+            with self.subTest(partition=name):
+                self.check_partition_scratch(name, target)
+
+    def check_partition_scratch(self, name, target):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             output = root / "target/validation/official-rust"
             plan = output / "plan.json"
-            binary = root / "plurxd"
+            binary = root / "test-binary"
             binary.touch()
-            target = "plurxd@src/main.rs"
             identity = {"run": "123", "sha": "4" * 40}
-            seen = {}
+            commands = []
+            test = ["cargo", "test", *release.workspace.WORKSPACE, "--no-fail-fast"]
+            unit = [*test, "--lib", "--bins", "--tests"]
 
             def run(command, *, env, check, cwd=None):
+                commands.append(command)
                 self.assertTrue(check)
-                if command[0] == "cargo":
-                    self.assertEqual(command, ["cargo", "test", *release.workspace.WORKSPACE,
-                                               "--no-fail-fast", "--lib", "--bins", "--tests"])
+                scratch = Path(env["TMPDIR"])
+                self.assertEqual(scratch.parent, output)
+                self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
+                filesystem.assert_called_once_with(str(scratch))
+                disk.assert_called_once_with(str(scratch))
+                self.assertEqual(env["RUST_TEST_THREADS"], "2")
+                if command == unit:
                     self.assertEqual(cwd, root)
                     self.assertIn(release.workspace.RUNNER_VARIABLE, env)
-                    seen["scratch"] = scratch = Path(env["TMPDIR"])
-                    self.assertEqual(scratch.parent, output)
-                    self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
-                    disk.assert_called_once_with(str(scratch))
                     with patch.dict("os.environ", env, clear=True):
                         release.run_target(str(binary))
                 else:
-                    self.assertEqual(command, [str(binary)])
-                    self.assertEqual(Path(env["TMPDIR"]), seen["scratch"])
-                    self.assertEqual(env["RUST_TEST_THREADS"], "2")
                     self.assertNotIn(release.workspace.RUNNER_VARIABLE, env)
-                    seen["scratch"].joinpath("fixture").touch()
+                    if command == [str(binary)]:
+                        scratch.joinpath("fixture").touch()
+                    else:
+                        self.assertEqual(cwd, root)
 
             with patch.object(release.workspace, "ROOT", root), \
                     patch.object(release.workspace, "compiled_targets",
                                  return_value={str(binary): target}), \
                     patch.object(release, "identity", return_value=identity), \
                     patch.object(release, "OUTPUT", output), patch.object(release, "PLAN", plan), \
+                    patch.object(release, "require_custody_filesystem") as filesystem, \
                     patch.object(release.rust_units, "require_test_disk") as disk, \
                     patch.object(release.subprocess, "run", side_effect=run), \
                     patch.dict("os.environ", {"TMPDIR": str(root), "RUST_TEST_THREADS": "2"}):
-                release.run_partition("daemon")
+                release.run_partition(name)
+                self.assertEqual(release.os.environ["TMPDIR"], str(root))
 
-            self.assertFalse(seen["scratch"].exists())
-            receipt = json.loads((output / "official-rust-daemon.json").read_text())
-            self.assertEqual(receipt, {**identity, "partition": "daemon",
+            expected = [unit, [str(binary)]]
+            if name == "core":
+                expected.insert(0, ["make", *release.PREREQUISITES])
+                expected.extend([
+                    [*test, "--doc"],
+                    ["make", release.RESTART_CHECK],
+                ])
+            self.assertEqual(commands, expected)
+            self.assertFalse(Path(disk.call_args.args[0]).exists())
+            receipt = json.loads((output / f"official-rust-{name}.json").read_text())
+            self.assertEqual(receipt, {**identity, "partition": name,
                                        "inventory": [target], "passed": [target]})
+
+    def test_unsupported_checkout_scratch_fails_before_cargo_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "official-rust"
+            with patch.object(release, "identity", return_value={}), \
+                    patch.object(release, "OUTPUT", output), \
+                    patch.object(release.sys, "platform", "linux"), \
+                    patch.object(release.subprocess, "check_output", return_value="794c7630 overlayfs") as stat, \
+                    patch.object(release.subprocess, "run") as run, \
+                    patch.object(release.workspace, "compiled_targets") as compiled_targets:
+                with self.assertRaisesRegex(RuntimeError, "overlayfs"):
+                    release.run_partition("core")
+            self.assertEqual(stat.call_args.args[0][:-1], ["stat", "-f", "-c", "%t %T", "--"])
+            run.assert_not_called()
+            compiled_targets.assert_not_called()
+            self.assertEqual(list(output.iterdir()), [])
 
     def test_runner_only_executes_assigned_binary_and_rejects_a_failed_target(self):
         with tempfile.TemporaryDirectory() as temp:
