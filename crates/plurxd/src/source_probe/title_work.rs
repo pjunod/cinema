@@ -10,7 +10,11 @@ mod m7_settlement_tests;
 mod tests;
 
 use super::{dv_title::TitleScanError, now_ms, snapshot};
-use crate::{background_jobs::ActiveBackgroundJob, dv_tools::ToolSet, state::AppState};
+use crate::{
+    background_jobs::ActiveBackgroundJob,
+    dv_tools::ToolSet,
+    state::{box_background_work, AppState},
+};
 use plurx_core::{
     error::StoreError,
     store::{
@@ -530,19 +534,23 @@ impl TitleTask {
             let playback_requested = demand.playback_requested;
             #[cfg(target_os = "linux")]
             let task_tools = Arc::clone(&tools);
-            let work = execute(
-                state.clone(),
-                file,
-                demand,
-                reused,
-                tools,
-                admission,
-                job,
-                active,
-                cancel.clone(),
-            );
+            // Idle admission also pays for stack slots in this branch. Keep
+            // construction of the owned job outside the admission poll frame.
+            let work = box_background_work(|| {
+                execute(
+                    state.clone(),
+                    file,
+                    demand,
+                    reused,
+                    tools,
+                    admission,
+                    job,
+                    active,
+                    cancel.clone(),
+                )
+            });
             return Ok(Some(Self {
-                work: Box::pin(work),
+                work,
                 cancel,
                 job_id: id,
                 probe_pipeline,
@@ -1038,17 +1046,19 @@ async fn execute(
             ),
         ),
         #[cfg(target_os = "linux")]
-        qualify_owned(
-            &state,
-            &file,
-            &demand,
-            &tools,
-            &admission,
-            &cancel,
-            &shutdown,
-            &fence,
-            &source_version,
-        ),
+        box_background_work(|| {
+            qualify_owned(
+                &state,
+                &file,
+                &demand,
+                &tools,
+                &admission,
+                &cancel,
+                &shutdown,
+                &fence,
+                &source_version,
+            )
+        }),
         #[cfg(not(target_os = "linux"))]
         std::future::ready(()),
     )
@@ -1256,13 +1266,15 @@ async fn qualify_owned(
                 .await;
                 if verdict.is_ok() {
                     if let Some(version) = source_version.as_deref() {
-                        let prepared = Box::pin(state.transcode.prepare_native_fel_head(
-                            file,
-                            version,
-                            Arc::new(tools.clone()),
-                            admission,
-                            &qualification,
-                        ))
+                        let prepared = box_background_work(|| {
+                            state.transcode.prepare_native_fel_head(
+                                file,
+                                version,
+                                Arc::new(tools.clone()),
+                                admission,
+                                &qualification,
+                            )
+                        })
                         .await;
                         if let Err(reason) = prepared {
                             tracing::debug!(target: "plurxd::dv", file_id = file.id, %reason,

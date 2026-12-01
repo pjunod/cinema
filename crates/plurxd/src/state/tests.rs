@@ -3372,7 +3372,7 @@ async fn copy_and_encoded_preparation_publish_producing_now() {
     assert_eq!(source.matches(call).count(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn cachekeep_sweep_runs_only_with_the_schedule_on() {
     let store = Arc::new(SqliteStore::open_in_memory().expect("empty queue store"));
     store
@@ -3402,23 +3402,26 @@ async fn cachekeep_sweep_runs_only_with_the_schedule_on() {
         .with_decoders(vec!["h264".to_owned()])
         .with_cache(cache_root, "test-ffmpeg".to_owned(), "test-node".to_owned()),
     );
-    Arc::clone(&jobs)
-        .work_pretranscode_queue(
-            Arc::clone(&transcode),
-            crate::background_jobs::PreparationLanes {
-                speculative: false,
-                output: crate::vodserve::OutputPreparation::CopyAndEncoded,
-            },
-        )
-        .await;
-    assert!(
-        orphan.exists(),
-        "output preparation alone does not sweep the pre-transcode cache"
-    );
-    Arc::clone(&jobs)
-        .work_pretranscode_queue(transcode, crate::background_jobs::PreparationLanes::ALL)
-        .await;
-    assert!(!orphan.exists(), "the speculative lane maintains its cache");
+    tokio::spawn(async move {
+        Arc::clone(&jobs)
+            .work_pretranscode_queue(
+                Arc::clone(&transcode),
+                crate::background_jobs::PreparationLanes {
+                    speculative: false,
+                    output: crate::vodserve::OutputPreparation::CopyAndEncoded,
+                },
+            )
+            .await;
+        assert!(
+            orphan.exists(),
+            "output preparation alone does not sweep the pre-transcode cache"
+        );
+        jobs.work_pretranscode_queue(transcode, crate::background_jobs::PreparationLanes::ALL)
+            .await;
+        assert!(!orphan.exists(), "the speculative lane maintains its cache");
+    })
+    .await
+    .expect("preparation pass on a Tokio worker");
 }
 
 fn targeted_show_tmdb(

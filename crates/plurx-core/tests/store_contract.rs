@@ -14315,6 +14315,43 @@ async fn replicated_scan_request_drops(client: &Client) -> Vec<String> {
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]
+async fn replicated_encoded_publication_drops(client: &Client) -> [&'static str; 4] {
+    let mut expected = include_str!("../src/store/encoded_output_publications.sql")
+        .split("-- next statement")
+        .map(|sql| {
+            let sql = sql.trim().trim_end_matches(';');
+            let name = sql.split_whitespace().nth(2).expect("static SQL object");
+            (name.to_owned(), sql.to_owned())
+        })
+        .collect::<Vec<_>>();
+    expected.sort_by(|left, right| left.0.cmp(&right.0));
+    let shape = extension_shape(
+        client,
+        "SELECT name,sql FROM sqlite_master WHERE name GLOB 'encoded_output_publications*' AND sql IS NOT NULL ORDER BY name",
+    )
+    .await;
+    assert_eq!(shape, expected, "exact published encoded-output catalogue");
+    let rows: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT count(*) AS value FROM encoded_output_publications",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("encoded-output publication data inventory");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].value, 0,
+        "fixture must preserve encoded publications"
+    );
+    [
+        "DROP TRIGGER encoded_output_publications_record",
+        "DROP TRIGGER encoded_output_publications_retire",
+        "DROP INDEX encoded_output_publications_job",
+        "DROP TABLE encoded_output_publications",
+    ]
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
 async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
     client
         .query_consistent(sql.to_owned(), hiqlite::params!())
@@ -14531,8 +14568,23 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         .chain(title_drops)
         .chain(annotations_drops)
         .chain(translation_drops)
+        .chain(
+            replicated_encoded_publication_drops(client)
+                .await
+                .into_iter()
+                .map(str::to_owned),
+        )
         .map(|sql| (sql, hiqlite::params!()))
         .collect();
+    statements.insert(
+        0,
+        (
+            "INSERT INTO sharing_source_dispatch_guard
+             SELECT 1,0 WHERE EXISTS(SELECT 1 FROM encoded_output_publications)"
+                .to_owned(),
+            hiqlite::params!(),
+        ),
+    );
     statements.extend(
         managed_drops
             .into_iter()
@@ -14717,6 +14769,14 @@ fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn downgrade_current_schema_after_request_identity(client: &Client) {
     drop_post_v39_extension_schema(client).await;
+    let session_objects = extension_shape(
+        client,
+        "SELECT name,sql FROM sqlite_master
+         WHERE tbl_name='media_sessions' AND type IN ('index','trigger') AND sql IS NOT NULL
+           AND name <> 'media_sessions_drain_ownership_fence_au'
+         ORDER BY type,name",
+    )
+    .await;
     let mut statements = post_v39_downgrade_statements();
     statements.extend([
         (
@@ -14748,19 +14808,7 @@ async fn downgrade_current_schema_after_request_identity(client: &Client) {
             hiqlite::params!(),
         ),
         (
-            "ALTER TABLE media_sessions DROP COLUMN recovery_epoch",
-            hiqlite::params!(),
-        ),
-        (
             "DROP TABLE media_session_producer_recovery",
-            hiqlite::params!(),
-        ),
-        (
-            "DROP TRIGGER IF EXISTS media_sessions_drain_ownership_fence_au",
-            hiqlite::params!(),
-        ),
-        (
-            "ALTER TABLE media_sessions DROP COLUMN drain_deadline_ms",
             hiqlite::params!(),
         ),
         (
@@ -14783,7 +14831,36 @@ async fn downgrade_current_schema_after_request_identity(client: &Client) {
             "DROP TABLE IF EXISTS media_playback_desired",
             hiqlite::params!(),
         ),
+        // Rebuild the empty table in the exact published pre-drain spelling.
+        // DROP COLUMN rewrites SQLite's stored DDL, which is not a historical predecessor.
+        (
+            "INSERT INTO cluster_meta(singleton,schema_version,protocol_min,protocol_max,migrated_at)
+             SELECT 0,0,0,0,0 WHERE EXISTS(SELECT 1 FROM media_sessions)",
+            hiqlite::params!(),
+        ),
+        ("DROP TABLE media_sessions", hiqlite::params!()),
+        (MEDIA_SESSIONS_V10_TO_V15_FIXTURE_SCHEMA, hiqlite::params!()),
+        (
+            "ALTER TABLE media_sessions ADD COLUMN terminal_reason TEXT
+        CHECK (terminal_reason IN
+          ('deleted', 'superseded', 'admin_stop', 'revoked', 'replaced'))",
+            hiqlite::params!(),
+        ),
+        (
+            "ALTER TABLE media_sessions ADD COLUMN publication_ready_at_ms INTEGER NOT NULL DEFAULT 0
+        CHECK (publication_ready_at_ms >= 0)",
+            hiqlite::params!(),
+        ),
     ]);
+    let mut statements = statements
+        .into_iter()
+        .map(|(sql, params)| (sql.to_owned(), params))
+        .collect::<Vec<_>>();
+    statements.extend(
+        session_objects
+            .into_iter()
+            .map(|(_, sql)| (sql, hiqlite::params!())),
+    );
     let results = client
         .txn(statements)
         .await
@@ -20371,6 +20448,7 @@ fn make_trakt_fixture_row_cleartext(path: &std::path::Path) {
 fn populated_v14_import_fixture(data_dir: &std::path::Path) -> PathBuf {
     let path = populated_current_import_fixture(data_dir);
     let connection = rusqlite::Connection::open(&path).expect("open current SQLite fixture");
+    queue_fixture::remove_empty_post_migration_extensions(&connection);
     queue_fixture::remove_jellyfin_compatibility_schema(&connection);
     queue_fixture::remove_common_queue_schema(&connection);
     connection
@@ -47114,19 +47192,22 @@ fn expanded_source_lease_witness_for(ai_authority: bool) -> &'static ExpandedLea
                 (name.clone(), count)
             })
             .collect();
-        let directory = tempfile::tempdir().expect("contracted background witness");
-        let path = directory.path().join("current.db");
-        drop(plurx_core::store::SqliteStore::open(&path).expect("contracted current witness"));
-        let current = rusqlite::Connection::open(path).expect("contracted catalogue");
+        let lease_shape =
+            queue_fixture::source_extensions_fixture::source_lease_rewind_objects(&conn);
+        let background = background_trigger_rows(&conn);
+        // A fresh current store also installs unrelated extensions. Compare
+        // lease generations on the same historical catalogue instead.
+        for statement in &contract {
+            conn.execute_batch(statement)
+                .expect("apply the published source-lease contract to the witness");
+        }
         ExpandedLeaseWitness {
-            lease_shape: queue_fixture::source_extensions_fixture::source_lease_rewind_objects(
-                &conn,
-            ),
+            lease_shape,
             source_shape,
             source_counts,
             contract,
-            background: background_trigger_rows(&conn),
-            contracted_background: background_trigger_rows(&current),
+            background,
+            contracted_background: background_trigger_rows(&conn),
         }
     })
 }
