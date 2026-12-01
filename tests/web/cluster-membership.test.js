@@ -2840,6 +2840,7 @@ test("the web app calls only the cluster endpoints the node API ships", () => {
       "/cluster/jobs",
       "/cluster/jobs/<id>",
       "/cluster/jobs/<id>/cancel",
+      "/cluster/jobs/<id>/prioritize",
       "/cluster/jobs/<id>/retry",
       "/cluster/join-tokens",
       "/cluster/learner-join-tokens",

@@ -1746,6 +1746,7 @@ private fun PlayerContent(
             tv.plurx.app.ui.components.EnhancementWorkSheet(
                 jobId = job.id,
                 load = vm::enhancementWork,
+                prioritize = vm::prioritizeEnhancementWork,
                 cancel = vm::cancelEnhancementWork,
                 onDismiss = { enhancementJob = null },
             )
