@@ -215,6 +215,14 @@ async fn sealed_engine_prelaunch_drift_settles_after_the_original_probe_joins() 
     request.selected_stream = ProbeStreamSelection::Absolute(0);
     request.prearm_hevc_configuration = true;
     let deadline = Instant::now() + Duration::from_secs(30);
+    drop(
+        runtime
+            .prepare_native_factory(deadline, None)
+            .await
+            .expect("process-wide native support"),
+    );
+    let baseline = runtime.accounting().unwrap().used;
+    assert!(baseline.peak_memory_bytes > 0 && baseline.handles > 0);
     let mut owner = runtime
         .prepare_adaptive_fixed_planning_probe(request, deadline)
         .await
@@ -262,8 +270,19 @@ async fn sealed_engine_prelaunch_drift_settles_after_the_original_probe_joins() 
         .finish_native(deadline)
         .await
         .expect("journal settles original P");
-    assert_only_m_survives(&runtime, &selection).await;
-    assert_eq!(runtime.accounting().unwrap().used.processes, 0);
+    let mut retained = baseline;
+    {
+        let bundle = selection.state.lock().await;
+        assert!(bundle.roles[0].refunded && bundle.roles[0].planning_tasks.is_none());
+        assert!(!bundle.roles[1].refunded);
+        retained.peak_memory_bytes += bundle.roles[1]
+            .planning_metadata
+            .as_ref()
+            .expect("original M")
+            .plan
+            .retained_memory_bytes;
+    }
+    assert_eq!(runtime.accounting().unwrap().used, retained);
 
     let mut cleanup = owner.into_cleanup();
     let blocked = tokio::time::timeout(
@@ -282,10 +301,7 @@ async fn sealed_engine_prelaunch_drift_settles_after_the_original_probe_joins() 
         .await
         .expect("original M closes");
     assert!(cleanup.known_closed());
-    assert_eq!(
-        runtime.accounting().unwrap().used,
-        ResourceVector::default()
-    );
+    assert_eq!(runtime.accounting().unwrap().used, baseline);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
