@@ -644,7 +644,6 @@ async fn wait_for_trial_voters(origin: &Viewer<'_>, count: usize) {
 
 async fn run_singleton_trial_variant(variant: TrialVariant) {
     let cross_voter = variant == TrialVariant::CrossVoterCapture;
-    let with_capture = variant == TrialVariant::Capture || cross_voter;
     static DELEGATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _owned_fixture_slot = DELEGATION.lock().await;
     let ffmpeg = required_path("PLURX_FFMPEG");
@@ -756,58 +755,22 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
         token,
     };
     let file_id = scan_fixture(&client, &mut node, &base, token, &media, None).await;
-    let (mut recorder, mut quorum_voter) = if cross_voter {
-        // Ordinary local placement still runs the production adaptive trial
-        // using the three-voter Store and the normal DVR scheduler.
+    if cross_voter {
+        // Keep ordinary local placement after the other voters join.
         viewer
             .settings(json!({"cluster_media_pool_enabled": false}))
             .await;
-        let recorder = join_trial_voter(
-            root.path(),
-            &viewer,
-            "native-dvr-b",
-            &ffmpeg,
-            &ffprobe,
-            true,
-        )
-        .await;
-        wait_for_trial_voters(&viewer, 2).await;
-        let quorum = join_trial_voter(
-            root.path(),
-            &viewer,
-            "native-quorum-c",
-            &ffmpeg,
-            &ffprobe,
-            false,
-        )
-        .await;
-        wait_for_trial_voters(&viewer, 3).await;
-        (Some(recorder), Some(quorum))
-    } else {
-        (None, None)
-    };
+    }
     // Keep the incumbent performance case as the unmapped control.
     let trial_domain = if variant == TrialVariant::BesideIncumbent {
         None
     } else {
         Some(TrialDomain::configure(&viewer, &data, &media).await)
     };
-    let capture = if with_capture {
-        let capture_viewer = Viewer {
-            client: &client,
-            base: recorder
-                .as_ref()
-                .map_or(viewer.base, |voter| voter.base.as_str()),
-            token,
-        };
-        let capture_root = if cross_voter {
-            PathBuf::from(VOTER_RECORDING_ROOT)
-        } else {
-            let root = root.path().join("recordings");
-            std::fs::create_dir(&root).expect("private singleton DVR recordings");
-            root
-        };
-        Some(CaptureFixture::start(&capture_viewer, &ffmpeg, &capture_root).await)
+    let singleton_capture = if variant == TrialVariant::Capture {
+        let capture_root = root.path().join("recordings");
+        std::fs::create_dir(&capture_root).expect("private singleton DVR recordings");
+        Some(CaptureFixture::start(&viewer, &ffmpeg, &capture_root).await)
     } else {
         None
     };
@@ -833,6 +796,41 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
         .path();
     viewer.stop(&ordinary, &node).await;
     wait_original_removal(&mut node, &delegated, &output, true).await;
+
+    // Qualify the exact mapped recipe on A before changing the topology.
+    // A stays running with the same local native envelope and cache.
+    let (mut recorder, mut quorum_voter, capture) = if cross_voter {
+        let recorder = join_trial_voter(
+            root.path(),
+            &viewer,
+            "native-dvr-b",
+            &ffmpeg,
+            &ffprobe,
+            true,
+        )
+        .await;
+        wait_for_trial_voters(&viewer, 2).await;
+        let quorum = join_trial_voter(
+            root.path(),
+            &viewer,
+            "native-quorum-c",
+            &ffmpeg,
+            &ffprobe,
+            false,
+        )
+        .await;
+        wait_for_trial_voters(&viewer, 3).await;
+        let capture_viewer = Viewer {
+            client: &client,
+            base: &recorder.base,
+            token,
+        };
+        let capture =
+            CaptureFixture::start(&capture_viewer, &ffmpeg, Path::new(VOTER_RECORDING_ROOT)).await;
+        (Some(recorder), Some(quorum), Some(capture))
+    } else {
+        (None, None, singleton_capture)
+    };
 
     if let Some(capture) = capture {
         let target = NativeCaptureTarget {
