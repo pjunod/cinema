@@ -252,7 +252,7 @@ with open(os.environ["SOURCE_TEST_LOG"], "a") as stream: stream.write("build-com
 package = pathlib.Path(sys.argv[sys.argv.index("--output") + 1])
 (package / "control").mkdir(parents=True)
 control = package / "control/plurx-control"
-control.write_text('#!/bin/sh\\ncase "$*" in *--preflight*) echo "preflight $*" >> "$SOURCE_TEST_LOG"; [ ! -e "$HOME/Applications/Plurx Server.app" ]; exit $?;; esac\\necho "bootstrap $*" >> "$SOURCE_TEST_LOG"\\nif [ "${SOURCE_TEST_BOOTSTRAP_FAIL:-0}" = 1 ]; then [ "${SOURCE_TEST_PARTIAL:-0}" != 1 ] || mkdir -p "$HOME/Library/Application Support/plurx/runtime"; exit 1; fi\\nmkdir -p "$HOME/Library/Application Support/plurx"\\necho \\'{"browser_origin":"http://127.0.0.1:32400"}\\' > "$HOME/Library/Application Support/plurx/installation.json"\\n')
+control.write_text('#!/bin/sh\\ncase "$*" in status) printf \\'{"result":{"service_state":"%s"}}\\\\n\\' "${SOURCE_TEST_SERVICE_STATE:-stopped}"; exit 0;; *--preflight*) echo "preflight $*" >> "$SOURCE_TEST_LOG"; [ ! -e "$HOME/Applications/Plurx Server.app" ]; exit $?;; esac\\necho "bootstrap $*" >> "$SOURCE_TEST_LOG"\\nif [ "${SOURCE_TEST_BOOTSTRAP_FAIL:-0}" = 1 ]; then [ "${SOURCE_TEST_PARTIAL:-0}" != 1 ] || mkdir -p "$HOME/Library/Application Support/plurx/runtime"; exit 1; fi\\nmkdir -p "$HOME/Library/Application Support/plurx"\\necho \\'{"browser_origin":"http://127.0.0.1:32400"}\\' > "$HOME/Library/Application Support/plurx/installation.json"\\n')
 control.chmod(0o755)
 ''')
 
@@ -393,7 +393,50 @@ exit 113
         self.assertIn("build-complete", calls)
         self.assertRegex(calls, r"bootstrap bootstrap macos-source --package .* --no-start")
         self.assertNotIn("bootstrap start", calls)
+        self.assertIn("Plurx installed successfully.", result.stdout)
+        self.assertIn("The server is stopped.", result.stdout)
         self.assertIn("open " + str(self.root / "home/Applications/Plurx Server.app"), calls)
+
+    def test_managed_source_upgrade_requests_start_and_waits_for_readiness(self):
+        record = self.root / "home/Library/Application Support/plurx/installation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"browser_origin":"http://127.0.0.1:32400"}')
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(self.calls(), r"bootstrap bootstrap macos-source --package .* --start")
+        self.assertNotIn("bootstrap start", self.calls())
+        self.assertIn("waiting for http://127.0.0.1:32400/readyz", result.stdout)
+        self.assertNotIn("The server is stopped.", result.stdout)
+
+    def test_managed_stopped_upgrade_reports_success_and_offers_start(self):
+        record = self.root / "home/Library/Application Support/plurx/installation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"browser_origin":"http://127.0.0.1:32400"}')
+
+        result = self.install("--no-start")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Plurx installed successfully.", result.stdout)
+        self.assertIn("The server is stopped.", result.stdout)
+        self.assertIn("plurx-control start", result.stdout)
+        self.assertRegex(self.calls(), r"bootstrap bootstrap macos-source --package .* --no-start")
+        self.assertNotIn("bootstrap start", self.calls())
+        self.assertNotIn("waiting for http", result.stdout)
+
+    def test_managed_upgrade_reports_latest_service_state(self):
+        record = self.root / "home/Library/Application Support/plurx/installation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"browser_origin":"http://127.0.0.1:32400"}')
+        self.env["SOURCE_TEST_SERVICE_STATE"] = "running"
+
+        self.mock_gui()
+        result = self.run_mode("binary")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Plurx installed successfully.", result.stdout)
+        self.assertNotIn("The server is stopped.", result.stdout)
 
     def test_gui_binary_install_preserves_existing_managed_running_policy(self):
         self.mock_gui()
