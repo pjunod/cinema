@@ -14,9 +14,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 NAME = "plurx-cinema-jellyfin-runtime"
-VERSION = "8.1.3-1+plurx2"
+VERSION = "8.1.3-1+plurx3"
 TESTED_MPV_VERSION = "0.42.0-0ubuntu0+rogdv5.10+apt1"
-MPV_NEXT_RELEASE = "0.42.0-0ubuntu0+rogdv5.11~"
 SOURCE_SHA256 = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140"
 MAT_SHA256 = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
 HLS_SEEK_SHA256 = "1620cd241f08212e78d819aa42ae992b72ac9668d58d5fc7c944459e15a708c4"
@@ -64,6 +63,11 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
         raise ValueError("the package must use the pinned Jellyfin MAT and HLS seek source")
     if set(lock["elf_sha256"]) != set(MEDIA + ABI_LEAVES):
         raise ValueError("the reviewed companion lock has the wrong library inventory")
+    parser_manifest = provenance / "sealed-parser/manifest.json"
+    parser_build = json.loads(parser_manifest.read_bytes())
+    parser_digest = audit["executables"]["sealed_parser_sha256"]
+    if parser_build["executable_sha256"] != parser_digest or parser_build["source"] != source:
+        raise ValueError("the standalone FFprobe does not match the audited Cinema build")
     upstream_sources = json.loads(source_offer.read_text())
     notices = source_offer.with_name("copyright")
     if (upstream_sources != lock["source_offer"]
@@ -72,13 +76,21 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
             or sha(notices) != upstream_sources["license_notices_sha256"]):
         raise ValueError("the corresponding source and licence archive must be bound by digest")
 
-    recipe = {name: (HERE / name).read_bytes() for name in
+    recipe = {name: sha(HERE / name) for name in
               (Path(__file__).name, "jellyfin-cinema", "jellyfin-mpv", "jellyfin-tool")}
+    recipe["sealed-parser/manifest.json"] = sha(parser_manifest)
+    prepared = json.loads((parser_manifest.parent / "prepared-source.json").read_bytes())
+    recipe["sealed-parser/prepare-linux-dolby-ffmpeg"] = prepared["preparer_sha256"]
+    patches = parser_manifest.parent / "source-offer"
+    for name in ("0001-require-current-dolby-state.patch", "0002-preserve-pending-truehd-mat.patch",
+                 "0003-anchor-hls-seeks-to-first-output-packet.patch"):
+        recipe[f"sealed-parser/linux-video-ffmpeg-patches/{name}"] = sha(patches / name)
     with tarfile.open(source_archive, "r|gz") as bundle:
         for member in bundle:
             if member.name in recipe:
                 expected = recipe.pop(member.name)
-                if not member.isfile() or member.size != len(expected) or bundle.extractfile(member).read() != expected:
+                if (not member.isfile()
+                        or hashlib.file_digest(bundle.extractfile(member), "sha256").hexdigest() != expected):
                     raise ValueError(f"{member.name} does not match the reviewed corresponding source")
     if recipe:
         raise ValueError("the corresponding source is missing companion packaging files")
@@ -127,6 +139,12 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
             executables.update((binary, wrapper))
             tools[str(binary.relative_to(root))] = digest
             tools[str(wrapper.relative_to(root))] = sha(wrapper)
+        parser = runtime / "sealed-ffprobe"
+        shutil.copyfile(package / "sealed-ffprobe", parser)
+        tools[str(parser.relative_to(root))] = sha(parser)
+        if tools[str(parser.relative_to(root))] != parser_digest:
+            raise ValueError("standalone FFprobe differs from the audited executable")
+        executables.add(parser)
         if tools != lock["tools_sha256"]:
             raise ValueError("the tools differ from the reviewed companion lock")
 
@@ -138,6 +156,11 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
         if sha(doc / "copyright") != upstream_sources["license_notices_sha256"]:
             raise ValueError("the staged licence notices differ from the reviewed notices")
         shutil.copyfile(lock_path, doc / lock_path.name)
+        parser_doc = doc / "sealed-parser"
+        parser_doc.mkdir()
+        for notice in sorted(parser_manifest.parent.glob("*.copyright")):
+            shutil.copyfile(notice, parser_doc / notice.name)
+        shutil.copyfile(parser_manifest, parser_doc / parser_manifest.name)
         receipt = {
             "schema": 1, "package": NAME, "version": VERSION, "architecture": "amd64", "tested_mpv_version": TESTED_MPV_VERSION,
             "source": source, "source_offer": upstream_sources, "elf_sha256": files,
@@ -148,12 +171,7 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
 
         control = root / "DEBIAN"
         control.mkdir()
-        dependencies = ",\n ".join((
-            "plurx-player (>= 0.5.8-1)",
-            f"mpv (>= {TESTED_MPV_VERSION})",
-            f"mpv (<< {MPV_NEXT_RELEASE})",
-            *UBUNTU_DEPENDS,
-        ))
+        dependencies = ",\n ".join(UBUNTU_DEPENDS)
         (control / "control").write_text(f"""Package: {NAME}
 Version: {VERSION}
 Architecture: amd64
@@ -161,9 +179,10 @@ Section: video
 Priority: optional
 Maintainer: plurx maintainers <noreply@plurx.invalid>
 Depends: {dependencies}
-Description: Audited Jellyfin FFmpeg runtime for the Cinema Linux launcher
- This companion launches the installed mpv using a private Jellyfin FFmpeg
- library directory. Start it with plurx-cinema-jellyfin.
+Suggests: plurx-player (>= 0.5.8-1)
+Description: Audited Jellyfin FFmpeg runtime for Cinema on Linux
+ Supplies private FFmpeg and FFprobe tools for the Cinema server and
+ shared libraries for Cinema playback with a compatible system mpv.
 """)
         with (control / "md5sums").open("w") as sums:
             for path in sorted((root / "usr").rglob("*")):
