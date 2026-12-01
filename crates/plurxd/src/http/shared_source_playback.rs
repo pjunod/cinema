@@ -3651,7 +3651,7 @@ async fn build_real_source_start_fixture(
     let direct_runtime = if matches!(mode, SourceFixtureMode::Direct) || mode.encoded() {
         eprintln!("real Source HTTP fixture: before original custody startup");
         Some(
-            crate::resource_runtime::open_before_cleanup(&mut selected, &config)
+            crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
                 .await
                 .expect("production direct custody startup")
                 .expect("Linux direct custody runtime"),

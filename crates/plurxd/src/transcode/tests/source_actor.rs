@@ -449,17 +449,19 @@ async fn source_copy_preadmission_fixture_with_video(
         .expect("actual Source startup coordinator"));
     eprintln!("Source fixture: Source schema prepared");
     #[cfg(target_os = "linux")]
-    let fixed_runtime =
-        if fixed_case.is_some() || (12..=20).contains(&mode) || (80..=83).contains(&mode) {
-            Some(
-                crate::resource_runtime::open_before_cleanup(&mut selected, &config)
-                    .await
-                    .expect("real Source custody startup")
-                    .expect("Linux Source runtime"),
-            )
-        } else {
-            None
-        };
+    let fixed_runtime = if fixed_case.is_some()
+        || (12..=20).contains(&mode)
+        || (80..=83).contains(&mode)
+    {
+        Some(
+            crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
+                .await
+                .expect("real Source custody startup")
+                .expect("Linux Source runtime"),
+        )
+    } else {
+        None
+    };
     #[cfg(not(target_os = "linux"))]
     assert!(
         fixed_case.is_none(),

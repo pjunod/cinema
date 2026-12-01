@@ -66,7 +66,7 @@ async fn ordinary_selected_finite_vod_retains_s_reuses_producer_claim_and_refund
             .await
             .expect("production pre-serving schema")
     );
-    let runtime = crate::resource_runtime::open_before_cleanup(&mut selected_store, &config)
+    let runtime = crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected_store, &config)
         .await
         .expect("production custody startup")
         .expect("Linux finite custody runtime");
@@ -800,7 +800,7 @@ async fn finite_cancellation_fixture() -> FiniteCancellationFixture {
             .await
             .expect("production pre-serving schema")
     );
-    let runtime = crate::resource_runtime::open_before_cleanup(&mut selected_store, &config)
+    let runtime = crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected_store, &config)
         .await
         .expect("production custody startup")
         .expect("Linux finite custody runtime");

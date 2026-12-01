@@ -1,12 +1,13 @@
 //! Startup custody composition precedes generic cleanup and ordinary serving.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::startup_store::StartupStore;
 use anyhow::Context;
 use plurx_core::adaptive_resources::runtime::NodeResourceRuntime;
 use plurx_core::config::Config;
-use plurx_core::resource_custody::InstallationContext;
+use plurx_core::error::StoreError;
+use plurx_core::resource_custody::{InstallationContext, OpenOptions};
 
 /// Inspect the namespace without following a symlink. Once any custody namespace
 /// exists, a missing/malformed witness or database can NEVER become a new install.
@@ -25,6 +26,31 @@ fn installation_context(data_dir: &Path) -> anyhow::Result<InstallationContext> 
 pub(crate) async fn open_before_cleanup(
     selected: &mut StartupStore,
     config: &Config,
+) -> anyhow::Result<Option<Arc<NodeResourceRuntime>>> {
+    open_before_cleanup_with(config, |data_dir, excluded_roots, installation| {
+        selected.resource_custody_options(data_dir, excluded_roots, installation)
+    })
+    .await
+}
+
+#[cfg(all(test, feature = "cluster", target_os = "linux"))]
+pub(crate) async fn open_cluster_fixture_before_cleanup(
+    selected: &mut plurx_core::cluster::migration::SelectedStore,
+    config: &Config,
+) -> anyhow::Result<Option<Arc<NodeResourceRuntime>>> {
+    open_before_cleanup_with(config, |data_dir, excluded_roots, installation| {
+        selected.resource_custody_options(data_dir, excluded_roots, installation)
+    })
+    .await
+}
+
+async fn open_before_cleanup_with(
+    config: &Config,
+    options_for: impl FnOnce(
+        PathBuf,
+        Vec<PathBuf>,
+        InstallationContext,
+    ) -> Result<OpenOptions, StoreError>,
 ) -> anyhow::Result<Option<Arc<NodeResourceRuntime>>> {
     let installation = installation_context(&config.storage.data_dir)?;
     // Secure durable installation is not implemented on Windows. A genuinely
@@ -54,8 +80,7 @@ pub(crate) async fn open_before_cleanup(
             .into_iter()
             .map(|(_, path)| path.to_path_buf()),
     );
-    let options = selected
-        .resource_custody_options(config.storage.data_dir.clone(), excluded, installation)
+    let options = options_for(config.storage.data_dir.clone(), excluded, installation)
         .context("retaining actual daemon lock for resource custody")?;
     // Enqueued blocking startup is not raced against a cancellation timeout.
     // Its real owner drains and retains the lock even if its async waiter goes.
