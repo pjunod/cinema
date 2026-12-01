@@ -1,7 +1,7 @@
 #!/bin/sh
 # K-01 M4 (docs/cluster/CLUSTER-BACKUP-AND-RESTORE.md §5.4): prove that the
 # packaged image can build a portable backup artefact from a running
-# single-voter instance and that the same image restores it, offline, into a
+# native SQLite instance and that the same image restores it, offline, into a
 # second container with an empty volume that then serves the same instance,
 # users, credentials and libraries. This is the §3.6 "isolated instance
 # first" drill, run against a disposable loopback-only pair of containers.
@@ -16,38 +16,44 @@ set -eu
 image="${1:-plurx/plurxd:latest}"
 source_name="plurx-restore-source-$$"
 restored_name="plurx-restore-target-$$"
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/plurx-restore-smoke.XXXXXX")"
-secrets="$(mktemp -d "${TMPDIR:-/tmp}/plurx-restore-secrets.XXXXXX")"
-chmod 0700 "$secrets"
+source_volume=
+restored_volume=
+secrets=
 started_at="$(date +%s)"
 admin_user="restore-admin"
 admin_password="restore-smoke-admin-$$"
 viewer_user="restore-viewer"
 viewer_password="restore-smoke-viewer-$$"
 library_name="Restore Smoke Movies"
-# The image runs as an unprivileged user whose UID need not match the caller.
-# Both volumes are disposable, so make them writable by the container.
-mkdir "$scratch/source" "$scratch/restored"
-chmod 0777 "$scratch" "$scratch/source" "$scratch/restored"
 
 cleanup() {
-  docker rm -f "$source_name" "$restored_name" >/dev/null 2>&1 || true
-  # State, the archive, and the owner-only credential key belong to the
-  # container UID. Make the disposable contents removable by the host.
-  docker run --rm \
-    --user 0:0 \
-    --entrypoint /bin/sh \
-    --volume "$scratch:/scratch" \
-    "$image" \
-    -c 'chmod -R a+rwX /scratch' >/dev/null 2>&1 || true
-  case "$scratch" in
-    */plurx-restore-smoke.*) rm -rf -- "$scratch" ;;
-  esac
+  docker rm -f -v "$source_name" "$restored_name" >/dev/null 2>&1 || true
+  for volume in "$source_volume" "$restored_volume"; do
+    if [ -n "$volume" ]; then
+      docker volume rm "$volume" >/dev/null 2>&1 || true
+    fi
+  done
   case "$secrets" in
     */plurx-restore-secrets.*) rm -rf -- "$secrets" ;;
   esac
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+secrets="$(mktemp -d "${TMPDIR:-/tmp}/plurx-restore-secrets.XXXXXX")"
+chmod 0700 "$secrets"
+
+# Keep the source and the restored custody directory private while allowing
+# the default image user to initialize both stores. Skip image copy-up so
+# the restore target stays empty and its private mode is preserved.
+source_volume="$(docker volume create)"
+restored_volume="$(docker volume create)"
+docker run --rm --user 0:0 --entrypoint /bin/sh \
+  --mount "type=volume,src=$source_volume,dst=/source,volume-nocopy" \
+  --mount "type=volume,src=$restored_volume,dst=/restored,volume-nocopy" \
+  "$image" -ec 'chown plurx /source /restored && chmod 0700 /source /restored'
 
 fail() {
   for container in "$source_name" "$restored_name"; do
@@ -124,13 +130,13 @@ start_instance() {
     --publish 127.0.0.1:0:32400 \
     --mount type=bind,src=/etc/machine-id,dst=/run/plurx-host-machine-id,readonly \
     --mount type=bind,src=/proc/sys/kernel/random/boot_id,dst=/run/plurx-host-boot-id,readonly \
-    --volume "$2:/var/lib/plurx" \
+    --mount "type=volume,src=$2,dst=/var/lib/plurx,volume-nocopy" \
     "$image" >/dev/null
   docker start "$1" >/dev/null
 }
 
 # 1. A fresh instance with one admin, one ordinary user, and one library.
-start_instance "$source_name" "$scratch/source"
+start_instance "$source_name" "$source_volume"
 source_base="$(base_url "$source_name")"
 wait_ready "$source_base" "source instance"
 instance_source="$(curl -fsS "$source_base/api/v1/server" | json_string instance_id)"
@@ -148,7 +154,7 @@ post_json "$source_base/api/v1/libraries" admin library.json \
 get_json "$source_base/api/v1/libraries" admin \
   | grep -F "\"$library_name\"" >/dev/null || fail "source instance does not list the new library"
 
-# 2. The operator CLI asks the running voter for one artefact now. The token
+# 2. The operator CLI asks the running instance for one artefact. The token
 # reaches an owner-only file inside the container over stdin, so it is on no
 # command line and in no exec environment, and plurxd reads it from that file.
 docker exec -i "$source_name" sh -c 'umask 077 && cat > /tmp/restore-smoke.token' \
@@ -157,41 +163,43 @@ backup_report="$(docker exec "$source_name" plurxd cluster backup \
   --server http://127.0.0.1:32400 \
   --token-file /tmp/restore-smoke.token \
   --output /var/lib/plurx/backups)" || fail "plurxd cluster backup failed"
-printf '%s' "$backup_report" | grep '"status": "ok"' >/dev/null \
-  || fail "cluster backup did not publish an artefact: $backup_report"
+test "$(printf '%s' "$backup_report" | json_string status)" = ok \
+  || fail "native backup did not publish an artefact"
 archive_path="$(printf '%s' "$backup_report" | json_string path)"
 archive="${archive_path##*/}"
 case "$archive" in
-  plurx-backup-*) ;;
-  *) fail "cluster backup reported an unexpected artefact path '$archive_path'" ;;
+  plurx-native-backup-*) ;;
+  *) fail "native backup reported an unexpected artefact path '$archive_path'" ;;
 esac
-printf '%s' "$backup_report" | grep -F "\"cluster_id\"" >/dev/null \
-  || fail "cluster backup reported no manifest"
+backup_backend="$(printf '%s' "$backup_report" | json_string storage_backend)"
+test "$backup_backend" = sqlite || fail "backup manifest did not report native SQLite"
+backup_instance="$(printf '%s' "$backup_report" | json_string instance_id)"
+test "$backup_instance" = "$instance_source" || fail "backup manifest differs from the source instance"
 
-# The source is now the lost cluster. Stop it before anything is restored.
+# Stop the source before restoring its archive.
 docker stop --time 10 "$source_name" >/dev/null
 
 # 3. Offline verification, then restore into a second, empty volume.
 docker run --rm \
-  --volume "$scratch/source/backups:/backups:ro" \
-  "$image" restore --verify --archive "/backups/$archive" >/dev/null \
+  --mount "type=volume,src=$source_volume,dst=/source,readonly,volume-nocopy" \
+  "$image" restore --verify --archive "/source/backups/$archive" >/dev/null \
   || fail "restore --verify rejected the artefact"
 docker run --rm \
-  --volume "$scratch/source/backups:/backups:ro" \
-  --volume "$scratch/restored:/var/lib/plurx" \
-  "$image" restore --archive "/backups/$archive" --data-dir /var/lib/plurx >/dev/null \
+  --mount "type=volume,src=$source_volume,dst=/source,readonly,volume-nocopy" \
+  --mount "type=volume,src=$restored_volume,dst=/var/lib/plurx,volume-nocopy" \
+  "$image" restore --archive "/source/backups/$archive" --data-dir /var/lib/plurx >/dev/null \
   || fail "restore into an empty data directory failed"
-# Restore never writes over an existing replicated store.
+# A second restore must refuse the populated SQLite directory.
 if docker run --rm \
-  --volume "$scratch/source/backups:/backups:ro" \
-  --volume "$scratch/restored:/var/lib/plurx" \
-  "$image" restore --archive "/backups/$archive" --data-dir /var/lib/plurx \
+  --mount "type=volume,src=$source_volume,dst=/source,readonly,volume-nocopy" \
+  --mount "type=volume,src=$restored_volume,dst=/var/lib/plurx,volume-nocopy" \
+  "$image" restore --archive "/source/backups/$archive" --data-dir /var/lib/plurx \
   >/dev/null 2>&1; then
   fail "a second restore over the restored data directory was accepted"
 fi
 
 # 4. The restored instance serves the same identity, users, and library.
-start_instance "$restored_name" "$scratch/restored"
+start_instance "$restored_name" "$restored_volume"
 restored_base="$(base_url "$restored_name")"
 wait_ready "$restored_base" "restored instance"
 instance_restored="$(curl -fsS "$restored_base/api/v1/server" | json_string instance_id)"

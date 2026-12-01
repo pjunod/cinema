@@ -6161,13 +6161,17 @@ assert.equal(context.ACT_TIMER, null);
     def test_container_smoke_keeps_non_root_state_port_and_cleanup_contracts(self):
         smoke = read("scripts/container-smoke")
         subprocess.run(["sh", "-n", str(ROOT / "scripts/container-smoke")], check=True)
-        self.assertIn('chmod 0777 "$scratch"', smoke)
-        self.assertIn("trap cleanup EXIT HUP INT TERM", smoke)
+        self.assertIn('data_volume="$(docker volume create)"', smoke)
+        self.assertIn('--mount "type=volume,src=$data_volume,dst=/var/lib/plurx,volume-nocopy"', smoke)
+        self.assertIn("chown plurx /var/lib/plurx && chmod 0700 /var/lib/plurx", smoke)
+        self.assertIn('docker volume rm "$data_volume"', smoke)
+        self.assertNotIn("chmod 0777", smoke)
+        self.assertIn("trap cleanup EXIT", smoke)
+        self.assertIn("trap 'exit 143' TERM", smoke)
         self.assertIn("--publish 127.0.0.1:0:32400", smoke)
         self.assertIn('container_user="$(docker image inspect', smoke)
         self.assertIn('if [ "$container_user" != "plurx" ]', smoke)
         self.assertIn("--user 0:0", smoke)
-        self.assertIn("-c 'chmod -R a+rwX /scratch'", smoke)
         self.assertEqual(len(re.findall(r'docker port "\$name" 32400/tcp', smoke)), 2)
         self.assertIn('PLURX_CONTAINER_READY_TIMEOUT_SECONDS:-60', smoke)
         self.assertIn('curl -fsS --max-time 2 "$base/readyz"', smoke)
@@ -6194,18 +6198,24 @@ assert.equal(context.ACT_TIMER, null);
         subprocess.run(
             ["sh", "-n", str(ROOT / "scripts/container-restore-smoke")], check=True
         )
-        self.assertIn("trap cleanup EXIT HUP INT TERM", drill)
+        self.assertIn("trap cleanup EXIT", drill)
+        self.assertIn("trap 'exit 143' TERM", drill)
         self.assertIn("--publish 127.0.0.1:0:32400", drill)
         self.assertIn("--user 0:0", drill)
         self.assertIn("plurxd cluster backup", drill)
+        self.assertIn("plurx-native-backup-*)", drill)
+        self.assertIn('test "$backup_backend" = sqlite', drill)
+        self.assertIn('test "$backup_instance" = "$instance_source"', drill)
         self.assertIn("--token-file /tmp/restore-smoke.token", drill)
         self.assertIn("umask 077", drill)
         self.assertNotIn("--token ", drill)
         self.assertNotIn("docker exec -e", drill)
         self.assertNotIn("Bearer $", drill)
-        self.assertIn('restore --verify --archive "/backups/$archive"', drill)
+        self.assertIn("chown plurx /source /restored && chmod 0700 /source /restored", drill)
+        self.assertNotIn("chmod 0777", drill)
+        self.assertIn('restore --verify --archive "/source/backups/$archive"', drill)
         self.assertIn(
-            'restore --archive "/backups/$archive" --data-dir /var/lib/plurx', drill
+            'restore --archive "/source/backups/$archive" --data-dir /var/lib/plurx', drill
         )
         self.assertIn('docker stop --time 10 "$source_name"', drill)
         self.assertIn("a second restore over the restored data directory was accepted", drill)
@@ -6251,7 +6261,12 @@ assert.equal(context.ACT_TIMER, null);
 
             def docker():
                 verb = args[0]
-                if verb == "port":
+                if args == ["volume", "create"]:
+                    counter = state / "volume-count"
+                    count = 1 + (int(counter.read_text()) if counter.exists() else 0)
+                    counter.write_text(str(count))
+                    print(f"smoke-data-{{count}}")
+                elif verb == "port":
                     print("127.0.0.1:4" + ("1" if "source" in args[1] else "2") + "000")
                 elif verb == "exec" and "-i" in args:
                     (state / "exec-stdin").write_bytes(sys.stdin.buffer.read())
@@ -6260,8 +6275,8 @@ assert.equal(context.ACT_TIMER, null);
                     if "--token-file" not in args or delivered != TOKENS["admin"]:
                         sys.exit(2)
                     print('{{"status": "ok", "path": '
-                          '"/var/lib/plurx/backups/plurx-backup-20260926T000000Z-stub",'
-                          ' "manifest": {{"cluster_id": "stub"}}}}')
+                          '"/var/lib/plurx/backups/plurx-native-backup-20260926T000000Z-stub",'
+                          ' "manifest": {{"storage_backend": "sqlite", "instance_id": "stub-instance"}}}}')
                 elif verb == "run" and "--data-dir" in args:
                     marker = state / "restored"
                     if marker.exists():
@@ -6346,6 +6361,21 @@ assert.equal(context.ACT_TIMER, null);
             self.assertEqual([], leaks, "a secret reached a command line")
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertIn("container restore smoke passed", result.stdout)
+            created = [args for args in invocations if args[:2] == ["docker", "create"]]
+            self.assertEqual(2, len(created))
+            self.assertIn("type=volume,src=smoke-data-1,dst=/var/lib/plurx,volume-nocopy", created[0])
+            self.assertIn("type=volume,src=smoke-data-2,dst=/var/lib/plurx,volume-nocopy", created[1])
+            self.assertTrue(all("--user" not in args for args in created))
+            restores = [
+                args for args in invocations
+                if args[:2] == ["docker", "run"] and "--data-dir" in args
+            ]
+            self.assertEqual(2, len(restores))
+            for args in restores:
+                self.assertIn("type=volume,src=smoke-data-1,dst=/source,readonly,volume-nocopy", args)
+                self.assertIn("type=volume,src=smoke-data-2,dst=/var/lib/plurx,volume-nocopy", args)
+            for volume in ("smoke-data-1", "smoke-data-2"):
+                self.assertIn(["docker", "volume", "rm", volume], invocations)
             # The stand-ins only answer authenticated calls when the bearer
             # arrived through a header file, and the in-container token file
             # received exactly the admin token over stdin.
