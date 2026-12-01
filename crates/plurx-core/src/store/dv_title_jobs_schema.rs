@@ -3,15 +3,18 @@ use crate::error::StoreError;
 use std::sync::LazyLock;
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'dv_title_jobs_*' AND sql IS NOT NULL ORDER BY name";
 pub(crate) const MARKER_SQL: &str =
-    "SELECT count(*) AS count FROM dv_title_jobs_schema WHERE singleton=1 AND version=3";
+    "SELECT count(*) AS count FROM dv_title_jobs_schema WHERE singleton=1 AND version=4";
+/// The title extension generation this binary installs (`MARKER_SQL`).
+pub(crate) const VERSION: i64 = 4;
 const DEPENDENCIES: &str = "CREATE TABLE files(id INTEGER PRIMARY KEY,path TEXT,size INTEGER,mtime INTEGER,video_codec TEXT,dv_profile INTEGER,dv_rpu_present INTEGER,probe_json TEXT,scanned_at INTEGER); CREATE TABLE background_jobs(id TEXT,kind TEXT,state TEXT,payload_json TEXT,revision INTEGER,last_error_code TEXT,owner_node_id TEXT,owner_boot_id TEXT,claim_id TEXT,lease_expires_ms INTEGER,result_ref TEXT,updated_at_ms INTEGER); CREATE TABLE background_job_commands(id TEXT,operation TEXT,request_json TEXT,result_json TEXT); CREATE TABLE background_job_waiters(job_id TEXT,state TEXT,result_ref TEXT,updated_at_ms INTEGER,consumer_kind TEXT,consumer_ref TEXT);";
 #[cfg(feature = "hiqlite-store")]
 pub(crate) fn migration_statements(version: Option<i64>) -> Vec<String> {
-    use super::dv_title_jobs::{MIGRATION_V2, MIGRATION_V3, SCHEMA_V2};
+    use super::dv_title_jobs::{MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, SCHEMA_V2};
     let migrations: &[&str] = match version {
-        None => &[SCHEMA_V2, MIGRATION_V3],
-        Some(1) => &[MIGRATION_V2, MIGRATION_V3],
-        Some(2) => &[MIGRATION_V3],
+        None => &[SCHEMA_V2, MIGRATION_V3, MIGRATION_V4],
+        Some(1) => &[MIGRATION_V2, MIGRATION_V3, MIGRATION_V4],
+        Some(2) => &[MIGRATION_V3, MIGRATION_V4],
+        Some(3) => &[MIGRATION_V4],
         _ => unreachable!("validated title schema version"),
     };
     migrations
@@ -36,7 +39,18 @@ static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
         .expect("title schema");
     conn.execute_batch(super::dv_title_jobs::MIGRATION_V3)
         .expect("scanner authority migration");
+    conn.execute_batch(super::dv_title_jobs::MIGRATION_V4)
+        .expect("prepare request migration");
     rows(&conn).expect("title schema shape")
+});
+static V3_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+    let conn = rusqlite::Connection::open_in_memory().expect("title v3 fixture");
+    conn.execute_batch(DEPENDENCIES).expect("dependencies");
+    conn.execute_batch(super::dv_title_jobs::SCHEMA_V2)
+        .expect("v2 schema");
+    conn.execute_batch(super::dv_title_jobs::MIGRATION_V3)
+        .expect("v3 schema");
+    rows(&conn).expect("v3 shape")
 });
 static V2_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
     let conn = rusqlite::Connection::open_in_memory().expect("title v2 fixture");
@@ -66,6 +80,8 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     if shape.is_empty() {
         Ok(None)
     } else if canonical(shape) == canonical(&SHAPE) {
+        Ok(Some(VERSION))
+    } else if canonical(shape) == canonical(&V3_SHAPE) {
         Ok(Some(3))
     } else if canonical(shape) == canonical(&V2_SHAPE) {
         Ok(Some(2))
@@ -78,7 +94,7 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     }
 }
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    if version(&rows(conn)?)? != Some(3)
+    if version(&rows(conn)?)? != Some(VERSION)
         || conn.query_row(MARKER_SQL, [], |row| row.get::<_, i64>(0))? != 1
     {
         return Err(StoreError::Migration(
@@ -98,6 +114,8 @@ mod tests {
             .expect("install v2");
         conn.execute_batch(super::super::dv_title_jobs::MIGRATION_V3)
             .expect("upgrade");
+        conn.execute_batch(super::super::dv_title_jobs::MIGRATION_V4)
+            .expect("upgrade to v4");
         verify_sqlite(&conn).expect("complete");
         #[cfg(feature = "hiqlite-store")]
         {
@@ -240,6 +258,8 @@ UPDATE dv_title_jobs_demand SET scanner_digest='old';
             }
             conn.execute_batch(super::super::dv_title_jobs::MIGRATION_V3)
                 .expect("v3");
+            conn.execute_batch(super::super::dv_title_jobs::MIGRATION_V4)
+                .expect("v4");
             assert_eq!(
                 rows(&replica).expect("replica shape"),
                 rows(&conn).expect("sqlite shape")
@@ -435,5 +455,132 @@ UPDATE dv_title_jobs_demand SET scanner_digest='old';
                 .expect("aggregate query");
             assert!(aggregate.is_none(), "recursive_triggers={recursive}");
         }
+    }
+
+    fn v3_store() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("fixture");
+        conn.execute_batch(DEPENDENCIES).expect("dependencies");
+        conn.execute_batch(super::super::dv_title_jobs::SCHEMA_V2)
+            .expect("v2 schema");
+        conn.execute_batch(super::super::dv_title_jobs::MIGRATION_V3)
+            .expect("v3 schema");
+        conn
+    }
+
+    #[test]
+    fn title_v4_upgrade_preserves_demand_rows_and_has_backend_parity() {
+        let conn = v3_store();
+        conn.execute_batch(
+            "INSERT INTO files VALUES(1,'/media/movie.mkv',100,1,'hevc',7,1,'{}',1);
+             UPDATE dv_title_jobs_demand SET scanner_digest='scanner',scanner_generation=2,terminal=1;",
+        )
+        .expect("settled v3 title");
+        assert_eq!(version(&rows(&conn).expect("shape")).expect("v3"), Some(3));
+        let before = || {
+            conn.query_row(
+                "SELECT revision,file_id,scanner_digest,scanner_generation,terminal FROM dv_title_jobs_demand",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .expect("demand row")
+        };
+        let row = before();
+        conn.execute_batch(super::super::dv_title_jobs::MIGRATION_V4)
+            .expect("v4 upgrade");
+        verify_sqlite(&conn).expect("v4 shape and marker");
+        assert_eq!(before(), row, "the upgrade keeps every demand row");
+        let request: Option<i64> = conn
+            .query_row(
+                "SELECT prepare_until_ms FROM dv_title_jobs_demand",
+                [],
+                |r| r.get(0),
+            )
+            .expect("prepare column");
+        assert_eq!(request, None);
+        assert!(
+            conn.execute("UPDATE dv_title_jobs_demand SET prepare_until_ms=0", [])
+                .is_err(),
+            "an expiry is a positive instant"
+        );
+        #[cfg(feature = "hiqlite-store")]
+        {
+            let upgraded = v3_store();
+            for sql in migration_statements(Some(3)) {
+                upgraded.execute_batch(&sql).expect("replica v4 statement");
+            }
+            let fresh = rusqlite::Connection::open_in_memory().expect("replica");
+            fresh.execute_batch(DEPENDENCIES).expect("dependencies");
+            for sql in migration_statements(None) {
+                fresh.execute_batch(&sql).expect("replica install");
+            }
+            let shape = rows(&conn).expect("SQLite shape");
+            assert_eq!(rows(&upgraded).expect("upgraded replica shape"), shape);
+            assert_eq!(rows(&fresh).expect("fresh replica shape"), shape);
+        }
+    }
+
+    #[test]
+    fn title_prepare_request_rides_rotation_and_ends_at_publication_or_settlement() {
+        let conn = v3_store();
+        conn.execute_batch(super::super::dv_title_jobs::MIGRATION_V4)
+            .expect("v4");
+        conn.execute_batch(
+            "INSERT INTO files VALUES(1,'/media/movie.mkv',100,1,'hevc',7,1,'{}',1);
+             UPDATE dv_title_jobs_demand SET scanner_digest='old',scanner_generation=1,prepare_until_ms=500;",
+        )
+        .expect("requested title");
+        let demand = || {
+            conn.query_row(
+                "SELECT revision,scanner_digest,prepare_until_ms,aggregate_revision FROM dv_title_jobs_demand",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ))
+                },
+            )
+            .expect("title demand")
+        };
+        assert_eq!(demand(), (1, "old".into(), Some(500), None));
+        conn.execute(
+            r#"INSERT INTO background_job_commands VALUES('bind','bind_dv_title',
+             '{"scanner":"new","generation":2}',
+             '{"previous_revision":1,"revision":2,"file_id":1,"rotate":true,"prepare_until_ms":500}')"#,
+            [],
+        )
+        .expect("rotating bind");
+        assert_eq!(
+            demand(),
+            (2, "new".into(), Some(500), None),
+            "rotation keeps the viewer's request"
+        );
+        conn.execute_batch(
+            r#"INSERT INTO background_job_commands VALUES('publish','publish_dv_title',
+             '{"output":{"file_id":1,"stats":{"schema":1}},"now_ms":1}',
+             '{"outcome":"published","file_id":1}');"#,
+        )
+        .expect("publication");
+        assert_eq!(
+            demand(),
+            (2, "new".into(), None, Some(2)),
+            "publication answers the request"
+        );
+        conn.execute_batch(
+            "UPDATE dv_title_jobs_demand SET prepare_until_ms=600;
+             UPDATE dv_title_jobs_demand SET terminal=1;",
+        )
+        .expect("settlement");
+        assert_eq!(demand().2, None, "a settled title holds no request");
     }
 }

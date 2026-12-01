@@ -29,7 +29,7 @@ pub use priority::{ChildClass, ChildWork};
 use std::io;
 
 /// Shared scanner/producer resolution: explicit nonempty operator paths win;
-/// packaged macOS/Windows tools are ordinary executable siblings; an unbundled
+/// packaged tools can come from a private runtime directory; an unbundled
 /// process retains PATH lookup. The optional directory makes this same policy
 /// usable by hosts with an already-resolved executable location.
 pub fn resolve_media_tool(
@@ -59,9 +59,46 @@ pub fn media_tool_bin(name: &str, override_value: Option<String>) -> String {
     let executable = std::env::current_exe().ok();
     #[cfg(any(windows, target_os = "macos"))]
     let directory = executable.as_deref().and_then(std::path::Path::parent);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    let directory = {
+        let cinema = std::path::Path::new("/usr/lib/plurx/cinema-jellyfin");
+        (cinema.join("ffmpeg").is_file() && cinema.join("ffprobe").is_file()).then_some(cinema)
+    };
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let directory = None;
     resolve_media_tool(override_value, name, directory)
+}
+
+/// Remove source and scratch tokens from loopback URLs in media subprocess
+/// diagnostics before returning or logging them.
+pub fn redact_loopback_capabilities(text: &str) -> String {
+    const MARKER: &str = "http://127.0.0.1:";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(MARKER) {
+        let after = at + MARKER.len();
+        out.push_str(&rest[..after]);
+        rest = &rest[after..];
+        let port_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        out.push_str(&rest[..port_end]);
+        rest = &rest[port_end..];
+        if port_end > 0 {
+            if let Some(path) = rest.strip_prefix('/') {
+                // Both source input and scratch capabilities use exactly 32
+                // hex bytes. A diagnostic commonly adds quotes/punctuation
+                // directly after the URL; those are not part of the nonce.
+                if path.len() >= 32
+                    && path.as_bytes()[..32].iter().all(u8::is_ascii_hexdigit)
+                    && !path.as_bytes().get(32).is_some_and(u8::is_ascii_hexdigit)
+                {
+                    out.push_str("/REDACTED");
+                    rest = &path[32..];
+                }
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -271,14 +271,49 @@ OFFICIAL_RUST_CHECK_SHA256 = 'fec3b7b6826a2eed20fe84a9571db3713b47c59fda7e77d00e
 # to the reviewed continuation workflow.
 FIRECRACKER_RUST_GATE_WORKFLOW_SHA256 = '2e26c8d0a20fa08ed306e4d9c37128d8c0ead22372c112e5f1138abaf5a92788'
 
+# Reviewed recovery recipe after the standard mirror guard projection. The
+# preflight producer, workspace commands and container bounds are unchanged.
+# The workspace check requires the compile runner label for the daemon and
+# unpartitioned paths. The real
+# daemon fixture's separate job checks its private scratch filesystem.
+DAEMON_RECOVERY_WORKFLOW_SHA256 = '096127dbddb832908ef1e86116c22b4f5a627c47384fa4ec7f70b7a03de5cc84'
+DAEMON_RECOVERY_OFFICIAL_RUST_CHECK_SHA256 = '12b6286a455dad847a9e26e49a5dd67a2aafe6a4a72315a59a788abc03e2dae0'
+
+# Each exact coverage overlay projects to a verified coverage-off recipe.
+# Its badge variant changes only the final CI badge publisher.
+COVERAGE_WORKFLOW_SHA256 = '909be43410fb057993044306d6a2d9663539823c33ff17d72be98dc0fdb554c1'
+COVERAGE_WORKFLOW_BADGE_SHA256 = 'c49f415e284ee4f0a9e8f5d2956d2772896966d11777fa979a4bde414fcf5714'
+COVERAGE_WORKFLOW_BASE = 'eb67b9d33aed92403168c6c3f9b541d1f8b4ad3f'
+DAEMON_RECOVERY_COVERAGE_WORKFLOW_SHA256 = '80e1bc8b14852e14904cc573e369b2ae03cd0dedc6b71fd9a5b9a4ec793088cb'
+DAEMON_RECOVERY_COVERAGE_WORKFLOW_BADGE_SHA256 = '1b123ba2f9ad94b58fa8dae91303ea74b65e8ce7c5fdadef9694e451bf098578'
+DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
+COVERAGE_WORKFLOW_BASES = {
+    COVERAGE_WORKFLOW_SHA256: (COVERAGE_WORKFLOW_BASE, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256),
+    COVERAGE_WORKFLOW_BADGE_SHA256: (COVERAGE_WORKFLOW_BASE, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256),
+    DAEMON_RECOVERY_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    DAEMON_RECOVERY_COVERAGE_WORKFLOW_BADGE_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+}
+
 
 def continuation_preflight_recipe(raw):
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
     import hashlib
     from validation import source_gate_repair as continuation
-    receipts.require(hashlib.sha256(raw).hexdigest() in (
+    workflow_digest = hashlib.sha256(raw).hexdigest()
+    if workflow_digest in COVERAGE_WORKFLOW_BASES:
+        baseline, baseline_digest = COVERAGE_WORKFLOW_BASES[workflow_digest]
+        raw = retention.git_bytes(baseline, '.github/workflows/ci.yml')
+        receipts.require(raw is not None and hashlib.sha256(raw).hexdigest() == baseline_digest,
+                         'Reviewed uninstrumented coverage baseline is missing')
+        workflow_digest = baseline_digest
+    receipts.require(workflow_digest in (
         continuation.WORKFLOW_SHA256, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256,
+        DAEMON_RECOVERY_WORKFLOW_SHA256,
     ), 'Unreviewed ordinary source-gate continuation workflow')
     original = retention.git_bytes(continuation.PREDECESSOR['head'], '.github/workflows/ci.yml')
     preflight = job_body(raw, 'preflight', 'rust_compile')
@@ -289,7 +324,10 @@ def continuation_preflight_recipe(raw):
     check = job_body(raw, 'check', 'cluster_store_legacy')
     expected_check = job_body(original, 'check', 'cluster_store_legacy').replace(RETIRED_ROOT_RECOVERY_STEP, b'')
     if b'Run an official Rust partition' in check:
-        receipts.require(hashlib.sha256(check).hexdigest() == OFFICIAL_RUST_CHECK_SHA256,
+        expected_digest = (DAEMON_RECOVERY_OFFICIAL_RUST_CHECK_SHA256
+                           if workflow_digest == DAEMON_RECOVERY_WORKFLOW_SHA256
+                           else OFFICIAL_RUST_CHECK_SHA256)
+        receipts.require(hashlib.sha256(check).hexdigest() == expected_digest,
                          'Unreviewed official Rust partition job')
     else:
         receipts.require(hdr_guard in check and check.replace(hdr_guard, hdr_original) == expected_check,
@@ -352,6 +390,8 @@ def require_native_inputs(inputs):
 
 
 def authenticate_native_inputs(api, inputs, binding, repository, prior):
+    receipts.require(inputs.get('measure_coverage') in (None, '', False, 'false'),
+                     'Coverage qualification is not a native workspace-test producer')
     digest = inputs.get('retained_units_sha256')
     attachment = inputs.get('retained_units_attachment_id')
     uuid = inputs.get('retained_units_attachment_uuid')

@@ -202,6 +202,8 @@ impl TranscodeManager {
             dv_processing: Self::vod_dv_processing_from_snapshot(planning, request)?,
             dv_runtime: None,
             shared_audio: None,
+            #[cfg(unix)]
+            prepared_truehd: None,
             reorder_frames,
             subtitle: None,
             subtitle_digest: None,

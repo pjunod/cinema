@@ -442,11 +442,6 @@ pub struct FileDto {
     /// page and the native version pickers never word it differently.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dv_facts: Option<String>,
-    /// How this version plays on each of the caller's signed-in devices,
-    /// from the capabilities each last reported and the same decision Play
-    /// makes. Empty when no device has reported yet.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub plays_on: Vec<PlaysOnDto>,
     pub bitrate: Option<i64>,
     pub audio_streams: Vec<AudioStream>,
     pub subtitle_streams: Vec<FileSubtitleDto>,
@@ -708,7 +703,6 @@ impl FileDto {
             dv_el_present: f.dolby_vision.el_present,
             dv_el_kind: None,
             dv_facts: plurx_core::playback::hdr_devices::dv_facts_line(&f.dolby_vision, None),
-            plays_on: Vec::new(),
             bitrate: f.bitrate,
             audio_streams: f.audio_streams,
             subtitle_streams,
@@ -835,17 +829,6 @@ mod audiobook_tests {
         assert!(chapters_from_probe_json(Some("not json")).is_empty());
         assert!(chapters_from_probe_json(None).is_empty());
     }
-}
-
-/// One device's line in a version's "how it plays" list.
-#[derive(Debug, Clone, Serialize)]
-pub struct PlaysOnDto {
-    /// The device's token prefix (`/me/devices` names it the same way).
-    pub id: String,
-    pub device: Option<String>,
-    pub client: Option<String>,
-    #[serde(flatten)]
-    pub outcome: plurx_core::playback::hdr_devices::PlaysOn,
 }
 
 /// What the complete-title Dolby Vision scan found about the enhancement

@@ -43,6 +43,8 @@
 //! arrives after its successor's -- can never overwrite the successor's
 //! objects.
 
+pub(crate) use plurx_core::process::redact_loopback_capabilities as redact;
+
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -1340,38 +1342,6 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
             .zip(right)
             .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
             == 0
-}
-
-/// Replace every upload token in a line of text, so argv and FFmpeg's own
-/// log lines can be logged without handing out a write capability.
-pub(crate) fn redact(text: &str) -> String {
-    const MARKER: &str = "http://127.0.0.1:";
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(MARKER) {
-        let after = at + MARKER.len();
-        out.push_str(&rest[..after]);
-        rest = &rest[after..];
-        let port_end = rest.bytes().take_while(u8::is_ascii_digit).count();
-        out.push_str(&rest[..port_end]);
-        rest = &rest[port_end..];
-        if port_end > 0 {
-            if let Some(path) = rest.strip_prefix('/') {
-                // Both source input and scratch capabilities use exactly 32
-                // hex bytes. A diagnostic commonly adds quotes/punctuation
-                // directly after the URL; those are not part of the nonce.
-                if path.len() >= 32
-                    && path.as_bytes()[..32].iter().all(u8::is_ascii_hexdigit)
-                    && !path.as_bytes().get(32).is_some_and(u8::is_ascii_hexdigit)
-                {
-                    out.push_str("/REDACTED");
-                    rest = &path[32..];
-                }
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// A request body, chunked or length-delimited, read one piece at a time so

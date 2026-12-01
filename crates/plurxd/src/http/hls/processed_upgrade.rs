@@ -316,6 +316,148 @@ pub(in crate::http) fn processing_skip(session: &str, generation: &str) -> Optio
     }
 }
 
+/// What a session's processed upgrade is doing, for the player's stage
+/// timeline (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md). Additive beside
+/// [`ProcessingSkip`], whose text stays the reason; an older ingress drops
+/// the header it does not know and the client sees what it saw before.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnhancementStatus {
+    pub(in crate::http) generation: String,
+    /// `first_frame` · `qualifying` · `preparing` · `declined`. Staged is the
+    /// control response's `prepare` action and active is its
+    /// `effective_processing`, so neither is repeated here.
+    pub(in crate::http) stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) blocking: Option<EnhancementBlocking>,
+}
+
+/// What the upgrade waits on. Most waits are not jobs: the processed trial
+/// runs in a node's slot after the first frame.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum EnhancementBlocking {
+    Job {
+        kind: String,
+        file_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<String>,
+        /// The source generation (size, mtime) the wait measures, which only
+        /// the owner uses to name the current job; never on the wire.
+        #[serde(skip)]
+        source: Option<(i64, i64)>,
+    },
+    SlotTrial,
+    AwaitingFirstFrame,
+}
+
+const ENHANCEMENT_STAGES: [&str; 4] = ["first_frame", "qualifying", "preparing", "declined"];
+
+/// The owner-to-ingress relay of [`EnhancementStatus`], beside
+/// `x-plurx-processing-skip`.
+pub(crate) const ENHANCEMENT_STATUS_HEADER: &str = "x-plurx-enhancement-status";
+
+fn bounded_reason(reason: &str) -> bool {
+    !reason.trim().is_empty()
+        && reason.chars().count() <= 512
+        && !reason.chars().any(char::is_control)
+}
+
+fn wire_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+impl EnhancementStatus {
+    pub(crate) fn owner_header(&self) -> Option<String> {
+        ascii_header_json(self)
+    }
+
+    pub(crate) fn from_owner_wire(bytes: &[u8], generation: &str) -> Option<Self> {
+        if bytes.len() > 4096 {
+            return None;
+        }
+        let status: Self = serde_json::from_slice(bytes).ok()?;
+        let blocking_ok = match &status.blocking {
+            Some(EnhancementBlocking::Job { kind, job_id, .. }) => {
+                wire_identifier(kind) && job_id.as_deref().is_none_or(wire_identifier)
+            }
+            _ => true,
+        };
+        (status.generation == generation
+            && ENHANCEMENT_STAGES.contains(&status.stage.as_str())
+            && status.reason.as_deref().is_none_or(bounded_reason)
+            && status.reason_code.as_deref().is_none_or(wire_identifier)
+            && blocking_ok)
+            .then_some(status)
+    }
+}
+
+/// The session's upgrade stage for `generation`; `None` once nothing is
+/// pending (no upgrade registered, or it was staged and replaced).
+pub(in crate::http) fn enhancement_status(
+    session: &str,
+    generation: &str,
+) -> Option<EnhancementStatus> {
+    let entries = lock();
+    let entry = entries.get(session)?;
+    if entry.playback_and_incarnation().1 != generation {
+        return None;
+    }
+    let status = |stage: &str,
+                  reason_code: Option<&str>,
+                  reason: Option<&str>,
+                  blocking: Option<EnhancementBlocking>| EnhancementStatus {
+        generation: generation.to_owned(),
+        stage: stage.to_owned(),
+        reason_code: reason_code.map(str::to_owned),
+        reason: reason.map(str::to_owned),
+        blocking,
+    };
+    Some(match entry {
+        Entry::Waiting { .. } => status(
+            "first_frame",
+            None,
+            None,
+            Some(EnhancementBlocking::AwaitingFirstFrame),
+        ),
+        Entry::Running { report: None, .. } => status(
+            "preparing",
+            None,
+            None,
+            Some(EnhancementBlocking::SlotTrial),
+        ),
+        Entry::Running {
+            report: Some(report),
+            ..
+        } => status("preparing", None, Some(&report.reason), None),
+        Entry::AwaitingQualification(wait) => status(
+            "qualifying",
+            Some("qualification_pending"),
+            Some(&wait.report.reason),
+            Some(EnhancementBlocking::Job {
+                kind: "dv_title_scan".to_owned(),
+                file_id: wait.wait.file_id,
+                job_id: None,
+                source: Some((
+                    wait.wait.request.source_size,
+                    wait.wait.request.source_mtime,
+                )),
+            }),
+        ),
+        Entry::Skipped { report, .. } => {
+            status("declined", Some("declined"), Some(&report.reason), None)
+        }
+    })
+}
+
 static NEXT_CLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Leave an upgrade waiting for `intent.session_id`'s first frame.

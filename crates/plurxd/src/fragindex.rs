@@ -2733,7 +2733,7 @@ pub(crate) fn start_source_index(
             (Some(source.handle.as_raw_fd()), None)
         };
         #[cfg(windows)]
-        let (fd, handoff) = (None, Some((&source.handle, std::path::Path::new(&input))));
+        let (fd, handoff) = (None, Some((source.handle.as_ref(), Path::new(&input))));
         let mut result = if Instant::now() >= deadline
             || !source.unchanged_in_place()
             || authority

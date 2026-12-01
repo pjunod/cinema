@@ -252,11 +252,13 @@ jobs:
         env:
           RUSTUP_TRIPLE: ${{ matrix.rustup_triple }}
           RUSTUP_SHA256: ${{ matrix.rustup_sha256 }}
+          CARGO_BUILD_JOBS: "1"
         run: |
           set -euo pipefail
           docker run --rm \
             --volume "$PWD/release-source:/src" --workdir /src \
             --env PLURX_BUILD_REF --env PLURX_BUILD_SHA --env SOURCE_DATE_EPOCH \
+            --env CARGO_BUILD_JOBS \
             --env CARGO_TERM_COLOR --env RUSTUP_VERSION --env RUSTUP_TRIPLE --env RUSTUP_SHA256 \
             --env HOST_UID="$(id -u)" --env HOST_GID="$(id -g)" \
             "$BUILD_IMAGE" bash -euo pipefail -c '
@@ -417,7 +419,11 @@ jobs:
             # identity bound read-only (source_custody/recovery.rs). The
             # packaged unit supplies it with BindReadOnlyPaths; this smoke
             # starts plurxd without systemd, so it binds the same two files.
+            # Keep package state on the host-backed local filesystem. Mount
+            # the parent so Docker copies in the package databases and the
+            # installer still creates /var/lib/plurx with its proper owner.
             docker run --rm --volume "$PWD/dist:/dist:ro" \
+              --mount type=volume,dst=/var/lib \
               --mount type=bind,src=/etc/machine-id,dst=/run/plurx-host-machine-id,readonly \
               --mount type=bind,src=/proc/sys/kernel/random/boot_id,dst=/run/plurx-host-boot-id,readonly \
               --env EXPECT_VERSION --env DEB --env RPM \
@@ -769,6 +775,8 @@ jobs:
           compile-workspace: "false"
       - name: Build plurxd.exe
         working-directory: release-source
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: cargo xwin build -p plurxd --release --locked --target x86_64-pc-windows-msvc
       - name: Assemble the Windows archive
         run: |

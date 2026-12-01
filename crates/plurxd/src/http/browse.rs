@@ -747,9 +747,9 @@ pub async fn item_detail(
     //
     // The settings this page uses are display choices, read once through the
     // catalogue reader (K-04): they were two Authority reads on every item
-    // page, which alone put the route over its one-read bar. The same read
-    // carries the rest of what Play's verdict takes from settings, for the
-    // per-device lines below.
+    // page, which alone put the route over its one-read bar. How a version
+    // plays on the caller's own device is not here: `POST /files/{id}/picture`
+    // answers it as the Picture row (`super::picture`).
     let preference_key = crate::ai_subtitles::preferences::key(user.id);
     let mut keys = crate::transcode::TranscodeManager::DETAIL_DISPLAY_SETTING_KEYS.to_vec();
     keys.push(&preference_key);
@@ -790,30 +790,6 @@ pub async fn item_detail(
     }
     let (coverage, statuses) =
         vod_index_coverage(&state, &files, &probes, &availability, have_dovi, convert).await?;
-    // How each version plays on this account's devices (Curator ADR 0031
-    // §7): the capabilities each device last reported, judged by the same
-    // function Play's decision uses on this node. One keyed, bounded read of
-    // this account's live sign-ins; a listing failure costs the lines, never
-    // the page.
-    let devices: Vec<(
-        super::playback_devices::PlaybackDeviceDto,
-        plurx_core::playback::DeviceCaps,
-    )> = if has_video {
-        super::playback_devices::devices_for(&state, Some(user.id))
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let verdict_inputs = super::stream::PlayVerdictInputs {
-        node: super::stream::render_caps_with(&state, display.hdr10_max_height, display.dv_convert),
-        prefs: display.prefs,
-        dv_hdr_processing: display.dv_hdr_processing,
-        now_ms: crate::media_sessions::unix_ms(),
-    };
-    let devices_limit_geometry = devices
-        .iter()
-        .any(|(_, caps)| super::stream::caps_limit_geometry(Some(caps)));
     record_detail_projection(&statuses, probe_bytes);
     for ((f, observation), (raw_probe, coverage)) in files
         .into_iter()
@@ -822,55 +798,21 @@ pub async fn item_detail(
     {
         let path = f.path.clone();
         let duration_ms = f.duration_ms.unwrap_or(0).max(0);
-        let judged = !devices.is_empty() && f.video_codec.is_some();
-        let el_present = f.dolby_vision.el_present == Some(true);
-        // The probe is parsed once for this file, and only when something
-        // below reads it: the complete-title scan's enhancement-layer kind,
-        // or the measured geometry a device's decoder limit is judged by.
-        let probe: Option<serde_json::Value> = if el_present || (judged && devices_limit_geometry) {
-            raw_probe
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-        } else {
-            None
-        };
-        let el_kind = probe
+        // The probe is parsed only for the complete-title scan's
+        // enhancement-layer kind.
+        let el_kind = (f.dolby_vision.el_present == Some(true))
+            .then(|| {
+                raw_probe
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            })
+            .flatten()
             .as_ref()
-            .filter(|_| el_present)
             .and_then(super::dto::dv_el_kind);
-        let geometry = probe
-            .as_ref()
-            .filter(|_| judged && devices_limit_geometry)
-            .and_then(|probe| {
-                crate::transcode::TranscodeManager::quality_facts_from_probe(&f, probe)
-            });
-        let plays_on: Vec<super::dto::PlaysOnDto> = if judged {
-            devices
-                .iter()
-                .map(|(device, caps)| super::dto::PlaysOnDto {
-                    id: device.id.clone(),
-                    device: device.device.clone(),
-                    client: device.client.clone(),
-                    outcome: plurx_core::playback::hdr_devices::plays_on(
-                        &f,
-                        el_kind,
-                        &super::stream::default_play_verdict(
-                            &f,
-                            caps,
-                            &verdict_inputs,
-                            geometry.as_ref(),
-                        ),
-                    ),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let dolby_vision = f.dolby_vision;
         let mut dto = FileDto::from_media_file(f, &playback_prefs);
         dto.dv_el_kind = el_kind.map(super::dto::el_kind_str);
         dto.dv_facts = plurx_core::playback::hdr_devices::dv_facts_line(&dolby_vision, el_kind);
-        dto.plays_on = plays_on;
         dto.available = observation.available();
         dto.availability = observation.state.as_str();
         dto.availability_observed_at_ms = observation.observed_at_ms;
