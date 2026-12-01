@@ -3076,10 +3076,7 @@ fn append_copy_mp4_output_with_timeline(
 /// under `-strict experimental`, which the copy never passes, so either one
 /// fails the output's header and must be converted instead.
 pub fn copy_mp4_carries_audio_codec(codec: &str) -> bool {
-    !matches!(
-        codec.to_ascii_lowercase().as_str(),
-        "truehd" | "dts" | "mlp"
-    )
+    !matches!(codec.to_ascii_lowercase().as_str(), "truehd" | "mlp")
 }
 
 fn truehd_copy(audio: Option<&crate::playback::audio::AudioDelivery>) -> bool {

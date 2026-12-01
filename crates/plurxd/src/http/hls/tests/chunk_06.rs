@@ -6980,6 +6980,7 @@ fn claimless_copy_audio_converts_what_the_caps_or_copy_mp4_cannot_take() {
         stream(1, "aac", 2),
         stream(3, "truehd", 6),
         stream(5, "eac3", 6),
+        stream(7, "dts", 6),
     ];
     let caps = |audio: &str| {
         caps_v2(&format!(
@@ -6992,6 +6993,7 @@ fn claimless_copy_audio_converts_what_the_caps_or_copy_mp4_cannot_take() {
         (Some(5), r#"["aac"]"#, None, true),       // decoder list refuses
         (Some(5), r#"["aac","eac3"]"#, Some(false), false), // passthrough
         (Some(3), r#"["aac","truehd"]"#, None, true), // copy MP4 refuses
+        (Some(7), r#"["aac","dts"]"#, Some(false), false), // legacy DTS copy
         (Some(9), r#"["aac"]"#, None, false),      // selects no track
     ] {
         let caps = caps(decoders);
