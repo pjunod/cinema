@@ -500,28 +500,36 @@ HISTORICAL_FIXTURE_INVALIDATIONS = {
     'TVMeridianNavigationTests/testPanelOwnsNativeFocusAndBackPreservesLibraryRoute',
 }
 FIXTURE_TRANSITIONS = {
-    'clients/apple/UITests/TVNavigationTestCase.swift': (
-        '5d25989409706e2e7b82c3c563f44313b2a020deddbad98f3d2def80fd3106d8',
-        '87ebaaf6158e6114cdb939ba66c00fa05303a336c4f86e71afd50a2174a3f21e',
-        HISTORICAL_FIXTURE_INVALIDATIONS),
-    'clients/apple/UITests/TVLiveNavigationTests.swift': (
-        '464293ad77eaabb18cd3e53eddfb0e99a44b8e8da20b07bfe1a83e209f373873',
-        'ee78be532ccdd614ec4acd108b4191345b817f065d332de6ffa68cd768956846',
-        HISTORICAL_FIXTURE_INVALIDATIONS),
-    'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift': (
-        '9a8e7ec7e19c1a3a83a10fdaa743f25584a981bebf6fe0121be1e2b4105dbc4f',
-        '9530e646d9b979b1b9455aca7b324be1993c402ac23e775ee9384394d0cc113e',
-        {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'}),
+    'clients/apple/UITests/TVNavigationTestCase.swift': {
+        ('5d25989409706e2e7b82c3c563f44313b2a020deddbad98f3d2def80fd3106d8',
+         '87ebaaf6158e6114cdb939ba66c00fa05303a336c4f86e71afd50a2174a3f21e'):
+            HISTORICAL_FIXTURE_INVALIDATIONS,
+    },
+    'clients/apple/UITests/TVLiveNavigationTests.swift': {
+        ('464293ad77eaabb18cd3e53eddfb0e99a44b8e8da20b07bfe1a83e209f373873',
+         'ee78be532ccdd614ec4acd108b4191345b817f065d332de6ffa68cd768956846'):
+            HISTORICAL_FIXTURE_INVALIDATIONS,
+        ('94f6780e4f74ca7d54d055e4941667310f97d4399448613522fea91eb99de064',
+         '262c0ce08352fa66582aeaa926f6cb47e8dae7311e904004677ca1c7e76e1371'):
+            {'TVLiveNavigationTests/testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive'},
+    },
+    'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift': {
+        ('9a8e7ec7e19c1a3a83a10fdaa743f25584a981bebf6fe0121be1e2b4105dbc4f',
+         '9530e646d9b979b1b9455aca7b324be1993c402ac23e775ee9384394d0cc113e'):
+            {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'},
+    },
     # The compact Settings XCTest waits for the iPad push to finish.
     # The tvOS UI test target does not compile this file.
-    'clients/apple/Tests/MeridianTests.swift': (
-        'bd404698b37be6c09e00f9cb661ebc2f0079b43b30aed363632b4a1cfb47c3cf',
-        '318345cf4c6b8a5399c7a92bf4e03e8b27fdffe44e18951fc09439ca194cba41',
-        set()),
-    'clients/apple/UITests/TVPlaybackNavigationTests.swift': (
-        '0e90a830af9e5705b7e2f1ea615ea0e9ff96686e43f03e57059cb842da68cde7',
-        '92651eb74d6cf48769e29b92d048747dbbc6e5eb80c3d3f655be071609a369d1',
-        {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'}),
+    'clients/apple/Tests/MeridianTests.swift': {
+        ('bd404698b37be6c09e00f9cb661ebc2f0079b43b30aed363632b4a1cfb47c3cf',
+         '318345cf4c6b8a5399c7a92bf4e03e8b27fdffe44e18951fc09439ca194cba41'):
+            set(),
+    },
+    'clients/apple/UITests/TVPlaybackNavigationTests.swift': {
+        ('0e90a830af9e5705b7e2f1ea615ea0e9ff96686e43f03e57059cb842da68cde7',
+         '92651eb74d6cf48769e29b92d048747dbbc6e5eb80c3d3f655be071609a369d1'):
+            {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'},
+    },
 }
 # Reviewed schema-2 runner; changes require another explicit producer review.
 # The current producer selects the standard simulator for the active SDK.
@@ -552,8 +560,7 @@ def case_input_compatibility(commit, current):
     invalidated = set()
     runner_path = 'scripts/apple-tv-navigation-test'
     legacy_runner = BUILD_SPECS[runner_path]
-    allowed = {path: {(before, after)}
-               for path, (before, after, _) in FIXTURE_TRANSITIONS.items()}
+    allowed = dict(FIXTURE_TRANSITIONS)
     allowed[runner_path] = {
         (legacy_runner, CASE_PRE_TIMEOUT_RUNNER_SHA256),
         (legacy_runner, CASE_RUNNER_SHA256),
@@ -569,7 +576,7 @@ def case_input_compatibility(commit, current):
             for source in (commit, current))
         require(pair in allowed[path], 'Unreviewed native input transition: ' + path)
         if path in FIXTURE_TRANSITIONS:
-            invalidated.update(FIXTURE_TRANSITIONS[path][2])
+            invalidated.update(FIXTURE_TRANSITIONS[path][pair])
     for source, tree in zip((commit, current), (old, now)):
         require((CASE_TRANSCRIPT in tree) == case_build_specs(source),
                 'Native transcript parser and runner do not match')
