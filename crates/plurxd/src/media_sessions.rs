@@ -3503,6 +3503,21 @@ impl RelayHeaders {
 }
 
 impl RelayResource {
+    pub(crate) fn is_read(&self) -> bool {
+        !matches!(self, Self::Delete | Self::PassivePresence { .. })
+    }
+
+    pub(crate) fn peer_purpose(&self) -> crate::cluster::Purpose {
+        if self.is_read() {
+            // A read already has an exact owner from the durable route.
+            // Placement readiness can drop while that member still owns a
+            // live session. The owner checks authority and the route again.
+            crate::cluster::Purpose::Operations
+        } else {
+            crate::cluster::Purpose::MediaWorkers
+        }
+    }
+
     /// Unknown peers receive the original strict envelope. This changes only
     /// acquisition metadata, never media authority, resources, or deadlines.
     pub(crate) fn for_acquisition_peer(&self, supported: bool) -> Self {
@@ -5417,7 +5432,9 @@ impl MediaSessionCoordinator {
             .transport_budget_at(unix_ms())
             .ok_or(PeerTransportError::TimedOut)?;
         let deadline = now + budget;
-        let base = self.peer_base(owner_node_id, deadline).await?;
+        let base = self
+            .peer_base_for(owner_node_id, deadline, request.resource.peer_purpose())
+            .await?;
         let response = self
             .transport
             .request_stream(
