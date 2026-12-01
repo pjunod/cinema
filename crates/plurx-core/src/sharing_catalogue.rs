@@ -294,7 +294,7 @@ pub struct SourceCatalogueItem {
     pub art: Vec<crate::sharing_artwork::SourceArtwork>,
     /// Replicated artwork invalidator, emitted only for receivers that support it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub poster_revision: Option<i64>,
+    pub poster_revision: Option<String>,
     pub item_id: SourceId,
     pub library_id: SourceId,
     pub parent_id: Option<SourceId>,

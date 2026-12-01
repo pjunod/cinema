@@ -24,8 +24,11 @@ import tv.plurx.app.data.SharedArtworkSubject
 import java.util.concurrent.atomic.AtomicReference
 
 private object SharedPosterCache {
-    val bitmaps = object : LruCache<String, SharedArtworkBitmap>(12 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: SharedArtworkBitmap): Int = value.byteCount
+    private const val maxBytes = 12 * 1024 * 1024
+    private const val maxEntries = 128
+    val bitmaps = object : LruCache<String, SharedArtworkBitmap>(maxBytes) {
+        override fun sizeOf(key: String, value: SharedArtworkBitmap): Int =
+            maxOf(value.byteCount, maxBytes / maxEntries)
     }
 
     init {

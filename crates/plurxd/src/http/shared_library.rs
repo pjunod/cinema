@@ -1570,7 +1570,7 @@ fn shared_item(
                     summary,
                     entry.kind,
                     entry.variant,
-                    item.poster_revision,
+                    item.poster_revision.as_deref(),
                 ) {
                     descriptor["cache_key"] = json!(cache_key);
                 }

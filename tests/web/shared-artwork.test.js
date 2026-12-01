@@ -164,3 +164,24 @@ test("verified shared posters survive navigation and locator rotation within the
  f.h.retire();
  assert.equal(f.h.snapshot().posterBytes, 0);
 });
+
+test("shared catalogue reuses library labels while item pages still read current metadata", async () => {
+ const f = harness();
+ const metadataReads = [];
+ f.setMetadata(async path => {
+  metadataReads.push(path);
+  return path.endsWith("/libraries") ? {libraries:[{library_id:ref.library_id,name:"Films"}]} : {items:[]};
+ });
+ const base = "/shared/imports/" + ref.import_id + "/libraries";
+ const items = base + "/" + ref.library_id + "/items?limit=12";
+ await f.h.metadata(base, f.capture);
+ await f.h.metadata(items, f.capture);
+ f.h.retire(null, true);
+ f.context.PAGE_RENDER_GENERATION = ++f.capture.generation;
+ assert.equal((await f.h.metadata(base, f.capture, true)).libraries[0].name, "Films");
+ await f.h.metadata(items, f.capture);
+ assert.deepEqual(metadataReads, [base,items,items]);
+ f.h.retire();
+ await f.h.metadata(base, f.capture, true);
+ assert.deepEqual(metadataReads, [base,items,items,base]);
+});
