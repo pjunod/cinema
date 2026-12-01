@@ -14,6 +14,7 @@ use crate::process::fixed_probe::{
 };
 
 pub(super) struct PlanningTasks {
+    sealed_engine_package: Option<Arc<FixedEnginePackage>>,
     #[cfg(target_arch = "x86_64")]
     native_version: Option<crate::process::fixed_probe::VersionNativeLaunch>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
@@ -588,6 +589,7 @@ impl PreparedPlanningTasks {
             .as_ref()
             .map(|arm| PlanningObservation::new(arm.root_member_id.uuid()));
         Self(PlanningTasks {
+            sealed_engine_package: planned.sealed_engine_package,
             #[cfg(target_arch = "x86_64")]
             native_version: planned.native_version,
             continuous_entry_deadline: None,
@@ -829,7 +831,7 @@ impl NodeResourceRuntime {
             let engine_join = Uuid::new_v4();
             task.probe_join_operation = Some(probe_join);
             task.engine_join_operation = Some(engine_join);
-            let package = self.fixed_planning_engine_package();
+            let package = task.sealed_engine_package.take();
             #[cfg(target_arch = "x86_64")]
             let native_factory = task
                 .native_version

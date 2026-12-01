@@ -14,6 +14,7 @@ use crate::adaptive_resources::runtime::operations::source_files::SourceOpenSpec
 use crate::adaptive_resources::{
     FamilyDemand, FamilyRole, FamilyRoleDemand, MemoryClaim, ResourceVector, WorkloadDemand,
 };
+use crate::process::fixed_planning_engine::package::FixedEnginePackage;
 use crate::process::observation::Metric;
 use crate::resource_custody::{codec_v2 as v2, Adapter, MemberKind, PlannedMember, RecoveryMethod};
 use std::time::Instant;
@@ -29,6 +30,8 @@ pub(in crate::adaptive_resources::runtime) struct PlanningTaskPlan {
     pub(in crate::adaptive_resources::runtime) refinement_arm:
         Option<v2::FixedProbeRefinementArmV2>,
     pub(in crate::adaptive_resources::runtime) engine_plan: v2::FixedPlanningEngineTaskV1,
+    pub(in crate::adaptive_resources::runtime) sealed_engine_package:
+        Option<Arc<FixedEnginePackage>>,
     #[cfg(target_arch = "x86_64")]
     pub(in crate::adaptive_resources::runtime) native_version:
         Option<crate::process::fixed_probe::VersionNativeLaunch>,
@@ -143,13 +146,12 @@ fn prepare_with_refinement(
     let mount_namespace = runtime.mount_namespace_inode.ok_or_else(invalid)?;
     let profile = fixed_planning_native_profile(arm_hevc_configuration);
     #[cfg(target_arch = "x86_64")]
-    let sealed_engine_package = native_version
-        .as_ref()
-        .and_then(|_| runtime.fixed_planning_engine_package());
+    let select_sealed_engine = native_version.is_some();
     #[cfg(not(target_arch = "x86_64"))]
-    let sealed_engine_package: Option<
-        std::sync::Arc<crate::process::fixed_planning_engine::package::FixedEnginePackage>,
-    > = None;
+    let select_sealed_engine = false;
+    let sealed_engine_package = select_sealed_engine
+        .then(|| runtime.fixed_planning_engine_package())
+        .flatten();
     let source_member = id()?;
     let probe_version_root = id()?;
     let probe_document_root = id()?;
@@ -577,6 +579,7 @@ fn prepare_with_refinement(
             probe_plan,
             refinement_arm,
             engine_plan,
+            sealed_engine_package,
             #[cfg(target_arch = "x86_64")]
             native_version,
         },

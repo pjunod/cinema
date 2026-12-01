@@ -569,9 +569,6 @@ pub(crate) async fn adaptive_attempt_adopt(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let authority = state.cluster.authority();
-    if authority.admit() != Some(adoption.worker.serving_generation) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     let remaining = adoption
         .binding
         .original_deadline_ms

@@ -60,6 +60,18 @@ pub(super) async fn actual_owner(
     OwnedPreparation,
     Instant,
 ) {
+    actual_owner_with_package(root, None).await
+}
+
+async fn actual_owner_with_package(
+    root: &std::path::Path,
+    audited_package: Option<(&std::path::Path, PathBuf)>,
+) -> (
+    Arc<NodeResourceRuntime>,
+    crate::adaptive_resources::runtime::planning_probe::FixedPlanningProbeOwner,
+    OwnedPreparation,
+    Instant,
+) {
     let ffmpeg = native_tool("PLURX_TEST_FFMPEG", "/usr/bin/ffmpeg");
     let ffprobe = bound_ffprobe();
     let source = root.join("never-opened.mp4");
@@ -95,7 +107,21 @@ pub(super) async fn actual_owner(
         String::from_utf8_lossy(&fixture.stderr)
     );
     drop(fixture);
-    let runtime = fixture_runtime(root);
+    let mut runtime = fixture_runtime(root);
+    if let Some((audited_ffmpeg, cgroup)) = audited_package {
+        assert_ne!(
+            ffmpeg.canonicalize().expect("ordinary FFmpeg"),
+            audited_ffmpeg.canonicalize().expect("audited FFmpeg")
+        );
+        let startup = Arc::get_mut(&mut runtime).expect("unshared runtime at startup");
+        startup
+            .configure_finite_native_root(Some(cgroup), None)
+            .expect("inspect dedicated planning parent");
+        startup
+            .configure_fixed_planning_engine_package(audited_ffmpeg.to_str().unwrap())
+            .expect("load audited package");
+        assert!(startup.fixed_planning_engine_package().is_some());
+    }
     let request = fixture_request(
         root,
         ffprobe.to_string_lossy().into_owned(),
@@ -111,6 +137,43 @@ pub(super) async fn actual_owner(
     assert_eq!(selections.len(), 1);
     let selection = selections.pop().expect("one original selection");
     (runtime, owner, selection, native_deadline)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires the isolated native cgroup, audited FFmpeg package and ordinary toolchain"]
+async fn ordinary_planning_keeps_its_engine_when_a_sealed_package_is_installed() {
+    let root = tempfile::tempdir().expect("durable test scratch");
+    let audited_ffmpeg = native_tool("PLURX_TEST_AUDITED_FFMPEG", "/opt/plurx/ffmpeg/ffmpeg");
+    let cgroup =
+        PathBuf::from(std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private native cgroup"));
+    let (runtime, mut owner, selection, deadline) =
+        actual_owner_with_package(root.path(), Some((&audited_ffmpeg, cgroup))).await;
+    owner
+        .prepare_inputs(deadline)
+        .await
+        .expect("original source");
+    let report = owner
+        .collect_and_refine(deadline)
+        .await
+        .expect("ordinary planning uses its own FFmpeg and system dependency inventory");
+    assert!(report.document().contains("streams"));
+    owner
+        .finish_native(deadline)
+        .await
+        .expect("original P closure");
+    drop(report);
+    drop(selection);
+    let mut cleanup = owner.into_cleanup();
+    cleanup
+        .finish_retirement(deadline)
+        .await
+        .expect("original M closure");
+    assert!(cleanup.known_closed());
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        ResourceVector::default()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

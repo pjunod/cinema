@@ -2880,10 +2880,8 @@ impl super::TranscodeManager {
         deadline: std::time::Instant,
     ) -> Result<crate::vodserve::VodStart, String> {
         let deadline = original_adopt_deadline(entry, deadline)?;
-        if !authority.is_current(entry.serving_generation())
-            || std::time::Instant::now() >= deadline
-        {
-            return Err("adaptive worker lost its original serving authority or deadline".into());
+        if std::time::Instant::now() >= deadline {
+            return Err("adaptive Adopt exceeded its original cutoff".into());
         }
         let mut state = entry.state().await;
         let AttemptState::Rich(rich) = &mut *state else {
@@ -2923,6 +2921,15 @@ impl super::TranscodeManager {
         }
         if rich.preview_json.as_deref() != Some(preview_json.as_str()) {
             return Err("adaptive Adopt changed the original prepared preview".into());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("adaptive Adopt exceeded its original cutoff".into());
+        }
+        if !authority.is_current(entry.serving_generation()) {
+            return Err(crate::transcode::vod_refusal_error(
+                ADAPTIVE_ADOPT_AUTHORITY_LOST,
+                crate::serving_fence::SERVING_FENCED_MESSAGE,
+            ));
         }
         let preview: crate::media_sessions::RemoteStartResponse =
             serde_json::from_str(&preview_json)
@@ -5455,6 +5462,42 @@ impl super::TranscodeManager {
                 expected_desired_revision: claim.binding.expected_desired_revision,
             },
         };
+        if !lose_serving_after_adopt {
+            // Verify early refusal against the same prepared owner before
+            // exercising normal Adopt through its original serving generation.
+            let other_generation = crate::serving_fence::ServingAuthority::always_ready();
+            assert!(!other_generation.is_current(entry.serving_generation()));
+            let early = self
+                .adopt_adaptive_attempt(
+                    &entry,
+                    adoption.clone(),
+                    preview_json.clone(),
+                    other_generation.clone(),
+                    deadline,
+                )
+                .await
+                .err()
+                .expect("a different serving generation cannot Adopt");
+            assert!(ScalarAdaptiveDiagnostic::from(early).adopt_authority_lost());
+            let expired = self
+                .adopt_adaptive_attempt(
+                    &entry,
+                    adoption.clone(),
+                    preview_json.clone(),
+                    other_generation,
+                    std::time::Instant::now(),
+                )
+                .await
+                .err()
+                .expect("deadline has already elapsed");
+            assert!(!ScalarAdaptiveDiagnostic::from(expired).adopt_authority_lost());
+            assert!(self
+                .store
+                .media_session_route_by_incarnation(&claim.key.route_incarnation_id.to_string())
+                .await
+                .expect("read exact route after early refusal")
+                .is_none());
+        }
         let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         *entry
