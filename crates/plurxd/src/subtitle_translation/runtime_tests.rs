@@ -143,6 +143,14 @@ async fn fixture(media: bool) -> Fixture {
         )
         .await
         .expect("translation on");
+    state
+        .store
+        .put_setting(
+            "subtitles.ai.v1",
+            crate::ai_subtitles::settings::TEST_ADMINS_ALL_ON,
+        )
+        .await
+        .expect("AI subtitles on");
     let library = state
         .store
         .create_library(&NewLibrary {
@@ -280,6 +288,7 @@ async fn fixture(media: bool) -> Fixture {
                 position_ms: 0,
                 playback_rate: 1.0,
                 paused: false,
+                finish: false,
                 continuity_id: None,
             },
         })
@@ -336,7 +345,8 @@ async fn range(f: &mut Fixture, source: &VerifiedSource) -> RangeRecipe {
         .bind_translation_source(
             f.prepare_payload.clone(),
             source.sha256().into(),
-            crate::subtitle_models::artifacts::identity_key(source.identity())
+            crate::subtitle_models::artifacts::identity_key(source.identity()),
+            None,
         )
         .await
         .expect("authoritative source publication"));
@@ -661,8 +671,11 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
         0,
         "de",
         SpeechTask::TranslateToEnglish,
+        2,
         &engine,
         &model,
+        None,
+        false,
         scratch.path(),
         &f.fence(),
         &CancellationToken::new(),
@@ -680,8 +693,11 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
         0,
         "de",
         SpeechTask::Transcribe,
+        2,
         &engine,
         &model,
+        None,
+        false,
         scratch.path(),
         &f.fence(),
         &CancellationToken::new()
@@ -701,8 +717,11 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
             0,
             "de",
             SpeechTask::Transcribe,
+            2,
             &engine,
             &model,
+            None,
+            false,
             scratch.path(),
             &f.fence(),
             &CancellationToken::new(),
@@ -724,8 +743,11 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
             0,
             "de",
             SpeechTask::TranslateToEnglish,
+            2,
             &bad_engine,
             &bad_model,
+            None,
+            false,
             scratch.path(),
             &f.fence(),
             &CancellationToken::new(),

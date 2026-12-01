@@ -13,7 +13,8 @@ use std::time::Duration;
 #[cfg(feature = "hiqlite-store")]
 use std::borrow::Cow;
 #[cfg(feature = "hiqlite-store")]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 #[cfg(feature = "hiqlite-store")]
 use std::io::Seek;
 #[cfg(feature = "hiqlite-store")]
@@ -37,8 +38,12 @@ use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 
 use crate::error::StoreError;
-use crate::store::SQLITE_SCHEMA_VERSION;
+use crate::store::{
+    SqliteImportTableDigest, AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
+    SQLITE_SCHEMA_VERSION,
+};
 
+use super::membership_types::ClusterRole;
 #[cfg(feature = "hiqlite-store")]
 use crate::config::{
     Config, DEFAULT_INSTALL_SNAPSHOT_TIMEOUT_SECS, DEFAULT_SNAPSHOT_CHUNK_TIMEOUT_SECS,
@@ -49,22 +54,19 @@ use crate::secrets::{self, CredentialKey, SealedRowCensus};
 #[cfg(feature = "hiqlite-store")]
 use crate::store::{
     AppliedView, CatalogueReader, HiqliteAuthStore, SettingsStore, SharingStore,
-    SqliteImportReport, SqliteImportTableDigest, SqliteStore, Store, TraktStore,
-    AUTH_SCHEMA_BASELINE_VERSION, AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
+    SqliteImportReport, SqliteStore, Store, TraktStore, AUTH_SCHEMA_BASELINE_VERSION,
 };
 #[cfg(feature = "hiqlite-store")]
 use hiqlite::tls::ServerTlsConfig;
 #[cfg(feature = "hiqlite-store")]
 use hiqlite::{Client, LocalSnapshotTransportStatus, Node, NodeConfig};
-#[cfg(feature = "hiqlite-store")]
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "hiqlite-store")]
 use super::membership::{
     decode_join_token, join_token_digest, local_membership_version,
-    local_membership_version_matches_role, ActivitySigningKey, ClusterPeer, ClusterRole,
-    FinalizeJoinRequest, JoinSecrets, JoinToken, LocalMembership, MembershipManager,
-    RedeemJoinRequest,
+    local_membership_version_matches_role, ActivitySigningKey, ClusterPeer, FinalizeJoinRequest,
+    JoinSecrets, JoinToken, LocalMembership, MembershipManager, RedeemJoinRequest,
 };
 
 pub const SQLITE_FILENAME: &str = "plurx.db";
@@ -193,7 +195,6 @@ const HIQLITE_WAL_SEGMENT_RESERVED_BYTES: usize = 34;
 #[cfg(feature = "hiqlite-store")]
 pub const HIQLITE_WAL_USABLE_PAYLOAD_BYTES: usize =
     HIQLITE_WAL_SIZE_BYTES as usize - HIQLITE_WAL_SEGMENT_RESERVED_BYTES;
-#[cfg(feature = "hiqlite-store")]
 const ACTIVATION_MARKER_VERSION: u32 = 1;
 #[cfg(feature = "hiqlite-store")]
 const ACTIVATION_FAILPOINT_ENV: &str = "PLURX_CLUSTER_ACTIVATION_FAILPOINT";
@@ -218,7 +219,6 @@ pub struct PreparedSqliteImport {
 /// treats the presence of Hiqlite files alone as activation: a missing,
 /// malformed, or identity-mismatched marker is an ambiguous target and fails
 /// closed instead of silently falling back to stale SQLite state.
-#[cfg(feature = "hiqlite-store")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationMarker {
     pub marker_version: u32,
@@ -260,7 +260,6 @@ struct ReaddressRecord {
 /// would re-import the stale source and silently discard every write since
 /// activation. It is written after the rename that made the target authoritative
 /// and re-asserted on every later boot that opens one.
-#[cfg(feature = "hiqlite-store")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivatedSourceRecord {
     pub cluster_id: String,
@@ -291,11 +290,39 @@ pub struct SelectedStore {
     applied: AppliedView,
     local_client: Option<Client>,
     source_schema_startup_consumed: bool,
+    resource_custody_startup_consumed: bool,
     _daemon_lock: File,
 }
 
 #[cfg(feature = "hiqlite-store")]
 impl SelectedStore {
+    /// Startup-only custody inputs bound to this ACTUAL retained daemon lock.
+    /// Call before scratch cleanup/probes and open on the blocking executor.
+    /// Paths and installation context come from startup, never an RPC request.
+    pub fn resource_custody_options(
+        &mut self,
+        data_dir: PathBuf,
+        excluded_roots: Vec<PathBuf>,
+        installation: crate::resource_custody::InstallationContext,
+    ) -> Result<crate::resource_custody::OpenOptions, StoreError> {
+        if self.resource_custody_startup_consumed {
+            return Err(StoreError::Migration(
+                "resource custody startup owner already consumed".into(),
+            ));
+        }
+        self.resource_custody_startup_consumed = true;
+        crate::resource_custody::OpenOptions::from_daemon_startup(
+            data_dir,
+            excluded_roots,
+            installation,
+            crate::adaptive_resources::runtime::daemon_owner(
+                self.identity.node_id.clone(),
+                self.identity.cluster_id.clone(),
+            ),
+            &self._daemon_lock,
+        )
+    }
+
     /// Read-only watch-state replication projection for the server API.
     #[must_use]
     pub fn replication_monitor(&self) -> status::ReplicationMonitor {
@@ -703,6 +730,12 @@ async fn select_daemon_store_inner(
         Some(lock) => lock,
         None => acquire_daemon_lock(&config.storage.data_dir).await?,
     };
+    if crate::storage::native::legacy_retirement_in_progress(data_dir)? {
+        return Err(StoreError::Migration(
+            "legacy private singleton retirement is in progress; finish a standalone startup first"
+                .to_owned(),
+        ));
+    }
     recover_interrupted_readdress(&config.storage.data_dir)?;
 
     if path_exists(&active)? {
@@ -793,6 +826,7 @@ async fn select_daemon_store_inner(
             applied,
             local_client: None,
             source_schema_startup_consumed: false,
+            resource_custody_startup_consumed: false,
             _daemon_lock: daemon_lock,
         });
     }
@@ -1025,7 +1059,7 @@ async fn join_fresh_store(
         );
         let catalogue = CatalogueReader::replicated(
             Arc::clone(&store),
-            concrete_store,
+            concrete_store.clone(),
             replication.metrics_handle(),
             config.cluster.bounded_replica_reads,
             config.cluster.bounded_replica_max_lag_entries,
@@ -1056,6 +1090,16 @@ async fn join_fresh_store(
         let (membership_manager, activation_admission) =
             complete_startup_observation(&client, membership_manager, &identity, role, observer)
                 .await?;
+        if role == ClusterRole::Voter {
+            let admit_next = || {
+                activation_admission
+                    .revalidate()
+                    .map_err(|error| StoreError::Database(error.to_string()))
+            };
+            concrete_store
+                .install_adaptive_playback_authority(Some(&admit_next))
+                .await?;
+        }
         activation_admission
             .revalidate()
             .map_err(|error| StoreError::Database(error.to_string()))?;
@@ -1086,6 +1130,7 @@ async fn join_fresh_store(
             applied,
             local_client: Some(client),
             source_schema_startup_consumed: false,
+            resource_custody_startup_consumed: false,
             _daemon_lock: daemon_lock,
         };
         finalize_pending_join_best_effort(config, &selected).await;
@@ -1688,8 +1733,8 @@ async fn activate_fresh_store(
     Ok(selected)
 }
 
-#[cfg(feature = "hiqlite-store")]
 impl ActivationMarker {
+    #[cfg(feature = "hiqlite-store")]
     fn from_report(cluster_id: &str, report: SqliteImportReport) -> Self {
         Self {
             marker_version: ACTIVATION_MARKER_VERSION,
@@ -1703,7 +1748,7 @@ impl ActivationMarker {
         }
     }
 
-    fn validate(&self) -> Result<(), StoreError> {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
         if self.marker_version == 0 || self.marker_version > ACTIVATION_MARKER_VERSION {
             return Err(StoreError::Migration(format!(
                 "unsupported Hiqlite activation marker version {}",
@@ -3274,6 +3319,16 @@ async fn open_active_store_with_key(
         let (membership, activation_admission) =
             complete_startup_observation(&client, membership, &identity, role, observer).await?;
         if role == ClusterRole::Voter {
+            // The owning membership initializer has now completed; install
+            // the replicated adjunct under this exact startup admission.
+            let admit_next = || {
+                activation_admission
+                    .revalidate()
+                    .map_err(|error| StoreError::Database(error.to_string()))
+            };
+            concrete_store
+                .install_adaptive_playback_authority(Some(&admit_next))
+                .await?;
             // A desired voter that booted as a learner cannot migrate until
             // the actual local watch has proved its committed promotion.
             if !actual_voter {
@@ -3378,6 +3433,7 @@ async fn open_active_store_with_key(
             applied,
             local_client: Some(client),
             source_schema_startup_consumed: false,
+            resource_custody_startup_consumed: false,
             _daemon_lock: daemon_lock,
         })
     }
@@ -5532,7 +5588,6 @@ fn require_real_directory(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[cfg(feature = "hiqlite-store")]
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -5873,6 +5928,9 @@ fn migration_io(action: &str, path: &Path, error: std::io::Error) -> StoreError 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "hiqlite-store"))]
+mod resource_custody_tests;
 
 #[cfg(feature = "hiqlite-store")]
 pub mod status {

@@ -1,0 +1,7 @@
+[[fixes]]
+id = "linux-player.cinema-companion-attachment-oidc"
+commits = ["64057ff0c6b9d2ca51620b555cd121c1ad5fd225"]
+source = "clients/linux-player/packaging/attach-apt-release.py"
+source_anchor = "def oidc_attachment_reader(opener, origin):"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_companion_oidc_reads_only_scoped_attachments(self):"

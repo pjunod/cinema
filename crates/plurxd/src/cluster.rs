@@ -109,7 +109,7 @@ mod operations {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::serving_fence::{PlannedOutageFenceToken, RestartDrainStatus};
+    use crate::serving_fence::{OwnedWorkInventory, PlannedOutageFenceToken, RestartDrainStatus};
     use plurx_core::cluster::clock::ClusterClockGuard;
     #[cfg(feature = "cluster")]
     use plurx_core::cluster::membership::{ClockProtocol, Deployment, MembershipManager};
@@ -603,10 +603,27 @@ mod operations {
                 .cancel_current_maintenance_preparation(active_sessions)
                 .await
         }
+        /// Fixture view only: production drain answers must include owned
+        /// adaptive work through `drain_status_with_owned_work`.
+        #[cfg(all(test, target_os = "linux"))]
         pub(crate) async fn drain_status(&self, active_sessions: usize) -> RestartDrainStatus {
             self.cluster
                 .fence
                 .restart_drain_status(active_sessions)
+                .await
+        }
+        pub(crate) async fn drain_status_with_owned_work<F, Fut>(
+            &self,
+            observed_public_sessions: usize,
+            snapshot: F,
+        ) -> (usize, OwnedWorkInventory, RestartDrainStatus)
+        where
+            F: FnOnce() -> Fut,
+            Fut: std::future::Future<Output = (usize, OwnedWorkInventory)>,
+        {
+            self.cluster
+                .fence
+                .restart_drain_status_with_owned_work(observed_public_sessions, snapshot)
                 .await
         }
         pub(crate) fn retain_restart_cancel(&self) -> PlannedOutageFenceToken {
@@ -2536,12 +2553,15 @@ pub(crate) mod calls {
         ExactRequestAndResponse,
         /// A committed member, including a learner, must prove the response.
         ExactRequestAndMemberResponse,
+        /// Preserve legacy response facts, with optional authenticated additions.
+        ExactRequestWithOptionalMemberResponse,
     }
 
     #[derive(Debug)]
     pub(crate) struct PeerResponse {
         pub(crate) dv_processing_header: Option<String>,
         pub(crate) processing_skip_header: Option<String>,
+        pub(crate) enhancement_status_header: Option<String>,
         pub(crate) status: reqwest::StatusCode,
         pub(crate) body: Vec<u8>,
         pub(crate) clock_timing:
@@ -3066,7 +3086,36 @@ pub(crate) mod calls {
                 None,
             )
             .await
-            .map(|(response, _)| response)
+            .map(|(response, _, _)| response)
+        }
+
+        /// Request the same route across mixed versions. The caller must ignore
+        /// all supplemental evidence unless the exact member response verified.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) async fn request_with_optional_member_response(
+            &self,
+            expected_node_id: &str,
+            base: &str,
+            method: reqwest::Method,
+            path: &str,
+            body: Vec<u8>,
+            deadline: tokio::time::Instant,
+            max_response_bytes: usize,
+        ) -> Result<(PeerResponse, bool), PeerTransportError> {
+            self.request_with_optional_header(
+                expected_node_id,
+                base,
+                method,
+                path,
+                body,
+                deadline,
+                max_response_bytes,
+                PeerAuthMode::ExactRequestWithOptionalMemberResponse,
+                None,
+                None,
+            )
+            .await
+            .map(|(response, _, verified)| (response, verified))
         }
 
         /// `request`, plus the peer's `Retry-After` when it is a small
@@ -3097,6 +3146,7 @@ pub(crate) mod calls {
                 None,
             )
             .await
+            .map(|(response, retry_after, _)| (response, retry_after))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -3125,7 +3175,7 @@ pub(crate) mod calls {
                 None,
             )
             .await
-            .map(|(response, _)| response)
+            .map(|(response, _, _)| response)
         }
 
         pub(crate) async fn clock_request(
@@ -3147,7 +3197,7 @@ pub(crate) mod calls {
                 Some(&guard),
             )
             .await
-            .map(|(response, _)| response)
+            .map(|(response, _, _)| response)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -3163,7 +3213,7 @@ pub(crate) mod calls {
             auth_mode: PeerAuthMode,
             extra_header: Option<(&'static str, &'static str)>,
             clock_guard: Option<&plurx_core::cluster::clock::ClusterClockGuard>,
-        ) -> Result<(PeerResponse, Option<u32>), PeerTransportError> {
+        ) -> Result<(PeerResponse, Option<u32>, bool), PeerTransportError> {
             let result = self
                 .request_with_optional_header_inner(
                     expected_node_id,
@@ -3179,7 +3229,7 @@ pub(crate) mod calls {
                 )
                 .await;
             let outcome = match &result {
-                Ok((response, _)) => Some(PeerCallOutcome::Responded(response.status.as_u16())),
+                Ok((response, _, _)) => Some(PeerCallOutcome::Responded(response.status.as_u16())),
                 Err(error) => PeerCallOutcome::failure(*error),
             };
             // Cancelled requests have no terminal outcome and never mark a
@@ -3203,7 +3253,7 @@ pub(crate) mod calls {
             auth_mode: PeerAuthMode,
             extra_header: Option<(&'static str, &'static str)>,
             clock_guard: Option<&plurx_core::cluster::clock::ClusterClockGuard>,
-        ) -> Result<(PeerResponse, Option<u32>), PeerTransportError> {
+        ) -> Result<(PeerResponse, Option<u32>, bool), PeerTransportError> {
             let Some(url) = peer_url(base, path) else {
                 return Err(PeerTransportError::LocalUnavailable);
             };
@@ -3216,7 +3266,8 @@ pub(crate) mod calls {
             let auth = match auth_mode {
                 PeerAuthMode::ExactRequest
                 | PeerAuthMode::ExactRequestAndResponse
-                | PeerAuthMode::ExactRequestAndMemberResponse => {
+                | PeerAuthMode::ExactRequestAndMemberResponse
+                | PeerAuthMode::ExactRequestWithOptionalMemberResponse => {
                     self.signer.sign_internal_peer_request(
                         expected_node_id,
                         timestamp_ms,
@@ -3229,12 +3280,21 @@ pub(crate) mod calls {
             }
             .map_err(|_| PeerTransportError::LocalUnavailable)?;
             let response_binding = match auth_mode {
-                PeerAuthMode::ExactRequestAndResponse => {
-                    Some((auth.node_id.clone(), auth.nonce.clone(), false))
-                }
-                PeerAuthMode::ExactRequestAndMemberResponse => {
-                    Some((auth.node_id.clone(), auth.nonce.clone(), true))
-                }
+                PeerAuthMode::ExactRequestAndResponse => Some((
+                    auth.node_id.clone(),
+                    auth.nonce.clone(),
+                    ResponseProof::Voter,
+                )),
+                PeerAuthMode::ExactRequestAndMemberResponse => Some((
+                    auth.node_id.clone(),
+                    auth.nonce.clone(),
+                    ResponseProof::Member,
+                )),
+                PeerAuthMode::ExactRequestWithOptionalMemberResponse => Some((
+                    auth.node_id.clone(),
+                    auth.nonce.clone(),
+                    ResponseProof::OptionalMember,
+                )),
                 PeerAuthMode::ExactRequest => None,
             };
             let mut request = signed_headers(client.request(method, url), &auth);
@@ -3256,11 +3316,7 @@ pub(crate) mod calls {
                         PeerTransportError::Unreachable
                     }
                 })?;
-            let signature = response
-                .headers()
-                .get(RESPONSE_SIGNATURE_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
+            let signature = response.headers().get(RESPONSE_SIGNATURE_HEADER).cloned();
             let retry_after = retry_after_seconds(response.headers());
             let refusal = authentication_refusal(response.status(), response.headers());
             read_then_verify(
@@ -3273,12 +3329,15 @@ pub(crate) mod calls {
                     if let Some(refusal) = refusal {
                         return Err(PeerTransportError::AuthenticationRefused(refusal));
                     }
-                    if let Some((target, nonce, member_scoped)) = response_binding {
+                    let response_verified = if let Some((target, nonce, proof)) = response_binding {
+                        if proof == ResponseProof::OptionalMember && signature.is_none() {
+                            return Ok((response, false));
+                        }
                         #[cfg(test)]
                         if signature.is_none() {
                             eprintln!("Peer diagnostic stage=missing_response_signature path={path} status={}", response.status);
                         }
-                        let Some(signature) = signature else {
+                        let Some(signature) = signature.as_ref() else {
                             // An unsigned error status proves nothing about
                             // the call, so no caller may read its body, but it
                             // is still the status the peer path answered. An
@@ -3291,8 +3350,11 @@ pub(crate) mod calls {
                                 )
                             });
                         };
+                        let signature = signature
+                            .to_str()
+                            .map_err(|_| PeerTransportError::InvalidResponse)?;
                         let payload = signed_response_payload(response.status.as_u16(), &response.body);
-                        let verified = if member_scoped {
+                        let verified = if proof != ResponseProof::Voter {
                             tokio::time::timeout_at(
                                 deadline,
                                 self.signer.authorize_internal_peer_member_response(
@@ -3301,7 +3363,7 @@ pub(crate) mod calls {
                                     &nonce,
                                     path,
                                     &payload,
-                                    &signature,
+                                    signature,
                                 ),
                             )
                             .await
@@ -3316,7 +3378,7 @@ pub(crate) mod calls {
                                     &nonce,
                                     path,
                                     &payload,
-                                    &signature,
+                                    signature,
                                 ),
                             )
                             .await
@@ -3328,12 +3390,15 @@ pub(crate) mod calls {
                             eprintln!("Peer diagnostic stage=response_authentication path={path} status={}", response.status);
                             return Err(PeerTransportError::InvalidResponse);
                         }
-                    }
-                    Ok(response)
+                        true
+                    } else {
+                        false
+                    };
+                    Ok((response, response_verified))
                 },
             )
             .await
-            .map(|response| (response, retry_after))
+            .map(|(response, verified)| (response, retry_after, verified))
         }
 
         /// Send an authenticated peer request but leave the response body as a
@@ -3395,7 +3460,8 @@ pub(crate) mod calls {
             let auth = match auth_mode {
                 // A stream has no complete body to authenticate at this layer.
                 PeerAuthMode::ExactRequestAndResponse
-                | PeerAuthMode::ExactRequestAndMemberResponse => {
+                | PeerAuthMode::ExactRequestAndMemberResponse
+                | PeerAuthMode::ExactRequestWithOptionalMemberResponse => {
                     return Err(PeerTransportError::LocalUnavailable);
                 }
                 PeerAuthMode::ExactRequest => self.signer.sign_internal_peer_request(
@@ -3502,7 +3568,14 @@ pub(crate) mod calls {
         Some(url)
     }
 
-    async fn read_then_verify<F, Fut>(
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ResponseProof {
+        Voter,
+        Member,
+        OptionalMember,
+    }
+
+    async fn read_then_verify<F, Fut, T>(
         response: reqwest::Response,
         deadline: tokio::time::Instant,
         max_response_bytes: usize,
@@ -3512,10 +3585,10 @@ pub(crate) mod calls {
             plurx_core::cluster::clock::ClockDecisionTicket,
         )>,
         verify: F,
-    ) -> Result<PeerResponse, PeerTransportError>
+    ) -> Result<T, PeerTransportError>
     where
         F: FnOnce(PeerResponse) -> Fut,
-        Fut: Future<Output = Result<PeerResponse, PeerTransportError>>,
+        Fut: Future<Output = Result<T, PeerTransportError>>,
     {
         let mut response = read_bounded(response, deadline, max_response_bytes).await?;
         // Capture t4 before even constructing the verification future.
@@ -3563,6 +3636,12 @@ pub(crate) mod calls {
             .filter(|value| value.as_bytes().len() <= 4096)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let enhancement_status_header = response
+            .headers()
+            .get(crate::http::hls::processed_upgrade::ENHANCEMENT_STATUS_HEADER)
+            .filter(|value| value.as_bytes().len() <= 4096)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let mut body = Vec::new();
         loop {
             let chunk = tokio::time::timeout_at(deadline, response.chunk())
@@ -3586,6 +3665,7 @@ pub(crate) mod calls {
         Ok(PeerResponse {
             dv_processing_header,
             processing_skip_header,
+            enhancement_status_header,
             status,
             body,
             clock_timing: None,
@@ -4219,7 +4299,7 @@ pub(crate) mod calls {
                     1024,
                     signed_t1,
                     Some((&guard, stamp)),
-                    |_| async { Err(PeerTransportError::InvalidResponse) }
+                    |_| async { Err::<PeerResponse, _>(PeerTransportError::InvalidResponse) }
                 )
                 .await
                 .expect_err("failed proof discards timing"),

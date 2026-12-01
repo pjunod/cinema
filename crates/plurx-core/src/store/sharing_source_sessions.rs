@@ -41,27 +41,6 @@ pub fn candidate_statements() -> Vec<String> {
         .collect()
 }
 
-/// Frozen statement order preserves child authority rows and then seeds the
-/// allocator before order-maintenance triggers can observe ordinary inserts.
-pub(crate) fn layout_statements() -> Vec<String> {
-    let mut statements = super::media_session_principal_rebuild_schema()
-        .split("-- next statement\n")
-        .map(|part| {
-            part.lines()
-                .skip_while(|line| line.trim().is_empty() || line.trim_start().starts_with("--"))
-                .collect::<Vec<_>>()
-                .join("\n")
-                .trim()
-                .trim_end_matches(';')
-                .to_owned()
-        })
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    statements.extend(super::sharing_catalogue_source::candidate_item_identity_statements());
-    statements.extend(super::sharing_catalogue_source::candidate_statements());
-    statements.extend(candidate_statements());
-    statements
-}
 // The native and replicated mutations share a positional contract. Native
 // ownership binds a node and boot where Raft binds an id and a removal key.
 fn owner_inputs(members: &SourceAuthority, _node: &str) -> Result<(Value, Value), StoreError> {
@@ -116,6 +95,16 @@ pub(crate) fn schema_guard() -> String {
 }
 
 fn schema_guard_for(local: bool) -> String {
+    layout_schema_guard(local, true)
+}
+
+/// The adaptive ledger binds the native session layout before Source's
+/// purpose-key factory is allowed to create its catalogue key table.
+pub(crate) fn native_adaptive_layout_guard() -> String {
+    layout_schema_guard(true, false)
+}
+
+fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
     let mut guards = candidate_statements()
         .iter()
         .map(|statement| {
@@ -133,9 +122,10 @@ fn schema_guard_for(local: bool) -> String {
     for statement in super::sharing_catalogue_source::candidate_statements()
         .into_iter()
         .chain(super::sharing_catalogue_source::candidate_item_identity_statements())
-        .chain(std::iter::once(
-            super::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA.to_owned(),
-        ))
+        .chain(
+            require_catalogue_key
+                .then(|| super::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA.to_owned()),
+        )
     {
         let Some(start) = statement.find("CREATE ") else {
             continue;
@@ -182,7 +172,6 @@ fn schema_guard_for(local: bool) -> String {
         "sharing_identity",
         "sharing_exports",
         "sharing_export_libraries",
-        "sharing_catalogue_keys",
         "item_identity_watermark",
         "libraries",
         "items",
@@ -190,6 +179,9 @@ fn schema_guard_for(local: bool) -> String {
         "job_leases",
         "cache_consumer_pins",
     ];
+    if require_catalogue_key {
+        required.push("sharing_catalogue_keys");
+    }
     if local {
         for (name, ddl) in [
             ("sharing_source_local_authority", NATIVE_AUTHORITY_SCHEMA),

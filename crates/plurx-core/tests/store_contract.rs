@@ -21,6 +21,9 @@ use plurx_core::store::background_jobs_resources::{StorageDomainApply, StorageDo
 use plurx_core::store::RootRemovalOutcome;
 use queue_fixture::QueueFixture;
 
+#[path = "../src/store/adaptive_resource_attempts/contract_tests.rs"]
+mod adaptive_resource_attempts;
+
 /// Install a mapping for fixture setup using the deferred save/apply API.
 /// Tests that exercise waiting behavior call the two Store methods directly.
 async fn set_storage_domains(
@@ -132,12 +135,16 @@ mod jellyfin_play;
 mod library_schedule;
 #[path = "store_contract/offload.rs"]
 mod offload;
+#[path = "store_contract/planning_capacity.rs"]
+mod planning_capacity;
 #[path = "store_contract/playback_device_caps.rs"]
 mod playback_device_caps;
 #[path = "store_contract/playback_handoffs.rs"]
 mod playback_handoffs;
 #[path = "store_contract/remote.rs"]
 mod remote;
+#[path = "store_contract/resource_settings.rs"]
+mod resource_settings;
 #[path = "store_contract/scan_request_v2.rs"]
 mod scan_request_v2;
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -401,6 +408,10 @@ const SETTINGS_METHODS: &[&str] = &[
     // expected generation uses it.
     "put_settings_if_generation",
     "instance_id",
+    // The typed operator capacity intent and its consistent read; both run on
+    // each backend in store_contract/resource_settings.rs.
+    "resource_capacity_snapshot",
+    "put_resource_capacity",
 ];
 const DV_CONVERSION_METHODS: &[&str] = &[
     "dv_conversion",
@@ -505,6 +516,10 @@ const DVR_METHODS: &[&str] = &[
     "delete_dvr_reminder",
     "transition_dvr_reminders",
     "set_dvr_reminder_state",
+    // The singleton trial's capture census: SQLite in
+    // sqlite/dvr.rs dormant_recordings_and_enabled_rules_block_sqlite_trial_authority,
+    // Hiqlite in membership/directory/invalidation_tests.rs.
+    "local_dvr_trial_exclusion",
 ];
 
 const LIBRARY_CHANNEL_METHODS: &[&str] = &[
@@ -733,6 +748,16 @@ const SHARED_CACHE_METHODS: &[&str] = &[
     "finalize_retired_shared_cache_generation",
 ];
 const BACKGROUND_JOB_METHODS: &[&str] = &[
+    // The split soundtrack publication test checks source and job fencing
+    // and resolves the result only on the placement that prepared it.
+    "latest_split_truehd_job",
+    "publish_split_truehd",
+    "ai_subtitle_active_work",
+    "ai_subtitle_intent",
+    "ai_subtitle_viewer",
+    "ai_subtitle_excluded_from_schedule",
+    "delete_ai_subtitle_track",
+    "supersede_whole_file_subtitle_jobs",
     "analysis_completions_executed_by",
     "analysis_source_admission",
     // Both-backend title publication/cancellation/reprobe and priority
@@ -754,6 +779,10 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_title_demands",
     "dv_title_demands_through",
     "dv_title_demand_for_file",
+    "request_dv_title_prepare",
+    "dv_title_prepared_files",
+    "dv_title_prepare_until",
+    "active_file_job",
     "bind_dv_title_demand",
     "carry_forward_dv_title_verdicts",
     "publish_dv_title_job",
@@ -767,6 +796,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_m7_receipt",
     "publish_dv_title_from_analysis",
     "probe_can_preempt_title",
+    "active_dv_levels_job",
+    "publish_dv_levels_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
     // and digest-addressed curve tables, the generation rebind, retention
     // and the Developer card's counts, on every backend in
@@ -789,6 +820,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "set_scan_request_files",
     // Progressive translation's actual source-bind/publication/Stop/read-lease
     // contract below exercises these on every backend, including three voters.
+    "next_translation_finish_core",
     "maintain_translation_cache",
     "write_translation_settings",
     "read_subtitle_translation",
@@ -818,11 +850,19 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "publish_transcription_job",
     "publish_copy_output_job",
     "publish_encoded_output_job",
+    // The retained original publication command a lost await reconciles
+    // from; read back after publish and reconcile in background_jobs_copy_output.rs
+    // encoded_output_closed_intent_and_exact_settlement_preserve_copy_history (SQLite).
+    "encoded_output_publication",
     "media_preparation_history",
     "join_analysis_viewer",
     "join_artifact_viewer",
     "analysis_preparation_observation",
     "source_io_holders",
+    // Placement's common source pressure, one QueueSql statement both backends
+    // run; background_jobs_resources.rs
+    // placement_source_pressure_requires_a_matching_stamp_and_distinct_common_holders.
+    "placement_source_pressure",
     "sync_predictions",
     "embedding_for",
     "publish_embedding_job",
@@ -13309,7 +13349,7 @@ async fn replicated_historical_rewind_refuses_owned_extension_data_and_partial_s
     }
 }
 
-/// Reinstall the two published v124 definitions in an owned cluster, then
+/// Reinstall the published v124 definitions in an owned cluster, then
 /// exercise the replicated predecessor guard and repeat bootstrap after upgrade.
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13356,9 +13396,10 @@ async fn replicated_dispatch_turn_upgrade_preserves_pending_turns() {
         .filter(|sql| {
             sql.contains("CREATE TRIGGER dispatch_turn_job ")
                 || sql.contains("CREATE VIEW dispatch_turn_protected_jobs ")
+                || sql.contains("CREATE VIEW dispatch_turn_translation_viewer ")
         })
         .collect();
-    assert_eq!(old_objects.len(), 2);
+    assert_eq!(old_objects.len(), 3);
     let mut rewind = vec![
         (
             "DROP TRIGGER dispatch_turn_job".to_owned(),
@@ -13366,6 +13407,10 @@ async fn replicated_dispatch_turn_upgrade_preserves_pending_turns() {
         ),
         (
             "DROP VIEW dispatch_turn_protected_jobs".to_owned(),
+            hiqlite::params!(),
+        ),
+        (
+            "DROP VIEW dispatch_turn_translation_viewer".to_owned(),
             hiqlite::params!(),
         ),
     ];
@@ -13390,7 +13435,7 @@ async fn replicated_dispatch_turn_upgrade_preserves_pending_turns() {
             .zip(&deployed)
             .filter(|(a, b)| a != b)
             .count(),
-        2
+        3
     );
     for _ in 0..2 {
         drop(bootstrap().await.expect("upgrade or reopen"));
@@ -13648,8 +13693,8 @@ async fn replicated_custody_retention_rewind(client: &Client) -> [String; 6] {
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn replicated_source_lease_rewind(client: &Client) -> Option<Vec<String>> {
     use queue_fixture::source_extensions_fixture::{
-        current_source_lease_rewind_shape, source_lease_rewind_plan, CLAIM_EFFECTS_V1,
-        SOURCE_LEASE_REWIND_SHAPE_SQL, SOURCE_LEASE_UNOWNED_SQL,
+        current_source_lease_rewind_shape, source_lease_rewind_plan, source_tail_matches_authority,
+        CLAIM_EFFECTS_V1, SOURCE_LEASE_REWIND_SHAPE_SQL, SOURCE_LEASE_UNOWNED_SQL,
     };
     let present: Vec<I64Value> = client
         .query_consistent_map(
@@ -13685,15 +13730,22 @@ async fn replicated_source_lease_rewind(client: &Client) -> Option<Vec<String>> 
             )
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        shape.as_slice(),
-        if version == 2 {
-            expanded_source_lease_witness().lease_shape.as_slice()
-        } else {
-            current_source_lease_rewind_shape()
-        },
-        "exact generation-specific lease catalogue required before replicated rewind"
-    );
+    let expanded = if version == 2 {
+        Some(
+            [true, false]
+                .into_iter()
+                .map(expanded_source_lease_witness_for)
+                .find(|witness| shape == witness.lease_shape)
+                .expect("exact expanded lease catalogue required before replicated rewind"),
+        )
+    } else {
+        assert!(
+            shape.as_slice() == current_source_lease_rewind_shape()
+                || shape == published_contracted_source_lease_witness().lease_shape,
+            "exact contracted lease catalogue required before replicated rewind"
+        );
+        None
+    };
     let unowned: Vec<I64Value> = client
         .query_consistent_map(SOURCE_LEASE_UNOWNED_SQL, hiqlite::params!())
         .await
@@ -13703,13 +13755,12 @@ async fn replicated_source_lease_rewind(client: &Client) -> Option<Vec<String>> 
         Some(0),
         "historical fixture must not discard source leases"
     );
-    if version == 2 {
+    if let Some(witness) = expanded {
         // CONTRACT removes v1 owner tables. Every caller, including standalone
         // lease rewinds, must validate their exact DDL and empty facts first.
         let inventory = replicated_source_tail_inventory(client).await;
-        let witness = expanded_source_lease_witness();
-        assert_eq!(
-            inventory.shape, witness.source_shape,
+        assert!(
+            source_tail_matches_authority(&inventory.shape, &witness.source_shape),
             "exact expanded source tail"
         );
         assert_eq!(
@@ -13717,11 +13768,7 @@ async fn replicated_source_lease_rewind(client: &Client) -> Option<Vec<String>> 
             "expanded owner facts cannot be discarded by fixture contract"
         );
     }
-    let mut plan = if version == 2 {
-        expanded_source_lease_witness().contract.clone()
-    } else {
-        Vec::new()
-    };
+    let mut plan = expanded.map_or_else(Vec::new, |witness| witness.contract.clone());
     plan.extend(source_lease_rewind_plan());
     Some(
         plan.iter()
@@ -13827,16 +13874,18 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
     // The v1 store: v1 source owners, the two-slot claim effects, and a
     // live job reader recorded only by its job and its reservation.
     use queue_fixture::{
-        published_title_v2_restore_plan, title_fixture_shape, TITLE_FIXTURE_SHAPE_SQL,
+        published_title_v2_restore_plan, published_title_v3_restore_plan, title_fixture_shape,
+        TITLE_FIXTURE_SHAPE_SQL,
     };
     assert_eq!(
         extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
-        title_fixture_shape(3)
+        title_fixture_shape(4)
     );
-    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
     let mut rewind = replicated_source_lease_rewind(&client)
         .await
         .expect("current store has a lease tail");
+    rewind.extend(published_title_v3_restore_plan());
     rewind.extend(published_title_v2_restore_plan());
     client
         .txn(
@@ -13897,9 +13946,9 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
     drop((first, second));
     assert_eq!(
         extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
-        title_fixture_shape(3)
+        title_fixture_shape(4)
     );
-    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
     assert_eq!(text(&client, lease_version).await, ["2"], "expanded");
     assert!(
         text(&client, claim_effects).await[0].contains("NOT LIKE 'source_io%'"),
@@ -14080,7 +14129,8 @@ async fn replicated_source_tail_drops(
     remove: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     use queue_fixture::source_extensions_fixture::{
-        current_source_tail, published_source_tail, validated_source_tail_drops,
+        current_source_tail, published_source_tail, source_tail_matches_authority,
+        validated_source_tail_drops,
     };
     let rewind = replicated_source_lease_rewind(client).await;
     let ReplicatedSourceTailInventory {
@@ -14112,20 +14162,23 @@ async fn replicated_source_tail_drops(
         .expect("source tail generation");
     assert_eq!(marker.len(), 1);
     if marker[0].value == 2 {
-        let witness = expanded_source_lease_witness();
-        assert_eq!(
-            source_shape, witness.source_shape,
-            "exact expanded source tail"
-        );
+        let witness = [true, false]
+            .into_iter()
+            .map(expanded_source_lease_witness_for)
+            .find(|witness| source_tail_matches_authority(&source_shape, &witness.source_shape))
+            .expect("exact expanded source tail");
         assert_eq!(
             source_counts, witness.source_counts,
             "no accepted expanded source facts may be discarded"
         );
     } else {
         assert_eq!(marker[0].value, 3);
-        assert_eq!(
-            source_shape,
-            current_source_tail(),
+        assert!(
+            source_shape == current_source_tail()
+                || source_tail_matches_authority(
+                    &source_shape,
+                    &published_contracted_source_lease_witness().source_shape,
+                ),
             "exact contracted source tail"
         );
         assert!(source_counts.iter().all(|(_, count)| *count == 0),
@@ -14331,14 +14384,14 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         &tail_counts,
         &tail_markers,
     );
-    require_replicated_fixture_marker(client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(client, "dv_title_jobs_schema", 4).await;
     require_replicated_fixture_marker(client, "library_annotations_schema", 1).await;
     require_replicated_fixture_marker(client, "subtitle_translation_schema", 1).await;
     require_replicated_fixture_marker(client, "subtitle_managed_schema", 7).await;
     let title_shape = extension_shape(client, queue_fixture::TITLE_FIXTURE_SHAPE_SQL).await;
     let title_marker: Vec<I64Value> = client
         .query_consistent_map(
-            "SELECT count(*) AS value FROM dv_title_jobs_schema WHERE singleton=1 AND version=3",
+            "SELECT count(*) AS value FROM dv_title_jobs_schema WHERE singleton=1 AND version=4",
             hiqlite::params!(),
         )
         .await
@@ -14348,9 +14401,21 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         "SELECT (SELECT count(*) FROM dv_title_jobs_demand) + (SELECT count(*) FROM background_jobs WHERE kind='dv_title_scan') + (SELECT count(*) FROM background_job_commands WHERE operation IN ('bind_dv_title','publish_dv_title')) + (SELECT count(*) FROM files WHERE json_valid(probe_json) AND (json_type(probe_json,'$.plurx_dv_title_v1') IS NOT NULL OR json_type(probe_json,'$.plurx_dv_fel_requests_v3') IS NOT NULL)) AS value", hiqlite::params!(),
     ).await.expect("complete title fixture data inventory");
     assert_eq!(title_data.len(), 1);
+    // Retiring the title demand would drop the M7 retirement trigger while
+    // leaving its table and publication trigger behind. Rewind them together.
+    use queue_fixture::source_extensions_fixture::{
+        validated_empty_m7_rewind, M7_FIXTURE_COUNT_SQL, M7_FIXTURE_SHAPE_SQL,
+    };
+    let m7_shape = extension_shape(client, M7_FIXTURE_SHAPE_SQL).await;
+    let m7_counts: Vec<I64Value> = client
+        .query_consistent_map(M7_FIXTURE_COUNT_SQL, hiqlite::params!())
+        .await
+        .expect("M7 fixture data inventory");
+    assert_eq!(m7_counts.len(), 1);
+    let m7_drops = validated_empty_m7_rewind(&m7_shape, m7_counts[0].value);
     let title_drops = queue_fixture::validated_empty_title_rewind(
         &title_shape,
-        3,
+        4,
         title_marker[0].value,
         title_data[0].value,
     );
@@ -14431,7 +14496,7 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_eq!(
         shape,
         queue_fixture::current_translation_fixture_shape(),
-        "only exact current generation-2 translation fixtures may be rewound"
+        "only the exact current translation extension may be rewound"
     );
     let mut counts = Vec::new();
     for (name, sql) in &shape {
@@ -14457,6 +14522,7 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         .chain(source_drops)
         .chain(tail_drops)
         .chain(handoff_drops)
+        .chain(m7_drops.into_iter().map(str::to_owned))
         .chain(title_drops)
         .chain(annotations_drops)
         .chain(translation_drops)
@@ -19047,25 +19113,44 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
     assert_eq!(ambiguous.request_id, "ambiguous-request");
     assert_eq!(ambiguous.state, "ready");
 
+    let request = NewAnalysisRequest {
+        request_id: "analysis-request".to_owned(),
+        file_id: 1,
+        source_size: 100,
+        source_mtime: 10,
+        component: "fragment_index".to_owned(),
+        pipeline_version: "pipeline-v1".to_owned(),
+        video_identity: String::new(),
+        requested_generation: "analysis-generation-v1".to_owned(),
+        priority: "normal".to_owned(),
+        trigger: "admin".to_owned(),
+        force_rebuild: false,
+        target_node_id: "node-a".to_owned(),
+        not_before_ms: 10,
+        created_at_ms: 10,
+    };
     store
-        .enqueue_analysis_request(&NewAnalysisRequest {
-            request_id: "analysis-request".to_owned(),
-            file_id: 1,
-            source_size: 100,
-            source_mtime: 10,
-            component: "fragment_index".to_owned(),
-            pipeline_version: "pipeline-v1".to_owned(),
-            video_identity: String::new(),
-            requested_generation: "analysis-generation-v1".to_owned(),
-            priority: "normal".to_owned(),
-            trigger: "admin".to_owned(),
-            force_rebuild: false,
-            target_node_id: "node-a".to_owned(),
-            not_before_ms: 10,
-            created_at_ms: 10,
-        })
+        .enqueue_analysis_request(&request)
         .await
         .expect("enqueue analysis request");
+    let duplicate = NewAnalysisRequest {
+        request_id: "rediscovered-generation".to_owned(),
+        trigger: "background".to_owned(),
+        ..request
+    };
+    let counts = plurx_core::store::HttpStoreOperationCounts::default();
+    let joined = plurx_core::store::scope_http_store_operations(
+        counts.clone(),
+        store.enqueue_analysis_request(&duplicate),
+    )
+    .await
+    .expect("join the existing generation");
+    assert_eq!(joined.request_id, "analysis-request");
+    assert_eq!(
+        counts.snapshot()[2],
+        0,
+        "joining must not replicate an enqueue"
+    );
     let stale = store
         .claim_analysis_request("node-a", 10, 20)
         .await
@@ -20635,6 +20720,16 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "sharing_watch",
             "source_lease_receipt_sources",
             "source_leases",
+            "subtitle_translation_assets",
+            "subtitle_translation_demands",
+            "subtitle_translation_finish_demands",
+            "subtitle_translation_operations",
+            "subtitle_translation_range_continuities",
+            "subtitle_translation_ranges",
+            "subtitle_translation_requests",
+            "subtitle_translation_schedule_exclusions",
+            "subtitle_translation_segments",
+            "subtitle_translation_stored_tracks",
             "timeline_annotation_sets",
             "timeline_manual_overrides",
             "tokens",
@@ -22826,8 +22921,32 @@ fn contract_inventory_matches_every_store_method() {
     // place. Named in BACKGROUND_JOB_METHODS and exercised on both backends by
     // dv_title_jobs::title_verdicts_carry_forward_only_where_the_successor_reproduces_them.
     // No new trait or supertrait of `Store`.
-    // 637 -> 648: M7 outcomes, receipts, candidate attempts and supersession.
-    assert_eq!(declared.len(), 648, "review the Store method count");
+    // 637 -> 642: five adaptive-playback methods that landed without an
+    // inventory entry, now listed with what covers them:
+    // `resource_capacity_snapshot` and `put_resource_capacity` (cb7bc7588) in
+    // SETTINGS_METHODS, `local_dvr_trial_exclusion` (34eecfab4) in
+    // DVR_METHODS, and `encoded_output_publication` (fd2d5578c, b87f323e6)
+    // and `placement_source_pressure` (93e4e2922) in BACKGROUND_JOB_METHODS.
+    // No new trait or supertrait of `Store`.
+    // 642 -> 653: M7 outcomes, receipts, candidate attempts and supersession.
+    // 653 -> 659: AI subtitle admission, exact intent and viewer checks,
+    // source-revision deletion and schedule exclusion, and fenced retirement
+    // of whole-file work. Named in BACKGROUND_JOB_METHODS.
+    // 659 -> 660: progressive subtitle finishing selects a missing core or
+    // reconciles a failed core under the current operation epoch.
+    // 660 -> 662: split TrueHD reads the latest job on its target node and
+    // publishes its sealed soundtrack only for the current source-owning claim.
+    // 662 -> 666: `BackgroundJobStore`'s `request_dv_title_prepare`,
+    // `dv_title_prepared_files` and `dv_title_prepare_until` keep the item
+    // window's Prepare request on the title's demand row, and
+    // `active_file_job` reads a file's in-flight job for the Picture row.
+    // Named in BACKGROUND_JOB_METHODS and exercised on both backends by
+    // dv_title_jobs::title_prepare_request_*. No new trait or supertrait of
+    // `Store`.
+    // 666 -> 668: DV levels discovery reads the current job for a file
+    // generation and publishes under its claim. Both methods are exercised
+    // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
+    assert_eq!(declared.len(), 668, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -23129,11 +23248,54 @@ async fn every_planning_key_write_moves_the_playback_input_generation() {
         bound.sort_unstable();
         bound.dedup();
         for key in bound {
+            // Limit provenance has one writer, the typed capacity update; a
+            // generic write of it is refused by design.
+            let store_ref = &store;
+            let typed = |choice| async move {
+                let store = store_ref;
+                let revision = store
+                    .resource_capacity_snapshot()
+                    .await
+                    .expect("capacity snapshot")
+                    .expect("capacity schema")
+                    .revision;
+                let mut update = plurx_core::resource_settings::CapacityUpdate {
+                    expected_revision: revision,
+                    hardware_sessions: None,
+                    software_pool_threads: None,
+                };
+                if key == plurx_core::store::keys::MAX_HW_SESSIONS_PROVENANCE {
+                    update.hardware_sessions = Some(choice);
+                } else {
+                    update.software_pool_threads = Some(choice);
+                }
+                assert!(store
+                    .put_resource_capacity(&update)
+                    .await
+                    .expect("typed capacity write"));
+                store
+                    .get_setting(key)
+                    .await
+                    .expect("provenance read")
+                    .expect("the typed write records provenance")
+            };
+            let provenance = key.ends_with(".provenance");
             let before = generation().await;
-            store.put_setting(key, "one").await.expect("insert");
+            let first = if provenance {
+                Some(typed(plurx_core::resource_settings::LimitChoice::Automatic).await)
+            } else {
+                store.put_setting(key, "one").await.expect("insert");
+                None
+            };
             let inserted = generation().await;
             assert!(inserted > before, "{backend}: insert {key}");
-            store.put_setting(key, "two").await.expect("update");
+            if provenance {
+                let second =
+                    typed(plurx_core::resource_settings::LimitChoice::Explicit { value: 3 }).await;
+                assert_ne!(first, Some(second), "{backend}: update {key}");
+            } else {
+                store.put_setting(key, "two").await.expect("update");
+            }
             let updated = generation().await;
             assert!(updated > inserted, "{backend}: update {key}");
             raw.delete_setting(key).await;
@@ -39454,11 +39616,55 @@ fn offline_request(id: &str, request_id: &str, user_id: i64, file_id: i64) -> Ne
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".into(),
         estimated_bytes: 5_000,
         reserved_bytes: 5_000,
         expires_at: 10_000,
     }
+}
+
+#[tokio::test]
+async fn offline_saved_subtitle_identity_is_preserved_and_fences_a_different_retry() {
+    for_each_backend(|store, backend| async move {
+        let (user_id, file_id) = seed_file(&store, "offline-subtitle-identity").await;
+        let mut request = offline_request("subtitle-package", "subtitle-request", user_id, file_id);
+        request.subtitle_cache_identity = Some("a".repeat(64));
+        let OfflineCreateOutcome::Created(created) = store
+            .create_offline_package(&request, 10, 100_000, 100_000)
+            .await
+            .expect("create saved-subtitle package")
+        else {
+            panic!("{backend}: failed to create package");
+        };
+        assert_eq!(
+            created.subtitle_cache_identity,
+            request.subtitle_cache_identity
+        );
+        assert_eq!(
+            (created.subtitle_mode.as_str(), created.subtitle_index),
+            ("none", None)
+        );
+        let mut different = request.clone();
+        different.subtitle_cache_identity = Some("b".repeat(64));
+        assert!(matches!(
+            store
+                .create_offline_package(&different, 10, 100_000, 100_000)
+                .await
+                .expect("check conflicting saved-subtitle request"),
+            OfflineCreateOutcome::RequestConflict
+        ));
+        let claimed = store
+            .claim_next_offline_package("offline-node")
+            .await
+            .expect("claim pending saved-subtitle package")
+            .expect("saved-subtitle package available");
+        assert_eq!(
+            claimed.subtitle_cache_identity,
+            request.subtitle_cache_identity
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -44105,6 +44311,9 @@ async fn sqlite_v70_migration_adds_the_read_indexes_and_keeps_the_catalogue() {
         .expect("count read indexes")
     };
     let conn = rusqlite::Connection::open(&path).expect("open downgrade fixture");
+    // The post-migration extensions guard the queue tables this rewind
+    // rewrites; drop them while empty and the reopen reinstalls them.
+    queue_fixture::remove_empty_post_migration_extensions(&conn);
     queue_fixture::remove_common_queue_schema(&conn);
     assert_eq!(
         count_indexes(&conn),
@@ -44333,6 +44542,9 @@ async fn sqlite_v69_migration_from_v68_preserves_file_grants_and_live_analysis_r
     drop(store);
 
     let conn = rusqlite::Connection::open(&path).expect("open downgrade fixture");
+    // The post-migration extensions guard the queue tables this rewind
+    // rewrites; drop them while empty and the reopen reinstalls them.
+    queue_fixture::remove_empty_post_migration_extensions(&conn);
     queue_fixture::remove_common_queue_schema(&conn);
     let current_table: String = conn
         .query_row(
@@ -46706,10 +46918,18 @@ fn background_trigger_rows(conn: &rusqlite::Connection) -> Vec<(String, String)>
 /// a raw SQL include would omit the permanent contracted service guard.
 #[cfg(feature = "hiqlite-contract-tests")]
 pub(crate) fn expanded_source_lease_witness() -> &'static ExpandedLeaseWitness {
-    static EXPECTED: std::sync::OnceLock<ExpandedLeaseWitness> = std::sync::OnceLock::new();
-    EXPECTED.get_or_init(|| {
-        let (conn, contract) = plurx_core::store::validation_expanded_source_lease_fixture()
-            .expect("canonical expanded source leases");
+    expanded_source_lease_witness_for(true)
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+fn expanded_source_lease_witness_for(ai_authority: bool) -> &'static ExpandedLeaseWitness {
+    static PUBLISHED: std::sync::OnceLock<ExpandedLeaseWitness> = std::sync::OnceLock::new();
+    static CURRENT: std::sync::OnceLock<ExpandedLeaseWitness> = std::sync::OnceLock::new();
+    let witness = if ai_authority { &CURRENT } else { &PUBLISHED };
+    witness.get_or_init(|| {
+        let (conn, contract) =
+            plurx_core::store::validation_expanded_source_lease_fixture(ai_authority)
+                .expect("canonical expanded source leases");
         let source_shape = queue_fixture::source_extensions_fixture::source_tail_objects(&conn);
         let source_counts = source_shape
             .iter()
@@ -46738,6 +46958,32 @@ pub(crate) fn expanded_source_lease_witness() -> &'static ExpandedLeaseWitness {
             contract,
             background: background_trigger_rows(&conn),
             contracted_background: background_trigger_rows(&current),
+        }
+    })
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+struct ContractedLeaseWitness {
+    lease_shape: Vec<(String, String, String)>,
+    source_shape: Vec<(String, String, String)>,
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+fn published_contracted_source_lease_witness() -> &'static ContractedLeaseWitness {
+    use queue_fixture::source_extensions_fixture::{
+        source_lease_rewind_objects, source_tail_objects,
+    };
+    static PUBLISHED: std::sync::OnceLock<ContractedLeaseWitness> = std::sync::OnceLock::new();
+    PUBLISHED.get_or_init(|| {
+        let (conn, contract) = plurx_core::store::validation_expanded_source_lease_fixture(false)
+            .expect("published expanded lease witness");
+        for statement in contract {
+            conn.execute_batch(&statement)
+                .expect("published lease contract");
+        }
+        ContractedLeaseWitness {
+            lease_shape: source_lease_rewind_objects(&conn),
+            source_shape: source_tail_objects(&conn),
         }
     })
 }

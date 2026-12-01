@@ -178,7 +178,31 @@ impl VodServe {
             .parent()
             .unwrap_or(base.as_path())
             .join(".runtime-cache");
-        Self::new_configured(base, runtime_cache, store, None, None, None, None)
+        Self::new_configured(base, runtime_cache, store, None, None, None, None, None)
+    }
+
+    /// [`Self::new`] holding the node resource runtime, as the daemon's
+    /// standalone `VodServe` does; finite VOD builds renditions through it.
+    #[cfg(test)]
+    pub(crate) fn new_with_runtime(
+        base: PathBuf,
+        store: Arc<dyn Store>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    ) -> Arc<VodServe> {
+        let runtime_cache = base
+            .parent()
+            .unwrap_or(base.as_path())
+            .join(".runtime-cache");
+        Self::new_configured(
+            base,
+            runtime_cache,
+            store,
+            None,
+            None,
+            None,
+            None,
+            resource_runtime,
+        )
     }
 
     /// Publish a producer-less VOD attachment for HTTP response-finalization
@@ -247,6 +271,7 @@ impl VodServe {
                 source_object_version: None,
                 cluster_cache_key: None,
                 copy_index_init_contract: None,
+                split_video_index_artifact: None,
                 encoding: None,
             },
             source: None,
@@ -261,6 +286,7 @@ impl VodServe {
             completed_cache_budget: 50 << 30,
             materialize_budget: Duration::from_secs(30),
             source_burst_secs: crate::transcode::HLS_BURST_SECS_DEFAULT,
+            build_settings: None,
             manifest: Mutex::new(Manifest::new(plan.clone())),
             output_measurement: StdMutex::new(PublishedOutputMeasurement::default()),
             private_storage: None,
@@ -274,7 +300,7 @@ impl VodServe {
             slot: Arc::new(ProducerSlot::new()),
             source_owners: SourceRenditionOwners::default(),
             retained_admission: crate::vodencode::RetainedEncodeAdmission::default(),
-            readers: Mutex::new(HashMap::new()),
+            readers: Mutex::new(ReaderTable::legacy()),
             publication_serial: AtomicU64::new(0),
             publication_versions: StdMutex::new(vec![None; plan_len]),
             marker_prewarm_dispatch: StdMutex::new(None),
@@ -296,8 +322,14 @@ impl VodServe {
             permit_wait_logged: AtomicBool::new(false),
             handoff: StdMutex::new(None),
             handoff_expiry_armed: AtomicBool::new(false),
-            demand_since: StdMutex::new(HashMap::new()),
+            demand_since: StdMutex::new(DemandTable::legacy()),
             fragment_received: StdMutex::new(None),
+            #[cfg(target_os = "linux")]
+            finite_metadata_lease: None,
+            #[cfg(target_os = "linux")]
+            finite_client_lease: None,
+            #[cfg(target_os = "linux")]
+            processed_owner_release: std::sync::OnceLock::new(),
         });
 
         let lifecycle = self.shared.session_lifecycle(session_id);
@@ -319,6 +351,7 @@ impl VodServe {
         for child in children {
             child.detach(&self.shared.pool).await;
         }
+        let original_subtitle_catalog = previous.is_none();
         if let Some(previous) = previous {
             previous.detach_reader(&self.shared.pool, session_id).await;
         }
@@ -327,10 +360,15 @@ impl VodServe {
         self.shared.sessions.lock().await.insert(
             session_id.to_owned(),
             Session {
+                original_subtitle_catalog,
+                adopted_reader: None,
                 requested_audio_index: None,
                 vod_copy_layout: None,
                 encoded_projection: None,
                 children: Vec::new(),
+                parked_children: Vec::new(),
+                #[cfg(target_os = "linux")]
+                succession: None,
                 root_admission: None,
                 processed_reuse_scope: None,
                 processed_reuse_seed: None,
@@ -365,6 +403,10 @@ impl VodServe {
                 control_end: None,
                 control_end_snapshot: None,
                 prepared_incarnation: None,
+                #[cfg(target_os = "linux")]
+                finite_session_slot: None,
+                #[cfg(target_os = "linux")]
+                finite_control_slot: None,
                 terminal_cleanup: None,
                 tombstone: None,
             },
@@ -425,9 +467,11 @@ impl VodServe {
             cluster_index_root,
             calls,
             directory,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_cluster_with_runtime(
         base: PathBuf,
         runtime_cache: PathBuf,
@@ -436,6 +480,7 @@ impl VodServe {
         cluster_index_root: PathBuf,
         calls: Option<crate::cluster::calls::PeerTransport>,
         directory: Option<crate::cluster::Directory>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     ) -> Arc<VodServe> {
         Self::new_configured(
             base,
@@ -445,9 +490,11 @@ impl VodServe {
             Some(cluster_index_root),
             calls,
             directory,
+            resource_runtime,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_configured(
         base: PathBuf,
         runtime_cache: PathBuf,
@@ -456,6 +503,7 @@ impl VodServe {
         cluster_index_root: Option<PathBuf>,
         cluster_calls: Option<crate::cluster::calls::PeerTransport>,
         cluster_directory: Option<crate::cluster::Directory>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     ) -> Arc<VodServe> {
         let mut encoded_generation_scanner = EncodedGenerationScanner::new(base.clone());
         let obsolete_encoded_generations = encoded_generation_scanner.discover(
@@ -464,12 +512,26 @@ impl VodServe {
             ENCODED_RECONCILE_BATCH,
             &HashSet::new(),
         );
+        let rendition_builds = shared::RenditionBuildDirectory::default();
+        #[cfg(target_os = "linux")]
+        let ordinary_finalizer = Some(Arc::new(Mutex::new(
+            plurx_core::adaptive_resources::runtime::ordinary_finite_collector::OrdinaryFinalizerLifecycle::new(rendition_builds.clone()),
+        )));
         Arc::new(VodServe {
+            #[cfg(target_os = "linux")]
+            ordinary_finalizer,
             shared: Arc::new(Shared {
                 source_identity: StdMutex::new(None),
                 base,
                 runtime_cache,
                 store,
+                resource_runtime,
+                #[cfg(target_os = "linux")]
+                ordinary_collector: StdMutex::new(None),
+                #[cfg(target_os = "linux")]
+                ordinary_collector_required: AtomicBool::new(false),
+                #[cfg(target_os = "linux")]
+                ordinary_collector_draining: AtomicBool::new(false),
                 local_index_demand: StdMutex::new(VecDeque::new()),
                 resume_predictions: Default::default(),
                 obsolete_encoded_generations: Mutex::new(VecDeque::from(
@@ -486,8 +548,16 @@ impl VodServe {
                 passive_grants: passive_grant::Registry::default(),
                 preparing_sessions: StdMutex::new(HashMap::new()),
                 session_lifecycles: StdMutex::new(HashMap::new()),
-                rendition_builds: StdMutex::new(HashMap::new()),
+                rendition_builds,
                 renditions: Mutex::new(HashMap::new()),
+                #[cfg(target_os = "linux")]
+                finite_closing: Mutex::new(std::collections::BTreeMap::new()),
+                #[cfg(target_os = "linux")]
+                finite_close_progress: Arc::new(tokio::sync::Notify::new()),
+                #[cfg(target_os = "linux")]
+                pending_successors: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(target_os = "linux")]
+                successions: std::sync::Mutex::new(std::collections::HashSet::new()),
                 head_regeneration_slots: Arc::new(Semaphore::new(HEAD_REGENERATION_CAPACITY)),
                 pool: WaitPool::new(DEFAULT_GLOBAL_WAIT_CAP, PER_SESSION_WAIT_CAP),
                 working_set: AtomicU64::new(0),

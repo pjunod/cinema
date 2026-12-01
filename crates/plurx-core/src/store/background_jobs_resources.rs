@@ -503,7 +503,12 @@ pub(super) async fn resume_background<T: QueueSql>(
         "job.owner_node_id",
         "json_extract($1,'$.now_ms')",
     );
-    let live = live_job_interest!("job.id", "job.fence", "json_extract($1,'$.now_ms')");
+    let live = live_job_interest!(
+        "job.id",
+        "job.fence",
+        "json_extract($1,'$.now_ms')",
+        current
+    );
     let maintenance = super::source_leases::maintenance_reader(
         "resource.value",
         "job.owner_node_id",
@@ -553,6 +558,67 @@ pub(super) async fn background_may_continue<T: QueueSql>(
         .map(|row| decode(row))
         .transpose()
         .map(|value| value.unwrap_or(false))
+}
+
+/// Positive evidence of a common source constraint in the current arbiter.
+/// Unknown includes an uncovered owner path or silence in this snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourcePlacementPressure {
+    #[default]
+    Unknown,
+    ForegroundWindowProtected,
+    BackgroundReaderSlotsHeld,
+}
+
+pub(super) async fn placement_source_pressure<T: QueueSql>(
+    store: &T,
+    file_id: i64,
+    source_size: i64,
+    source_mtime: i64,
+    now_ms: i64,
+) -> Result<SourcePlacementPressure, StoreError> {
+    if file_id <= 0 || source_size < 0 || source_mtime < 0 || now_ms <= 0 {
+        return Err(StoreError::Task(
+            "invalid placement source observation".into(),
+        ));
+    }
+    let now = "json_extract($1,'$.now_ms')";
+    let blocked = foreground_blocks("required.resource_key", now);
+    // Only configured roots or explicitly limited domains can exert
+    // shared maintenance pressure. The unrooted fallback is node-local,
+    // so it cannot rank nodes without an identified node's lease count.
+    let maintenance =
+        super::source_leases::maintenance_reader("required.resource_key", "NULL", now);
+    let sql = format!(
+        r#"WITH required AS (
+            SELECT resource.resource_key
+            FROM source_lease_file_resources resource JOIN files file ON file.id=resource.file_id
+            WHERE file.id=json_extract($1,'$.file_id')
+                AND file.size=json_extract($1,'$.source_size')
+                AND file.mtime=json_extract($1,'$.source_mtime'))
+        SELECT json_quote(CASE
+          WHEN EXISTS(SELECT 1 FROM required WHERE {blocked})
+            THEN 'foreground_window_protected'
+          WHEN EXISTS(SELECT 1 FROM required WHERE required.resource_key!='source_io' AND {maintenance})
+            THEN 'background_reader_slots_held'
+          ELSE 'unknown' END) AS result_json"#
+    );
+    let rows = store
+        .queue_sql(
+            sql,
+            encode(&serde_json::json!({
+                "file_id":file_id,"source_size":source_size,
+                "source_mtime":source_mtime,"now_ms":now_ms
+            }))?,
+            false,
+            true,
+        )
+        .await?;
+    rows.first()
+        .map(|row| decode(row))
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 pub(super) async fn foreground_pressure<T: QueueSql>(
@@ -689,6 +755,92 @@ mod source_tests {
             VALUES('job:'||NEW.id||':'||NEW.fence,'job',NEW.id,NEW.fence,NEW.owner_node_id,'{}','[\"source_io\"]','active',NEW.updated_at_ms,NEW.updated_at_ms,NEW.lease_expires_ms); END;").expect("claimed job leases");
         SourceSql(Mutex::new(connection))
     }
+    #[tokio::test]
+    async fn placement_source_pressure_requires_a_matching_stamp_and_distinct_common_holders() {
+        use SourcePlacementPressure::{
+            BackgroundReaderSlotsHeld, ForegroundWindowProtected, Unknown,
+        };
+
+        let store = fixture();
+        {
+            let connection = store.0.lock().expect("connection");
+            connection
+                .execute_batch(
+                    "INSERT INTO background_storage_domains VALUES(1,'/media','disk-a');
+                     INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,
+                        resource_keys_json,phase,started_at_ms,renewed_at_ms,expires_at_ms)
+                     SELECT 'job:same:1','job','same',1,'node-a','{}',json_group_array(resource_key),
+                        'active',1,1,2000 FROM source_lease_file_resources WHERE file_id=1;
+                     INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,
+                        resource_keys_json,phase,started_at_ms,renewed_at_ms,expires_at_ms)
+                     VALUES('job:separate:1','job','separate',1,'node-a','{}',
+                        '[\"source_io:other\"]','active',1,1,2000);",
+                )
+                .expect("one distinct matching owner despite aliases");
+        }
+        assert_eq!(
+            placement_source_pressure(&store, 1, 100, 1, 1000)
+                .await
+                .expect("current requested source pressure"),
+            Unknown
+        );
+        store
+            .0
+            .lock()
+            .expect("connection")
+            .execute(
+                "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,
+                    resource_keys_json,phase,started_at_ms,renewed_at_ms,expires_at_ms)
+                 SELECT 'job:shared:1','job','shared',1,'node-b','{}',json_group_array(resource_key),
+                    'active',1,1,2000 FROM source_lease_file_resources WHERE file_id=1",
+                [],
+            )
+            .expect("other shared owner");
+        assert_eq!(
+            placement_source_pressure(&store, 1, 100, 1, 1000)
+                .await
+                .expect("current requested source pressure"),
+            BackgroundReaderSlotsHeld,
+        );
+        assert_eq!(
+            placement_source_pressure(&store, 1, 100, 2, 1000)
+                .await
+                .expect("current requested source pressure"),
+            Unknown
+        );
+        assert_eq!(
+            placement_source_pressure(&store, 1, 100, 1, 62_001)
+                .await
+                .expect("current requested source pressure"),
+            Unknown
+        );
+
+        let token = register_foreground(
+            &store,
+            owner(ForegroundSourcePolicy::Rolling),
+            62_001,
+            63_000,
+        )
+        .await
+        .expect("register foreground source")
+        .expect("original owner");
+        assert_eq!(
+            placement_source_pressure(&store, 1, 100, 1, 62_002)
+                .await
+                .expect("current requested source pressure"),
+            ForegroundWindowProtected,
+        );
+        assert!(release_foreground(&store, token, 62_003)
+            .await
+            .expect("retire unused source owner"));
+        assert_eq!(
+            placement_source_pressure(&store, 1, 100, 1, 62_004)
+                .await
+                .expect("current requested source pressure"),
+            Unknown
+        );
+    }
+
     fn coordinator_fixture() -> (
         SourceSql,
         super::super::analysis_coordination::AnalysisCoordinationSource,

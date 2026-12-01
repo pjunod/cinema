@@ -334,10 +334,18 @@ fn age_dvr_observations(
                 *age = age.saturating_add(elapsed_ms);
             }
         }
+        for row in &mut snapshot.live_tv {
+            if let Some(service) = row.output_service.as_mut() {
+                service.sample_age_ms = service.sample_age_ms.saturating_add(elapsed_ms);
+            }
+        }
         if let Some(dvr) = &mut snapshot.dvr {
             for observation in &mut dvr.observations {
                 observation.observation_age_ms =
                     observation.observation_age_ms.saturating_add(elapsed_ms);
+                if let Some(service) = observation.capture_service.as_mut() {
+                    service.age(elapsed_ms);
+                }
             }
         }
     }
@@ -346,7 +354,7 @@ fn age_dvr_observations(
 
 /// Whether re-aging this entry would move anything.
 ///
-/// [`age_dvr_observations`] only ever advances capture observations, so an
+/// [`age_dvr_observations`] advances timed observations, so an
 /// outcome without any is byte-identical before and after. Asking first is
 /// what lets the cache hand out the allocation the single-flight gate exists
 /// to share instead of deep-cloning every peer's whole snapshot per reader.
@@ -357,6 +365,10 @@ fn carries_dvr_observations(entry: &(String, PeerActivityOutcome)) -> bool {
                 .deliveries
                 .iter()
                 .any(|delivery| delivery.vod_observation.is_some())
+                || snapshot
+                    .live_tv
+                    .iter()
+                    .any(|row| row.output_service.is_some())
                 || snapshot
                     .dvr
                     .as_ref()
@@ -926,6 +938,9 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                         && observation.attempt >= 1
                         && !observation.phase.is_empty()
                         && observation.phase.len() <= 32
+                        && observation.capture_service.as_ref().is_none_or(|service| {
+                            service.bounded(observation.attempt_bytes_written)
+                        })
                         && observation
                             .reason_code
                             .as_ref()
@@ -939,6 +954,10 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                 && live.user.len() <= MAX_USER_BYTES
                 && live.encoder.len() <= 32
                 && live.state.len() <= 32
+                && live
+                    .output_service
+                    .as_ref()
+                    .is_none_or(|service| service.bounded())
                 && live
                     .programme_title
                     .as_ref()
@@ -1721,6 +1740,7 @@ mod tests {
                     prior_attempt_bytes: Some(0),
                     write_bps: Some(2_048),
                     reason_code: None,
+                    capture_service: None,
                 }],
                 recording_transports: 1,
                 storage_free_bytes: Some(1_000_000_000),
@@ -1728,10 +1748,46 @@ mod tests {
         };
         let body = serde_json::to_vec(&snapshot).expect("snapshot JSON");
 
-        assert!(matches!(
-            decode_snapshot(&body, "node-b"),
-            PeerActivityOutcome::Answered(_)
-        ));
+        let PeerActivityOutcome::Answered(old_peer) = decode_snapshot(&body, "node-b") else {
+            panic!("initial DVR serving generation remains valid")
+        };
+        assert!(old_peer.dvr.expect("legacy DVR snapshot").observations[0]
+            .capture_service
+            .is_none());
+
+        let mut snapshot = snapshot;
+        let row = &mut snapshot.dvr.as_mut().expect("DVR snapshot").observations[0];
+        row.capture_service = Some(crate::live_tv::dvr::DvrCaptureService {
+            sample_age_ms: 14_999,
+            acknowledged_bytes: 4_096,
+            write_deadline_slack_ms: Some(28_000),
+            queued_write_bytes: Some(0),
+        });
+        let new_body = serde_json::to_vec(&snapshot).expect("new DVR snapshot JSON");
+        assert!(snapshot_is_bounded(&snapshot, "node-b"));
+        #[derive(serde::Deserialize)]
+        struct LegacyDvrRow {
+            write_bps: Option<u64>,
+        }
+        let value = serde_json::from_slice::<serde_json::Value>(&new_body).expect("DVR snapshot");
+        let legacy: LegacyDvrRow = serde_json::from_value(value["dvr"]["observations"][0].clone())
+            .expect("legacy DVR parser ignores the added observation");
+        assert_eq!(legacy.write_bps, Some(2_048));
+
+        let aged = age_dvr_observations(
+            decode_snapshot(&new_body, "node-b"),
+            Duration::from_millis(2),
+        );
+        let PeerActivityOutcome::Answered(aged) = aged else {
+            panic!("the bounded observation remains valid")
+        };
+        let service = aged.dvr.expect("DVR snapshot").observations[0]
+            .capture_service
+            .expect("source write observation");
+        assert_eq!(service.sample_age_ms, 15_001);
+        assert_eq!(service.acknowledged_bytes, 4_096);
+        assert_eq!(service.write_deadline_slack_ms, None);
+        assert_eq!(service.queued_write_bytes, None);
     }
 
     #[test]
@@ -1845,6 +1901,12 @@ mod tests {
             state: "\0".repeat(32),
             delivery: None,
             programme_title: Some("\0".repeat(256)),
+            output_service: Some(crate::live_tv::LiveTvOutputService {
+                generation: u64::MAX,
+                phase: plurx_core::resource_observation::WorkPhase::InputPaced,
+                committed_segment_bytes: u64::MAX,
+                sample_age_ms: u64::MAX,
+            }),
         };
         let delivery = ActivityDelivery {
             vod_observation: None,
@@ -1869,6 +1931,30 @@ mod tests {
         let value = serde_json::to_value(&snapshot).expect("public activity fields");
         assert!(value["live_tv"][0].get("capability").is_none());
         assert!(value["live_tv"][0].get("activation_token").is_none());
+
+        let mut live = snapshot.live_tv[0].clone();
+        let service = live.output_service.as_mut().expect("live output service");
+        service.sample_age_ms = 14_999;
+        let mut aged = bounded_snapshot(node_id.clone(), Vec::new(), Vec::new());
+        aged.live_tv.push(live);
+        let entry = (
+            node_id.clone(),
+            PeerActivityOutcome::Answered(Box::new(aged)),
+        );
+        assert!(carries_dvr_observations(&entry));
+        let PeerActivityOutcome::Answered(aged) =
+            age_dvr_observations(entry.1, Duration::from_millis(2))
+        else {
+            panic!("timed Live TV observation remains valid");
+        };
+        let mut sample = aged.live_tv[0].output_service.expect("aged service");
+        assert_eq!(sample.sample_age_ms, 15_001);
+        assert_eq!(sample.committed_segment_bytes, u64::MAX);
+        sample.phase = plurx_core::resource_observation::WorkPhase::Producing;
+        snapshot.live_tv[0].output_service = Some(sample);
+        assert!(!snapshot_is_bounded(&snapshot, &node_id));
+        snapshot.live_tv[0].output_service = None;
+        assert!(snapshot_is_bounded(&snapshot, &node_id));
         snapshot.live_tv[0].owner_node_id = "forged-owner".into();
         assert!(!snapshot_is_bounded(&snapshot, &node_id));
     }
@@ -1971,6 +2057,12 @@ mod tests {
                     state: "\0".repeat(32),
                     delivery: None,
                     programme_title: Some("\0".repeat(256)),
+                    output_service: Some(crate::live_tv::LiveTvOutputService {
+                        generation: u64::MAX,
+                        phase: plurx_core::resource_observation::WorkPhase::InputPaced,
+                        committed_segment_bytes: u64::MAX,
+                        sample_age_ms: u64::MAX,
+                    }),
                 };
                 4
             ],
@@ -1993,10 +2085,16 @@ mod tests {
                         observation_age_ms: 0,
                         last_write_age_ms: None,
                         first_write_at_ms: None,
-                        attempt_bytes_written: 0,
+                        attempt_bytes_written: u64::MAX,
                         prior_attempt_bytes: None,
                         write_bps: None,
                         reason_code: None,
+                        capture_service: Some(crate::live_tv::dvr::DvrCaptureService {
+                            sample_age_ms: 0,
+                            acknowledged_bytes: u64::MAX,
+                            write_deadline_slack_ms: Some(i64::MIN),
+                            queued_write_bytes: Some(crate::live_tv::dvr::DVR_SINK_QUEUE_BYTES),
+                        }),
                     };
                     64
                 ],

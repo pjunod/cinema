@@ -4,6 +4,7 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 
 | First recorded | Effort | Now in |
 |---|---|---|
+| 2026-11-03 | Playback publication and Resume overlay | [docs/streaming/STATUS-HISTORY.md](docs/streaming/STATUS-HISTORY.md#2026-11-03--playback-publication-and-resume-overlay) |
 | Undated | Native server tray, startup policy and release upgrades | [docs/features/STATUS-HISTORY.md](docs/features/STATUS-HISTORY.md) |
 | Undated | macOS source installation and the missing tray | [docs/features/STATUS-HISTORY.md](docs/features/STATUS-HISTORY.md) |
 | Undated | Playback startup path: the per-read stall and the web scrim | [docs/streaming/STATUS-HISTORY.md](docs/streaming/STATUS-HISTORY.md) |

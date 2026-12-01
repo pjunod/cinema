@@ -609,10 +609,35 @@ impl SourceInput {
     /// one transport chunk; their exact HTTP Range length remains the bound.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn without_prefetch(self) -> Self {
+        self.limit_to_transport_chunk();
+        self
+    }
+
+    fn limit_to_transport_chunk(&self) {
         self.state
             .window_bytes
             .store(SOURCE_HTTP_CHUNK, std::sync::atomic::Ordering::SeqCst);
-        self
+    }
+
+    pub(crate) fn vod_producer_args(
+        &self,
+        args: &[String],
+        source: &std::path::Path,
+        original_descriptors: &[i32],
+    ) -> Vec<String> {
+        let args = source_args(args, source, original_descriptors, Some(self.url()));
+        // Independent demuxers can alternate header, index and media reads on
+        // this one source. A seek discards the shared window, but its issued
+        // bytes still count against the startup burst and the transfer grant.
+        if args
+            .windows(2)
+            .filter(|pair| pair[0] == "-i" && pair[1] == self.url())
+            .count()
+            > 1
+        {
+            self.limit_to_transport_chunk();
+        }
+        args
     }
     /// Internal qualification control; no host tuning or Developer switch.
     /// Set before passing the URL to a child. Both candidates remain bounded.
@@ -717,7 +742,6 @@ impl SourceInput {
     pub(crate) fn source_len(&self) -> u64 {
         self.state.len
     }
-    #[cfg(target_os = "linux")]
     pub(crate) fn source_object_version(&self) -> Option<String> {
         // The fence's lock is held across each positioned read of the source
         // (`read_source`), so on a hung mount it is held for as long as the
@@ -779,6 +803,18 @@ impl SourceInput {
         self.observer_publication = Some(publication);
         Some(update)
     }
+    #[cfg(unix)]
+    pub(crate) fn has_background_budget(
+        &self,
+        expected: Arc<crate::background_jobs::SourceReadBudget>,
+    ) -> bool {
+        let expected: Arc<dyn SourceInputByteBudget> = expected;
+        self.state
+            .background_budget
+            .as_ref()
+            .is_some_and(|budget| Arc::ptr_eq(budget, &expected))
+    }
+
     pub(crate) fn foreground_observer(&self) -> Option<SourceObserver> {
         self.state.observer.clone()
     }
@@ -813,19 +849,30 @@ impl SourceInput {
                 tracing::warn!(%error,"source input listener owner ended; joining descriptor reads");
             }
         }
-        let permit = Arc::clone(&self.state.read_slot)
-            .acquire_owned()
+        let result = async {
+            let permit = Arc::clone(&self.state.read_slot)
+                .acquire_owned()
+                .await
+                .map_err(std::io::Error::other)?;
+            let state = Arc::clone(&self.state);
+            plurx_core::media_io::blocking(move || {
+                let _permit = permit;
+                drop(state.source.lock().expect("source input").take());
+                drop(state.custody.lock().expect("source custody").take());
+            })
             .await
-            .map_err(std::io::Error::other)?;
-        let state = Arc::clone(&self.state);
-        plurx_core::media_io::blocking(move || {
-            let _permit = permit;
-            drop(state.source.lock().expect("source input").take());
-            drop(state.custody.lock().expect("source custody").take());
-        })
-        .await
-        .map_err(std::io::Error::other)?;
-        Ok(())
+            .map_err(std::io::Error::other)
+        }
+        .await;
+        if let Err(error) = &result {
+            if let Some(keeper) = plurx_core::process::bounded::original_keeper() {
+                keeper.retain_uncertainty(
+                    plurx_core::process::bounded::OriginalWorkUncertainty::RuntimeUnavailable,
+                );
+            }
+            tracing::warn!(%error, "original source input closure remains uncertain");
+        }
+        result
     }
     pub(crate) fn cleanup_pending(mut self) {
         drop(self.observer_publication.take());

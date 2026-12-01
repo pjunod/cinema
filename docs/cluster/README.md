@@ -14,7 +14,7 @@ failures.
 
 | File | Answers | |
 |---|---|---|
-| [STANDALONE-SQLITE-PORT.md](STANDALONE-SQLITE-PORT.md) | How standalone becomes native SQLite with no Raft through a Local facade backend, and the slice and file-ownership plan. | open |
+| [STANDALONE-SQLITE-PORT.md](STANDALONE-SQLITE-PORT.md) | How standalone becomes native SQLite with no Raft through a Local facade backend, and the slice and file-ownership plan. | built |
 | [CLUSTER-TIMING-BOUNDED-FIXES.md](CLUSTER-TIMING-BOUNDED-FIXES.md) | How delayed activation consumes one lease and optional reconciliation cannot starve renewal. | built |
 | [VOTER-TIMING-OBSERVATION-BUILD.md](VOTER-TIMING-OBSERVATION-BUILD.md) | Passive voter timing instrumentation, bounded collection and limits. | open |
 | [C4-PREVOTE-BUILD.md](C4-PREVOTE-BUILD.md) | C4 remedy from measured voter stalls: OpenRaft pre-vote, so a stalled voter cannot depose a healthy leader; negotiated per Raft stream. | open |

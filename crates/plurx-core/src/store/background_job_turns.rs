@@ -14,7 +14,25 @@ pub(super) fn catalog(conn: &rusqlite::Connection) -> Result<Vec<(String, String
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn expected_catalog(live_titles: bool) -> Result<Vec<(String, String)>, StoreError> {
+/// The held-translation viewer view reads `subtitles.ai.v1` (AI subtitles T2).
+pub(super) const AI_AUTHORITY_MIGRATION: &str = include_str!("background_job_turns_v3.sql");
+/// Catalog generations, in order: v124 original, v136 live titles, v145 AI
+/// subtitles authority.
+pub(super) const ORIGINAL: u8 = 0;
+pub(super) const LIVE_TITLES: u8 = 1;
+pub(super) const AI_AUTHORITY: u8 = 2;
+pub(super) const CURRENT: u8 = AI_AUTHORITY;
+
+/// The migrations that lead from `generation` to [`CURRENT`].
+#[cfg(feature = "hiqlite-store")]
+pub(super) fn migrations_after(generation: u8) -> Vec<&'static str> {
+    [LIVE_TITLE_MIGRATION, AI_AUTHORITY_MIGRATION]
+        .into_iter()
+        .skip(usize::from(generation))
+        .collect()
+}
+
+pub(super) fn expected_catalog(generation: u8) -> Result<Vec<(String, String)>, StoreError> {
     let conn = rusqlite::Connection::open_in_memory()?;
     conn.execute_batch(
         "CREATE TABLE background_jobs(id TEXT);
@@ -22,33 +40,46 @@ pub(super) fn expected_catalog(live_titles: bool) -> Result<Vec<(String, String)
         CREATE TABLE background_source_custody(custody_id TEXT);",
     )?;
     conn.execute_batch(SCHEMA)?;
-    if live_titles {
-        conn.execute_batch(LIVE_TITLE_MIGRATION)?;
+    for migration in [LIVE_TITLE_MIGRATION, AI_AUTHORITY_MIGRATION]
+        .into_iter()
+        .take(usize::from(generation))
+    {
+        conn.execute_batch(migration)?;
     }
     catalog(&conn)
 }
 
 pub(super) fn verify_catalog(
     conn: &rusqlite::Connection,
-    live_titles: bool,
+    generation: u8,
 ) -> Result<(), StoreError> {
-    let installed = catalog(conn)?;
-    let expected = expected_catalog(live_titles)?;
-    // The v136 predecessor check runs before the source-lease expand and
-    // stays exact. After it, the expand replaces four dispatch objects with
-    // their root-keyed forms; accept exactly those, as the replicated
-    // installer does, and nothing else.
-    let accepted = if live_titles {
-        super::source_leases::accepts_extension_shape(&installed, &expected)
-    } else {
-        installed == expected
-    };
-    if !accepted {
+    if !accepts_catalog(&catalog(conn)?, generation)? {
         return Err(StoreError::Migration(
             "incompatible dispatch turn schema".into(),
         ));
     }
     Ok(())
+}
+
+pub(super) fn accepts_catalog(
+    installed: &[(String, String)],
+    generation: u8,
+) -> Result<bool, StoreError> {
+    let expected = expected_catalog(generation)?;
+    if generation == ORIGINAL {
+        return Ok(installed == expected);
+    }
+    // The lease migrations replace four dispatch objects, while the subtitle
+    // migration only replaces the translation viewer. Verify that view against
+    // its own generation before checking the leased shapes of the other objects.
+    let is_translation_viewer =
+        |(name, _): &(String, String)| name == "dispatch_turn_translation_viewer";
+    let (installed_viewer, installed): (Vec<_>, Vec<_>) =
+        installed.iter().cloned().partition(is_translation_viewer);
+    let (expected_viewer, expected): (Vec<_>, Vec<_>) =
+        expected.into_iter().partition(is_translation_viewer);
+    Ok(installed_viewer == expected_viewer
+        && super::source_leases::accepts_extension_shape(&installed, &expected))
 }
 
 pub(super) async fn advertise<T: QueueSql>(
@@ -133,6 +164,8 @@ mod tests {
         // This binary's claim statement reads source leases; give the deployed
         // schema the same lease objects as every other v1-era claim fixture.
         crate::store::source_leases::install_for_fixture(&db);
+        db.execute_batch(crate::store::subtitle_translation_schema::FINISH_MIGRATION)
+            .expect("subtitle finish-demand objects used by the current claim SQL");
         db.execute_batch(r#"
             INSERT INTO libraries(id,name,kind,paths) VALUES(1,'Movies','movies','["/media"]');
             INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie');
@@ -165,7 +198,7 @@ mod tests {
             .expect("upgrade with pending work");
         // The hand-made lease fixture keeps v124's library-resources view, so
         // compare exactly the two objects the v136 step publishes.
-        let published = expected_catalog(true).expect("published v136 catalog");
+        let published = expected_catalog(LIVE_TITLES).expect("published v136 catalog");
         let installed = catalog(&db).expect("upgraded catalog");
         for name in ["dispatch_turn_job", "dispatch_turn_protected_jobs"] {
             let row = |rows: &[(String, String)]| rows.iter().find(|(n, _)| n == name).cloned();
@@ -198,5 +231,21 @@ mod tests {
             )
             .expect("held classification");
         assert_eq!(held, 1);
+    }
+
+    #[test]
+    fn dispatch_catalog_requires_the_right_translation_viewer_on_leased_shapes() {
+        let db = SqliteStore::open_migrated_through(141).expect("contracted lease schema");
+        verify_catalog(&db, LIVE_TITLES).expect("source-lease predecessor");
+        assert!(verify_catalog(&db, CURRENT).is_err());
+
+        db.execute_batch(AI_AUTHORITY_MIGRATION)
+            .expect("AI subtitles dispatch migration");
+        verify_catalog(&db, CURRENT).expect("source leases and AI subtitles");
+        assert!(verify_catalog(&db, LIVE_TITLES).is_err());
+
+        db.execute_batch("DROP VIEW dispatch_turn_translation_viewer;")
+            .expect("remove viewer authority");
+        assert!(verify_catalog(&db, CURRENT).is_err());
     }
 }

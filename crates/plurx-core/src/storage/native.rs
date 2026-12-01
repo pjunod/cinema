@@ -157,6 +157,34 @@ pub struct NativeStoreHandle {
     pub data_dir: PathBuf,
     pub directory_lock: NativeDirectoryLock,
     pub source_authority: crate::sharing_source_sessions::LocalSourceAuthority,
+    resource_custody_startup_consumed: bool,
+}
+
+impl NativeStoreHandle {
+    /// Open resource custody once using the lock this runtime actually holds.
+    pub fn resource_custody_options(
+        &mut self,
+        data_dir: PathBuf,
+        excluded_roots: Vec<PathBuf>,
+        installation: crate::resource_custody::InstallationContext,
+    ) -> Result<crate::resource_custody::OpenOptions, StoreError> {
+        if self.resource_custody_startup_consumed {
+            return Err(StoreError::Migration(
+                "resource custody startup owner already consumed".into(),
+            ));
+        }
+        self.resource_custody_startup_consumed = true;
+        crate::resource_custody::OpenOptions::from_daemon_startup(
+            data_dir,
+            excluded_roots,
+            installation,
+            crate::adaptive_resources::runtime::daemon_owner(
+                self.identity.node_id.clone(),
+                self.identity.instance_id.clone(),
+            ),
+            &self.directory_lock._file,
+        )
+    }
 }
 
 pub(crate) struct NativeStoreParts {
@@ -233,6 +261,7 @@ pub async fn open_native_store_at_locked(
         data_dir: canonical,
         directory_lock,
         source_authority,
+        resource_custody_startup_consumed: false,
     })
 }
 
@@ -263,36 +292,9 @@ pub(super) async fn open_validated_native_parts(
     Ok((canonical, generation, parts))
 }
 
-/// Entries a single-node replicated (Hiqlite) installation leaves in its data
-/// directory. Their presence without a native manifest means this directory was
-/// last owned by the one-voter cluster runtime that standalone used to run.
-/// The pre-activation `plurx.db` is listed because activation retained it as a
-/// rollback source: it is stale, and must never be adopted as current data.
-const LEGACY_CLUSTER_MARKERS: [&str; 5] = [
-    "hiqlite",
-    "hiqlite.incoming",
-    "hiqlite-activated.json",
-    "hiqlite-activation.in-progress",
-    "migration",
-];
-const LEGACY_CLUSTER_ENTRIES: [&str; 14] = [
-    "hiqlite",
-    "hiqlite.incoming",
-    "hiqlite.before-readdress",
-    "hiqlite-activated.json",
-    "hiqlite-activation.in-progress",
-    "hiqlite-readdress.json",
-    "migration",
-    "membership.json",
-    "secret_raft",
-    "secret_api",
-    DATABASE_FILENAME,
-    "plurx.db-wal",
-    "plurx.db-shm",
-    "plurx.db-journal",
-];
-/// Prefix of the directory that receives a retired single-node cluster root.
-pub const RETIRED_CLUSTER_PREFIX: &str = "retired-cluster-";
+pub use super::native_retirement::{
+    has_cluster_admission, legacy_retirement_in_progress, RETIRED_CLUSTER_PREFIX,
+};
 
 /// Decide whether this directory may be opened as native storage.
 ///
@@ -315,6 +317,11 @@ fn validate_native_authority(data_dir: &Path) -> Result<(), StoreError> {
     }
     match StorageManifest::read(data_dir)? {
         Some(manifest) if manifest.mode == StorageMode::Sqlite => {
+            if legacy_retirement_in_progress(data_dir)? {
+                return Err(StoreError::Migration(
+                    "native authority conflicts with unfinished legacy retirement".to_owned(),
+                ));
+            }
             manifest.validate_sqlite(data_dir)?;
             let path = data_dir.join(super::identity::NODE_ID_FILENAME);
             let node = super::identity::read_node_id(&path)
@@ -330,111 +337,13 @@ fn validate_native_authority(data_dir: &Path) -> Result<(), StoreError> {
             "this directory is owned by clustered storage".to_owned(),
         )),
         None => {
-            if let Some(retired) = retire_legacy_cluster_root(data_dir)? {
+            if let Some(retired) = super::native_retirement::retire_legacy_cluster_root(data_dir)? {
                 tracing::warn!(data_dir = %data_dir.display(), retired = %retired.display(),
                     "moved a single-node cluster data root aside; standalone starts with empty native storage");
             }
             Ok(())
         }
     }
-}
-
-/// Legacy installations may have durable cluster admission even when the
-/// current configuration uses defaults. Read only the bounded ownership
-/// records under the directory lock; the database remains unopened.
-pub fn has_cluster_admission(lock: &NativeDirectoryLock) -> Result<bool, StoreError> {
-    use super::mode::{owned_path, read_record};
-
-    #[derive(serde::Deserialize)]
-    struct Admission {
-        admitted_role: Option<String>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct Peer {
-        raft_address: String,
-        api_address: String,
-    }
-    impl Peer {
-        fn is_private_loopback(&self) -> bool {
-            [&self.raft_address, &self.api_address]
-                .into_iter()
-                .all(|address| {
-                    address
-                        .parse::<std::net::SocketAddr>()
-                        .is_ok_and(|address| address.ip().is_loopback())
-                })
-        }
-    }
-    #[derive(serde::Deserialize)]
-    struct Membership {
-        local: Peer,
-        bootstrap: Vec<Peer>,
-        join_token_digest: Option<String>,
-        role: Option<String>,
-    }
-
-    let root = lock.data_dir();
-    let readdress = owned_path(root, Path::new("hiqlite-readdress.json"))?;
-    if readdress
-        .try_exists()
-        .map_err(|error| io("inspecting", &readdress, error))?
-    {
-        return Ok(true);
-    }
-    for name in [
-        "hiqlite/activation.json",
-        "hiqlite.incoming/activation.json",
-    ] {
-        let marker = owned_path(root, Path::new(name))?;
-        if read_record::<Admission>(&marker)?.is_some_and(|row| row.admitted_role.is_some()) {
-            return Ok(true);
-        }
-    }
-    let membership: Option<Membership> = read_record(&root.join("membership.json"))?;
-    Ok(membership.is_some_and(|row| {
-        row.join_token_digest.is_some()
-            || row.role.as_deref().is_some_and(|role| role != "voter")
-            || !row.local.is_private_loopback()
-            || row.bootstrap.len() > 1
-            || row.bootstrap.iter().any(|peer| !peer.is_private_loopback())
-    }))
-}
-
-/// Move a single-node replicated root aside. Returns where it went, or `None`
-/// when the directory holds no such root.
-fn retire_legacy_cluster_root(data_dir: &Path) -> Result<Option<PathBuf>, StoreError> {
-    let mut legacy = false;
-    for name in LEGACY_CLUSTER_MARKERS {
-        let path = data_dir.join(name);
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => legacy = true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io("inspecting storage authority", &path, error)),
-        }
-    }
-    if !legacy {
-        return Ok(None);
-    }
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| io("reading clock for", data_dir, error))?
-        .as_millis();
-    let retired = data_dir.join(format!("{RETIRED_CLUSTER_PREFIX}{millis}"));
-    std::fs::create_dir(&retired)
-        .map_err(|error| io("creating retired cluster directory", &retired, error))?;
-    for name in LEGACY_CLUSTER_ENTRIES {
-        let from = data_dir.join(name);
-        match std::fs::symlink_metadata(&from) {
-            Ok(_) => super::durability::rename(&from, &retired.join(name))
-                .map_err(|error| io("retiring", &from, error))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io("inspecting", &from, error)),
-        }
-    }
-    super::durability::directory_barrier(data_dir)
-        .map_err(|error| io("syncing", data_dir, error))?;
-    Ok(Some(retired))
 }
 
 pub(super) async fn open_parts_at_retaining(
@@ -513,6 +422,36 @@ mod tests {
             std::fs::read(&target).expect("preserved sentinel"),
             b"preserve"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_resource_custody_retains_the_directory_lock_until_its_owner_drops() {
+        use crate::resource_custody::InstallationContext;
+
+        let root = tempfile::tempdir().expect("native store directory");
+        let mut handle = open_native_store_at(root.path(), &root.path().join("credentials.key"))
+            .await
+            .expect("native store");
+        let options = handle
+            .resource_custody_options(
+                root.path().to_owned(),
+                Vec::new(),
+                InstallationContext::FirstInstallation,
+            )
+            .expect("custody options from the real owner");
+        assert!(handle
+            .resource_custody_options(
+                root.path().to_owned(),
+                Vec::new(),
+                InstallationContext::FirstInstallation
+            )
+            .is_err());
+        handle.sqlite.close().await.expect("close native store");
+        drop(handle);
+        assert!(NativeDirectoryLock::try_acquire(root.path()).is_err());
+        drop(options);
+        assert!(NativeDirectoryLock::try_acquire(root.path()).is_ok());
     }
 
     #[tokio::test]

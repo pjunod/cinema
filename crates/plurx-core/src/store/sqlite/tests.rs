@@ -877,9 +877,15 @@ async fn v6_rebuild_preserves_everything() {
     // v140/v141 expand and contract the source-lease catalog.
     // v142 freezes M7 protocols and candidate slots, v143 records each title
     // generation's outcome, and v144 preserves superseded rate-admission evidence.
-    // v145 records native storage identity and generation.
+    // v145/v146 apply the AI setting to dispatch and playback continuity.
+    // v147 adds durable finish intent and saved AI subtitle tracks.
+    // v148 brings the same viewer authority to source-lease arbitration.
+    // v149 freezes the byte identity of offline stored subtitles.
+    // v150 repairs the legacy settings fold for previously upgraded installations.
+    // v151 keeps a viewer's Prepare request on the title demand row.
+    // v152 records native storage identity and generation.
     assert_eq!(
-        version, 145,
+        version, 152,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2277,6 +2283,120 @@ fn v39_to_v41_add_annotations_and_widen_analysis_without_losing_requests() {
             1,
             "missing {table}"
         );
+    }
+}
+
+#[test]
+fn published_v144_m7_history_survives_the_ai_subtitle_upgrade() {
+    use crate::store::{dv_m7_attempts, dv_m7_outcomes, subtitle_translation_schema};
+
+    let db = SqliteStore::open_migrated_through(144).expect("published M7 database");
+    dv_m7_attempts::verify_sqlite(&db).expect("published M7 attempts and supersessions");
+    dv_m7_outcomes::verify_sqlite(&db).expect("published M7 outcomes");
+    subtitle_translation_schema::verify_authority_predecessor(&db)
+        .expect("published translation schema before AI authority and finish");
+    db.execute(
+        "INSERT INTO dv_m7_candidate_attempts_v1(source_sha256,protocol_sha256,recipe_sha256,maximum_attempts)
+         VALUES(printf('%064x',1),printf('%064x',2),printf('%064x',3),1)",
+        [],
+    )
+    .expect("record a pre-upgrade M7 protocol");
+
+    SqliteStore::migrate(&db).expect("upgrade the published M7 database");
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .expect("upgraded version"),
+        SQLITE_SCHEMA_VERSION
+    );
+    dv_m7_attempts::verify_sqlite(&db).expect("same M7 attempts and supersessions");
+    dv_m7_outcomes::verify_sqlite(&db).expect("same M7 outcomes");
+    subtitle_translation_schema::verify_sqlite(&db).expect("current AI finish schema");
+    assert!(db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM dv_m7_candidate_attempts_v1
+             WHERE source_sha256=printf('%064x',1) AND protocol_sha256=printf('%064x',2)
+               AND recipe_sha256=printf('%064x',3) AND maximum_attempts=1 AND slots_json='[]')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .expect("pre-upgrade M7 protocol"));
+}
+
+#[test]
+fn development_native_v145_keeps_its_binding_through_the_published_migrations() {
+    for resumed_after_published_v145 in [false, true] {
+        let db = SqliteStore::open_migrated_through(144).expect("native v145 predecessor");
+        db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+            .expect("install development native schema");
+        let binding = (
+            "instance-a",
+            "node-a",
+            "6ed0a76c-ee57-4eaa-86fe-59b765050da0",
+        );
+        db.execute(
+            "INSERT INTO storage_identity VALUES (1, ?1, ?2, ?3)",
+            params![binding.0, binding.1, binding.2],
+        )
+        .expect("bind development native authority");
+        if resumed_after_published_v145 {
+            SqliteStore::apply_next_migration_for_test(&db).expect("replay published v145");
+        } else {
+            db.pragma_update(None, "user_version", 145)
+                .expect("stamp development native v145");
+        }
+
+        SqliteStore::migrate(&db).expect("upgrade development native schema");
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("upgraded version"),
+            SQLITE_SCHEMA_VERSION
+        );
+        let actual: (String, String, String) = db
+            .query_row(
+                "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("preserved native binding");
+        assert_eq!(
+            (actual.0.as_str(), actual.1.as_str(), actual.2.as_str()),
+            binding
+        );
+    }
+}
+
+#[test]
+fn source_lease_ai_authority_requires_the_contracted_marker() {
+    for corrupt_marker in [
+        "UPDATE source_lease_schema SET version=2;",
+        "DELETE FROM source_lease_schema;",
+    ] {
+        let db = SqliteStore::open_migrated_through(147).expect("contracted lease predecessor");
+        let predecessor = catalogue(&db).expect("predecessor catalog");
+        db.execute_batch(corrupt_marker)
+            .expect("damage the predecessor marker");
+        assert!(matches!(
+            SqliteStore::apply_next_migration_for_test(&db),
+            Err(StoreError::Migration(message)) if message.contains("AI authority predecessor")
+        ));
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("unchanged schema version"),
+            147
+        );
+        assert_eq!(catalogue(&db).expect("unchanged catalog"), predecessor);
+
+        db.execute_batch(
+            "DELETE FROM source_lease_schema; INSERT INTO source_lease_schema VALUES(1,3);",
+        )
+        .expect("restore the contracted marker");
+        SqliteStore::apply_next_migration_for_test(&db).expect("apply v148 after repair");
+        db.execute_batch(corrupt_marker)
+            .expect("damage the current marker");
+        assert!(matches!(
+            SqliteStore::migrate(&db),
+            Err(StoreError::Migration(message)) if message.contains("AI authority schema")
+        ));
     }
 }
 

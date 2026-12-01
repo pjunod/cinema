@@ -170,5 +170,9 @@ required-features = ["cluster-integration-tests"]
 name = "sharing_daemon_restart"
 required-features = ["cluster"]
 
+[[test]]
+name = "adaptive_two_node"
+required-features = ["cluster-integration-tests"]
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 wat = "=1.261.0"

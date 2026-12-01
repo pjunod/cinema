@@ -75,6 +75,11 @@ use crate::store::telemetry::{NETWORK_PRIORS_V2_SCHEMA, PLAYBACK_EVENTS_SCHEMA};
 pub(crate) const OFFLINE_AUDIO_RECIPE_COLUMN: &str =
     "ALTER TABLE offline_packages ADD COLUMN audio_recipe TEXT;";
 pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
+pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
+const _: () = assert!(migration_is(
+    OFFLINE_STORED_SUBTITLE_SCHEMA,
+    super::OFFLINE_STORED_SUBTITLE_COLUMN,
+));
 
 /// Whether migration `version` (1-based, as stored in `user_version`) is
 /// exactly `sql`. Used by the compile-time assertions below so a schema
@@ -149,12 +154,17 @@ const _: () = assert!(
     "QUALITY_LEDGER_SQLITE_SCHEMA does not name its migration"
 );
 
+const NATIVE_AUTHORITY_VERSION: i64 = 152;
+const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
+const _: () = assert!(migration_is(
+    NATIVE_AUTHORITY_VERSION,
+    NATIVE_AUTHORITY_SCHEMA
+));
+
 /// Ordered, append-only migration list. `PRAGMA user_version` tracks the last
 /// applied index + 1. Never edit an entry that has shipped — append instead.
 /// Visible to the import inventory guard, which needs to know which migration
 /// first creates each table it plans to read.
-pub(crate) const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
-
 pub(crate) const MIGRATIONS: &[&str] = &[
     // v1: settings KV — the seed of all replicated durable state.
     "CREATE TABLE settings (
@@ -1398,8 +1408,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::dv_m7_outcomes::SCHEMA,
     // v144: preserve the legacy rate-admission outcome and candidate ledger.
     super::dv_m7_attempts::SQLITE_SUPERSESSION_MIGRATION,
-    // v145: native storage authority: the database's own identity and
-    // generation, which the native storage manifest binds.
+    // v145: a held translation's viewer follows `subtitles.ai.v1` authority.
+    super::background_job_turns::AI_AUTHORITY_MIGRATION,
+    // v146: translation continuity capture follows `subtitles.ai.v1` authority.
+    super::subtitle_translation_schema::AUTHORITY_MIGRATION,
+    // v147: each new AI audio start can finish independently of live viewers.
+    super::subtitle_translation_schema::FINISH_MIGRATION,
+    // v148: source lease arbitration uses the AI subtitle viewer authority.
+    super::source_leases::AI_AUTHORITY_MIGRATION,
+    // v149: freeze the selected saved subtitle in offline package receipts.
+    super::OFFLINE_STORED_SUBTITLE_COLUMN,
+    // v150: repair installations that activated AI authority before folding old settings.
+    "-- The checked legacy settings bridge is installed by apply_migration_step.",
+    // v151: a viewer's Prepare request on the title's demand row.
+    super::dv_title_jobs::MIGRATION_V4,
+    // v152: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
 ];
 
@@ -1508,13 +1531,16 @@ fn item_from_row(row: &Row<'_>, base: usize) -> rusqlite::Result<Item> {
 // failure records the file with `ProbeResult::default()`, leaving the raw JSON
 // null and every media column empty. Selected as a column so callers can tell
 // "we have no details" from "the details say nothing".
-const FILE_COLS: &str = "id, item_id, path, size, mtime, duration_ms, container, video_codec, \
+const FILE_COLS: &str = concat!(
+    "id, item_id, path, size, mtime, duration_ms, container, video_codec, \
      video_profile, width, height, bit_depth, hdr, bitrate, audio_streams, \
      subtitle_streams, scanned_at, hdr_format, audio_offset_ms, \
      (probe_json IS NOT NULL), \
      dv_profile, dv_level, dv_bl_compat_id, dv_el_present, dv_rpu_present, \
      video_codec_tag, field_order, \
-     max_cll, max_fall, mastering_max_luminance, luminance_source, downloaded_subtitles";
+     max_cll, max_fall, mastering_max_luminance, luminance_source, ",
+    super::downloaded_subtitles::file_track_projection!()
+);
 
 fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
     let path: String = row.get(2)?;
@@ -1925,6 +1951,46 @@ impl SqliteStore {
         }
     }
 
+    fn contracted_source_lease_schema_matches(
+        conn: &Connection,
+        ai_authority: bool,
+    ) -> Result<bool, StoreError> {
+        use super::source_leases;
+        let shape = catalogue(conn)?;
+        if source_leases::version(&shape)? != Some(3)
+            || source_leases::ai_authority_installed(&shape)? != ai_authority
+        {
+            return Ok(false);
+        }
+        Ok(conn.query_row(
+            "SELECT count(*)=1 AND count(*) FILTER (WHERE singleton=1 AND version=3)=1
+             FROM source_lease_schema",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn native_authority_schema_exists(conn: &Connection) -> Result<bool, StoreError> {
+        let shape: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT type, sql FROM sqlite_schema WHERE name = 'storage_identity' COLLATE NOCASE",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match shape {
+            None => Ok(false),
+            Some((kind, Some(sql)))
+                if kind == "table" && sql == NATIVE_AUTHORITY_SCHEMA.trim_end_matches(';') =>
+            {
+                Ok(true)
+            }
+            Some(_) => Err(StoreError::Migration(
+                "incompatible native storage identity schema".into(),
+            )),
+        }
+    }
+
     /// Apply one migration step and stamp its `user_version` in the same
     /// transaction. Dropping the uncommitted transaction on any error rolls
     /// the DDL and the marker back together. A step whose shape a published
@@ -1956,7 +2022,10 @@ impl SqliteStore {
                 super::subtitle_managed_schema::verify_publish_predecessor(&tx)?;
             }
             if version == 136 {
-                super::background_job_turns::verify_catalog(&tx, false)?;
+                super::background_job_turns::verify_catalog(
+                    &tx,
+                    super::background_job_turns::ORIGINAL,
+                )?;
             }
             if version == super::subtitle_managed_schema::FILE_ROOT_MIGRATION_VERSION {
                 super::subtitle_managed_schema::verify_file_root_predecessor(&tx)?;
@@ -1964,8 +2033,36 @@ impl SqliteStore {
             if version == 138 {
                 super::analysis_source_scope::verify_predecessor(&tx)?;
             }
-            tx.execute_batch(sql)
-                .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
+            if version == 145 || version == 150 {
+                super::ai_subtitle_compat::install_sqlite(&tx)?;
+            }
+            if version == 145 {
+                super::background_job_turns::verify_catalog(
+                    &tx,
+                    super::background_job_turns::LIVE_TITLES,
+                )?;
+            }
+            if version == 146 {
+                super::subtitle_translation_schema::verify_authority_predecessor(&tx)?;
+            }
+            if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
+                super::subtitle_translation_schema::verify_finish_predecessor(&tx)?;
+            }
+            if version == 148 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
+                return Err(StoreError::Migration(
+                    "incompatible source lease AI authority predecessor".into(),
+                ));
+            }
+            if version != NATIVE_AUTHORITY_VERSION || !Self::native_authority_schema_exists(&tx)? {
+                tx.execute_batch(sql)
+                    .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
+            }
+            if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
+                tx.execute(
+                    super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS,
+                    [],
+                )?;
+            }
         }
         if version == 133 {
             super::delegation::verify_sqlite(&tx)?;
@@ -2027,6 +2124,18 @@ impl SqliteStore {
         // table is genuinely there.
         let current = if current == 45 && !Self::fragment_index_outcomes_table_exists(conn)? {
             44
+        } else if current == 145 && Self::native_authority_schema_exists(conn)? {
+            // Native development builds installed the identity table at v145.
+            // Replay the published v145 only while its predecessor viewer is
+            // still installed. A restart after replay sees the published viewer
+            // at the same marker. In either case v152 keeps the original binding.
+            use super::background_job_turns as turns;
+            if turns::accepts_catalog(&turns::catalog(conn)?, turns::LIVE_TITLES)? {
+                144
+            } else {
+                turns::verify_catalog(conn, turns::CURRENT)?;
+                current
+            }
         } else {
             current
         };
@@ -2069,10 +2178,20 @@ impl SqliteStore {
             tracing::info!(version, "applied schema migration");
         }
 
-        super::background_job_turns::verify_catalog(conn, true)?;
+        super::background_job_turns::verify_catalog(conn, super::background_job_turns::CURRENT)?;
+        if !Self::contracted_source_lease_schema_matches(conn, true)? {
+            return Err(StoreError::Migration(
+                "source lease AI authority schema is incomplete".into(),
+            ));
+        }
+        super::ai_subtitle_compat::verify_sqlite(conn)?;
         super::subtitle_managed_schema::verify_sqlite(conn)?;
         super::subtitle_translation_schema::verify_sqlite(conn)?;
         super::library_annotations_schema::verify_sqlite(conn)?;
+        super::resource_settings_schema::install_sqlite(conn)?;
+        super::adaptive_resource_attempts::schema::install_sqlite_checked(conn)?;
+        super::adaptive_resource_attempts::source_scope::install_sqlite(conn)?;
+        super::encoded_output_publications::install_sqlite(conn)?;
         super::library_curation_schema::verify_sqlite(conn)?;
         super::dv_title_jobs_schema::verify_sqlite(conn)?;
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
@@ -2084,6 +2203,11 @@ impl SqliteStore {
         super::analysis_source_scope::verify_sqlite(conn)?;
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
+        if !Self::native_authority_schema_exists(conn)? {
+            return Err(StoreError::Migration(
+                "missing native storage identity schema".into(),
+            ));
+        }
 
         // First startup: mint the permanent instance id.
         let existing: Option<String> = conn
@@ -2559,6 +2683,51 @@ impl MetricsStore for SqliteStore {
 
 #[async_trait]
 impl SettingsStore for SqliteStore {
+    async fn resource_capacity_snapshot(
+        &self,
+    ) -> Result<Option<crate::resource_settings::CapacitySnapshot>, StoreError> {
+        self.with_read_txn(super::resource_settings_schema::sqlite_snapshot)
+            .await
+    }
+
+    async fn put_resource_capacity(
+        &self,
+        update: &crate::resource_settings::CapacityUpdate,
+    ) -> Result<bool, StoreError> {
+        let update = update.clone();
+        self.with_conn(move |conn| {
+            use super::resource_settings_schema as schema;
+            let tx = conn.unchecked_transaction()?;
+            let snapshot = schema::sqlite_snapshot(&tx)?.ok_or_else(|| {
+                StoreError::Migration("adaptive resource settings schema unavailable".into())
+            })?;
+            if snapshot.revision != update.expected_revision {
+                return Ok(false);
+            }
+            let writes = update.writes(&snapshot)?;
+            let claim = uuid::Uuid::new_v4().to_string();
+            let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+            if tx.execute(schema::CLAIM_SQL, params![claim, update.expected_revision])? != 1 {
+                return Ok(false);
+            }
+            for (key, value) in writes {
+                if tx.execute(schema::WRITE_SQL, params![key, value, now, claim])? != 1 {
+                    return Err(StoreError::Database(
+                        "resource settings guarded write did not apply".into(),
+                    ));
+                }
+            }
+            if tx.execute(schema::CLEAR_CLAIM_SQL, [claim])? != 1 {
+                return Err(StoreError::Database(
+                    "resource settings claim did not settle".into(),
+                ));
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         self.with_conn(|conn| {
             conn.query_row("SELECT 1", [], |_| Ok(()))?;
@@ -2583,6 +2752,7 @@ impl SettingsStore for SqliteStore {
     }
 
     async fn get_or_init_setting(&self, key: &str, seed: &str) -> Result<String, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let key = key.to_owned();
         let seed = seed.to_owned();
         self.with_conn(move |conn| {
@@ -2670,6 +2840,7 @@ impl SettingsStore for SqliteStore {
     }
 
     async fn put_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let key = key.to_owned();
         let value = value.to_owned();
         self.with_conn(move |conn| {
@@ -2686,6 +2857,7 @@ impl SettingsStore for SqliteStore {
     }
 
     async fn put_setting_if_absent(&self, key: &str, value: &str) -> Result<bool, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let key = key.to_owned();
         let value = value.to_owned();
         self.with_conn(move |conn| {
@@ -2707,6 +2879,7 @@ impl SettingsStore for SqliteStore {
         expected_item_id: i64,
         fence: &ArtworkRepairFence,
     ) -> Result<bool, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let key = key.to_owned();
         let value = value.to_owned();
         let fence = fence.clone();
@@ -2754,6 +2927,7 @@ impl SettingsStore for SqliteStore {
     }
 
     async fn put_settings(&self, values: &[(&str, &str)]) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys(values.iter().map(|(key, _)| *key))?;
         let values = values
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
@@ -2807,6 +2981,10 @@ impl SettingsStore for SqliteStore {
             if current != expected_generation {
                 return Ok(false);
             }
+            let ai = generation_key == super::ai_subtitles::SETTINGS_GENERATION_KEY;
+            if ai {
+                tx.execute(super::ai_subtitle_compat::BEGIN_MIRROR, [])?;
+            }
             for (key, value) in values {
                 tx.execute(
                     "INSERT INTO settings (key, value, updated_at)
@@ -2815,6 +2993,9 @@ impl SettingsStore for SqliteStore {
                         SET value = excluded.value, updated_at = unixepoch()",
                     params![key, value],
                 )?;
+            }
+            if ai {
+                tx.execute(super::ai_subtitle_compat::END_MIRROR, [])?;
             }
             tx.commit()?;
             Ok(true)
@@ -2857,8 +3038,14 @@ impl SqliteStore {
                 through_version.to_string(),
             ));
         }
-        for sql in MIGRATIONS.iter().take(through_version) {
-            conn.execute_batch(&format!("BEGIN;\n{sql}\nCOMMIT;"))?;
+        for (index, sql) in MIGRATIONS.iter().take(through_version).enumerate() {
+            let tx = conn.unchecked_transaction()?;
+            if index + 1 == 145 || index + 1 == 150 {
+                super::ai_subtitle_compat::install_sqlite(&tx)
+                    .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+            }
+            tx.execute_batch(sql)?;
+            tx.commit()?;
         }
         conn.pragma_update(None, "user_version", through_version as i64)
     }

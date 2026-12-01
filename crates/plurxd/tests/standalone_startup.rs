@@ -131,6 +131,10 @@ async fn standalone_starts_real_playback_with_local_authority() {
 
     let root = tempfile::tempdir().expect("playback fixture");
     let data = root.path().join("data");
+    let old_store = data.join("hiqlite");
+    plurx_core::testfixtures::legacy_private_singleton(&data);
+    let legacy_image = "hiqlite/state_machine/db/plurx.db";
+    let original = std::fs::read(data.join(legacy_image)).expect("legacy fixture bytes");
     let media = root.path().join("media");
     std::fs::create_dir(&media).expect("library directory");
     let movie = media.join("Standalone Qualification.mkv");
@@ -154,6 +158,7 @@ async fn standalone_starts_real_playback_with_local_authority() {
         .arg("--config")
         .arg(&config)
         .arg("run")
+        .env("RUST_LOG", "info,plurxd::transcode::local_direct=debug")
         .current_dir(root.path())
         .stdin(std::process::Stdio::null())
         .stderr(log.try_clone().expect("combined daemon log"))
@@ -224,6 +229,7 @@ async fn standalone_starts_real_playback_with_local_authority() {
         assert!(Instant::now() < deadline, "fixture file was not scanned");
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
+    assert_eq!(direct_play_bytes(&client, &base).await, 0);
     let response = client
         .get(format!("{base}/api/v1/files/{file_id}/direct"))
         .bearer_auth(token)
@@ -231,9 +237,15 @@ async fn standalone_starts_real_playback_with_local_authority() {
         .send()
         .await
         .expect("start direct playback");
-    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        let status = response.status();
+        let error = response.text().await.expect("read playback refusal");
+        let log = std::fs::read_to_string(&log_path).expect("fixture daemon log");
+        panic!("direct playback returned {status}: {error}\n{log}");
+    }
     let bytes = response.bytes().await.expect("streamed media bytes");
     assert_eq!(bytes, std::fs::read(&movie).expect("fixture data")[..1024]);
+    assert_eq!(direct_play_bytes(&client, &base).await, 1024);
 
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -255,7 +267,30 @@ async fn standalone_starts_real_playback_with_local_authority() {
         .expect("read active manifest")
         .expect("active manifest");
     assert_eq!(manifest.mode, StorageMode::Sqlite);
-    assert!(!data.join("hiqlite").exists());
+    assert!(!old_store.exists());
+    let retired = std::fs::read_dir(&data)
+        .expect("native data directory")
+        .map(|entry| entry.expect("storage entry"))
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(plurx_core::storage::native::RETIRED_CLUSTER_PREFIX)
+        })
+        .expect("retired private singleton")
+        .path();
+    assert_eq!(
+        std::fs::read(retired.join(legacy_image)).expect("retired legacy image"),
+        original
+    );
+    assert_eq!(
+        std::fs::read(retired.join("plurx.db")).expect("retired rollback image"),
+        b"preserve the rollback source"
+    );
+    let log = std::fs::read_to_string(&log_path).expect("startup log");
+    assert!(log.contains(data.to_str().expect("original path")));
+    assert!(log.contains(retired.to_str().expect("retired path")));
+    assert!(!log.contains("lost quorum"));
 }
 
 async fn playback_json(
@@ -275,4 +310,23 @@ async fn playback_json(
         .json()
         .await
         .expect("decode playback fixture response")
+}
+
+async fn direct_play_bytes(client: &reqwest::Client, base: &str) -> u64 {
+    client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .expect("metrics request")
+        .error_for_status()
+        .expect("metrics available")
+        .text()
+        .await
+        .expect("metrics text")
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("plurx_delivered_bytes_total{method=\"direct_play\"} ")
+                .and_then(|value| value.parse().ok())
+        })
+        .expect("direct play bytes counter")
 }

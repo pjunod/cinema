@@ -1557,6 +1557,16 @@
   .vbadge.dv{color:#c99a2b;border-color:color-mix(in srgb,#c99a2b 52%,transparent);background:color-mix(in srgb,#c99a2b 15%,transparent)}
   .vbadge.audio{color:#7f8fe0;border-color:color-mix(in srgb,#7f8fe0 46%,transparent);background:color-mix(in srgb,#7f8fe0 14%,transparent)}
   .vbadge.enh,.vbadge.tonemap{color:color-mix(in srgb,var(--enhance) 74%,var(--text));border-color:color-mix(in srgb,var(--enhance) 50%,transparent);background:color-mix(in srgb,var(--enhance) 14%,transparent)}
+  /* The one pending-enhancement chip and its stage popover (a native
+     disclosure, so it opens from the keyboard). Flat, hairline rows. */
+  .enh-stages{position:relative;display:inline-block}
+  .enh-stages>summary{list-style:none;cursor:pointer}
+  .enh-stages>summary::-webkit-details-marker{display:none}
+  .enh-stages .enh-ring{display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;vertical-align:-1px}
+  @media (prefers-reduced-motion:no-preference){.enh-stages .enh-ring{animation:enh-spin 1.2s linear infinite}}
+  @keyframes enh-spin{to{transform:rotate(360deg)}}
+  .enh-stages .enh-pop{position:absolute;right:0;top:calc(100% + 8px);z-index:5;width:300px;padding:10px 14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;text-align:left}
+  .enh-stages .enh-reason{margin:6px 0 0;font-size:12px;color:var(--muted)}
   /* Downgraded: the source grade named on the chip is NOT what is on screen.
      Keeps the coloured border so it still reads as the same badge, drops the
      tint, and dims the icon and the source half — the "→ SDR" suffix stays
@@ -1602,14 +1612,46 @@
   .specs .trkfold .trkmore{color:var(--muted);font-size:12px;white-space:nowrap}
   .specs .trkfold .trkrest{margin-top:6px}
   .specs .langnote{color:var(--muted);font-size:12px;margin-top:4px}
-  .specs .plays-on{list-style:none;margin:0;padding:0;display:grid;gap:2px}
-  .specs .plays-on li{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
-  .specs .plays-on li span:last-child{color:var(--good)}
-  .specs .plays-on li.plays-caution span:last-child{color:var(--warn)}
+  /* Labelled facts: a value over a small label, wrapping as a row of cells.
+     Never a dot-separated string (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md). */
+  .specs .facts{display:flex;flex-wrap:wrap;gap:6px 20px;min-width:0}
+  .specs .fact{display:flex;flex-direction:column;min-width:0}
+  .specs .fact .fv{font-weight:500;color:var(--text);white-space:nowrap}
+  .specs .fact .fl{font-size:11px;color:var(--muted)}
+  .specs .fact.dv .fv{color:#c99a2b}
+  .specs .fact.wide{flex:1 1 220px}
+  .specs .fact.wide .fv{white-space:normal;word-break:break-all;font-weight:400;color:var(--muted)}
+  /* The Picture row: what plays now, what an enhancement adds, Prepare under
+     it, and the stage timeline behind a native disclosure. Flat, hairline. */
+  .specs .pic{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0}
+  .specs details.pic>summary{list-style:none;cursor:pointer}
+  .specs details.pic>summary::-webkit-details-marker{display:none}
+  .specs details.pic>summary{display:flex;flex-direction:column;gap:2px}
+  .specs .pic-next{color:var(--muted);font-size:12.5px}
+  .specs .pic-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;vertical-align:1px}
+  .specs .pic-dot.enh{background:var(--enhance)}
+  .specs .pic-dot.wait{border:1.5px solid var(--warn)}
+  .specs .pic-dot.run{background:var(--warn)}
+  .specs .pic-dot.off{border:1.5px solid var(--muted)}
+  .specs .pic-act{background:none;border:0;padding:0 0 0 14px;min-height:32px;color:var(--accent);font:inherit;font-weight:500;cursor:pointer}
+  .specs .pic-act::after{content:" ›"}
+  .specs .pic-act:disabled{color:var(--muted);cursor:default}
+  .stages{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column}
+  .stages .stg{display:grid;grid-template-columns:16px minmax(0,1fr) auto;column-gap:10px;padding:7px 0;border-bottom:1px solid var(--line);font-size:13px;align-items:start}
+  .stages .stg:last-child{border-bottom:0}
+  .stages .stg .m{width:10px;height:10px;border-radius:50%;border:1.5px solid var(--line);margin-top:4px}
+  .stages .stg.done .m{background:var(--good);border-color:var(--good)}
+  .stages .stg.current .m{background:var(--enhance);border-color:var(--enhance);box-shadow:0 0 0 4px color-mix(in srgb,var(--enhance) 18%,transparent)}
+  .stages .stg.todo{color:var(--muted)}
+  .stages .stg .d{display:block;color:var(--muted);font-size:12px}
+  .stages .stg .r{font-size:12px;white-space:nowrap}
   /* Pre-play pickers. Deliberately inside the version block: the tracks belong
      to one file, and a multi-version item must not offer one item-wide choice
      that half its files cannot honour. */
   .preplay{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+  /* The job view behind View job: one flat column, hairline stages. */
+  .enh-work{max-width:560px;margin:24px auto;padding:0 16px;display:flex;flex-direction:column;gap:14px}
+  .enh-work h1{margin:0;font-size:22px}
   .preplay .pprow{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}
   .preplay .ppfield{display:flex;flex-direction:column;gap:4px;min-width:0}
   .preplay label{color:var(--muted);font-size:12px}
@@ -4146,3 +4188,57 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .swatch input:checked+span{border-color:var(--text)}
 .swatch input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+
+#ptimeline::after {
+  content: "";
+  position: absolute;
+  left: var(--ai-caption-start, 0%);
+  width: calc(var(--ai-caption-progress, 0%) - var(--ai-caption-start, 0%));
+  height: 2px;
+  bottom: 0;
+  background: #64c790;
+  pointer-events: none;
+}
+.ai-caption-item,
+.ai-caption-item [data-ai-caption-actions] {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+#subtitle-preferences,
+#ai-subtitle-settings {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+#subtitle-preferences > .tog,
+#ai-subtitle-settings > .tog {
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+.ai-subtitle-quality {
+  border: 0;
+  min-width: 0;
+  margin: 16px 0 0;
+}
+.ai-subtitle-quality legend {
+  font-size: inherit;
+  font-weight: 600;
+}
+.ai-subtitle-quality-options {
+  display: inline-flex;
+  gap: 4px;
+}
+.ai-subtitle-quality-options label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+}
+.ai-subtitle-quality-options input {
+  margin: 0;
+  accent-color: var(--accent);
+}

@@ -6,6 +6,15 @@
 //! path from a held current-directory descriptor, one component at a time
 //! with `openat(O_NOFOLLOW)` and keep the resulting descriptor as authority.
 
+pub mod publication;
+pub mod sync_files;
+
+/// Fixed metadata names a finite artifact directory may publish and sync.
+/// Core `OutputKey` naming maps its three metadata keys to exactly these
+/// names, so secure publication and sync accept the same set.
+pub const FIXED_METADATA_NAMES: [&str; 3] =
+    ["identity.json", "encoded-process", "complete-v1.json"];
+
 use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
 use std::io;
@@ -544,6 +553,36 @@ impl SecureDirectory {
         })
         .await
         .map_err(io::Error::other)?
+    }
+
+    /// Create a new regular child under this held directory. The caller
+    /// owns the private stage and must flush the writer before publication.
+    pub async fn create_write_child(&self, name: &str) -> io::Result<tokio::fs::File> {
+        let directory = Arc::clone(&self.file);
+        let name = name.to_owned();
+        let file = tokio::task::spawn_blocking(move || {
+            let name = child_name(&name)?;
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    // openat takes the mode through a C variadic argument.
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(unsafe { File::from_raw_fd(fd) })
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(tokio::fs::File::from_std(file))
     }
 
     /// Append bytes to an existing regular child and durably flush them while
@@ -1229,6 +1268,20 @@ fn count_directory_capability(
 pub fn directory_identity_nofollow_blocking(path: &Path) -> io::Result<FileIdentity> {
     let directory = open_directory_nofollow_blocking(path)?;
     file_identity(&directory)
+}
+
+/// Inspect an ancestor's identity and permissions without granting a directory
+/// capability. Custody must include `/` in its retained ancestry, while the
+/// ordinary directory-open APIs deliberately refuse filesystem-root authority.
+pub(crate) fn directory_ancestor_metadata_nofollow_blocking(
+    path: &Path,
+) -> io::Result<(FileIdentity, u32)> {
+    let directory = if path == Path::new("/") {
+        File::from(root_directory()?)
+    } else {
+        open_directory_nofollow_blocking(path)?
+    };
+    Ok((file_identity(&directory)?, directory.metadata()?.mode()))
 }
 
 /// Return the held directory and parent inode chain through the current mount
@@ -3662,6 +3715,32 @@ mod tests {
                 .expect("placed bytes"),
             b"segment"
         );
+    }
+
+    #[test]
+    fn root_ancestor_metadata_preserves_root_capability_and_symlink_refusals() {
+        use super::*;
+        let (identity, mode) = directory_ancestor_metadata_nofollow_blocking(Path::new("/"))
+            .expect("root ancestry metadata");
+        let root = File::open("/").expect("independent root inspection");
+        assert!(identity.same_inode(std_file_identity(&root).expect("same root identity")));
+        assert_eq!(mode, root.metadata().expect("root mode").mode());
+        assert!(open_directory_nofollow_blocking(Path::new("/")).is_err());
+        assert!(directory_identity_nofollow_blocking(Path::new("/")).is_err());
+        assert!(directory_ancestor_metadata_nofollow_blocking(Path::new("/tmp/../")).is_err());
+        let fixture = tempfile::tempdir().expect("ancestor no-follow fixture");
+        let fixture_root =
+            std::fs::canonicalize(fixture.path()).expect("canonical fixture ancestry");
+        let actual = fixture_root.join("actual");
+        std::fs::create_dir(&actual).expect("actual directory");
+        std::fs::create_dir(actual.join("child")).expect("actual nested directory");
+        directory_ancestor_metadata_nofollow_blocking(&actual).expect("actual directory metadata");
+        directory_ancestor_metadata_nofollow_blocking(&actual.join("child"))
+            .expect("actual nested directory metadata");
+        let alias = fixture_root.join("alias");
+        std::os::unix::fs::symlink(&actual, &alias).expect("ancestor alias fixture");
+        assert!(directory_ancestor_metadata_nofollow_blocking(&alias).is_err());
+        assert!(directory_ancestor_metadata_nofollow_blocking(&alias.join("child")).is_err());
     }
 
     /// `readdir` reports end-of-directory and a failed read the same way. On a

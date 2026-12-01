@@ -29,8 +29,6 @@ use sha2::{Digest, Sha256};
 
 use crate::cluster::coordination::{removed_job_owner_key, ClusterJobAuthority};
 use crate::domain::{OfflinePackage, OfflineRemovalPlanEntry, OfflineRemovalReport};
-#[cfg(test)]
-use crate::store::CacheAdminMutationClaim;
 use crate::store::{
     ArtworkRepairFence, Store, AUTH_LEARNER_PROTOCOL, AUTH_PROTOCOL_MAX, AUTH_PROTOCOL_MIN,
     AUTH_SCHEMA_VERSION,
@@ -1096,6 +1094,49 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
 ];
 
 const ACTIVITY_AUTH_WINDOW_MS: i64 = crate::cluster::timing::proofs::ACTIVITY_AUTH_WINDOW_MS;
+/// Exact existing membership objects needed by the adaptive outage boundary.
+/// Reuse their owning definitions; do not infer this capability from a table
+/// name, session principal layout, clock comparison or membership generation.
+pub(crate) fn adaptive_outage_schema_guard() -> String {
+    const NAMES: &[&str] = &[
+        "cluster_node_maintenance",
+        "cluster_operation_leases",
+        "cluster_operation_lease_releases",
+        "cluster_operation_lease_intents",
+        "cluster_operation_lease_insert_intent_guard",
+        "cluster_operation_lease_update_intent_guard",
+        "cluster_operation_lease_delete_intent_guard",
+        "cluster_operation_lease_heartbeat_expiry",
+    ];
+    let guards = MEMBERSHIP_SCHEMA
+        .iter()
+        .chain(
+            [
+                REQUIRE_OPERATION_LEASE_INSERT_INTENT_SQL,
+                REQUIRE_OPERATION_LEASE_UPDATE_INTENT_SQL,
+                REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL,
+            ]
+            .iter(),
+        )
+        .filter_map(|sql| {
+            let canonical = sql.replace(" IF NOT EXISTS", "");
+            let words = canonical.split_whitespace().collect::<Vec<_>>();
+            let kind = *words.get(1)?;
+            let name = words.get(2)?.split('(').next()?;
+            NAMES.contains(&name).then(|| {
+                format!(
+            "EXISTS(SELECT 1 FROM sqlite_master WHERE type='{}' AND name='{}' AND sql='{}')",
+            kind.to_ascii_lowercase(), name, canonical.replace('\'', "''")
+        )
+            })
+        })
+        .collect::<Vec<_>>();
+    if guards.len() != NAMES.len() {
+        return "0".into();
+    }
+    guards.join(" AND ")
+}
+
 const ACTIVITY_AUTH_CONTEXT: &[u8] = b"plurx-internal-activity-v1";
 const INTERNAL_PEER_AUTH_CONTEXT: &[u8] = b"plurx-internal-peer-request-v1";
 const MAX_ACTIVITY_PEERS: usize = MAX_COMMITTED_ROSTER_MEMBERS;
@@ -3054,6 +3095,19 @@ async fn floor_advisory_key(
 }
 
 impl SourceAdmissionMembers {
+    /// Dynamic heap capacities retained by this concrete membership snapshot.
+    /// Callers count inline layout and any shared owner separately.
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .members_json
+            .capacity()
+            .checked_add(self.membership_log_json.capacity())?;
+        if let Some(fingerprint) = &self.purpose_master_fingerprint {
+            bytes = bytes.checked_add(fingerprint.capacity())?;
+        }
+        Some(bytes)
+    }
+
     /// Actual identity captured by the production membership observation.
     /// Source assignment still correlates this identity in its committing SQL.
     pub(crate) fn actual_local_raft_id(&self) -> u64 {

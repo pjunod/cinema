@@ -1,4 +1,3 @@
-
 /// P1-6. The successor resumes **where the viewer is**, not at the
 /// predecessor's original start and not at its fetch frontier.
 ///
@@ -354,9 +353,9 @@ fn preparation_row(
         ..staged_candidate_request()
     };
     let response = StartResponse {
-            processed_upgrade: None,
-            enhancement: None,
-            effective_processing: None,
+        processed_upgrade: None,
+        enhancement: None,
+        effective_processing: None,
         delivered_audio: None,
         quality_catalog_status: None,
         display_aware_auto_protocol: Some("route-v1".to_owned()),
@@ -512,9 +511,9 @@ async fn activate_superseding_route(
         request: request.clone(),
     };
     let start = StartResponse {
-            processed_upgrade: None,
-            enhancement: None,
-            effective_processing: None,
+        processed_upgrade: None,
+        enhancement: None,
+        effective_processing: None,
         delivered_audio: None,
         quality_catalog_status: None,
         display_aware_auto_protocol: Some("route-v1".to_owned()),
@@ -849,8 +848,8 @@ async fn delivery_preparation_says_offered_with_the_prepare_action() {
         &staged_predecessor_recipe(&route),
         &crate::transcode::SessionRequest {
             dv_processing_destination: None,
-        retain_output: None,
-        dv_refit_digest: None,
+            retain_output: None,
+            dv_refit_digest: None,
             continuous_media: None,
             quality_catalog: None,
             candidate_context: None,
@@ -932,8 +931,8 @@ async fn delivery_preparation_says_none_when_the_slot_is_empty() {
         &staged_predecessor_recipe(&route),
         &crate::transcode::SessionRequest {
             dv_processing_destination: None,
-        retain_output: None,
-        dv_refit_digest: None,
+            retain_output: None,
+            dv_refit_digest: None,
             continuous_media: None,
             quality_catalog: None,
             candidate_context: None,
@@ -1387,8 +1386,8 @@ async fn a_committed_successor_survives_the_predecessors_retirement() {
         &staged_predecessor_recipe(&route),
         &crate::transcode::SessionRequest {
             dv_processing_destination: None,
-        retain_output: None,
-        dv_refit_digest: None,
+            retain_output: None,
+            dv_refit_digest: None,
             continuous_media: None,
             quality_catalog: None,
             candidate_context: None,
@@ -1487,76 +1486,200 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
     let dir = crate::test_tempdir().expect("state dir");
     let playback = unique_playback_id("processed-commit-provenance");
     let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
-    let old = fixture.store.get_file(fixture.file_id()).await.expect("source read").expect("source");
+    let old = fixture
+        .store
+        .get_file(fixture.file_id())
+        .await
+        .expect("source read")
+        .expect("source");
     let mut dv = dolby_vision_p7_file().dolby_vision;
     dv.el_present = Some(true);
     dv.rpu_present = Some(true);
-    fixture.store.upsert_file(old.item_id, old.path.to_str().expect("source path"), old.size, old.mtime,
-        &plurx_core::domain::ProbeResult {
-            duration_ms: old.duration_ms,
-            container: Some("mkv".into()), video_codec: Some("hevc".into()),
-            video_profile: Some("Main 10".into()), width: Some(3840), height: Some(2160),
-            bit_depth: Some(10), hdr: Some("smpte2084".into()), dolby_vision: dv,
-            audio_streams: vec![plurx_core::domain::AudioStream {
-                index: 2, codec: "eac3".into(), channels: Some(6), sample_rate: Some(48_000),
-                channel_layout: Some("5.1".into()), language: None, title: None, default: true,
-            }],
-            ..Default::default()
-        }).await.expect("source DV metadata");
-    fixture.store.put_setting(keys::DV_HDR_PROCESSING, "1").await.expect("processing enabled");
-    let snapshot = fixture.store.playback_planning_snapshot(fixture.file_id(), &crate::transcode::QUALITY_PLANNING_KEYS)
-        .await.expect("planning read").expect("planning snapshot");
+    fixture
+        .store
+        .upsert_file(
+            old.item_id,
+            old.path.to_str().expect("source path"),
+            old.size,
+            old.mtime,
+            &plurx_core::domain::ProbeResult {
+                duration_ms: old.duration_ms,
+                container: Some("mkv".into()),
+                video_codec: Some("hevc".into()),
+                video_profile: Some("Main 10".into()),
+                width: Some(3840),
+                height: Some(2160),
+                bit_depth: Some(10),
+                hdr: Some("smpte2084".into()),
+                dolby_vision: dv,
+                audio_streams: vec![plurx_core::domain::AudioStream {
+                    index: 2,
+                    codec: "eac3".into(),
+                    channels: Some(6),
+                    sample_rate: Some(48_000),
+                    channel_layout: Some("5.1".into()),
+                    language: None,
+                    title: None,
+                    default: true,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("source DV metadata");
+    fixture
+        .store
+        .put_setting(keys::DV_HDR_PROCESSING, "1")
+        .await
+        .expect("processing enabled");
+    let snapshot = fixture
+        .store
+        .playback_planning_snapshot(fixture.file_id(), &crate::transcode::QUALITY_PLANNING_KEYS)
+        .await
+        .expect("planning read")
+        .expect("planning snapshot");
     let source = &snapshot.file;
-    let caps = caps_v2(r#"{"v":2,"video":[{"codec":"hevc","profiles":["main10"],"dv_profiles":[8],"present":["sdr","pq"],"max_width":3840,"max_height":2160,"max_frame_rate":{"numerator":24,"denominator":1}}],
+    let caps = caps_v2(
+        r#"{"v":2,"video":[{"codec":"hevc","profiles":["main10"],"dv_profiles":[8],"present":["sdr","pq"],"max_width":3840,"max_height":2160,"max_frame_rate":{"numerator":24,"denominator":1}}],
         "containers":["mkv","mp4"],"transports":["hls"],"dv_transport":"hls","hls_hevc_sample_entries":["hvc1"],"audio":["aac","eac3"],
         "audio_sinks":[{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]},
-            {"codec":"eac3","max_channels":6,"sample_rates_hz":[48000],"passthrough":true}]}"#);
+            {"codec":"eac3","max_channels":6,"sample_rates_hz":[48000],"passthrough":true}]}"#,
+    );
     let body = CreateSession {
-            processed_upgrade: None, playback_id: playback.clone(), copy: Some(true), audio: Some(2), caps: Some(caps.clone()), ..bare_create() };
-    let query = body.selection_catalog_request(source, &caps, body.reviewed_copy_scope(None));
-    assert!(query.copy_contract.is_some(), "the source route really is Copy");
-    let candidate = QualityCandidate {
-        id: CandidateId::for_recipe_digest([0xa7; 32]), recipe_digest: [0xa7; 32],
-        route: CandidateRoute::Encode, planned_codec: Some("hevc".into()), processed_dv: true,
-        normalized_geometry: true, width: 3840, height: 2160, target_height: 2160,
-        average_bps: Some(12_000_000), peak_bps: Some(18_000_000), grade: OutputGrade::Hdr10,
-        decoder_compatible: true, complete_cache: false, sustainable: true,
+        processed_upgrade: None,
+        playback_id: playback.clone(),
+        copy: Some(true),
+        audio: Some(2),
+        caps: Some(caps.clone()),
+        ..bare_create()
     };
-    let claim = AudioClaim::from_caps(&caps).expect("audio caps").expect("audio claim");
-    let audio = plurx_core::playback::audio::resolve_audio(source.audio_streams.first(), &claim.profile(), AudioRoute::EncodedVod, 0);
+    let query = body.selection_catalog_request(source, &caps, body.reviewed_copy_scope(None));
+    assert!(
+        query.copy_contract.is_some(),
+        "the source route really is Copy"
+    );
+    let candidate = QualityCandidate {
+        id: CandidateId::for_recipe_digest([0xa7; 32]),
+        recipe_digest: [0xa7; 32],
+        route: CandidateRoute::Encode,
+        planned_codec: Some("hevc".into()),
+        processed_dv: true,
+        normalized_geometry: true,
+        width: 3840,
+        height: 2160,
+        target_height: 2160,
+        average_bps: Some(12_000_000),
+        peak_bps: Some(18_000_000),
+        grade: OutputGrade::Hdr10,
+        decoder_compatible: true,
+        complete_cache: false,
+        sustainable: true,
+    };
+    let claim = AudioClaim::from_caps(&caps)
+        .expect("audio caps")
+        .expect("audio claim");
+    let audio = plurx_core::playback::audio::resolve_audio(
+        source.audio_streams.first(),
+        &claim.profile(),
+        AudioRoute::EncodedVod,
+        0,
+    );
     let mut context = TranscodeManager::candidate_context(&candidate);
     context.catalog_query = Some(query.clone());
     context.canonical_caps = Some(caps.clone());
     context.planning_binding = Some(crate::media_pool::PlanningBinding::from_snapshot(&snapshot));
     context.planning_snapshot = Some(Arc::new(snapshot.clone()));
     let processed = crate::transcode::SessionRequest {
-        file_id: source.id, playback_id: playback.clone(), kind: SessionKind::Transcode { height: 2160 },
-        audio_index: Some(2), audio_claim: Some(claim), audio_delivery: Some(audio),
-        hdr10: true, dv_processing_destination: Some(DvDestination::Hdr10),
-        candidate_context: Some(Box::new(context)), ..staged_candidate_request()
+        file_id: source.id,
+        playback_id: playback.clone(),
+        kind: SessionKind::Transcode { height: 2160 },
+        audio_index: Some(2),
+        audio_claim: Some(claim),
+        audio_delivery: Some(audio),
+        hdr10: true,
+        dv_processing_destination: Some(DvDestination::Hdr10),
+        candidate_context: Some(Box::new(context)),
+        ..staged_candidate_request()
     };
-    fixture.state.transcode.remember_processed_candidate(&processed);
-    assert!(fixture.state.transcode.processed_quality_descriptions(&snapshot, &query)
-        .iter().any(|row| row.id == candidate.id), "the actual description cache holds the recipe");
-    let decoder = crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 1).expect("decoder snapshot");
+    fixture
+        .state
+        .transcode
+        .remember_processed_candidate(&processed);
+    assert!(
+        fixture
+            .state
+            .transcode
+            .processed_quality_descriptions(&snapshot, &query)
+            .iter()
+            .any(|row| row.id == candidate.id),
+        "the actual description cache holds the recipe"
+    );
+    let decoder = crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 1)
+        .expect("decoder snapshot");
     let mut predecessor = staged_predecessor_recipe(&route);
     predecessor.decoder_caps = Some(decoder.clone());
-    fixture.state.transcode.vod_for_test().install_http_test_session(&session_id, source.clone(), dir.path()).await;
-    stage_prepared_successor(&fixture.state, &session_id, &route, &predecessor, &processed, Some(source),
-        AcceptedAsk { platform: None, prepared_proof: None, planning_registration: None, quality_intent: None,
-            planning_cancellation: None, film_time_ms: STAGED_ACCEPTED_FILM_TIME_MS, desired_digest: None }).await;
-    let staged = fixture.store.staged_media_session_for_playback(&route.principal, &playback).await
-        .expect("staged read").expect("successor staged");
-    let staged_route = fixture.store.media_session_route_by_incarnation(&staged.staged_incarnation_id).await
-        .expect("route read").expect("successor route");
-    let serialized: RemoteStartRequest = serde_json::from_str(&staged_route.recipe_json).expect("durable recipe");
-    assert!(matches!(serialized.request.kind, SessionKind::Transcode { .. }));
-    let retained = serialized.candidate_catalog.as_ref().expect("retained candidate").catalog_query.as_ref().expect("retained query");
-    assert_eq!(retained.copy_contract, query.copy_contract, "the durable Encode recipe retains its original Copy query");
-    assert_eq!(retained.caps.hls_hevc_sample_entries, caps.hls_hevc_sample_entries);
+    fixture
+        .state
+        .transcode
+        .vod_for_test()
+        .install_http_test_session(&session_id, source.clone(), dir.path())
+        .await;
+    stage_prepared_successor(
+        &fixture.state,
+        &session_id,
+        &route,
+        &predecessor,
+        &processed,
+        Some(source),
+        AcceptedAsk {
+            platform: None,
+            prepared_proof: None,
+            planning_registration: None,
+            quality_intent: None,
+            planning_cancellation: None,
+            film_time_ms: STAGED_ACCEPTED_FILM_TIME_MS,
+            desired_digest: None,
+        },
+    )
+    .await;
+    let staged = fixture
+        .store
+        .staged_media_session_for_playback(&route.principal, &playback)
+        .await
+        .expect("staged read")
+        .expect("successor staged");
+    let staged_route = fixture
+        .store
+        .media_session_route_by_incarnation(&staged.staged_incarnation_id)
+        .await
+        .expect("route read")
+        .expect("successor route");
+    let serialized: RemoteStartRequest =
+        serde_json::from_str(&staged_route.recipe_json).expect("durable recipe");
+    assert!(matches!(
+        serialized.request.kind,
+        SessionKind::Transcode { .. }
+    ));
+    let retained = serialized
+        .candidate_catalog
+        .as_ref()
+        .expect("retained candidate")
+        .catalog_query
+        .as_ref()
+        .expect("retained query");
+    assert_eq!(
+        retained.copy_contract, query.copy_contract,
+        "the durable Encode recipe retains its original Copy query"
+    );
+    assert_eq!(
+        retained.caps.hls_hevc_sample_entries,
+        caps.hls_hevc_sample_entries
+    );
 
     let mut request = control_request(route.incarnation_id.clone());
-    request.supported_actions = Some(vec![crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned()]);
+    request.supported_actions = Some(vec![
+        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned()
+    ]);
     let capabilities = request.capabilities.as_mut().expect("dynamic caps");
     capabilities.decoder_caps = Some(decoder);
     capabilities.max_height = 2160;
@@ -1569,18 +1692,32 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
     request.sequence = 2;
     request.capabilities = None;
     request.acknowledgement = Some(crate::playback_control::ActionAcknowledgement {
-        action_id: offered["action"]["action_id"].as_str().expect("action id").to_owned(),
+        action_id: offered["action"]["action_id"]
+            .as_str()
+            .expect("action id")
+            .to_owned(),
         state: crate::playback_control::AcknowledgementState::Committed,
-        buffered_through_ms: None, committed_media_origin_ms: offered["action"]["media_origin_ms"].as_i64(),
+        buffered_through_ms: None,
+        committed_media_origin_ms: offered["action"]["media_origin_ms"].as_i64(),
         first_frame_unix_ms: Some(unix_ms()),
     });
     let committed = accepted_exchange(&fixture, &route, &request).await;
     assert_eq!(committed["action"]["type"], "none");
-    let current = fixture.store.media_session_route_for_playback(&route.principal, &playback).await
-        .expect("current route read").expect("current route");
+    let current = fixture
+        .store
+        .media_session_route_for_playback(&route.principal, &playback)
+        .await
+        .expect("current route read")
+        .expect("current route");
     assert_eq!(current.incarnation_id, staged.staged_incarnation_id);
-    assert_eq!(current.state, "active", "commit must not abort the valid processed recipe as Replaced");
-    assert!(control_start_response(&current).is_some(), "the successor still advertises usable control");
+    assert_eq!(
+        current.state, "active",
+        "commit must not abort the valid processed recipe as Replaced"
+    );
+    assert!(
+        control_start_response(&current).is_some(),
+        "the successor still advertises usable control"
+    );
 }
 
 #[tokio::test]
@@ -2198,7 +2335,10 @@ async fn a_peer_without_prepared_capture_is_primed_without_a_capture_reservation
         .remove("prepared_output_capture");
     let older: crate::media_pool::MediaNodeSnapshot =
         serde_json::from_value(wire).expect("a pre-capture advertisement still parses");
-    state.media_pool.cache_snapshot_for_test(older.clone()).await;
+    state
+        .media_pool
+        .cache_snapshot_for_test(older.clone())
+        .await;
     assert!(state.media_pool.retained_output_receiver("worker").await);
     assert!(
         !successor_owner_captures_output(&state, "worker", Presentation::Vod, true).await,
@@ -2209,8 +2349,14 @@ async fn a_peer_without_prepared_capture_is_primed_without_a_capture_reservation
     let incarnation = uuid::Uuid::new_v4().to_string();
     let session = uuid::Uuid::new_v4().to_string();
     let request = |captures| {
-        serde_json::to_value(remote_prepare_request(&incarnation, &session, 7, 3, captures))
-            .expect("prepare request serializes")
+        serde_json::to_value(remote_prepare_request(
+            &incarnation,
+            &session,
+            7,
+            3,
+            captures,
+        ))
+        .expect("prepare request serializes")
     };
     let captures = successor_owner_captures_output(&state, "worker", Presentation::Vod, true).await;
     let to_older = request(captures);
@@ -2224,7 +2370,8 @@ async fn a_peer_without_prepared_capture_is_primed_without_a_capture_reservation
     let captures = successor_owner_captures_output(&state, "worker", Presentation::Vod, true).await;
     assert!(captures);
     assert_eq!(
-        request(captures)["expected_predecessor_owner_epoch"], 3,
+        request(captures)["expected_predecessor_owner_epoch"],
+        3,
         "a capture receiver is fenced on the admitted predecessor epoch"
     );
 }
@@ -2494,7 +2641,7 @@ fn prepared_audio_inherits_the_snapshot_and_refuses_channel_changes() {
     ];
     let mut predecessor = staged_candidate_request();
     predecessor.audio_index = Some(0);
-    predecessor.audio_claim = Some(AudioClaim {
+    predecessor.audio_claim = Some(AudioClaim { hls_truehd_sample_entry: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2569,7 +2716,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
     };
     predecessor.presentation = crate::transcode::Presentation::Vod;
     predecessor.audio_index = Some(0);
-    predecessor.audio_claim = Some(AudioClaim {
+    predecessor.audio_claim = Some(AudioClaim { hls_truehd_sample_entry: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2656,9 +2803,9 @@ async fn the_ingress_control_gate_answers_a_lost_owner_gone() {
             .replace("\"typeless_playlist\":true", "\"typeless_playlist\":false")
             .replace("\"user_id\":7", &format!("\"user_id\":{}", user.id)),
             response_json: serde_json::to_string(&StartResponse {
-            processed_upgrade: None,
-            enhancement: None,
-            effective_processing: None,
+                processed_upgrade: None,
+                enhancement: None,
+                effective_processing: None,
                 delivered_audio: None,
                 quality_catalog_status: None,
                 display_aware_auto_protocol: Some("route-v1".to_owned()),
@@ -3017,6 +3164,91 @@ fn activation_confirmation_rejects_a_takeover_epoch_with_reused_ids() {
         !route_matches_activation(&route, &activation),
         "a delayed epoch-one confirmation cannot adopt a same-id takeover"
     );
+}
+
+#[test]
+fn adopted_route_matches_its_attempt_ordinal_epoch_not_the_legacy_one() {
+    use plurx_core::store::adaptive_resource_attempts::{AttemptKey, RequestKey};
+    let key = AttemptKey {
+        request: RequestKey {
+            request_id: "adaptive-retry".to_owned(),
+            request_incarnation_id: uuid::Uuid::new_v4(),
+        },
+        attempt_id: uuid::Uuid::new_v4(),
+        route_incarnation_id: uuid::Uuid::new_v4(),
+        session_id: uuid::Uuid::new_v4(),
+        worker_node_id: "node-e".to_owned(),
+        owner_epoch: 2,
+        ordinal: 2,
+    };
+    let fingerprint = "e".repeat(64);
+    let response_json = r#"{"session":"adopted"}"#.to_owned();
+    let activation = MediaSessionActivation {
+        recovery_epoch: String::new(),
+        expected_desired_revision: None,
+        incarnation_id: key.route_incarnation_id.to_string(),
+        session_id: key.session_id.to_string(),
+        principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
+        playback_id: "adaptive-adoption".to_owned(),
+        expected_predecessor_incarnation_id: None,
+        fence_predecessor: true,
+        request_id: Some("adaptive-retry".to_owned()),
+        request_fingerprint: fingerprint.clone(),
+        owner_node_id: "node-e".to_owned(),
+        recipe_json: "{}".to_owned(),
+        response_json: response_json.clone(),
+        publication_ready_at_ms: MEDIA_SESSION_PUBLICATION_BLOCKED,
+        media_origin_ms: 0,
+        now_ms: unix_ms(),
+        lease_expires_at_ms: unix_ms() + 60_000,
+    };
+    let mut route = MediaSessionRoute {
+        recovery_epoch: String::new(),
+        incarnation_id: activation.incarnation_id.clone(),
+        session_id: activation.session_id.clone(),
+        principal: activation.principal.clone(),
+        playback_id: activation.playback_id.clone(),
+        request_fingerprint: fingerprint,
+        owner_node_id: "node-e".to_owned(),
+        owner_epoch: 2,
+        lease_expires_at_ms: unix_ms() + 60_000,
+        state: "active".to_owned(),
+        terminal_reason: None,
+        publication_ready_at_ms: 0,
+        recipe_json: "{}".to_owned(),
+        response_json,
+        produced_playable_through_ms: 0,
+        fetched_through_ms: 0,
+        media_origin_ms: 0,
+        media_sequence: 0,
+        discontinuity_sequence: 0,
+        updated_at_ms: unix_ms(),
+        drain_deadline_ms: None,
+    };
+    assert!(
+        route_matches_adoption(&route, &activation, &key),
+        "a retried candidate is adopted at its ordinal epoch"
+    );
+    assert!(
+        !route_matches_activation(&route, &activation),
+        "the legacy predicate still mints only epoch 1"
+    );
+    for wrong in [1, 3] {
+        route.owner_epoch = wrong;
+        assert!(
+            !route_matches_adoption(&route, &activation, &key),
+            "epoch {wrong} is not this attempt's route"
+        );
+    }
+    route.owner_epoch = 2;
+    let mut other = key.clone();
+    other.worker_node_id = "node-f".to_owned();
+    assert!(
+        !route_matches_adoption(&route, &activation, &other),
+        "another worker's key cannot adopt this route"
+    );
+    route.state = "ended".to_owned();
+    assert!(!route_matches_adoption(&route, &activation, &key));
 }
 
 #[test]

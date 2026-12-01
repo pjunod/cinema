@@ -97,6 +97,7 @@ impl RuntimeRecipe {
     /// run that cannot continue (ended, idle-expired, its helper gone) is
     /// killed and the window is rendered by a fresh run or a single helper,
     /// so a run never turns into a refused episode on its own account.
+    #[allow(clippy::too_many_arguments)] // one window's request, plan context and settlement
     pub(super) async fn render_window(
         &self,
         request: crate::dv_segment::StreamingSegmentRequest,
@@ -104,8 +105,23 @@ impl RuntimeRecipe {
         entry: &plurx_core::segplan::PlanEntry,
         following: &[plurx_core::segplan::PlanEntry],
         grid: plurx_core::transcode::VodFrameGrid,
+        original_settlement: Option<(&std::sync::atomic::AtomicBool, &mut bool)>,
         next_encoder: Option<(u32, Vec<String>)>,
     ) -> Result<WindowOutcome<PrivateWindow>, String> {
+        // An original preparation proves its native settlement window by
+        // window, and a run would outlive that proof (as it would a
+        // background caller's claim), so it always renders singly.
+        if original_settlement.is_some() {
+            self.window_run.end();
+            return run_private_window(
+                request,
+                registration_hook,
+                Launch::Single,
+                original_settlement,
+            )
+            .await
+            .map(|(outcome, _)| outcome);
+        }
         let window = request.window.ok_or("processed window has no bounds")?;
         let key = crate::dv_segment::request_key(&request)?;
         let frames = request.request.shape.max_frames;
@@ -137,10 +153,14 @@ impl RuntimeRecipe {
                 )
                 .await?;
             if continued {
-                let outcome =
-                    run_private_window(request, registration_hook, Launch::Continue(&mut run))
-                        .await
-                        .map(|(outcome, _)| outcome);
+                let outcome = run_private_window(
+                    request,
+                    registration_hook,
+                    Launch::Continue(&mut run),
+                    None,
+                )
+                .await
+                .map(|(outcome, _)| outcome);
                 if keeps_run(&outcome, run.has_more()) {
                     if let Some(prestart) = prestart {
                         run.prestart(prestart);
@@ -180,10 +200,11 @@ impl RuntimeRecipe {
             }
             _ => Launch::Single,
         };
-        let (outcome, run) = match run_private_window(request, registration_hook, launch).await {
-            Ok((outcome, run)) => (Ok(outcome), run),
-            Err(cause) => (Err(cause), None),
-        };
+        let (outcome, run) =
+            match run_private_window(request, registration_hook, launch, None).await {
+                Ok((outcome, run)) => (Ok(outcome), run),
+                Err(cause) => (Err(cause), None),
+            };
         if let Some(mut run) = run {
             if keeps_run(&outcome, run.has_more()) {
                 if let Some(prestart) = prestart {

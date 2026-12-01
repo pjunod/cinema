@@ -542,6 +542,43 @@ async fn heavy_background_admission_is_shared_and_released_with_its_guard() {
 }
 
 #[tokio::test]
+async fn speech_admission_retains_original_restart_barrier_through_last_owner() {
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let fence = crate::serving_fence::ServingFence::new(
+        plurx_core::cluster::migration::status::ReplicationMonitor::sqlite().metrics_handle(),
+    );
+    let (manager, _work, _cache) = cached_manager(&store);
+    let manager = manager.with_serving_authority(fence.authority());
+    let original = Arc::new(
+        manager
+            .admit_speech()
+            .await
+            .expect("actual speech admission"),
+    );
+    let retained = Arc::clone(&original);
+    assert_eq!(fence.restart_drain_status(0).await.admissions_in_flight, 1);
+    fence
+        .begin_restart_preparation_until(
+            u64::try_from(crate::state::clock_ms()).expect("positive current wall clock") + 60_000,
+        )
+        .await
+        .expect("actual restart fence");
+    drop(original);
+    assert_eq!(fence.restart_drain_status(0).await.admissions_in_flight, 1);
+    assert!(!fence.restart_drain_status(0).await.drained);
+    drop(retained);
+    assert_eq!(fence.restart_drain_status(0).await.admissions_in_flight, 0);
+    assert_eq!(manager.admissions.software_in_use(), 0);
+    assert!(manager.admit_speech().await.is_none());
+    assert!(manager
+        .admit_speech_queued(&tokio_util::sync::CancellationToken::new())
+        .await
+        .is_none());
+    assert!(!manager.background_worker_in_use());
+}
+
+#[tokio::test]
 async fn manual_library_turn_precedes_waiting_maintenance_and_yields_to_playback() {
     use std::{future::Future, task::Poll};
     let store: Arc<dyn Store> =
@@ -1902,7 +1939,7 @@ async fn what_the_producer_makes_is_what_a_playback_finds() {
     // computing the recipe from its own inputs, finds it. A real client:
     // web, Apple and Android all send audio sinks, so the lookup is typed
     // (D1, main-merge defects 2026-10-04).
-    let web = plurx_core::playback::audio::AudioClaim {
+    let web = plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
         decoders: vec!["aac".into(), "mp3".into()],
         sinks: ["aac", "mp3"]
             .into_iter()
@@ -2249,6 +2286,91 @@ async fn candidate_bound_start_honours_operator_cache_and_pacing_settings() {
     );
 }
 
+#[tokio::test]
+async fn rolling_capacity_uses_frozen_verified_modes_without_a_second_store_read() {
+    use plurx_core::resource_settings::{CapacityUpdate, LimitChoice};
+    use plurx_core::store::{CapacityInstallation, SqliteStore};
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let file_id = seed_file(&store).await;
+    store
+        .put_settings(&[(keys::MAX_HW_SESSIONS, "0"), (keys::SW_POOL_THREADS, "0")])
+        .await
+        .expect("legacy zeros");
+    let revision = store
+        .resource_capacity_snapshot()
+        .await
+        .expect("capacity")
+        .expect("installed")
+        .revision;
+    assert!(store
+        .put_resource_capacity(&CapacityUpdate {
+            expected_revision: revision,
+            hardware_sessions: Some(LimitChoice::Automatic),
+            software_pool_threads: Some(LimitChoice::Explicit { value: 0 }),
+        })
+        .await
+        .expect("chosen modes"));
+    let snapshot = store
+        .playback_planning_snapshot(file_id, &crate::transcode::QUALITY_PLANNING_KEYS)
+        .await
+        .expect("one full read")
+        .expect("file");
+    assert!(matches!(
+        snapshot.capacity.installation,
+        CapacityInstallation::Ready { .. }
+    ));
+    let binding = crate::media_pool::PlanningBinding::from_snapshot(&snapshot);
+    let candidate = plurx_core::playback::candidate::QualityCandidate {
+        processed_dv: false,
+        id: plurx_core::playback::candidate::CandidateId::for_recipe_digest([0x41; 32]),
+        recipe_digest: [0x41; 32],
+        route: plurx_core::playback::candidate::CandidateRoute::Encode,
+        planned_codec: None,
+        normalized_geometry: false,
+        width: 1280,
+        height: 720,
+        target_height: 720,
+        average_bps: None,
+        peak_bps: None,
+        grade: OutputGrade::Sdr,
+        decoder_compatible: true,
+        complete_cache: false,
+        sustainable: true,
+    };
+    let mut context = TranscodeManager::candidate_context(&candidate);
+    context.planning_snapshot = Some(Arc::new(snapshot));
+    // A later legacy write cannot alter a previously frozen candidate read.
+    store
+        .put_setting(keys::MAX_HW_SESSIONS, "0")
+        .await
+        .expect("later legacy write");
+    let (mgr, _work, _cache) = cached_manager(&store);
+    let inputs = mgr
+        .rolling_start_inputs(file_id, Some(&context), None)
+        .await
+        .expect("frozen inputs");
+    assert_eq!(inputs.capacity_limits(), (DEFAULT_MAX_HW_SESSIONS, 0));
+    assert_eq!(
+        inputs.settings[keys::MAX_HW_SESSIONS],
+        "0",
+        "rollback cache remains raw"
+    );
+    let current = mgr
+        .rolling_start_inputs(file_id, None, None)
+        .await
+        .expect("fresh single read");
+    assert_eq!(current.capacity_limits(), (0, 0));
+    let fresh = store
+        .playback_planning_snapshot(file_id, &crate::transcode::QUALITY_PLANNING_KEYS)
+        .await
+        .expect("snapshot")
+        .expect("file");
+    assert_ne!(
+        binding,
+        crate::media_pool::PlanningBinding::from_snapshot(&fresh)
+    );
+}
+
 /// An unfinished run keeps its claim and its bytes — and is never
 /// serveable.
 ///
@@ -2535,6 +2657,7 @@ async fn offline_preempts_speculation_and_resumes_its_published_part() {
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".to_owned(),
         estimated_bytes: 1_000_000,
         reserved_bytes: 1_100_000,

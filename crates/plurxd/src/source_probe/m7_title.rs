@@ -328,7 +328,10 @@ async fn raw_sha256(context: &TitleContext<'_>, source: &SourceFence) -> Result<
     // is refused whenever reader roots are configured (library media never
     // sits under the daemon's owned roots) and deferred every M7 title.
     let reopened = open_source_playback_fence(context.file, Some(source.object_version())).await?;
-    let mut reader = tokio::fs::File::from_std(reopened.handle);
+    let crate::fragment_index_cluster::SourceHandle::Legacy(handle) = reopened.handle else {
+        return Err("M7 raw hashing requires a freshly opened source fence".into());
+    };
+    let mut reader = tokio::fs::File::from_std(handle);
     let budget = context.fence.source_budget();
     let mut remaining = u64::try_from(context.file.size).map_err(|e| e.to_string())?;
     let mut digest = Sha256::new();
@@ -883,7 +886,7 @@ async fn undeclared_st2086_frames(
         serde_json::from_str(&context.demand.probe_json).map_err(string)?;
     let (video_index, stream) = selected_video_stream(&document)?;
     if !matches!(
-        crate::decode_facts::mastering::source_st2086(stream),
+        plurx_core::transcode::dv_processing::source_st2086(stream),
         Ok(None)
     ) {
         return Ok(None);
@@ -1016,7 +1019,7 @@ fn static_hdr_authority(
         EvaluationError::Unsupported("M7 selected source has no exact ST 2086 declarations".into())
     };
     let ((primaries_rgbw, max_1e4_nits, min_1e4_nits), source_observation_sha256) =
-        match crate::decode_facts::mastering::source_st2086(stream)
+        match plurx_core::transcode::dv_processing::source_st2086(stream)
             .map_err(EvaluationError::Unsupported)?
         {
             Some(declared) => (declared, probe_sha256),
@@ -1027,7 +1030,7 @@ fn static_hdr_authority(
                         "M7 source frame MDCV probe JSON: {error}"
                     ))
                 })?;
-                let observed = crate::decode_facts::mastering::source_st2086_from_frames(
+                let observed = plurx_core::transcode::dv_processing::source_st2086_from_frames(
                     stream,
                     &frames,
                     video_index,

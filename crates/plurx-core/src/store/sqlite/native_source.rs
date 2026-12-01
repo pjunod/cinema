@@ -34,13 +34,7 @@ impl SqliteStore {
             ).optional()?;
             match existing.as_deref() {
                 None => {
-                    // Run the same frozen Source-family and principal DDL as the
-                    // replicated installer, without its Raft markers or writes.
-                    for ddl in crate::store::sharing_source_sessions::layout_statements() {
-                        tx.execute_batch(&ddl)?;
-                    }
-                    tx.execute_batch(NATIVE_DISPATCH_GUARD_SCHEMA)?;
-                    tx.execute_batch(NATIVE_AUTHORITY_SCHEMA)?;
+                    crate::store::sharing_source_layout::rebuild_native_source_layout(&tx)?;
                 }
                 Some(NATIVE_AUTHORITY_SCHEMA) => {}
                 Some(_) => return Err(StoreError::Migration("unexpected native Source authority schema".into())),

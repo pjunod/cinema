@@ -3,43 +3,43 @@
     "table": "01 candidate admission",
     "source": "crates/plurxd/src/background_jobs.rs",
     "anchor": "pub(crate) async fn claim_library(",
-    "sha256": "e06180976f85cefeabfe55d199a9231a1ae5fb243bc8687a771c8155a3be9026"
+    "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "02 claim ambiguity deadline",
     "source": "crates/plurxd/src/background_jobs.rs",
     "anchor": "async fn claim_with_resolution_inner(",
-    "sha256": "e06180976f85cefeabfe55d199a9231a1ae5fb243bc8687a771c8155a3be9026"
+    "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "03 queue heartbeat lock",
     "source": "crates/plurxd/src/background_jobs.rs",
     "anchor": "async fn renew(&self) -> Result<bool, StoreError> {",
-    "sha256": "e06180976f85cefeabfe55d199a9231a1ae5fb243bc8687a771c8155a3be9026"
+    "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "04 bind queue owner",
     "source": "crates/plurxd/src/background_jobs.rs",
     "anchor": "pub(crate) async fn bind_library(",
-    "sha256": "e06180976f85cefeabfe55d199a9231a1ae5fb243bc8687a771c8155a3be9026"
+    "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "05 complete queue owner",
     "source": "crates/plurxd/src/background_jobs.rs",
     "anchor": "pub(crate) async fn complete_library(",
-    "sha256": "e06180976f85cefeabfe55d199a9231a1ae5fb243bc8687a771c8155a3be9026"
+    "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "06 queue heartbeat retirement",
     "source": "crates/plurxd/src/background_jobs.rs",
-    "anchor": "pub(crate) async fn finish(mut self) {",
-    "sha256": "e06180976f85cefeabfe55d199a9231a1ae5fb243bc8687a771c8155a3be9026"
+    "anchor": "pub(crate) async fn finish_original_controller(&self) -> BackgroundControllerClosed {",
+    "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "07 queue retirement lock",
     "source": "crates/plurxd/src/background_jobs.rs",
     "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
-    "sha256": "e06180976f85cefeabfe55d199a9231a1ae5fb243bc8687a771c8155a3be9026"
+    "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "08 worker acquisition and cleanup",
@@ -51,7 +51,7 @@
     "table": "09 domain lease acquisition",
     "source": "crates/plurxd/src/library_work/env.rs",
     "anchor": ".acquire_job(format!(\"scan:library:{}\", self.library_id))",
-    "sha256": "96d8e60ad960296faa4b604923c774d4090b3b86da9091686d0709554bedbb37"
+    "sha256": "f842ebf06c1e99e79ad5af1bf834fe77468319bb37029c7bb27f3721069391ec"
   },
   {
     "table": "10 work iteration bound",
@@ -111,31 +111,31 @@
     "table": "19 atomic publication transaction",
     "source": "crates/plurx-core/src/store/hiqlite_publication.rs",
     "anchor": "pub(super) async fn atomic_publication(",
-    "sha256": "bc3a510b6300a551ef39fd19ed60ab7a7cfc8013512722f1d9796594b37ffc26"
+    "sha256": "6d3a2be3a9601eec58a45f2be22a81b9f7980615c809a42c8e06d9f7a9a7c69a"
   },
   {
     "table": "20 fenced insert collision loop",
     "source": "crates/plurx-core/src/store/hiqlite_publication.rs",
     "anchor": "for attempt in 0..4 {",
-    "sha256": "bc3a510b6300a551ef39fd19ed60ab7a7cfc8013512722f1d9796594b37ffc26"
+    "sha256": "6d3a2be3a9601eec58a45f2be22a81b9f7980615c809a42c8e06d9f7a9a7c69a"
   },
   {
     "table": "21 timed client transaction",
     "source": "crates/plurx-core/src/store/hiqlite.rs",
     "anchor": "pub(super) async fn txn<C, Q>(",
-    "sha256": "36f4705cca7350ef833c2c11a6702e83ef28772b25228dbea57fb7cf7add3abc"
+    "sha256": "f99b4fe84dc2423cc6812ef85bd4f9eb00fe5c3b5e817fea52d9c50027f3c137"
   },
   {
     "table": "22 store timeout constant",
     "source": "crates/plurx-core/src/store/hiqlite.rs",
     "anchor": "const STORE_TIMEOUT: Duration = Duration::from_secs(3);",
-    "sha256": "36f4705cca7350ef833c2c11a6702e83ef28772b25228dbea57fb7cf7add3abc"
+    "sha256": "f99b4fe84dc2423cc6812ef85bd4f9eb00fe5c3b5e817fea52d9c50027f3c137"
   },
   {
     "table": "23 timeout drops operation future",
     "source": "crates/plurx-core/src/store/hiqlite.rs",
     "anchor": "tokio::time::timeout(STORE_TIMEOUT, operation)",
-    "sha256": "36f4705cca7350ef833c2c11a6702e83ef28772b25228dbea57fb7cf7add3abc"
+    "sha256": "f99b4fe84dc2423cc6812ef85bd4f9eb00fe5c3b5e817fea52d9c50027f3c137"
   },
   {
     "table": "24 vendor transaction rate limit",
@@ -177,19 +177,19 @@
     "table": "30 authority job-kind boundary",
     "source": "crates/plurx-core/src/store/background_jobs.rs",
     "anchor": "Self::LibraryScan | Self::MetadataRefresh => false,",
-    "sha256": "8307497d42ec5c619f6cc8992288f49d17c2054d0787183427d4eaf1f6955a12"
+    "sha256": "81b7b90f6f6f10a0d6d3f15dabeeb232ee35b3b2366d12fb2b5493e23425177d"
   },
   {
     "table": "31 authority implementation",
     "source": "crates/plurx-core/src/cluster/membership.rs",
     "anchor": "impl ClusterJobAuthority for MembershipManager {",
-    "sha256": "304a14ebe29335906f72931b21bbc23b03e1aced2db3c0c470db80d468fbb548"
+    "sha256": "43cfb2c62e4ed97ec34b85e9af2d90949501c3e65ad3d8a742bf89529dc18a74"
   },
   {
     "table": "32 voter authority read",
     "source": "crates/plurx-core/src/cluster/membership.rs",
     "anchor": "pub async fn may_run_cluster_jobs(&self) -> bool {",
-    "sha256": "304a14ebe29335906f72931b21bbc23b03e1aced2db3c0c470db80d468fbb548"
+    "sha256": "43cfb2c62e4ed97ec34b85e9af2d90949501c3e65ad3d8a742bf89529dc18a74"
   },
   {
     "table": "33 local raft metrics authority",
@@ -201,37 +201,37 @@
     "table": "34 scanner page capacity",
     "source": "crates/plurx-core/src/scan/mod.rs",
     "anchor": "const WALK_PAGES_IN_FLIGHT: usize = 4;",
-    "sha256": "4481742720ad1d8d52529b41c7984846bd1c9bb47aeb8afc9e66ffdfa9b0a83c"
+    "sha256": "9511ff22805b615e64e1e1c31b7bbb8ffc4483cdad49e656efe5706f98750f69"
   },
   {
     "table": "35 blocking walk cancellation",
     "source": "crates/plurx-core/src/scan/mod.rs",
     "anchor": "if tx.is_closed()",
-    "sha256": "4481742720ad1d8d52529b41c7984846bd1c9bb47aeb8afc9e66ffdfa9b0a83c"
+    "sha256": "9511ff22805b615e64e1e1c31b7bbb8ffc4483cdad49e656efe5706f98750f69"
   },
   {
     "table": "36 blocking page send",
     "source": "crates/plurx-core/src/scan/mod.rs",
     "anchor": ".blocking_send(std::mem::replace(&mut page, next))",
-    "sha256": "4481742720ad1d8d52529b41c7984846bd1c9bb47aeb8afc9e66ffdfa9b0a83c"
+    "sha256": "9511ff22805b615e64e1e1c31b7bbb8ffc4483cdad49e656efe5706f98750f69"
   },
   {
     "table": "37 scanner joins walker",
     "source": "crates/plurx-core/src/scan/mod.rs",
     "anchor": "walker\n        .await",
-    "sha256": "4481742720ad1d8d52529b41c7984846bd1c9bb47aeb8afc9e66ffdfa9b0a83c"
+    "sha256": "9511ff22805b615e64e1e1c31b7bbb8ffc4483cdad49e656efe5706f98750f69"
   },
   {
     "table": "38 per-file I/O loop",
     "source": "crates/plurx-core/src/scan/mod.rs",
     "anchor": "async fn record_candidates(",
-    "sha256": "4481742720ad1d8d52529b41c7984846bd1c9bb47aeb8afc9e66ffdfa9b0a83c"
+    "sha256": "9511ff22805b615e64e1e1c31b7bbb8ffc4483cdad49e656efe5706f98750f69"
   },
   {
     "table": "39 bounded process cancellation",
     "source": "crates/plurx-core/src/process/bounded.rs",
     "anchor": "pub async fn cancellable<T>(",
-    "sha256": "46e763cb19786296d4b411399d93db541f35710a05fa6d130df595bc2c8b4a6e"
+    "sha256": "94fc6460c23e29eb84e91e08e0c550d8478eb86134bfe05d67c7e7972444a40d"
   },
   {
     "table": "40 provider item deadline",
@@ -243,25 +243,25 @@
     "table": "41 fragment admission try-only",
     "source": "crates/plurxd/src/transcode/manager/construct.rs",
     "anchor": "pub(crate) async fn admit_fragment(&self) -> Option<FragmentAdmission> {",
-    "sha256": "16491b46e6cb9cd1fc744c99af8509277a54770373618fa33f317ac2fc659121"
+    "sha256": "ab75c3e4fd67a32801214bd7a05e298c02e77b84f5cc22f9f7434a9017dc7c29"
   },
   {
     "table": "42 daemon schedule loop no token",
     "source": "crates/plurxd/src/state.rs",
     "anchor": "pub async fn schedule_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {",
-    "sha256": "f3dcb1cc9533d510df8051c40edf1b4540739b49ba8bea12e9e2b56fd44c6702"
+    "sha256": "ea8672a5885d77ad2a8592cf7a8fec2c0ba4e8818fe93794679a7de60859c5b7"
   },
   {
     "table": "43 daemon worker loop no token",
     "source": "crates/plurxd/src/state.rs",
     "anchor": "pub(crate) async fn background_work_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {",
-    "sha256": "f3dcb1cc9533d510df8051c40edf1b4540739b49ba8bea12e9e2b56fd44c6702"
+    "sha256": "ea8672a5885d77ad2a8592cf7a8fec2c0ba4e8818fe93794679a7de60859c5b7"
   },
   {
     "table": "44 main worker spawn no shutdown arg",
     "source": "crates/plurxd/src/main.rs",
     "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
-    "sha256": "44ebf717c9f9a772375968fed3c292aeb43eba2ccf565e6058c297487975cb80"
+    "sha256": "80022135847b7f1ee24b1db2a742951688ff94dc0d1300f706873b9fd7a6ea6c"
   },
   {
     "table": "45 completion trigger updates waiter and parent job",

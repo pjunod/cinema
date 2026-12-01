@@ -7,7 +7,7 @@ use plurx_core::error::StoreError;
 use plurx_core::secrets::CredentialKey;
 use plurx_core::storage::{
     mode::{StorageManifest, StorageMode, TRANSITION_FILENAME},
-    native::has_cluster_admission,
+    native::{has_cluster_admission, legacy_retirement_in_progress},
     open_native_store_locked, LocalIdentity, NativeDirectoryLock, NativeStoreHandle,
 };
 use plurx_core::store::{AppliedView, CatalogueReader, Store};
@@ -65,6 +65,10 @@ impl StartupStore {
                 }
             };
         if clustered {
+            ensure!(
+                !legacy_retirement_in_progress(lock.data_dir())?,
+                "legacy private singleton retirement is in progress; finish a standalone startup first"
+            );
             ensure!(
                 !manifest
                     .as_ref()
@@ -140,6 +144,23 @@ impl StartupStore {
         }
     }
 
+    pub(crate) fn resource_custody_options(
+        &mut self,
+        data_dir: std::path::PathBuf,
+        excluded_roots: Vec<std::path::PathBuf>,
+        installation: plurx_core::resource_custody::InstallationContext,
+    ) -> Result<plurx_core::resource_custody::OpenOptions, StoreError> {
+        match self {
+            Self::Native(handle) => {
+                handle.resource_custody_options(data_dir, excluded_roots, installation)
+            }
+            #[cfg(feature = "cluster")]
+            Self::Clustered(selected) => {
+                selected.resource_custody_options(data_dir, excluded_roots, installation)
+            }
+        }
+    }
+
     pub(crate) async fn shutdown(&self) -> Result<(), StoreError> {
         match self {
             Self::Native(handle) => handle.sqlite.close().await,
@@ -209,13 +230,9 @@ mod tests {
         let mut config = Config::default();
         config.storage.data_dir = root.path().to_owned();
         let old_voter = root.path().join("hiqlite");
-        std::fs::create_dir(&old_voter).expect("legacy directory");
-        std::fs::write(
-            old_voter.join("activation.json"),
-            r#"{"admitted_role":null}"#,
-        )
-        .expect("legacy private admission");
-        std::fs::write(old_voter.join("image"), b"legacy bytes").expect("legacy image");
+        plurx_core::testfixtures::legacy_private_singleton(root.path());
+        let legacy_image = "hiqlite/state_machine/db/plurx.db";
+        let original = std::fs::read(root.path().join(legacy_image)).expect("legacy fixture bytes");
         let observation = StartupObservationHttp::new(config.server.bind);
         let selected = StartupStore::open(&config, &observation)
             .await
@@ -233,8 +250,8 @@ mod tests {
             })
             .expect("retirement directory");
         assert_eq!(
-            std::fs::read(retired.path().join("hiqlite/image")).expect("read retirement fixture"),
-            b"legacy bytes"
+            std::fs::read(retired.path().join(legacy_image)).expect("read retirement fixture"),
+            original
         );
         selected.shutdown().await.expect("close native store");
     }

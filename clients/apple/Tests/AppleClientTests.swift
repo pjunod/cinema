@@ -125,6 +125,8 @@ private struct NativeAPIContractFixture: Decodable {
     let audiobookDetail: ItemDetail
     let page: Page
     let decision: Decision
+    /// The control response's `enhancement_status` while an upgrade is pending.
+    let controlEnhancementStatus: EnhancementStatus
 }
 
 private struct PlayerInputContractFixture: Decodable {
@@ -1013,19 +1015,15 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(fixture.decision.delivery?.mode, "remux")
         XCTAssertEqual(fixture.decision.deliveredDynamicRange, "dolby_vision")
 
-        // A version's Dolby Vision line and how it plays, as the version
-        // picker and the Media section show them.
+        // A version's Dolby Vision facts as labelled values, and the version
+        // picker's one line as the server worded it. "Plays on" is gone: how a
+        // version plays on this device is `decision.picture`.
         let file = try XCTUnwrap(fixture.itemDetail.files?.first)
         XCTAssertEqual(file.dvFacts, "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base")
         XCTAssertEqual(
-            DetailView.episodeMediaInfoRows(file).first { $0.label == "Dolby Vision" }?.value,
-            "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base"
+            DetailView.episodeMediaInfoRows(file).first { $0.label == "Dolby Vision" }?.facts.map(\.value),
+            ["Profile 7", "Dual layer", "FEL", "HDR10", "6"]
         )
-        let device = try XCTUnwrap(file.playsOn?.first)
-        XCTAssertEqual(device.deviceName, "Living room")
-        XCTAssertEqual(device.label, "EL dropped · plays as 8.1")
-        XCTAssertTrue(device.isCaution)
-        XCTAssertFalse(PlaysOn(id: "full", label: "Full FEL", elDropped: false, fullQuality: true).isCaution)
         XCTAssertNil(DetailView.episodeMediaInfoRows(MediaFile(id: 1)).first { $0.label == "Dolby Vision" })
     }
 
@@ -9601,18 +9599,23 @@ final class AppleClientTests: XCTestCase {
 
         let rows = DetailView.episodeMediaInfoRows(file)
         XCTAssertEqual(rows, [
-            EpisodeMediaInfoRow(
-                label: "Video",
-                value: "HEVC · Main 10 · 3840×2160 · Dolby Vision · Profile 7 (HDR10-compatible) · 10-bit · 48 Mb/s"
-            ),
-            EpisodeMediaInfoRow(
-                label: "Audio",
-                value: "Dolby Atmos 7.1 · ENG / AAC 2.0 · JPN"
-            ),
-            EpisodeMediaInfoRow(
-                label: "File",
-                value: "The.Target.S01E01.mkv · MKV · 74.5 GB"
-            ),
+            EpisodeMediaInfoRow(label: "Video", facts: [
+                .init(value: "HEVC", label: "codec"),
+                .init(value: "3840×2160", label: "4K"),
+                .init(value: "Dolby Vision", label: "dynamic range"),
+                .init(value: "10-bit", label: "depth"),
+                .init(value: "48 Mb/s", label: "bitrate"),
+            ]),
+            EpisodeMediaInfoRow(label: "Audio", facts: [
+                .init(value: "Dolby Atmos 7.1", label: "English"),
+                .init(value: "AAC 2.0", label: "Japanese"),
+            ]),
+            EpisodeMediaInfoRow(label: "File", facts: [
+                .init(value: "MKV", label: "container"),
+                .init(value: "74.5 GB", label: "size"),
+                .init(value: "59m", label: "duration"),
+                .init(value: "The.Target.S01E01.mkv", label: "filename", emphasis: .wide),
+            ]),
         ])
         XCTAssertLessThanOrEqual(
             EpisodeMediaInfoMetrics.maximumWidth,
@@ -9645,35 +9648,16 @@ final class AppleClientTests: XCTestCase {
 
     #if os(iOS)
     @MainActor
-    func testEpisodeMediaInfoLabelsGrowAtAccessibilityTextSizes() {
-        func measuredLabelWidth(_ sizeCategory: ContentSizeCategory) -> CGFloat {
-            let controller = UIHostingController(rootView:
-                EpisodeMediaInfoLabel(text: "Audio")
-                    .environment(\.sizeCategory, sizeCategory)
-            )
-            return controller.sizeThatFits(
-                in: CGSize(width: 320, height: 1_000)
-            ).width
-        }
-
-        let standardWidth = measuredLabelWidth(.large)
-        let accessibilityWidth = measuredLabelWidth(.accessibilityExtraExtraExtraLarge)
-        XCTAssertEqual(
-            standardWidth,
-            EpisodeMediaInfoMetrics.minimumLabelWidth,
-            accuracy: 0.5
-        )
-        XCTAssertGreaterThan(
-            accessibilityWidth,
-            EpisodeMediaInfoMetrics.minimumLabelWidth,
-            "large Dynamic Type labels must grow instead of truncating inside a fixed column"
-        )
-
+    func testEpisodeMediaInfoFactsWrapAtAccessibilityTextSizes() {
         let controller = UIHostingController(rootView:
             EpisodeMediaInfoSection(rows: [
-                EpisodeMediaInfoRow(label: "Video", value: "3840×2160 · Dolby Vision"),
-                EpisodeMediaInfoRow(label: "Audio", value: "Dolby Atmos 7.1 · ENG"),
-                EpisodeMediaInfoRow(label: "File", value: "Episode.mkv · 74.5 GB"),
+                EpisodeMediaInfoRow(label: "Video", facts: [
+                    .init(value: "HEVC", label: "codec"), .init(value: "3840×2160", label: "4K"),
+                    .init(value: "HDR10", label: "dynamic range"), .init(value: "10-bit", label: "depth"),
+                ]),
+                EpisodeMediaInfoRow(label: "File", facts: [
+                    .init(value: "Episode.With.A.Very.Long.File.Name.2160p.REMUX.mkv", label: "filename", emphasis: .wide),
+                ]),
             ])
             .environment(\.sizeCategory, .accessibilityExtraExtraExtraLarge)
         )
@@ -12496,6 +12480,33 @@ final class AppleClientTests: XCTestCase {
     /// Criterion 3: the choice reaches `/decision` as `audio=` and `subtitle=`,
     /// with `-1` for Off — and an unmade choice adds nothing at all, so an
     /// ordinary play still sends the request it always sent.
+    func testDeletingAnEarlierAISubtitleRebindsDetailPlayToTheSavedProviderIdentity() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        func row(_ index: Int, _ language: String, id: String?, ai: Bool = false) throws -> SubtitleStream {
+            var wire: [String: Any] = ["index": index, "codec": "webvtt", "language": language,
+                                       "default": false, "forced": false]
+            if let id { wire["track_id"] = id }
+            if ai { wire["ai"] = true }
+            return try decoder.decode(SubtitleStream.self, from: JSONSerialization.data(withJSONObject: wire))
+        }
+        let ai = String(repeating: "a", count: 64)
+        let source = try row(1, "en", id: nil)
+        let before = try [source, row(3, "en", id: ai, ai: true), row(4, "es", id: "provider:73")]
+        let after = try [source, row(3, "es", id: "provider:73"), row(4, "es", id: "provider:99")]
+        let deletion = ItemSubtitleChange.removed(trackId: ai, index: 3)
+        XCTAssertEqual(deletion.selectedIndex(4, before: before, after: nil), PrePlaySelection.subtitleOff)
+        let selected = PrePlaySelection(audioIndex: 2, subtitleIndex: deletion.selectedIndex(4, before: before, after: after))
+        XCTAssertEqual(selected.subtitleIndex, 3)
+        XCTAssertTrue(selected.queryItems.contains(URLQueryItem(name: "subtitle", value: "3")))
+        XCTAssertEqual(deletion.selectedIndex(3, before: before, after: after), PrePlaySelection.subtitleOff)
+        XCTAssertEqual(deletion.selectedIndex(1, before: before, after: after), 1)
+        XCTAssertNil(deletion.selectedIndex(nil, before: before, after: after))
+        XCTAssertEqual(deletion.selectedIndex(PrePlaySelection.subtitleOff, before: before, after: after), PrePlaySelection.subtitleOff)
+        let legacy = try [source, row(3, "en", id: ai, ai: true), row(4, "es", id: nil)]
+        XCTAssertEqual(deletion.selectedIndex(4, before: legacy, after: after), PrePlaySelection.subtitleOff)
+    }
+
     func testPrePlaySelectionTravelsAsDecisionQueryParameters() {
         XCTAssertTrue(PrePlaySelection.none.queryItems.isEmpty)
         XCTAssertTrue(PrePlaySelection.none.isEmpty)

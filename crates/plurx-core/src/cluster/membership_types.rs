@@ -879,6 +879,31 @@ impl ClusterOperationLease {
 }
 
 impl ClusterOperationLease {
+    /// Trusted Store projection only. The value can be merely prepared: a
+    /// Store snapshot must still prove the exact committed, unreleased row.
+    /// This identity never proves native closure or grants restart permission.
+    #[cfg(feature = "hiqlite-store")]
+    pub(crate) fn adaptive_outage_identity(&self) -> (&str, &str, &str, i64) {
+        (
+            &self.node_id,
+            self.operation,
+            &self.claim_id,
+            self.expires_at_unix_ms,
+        )
+    }
+
+    /// Necessary freshness check for a fenced inventory snapshot. This is not
+    /// commit proof: the Store must still compare the exact durable row and
+    /// the daemon must retain/recheck its original local drain token.
+    #[cfg(feature = "hiqlite-store")]
+    pub(crate) fn adaptive_inventory_unix_ms(&self) -> Result<i64, MembershipError> {
+        let now = unix_ms()?;
+        if now <= 0 || now >= self.expires_at_unix_ms {
+            return Err(MembershipError::ClusterOperationPending);
+        }
+        Ok(now)
+    }
+
     /// Bound a process-local admission fence by both the requested operator
     /// window and the already-committed replicated expiry. Time spent waiting
     /// for consensus consumes the lease instead of moving this deadline.

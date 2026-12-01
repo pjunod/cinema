@@ -40,6 +40,7 @@
  * @property {number|null} deliveredDvProfile
  * @property {any} [effectiveProcessing] the accepted current-generation DV processing report behind HDR10-E, or null
  * @property {any} [processingSkip] the current-generation optional-upgrade refusal shown as the FEL/RPU skip reason, or null
+ * @property {any} [enhancementStatus] the current-generation pending-upgrade stage behind the one enhancement chip, or null
  * @property {{active:string[],details:{badge:string,active:boolean,text:string}[],requires_effective_processing:boolean,dv_metadata:object|null}|null} [enhancement] this session's server-computed DV enhancement (FEL / RPU / DYN), or null
  * @property {boolean} [copyHls]           the HLS session copies the video stream
  * @property {boolean} [vod]               the session answered with a VOD (fixed) playlist
@@ -107,6 +108,7 @@
  * @property {Player|null} [mediaPredecessor] the outgoing player kept until preparation succeeds
  * @property {boolean} [internalMediaReset] the next media reset is ours, not a fault
  * @property {any} [mediaAttachment]       the current media attachment token
+ * @property {any} [retainedCaptionAttachment] incumbent decoder retained during a full replacement open or its refusal
  * @property {number} [frameDropAuthGeneration] authentication generation that owns frame-drop observations
  * @property {{count:number,last:number}} [frameDropBudget] current attachment's incident count and cooldown time
  * @property {{sessionId:string|null,attachment:any,reason:string|null,message?:string}|null} [sessionTerminal] definitive terminal fact bound to the current attachment

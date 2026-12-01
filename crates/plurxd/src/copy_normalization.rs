@@ -44,6 +44,9 @@ impl CopyNormalizationContract {
     ) -> Result<Self, CopyNormalizationError> {
         let mut raw_parameters = PromotionInputs::from_fragment(head_fragment, head_init);
         let mut promotion = raw_parameters.clone();
+        promotion
+            .prove_dvh1_depth_repair(head_init)
+            .map_err(|error| CopyNormalizationError::Init(error.to_string()))?;
         if video.converts_dolby_vision() {
             promotion.dolby_vision = Some(
                 crate::fragindex::converted_dolby_vision_record(file)
@@ -148,7 +151,7 @@ pub(crate) fn served_init_contract_sha256(
         .map_err(|error| CopyNormalizationError::Init(error.to_string()))
 }
 
-fn normalize_init(
+pub(crate) fn normalize_init(
     init: &mut Init,
     promotion: &PromotionInputs,
 ) -> Result<(), CopyNormalizationError> {

@@ -113,7 +113,21 @@ static PROBE_CHANGED_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 /// wait: a viewer is watching a stall while this runs.
 const MIXED_RECOVERY_CAPACITY_WAIT: Duration = Duration::from_secs(5);
 
+/// An initial hardware owner can defer to a compatible peer after a Busy
+/// result. Give an incumbent background worker a bounded chance to yield
+/// before returning Busy, within the start's existing placement deadline.
+pub(crate) const INITIAL_HARDWARE_BACKGROUND_YIELD: Duration = Duration::from_secs(5);
+
 // split: begin planning
+#[cfg(target_os = "linux")]
+#[path = "transcode/adaptive_attempts.rs"]
+pub(crate) mod adaptive_attempts;
+#[cfg(target_os = "linux")]
+#[path = "transcode/adaptive_planning.rs"]
+mod adaptive_planning;
+#[cfg(target_os = "linux")]
+#[path = "transcode/background_static.rs"]
+mod background_static;
 #[path = "transcode/planning.rs"]
 mod planning;
 #[cfg(test)]
@@ -495,6 +509,9 @@ mod hls_codecs;
 use hls_codecs::*;
 // split: end hls-codecs
 
+#[cfg(target_os = "linux")]
+#[path = "transcode/local_direct.rs"]
+pub(crate) mod local_direct;
 #[allow(dead_code)] // Finite owned actor API; ordinary Shared ingress remains closed.
 #[path = "transcode/source_actor.rs"]
 pub(crate) mod source_actor;
@@ -551,6 +568,7 @@ pub use rate_control::*;
 pub(crate) const LIVE_RECONSTRUCTION_SLOTS: usize = 1;
 
 /// What the reconstructed 8.1 route does for one title on one node.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg(target_os = "linux")]
 pub(crate) enum FelGate {
@@ -749,9 +767,17 @@ impl Drop for ProcessedUpgradeRootLease {
 }
 
 pub struct TranscodeManager {
+    #[cfg(target_os = "linux")]
+    resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    #[cfg(target_os = "linux")]
+    adaptive_attempts: adaptive_attempts::AdaptiveAttemptRegistry,
+    #[cfg(target_os = "linux")]
+    static_artifact_runs: background_static::StaticArtifactRuns,
     source_identity: Option<crate::source_custody::SourceIdentity>,
     #[allow(dead_code)] // The private Source HTTP actor consumer is being integrated.
     source_workers: source_actor::SourceWorkerRegistry,
+    #[cfg(target_os = "linux")]
+    local_direct_owners: local_direct::LocalDirectOwners,
     pub(crate) source_http_starts: crate::http::shared_source_playback::SourceStartRegistry,
     store: Arc<dyn Store>,
     work_dir: PathBuf,
@@ -910,6 +936,13 @@ pub struct TranscodeManager {
     /// authorize only already-promised segment/init bytes and disappear at
     /// the finite RFC removal deadline; no control or flow path reads them.
     retired_presentations: RetiredPresentations,
+    /// Compact selected-copy close selectors survive rich Session removal and
+    /// retry their original journal operation on the existing reap cadence.
+    #[cfg(target_os = "linux")]
+    retired_copy_tickets:
+        Arc<std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, SelectedCopyTerminalTicket>>>,
+    #[cfg(target_os = "linux")]
+    retired_copy_cursor: std::sync::Mutex<Option<uuid::Uuid>>,
     /// Recently retired rolling presentations remain ambiguous for delayed
     /// fire-and-forget marker beacons after their live registry row is gone.
     recent_marker_ambiguities: RecentMarkerAmbiguities,

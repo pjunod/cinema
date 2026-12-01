@@ -88,10 +88,14 @@ async function askDecision(fileId, force, sel, signal=null, incumbent=null){
 // `audio=` keeps its previous verdict byte-for-byte (docs/PLAYBACK.md), and
 // that is what stops an untouched picker from turning a direct play into a
 // remux for no reason.
-function setPrePlay(fileId, kind, raw){
+function setPrePlay(fileId, kind, raw, subtitleTrackId=null){
   const cur=PREPLAY[playbackFileKey(fileId)]||{audio:null,subtitle:null};
   const next=Object.assign({},cur);
   next[kind] = raw===""||raw==null ? null : Number(raw);
+  if(kind==="subtitle"){
+    if(subtitleTrackId&&next.subtitle!=null&&next.subtitle>=0)next.subtitleTrackId=subtitleTrackId;
+    else delete next.subtitleTrackId;
+  }
   PREPLAY[playbackFileKey(fileId)] = (next.audio==null&&next.subtitle==null) ? null : next;
   prePlayPreview(fileId);
 }
@@ -100,16 +104,18 @@ function prePlayPickers(f){
   const context=playbackFileContextForFile(f);
   if(context.source_ref.kind!=="local") playbackFileReject();
   const id=context.source_ref.file_id, idArg=esc(JSON.stringify(id));
+  const ai=typeof aiCaptionItemMarkup==="function"?aiCaptionItemMarkup(f):"";
+  const wrap=fields=>ai?`<div data-ai-caption-preplay="${esc(id)}">${fields}</div>`:fields;
   const auds=f.audio_streams||[], subs=f.subtitle_streams||[];
-  const find=f.subtitle_search_enabled?`<button class="ghost sm" onclick="findSubtitles(${idArg})">Find subtitles</button><div id="subtitle-search-${id}"></div>`:"";
-  const generate=typeof ME!=="undefined"&&ME&&ME.is_admin&&f.video_codec?`<button class="ghost sm" onclick="generateSubtitles(${idArg},this)">Generate subtitles</button><div id="subtitle-generate-${id}" role="status" aria-live="polite"></div>`:"";
+  const find=!ai&&f.subtitle_search_enabled?`<button class="ghost sm" onclick="findSubtitles(${idArg})">Find subtitles</button><div id="subtitle-search-${id}"></div>`:"";
+  const generate=!ai&&typeof ME!=="undefined"&&ME&&ME.is_admin&&f.video_codec?`<button class="ghost sm" onclick="generateSubtitles(${idArg},this)">Generate subtitles</button><div id="subtitle-generate-${id}" role="status" aria-live="polite"></div>`:"";
   // Nothing to choose between: one audio track and no subtitles at all.
-  if(auds.length<2 && !subs.length) return (generate?`<div id="pp-sub-field-${id}"></div>`:"")+find+generate;
+  if(auds.length<2 && !subs.length) return wrap((generate?`<div id="pp-sub-field-${id}"></div>`:"")+find+generate+ai);
   const pd=f.playback_defaults||{}, ad=pd.audio||{}, sd=pd.subtitle||{};
   const sel=prePlaySelection(context)||{audio:null,subtitle:null};
   const defAudio=auds.find(a=>a.index===ad.selected_index);
   const defSub=subs.find(s=>s.index===sd.selected_index);
-  const opt=(value,label,on)=>`<option value="${esc(String(value))}"${on?" selected":""}>${esc(label)}</option>`;
+  const opt=(value,label,on,trackId=null)=>`<option value="${esc(String(value))}"${trackId?` data-track-id="${esc(trackId)}"`:""}${on?" selected":""}>${esc(label)}</option>`;
   const audioField=auds.length>1?`<div class="ppfield">
       <label for="pp-a-${id}">Audio</label>
       <select id="pp-a-${id}" onchange="setPrePlay(${idArg},'audio',this.value)">
@@ -118,14 +124,14 @@ function prePlayPickers(f){
       </select></div>`:"";
   const subField=`<div id="pp-sub-field-${id}">${subs.length?`<div class="ppfield">
       <label for="pp-s-${id}">Subtitles</label>
-      <select id="pp-s-${id}" onchange="setPrePlay(${idArg},'subtitle',this.value)">
+      <select id="pp-s-${id}" onchange="setPrePlay(${idArg},'subtitle',this.value,this.selectedOptions[0]?.dataset.trackId)">
         ${opt("",defSub?`Default · ${subFactLabel(defSub)}`:"Default · Off",sel.subtitle==null)}
         ${opt(-1,"Off",sel.subtitle===-1)}
-        ${subs.map(s=>opt(s.index,subFactLabel(s),sel.subtitle===s.index)).join("")}
+        ${subs.map(s=>opt(s.index,subFactLabel(s),sel.subtitle===s.index,s.track_id)).join("")}
       </select></div>`:""}</div>`;
-  return `<div class="preplay">
-    <div class="pprow">${audioField}${subField}</div>${find}${generate}
-    <div class="ppnote" id="pp-n-${id}" role="status">${esc(PREPLAY_SCOPE_NOTE)}</div></div>`;
+  return wrap(`<div class="preplay">
+    <div class="pprow">${audioField}${subField}</div>${find}${generate}${ai}
+    <div class="ppnote" id="pp-n-${id}" role="status">${esc(PREPLAY_SCOPE_NOTE)}</div></div>`);
 }
 // Criterion 7, said out loud rather than merely implemented: this is one
 // playback's choice, and Settings → Playback defaults is untouched by it.
@@ -156,12 +162,13 @@ async function searchSubtitles(fileId){
   }catch(e){if(results.isConnected&&results._request===request)results.textContent=e.message||"Subtitle search failed.";}
 }
 
-async function downloadSubtitle(fileId,providerId,language,button){
+async function downloadSubtitle(fileId,providerId,language,button,onComplete=null){
   const route=location.hash;
   button.disabled=true;button.textContent="Downloading…";
   try{
     const data=await api(`/files/${fileId}/subtitles/download`,{method:"POST",body:{language,provider_file_id:providerId}});
     if(location.hash!==route)return;
+    if(onComplete){await onComplete(data);return;}
     await viewItem(ITEM_FOR_FILE[fileId]);
     if(location.hash!==route)return;
     const select=document.getElementById(`pp-s-${fileId}`);
@@ -673,7 +680,7 @@ async function pollDvFileActions(files,generation,force=false){
   DV_FILE_POLLING=flight;
   flight.promise=(async()=>{
     try{
-      const results=await Promise.all([hydrateDvFileActions(files,generation),hydrateMediaPreparation(files,generation)]);
+      const results=await Promise.all([hydrateDvFileActions(files,generation),hydrateMediaPreparation(files,generation),hydratePicture(files,generation)]);
       if(DV_FILE_POLLING!==flight||generation!==PAGE_RENDER_GENERATION) return;
       if(results.some(Boolean)) armDvFilePoll(files,generation);
       else { clearInterval(PAGE_TIMER); PAGE_TIMER=null; }
@@ -727,7 +734,9 @@ async function viewItem(id,isCurrent=()=>true){
   if(!page)return;
   if(!isCurrent()||generation!==PAGE_RENDER_GENERATION||location.hash!==`#/item/${id}`)return;
   WATCH_ITEM_PAGE=page;
-  document.getElementById("main").innerHTML=layoutView("item",page);
+  const main=document.getElementById("main");
+  main.innerHTML=layoutView("item",page);
+  if(typeof aiCaptionBindPreplay==="function")aiCaptionBindPreplay(main,page);
   DV_FILE_PAGE_FILES=page.files||[];
   pollDvFileActions(DV_FILE_PAGE_FILES,generation,true);
   paintItemAnnotations(id,generation);

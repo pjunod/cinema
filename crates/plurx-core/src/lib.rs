@@ -15,11 +15,13 @@ extern crate self as plurx_core;
 #[path = "../tests/support/queue_fixture.rs"]
 mod queue_fixture;
 
+pub mod adaptive_resources;
 pub mod annotations;
 pub mod auth;
 pub mod cluster;
 pub mod config;
 pub mod content_analysis;
+pub mod copy_segmenter;
 pub mod curation;
 pub mod diagnostics;
 pub mod domain;
@@ -30,6 +32,7 @@ pub mod fmp4;
 pub mod fs_secure;
 #[cfg(windows)]
 pub mod fs_secure_windows;
+pub mod source_identity;
 #[cfg(windows)]
 pub use fs_secure_windows as fs_secure;
 pub mod channel_subjects;
@@ -44,6 +47,12 @@ pub mod playback;
 pub mod playback_principal;
 pub mod process;
 pub mod remote_control;
+pub mod resource_custody;
+pub mod resource_history;
+pub mod resource_limits;
+pub mod resource_observation;
+pub mod resource_policy;
+pub mod resource_settings;
 pub mod scan;
 pub mod secrets;
 pub mod segplan;
@@ -72,3 +81,4 @@ pub mod testfixtures;
 pub mod tracks;
 pub mod trakt;
 pub mod transcode;
+pub mod vod_generation;

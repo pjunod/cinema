@@ -18,6 +18,7 @@ mod delegation;
 mod playback_devices;
 mod playback_handoffs;
 mod public_copy_wire;
+mod resource_capacity;
 mod storage_domains;
 mod subtitle_generation;
 
@@ -1330,8 +1331,10 @@ async fn production_logout_fence_outlives_the_short_deadline() {
     );
 }
 
-#[test]
-fn route_deadline_inventory_is_total() {
+// AppState owns the DVR capture driver it spawns, so it is built inside
+// a runtime, as the daemon builds it.
+#[tokio::test]
+async fn route_deadline_inventory_is_total() {
     // axum does not expose a stable route-list API. Keep registrations
     // total by construction instead: every `.route` and `.nest` in
     // `router()` must be inside exactly one named group. The two aggregate
@@ -2446,6 +2449,8 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
     );
     assert_exact_store_inventory(
         include_str!("dvr.rs"),
+        // 43f648b3d: rule and recording commits run under the capture-intent
+        // protection through `run_dvr_write`, on a moved Store handle.
         &[
             "collect_overview:store.settings_snapshot",
             "collect_overview:store.dvr_overview_rows",
@@ -2456,6 +2461,8 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "configs:store.settings_snapshot",
             "status:store.list_dvr_recordings_in",
             "list_recordings:store.list_dvr_recordings",
+            "capture_commit_protection:store.has_local_dvr_commit_authority",
+            "create_recording:store.clone",
             "create_recording:store.insert_dvr_airing_with_event",
             "create_recording:store.get_dvr_recording_for_airing",
             "get_recording:store.get_dvr_recording",
@@ -2473,14 +2480,16 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "delete_recording:store.transition_dvr_recording_with_event",
             "delete_recording:store.get_dvr_recording",
             "restore_recording:store.get_dvr_recording",
-            "restore_recording:store.transition_dvr_recording_with_event",
+            "restore_recording:store.clone",
+            "restore_recording:store.as_ref",
             "restore_recording:store.get_dvr_recording",
             "schedule:store.list_dvr_schedule_window",
             "list_rules:store.list_dvr_rules",
             "create_rule:store.list_dvr_rules",
-            "create_rule:store.put_dvr_rule",
             "update_rule:store.get_dvr_rule",
-            "update_rule:store.put_dvr_rule",
+            "save_rule:store.has_local_dvr_commit_authority",
+            "save_rule:store.clone",
+            "save_rule:store.put_dvr_rule",
             "delete_rule:store.get_dvr_rule",
             "delete_rule:store.delete_dvr_rule",
             "reorder_rules:store.reorder_dvr_rules",
@@ -2540,7 +2549,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
         &compact_handler(
             system,
             "pub async fn library_shape",
-            "pub async fn probe_storage",
+            "async fn probe_storage",
         ),
         &["media_shape"],
     );
@@ -7805,12 +7814,35 @@ async fn a_logout_that_waits_out_the_admission_window_is_refused_and_changes_not
 /// A file-backed app plus a second handle on the same database, for the
 /// one thing a request cannot do: make a token look 91 days idle.
 fn test_app_with_fixture_store() -> (Router, AppState, SqliteStore) {
+    let (app, state, fixture, _) = test_app_with_fixture_store_and_runtime(None);
+    (app, state, fixture)
+}
+
+/// [`test_app_with_fixture_store`] holding a real node resource runtime, for
+/// a test whose route serves a direct play; keep the fixture alive with it.
+async fn test_app_with_fixture_store_with_runtime() -> (
+    Router,
+    AppState,
+    SqliteStore,
+    Option<crate::test_runtime::RealRuntime>,
+) {
+    test_app_with_fixture_store_and_runtime(crate::test_runtime::for_finite_serving().await)
+}
+
+fn test_app_with_fixture_store_and_runtime(
+    runtime: Option<crate::test_runtime::RealRuntime>,
+) -> (
+    Router,
+    AppState,
+    SqliteStore,
+    Option<crate::test_runtime::RealRuntime>,
+) {
     let base = crate::test_temp_path(format!("plurx-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&base).expect("test directory");
     let db = base.join("plurx.db");
     let store = SqliteStore::open(&db).expect("store");
     let fixture = SqliteStore::open(&db).expect("fixture handle");
-    let state = AppState::new(
+    let state = AppState::new_with_runtime(
         "test".into(),
         Arc::new(store),
         test_dirs(&base),
@@ -7818,8 +7850,11 @@ fn test_app_with_fixture_store() -> (Router, AppState, SqliteStore) {
         Default::default(),
         Default::default(),
         Arc::new(crate::logbuf::LogBuffer::new(64)),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
     );
-    (router(state.clone()), state, fixture)
+    (router(state.clone()), state, fixture, runtime)
 }
 
 #[tokio::test]
@@ -8811,6 +8846,199 @@ async fn preparation_status_is_viewer_readable_and_does_not_enqueue_work() {
     );
 }
 
+/// Any signed-in viewer may Prepare a Dolby Vision title; a repeat joins the
+/// standing request, which the Picture row's state then reads. Files the
+/// title scan does not read are refused with a typed reason.
+#[tokio::test]
+async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
+    use plurx_core::domain::{DolbyVisionFacts, ItemKind, NewItem, ProbeResult};
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let movie = state
+        .store
+        .insert_item(&NewItem {
+            library_id: seed.lib,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Profile 7 Prepare".into(),
+            year: Some(2026),
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("movie");
+    let probe = ProbeResult {
+        container: Some("mkv".into()),
+        video_codec: Some("hevc".into()),
+        dolby_vision: DolbyVisionFacts {
+            profile: Some(7),
+            el_present: Some(true),
+            rpu_present: Some(true),
+            ..Default::default()
+        },
+        raw_json: Some(r#"{"streams":[]}"#.into()),
+        ..Default::default()
+    };
+    let file = state
+        .store
+        .upsert_file(movie, "/media/prepare/profile7.mkv", 8_000, 100, &probe)
+        .await
+        .expect("DV file");
+    state
+        .store
+        .upsert_file(movie, "/media/prepare/profile7.mkv", 8_000, 100, &probe)
+        .await
+        .expect("fresh probe");
+    let uri = format!("/api/v1/files/{file}/enhancements/prepare");
+    assert_eq!(
+        call(&app, post(&uri, None, json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _) = call(
+        &app,
+        post(
+            "/api/v1/users",
+            Some(&admin),
+            json!({"username":"viewer","password":"longenough"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, login) = call(
+        &app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({"username":"viewer","password":"longenough"}),
+        ),
+    )
+    .await;
+    let viewer = login["token"].as_str().expect("viewer token");
+    let (status, requested) = call(&app, post(&uri, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    assert_eq!(requested["state"], "requested");
+    assert_eq!(requested["file_id"], file.to_string());
+    let expires = requested["expires_at_ms"].as_i64().expect("expiry");
+    let (status, joined) = call(&app, post(&uri, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    assert_eq!(joined["state"], "joined");
+    assert_eq!(joined["expires_at_ms"], expires);
+    assert!(
+        state
+            .store
+            .active_file_job(
+                plurx_core::store::background_jobs::JobKind::DvTitleScan,
+                file,
+                8_000,
+                100
+            )
+            .await
+            .expect("jobs")
+            .is_none(),
+        "the request is a dispatch hint; the worker enqueues and claims"
+    );
+
+    let plain = format!("/api/v1/files/{}/enhancements/prepare", seed.file);
+    let (status, refused) = call(&app, post(&plain, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "enhancement_not_applicable");
+    assert_eq!(
+        call(
+            &app,
+            post(
+                "/api/v1/files/999999/enhancements/prepare",
+                Some(viewer),
+                json!({})
+            )
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // View job: the title scan's own stages, for any viewer who can open the
+    // file; the admin-only facts only for an admin.
+    use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
+    // A title job is enqueued only against its demand row bound to a scanner,
+    // as the dispatcher does.
+    let scanner = "a".repeat(64);
+    let unbound = state
+        .store
+        .dv_title_demands(&scanner, 0, 1_000)
+        .await
+        .expect("demand read")
+        .into_iter()
+        .find(|demand| demand.file_id == file)
+        .expect("a DV title has a demand row");
+    state
+        .store
+        .bind_dv_title_demand(unbound.probe_revision, &scanner, 1, 1_000)
+        .await
+        .expect("bind scanner");
+    let demand = state
+        .store
+        .dv_title_demands(&scanner, 0, 1_000)
+        .await
+        .expect("demand read")
+        .into_iter()
+        .find(|demand| demand.file_id == file)
+        .expect("bound demand");
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let outcome = state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: job_id.clone(),
+            payload: JobPayload::DvTitleScan {
+                file_id: file,
+                source_size: demand.source_size,
+                source_mtime: demand.source_mtime,
+                probe_revision: demand.probe_revision,
+                scanner_digest: scanner.clone(),
+            },
+            dedupe_key: format!("dv-title-generation:{file}:1:test"),
+            priority: 0,
+            not_before_ms: 0,
+            now_ms: 1,
+            request: JobRequest {
+                scope: "dv-title".into(),
+                request_id: "a".repeat(64),
+                request_digest: "a".repeat(64),
+                consumer_kind: "dv_title_scan".into(),
+                consumer_ref: file.to_string(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("title job");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    let work = format!("/api/v1/enhancement-work/{job_id}");
+    let (status, view) = call(&app, get(&work, Some(viewer))).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["title"], "Dolby Vision title scan");
+    assert_eq!(view["file_id"], file);
+    assert_eq!(view["stages"][0]["id"], "requested");
+    assert_eq!(view["stages"][1]["state"], "current", "{view}");
+    assert!(view["admin"].is_null(), "{view}");
+    let (status, admin_view) = call(&app, get(&work, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{admin_view}");
+    assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    for missing in [
+        format!("/api/v1/enhancement-work/{}", uuid::Uuid::new_v4()),
+        "/api/v1/enhancement-work/not-a-job".to_owned(),
+    ] {
+        assert_eq!(
+            call(&app, get(&missing, Some(viewer))).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
 #[tokio::test]
 async fn user_management_lifecycle_and_lockout_guards() {
     let app = test_app();
@@ -8999,6 +9227,9 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             // member to observe, so coverage and the consequence row are
             // `met` and the offset and NTP rows `unobservable`.
             "cluster_clock",
+            // Facts only, no switch: whether a cross-node adaptive grant is
+            // currently provable, and where peer encode time went.
+            "adaptive_remote_placement",
             "durable_cluster_work",
             // C1: what this node's indexer may do while it serves. All four
             // rows describe an idle standalone node here.
@@ -9285,6 +9516,10 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             // Empty FEL catalogue and statistics spool, asserted above.
             "refit_coverage",
             "refit_spool",
+            // Cross-node adaptive placement: a standalone clock admits a
+            // grant, and the placement counts are read from this process.
+            "remote_grant_policy",
+            "remote_placements",
             "rolling_contract_built",
             "runtime",
             "server_preparation_is_real",
@@ -11153,7 +11388,7 @@ async fn a_ttff_beacon_is_labelled_by_the_requesters_client_class() {
 #[tokio::test]
 async fn a_first_frame_beacon_settles_the_start_its_direct_play_opened() {
     use crate::playstart::StartPhase;
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let user = state
         .store
@@ -11399,7 +11634,7 @@ async fn a_replayed_create_and_a_direct_start_are_settled_by_their_first_frame()
     use plurx_core::domain::PlaybackEventQuery;
 
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     prepare_vod_copy_fixture(&state, s.file, 16).await;
@@ -13264,6 +13499,29 @@ fn test_state_with_system(system: crate::state::SystemInfo) -> (Router, AppState
 
 fn test_state() -> (Router, AppState) {
     test_state_with_system(Default::default())
+}
+
+/// [`test_state`] holding a real node resource runtime, for a test whose
+/// route serves finite VOD or a direct play (on Linux both open through the
+/// runtime, as the daemon's state always holds one); keep the returned
+/// fixture alive with the state.
+async fn test_state_with_runtime() -> (Router, AppState, Option<crate::test_runtime::RealRuntime>) {
+    let runtime = crate::test_runtime::for_finite_serving().await;
+    let store = SqliteStore::open_in_memory().expect("store");
+    let base = crate::test_temp_path(format!("plurx-it-{}", uuid::Uuid::new_v4()));
+    let state = AppState::new_with_runtime(
+        "test".into(),
+        Arc::new(store),
+        test_dirs(&base),
+        "test-node".into(),
+        Default::default(),
+        Default::default(),
+        Arc::new(crate::logbuf::LogBuffer::new(64)),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
+    );
+    (router(state.clone()), state, runtime)
 }
 
 fn test_state_with_dv_disk_tools() -> (Router, AppState) {
@@ -15264,7 +15522,7 @@ async fn seed_home(state: &AppState) -> HomeSeed {
 
 #[tokio::test]
 async fn photos_serve_as_bytes_with_ranges() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let token = setup_admin(&app).await;
     let h = seed_home(&state).await;
 
@@ -16683,7 +16941,7 @@ async fn android_dv_delivery_http_boundaries_bind_conversion_to_hls_and_narrow_p
 #[tokio::test]
 async fn the_ladder_is_advertised_and_stray_heights_snap() {
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     // Encoded VOD must satisfy both requests without the retained engine.
@@ -16766,6 +17024,18 @@ async fn the_ladder_is_advertised_and_stray_heights_snap() {
     assert_eq!(body["ladder"][0]["total_kbps"], 4_160, "{body}");
     assert_eq!(body["ladder"][0]["peak_kbps"], 6_160, "{body}");
 
+    let runtime = runtime
+        .as_ref()
+        .map(crate::test_runtime::RealRuntime::handle);
+    let cpu_in_use = || {
+        runtime.as_ref().map(|runtime| {
+            runtime
+                .accounting()
+                .map(|accounting| accounting.used.cpu_ns_per_second)
+                .ok()
+        })
+    };
+    let idle_cpu = cpu_in_use();
     for (playback_id, height, expected_height) in [("pb-snap", 850, 720), ("pb-promise", 900, 900)]
     {
         let (status, body) = call(
@@ -16780,10 +17050,26 @@ async fn the_ladder_is_advertised_and_stray_heights_snap() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["vod"], true, "{body}");
         assert_eq!(body["height"], expected_height, "{body}");
-        state
-            .transcode
-            .stop_session(body["session_id"].as_str().expect("session id"), "test")
-            .await;
+        // An encoded rendition outlives an ordinary session end as a dormant
+        // owner of its admitted work. The operator stop retires it, as the
+        // Activity page does, so the next start is not refused for it.
+        let session = body["session_id"].as_str().expect("session id");
+        let (status, body) = call(
+            &app,
+            delete(
+                &format!("/api/v1/activity/sessions/{session}"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while cpu_in_use() != idle_cpu {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the stopped encode returns its CPU claim");
     }
 }
 
@@ -17136,7 +17422,7 @@ async fn library_resolution_sort_is_ordered_by_the_resolution_each_row_carries()
 
 #[tokio::test]
 async fn seeded_read_surface() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
 
@@ -19369,7 +19655,7 @@ fn ranged(uri: &str, from: u64, to: u64) -> Request<Body> {
 /// guard" and no test would have objected.
 #[tokio::test]
 async fn serving_refuses_a_file_whose_length_left_its_recorded_size_behind() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
     let uri = format!("/api/v1/files/{}/direct?token={admin}", seeded.file);
@@ -19399,7 +19685,7 @@ async fn serving_refuses_a_file_whose_length_left_its_recorded_size_behind() {
 
 #[tokio::test]
 async fn original_download_supports_ranges_without_registering_playback() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
     let uri = format!("/api/v1/files/{}/download?token={admin}", seeded.file);
@@ -19436,7 +19722,7 @@ async fn original_download_supports_ranges_without_registering_playback() {
 #[tokio::test]
 async fn a_direct_play_get_credits_exactly_its_body_to_delivered_bytes() {
     use crate::telemetry::delivered_bytes_on_this_thread;
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     let uri = format!("/api/v1/files/{}/direct?token={admin}", s.file);
@@ -19522,7 +19808,7 @@ async fn a_direct_play_get_credits_exactly_its_body_to_delivered_bytes() {
 /// the player rather than the request.
 #[tokio::test]
 async fn a_direct_play_is_one_viewer_however_many_ranges_it_takes() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
 
@@ -19829,7 +20115,7 @@ async fn vod_switched_off_is_served_by_the_retained_engine_unless_recovery_is_of
 #[tokio::test]
 async fn every_delivery_method_is_listed_under_its_own_name() {
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     // Every HLS row must come from immutable VOD, never live recovery.
@@ -19880,6 +20166,45 @@ async fn every_delivery_method_is_listed_under_its_own_name() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{copy}");
+    // This fixture runtime has no delegated native root, so each finite
+    // producer's peak is unknown and producers run one at a time (the
+    // intended policy). Read the copy through to its end, as a player that
+    // buffered it would, so its producer completes before the encoded start;
+    // the copy session itself stays live.
+    let copy_session = copy["session_id"].as_str().expect("copy session");
+    let (status, playlist) = body_of(
+        &app,
+        get_q(&format!("/api/v1/hls/{copy_session}/index.m3u8")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let playlist = String::from_utf8(playlist).expect("copy playlist utf8");
+    for segment in playlist
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let (status, _) = body_of(
+            &app,
+            get_q(&format!("/api/v1/hls/{copy_session}/{segment}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{segment}");
+    }
+    if let Some(runtime) = runtime
+        .as_ref()
+        .map(crate::test_runtime::RealRuntime::handle)
+    {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while runtime
+                .accounting()
+                .is_ok_and(|accounting| accounting.unknown_peak_producers != 0)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the completed copy producer leaves the node");
+    }
 
     // 4. Immutable encoded VOD.
     let (st, tx) = call(
@@ -20481,7 +20806,7 @@ async fn stream_delivery_paths() {
 #[tokio::test]
 async fn hls_http_endpoints() {
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     // Every compatibility shape in this test must stay on immutable VOD.
@@ -21507,28 +21832,22 @@ async fn a_dvb_subtitle_is_an_image_track_on_every_native_route() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "track {index}: {body}");
     }
 
-    // And neither is a translation source.
-    for index in [0, 1] {
-        let (status, body) = call(
-            &app,
-            post(
-                &format!("/api/v1/files/{file}/subtitles/{index}/translation"),
-                Some(&admin),
-                serde_json::json!({
-                    "version": 1,
-                    "request_id": uuid::Uuid::new_v4().to_string(),
-                    "source_size": "99",
-                    "source_mtime": "1",
-                    "source_language": "deu",
-                    "target_language": "en",
-                    "model_id": crate::subtitle_text_translation::MODEL_ID,
-                }),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "track {index}: {body}");
-        assert_eq!(body["code"], "subtitle_not_text", "track {index}: {body}");
-    }
+    // Neither is an input for the unified text-translation route.
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/files/{file}/ai-subtitles"),
+            Some(&admin),
+            serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "target": "en",
+                "route": "text",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "subtitle_not_text", "{body}");
 }
 
 /// The reported defect, end to end: a Blu-ray remux whose English PGS
@@ -21874,7 +22193,7 @@ async fn decision_marks_which_subtitles_can_be_native_hls_renditions() {
 
 #[tokio::test]
 async fn plex_write_image_and_part_paths() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
 
@@ -25227,14 +25546,7 @@ fn compatibility_and_federation_dtos_never_read_curation() {
 /// than an action that silently does nothing.
 #[tokio::test]
 async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
-    let (_, mut state) = test_state();
-    // The fixture's data directory is empty, so it configures no M7; give
-    // this server the experiment directory a daemon derives from its own.
-    let unconfigured = state.clone();
-    state.m7_experiment_dir = Some(crate::test_temp_path(format!(
-        "plurx-m7-{}",
-        uuid::Uuid::new_v4()
-    )));
+    let (_, state) = test_state();
     let app = router(state.clone());
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
@@ -25256,13 +25568,22 @@ async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
         .0,
         StatusCode::NOT_FOUND
     );
-    let (status, report) = call(&app, post(&path, Some(&admin), json!({}))).await;
-    assert_eq!(status, StatusCode::OK, "body: {report:?}");
-    assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
-
-    assert!(unconfigured.m7_experiment_dir.is_none());
-    let app = router(unconfigured);
     let (status, body) = call(&app, post(&path, Some(&admin), json!({}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "M7 is not configured on this server");
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Give the otherwise unconfigured fixture the directory a daemon derives.
+        assert!(state.m7_experiment_dir.is_none());
+        let mut state = state;
+        state.m7_experiment_dir = Some(crate::test_temp_path(format!(
+            "plurx-m7-{}",
+            uuid::Uuid::new_v4()
+        )));
+        let app = router(state);
+        let (status, report) = call(&app, post(&path, Some(&admin), json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "body: {report:?}");
+        assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
+    }
 }

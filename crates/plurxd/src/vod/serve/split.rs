@@ -61,13 +61,14 @@ impl VodServe {
         video: &Arc<Rendition>,
         audio: &[Arc<Rendition>],
         requested_audio: Option<i64>,
+        deadline: Instant,
     ) -> Result<(), String> {
         let mut verified = Vec::with_capacity(audio.len() + 1);
         let meter = Arc::new(crate::meter::Meter::for_method("remux"));
         for child in std::iter::once(video).chain(audio) {
             super::init::prepare_init_head(&self.shared, child).await?;
             let metadata = self
-                .read_split_child(child, Duration::ZERO, Arc::clone(&meter))
+                .read_split_child(child, Duration::ZERO, deadline, Arc::clone(&meter))
                 .await
                 .map_err(|error| format!("{error:?}"))?
                 .ok_or("split child init has no verified identity")?;
@@ -181,20 +182,25 @@ impl VodServe {
         {
             return Ok(None);
         }
+        let now = Instant::now();
         let budget = found
             .block_budget
-            .min(deadline.saturating_duration_since(Instant::now()));
-        self.read_split_child(rendition, budget, found.delivery)
+            .min(deadline.saturating_duration_since(now));
+        let read_deadline = deadline.min(now + budget);
+        self.read_split_child(rendition, budget, read_deadline, found.delivery)
             .await
     }
 
-    pub(super) async fn read_split_child(
+    async fn read_split_child(
         &self,
         rendition: &Arc<Rendition>,
-        budget: Duration,
+        readiness_budget: Duration,
+        deadline: Instant,
         delivery: Arc<crate::meter::Meter>,
     ) -> Result<Option<SplitChild>, VodError> {
-        let mut ready = self.serve_init(rendition, budget, delivery).await?;
+        let mut ready = self
+            .serve_init(rendition, readiness_budget, delivery)
+            .await?;
         let expected = rendition
             .identity
             .lock()
@@ -205,7 +211,8 @@ impl VodServe {
         let Some(expected) = expected else {
             return Ok(None);
         };
-        let Some(bytes) = super::vod_serve_delivery::read_child_init(&mut ready, &expected).await?
+        let Some(bytes) =
+            super::vod_serve_delivery::read_child_init(&mut ready, &expected, deadline).await?
         else {
             return Ok(None);
         };
@@ -238,6 +245,8 @@ impl VodServe {
         let Some(expected) = expected else {
             return Ok(None);
         };
+        // The child init read is bounded by the same budget its serving gets.
+        let deadline = Instant::now() + found.block_budget;
         let mut ready = self
             .serve_init(
                 &found.rendition,
@@ -245,7 +254,8 @@ impl VodServe {
                 Arc::clone(&found.delivery),
             )
             .await?;
-        let Some(bytes) = super::vod_serve_delivery::read_child_init(&mut ready, &expected).await?
+        let Some(bytes) =
+            super::vod_serve_delivery::read_child_init(&mut ready, &expected, deadline).await?
         else {
             return Ok(None);
         };
@@ -301,6 +311,116 @@ impl VodServe {
     }
 }
 
+#[cfg(unix)]
+impl VodServe {
+    pub(super) async fn attach_prepared_truehd_soundtrack(
+        &self,
+        request: &crate::transcode::SessionRequest,
+        audio_request: &crate::transcode::SessionRequest,
+        file: &MediaFile,
+        video: &Arc<Rendition>,
+        encoding: &mut Arc<crate::vodencode::Encoding>,
+        deadline: Option<Instant>,
+    ) -> Result<bool, String> {
+        use crate::transcode::VodCopyLayout;
+        let Some(source_index) = audio_request.audio_index else {
+            return Ok(false);
+        };
+        let Some(stream) = file.audio_streams.iter().find(|stream| {
+            stream.index == source_index
+                && stream.codec == "truehd"
+                && stream.sample_rate == Some(48_000)
+        }) else {
+            return Ok(false);
+        };
+        let issued = match request.vod_copy_layout.as_ref() {
+            Some(VodCopyLayout::SplitV1 { soundtracks, .. }) => {
+                let Some(result) = soundtracks
+                    .iter()
+                    .find(|track| track.source_index == source_index)
+                    .and_then(|track| track.prepared_truehd.as_deref())
+                else {
+                    return Ok(false);
+                };
+                Some(result)
+            }
+            Some(VodCopyLayout::PendingV1)
+                if request.audio_offset_ms == 0
+                    && request.audio_claim.as_ref().is_some_and(|claim| {
+                        claim.hls_truehd_sample_entry.as_deref() == Some("mlpa")
+                            && stream.channels.is_some_and(|channels| {
+                                claim.sinks.iter().any(|sink| {
+                                    sink.codec == "truehd"
+                                        && sink.passthrough
+                                        && sink.sample_rates_hz.contains(&48_000)
+                                        && (1..=i64::from(sink.max_channels)).contains(&channels)
+                                })
+                            })
+                    }) =>
+            {
+                None
+            }
+            _ => return Ok(false),
+        };
+        let bindings = (
+            video.recipe.split_video_index_artifact.as_ref(),
+            video.recipe.source_object_version.as_deref(),
+            self.shared.cluster_node_id.as_deref(),
+            u32::try_from(source_index).ok(),
+        );
+        let (Some(artifact), Some(version), Some(node), Some(source_index)) = bindings else {
+            return if issued.is_some() {
+                Err("the issued TrueHD video index is unavailable".into())
+            } else {
+                Ok(false)
+            };
+        };
+        let demand = crate::copy_analysis::truehd_artifact::SplitTrueHdDemand {
+            source_object_version: version.to_owned(),
+            source_index,
+            video_stream_index: 0,
+            video: (**artifact).clone(),
+            plan: video.plan.clone(),
+        };
+        let open = crate::copy_analysis::truehd_work::soundtrack_ready(
+            self.shared.store.as_ref(),
+            &self.shared.runtime_cache,
+            node,
+            file,
+            demand,
+            issued,
+        );
+        let result = match deadline {
+            Some(deadline) => {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), open)
+                    .await
+                    .map_err(|_| "split TrueHD readiness budget elapsed".to_owned())
+                    .and_then(|value| value.map_err(|error| error.to_string()))
+            }
+            None => open.await.map_err(|error| error.to_string()),
+        };
+        let (witness, reader) = match result {
+            Ok(Some(ready)) => ready,
+            Ok(None) if issued.is_none() => return Ok(false),
+            Err(_) if issued.is_none() => return Ok(false),
+            _ => return Err("the issued TrueHD soundtrack preparation is unavailable".into()),
+        };
+        let plan = match reader.plan_on_unshifted_video(&video.plan) {
+            Ok(plan) => plan,
+            Err(_) if issued.is_none() => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        let encoding =
+            Arc::get_mut(encoding).ok_or("prepared soundtrack recipe is already shared")?;
+        encoding.prepared_truehd = Some(Arc::new(crate::vodencode::PreparedTrueHdPlayback {
+            reader: Arc::new(reader),
+            witness,
+            plan: Arc::new(plan),
+        }));
+        Ok(true)
+    }
+}
+
 pub(super) fn split_copy_presentation(
     verified: Vec<SplitChild>,
     requested_audio: Option<i64>,
@@ -332,10 +452,6 @@ pub(super) fn split_copy_presentation(
             .encoding
             .as_ref()
             .expect("encoded soundtrack");
-        let recipe = encoding
-            .shared_audio
-            .as_ref()
-            .ok_or_else(|| VodError::ProducerFailed("split child is not a soundtrack".into()))?;
         let source_index =
             child.rendition.recipe.audio_index.ok_or_else(|| {
                 VodError::ProducerFailed("soundtrack names no source stream".into())
@@ -345,14 +461,9 @@ pub(super) fn split_copy_presentation(
             .iter()
             .find(|stream| stream.index == source_index)
             .ok_or_else(|| VodError::ProducerFailed("soundtrack stream disappeared".into()))?;
-        let audio = plurx_core::transcode::VodSharedAudioRendition::from_verified_init(
-            &encoding.plan,
-            recipe,
-            &child.init,
-            &child.rendition.key,
-            &encoding.source_object_version,
-        )
-        .map_err(fail)?;
+        let audio = encoding
+            .verified_soundtrack(&child.init, &child.rendition.key)
+            .map_err(fail)?;
         audio_budgets.push(plurx_core::transcode::VodRenditionBandwidth {
             rendition_id: child.rendition.key.clone(),
             average_bps: None,

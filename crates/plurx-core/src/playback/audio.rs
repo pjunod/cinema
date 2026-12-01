@@ -20,6 +20,39 @@ pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub struct AudioClaim {
     pub decoders: Vec<String>,
     pub sinks: Vec<AudioSink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hls_truehd_sample_entry: Option<String>,
+}
+
+impl AudioClaim {
+    /// Requested capacities retained by the claim's nested collections.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .hls_truehd_sample_entry
+            .as_ref()
+            .map_or(0, String::capacity)
+            .checked_add(
+                self.decoders
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<String>())?
+                    .checked_add(
+                        self.sinks
+                            .capacity()
+                            .checked_mul(std::mem::size_of::<AudioSink>())?,
+                    )?,
+            )?;
+        for decoder in &self.decoders {
+            bytes = bytes.checked_add(decoder.capacity())?;
+        }
+        for sink in &self.sinks {
+            bytes = bytes.checked_add(sink.codec.capacity())?.checked_add(
+                sink.sample_rates_hz
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<u32>())?,
+            )?;
+        }
+        Some(bytes)
+    }
 }
 
 impl AudioClaim {
@@ -47,7 +80,15 @@ impl AudioClaim {
             sink.sample_rates_hz.sort_unstable();
         }
         sinks.sort_by(|a, b| a.codec.cmp(&b.codec));
-        Ok(Some(Self { decoders, sinks }))
+        Ok(Some(Self {
+            decoders,
+            sinks,
+            hls_truehd_sample_entry: caps.hls_truehd_sample_entry.clone().filter(|_| {
+                caps.audio
+                    .iter()
+                    .any(|codec| codec.trim().eq_ignore_ascii_case("truehd"))
+            }),
+        }))
     }
 
     pub fn profile(&self) -> DeviceProfile {
@@ -69,6 +110,7 @@ impl AudioClaim {
             })
             && super::DeviceCaps {
                 audio_sinks: self.sinks.clone(),
+                hls_truehd_sample_entry: self.hls_truehd_sample_entry.clone(),
                 ..super::DeviceCaps::default()
             }
             .validate_audio_sinks()
@@ -111,6 +153,7 @@ pub struct AudioSink {
 /// policy generation, which cancels and rediscovers queued producer rows.
 pub fn canonical_producer_claim() -> AudioClaim {
     AudioClaim {
+        hls_truehd_sample_entry: None,
         decoders: vec!["aac".to_owned()],
         sinks: vec![AudioSink {
             codec: "aac".to_owned(),
@@ -233,6 +276,24 @@ pub struct AudioDelivery {
 }
 
 impl AudioDelivery {
+    /// Requested capacities retained by this delivery's variable fields.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self.reason.capacity();
+        match &self.action {
+            AudioAction::None => {}
+            AudioAction::Copy { codec, .. } => {
+                bytes = bytes.checked_add(codec.capacity())?;
+            }
+            AudioAction::Encode { codec, layout, .. } => {
+                bytes = bytes.checked_add(codec.capacity())?;
+                if let Some(layout) = layout {
+                    bytes = bytes.checked_add(layout.capacity())?;
+                }
+            }
+        }
+        Some(bytes)
+    }
+
     pub fn parse_encoded_snapshot(snapshot: &str) -> Option<Self> {
         let audio: Self = serde_json::from_str(snapshot).ok()?;
         audio.is_encoded_vod_compatible().then_some(audio)
@@ -594,6 +655,35 @@ mod tests {
             None,
             "decoder names alone do not prove a sink"
         );
+    }
+
+    #[test]
+    fn split_truehd_carriage_requires_an_opt_in_without_changing_legacy_claims() {
+        let mut caps = DeviceCaps {
+            v: DeviceCaps::VERSION,
+            audio: vec!["aac".into(), "truehd".into()],
+            audio_sinks: vec![AudioSink {
+                codec: "truehd".into(),
+                max_channels: 8,
+                passthrough: false,
+                sample_rates_hz: vec![48_000],
+            }],
+            ..DeviceCaps::default()
+        };
+        let legacy = AudioClaim::from_caps(&caps)
+            .expect("valid legacy capability")
+            .expect("legacy audio claim");
+        assert_eq!(legacy.decoders, ["aac"]);
+        assert!(serde_json::to_value(&legacy)
+            .expect("serialize the legacy claim")
+            .get("hls_truehd_sample_entry")
+            .is_none());
+        caps.hls_truehd_sample_entry = Some("mlpa".into());
+        let claimed = AudioClaim::from_caps(&caps)
+            .expect("valid split capability")
+            .expect("split audio claim");
+        assert_eq!(claimed.decoders, legacy.decoders);
+        assert_eq!(claimed.hls_truehd_sample_entry.as_deref(), Some("mlpa"));
     }
 
     #[test]

@@ -1917,8 +1917,8 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
         let original = store
             .get_file_probe_json(file.id)
             .await
-            .expect("read source probe")
-            .expect("source probe exists");
+            .expect("read the existing file probe")
+            .expect("the file has its original probe");
         let mut stale = request(1_004);
         stale.request = q::FelRecipeRequest::new(
             recipe.backend_identity.clone(),
@@ -1960,8 +1960,8 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
         let queued = store
             .background_job(&id)
             .await
-            .expect("read background job")
-            .expect("background job exists");
+            .expect("read the requeued title job")
+            .expect("the original title job remains queued");
         assert_eq!(queued.state, JobState::Queued);
         let wrong_node = store
             .claim_job(ClaimJob {
@@ -3727,6 +3727,248 @@ async fn a_title_stranded_on_a_same_generation_digest_returns_after_an_advance()
             "{backend}: the previous scanner's job is not reused"
         );
         assert_eq!(title.scanner_digest.as_deref(), Some(installed.as_str()));
+    })
+    .await;
+}
+
+fn prepare(file: &MediaFile, now: i64, limit: i64) -> PrepareTitleRequest {
+    PrepareTitleRequest {
+        file_id: file.id,
+        source_size: file.size,
+        source_mtime: file.mtime,
+        now_ms: now,
+        ttl_ms: 10_000,
+        limit,
+    }
+}
+
+/// Prepare records one expiring request on the title's demand row: a repeat
+/// joins it, the cluster-wide cap refuses a new one, a scanner rotation
+/// carries it, and publication answers it.
+#[tokio::test]
+async fn title_prepare_request_joins_caps_rides_rotation_and_ends_at_publication() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let successor = "b".repeat(64);
+        let file = seed(&store, "title-prepare").await;
+        let other = seed(&store, "title-prepare-other").await;
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 1_000, 1))
+                .await
+                .expect("request"),
+            PrepareTitleOutcome::Requested { until_ms: 11_000 },
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 2_000, 1))
+                .await
+                .expect("repeat"),
+            PrepareTitleOutcome::Joined { until_ms: 11_000 },
+            "{backend}: a repeat keeps the standing expiry"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&other, 2_000, 1))
+                .await
+                .expect("capped"),
+            PrepareTitleOutcome::QueueFull,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .dv_title_prepare_until(other.id, 2_000)
+                .await
+                .expect("lookup"),
+            None,
+            "{backend}: a refusal writes nothing"
+        );
+        let changed = PrepareTitleRequest {
+            source_size: other.size + 1,
+            ..prepare(&other, 2_000, 2)
+        };
+        assert_eq!(
+            store
+                .request_dv_title_prepare(changed)
+                .await
+                .expect("changed source"),
+            PrepareTitleOutcome::SourceChanged,
+            "{backend}"
+        );
+        let listed = store
+            .dv_title_prepared_files((0, 0), 2_000, 16)
+            .await
+            .expect("prepared");
+        assert_eq!(listed.len(), 1, "{backend}");
+        assert_eq!(listed[0].file_id, file.id);
+        assert_eq!(listed[0].prepare_until_ms, 11_000);
+        assert!(
+            store
+                .dv_title_prepared_files(
+                    (listed[0].prepare_until_ms, listed[0].revision),
+                    2_000,
+                    16
+                )
+                .await
+                .expect("after cursor")
+                .is_empty(),
+            "{backend}: the cursor moves past what it read"
+        );
+
+        // A scanner rotation replaces the demand row and keeps the request.
+        let first = bound(&store, file.id, &scanner).await;
+        let rotated = store
+            .bind_dv_title_demand(first.probe_revision, &successor, 2, 2_000)
+            .await
+            .expect("rotate")
+            .expect("unowned title rotates");
+        assert!(rotated > first.probe_revision, "{backend}");
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 2_000)
+                .await
+                .expect("lookup"),
+            Some(11_000),
+            "{backend}: rotation carries the request"
+        );
+
+        // Publication answers it; a later Prepare finds the title ready.
+        let (demand, job) = {
+            let demand = demand(&store, file.id, &successor).await;
+            let EnqueueOutcome::Accepted { job_id, .. } =
+                enqueue(&store, &demand, &successor, 2_000).await
+            else {
+                panic!("{backend}: rotated title enqueues");
+            };
+            let job = claim(&store, &job_id, 2_000).await;
+            (demand, job)
+        };
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&demand, &job, &successor, 2_001))
+                .await
+                .expect("publish"),
+            JobPublishOutcome::Published { .. }
+        ));
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 2_002)
+                .await
+                .expect("lookup"),
+            None,
+            "{backend}: publication clears the request"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 2_002, 64))
+                .await
+                .expect("ready"),
+            PrepareTitleOutcome::Ready,
+            "{backend}"
+        );
+        // The cap counted only a standing request; it is free again.
+        assert!(matches!(
+            store
+                .request_dv_title_prepare(prepare(&other, 2_002, 1))
+                .await
+                .expect("request other"),
+            PrepareTitleOutcome::Requested { .. }
+        ));
+    })
+    .await;
+}
+
+/// A settled generation ends its request and refuses a new one; an expired
+/// request no longer counts, lists or shows, and a fresh one replaces it. A
+/// file the scan does not read is refused without a write.
+#[tokio::test]
+async fn title_prepare_request_expires_ends_at_settlement_and_refuses_non_titles() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed(&store, "title-prepare-settled").await;
+        assert!(matches!(
+            store
+                .request_dv_title_prepare(prepare(&file, 1_000, 64))
+                .await
+                .expect("request"),
+            PrepareTitleOutcome::Requested { .. }
+        ));
+        assert!(store
+            .dv_title_prepared_files((0, 0), 11_000, 16)
+            .await
+            .expect("expired")
+            .is_empty());
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 11_000)
+                .await
+                .expect("expired lookup"),
+            None,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 11_000, 1))
+                .await
+                .expect("fresh request"),
+            PrepareTitleOutcome::Requested { until_ms: 21_000 },
+            "{backend}: an expired request neither joins nor holds the cap"
+        );
+        let (_, job) = active(&store, file.id, &scanner, 11_000).await;
+        assert_eq!(
+            store
+                .active_file_job(JobKind::DvTitleScan, file.id, file.size, file.mtime)
+                .await
+                .expect("in-flight job")
+                .map(|active| active.id),
+            Some(job.id.clone()),
+            "{backend}: the Picture row's job lookup finds the running scan"
+        );
+        store
+            .cancel_job(CancelJob {
+                job_id: job.id.clone(),
+                now_ms: 11_001,
+            })
+            .await
+            .expect("cancel");
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 11_002)
+                .await
+                .expect("lookup"),
+            None,
+            "{backend}: settlement clears the request"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 11_002, 64))
+                .await
+                .expect("settled"),
+            PrepareTitleOutcome::Settled,
+            "{backend}"
+        );
+        let (_, plain) = super::seed_file(&store, "title-prepare-plain").await;
+        let plain = store.get_file(plain).await.expect("file").expect("file");
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&plain, 11_002, 64))
+                .await
+                .expect("plain"),
+            PrepareTitleOutcome::NotApplicable,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(PrepareTitleRequest {
+                    file_id: i64::MAX,
+                    ..prepare(&plain, 11_002, 64)
+                })
+                .await
+                .expect("missing"),
+            PrepareTitleOutcome::NotApplicable,
+            "{backend}"
+        );
     })
     .await;
 }

@@ -266,14 +266,32 @@ RETIRED_ROOT_RECOVERY_STEP = (
 # Reviewed check job with three official-only Rust partitions.
 OFFICIAL_RUST_CHECK_SHA256 = 'fec3b7b6826a2eed20fe84a9571db3713b47c59fda7e77d00e203a4e9104e462'
 
+# This exact workflow swaps the independent rust_compile job to the pinned
+# Firecracker image. Its preflight and workspace test jobs are byte-identical
+# to the reviewed continuation workflow.
+FIRECRACKER_RUST_GATE_WORKFLOW_SHA256 = '2e26c8d0a20fa08ed306e4d9c37128d8c0ead22372c112e5f1138abaf5a92788'
+
+# These reviewed coverage workflows have the same uninstrumented producers.
+# The second revision changes only the final CI badge publisher.
+COVERAGE_WORKFLOW_SHA256S = (
+    '909be43410fb057993044306d6a2d9663539823c33ff17d72be98dc0fdb554c1',
+    'c49f415e284ee4f0a9e8f5d2956d2772896966d11777fa979a4bde414fcf5714',
+)
+COVERAGE_WORKFLOW_BASE = 'eb67b9d33aed92403168c6c3f9b541d1f8b4ad3f'
+
 
 def continuation_preflight_recipe(raw):
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
     import hashlib
     from validation import source_gate_repair as continuation
-    receipts.require(hashlib.sha256(raw).hexdigest() == continuation.WORKFLOW_SHA256,
-                     'Unreviewed ordinary source-gate continuation workflow')
+    if hashlib.sha256(raw).hexdigest() in COVERAGE_WORKFLOW_SHA256S:
+        raw = retention.git_bytes(COVERAGE_WORKFLOW_BASE, '.github/workflows/ci.yml')
+        receipts.require(raw is not None and hashlib.sha256(raw).hexdigest() == FIRECRACKER_RUST_GATE_WORKFLOW_SHA256,
+                         'Reviewed uninstrumented coverage baseline is missing')
+    receipts.require(hashlib.sha256(raw).hexdigest() in (
+        continuation.WORKFLOW_SHA256, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256,
+    ), 'Unreviewed ordinary source-gate continuation workflow')
     original = retention.git_bytes(continuation.PREDECESSOR['head'], '.github/workflows/ci.yml')
     preflight = job_body(raw, 'preflight', 'rust_compile')
     previous = job_body(original, 'preflight', 'rust_compile')
@@ -345,6 +363,49 @@ def require_native_inputs(inputs):
         'Historical Rust job may not adopt earlier unit outcomes')
 
 
+def authenticate_native_inputs(api, inputs, binding, repository, prior):
+    receipts.require(inputs.get('measure_coverage') in (None, '', False, 'false'),
+                     'Coverage qualification is not a native workspace-test producer')
+    digest = inputs.get('retained_units_sha256')
+    attachment = inputs.get('retained_units_attachment_id')
+    uuid = inputs.get('retained_units_attachment_uuid')
+    if not any((digest, attachment, uuid)):
+        require_native_inputs(inputs)
+        return
+
+    # Retaining Android-only commands cannot replace the historical Rust
+    # command. Authenticate the producer's actual proof before accepting it.
+    receipts.require(binding.get('schema') == 1
+                     and not inputs.get('workspace_rust_evidence')
+                     and not inputs.get('python_unit_evidence')
+                     and isinstance(digest, str) and retention.DIGEST.fullmatch(digest)
+                     and isinstance(attachment, str) and attachment.isascii()
+                     and attachment.isdecimal() and isinstance(uuid, str),
+                     'Historical Rust job may retain only authenticated Android units')
+    attachment_id = receipts.positive(int(attachment))
+    historical_base = receipts.sha(inputs['promotion_base_sha'])
+    current_base = receipts.sha(binding['base_sha'])
+    if historical_base != current_base:
+        receipts.require(subprocess.run(
+            ['git', 'merge-base', '--is-ancestor', historical_base, current_base],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        ).returncode == 0, 'Historical Android evidence base is not an ancestor of current main')
+
+    pr = binding['pull_request']
+    raw = retention.attachment_bytes(api, pr, attachment_id, uuid, digest)
+    retention.verify_attachment_attestation(api, repository, pr, digest, attachment_id, uuid)
+    document = receipts.bounded_json(raw)
+    lanes = document.get('lanes')
+    receipts.require(document.get('version') == 1 and document.get('source_commit') == prior
+                     and document.get('repository') == repository and document.get('pr') == pr
+                     and document.get('branch') == binding['head_ref']
+                     and document.get('base_sha') == historical_base
+                     and document.get('windows_waiver') is None and isinstance(lanes, dict)
+                     and lanes and set(lanes) <= {'android_device', 'android_jvm'},
+                     'Historical Rust job may retain only authenticated Android units')
+    retention.validate(document, prior)
+
+
 def authenticate(api, descriptor, binding, candidate, *, current_run=None):
     receipts.require(set(descriptor) == {'sha256', 'attachment_id', 'attachment_uuid'},
                      'Unknown workspace continuation descriptor')
@@ -374,7 +435,6 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
                      and run['prettyref'] == record['branch'] and inputs['promotion_head_sha'] == prior
                      and str(record['pr']) == str(inputs['promotion_pr']),
                      'Historical Rust promotion identity differs')
-    require_native_inputs(inputs)
     jobs = [j for j in api.pages(f'/actions/runs/{run_id}/jobs')
             if j['name'] == 'Rust unit and SQLite contracts']
     receipts.require(len(jobs) == 1 and jobs[0]['id'] == job_id and jobs[0]['run_id'] == run_id
@@ -384,13 +444,14 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
     check_workflow_environment(workflow,HISTORICAL_JOBS)
     check_workflow_environment(retention.git_bytes(candidate,'.github/workflows/ci.yml').decode(),CURRENT_JOB)
     commands.authenticate_scope(api, run_id, run, workflow, record, prior, repository)
+    authenticate_native_inputs(api, inputs, binding, repository, prior)
     source = api.bytes(f'/actions/jobs/{job_id}/logs')
     receipts.require(retention.digest(source) == record['log_sha256'], 'Original native Rust log changed')
     lines = native.clean_lines(source)
     for value in ('commit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452',
                   'host: x86_64-unknown-linux-gnu', 'release: 1.97.1'):
         receipts.require(value in lines, 'Historical Rust compiler identity is missing')
-    targets = native.workspace_targets(source)
+    targets = native.workspace_targets(source, allow_unfinished_final_target=jobs[0]['status'] == 'failure')
     invalidated = check_changes(record, candidate, targets)
     retained = {target: [name for name, status in row['outcomes'].items()
                          if status == 'pass' and target + '::' + name not in invalidated]

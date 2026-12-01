@@ -31,7 +31,72 @@ pub(super) enum TitleDispatch {
     /// Dispatched only by the Linux native FEL prewarm.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NativePrewarm(i64),
+    /// A viewer's Prepare request (`dv_title_prepared_files`): one targeted
+    /// title like the prewarm, under maintenance's ordinary admission.
+    Prepared(i64),
     Maintenance,
+}
+
+impl TitleDispatch {
+    /// Only live viewer demand takes the companion admission class and
+    /// foreground priority. Prepared and prewarm work never does.
+    pub(super) fn viewer(self) -> bool {
+        self == Self::Playback
+    }
+}
+
+/// Whether an ordinary (non-viewer) turn may take `demand`. Live work is
+/// considered independently; an ordinary turn must not acquire its more
+/// permissive companion class or claim a retained FEL head another node owns.
+fn ordinary_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
+    !demand.playback_requested
+        && demand
+            .fel_head_target
+            .as_deref()
+            .is_none_or(|node| node == node_id)
+}
+
+/// How long this node leaves a requested title it could not start alone.
+const PREPARED_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Node-local walk over the cluster's Prepare requests, oldest expiry first,
+/// with a short backoff for a title this node could not start (its lane was
+/// busy, another node owns the scan, the index pass reads it next).
+#[derive(Default)]
+pub(super) struct PreparedCursor {
+    after: (i64, i64),
+    deferred: std::collections::HashMap<i64, std::time::Instant>,
+}
+
+impl PreparedCursor {
+    /// The next requested file this node has not deferred.
+    pub(super) async fn next(
+        &mut self,
+        store: &dyn plurx_core::store::Store,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let now = std::time::Instant::now();
+        self.deferred.retain(|_, until| *until > now);
+        let page = store
+            .dv_title_prepared_files(self.after, now_ms, 16)
+            .await?;
+        if page.is_empty() {
+            self.after = (0, 0);
+            return Ok(None);
+        }
+        for title in page {
+            self.after = (title.prepare_until_ms, title.revision);
+            if !self.deferred.contains_key(&title.file_id) {
+                return Ok(Some(title.file_id));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn defer(&mut self, file_id: i64) {
+        self.deferred
+            .insert(file_id, std::time::Instant::now() + PREPARED_BACKOFF);
+    }
 }
 
 pub(super) struct TitleTask {
@@ -67,7 +132,7 @@ impl TitleTask {
         #[cfg(target_os = "linux")] live_after: &mut i64,
         dispatch: TitleDispatch,
     ) -> Result<Option<Self>, StoreError> {
-        let playback_only = dispatch == TitleDispatch::Playback;
+        let playback_only = dispatch.viewer();
         let authority = state.jobs.execution_authority();
         if !authority.may_execute_job(JobKind::DvTitleScan).await {
             return Ok(None);
@@ -207,6 +272,16 @@ impl TitleTask {
                     .collect();
                 (demands, None)
             }
+            // Targeted like the prewarm, without its FEL head request.
+            TitleDispatch::Prepared(file_id) => {
+                let demands = state
+                    .store
+                    .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
+                    .await?
+                    .into_iter()
+                    .collect();
+                (demands, None)
+            }
             TitleDispatch::Maintenance => {
                 let (demands, after) = maintenance
                     .next_page(state.store.as_ref(), &scanner, generation, now_ms())
@@ -235,18 +310,8 @@ impl TitleTask {
                 if !scanner_matches {
                     continue;
                 }
-            } else {
-                // Live work was considered independently above; an ordinary
-                // turn must not acquire its more permissive companion class
-                // or claim a retained FEL head assigned to another node.
-                if demand.playback_requested
-                    || demand
-                        .fel_head_target
-                        .as_deref()
-                        .is_some_and(|node| node != state.node_id)
-                {
-                    continue;
-                }
+            } else if !ordinary_turn_may_take(&demand, &state.node_id) {
+                continue;
             }
             let Some(file) = eligible_file(state, &demand, fel.as_deref()).await? else {
                 continue;
@@ -912,6 +977,9 @@ async fn execute(
     active: ActiveBackgroundJob,
     shutdown: CancellationToken,
 ) -> bool {
+    // One new Arc allocation shares this SAME moved original admission with
+    // its native/pipe cleanup. This lifetime carrier is no finite peak bound.
+    let admission = Arc::new(admission);
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
     let reused = reused.or_else(|| {
@@ -1129,7 +1197,7 @@ async fn qualify_owned(
     file: &plurx_core::domain::MediaFile,
     demand: &TitleDemand,
     tools: &ToolSet,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     fence: &crate::background_jobs::JobFence,

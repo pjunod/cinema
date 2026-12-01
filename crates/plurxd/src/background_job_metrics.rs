@@ -62,6 +62,8 @@ fn kind_slot(kind: JobKind) -> usize {
         JobKind::SubtitleTextTranslateArtifact => 20,
         JobKind::FragmentIndexPublish => 21,
         JobKind::DvRefit => 22,
+        JobKind::SplitTrueHdPrepare => 23,
+        JobKind::DvLevelsScan => 24,
     }
 }
 

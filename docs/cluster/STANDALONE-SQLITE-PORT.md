@@ -1,7 +1,7 @@
 # Standalone SQLite — port onto the cluster facade
 
-**Status:** open · Native storage, sharing, facade and startup are on the
-integration branch. Slice 4 qualifies the SDK-free default build.
+**Status:** built · The native default and cluster build both have compile
+checks. The effort holds the promotion gate and warm rebuild evidence.
 **Effort:** `E-0E89B1BBA5`, superseding [PR #1397](http://forge.lan:3000/noirr/plurx/pulls/1397).
 **Integration branch:** `effort/standalone-sqlite-v2`, cut from main `957e0cd8b`.
 
@@ -16,10 +16,14 @@ Hiqlite, Hiqlite-WAL or OpenRaft, and build time is measured before and after.
 
 **Out of scope (Paul, 2026-11-29):** converting existing single-node Hiqlite
 data. Only two standalone installs exist and they hold test libraries. A
-standalone build that finds such a root moves it aside intact into
-`retired-cluster-<millis>/` and starts empty native storage; nothing is
-opened, rewritten or deleted. A standalone build given cluster configuration
-refuses to start. Also out of scope: physical extraction of cluster crates.
+standalone build checks for a completed activation and matching private
+one-voter membership. It checks the committed roster in a scratch copy of the
+closed state machine and its WAL. It records the files to move before retiring the root
+intact into `retired-cluster-<millis>/`. On interruption, the next standalone
+boot finishes those moves before opening a fresh native database. The
+replicated image and its rollback database stay unopened. A standalone build
+refuses explicit cluster configuration and preserves admitted or ambiguous
+legacy roots. Also out of scope: physical extraction of cluster crates.
 
 ## 2. Why a port, not a merge
 
@@ -78,9 +82,11 @@ and redoes the daemon wiring at the facade.
   running SQLite Store, and the existing restore command recognizes native
   archives by their manifest.
 - **Cargo.** `cargo build --locked -p plurxd` builds standalone. Fleet
-  containers select `--features cluster` for membership, replication and
-  offline Raft diagnostics. Apple and Windows native builds use the Cargo
-  default. The effort and promotion gates compile both daemon modes.
+  containers, existing Linux/macOS/Windows release packages, and source
+  installers select `--features cluster` so they can replace an existing
+  cluster member in place. These builds also choose native SQLite for
+  unconfigured roots without cluster admission. The effort and promotion
+  gates compile both daemon modes.
   `make standalone-graph-check` checks the default normal and build edges
   of the daemon, controller and tray across all targets. Each graph must omit
   `hiqlite`, `hiqlite-wal` and `openraft`.
