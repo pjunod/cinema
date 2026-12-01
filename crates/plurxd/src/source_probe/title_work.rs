@@ -21,6 +21,7 @@ use plurx_core::{
         background_jobs::{
             CandidateCursor, CandidateQuery, ClaimJob, ClaimVerdict, EnqueueJob, EnqueueOutcome,
             JobKind, JobPayload, JobPublishOutcome, JobRequest, JobSettlement,
+            PrioritizedEnhancementJob,
         },
         dv_m7_outcomes::M7TitleOutcome,
         dv_title_jobs::{TitleDemand, TitleMaintenanceCursor, TitleOutput},
@@ -30,7 +31,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub(super) enum TitleDispatch {
+pub(super) enum TitleDispatch<'a> {
     Playback,
     /// Dispatched only by the Linux native FEL prewarm.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -38,10 +39,11 @@ pub(super) enum TitleDispatch {
     /// A viewer's Prepare request (`dv_title_prepared_files`): one targeted
     /// title like the prewarm, under maintenance's ordinary admission.
     Prepared(i64),
+    Prioritized(&'a [PrioritizedEnhancementJob]),
     Maintenance,
 }
 
-impl TitleDispatch {
+impl TitleDispatch<'_> {
     /// Only live viewer demand takes the companion admission class and
     /// foreground priority. Prepared and prewarm work never does.
     pub(super) fn viewer(self) -> bool {
@@ -106,7 +108,7 @@ impl PreparedCursor {
 pub(super) struct TitleTask {
     pub(super) work: Pin<Box<dyn Future<Output = bool> + Send>>,
     cancel: CancellationToken,
-    job_id: String,
+    pub(super) job_id: String,
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
     #[cfg(target_os = "linux")]
@@ -134,9 +136,10 @@ impl TitleTask {
         boot: &str,
         maintenance: &mut TitleMaintenanceCursor,
         #[cfg(target_os = "linux")] live_after: &mut i64,
-        dispatch: TitleDispatch,
+        dispatch: TitleDispatch<'_>,
     ) -> Result<Option<Self>, StoreError> {
         let playback_only = dispatch.viewer();
+        let prioritized = matches!(dispatch, TitleDispatch::Prioritized(_));
         let authority = state.jobs.execution_authority();
         if !authority.may_execute_job(JobKind::DvTitleScan).await {
             return Ok(None);
@@ -227,7 +230,7 @@ impl TitleTask {
         // decides first, so a pass with nothing to carry writes nothing; if
         // the carry cannot be decided, bind nothing this pass rather than
         // rotate.
-        if !playback_only {
+        if !playback_only && !prioritized {
             match state
                 .store
                 .carry_forward_dv_title_verdicts(
@@ -284,6 +287,27 @@ impl TitleTask {
                     .await?
                     .into_iter()
                     .collect();
+                (demands, None)
+            }
+            TitleDispatch::Prioritized(jobs) => {
+                let mut demands = Vec::new();
+                for job in jobs.iter().filter(|job| job.kind == JobKind::DvTitleScan) {
+                    let demand = state
+                        .store
+                        .dv_title_demand_for_file(&scanner, generation, job.file_id, now_ms())
+                        .await?;
+                    if let Some(demand) = demand.filter(|demand| {
+                        demand.scanner_digest.as_deref() == Some(scanner.as_str())
+                            && demand.scanner_generation == generation
+                            && demand
+                                .active_job_id
+                                .as_ref()
+                                .or(demand.queued_job_id.as_ref())
+                                == Some(&job.id)
+                    }) {
+                        demands.push(demand);
+                    }
+                }
                 (demands, None)
             }
             TitleDispatch::Maintenance => {
@@ -494,6 +518,11 @@ impl TitleTask {
             let Some(candidate) = state.store.background_job(&id).await? else {
                 continue;
             };
+            if prioritized
+                && candidate.state != plurx_core::store::background_jobs::JobState::Queued
+            {
+                continue;
+            }
             let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
                 state.store.as_ref(),
                 &candidate,

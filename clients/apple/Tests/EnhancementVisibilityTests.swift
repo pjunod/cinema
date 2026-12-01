@@ -237,6 +237,9 @@ final class EnhancementVisibilityTests: XCTestCase {
         sample["state"] = "succeeded"
         sample["admin"] = ["node_id": NSNull(), "last_error_code": "io", "cancellable": true]
         let admin = try decode(EnhancementWork.self, from: sample)
+        XCTAssertNil(admin.admin?.prioritizable)
+        sample["admin"] = ["cancellable": true, "prioritizable": true]
+        XCTAssertEqual(try decode(EnhancementWork.self, from: sample).admin?.prioritizable, true)
         XCTAssertFalse(admin.isLive)
         XCTAssertEqual(admin.admin?.lastErrorCode, "io")
         XCTAssertNil(admin.admin?.nodeId)

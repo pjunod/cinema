@@ -729,6 +729,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/cluster/work/storage-domains"
         | "/api/v1/cluster/jobs"
         | "/api/v1/cluster/jobs/{id}"
+        | "/api/v1/cluster/jobs/{id}/prioritize"
         | "/api/v1/cluster/jobs/{id}/cancel"
         | "/api/v1/cluster/jobs/{id}/retry"
         | "/api/v1/cluster/backups"
@@ -2145,6 +2146,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/cluster/work/storage-domains",
             put(background_jobs::replace_storage_domains),
+        )
+        .route(
+            "/cluster/jobs/{id}/prioritize",
+            post(background_jobs::prioritize_enhancement),
         )
         .route("/cluster/jobs/{id}/cancel", post(background_jobs::cancel))
         .route("/cluster/jobs/{id}/retry", post(background_jobs::retry))

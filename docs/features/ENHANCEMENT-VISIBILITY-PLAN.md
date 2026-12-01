@@ -111,8 +111,13 @@ the job row (requested, queued, running, recorded / failed / cancelled) plus
 what it unlocks and the fallback. An admin also sees the owning node and last
 error, and Cancel uses the admin job route. The Picture row and the control
 status already carry the job id, so no file-scoped job listing is needed: the
-admin `file_id` filter first planned (T9) is dropped. Prioritize is not built
-— the job service has no priority-raise action — and stays a follow-up.
+admin `file_id` filter first planned (T9) is dropped. Prioritize records an
+admin queue preference for the exact job. Its existing job and waiter
+priorities still govern admission and running preemption.
+The dispatcher offers that exact job a turn before ordinary DV maintenance
+and leaves live playback, native prewarm, Prepare and ordinary probe work
+in their existing order. A prioritized turn alternates with maintenance
+and eligibility still depends on the current source, tool and admission.
 
 ## Tasks
 

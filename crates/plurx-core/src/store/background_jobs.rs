@@ -2985,6 +2985,23 @@ pub struct JobQuery {
     pub limit: usize,
 }
 
+/// Queue preference for exact enhancement jobs. The job and waiter priority
+/// continues to govern running work and is independent of this request.
+pub(crate) const ENHANCEMENT_ADMIN_PRIORITY_SCHEMA: &str =
+    "CREATE TABLE background_job_admin_priorities (
+    job_id TEXT PRIMARY KEY REFERENCES background_jobs(id) ON DELETE CASCADE
+) STRICT";
+
+pub(crate) const ENHANCEMENT_ADMIN_PRIORITY_CATALOG: &str =
+    "SELECT name,sql FROM sqlite_master WHERE name='background_job_admin_priorities' AND sql IS NOT NULL";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PrioritizedEnhancementJob {
+    pub id: String,
+    pub file_id: i64,
+    pub kind: JobKind,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobPage {
     pub jobs: Vec<BackgroundJob>,
@@ -3957,6 +3974,18 @@ pub trait BackgroundJobStore: Send + Sync {
     ) -> Result<EnqueueOutcome, StoreError>;
     /// Authoritative single-job lookup for ownership-sensitive cleanup.
     async fn background_job(&self, id: &str) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Prefer an existing queued title scan or refit on the next ordinary
+    /// priority turn. This request does not change its interests or leases.
+    async fn prioritize_enhancement_job(&self, id: &str, now_ms: i64) -> Result<bool, StoreError>;
+    /// None while a replicated store is waiting for the additive schema.
+    async fn enhancement_job_priority(&self, id: &str) -> Result<Option<bool>, StoreError>;
+    /// Bounded rotation over due, prioritized jobs for the ordinary DV lane.
+    async fn prioritized_enhancement_jobs(
+        &self,
+        node_id: &str,
+        after_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<PrioritizedEnhancementJob>, StoreError>;
     /// Original immutable publication command for this exact claim ID.
     /// A caller must compare its full request and positive result to the
     /// retained artifact; the command grants no physical custody.
@@ -4263,6 +4292,9 @@ pub(super) fn queue_label() -> &'static str {
 /// Authority reads use the replicated leader barrier; listing is advisory.
 #[async_trait]
 pub(super) trait QueueSql: Send + Sync {
+    async fn enhancement_admin_priority_schema_ready(&self) -> Result<bool, StoreError> {
+        Ok(true)
+    }
     async fn queue_transaction(&self, statements: Vec<(String, String)>) -> Result<(), StoreError>;
     async fn queue_sql(
         &self,
@@ -5690,6 +5722,78 @@ LIMIT 1
         let rows = self.queue_sql(format!("SELECT {JOB_JSON} AS result_json FROM background_jobs WHERE id = json_extract($1, '$.id')"),
             encode(&serde_json::json!({"id": id}))?, false, true).await?;
         rows.first().map(|row| decode(row)).transpose()
+    }
+
+    async fn prioritize_enhancement_job(&self, id: &str, now_ms: i64) -> Result<bool, StoreError> {
+        if uuid::Uuid::parse_str(id).is_err() || now_ms < 0 {
+            return Err(invalid("invalid enhancement priority request"));
+        }
+        if !self.enhancement_admin_priority_schema_ready().await? {
+            return Ok(false);
+        }
+        let rows = self.queue_sql(
+            r#"INSERT INTO background_job_admin_priorities(job_id)
+               SELECT j.id FROM background_jobs j WHERE j.id=json_extract($1,'$.id')
+                 AND j.kind IN ('dv_title_scan','dv_refit') AND j.payload_version=1 AND j.state='queued'
+                 AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=j.id
+                   AND w.state='pending' AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms')))
+               ON CONFLICT(job_id) DO NOTHING RETURNING 'true' AS result_json"#.into(),
+            encode(&serde_json::json!({"id": id, "now_ms": now_ms}))?,
+            true, true,
+        ).await?;
+        if rows.is_empty() {
+            Ok(self.enhancement_job_priority(id).await? == Some(true))
+        } else {
+            Ok(true)
+        }
+    }
+
+    async fn enhancement_job_priority(&self, id: &str) -> Result<Option<bool>, StoreError> {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Err(invalid("invalid enhancement job id"));
+        }
+        if !self.enhancement_admin_priority_schema_ready().await? {
+            return Ok(None);
+        }
+        let rows = self.queue_sql(
+            "SELECT 'true' AS result_json FROM background_job_admin_priorities WHERE job_id=json_extract($1,'$.id')".into(),
+            encode(&serde_json::json!({"id": id}))?, false, true,
+        ).await?;
+        Ok(Some(!rows.is_empty()))
+    }
+
+    async fn prioritized_enhancement_jobs(
+        &self,
+        node_id: &str,
+        after_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<PrioritizedEnhancementJob>, StoreError> {
+        if !identifier(node_id)
+            || (!after_id.is_empty() && uuid::Uuid::parse_str(after_id).is_err())
+            || now_ms < 0
+        {
+            return Err(invalid("invalid prioritized enhancement query"));
+        }
+        if !self.enhancement_admin_priority_schema_ready().await? {
+            return Ok(Vec::new());
+        }
+        let rows = self.queue_sql(
+            r#"SELECT json_object('id',j.id,'kind',j.kind,'file_id',json_extract(j.payload_json,'$.file_id')) AS result_json
+               FROM background_job_admin_priorities p JOIN background_jobs j ON j.id=p.job_id
+               WHERE p.job_id>json_extract($1,'$.after_id') AND j.state='queued'
+                 AND j.kind IN ('dv_title_scan','dv_refit') AND j.payload_version=1
+                 AND json_type(j.payload_json,'$.file_id')='integer' AND json_extract(j.payload_json,'$.file_id')>0
+                 AND j.not_before_ms<=json_extract($1,'$.now_ms')
+                 AND j.failed_attempts<j.attempt_limit
+                 AND (j.retry_deadline_ms=0 OR j.retry_deadline_ms>json_extract($1,'$.now_ms'))
+                 AND (j.target_node_id IS NULL OR j.target_node_id=json_extract($1,'$.node_id'))
+                 AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=j.id
+                   AND w.state='pending' AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms')))
+               ORDER BY p.job_id LIMIT 8"#.into(),
+            encode(&serde_json::json!({"node_id": node_id, "after_id": after_id, "now_ms": now_ms}))?,
+            false, false,
+        ).await?;
+        rows.iter().map(|row| decode(row)).collect()
     }
 
     async fn encoded_output_publication(

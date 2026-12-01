@@ -865,6 +865,7 @@ private fun VersionCard(
                 tv.plurx.app.ui.components.EnhancementWorkSheet(
                     jobId = id,
                     load = vm::enhancementWork,
+                    prioritize = vm::prioritizeEnhancementWork,
                     cancel = vm::cancelEnhancementWork,
                     onDismiss = { jobSheet = null; asked += 1 },
                 )
