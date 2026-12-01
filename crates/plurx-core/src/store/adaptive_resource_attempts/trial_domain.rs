@@ -1,7 +1,6 @@
 //! Exclusive ownership of the named source domains used by an adaptive trial.
 
 use super::{
-    invalid,
     schema::{self, quote},
     source_scope,
     transactions::{self, encode, payload, request_predicate, Backend},
@@ -30,7 +29,7 @@ pub(crate) fn catalog_is_exact(rows: &[(String, String)]) -> bool {
             })
 }
 
-fn ready_guard() -> String {
+pub(super) fn ready_guard() -> String {
     let exact = objects()
         .map(|(name, sql)| {
             format!(
@@ -79,19 +78,11 @@ pub(super) fn named_keys(scope: &AdaptiveSourceScope) -> impl Iterator<Item = &s
         })
 }
 
-async fn installed<B: Backend>(store: &B) -> Result<bool, StoreError> {
-    match store
-        .attempt_read(format!(
-            "SELECT CASE WHEN ({}) THEN 'ready' ELSE 'unavailable' END AS payload",
-            ready_guard()
-        ))
-        .await?
-        .as_slice()
-    {
-        [status] if status == "ready" => Ok(true),
-        [status] if status == "unavailable" => Ok(false),
-        _ => Err(invalid()),
-    }
+pub(super) fn applies(binding: &RequestBinding) -> bool {
+    binding
+        .source_scope
+        .as_ref()
+        .is_some_and(AdaptiveSourceScope::has_shared_trial_domain)
 }
 
 pub(crate) async fn hold<B: Backend>(
@@ -213,22 +204,10 @@ pub(crate) async fn hold<B: Backend>(
 /// Run only inside an exact Close or successful publication transaction.
 /// Capturing publication here releases the hold before later End or archive
 /// can erase the route's publication evidence.
-pub(super) async fn release<B: Backend>(
-    store: &B,
-    binding: &RequestBinding,
-    key: &AttemptKey,
-) -> Result<Option<String>, StoreError> {
-    if !binding
-        .source_scope
-        .as_ref()
-        .is_some_and(AdaptiveSourceScope::has_shared_trial_domain)
-        || !installed(store).await?
-    {
-        return Ok(None);
-    }
-    Ok(Some(format!(
+pub(super) fn release(key: &AttemptKey) -> String {
+    format!(
         "DELETE FROM {TABLE} WHERE attempt_id={} AND ({})",
         quote(&key.attempt_id.to_string()),
         ready_guard()
-    )))
+    )
 }

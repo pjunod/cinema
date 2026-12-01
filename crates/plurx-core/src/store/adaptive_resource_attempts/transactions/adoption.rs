@@ -287,13 +287,15 @@ pub(crate) async fn publish<B: Backend>(
     let Some(user) = input.binding.principal.local_user_id().filter(|id| *id > 0) else {
         return Ok(None);
     };
-    if now_ms <= 0
-        || !exact_activation(input)?
-        || readiness(store).await? != AttemptSchemaReadiness::Ready
-    {
+    if now_ms <= 0 || !exact_activation(input)? {
         return Ok(None);
     }
     let binding = &input.binding;
+    let (attempt_ready, trial_domain_ready) =
+        readiness_with_trial_domain(store, trial_domain::applies(binding)).await?;
+    if attempt_ready != AttemptSchemaReadiness::Ready {
+        return Ok(None);
+    }
     let key = &input.key;
     let activation = &input.activation;
     let layout = store.attempt_layout().await?;
@@ -317,7 +319,9 @@ pub(crate) async fn publish<B: Backend>(
         format!("UPDATE media_sessions SET publication_ready_at_ms=0,updated_at_ms={now_ms} WHERE {exact} AND publication_ready_at_ms={} AND ({custody})",crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED),
         schema::assertion(&format!("EXISTS(SELECT 1 FROM media_sessions WHERE {exact} AND publication_ready_at_ms=0) AND ({custody})")),
     ];
-    statements.extend(trial_domain::release(store, binding, key).await?);
+    if trial_domain_ready {
+        statements.push(trial_domain::release(key));
+    }
     store.attempt_transaction(statements).await?;
     let outcome = outcome(store, input).await?;
     Ok(

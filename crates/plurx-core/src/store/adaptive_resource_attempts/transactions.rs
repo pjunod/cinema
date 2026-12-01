@@ -272,6 +272,14 @@ fn decode_status(encoded: &str) -> Result<RequestStatus, StoreError> {
 }
 
 pub(crate) async fn readiness<B: Backend>(store: &B) -> Result<AttemptSchemaReadiness, StoreError> {
+    Ok(readiness_with_trial_domain(store, false).await?.0)
+}
+
+/// Check the optional sidecar in the existing exact attempt readiness read.
+async fn readiness_with_trial_domain<B: Backend>(
+    store: &B,
+    check_trial_domain: bool,
+) -> Result<(AttemptSchemaReadiness, bool), StoreError> {
     let layout = store.attempt_layout().await?;
     let sql="SELECT json_array(name,sql) AS payload FROM sqlite_master WHERE sql IS NOT NULL AND (name GLOB 'media_resource_*' OR tbl_name GLOB 'media_resource_*') ORDER BY name".to_owned();
     let rows = store
@@ -281,19 +289,27 @@ pub(crate) async fn readiness<B: Backend>(store: &B) -> Result<AttemptSchemaRead
         .map(|row| serde_json::from_str::<(String, String)>(&row).map_err(|_| invalid()))
         .collect::<Result<Vec<_>, _>>()?;
     if !schema::verify_shape_for(&rows, layout, store.attempt_outage_fence()) {
-        return Ok(AttemptSchemaReadiness::Unavailable);
+        return Ok((AttemptSchemaReadiness::Unavailable, false));
     }
+    let ready = if check_trial_domain {
+        format!(
+            "CASE WHEN ({}) THEN 2 ELSE 1 END",
+            trial_domain::ready_guard()
+        )
+    } else {
+        "1".to_owned()
+    };
     let rows = store
         .attempt_read(format!(
-            "SELECT json_quote(CASE WHEN ({}) THEN 1 ELSE 0 END) AS payload",
+            "SELECT json_quote(CASE WHEN ({}) THEN {ready} ELSE 0 END) AS payload",
             schema::ready_guard_for(layout, store.attempt_outage_fence())
         ))
         .await?;
-    Ok(if rows.as_slice() == ["1"] {
-        AttemptSchemaReadiness::Ready
-    } else {
-        AttemptSchemaReadiness::Unavailable
-    })
+    match rows.as_slice() {
+        [value] if value == "2" && check_trial_domain => Ok((AttemptSchemaReadiness::Ready, true)),
+        [value] if value == "1" => Ok((AttemptSchemaReadiness::Ready, false)),
+        _ => Ok((AttemptSchemaReadiness::Unavailable, false)),
+    }
 }
 
 /// New ordinary claim callers must not reacquire an expired adaptive root.
@@ -571,6 +587,14 @@ async fn admit<B: Backend>(
     store: &B,
     operation: &Operation<'_>,
 ) -> Result<Option<AttemptMutation>, StoreError> {
+    Ok(admit_with_trial_domain(store, operation, false).await?.0)
+}
+
+async fn admit_with_trial_domain<B: Backend>(
+    store: &B,
+    operation: &Operation<'_>,
+    check_trial_domain: bool,
+) -> Result<(Option<AttemptMutation>, bool), StoreError> {
     operation.validate()?;
     if !operation
         .binding
@@ -578,24 +602,33 @@ async fn admit<B: Backend>(
         .local_user_id()
         .is_some_and(|id| id > 0)
     {
-        return Ok(Some(AttemptMutation::Refused(
-            AttemptRefusal::UnsupportedPrincipal,
-        )));
+        return Ok((
+            Some(AttemptMutation::Refused(
+                AttemptRefusal::UnsupportedPrincipal,
+            )),
+            false,
+        ));
     }
-    if readiness(store).await? != AttemptSchemaReadiness::Ready {
-        return Ok(Some(AttemptMutation::Refused(
-            AttemptRefusal::UnsupportedSchema,
-        )));
+    let (attempt_ready, trial_domain_ready) =
+        readiness_with_trial_domain(store, check_trial_domain).await?;
+    if attempt_ready != AttemptSchemaReadiness::Ready {
+        return Ok((
+            Some(AttemptMutation::Refused(AttemptRefusal::UnsupportedSchema)),
+            false,
+        ));
     }
     if let Some(result) = replay(store, operation).await? {
-        return Ok(Some(result));
+        return Ok((Some(result), trial_domain_ready));
     }
     if !matches!(operation.durable_action(), "fence" | "winner" | "close")
         && operation.context.now_ms >= operation.binding.original_deadline_ms
     {
-        return Ok(Some(AttemptMutation::Refused(AttemptRefusal::Expired)));
+        return Ok((
+            Some(AttemptMutation::Refused(AttemptRefusal::Expired)),
+            trial_domain_ready,
+        ));
     }
-    Ok(None)
+    Ok((None, trial_domain_ready))
 }
 
 fn exact_request(operation: &Operation<'_>) -> Result<String, StoreError> {
@@ -647,9 +680,6 @@ async fn execute<B: Backend>(
     mut statements: Vec<String>,
 ) -> Result<AttemptMutation, StoreError> {
     operation.finish(&mut statements)?;
-    if operation.durable_action() == "close" {
-        statements.extend(trial_domain::release(store, operation.binding, operation.key).await?);
-    }
     store.attempt_transaction(statements).await?;
     // A later authoritative snapshot may already contain another legitimate
     // operation. The immutable operation record confirms OUR exact commit.
@@ -938,7 +968,9 @@ pub(crate) async fn close<B: Backend>(
         action: "close",
         payload: payload("close", input)?,
     };
-    if let Some(result) = admit(store, &operation).await? {
+    let (refusal, trial_domain_ready) =
+        admit_with_trial_domain(store, &operation, trial_domain::applies(&input.binding)).await?;
+    if let Some(result) = refusal {
         return Ok(result);
     }
     let Some(current) = status(store, &input.binding.key, &input.binding.principal).await? else {
@@ -987,6 +1019,9 @@ pub(crate) async fn close<B: Backend>(
     statements.push(advance_attempt(&operation, ",phase='closed'"));
     statements.push(advance_request(&operation, ""));
     statements.push(schema::assertion(&format!("EXISTS(SELECT 1 FROM media_sessions WHERE incarnation_id={route} AND state='ended' AND lease_expires_at_ms<={now}) AND EXISTS(SELECT 1 FROM job_leases WHERE resource={lease} AND expires_at_ms<={now})")));
+    if trial_domain_ready {
+        statements.push(trial_domain::release(key));
+    }
     execute(store, &operation, statements).await
 }
 
@@ -1004,7 +1039,9 @@ pub(crate) async fn close_adopted<B: Backend>(
         action: "close-adopted",
         payload: payload("close-adopted", input)?,
     };
-    if let Some(result) = admit(store, &operation).await? {
+    let (refusal, trial_domain_ready) =
+        admit_with_trial_domain(store, &operation, trial_domain::applies(&input.binding)).await?;
+    if let Some(result) = refusal {
         return Ok(result);
     }
     let Some(current) = status(store, &input.binding.key, &input.binding.principal).await? else {
@@ -1079,5 +1116,8 @@ pub(crate) async fn close_adopted<B: Backend>(
     statements.push(schema::assertion(&format!("EXISTS(SELECT 1 FROM media_resource_attempts WHERE attempt_id={winner} AND phase='cleanup' AND sequence={sequence} AND last_operation_id={adopted})")));
     statements.push(advance_attempt(&operation, ",phase='closed'"));
     statements.push(advance_request(&operation, ""));
+    if trial_domain_ready {
+        statements.push(trial_domain::release(key));
+    }
     execute(store, &operation, statements).await
 }

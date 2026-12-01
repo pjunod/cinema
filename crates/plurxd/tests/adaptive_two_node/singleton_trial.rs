@@ -494,15 +494,21 @@ impl TrialDomain {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if self.original_holder().is_none() {
-                let (actual, session): (String, String) = self
+                let (actual, session, publication): (String, String, Option<i64>) = self
                     .connect()
                     .query_row(
-                        "SELECT phase, session_id FROM media_resource_attempts WHERE attempt_id=?1",
+                        "SELECT a.phase, a.session_id, s.publication_ready_at_ms
+                         FROM media_resource_attempts a
+                         LEFT JOIN media_sessions s ON s.incarnation_id=a.route_incarnation_id
+                         WHERE a.attempt_id=?1",
                         [holder],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .expect("original trial attempt after the domain was released");
                 assert_eq!(actual, phase, "domain released from the wrong phase");
+                if phase == "winner" {
+                    assert_eq!(publication, Some(0), "domain released before publication");
+                }
                 return session;
             }
             assert!(
@@ -719,7 +725,7 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
             }
         }
     );
-    let session = domain.wait_for_release(&holder, "adopted").await;
+    let session = domain.wait_for_release(&holder, "winner").await;
     assert_eq!(trial["session_id"].as_str(), Some(session.as_str()));
     assert_ne!(trial["session_id"], ordinary["session_id"]);
     assert_eq!(
