@@ -5463,6 +5463,13 @@ impl super::TranscodeManager {
             },
         };
         if !lose_serving_after_adopt {
+            let incumbent = self
+                .store
+                .media_session_route_by_incarnation(&claim.key.route_incarnation_id.to_string())
+                .await
+                .expect("read the original route")
+                .expect("Claim already installed the provisional route");
+            assert_eq!(incumbent.state, "starting");
             // Verify early refusal against the same prepared owner before
             // exercising normal Adopt through its original serving generation.
             let other_generation = crate::serving_fence::ServingAuthority::always_ready();
@@ -5491,12 +5498,12 @@ impl super::TranscodeManager {
                 .err()
                 .expect("deadline has already elapsed");
             assert!(!ScalarAdaptiveDiagnostic::from(expired).adopt_authority_lost());
-            assert!(self
+            let after_refusal = self
                 .store
                 .media_session_route_by_incarnation(&claim.key.route_incarnation_id.to_string())
                 .await
-                .expect("read exact route after early refusal")
-                .is_none());
+                .expect("read exact route after early refusal");
+            assert_eq!(after_refusal.as_ref(), Some(&incumbent));
         }
         let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
