@@ -132,7 +132,10 @@ class RustGateTests(unittest.TestCase):
     def test_the_fast_gate_type_checks_the_workspace_once(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         target = makefile.split("\nfast-rust-gate:", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("clippy --workspace --locked --all-targets -- -D warnings", target)
+        self.assertEqual(target.count("clippy --workspace"), 1)
+        self.assertIn("clippy --locked -p plurxd --all-targets -- -D warnings", target)
+        self.assertIn("clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings", target)
+        self.assertIn("standalone-graph-check", target)
         self.assertNotIn("cargo check", target)
         self.assertNotIn("effort-rust-check", target)
         gate = steps(LANE, "rust_compile")

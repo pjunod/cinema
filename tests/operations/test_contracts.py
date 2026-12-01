@@ -2946,7 +2946,9 @@ assert.equal(context.ACT_TIMER, null);
             "make fast-rust-gate",
         )
         gate = makefile.split("\nfast-rust-gate:", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets -- -D warnings", gate)
+        self.assertIn("$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings", gate)
+        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings", gate)
+        self.assertIn("standalone-graph-check", gate)
         self.assertIn("$(MAKE) hiqlite-vendor-clippy", gate)
         self.assertNotIn("check --workspace", gate)
         # Full-suite execution belongs to manual CI. Exact step/command lists
@@ -3345,7 +3347,7 @@ assert.equal(context.ACT_TIMER, null);
             matching = [command for command in wal_commands if test_name in command]
             self.assertEqual(len(matching), 1, test_name)
             command = matching[0]
-            self.assertIn("cargo test --locked -p plurxd --bin plurxd", command)
+            self.assertIn("cargo test --locked -p plurxd --features cluster --bin plurxd", command)
             self.assertIn("-- --exact", command)
 
         core_snapshot_tests = (
