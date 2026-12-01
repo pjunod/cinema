@@ -3975,21 +3975,18 @@ async fn negotiated_relay_uses_owner_local_acquisition_and_preserves_cached_mani
         .expect("publication")
         .result
         .expect("baseline");
-    let response = relay_local(
-        &fixture.state,
-        RelayRequest {
-            session_id: session.to_owned(),
-            resource: RelayResource::Playlist {
-                native: None,
-                subtitle: None,
-                acquisition_start_ms: Some(296_065),
-            },
-            deadline_unix_ms: resource_deadline_unix_ms(Instant::now() + Duration::from_secs(5))
-                .expect("deadline"),
-            headers: RelayHeaders::default(),
+    let request = RelayRequest {
+        session_id: session.to_owned(),
+        resource: RelayResource::Playlist {
+            native: None,
+            subtitle: None,
+            acquisition_start_ms: Some(296_065),
         },
-    )
-    .await;
+        deadline_unix_ms: resource_deadline_unix_ms(Instant::now() + Duration::from_secs(5))
+            .expect("deadline"),
+        headers: RelayHeaders::default(),
+    };
+    let response = relay_from_wire_for_test(&fixture.state, request).await;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(response.into_body(), 1_048_576)
         .await

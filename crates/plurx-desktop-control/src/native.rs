@@ -128,14 +128,19 @@ impl BootstrapDisposition {
 }
 
 pub fn bootstrap_package(root: &Path, no_start: bool) -> Result<InstallationV1> {
-    bootstrap_package_with_origin(root, no_start, BootstrapPackageOrigin::Release)
+    bootstrap_package_with_origin(root, no_start, false, BootstrapPackageOrigin::Release)
 }
-pub fn bootstrap_source_package(root: &Path, no_start: bool) -> Result<InstallationV1> {
-    bootstrap_package_with_origin(root, no_start, BootstrapPackageOrigin::LocalSource)
+pub fn bootstrap_source_package(
+    root: &Path,
+    no_start: bool,
+    start: bool,
+) -> Result<InstallationV1> {
+    bootstrap_package_with_origin(root, no_start, start, BootstrapPackageOrigin::LocalSource)
 }
 fn bootstrap_package_with_origin(
     root: &Path,
     no_start: bool,
+    start: bool,
     origin: BootstrapPackageOrigin,
 ) -> Result<InstallationV1> {
     if !cfg!(target_os = "macos") || native_uid() == 0 || !root.is_absolute() {
@@ -150,7 +155,10 @@ fn bootstrap_package_with_origin(
         let result = (|| {
             j.target_version = Some(release.version.clone());
             j.rollback = update::Rollback::ManualRecovery;
-            let restore_running = j.initial_running && !no_start;
+            let restore_running = !no_start && (j.initial_running || start);
+            if start {
+                supervisor::ensure_start_allowed(&j.initial_startup)?;
+            }
             store
                 .dir(&j.transaction_id)?
                 .write_json(RESTORE_RUNNING, &restore_running)?;

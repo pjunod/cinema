@@ -930,7 +930,7 @@ async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition() {
     assert!(text.contains("SUBTITLES=\"subs\""));
     assert!(!text.contains("DEFAULT=YES"));
     assert!(text.ends_with("prepared-video.m3u8?acquisition_start_ms=1125\n"));
-    let remote = relay_local(
+    let remote = relay_from_wire_for_test(
         &fixture.state,
         RelayRequest {
             session_id: successor.session_id.clone(),
@@ -951,7 +951,7 @@ async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition() {
             .expect("body of the relayed subtitle master"),
         master
     );
-    let stripped = relay_local(
+    let stripped = relay_from_wire_for_test(
         &fixture.state,
         RelayRequest {
             session_id: successor.session_id.clone(),
@@ -983,7 +983,7 @@ async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition() {
             headers: RelayHeaders::default(),
         };
         assert!(request.is_valid());
-        relay_local(&fixture.state, request)
+        relay_from_wire_for_test(&fixture.state, request)
     };
     let subtitles = read_caption(playlist_name).await;
     assert_eq!(subtitles.status(), StatusCode::OK);
@@ -1056,7 +1056,7 @@ async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition() {
             segment: "seg00000.vtt".into(),
         },
     ] {
-        let response = relay_local(
+        let response = relay_from_wire_for_test(
             &fixture.state,
             RelayRequest {
                 session_id: session_id.clone(),
@@ -1184,7 +1184,7 @@ async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition() {
     .await;
     assert!(matches!(generic_fetch, Err(ApiError::NotFound("segment"))));
     // Old ingress sends the bare object and drops its unknown query.
-    let old_ingress = relay_local(
+    let old_ingress = relay_from_wire_for_test(
         &fixture.state,
         RelayRequest {
             session_id: successor.session_id.clone(),
@@ -1212,7 +1212,7 @@ async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition() {
             .status(),
         StatusCode::NOT_FOUND
     );
-    let rejected = relay_local(
+    let rejected = relay_from_wire_for_test(
         &fixture.state,
         RelayRequest {
             session_id: route.session_id.clone(),
@@ -1233,7 +1233,7 @@ async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition() {
         wire_request.is_valid(),
         "the owner accepts the full playlist deadline before dispatch"
     );
-    let relayed = relay_local(&fixture.state, wire_request).await;
+    let relayed = relay_from_wire_for_test(&fixture.state, wire_request).await;
     assert_eq!(relayed.status(), StatusCode::OK);
     let relayed = axum::body::to_bytes(relayed.into_body(), 1_048_576)
         .await
@@ -1482,7 +1482,7 @@ async fn an_admitted_preparation_candidate_reaches_the_ledger() {
         headers: RelayHeaders::default(),
     };
     assert!(relay.is_valid());
-    let relayed = relay_local(&fixture.state, relay).await;
+    let relayed = relay_from_wire_for_test(&fixture.state, relay).await;
     assert_eq!(relayed.status(), StatusCode::OK);
     let relayed = axum::body::to_bytes(relayed.into_body(), 4_096)
         .await
