@@ -177,6 +177,9 @@ pub(super) struct AdaptiveOriginPrepared {
     pub(super) selected_recipe_json: String,
     pub(super) preview_json: String,
     pub(super) preview: RemoteStartResponse,
+    // The admitted singleton trial has no unclosed sibling. Adopt can use
+    // that exact Winner receipt and compare both sequences in the Store.
+    winner_sequences: Option<(i64, i64)>,
     // Last: local response fields transfer to charged control DTOs or die first.
     _reply_permit: Option<plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit>,
 }
@@ -322,36 +325,44 @@ async fn adopt_adaptive_origin(
     use plurx_core::store::adaptive_resource_attempts::{
         AdaptiveAdoption, AttemptPhase, MutationContext,
     };
-    let status = state
-        .store
-        .adaptive_request_status(
-            &selected.claim.binding.key,
-            &selected.claim.binding.principal,
-        )
-        .await
-        .map_err(|error| session_store_error("reading adaptive Winner", error))?
-        .ok_or_else(|| ApiError::ServiceUnavailable("adaptive Winner disappeared".into()))?;
-    let attempt = status
-        .attempts
-        .iter()
-        .find(|row| row.key == selected.claim.key)
-        .ok_or_else(|| {
-            ApiError::ServiceUnavailable("adaptive Winner attempt disappeared".into())
-        })?;
-    if status.binding != selected.claim.binding
-        || status.winner_attempt_id != Some(selected.claim.key.attempt_id)
-        || attempt.phase != AttemptPhase::Winner
-        || attempt.worker.as_ref() != Some(&selected.worker)
-    {
-        return Err(ApiError::ServiceUnavailable(
-            "adaptive Winner changed before Adopt".into(),
-        ));
-    }
+    let (request_sequence, attempt_sequence) = match selected.winner_sequences {
+        Some(sequences) => sequences,
+        None => {
+            let status = state
+                .store
+                .adaptive_request_status(
+                    &selected.claim.binding.key,
+                    &selected.claim.binding.principal,
+                )
+                .await
+                .map_err(|error| session_store_error("reading adaptive Winner", error))?
+                .ok_or_else(|| {
+                    ApiError::ServiceUnavailable("adaptive Winner disappeared".into())
+                })?;
+            let attempt = status
+                .attempts
+                .iter()
+                .find(|row| row.key == selected.claim.key)
+                .ok_or_else(|| {
+                    ApiError::ServiceUnavailable("adaptive Winner attempt disappeared".into())
+                })?;
+            if status.binding != selected.claim.binding
+                || status.winner_attempt_id != Some(selected.claim.key.attempt_id)
+                || attempt.phase != AttemptPhase::Winner
+                || attempt.worker.as_ref() != Some(&selected.worker)
+            {
+                return Err(ApiError::ServiceUnavailable(
+                    "adaptive Winner changed before Adopt".into(),
+                ));
+            }
+            (status.sequence, attempt.sequence)
+        }
+    };
     let adoption = AdaptiveAdoption {
         context: MutationContext {
             operation_id: uuid::Uuid::new_v4(),
-            expected_request_sequence: status.sequence,
-            expected_attempt_sequence: attempt.sequence,
+            expected_request_sequence: request_sequence,
+            expected_attempt_sequence: attempt_sequence,
             now_ms: activation.now_ms,
         },
         binding: selected.claim.binding.clone(),
@@ -872,6 +883,7 @@ async fn prepare_claimed_adaptive_origin(
         recipe: funded.recipe,
     };
     let mut prepared = None;
+    let mut local_prepared_sequences = None;
     // Frozen only after the authenticated original registration receipt. A
     // retry reuses this exact grant; it never computes a later now+allowance.
     let mut remote_grant = None;
@@ -895,21 +907,23 @@ async fn prepare_claimed_adaptive_origin(
                 .map_err(adaptive_retry::local_prepare_refusal)?
             {
                 crate::transcode::adaptive_attempts::AdaptivePrepareStart::Prepared(reply) => {
-                    let (reply, permit) = reply.into_origin_parts();
+                    let (reply, permit, sequences) = reply.into_origin_parts();
                     // The origin already paid before its first recipe clone.
                     // Transfer this actual reply under that existing custody.
                     drop(permit);
                     prepared = Some(reply);
+                    local_prepared_sequences = sequences;
                     break;
                 }
                 crate::transcode::adaptive_attempts::AdaptivePrepareStart::Started(receiver) => {
                     match tokio::time::timeout_at(deadline, receiver).await {
                         Ok(Ok(Ok(reply))) => {
-                            let (reply, permit) = reply.into_origin_parts();
+                            let (reply, permit, sequences) = reply.into_origin_parts();
                             // The origin already paid before its first recipe clone.
                             // Transfer this actual reply under that existing custody.
                             drop(permit);
                             prepared = Some(reply);
+                            local_prepared_sequences = sequences;
                             break;
                         }
                         // The original owner keeps the attempt; the reason it
@@ -1145,31 +1159,43 @@ async fn prepare_claimed_adaptive_origin(
             "adaptive preview differs from the original attempt".into(),
         )));
     }
-    let status = state
-        .store
-        .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
-        .await
-        .map_err(|error| session_store_error("reading adaptive Prepared", error))?
-        .ok_or_else(|| ApiError::ServiceUnavailable("adaptive Prepared row disappeared".into()))?;
-    let attempt = status
-        .attempts
-        .iter()
-        .find(|row| row.key == claim.key)
-        .ok_or_else(|| {
-            ApiError::ServiceUnavailable("adaptive original attempt disappeared".into())
-        })?;
-    if status.binding != claim.binding
-        || attempt.phase != AttemptPhase::Prepared
-        || attempt.worker.as_ref() != Some(&prepared.worker)
-    {
-        return Err(ApiError::ServiceUnavailable("adaptive Prepared row changed".into()).into());
-    }
-    if !deferred {
+    let (request_sequence, attempt_sequence) = match local_prepared_sequences {
+        Some(sequences) => sequences,
+        None => {
+            let status = state
+                .store
+                .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                .await
+                .map_err(|error| session_store_error("reading adaptive Prepared", error))?
+                .ok_or_else(|| {
+                    ApiError::ServiceUnavailable("adaptive Prepared row disappeared".into())
+                })?;
+            let attempt = status
+                .attempts
+                .iter()
+                .find(|row| row.key == claim.key)
+                .ok_or_else(|| {
+                    ApiError::ServiceUnavailable("adaptive original attempt disappeared".into())
+                })?;
+            if status.binding != claim.binding
+                || attempt.phase != AttemptPhase::Prepared
+                || attempt.worker.as_ref() != Some(&prepared.worker)
+            {
+                return Err(
+                    ApiError::ServiceUnavailable("adaptive Prepared row changed".into()).into(),
+                );
+            }
+            (status.sequence, attempt.sequence)
+        }
+    };
+    let winner_sequences = if deferred {
+        None
+    } else {
         let selection = WinnerSelection {
             context: MutationContext {
                 operation_id: uuid::Uuid::new_v4(),
-                expected_request_sequence: status.sequence,
-                expected_attempt_sequence: attempt.sequence,
+                expected_request_sequence: request_sequence,
+                expected_attempt_sequence: attempt_sequence,
                 now_ms: unix_ms(),
             },
             binding: claim.binding.clone(),
@@ -1192,6 +1218,21 @@ async fn prepare_claimed_adaptive_origin(
                     elapsed_ms = selection_started.elapsed().as_millis(),
                     "selected the original adaptive Winner"
                 );
+                if local_prepared_sequences.is_some()
+                    && known
+                        .attempts
+                        .iter()
+                        .all(|row| row.key == claim.key || row.phase == AttemptPhase::Closed)
+                {
+                    known.attempts.iter().find_map(|row| {
+                        (row.key == claim.key
+                            && row.phase == AttemptPhase::Winner
+                            && row.worker.as_ref() == Some(&prepared.worker))
+                        .then_some((known.sequence, row.sequence))
+                    })
+                } else {
+                    None
+                }
             }
             _ => {
                 return Err(ApiError::ServiceUnavailable(
@@ -1200,7 +1241,7 @@ async fn prepare_claimed_adaptive_origin(
                 .into())
             }
         }
-    }
+    };
     Ok(AdaptiveOriginPrepared {
         prepared_window_ms: prepared.prepared_window_ms,
         claim,
@@ -1208,6 +1249,7 @@ async fn prepare_claimed_adaptive_origin(
         selected_recipe_json: prepared.selected_recipe_json,
         preview_json: prepared.preview_json,
         preview,
+        winner_sequences,
         _reply_permit: Some(funded.funding),
     })
 }

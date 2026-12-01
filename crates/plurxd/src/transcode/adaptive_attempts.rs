@@ -57,6 +57,7 @@ enum PreparedWorkerProduct {
 /// precedes its copy permit, including HTTP serialization.
 pub(crate) struct FundedPreparedReply {
     reply: crate::media_sessions::AdaptiveAttemptPreparedV1,
+    local_trial_sequences: Option<(i64, i64)>,
     permit: attempt_root::ReplyPermit,
 }
 impl std::fmt::Debug for FundedPreparedReply {
@@ -67,7 +68,7 @@ impl std::fmt::Debug for FundedPreparedReply {
 impl FundedPreparedReply {
     pub(crate) fn into_http_response(self) -> axum::response::Response {
         use axum::response::IntoResponse;
-        let Self { reply, permit } = self;
+        let Self { reply, permit, .. } = self;
         let bytes = serde_json::to_vec(&reply);
         drop(reply);
         let Ok(bytes) = bytes else {
@@ -89,8 +90,9 @@ impl FundedPreparedReply {
     ) -> (
         crate::media_sessions::AdaptiveAttemptPreparedV1,
         attempt_root::ReplyPermit,
+        Option<(i64, i64)>,
     ) {
-        (self.reply, self.permit)
+        (self.reply, self.permit, self.local_trial_sequences)
     }
 }
 fn prepared_reply_heap(worker: &WorkerBinding, recipe: &String, preview: &String) -> Option<usize> {
@@ -2247,7 +2249,15 @@ impl super::TranscodeManager {
         if let Some(reply) = self.replay_adaptive_prepared(claim.key.attempt_id).await {
             return reply
                 .map(AdaptivePrepareReplay::Prepared)
-                .map_err(RemoteGrantError::Refused);
+                .map_err(|message| {
+                    entry
+                        .retained_prepare_refusal()
+                        .and_then(|refusal| refusal.trial_refusal)
+                        .map_or(
+                            RemoteGrantError::Refused(message),
+                            RemoteGrantError::TrialRefused,
+                        )
+                });
         }
         if let Some(error) = entry.retained_prepare_refusal() {
             if let Some(reason) = error.processed_refusal {
@@ -2268,26 +2278,15 @@ impl super::TranscodeManager {
         restart_admission: crate::serving_fence::RestartAdmission,
     ) -> Result<AdaptivePrepareStart, AdaptivePrepareError> {
         preflight_attempt_payload(&request)?;
+        if let Some(replay) = self.replay_registered_adaptive_prepare(&request).await? {
+            return Ok(match replay {
+                AdaptivePrepareReplay::Prepared(reply) => AdaptivePrepareStart::Prepared(reply),
+                AdaptivePrepareReplay::Pending => AdaptivePrepareStart::Pending,
+            });
+        }
         self.verify_adaptive_claim(&request.claim, request.purpose)
             .await
             .map_err(str::to_owned)?;
-        let attempt_id = request.claim.key.attempt_id;
-        if let Some(existing) = self.adaptive_attempts.get(attempt_id) {
-            if existing.worker_instance_id() != request.claim.worker_instance_id
-                || existing.serving_generation() != request.claim.serving_generation
-            {
-                return Err("adaptive replay names a different original worker".into());
-            }
-            if let Some(reply) = self.replay_adaptive_prepared(attempt_id).await {
-                return reply
-                    .map(AdaptivePrepareStart::Prepared)
-                    .map_err(|error| existing.prepare_error(error));
-            }
-            if let Some(error) = existing.retained_prepare_refusal() {
-                return Err(error);
-            }
-            return Ok(AdaptivePrepareStart::Pending);
-        }
         // Only the actual local create scope proves its remaining monotonic
         // preparation allowance and continuous cutoff. Preserve registered
         // replay above even after caller cancellation; refuse fresh
@@ -3997,6 +3996,27 @@ impl super::TranscodeManager {
         Ok(())
     }
 
+    async fn require_finite_trial_evidence(
+        entry: &AttemptRef,
+        pending: &PreparedWorkerProduct,
+    ) -> Result<bool, String> {
+        let PreparedWorkerProduct::Finite(pending) = pending else {
+            return Ok(false);
+        };
+        if pending.trial_cleanup_cutoff().is_none() {
+            return Ok(false);
+        }
+        let result = pending.confirm_prepared_trial().await;
+        if result.is_err() {
+            *entry
+                .trial_refusal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(plurx_core::resource_policy::TrialRefusal::InsufficientEvidence);
+        }
+        result.map(|()| true)
+    }
+
     /// A retry never re-enters P/R: it replays the original Prepared UUID and
     /// payload from the registered rich owner. `None` means its original
     /// coordinator has not reached Store Prepared yet.
@@ -4036,14 +4056,30 @@ impl super::TranscodeManager {
         let result = self.store.record_adaptive_prepared(prepared).await;
         Some(match result {
             Ok(AttemptMutation::Applied(status) | AttemptMutation::Replay(status))
-                if status.binding == prepared.binding
-                    && status.attempts.iter().any(|attempt| {
-                        attempt.key == prepared.key
-                            && attempt.worker.as_ref() == Some(&prepared.worker)
-                            && attempt.phase == AttemptPhase::Prepared
-                    }) =>
+                if status.binding == prepared.binding =>
             {
+                let sequences = status.attempts.iter().find_map(|attempt| {
+                    (attempt.key == prepared.key
+                        && attempt.worker.as_ref() == Some(&prepared.worker)
+                        && attempt.phase == AttemptPhase::Prepared)
+                        .then_some((status.sequence, attempt.sequence))
+                });
+                let Some(sequences) = sequences else {
+                    return Some(Err(
+                        "adaptive Prepared replay conflicts with the Store row".into()
+                    ));
+                };
+                let trial = match Self::require_finite_trial_evidence(&entry, &rich.pending).await {
+                    Ok(trial) => trial,
+                    Err(error) => return Some(Err(error)),
+                };
+                let sole_trial = trial
+                    && status
+                        .attempts
+                        .iter()
+                        .all(|row| row.key == prepared.key || row.phase == AttemptPhase::Closed);
                 Ok(FundedPreparedReply {
+                    local_trial_sequences: sole_trial.then_some(sequences),
                     reply: crate::media_sessions::AdaptiveAttemptPreparedV1 {
                         version: crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
                         worker: prepared.worker.clone(),
@@ -4269,16 +4305,27 @@ impl super::TranscodeManager {
             .expect("immutable Prepared operation");
         match self.store.record_adaptive_prepared(original).await {
             Ok(AttemptMutation::Applied(status) | AttemptMutation::Replay(status))
-                if status.binding == original.binding
-                    && status.attempts.iter().any(|attempt| {
-                        attempt.key == original.key
-                            && attempt.worker.as_ref() == Some(&worker)
-                            && attempt.phase == AttemptPhase::Prepared
-                    }) =>
+                if status.binding == original.binding =>
             {
+                let sequences = status
+                    .attempts
+                    .iter()
+                    .find_map(|attempt| {
+                        (attempt.key == original.key
+                            && attempt.worker.as_ref() == Some(&worker)
+                            && attempt.phase == AttemptPhase::Prepared)
+                            .then_some((status.sequence, attempt.sequence))
+                    })
+                    .ok_or("adaptive Prepared conflicts with the Store row")?;
                 if let PreparedWorkerProduct::Finite(pending) = &rich.pending {
                     pending.trace_trial_stop("prepared_committed");
                 }
+                let trial = Self::require_finite_trial_evidence(entry, &rich.pending).await?;
+                let sole_trial = trial
+                    && status
+                        .attempts
+                        .iter()
+                        .all(|row| row.key == original.key || row.phase == AttemptPhase::Closed);
                 let preview = rich
                     .preview_json
                     .as_ref()
@@ -4300,6 +4347,7 @@ impl super::TranscodeManager {
                     .reserve_reply()
                     .map_err(|_| "adaptive response copy admission refused")?;
                 Ok(FundedPreparedReply {
+                    local_trial_sequences: sole_trial.then_some(sequences),
                     reply: crate::media_sessions::AdaptiveAttemptPreparedV1 {
                         version: crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
                         worker,

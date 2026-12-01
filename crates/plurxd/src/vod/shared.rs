@@ -749,17 +749,30 @@ impl PreparedAttemptRendition {
             producer.retain_original_driver(driver);
             self.original_driver_registered = true;
         }
-        // Both digests identify the same immutable plan. Capture them before
-        // waking a trial so Prepared needs no second graph lock after proof.
+        // Capture both immutable digests before waking the original trial.
+        // The coordinator may durably bind this blocked attempt while the
+        // trial observes service. A Prepare reply still requires acceptance.
         let (prepared, output) = producer.prepare_adaptive_inputs(deadline).await?;
         if producer.request_trial() {
             self.rendition().kick();
-            producer.wait_prepared_trial().await?;
         }
         if producer.original_driver_finished() {
             return Err("original adaptive driver ended before Prepared".into());
         }
         Ok((hex::encode(prepared), hex::encode(output)))
+    }
+
+    pub(crate) async fn confirm_prepared_trial(&self) -> Result<(), String> {
+        let producer = self
+            .rendition()
+            .dir
+            .finite_producer()
+            .ok_or("adaptive attempt lost its original finite producer")?;
+        producer.wait_prepared_trial().await?;
+        if producer.original_driver_finished() {
+            return Err("original adaptive driver ended before Prepared reply".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn trial_cleanup_cutoff(&self) -> Option<Instant> {
