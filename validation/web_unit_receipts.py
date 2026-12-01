@@ -37,7 +37,8 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # The merged inventory includes the unified AI subtitles tests.
 # This inventory also runs the pending-enhancement chip test in web-unit-check.
 # PR #2145 adds three Rust tests to the separate cluster-wal-check recipe.
-MAKEFILE_SHA256 = 'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a'
+# Keep the exact Makefile identity for web receipts after reviewing the Rust recipes.
+MAKEFILE_SHA256 = 'a00251c51a6b33c1c27c878e3f64a008d4f025b23dc96d1f3304c6b463fda995'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

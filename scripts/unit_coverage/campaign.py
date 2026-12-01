@@ -523,7 +523,7 @@ class Campaign:
     def build(self, directory, augmented=False):
         directory.mkdir(parents=True, exist_ok=True)
         tag = 'augmented' if augmented else 'default'
-        flags = ['--features', FEATURES] if augmented else []
+        flags = ['--features', FEATURES if augmented else 'plurxd/cluster']
         cargo_targets = ['--workspace', '--tests', '--exclude', EXCLUDED]
         selection = []
         if augmented and self.qualification:
@@ -695,7 +695,8 @@ class Campaign:
             self.preflight(default_metadata, default_receipt)
         self.sharing(default_metadata, default_receipt)
         status = self.run('default-tests', ['cargo', 'test', '--offline', '--workspace', '--tests',
-                          '--locked', '--exclude', EXCLUDED, '--no-fail-fast'], bound=21600, check=False)
+                          '--locked', '--exclude', EXCLUDED, '--features', 'plurxd/cluster',
+                          '--no-fail-fast'], bound=21600, check=False)
         (self.output / 'test-exit-status.txt').write_text(str(status) + '\n')
         if status:
             raise RuntimeError('full default workspace suite failed')

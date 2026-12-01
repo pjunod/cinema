@@ -121,7 +121,8 @@ BUILD_SPECS = {
     # changes the transport and WAL recipes. Native recipes stay unchanged.
     # Reviewed: adds only the pending-enhancement chip test to web-unit-check.
     # PR #2145 adds the three slow-apply diagnostics tests to cluster-wal-check.
-    'Makefile': 'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a',
+    # Keep an exact Makefile pin after reviewing the standalone and clustered Rust recipes.
+    'Makefile': 'a00251c51a6b33c1c27c878e3f64a008d4f025b23dc96d1f3304c6b463fda995',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
