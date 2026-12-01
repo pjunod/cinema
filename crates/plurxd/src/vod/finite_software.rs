@@ -896,6 +896,7 @@ fn projected_driver_future_bytes_for(collected_ordinary: bool) -> usize {
         &'static crate::vodencode::FiniteAdmissionRequest,
         Option<usize>,
         Option<plurx_core::cluster::clock::ContinuousDeadline>,
+        Option<&'static AttemptClaim>,
         &'static mut Option<super::shared::PreparedAttemptCleanup>,
         &'static mut Option<plurx_core::resource_policy::TrialRefusal>,
     ) -> F;
