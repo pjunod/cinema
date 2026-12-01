@@ -642,6 +642,84 @@ async fn wait_for_trial_voters(origin: &Viewer<'_>, count: usize) {
     }
 }
 
+fn healthy_trial_leader(roster: &Value) -> Option<&str> {
+    let nodes = roster["nodes"].as_array()?;
+    if nodes.len() != 3
+        || roster["recovery"]["quorum_available"] != true
+        || !nodes
+            .iter()
+            .all(|node| node["is_voter"] == true && node["reachable"] == true)
+    {
+        return None;
+    }
+    let mut leaders = nodes.iter().filter(|node| node["is_leader"] == true);
+    let leader = leaders.next()?;
+    if leaders.next().is_some() {
+        return None;
+    }
+    leader["node_id"].as_str()
+}
+
+async fn move_trial_leadership_off_a(origin: &Viewer<'_>, recorder: &Viewer<'_>) {
+    // Once A's application is paused, B and C must be able to commit on the
+    // existing leader without spending the native trial budget on election.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut requested_election = false;
+    loop {
+        let a = get_json(
+            origin.client,
+            origin.base,
+            origin.token,
+            "/api/v1/cluster/nodes",
+        )
+        .await;
+        let b = get_json(
+            recorder.client,
+            recorder.base,
+            recorder.token,
+            "/api/v1/cluster/nodes",
+        )
+        .await;
+        if let Some(leader) =
+            healthy_trial_leader(&a).filter(|leader| healthy_trial_leader(&b) == Some(*leader))
+        {
+            let trial_node = a["local_node_id"].as_str().expect("trial voter identity");
+            if leader != trial_node {
+                eprintln!("fixture proved active non-trial Raft leader {leader}");
+                return;
+            }
+            let caught_up_follower = b["nodes"].as_array().is_some_and(|nodes| {
+                nodes.iter().any(|node| {
+                    node["is_leader"] == false
+                        && node["apply_lag_entries"] == 0
+                        && node["maintenance"] == false
+                        && node["removal_pending"] == false
+                })
+            });
+            if !requested_election && caught_up_follower {
+                let response = recorder
+                    .client
+                    .post(format!("{}/api/v1/cluster/election", recorder.base))
+                    .bearer_auth(recorder.token)
+                    .send()
+                    .await
+                    .expect("ask real voters to hand off Raft leadership");
+                assert!(
+                    response.status().is_success(),
+                    "fixture Raft leadership handoff: {}",
+                    response.text().await.expect("election response"),
+                );
+                requested_election = true;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fixture could not prove a reachable non-trial Raft leader: A={a}, B={b}",
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn run_singleton_trial_variant(variant: TrialVariant) {
     let cross_voter = variant == TrialVariant::CrossVoterCapture;
     static DELEGATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -827,6 +905,7 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
         };
         let capture =
             CaptureFixture::start(&capture_viewer, &ffmpeg, Path::new(VOTER_RECORDING_ROOT)).await;
+        move_trial_leadership_off_a(&viewer, &capture_viewer).await;
         (Some(recorder), Some(quorum), Some(capture))
     } else {
         (None, None, singleton_capture)
