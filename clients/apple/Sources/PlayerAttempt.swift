@@ -205,6 +205,13 @@ enum AttemptFence: String, CaseIterable, Sendable {
     /// report belongs to the explicit Apply with restart that asked for it.
     case retainedQualityRestart = "retained_quality_restart"
 
+    /// An awaited in-place soundtrack selection belongs to its viewer action.
+    case splitAudioSelectionOwner = "split_audio_selection_owner"
+    /// Only the original action may settle its pending soundtrack selection.
+    case splitAudioSelectionCompletion = "split_audio_selection_completion"
+    /// A soundtrack reopen follows the action and its captured seek destination.
+    case audioReopenAfterControl = "audio_reopen_after_control"
+
     /// A subtitle reopen may report success only to its original viewer action.
     case subtitleReopenCompletion = "subtitle_reopen_completion"
     /// Only the current caption selection may clear its owned task.
@@ -255,6 +262,9 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .preparedPipelineRollback: return [.lifecycle, .open, .seek]
         case .preparedCommit: return [.viewerAction]
         case .retainedQualityRestart: return [.viewerAction]
+        case .splitAudioSelectionOwner: return [.viewerAction]
+        case .splitAudioSelectionCompletion: return [.viewerAction]
+        case .audioReopenAfterControl: return [.viewerAction, .seek]
         case .subtitleReopenCompletion: return [.viewerAction]
         case .progressiveCaptionCleanup: return [.viewerAction]
         case .progressiveCaptionAfterControl: return [.viewerAction]
