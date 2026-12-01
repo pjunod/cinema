@@ -16,38 +16,44 @@ set -eu
 image="${1:-plurx/plurxd:latest}"
 source_name="plurx-restore-source-$$"
 restored_name="plurx-restore-target-$$"
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/plurx-restore-smoke.XXXXXX")"
-secrets="$(mktemp -d "${TMPDIR:-/tmp}/plurx-restore-secrets.XXXXXX")"
-chmod 0700 "$secrets"
+source_volume=
+restored_volume=
+secrets=
 started_at="$(date +%s)"
 admin_user="restore-admin"
 admin_password="restore-smoke-admin-$$"
 viewer_user="restore-viewer"
 viewer_password="restore-smoke-viewer-$$"
 library_name="Restore Smoke Movies"
-# The image runs as an unprivileged user whose UID need not match the caller.
-# Both volumes are disposable, so make them writable by the container.
-mkdir "$scratch/source" "$scratch/restored"
-chmod 0777 "$scratch" "$scratch/source" "$scratch/restored"
 
 cleanup() {
-  docker rm -f "$source_name" "$restored_name" >/dev/null 2>&1 || true
-  # State, the archive, and the owner-only credential key belong to the
-  # container UID. Make the disposable contents removable by the host.
-  docker run --rm \
-    --user 0:0 \
-    --entrypoint /bin/sh \
-    --volume "$scratch:/scratch" \
-    "$image" \
-    -c 'chmod -R a+rwX /scratch' >/dev/null 2>&1 || true
-  case "$scratch" in
-    */plurx-restore-smoke.*) rm -rf -- "$scratch" ;;
-  esac
+  docker rm -f -v "$source_name" "$restored_name" >/dev/null 2>&1 || true
+  for volume in "$source_volume" "$restored_volume"; do
+    if [ -n "$volume" ]; then
+      docker volume rm "$volume" >/dev/null 2>&1 || true
+    fi
+  done
   case "$secrets" in
     */plurx-restore-secrets.*) rm -rf -- "$secrets" ;;
   esac
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+secrets="$(mktemp -d "${TMPDIR:-/tmp}/plurx-restore-secrets.XXXXXX")"
+chmod 0700 "$secrets"
+
+# Keep the source and the restored custody directory private while allowing
+# the default image user to initialize both stores. Skip image copy-up so
+# the restore target stays empty and its private mode is preserved.
+source_volume="$(docker volume create)"
+restored_volume="$(docker volume create)"
+docker run --rm --user 0:0 --entrypoint /bin/sh \
+  --mount "type=volume,src=$source_volume,dst=/source,volume-nocopy" \
+  --mount "type=volume,src=$restored_volume,dst=/restored,volume-nocopy" \
+  "$image" -ec 'chown plurx /source /restored && chmod 0700 /source /restored'
 
 fail() {
   for container in "$source_name" "$restored_name"; do
@@ -124,13 +130,13 @@ start_instance() {
     --publish 127.0.0.1:0:32400 \
     --mount type=bind,src=/etc/machine-id,dst=/run/plurx-host-machine-id,readonly \
     --mount type=bind,src=/proc/sys/kernel/random/boot_id,dst=/run/plurx-host-boot-id,readonly \
-    --volume "$2:/var/lib/plurx" \
+    --mount "type=volume,src=$2,dst=/var/lib/plurx,volume-nocopy" \
     "$image" >/dev/null
   docker start "$1" >/dev/null
 }
 
 # 1. A fresh instance with one admin, one ordinary user, and one library.
-start_instance "$source_name" "$scratch/source"
+start_instance "$source_name" "$source_volume"
 source_base="$(base_url "$source_name")"
 wait_ready "$source_base" "source instance"
 instance_source="$(curl -fsS "$source_base/api/v1/server" | json_string instance_id)"
@@ -173,25 +179,25 @@ docker stop --time 10 "$source_name" >/dev/null
 
 # 3. Offline verification, then restore into a second, empty volume.
 docker run --rm \
-  --volume "$scratch/source/backups:/backups:ro" \
-  "$image" restore --verify --archive "/backups/$archive" >/dev/null \
+  --mount "type=volume,src=$source_volume,dst=/source,readonly,volume-nocopy" \
+  "$image" restore --verify --archive "/source/backups/$archive" >/dev/null \
   || fail "restore --verify rejected the artefact"
 docker run --rm \
-  --volume "$scratch/source/backups:/backups:ro" \
-  --volume "$scratch/restored:/var/lib/plurx" \
-  "$image" restore --archive "/backups/$archive" --data-dir /var/lib/plurx >/dev/null \
+  --mount "type=volume,src=$source_volume,dst=/source,readonly,volume-nocopy" \
+  --mount "type=volume,src=$restored_volume,dst=/var/lib/plurx,volume-nocopy" \
+  "$image" restore --archive "/source/backups/$archive" --data-dir /var/lib/plurx >/dev/null \
   || fail "restore into an empty data directory failed"
 # Restore never writes over an existing replicated store.
 if docker run --rm \
-  --volume "$scratch/source/backups:/backups:ro" \
-  --volume "$scratch/restored:/var/lib/plurx" \
-  "$image" restore --archive "/backups/$archive" --data-dir /var/lib/plurx \
+  --mount "type=volume,src=$source_volume,dst=/source,readonly,volume-nocopy" \
+  --mount "type=volume,src=$restored_volume,dst=/var/lib/plurx,volume-nocopy" \
+  "$image" restore --archive "/source/backups/$archive" --data-dir /var/lib/plurx \
   >/dev/null 2>&1; then
   fail "a second restore over the restored data directory was accepted"
 fi
 
 # 4. The restored instance serves the same identity, users, and library.
-start_instance "$restored_name" "$scratch/restored"
+start_instance "$restored_name" "$restored_volume"
 restored_base="$(base_url "$restored_name")"
 wait_ready "$restored_base" "restored instance"
 instance_restored="$(curl -fsS "$restored_base/api/v1/server" | json_string instance_id)"
