@@ -215,6 +215,20 @@ test deliberately_skipped ... ignored
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(current, proof.HISTORICAL_JOBS)
 
+    def test_reviewed_docker_volume_ownership_workflow_preserves_the_pinned_recipe(self):
+        previous = proof.retention.git_bytes(
+            '7ee9ddfec4a2c882e3f843425bf5769662135f1e', '.github/workflows/ci.yml',
+        )
+        current = mirror_guard.read_file('.github/workflows/ci.yml', binary=True)
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        guard = b'/(?:var/lib/docker|docker)/volumes/'
+        self.assertEqual(current.count(guard), 4)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(
+                current.replace(guard, b'/(?:var/lib/docker|another-disk)/volumes/', 1),
+            )
+
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
         raw = mirror_guard.read_file('.github/workflows/ci.yml', binary=True)
         projected = proof.selected_preflight_projection(raw)
