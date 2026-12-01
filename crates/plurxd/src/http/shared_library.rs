@@ -402,7 +402,13 @@ async fn browse(
         // A v1 receiver rejects unknown item fields: present only on opt-in.
         record.item.resolution = record.resolution.filter(|_| browse_v2);
     }
-    let artwork_items = super::shared_artwork::source_records(state, grant, records).await?;
+    let artwork_items = super::shared_artwork::source_records(
+        state,
+        grant,
+        records,
+        wants_poster_revision(headers),
+    )
+    .await?;
     let mut value = json!({"items":artwork_items,"next_cursor":next_cursor,"catalogue_revision":page.counters.library_revision,"scope_generation":page.counters.scope_generation,"catalogue_generation":page.counters.catalogue_generation});
     if let Some(total) = total {
         value["total"] = json!(total);
@@ -483,10 +489,15 @@ async fn item(
         snapshot.record.item.library_id.clone(),
         snapshot.record.item.item_id.clone(),
     )];
-    let item = super::shared_artwork::source_records(&state, grant, vec![snapshot.record])
-        .await?
-        .pop()
-        .ok_or_else(missing)?;
+    let item = super::shared_artwork::source_records(
+        &state,
+        grant,
+        vec![snapshot.record],
+        wants_poster_revision(&headers),
+    )
+    .await?
+    .pop()
+    .ok_or_else(missing)?;
     let details = SourceItemDetails {
         item,
         files,
@@ -538,7 +549,13 @@ async fn batch(
         .iter()
         .filter_map(|entry| entry.record.clone())
         .collect();
-    let artwork_items = super::shared_artwork::source_records(&state, grant, records).await?;
+    let artwork_items = super::shared_artwork::source_records(
+        &state,
+        grant,
+        records,
+        wants_poster_revision(&headers),
+    )
+    .await?;
     let mut mapped = artwork_items
         .into_iter()
         .map(|item| (item.item_id.clone(), item))
@@ -1515,6 +1532,11 @@ fn page_failure(error: crate::sharing_client::PeerError, cursor: bool) -> ApiErr
         other => peer_failure(other),
     }
 }
+fn wants_poster_revision(headers: &HeaderMap) -> bool {
+    headers
+        .get(crate::sharing_client::ARTWORK_REVISION_HEADER)
+        .is_some_and(|value| value == "1")
+}
 fn shared_item(
     summary: &plurx_core::sharing::ImportSummary,
     item: SourceCatalogueItem,
@@ -1542,7 +1564,17 @@ fn shared_item(
                 source: entry.resource,
             };
             if let Ok(resource) = key.issue_art(&context, clock_ms()) {
-                art.push(json!({"kind":entry.kind,"variant":entry.variant,"url":resource.url()}));
+                let mut descriptor =
+                    json!({"kind":entry.kind,"variant":entry.variant,"url":resource.url()});
+                if let Some(cache_key) = super::shared_artwork::poster_cache_key(
+                    summary,
+                    entry.kind,
+                    entry.variant,
+                    item.poster_revision,
+                ) {
+                    descriptor["cache_key"] = json!(cache_key);
+                }
+                art.push(descriptor);
             }
         }
     }

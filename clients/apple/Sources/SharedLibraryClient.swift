@@ -198,6 +198,8 @@ final class SharedArtworkSubject {
     private let token: String
     let generation: UInt64
     private let configuration: URLSessionConfiguration
+    private let metadataReceived = ContinuousClock.now
+
     fileprivate init(reference: SharedPlaybackReference, descriptors: [SharedArtworkDescriptor], poster: String?, backdrop: String?,
                      origin: String, token: String, generation: UInt64, configuration: URLSessionConfiguration) {
         self.reference = reference; self.descriptors = descriptors; self.poster = poster; self.backdrop = backdrop
@@ -208,6 +210,12 @@ final class SharedArtworkSubject {
         guard auth.origin == origin, auth.token == token, auth.generation == generation else { throw APIError.badURL }
     }
     var key: String { [origin, String(generation), reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId].joined(separator: "|") }
+    func posterCacheKey(for descriptor: SharedArtworkDescriptor) -> String? {
+        guard let revision = descriptor.posterRevision, (try? requireCurrent()) != nil,
+              metadataReceived.duration(to: .now) <= .seconds(30) else { return nil }
+        return key + "|" + revision
+    }
+
     func descriptor(backdrop: Bool) throws -> SharedArtworkDescriptor? {
         try requireCurrent()
         let path = backdrop ? self.backdrop : poster
@@ -224,7 +232,7 @@ final class SharedArtworkSubject {
         let plan = SharedArtworkRequest(request: request, configuration: configuration, admission: admission, current: { [self] in try requireCurrent() })
         let reader = SharedArtworkReadOperation(plan: plan)
         let result = try await reader.read()
-        try Task.checkCancellation(); try requireCurrent(); return SharedArtworkBytes(data: result.0, mime: result.1, admission: admission)
+        try Task.checkCancellation(); try requireCurrent(); return result
     }
 }
 

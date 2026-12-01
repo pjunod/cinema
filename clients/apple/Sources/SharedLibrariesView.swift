@@ -154,8 +154,16 @@ struct SharedLibraryItemsView: View {
     @State private var browse = SharedBrowseAccumulator()
     @State private var loading = false
     @State private var error: String?
-    @State private var remoteLoadGeneration = UUID()
     @State private var requestGeneration = UUID()
+    @State private var loadedList: LoadedList?
+
+    private struct LoadedList {
+        let library: SharedLibraryIdentity
+        let parent: SharedPlaybackReference?
+        let query: String
+        let authGeneration: UInt64
+        let received: ContinuousClock.Instant
+    }
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
@@ -201,22 +209,34 @@ struct SharedLibraryItemsView: View {
         .onChange(of: browse.items.map(\.id)) { _, _ in updateRemoteOrder() }
         .onChange(of: browse.nextCursor) { _, _ in updateRemoteOrder() }
         .navigationTitle(title ?? library.name)
-        .task(id: query) { await load(reset: true) }
+        .task(id: query) {
+            let auth = Session.shared.playbackAuthorization
+            if let loadedList, loadedList.library == library.identity, loadedList.parent == parent,
+               loadedList.query == query, loadedList.authGeneration == auth.generation,
+               loadedList.received.duration(to: .now) <= .seconds(30) { return }
+            await load(reset: true)
+        }
     }
     private var remoteScope: String { RemoteNavigationCoordinator.routeScope(.sharedLibrary(library, parent: parent, title: title)) }
     private func updateRemoteOrder() {
         navigation.setOrder(scope: remoteScope, keys: browse.items.map { "shared:item:" + $0.id } + (browse.nextCursor == nil ? [] : ["shared:more"]) + ["shared:list-refresh"], columns: 1)
     }
     private func load(reset: Bool) async {
-        if reset { requestGeneration = UUID(); browse = SharedBrowseAccumulator() }
+        if reset { requestGeneration = UUID(); browse = SharedBrowseAccumulator(); loadedList = nil }
         let generation = requestGeneration
+        let auth = Session.shared.playbackAuthorization
+        let requestedQuery = query
         let cursor = reset ? nil : browse.nextCursor
         loading = true
         do {
             let client = try SharedLibraryClient()
-            let page = try await client.page(library.identity, parent: parent, q: query, cursor: cursor)
+            let page = try await client.page(library.identity, parent: parent, q: requestedQuery, cursor: cursor)
             try client.requireCurrent(); guard generation == requestGeneration, !Task.isCancelled else { return }
             try browse.append(page, requestedCursor: cursor, library: library.identity); error = nil
+            if reset {
+                loadedList = LoadedList(library: library.identity, parent: parent, query: requestedQuery,
+                                        authGeneration: auth.generation, received: .now)
+            }
         } catch { if generation == requestGeneration, !Task.isCancelled { self.error = error.localizedDescription } }
         if generation == requestGeneration { loading = false }
     }

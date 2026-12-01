@@ -126,3 +126,41 @@ test("metadata routes allow only the closed sort, show and limit values on libra
  // sort and show are never accepted on item reads, children or history.
  for(const path of ["/shared/imports/"+ref.import_id+"/items/5/children?sort=year","/shared/imports/"+ref.import_id+"/items/5?show=watched","/shared/continue-watching?sort=year","/shared/imports/"+ref.import_id+"/libraries?show=watched"])await assert.rejects(f.h.metadata(path,f.capture),path);
 });
+
+test("verified shared posters survive navigation and locator rotation within the current session", async () => {
+ const f = harness();
+ const revision = "1".repeat(64);
+ const first = item();
+ first.art[0].cache_key = revision;
+ f.setArt(async url => response(png(), url, {"content-type":"image/png","x-plurx-art-cache-key":revision}));
+ const cold = f.canvas(f.h.markup(await f.trusted(first), ref, f.capture));
+ f.h.hydrate(f.root);
+ await f.idle();
+ assert.equal(cold.draws, 1);
+ assert.equal(f.requests.length, 1);
+ assert.equal(f.h.snapshot().posterBytes, png().length);
+
+ f.h.retire(null, true);
+ assert.equal(cold.width, 0);
+ f.context.PAGE_RENDER_GENERATION = ++f.capture.generation;
+ const rotated = item(ref, asset.slice(0, -1) + "B");
+ rotated.art[0].cache_key = revision;
+ const warm = f.canvas(f.h.markup(await f.trusted(rotated), ref, f.capture));
+ f.h.hydrate(f.root);
+ await f.idle();
+ assert.equal(warm.draws, 1);
+ assert.equal(f.requests.length, 1, "the same artwork revision should not be downloaded again");
+
+ f.h.retire(null, true);
+ const changed = item(ref, rotated.poster_url);
+ changed.art[0].cache_key = "2".repeat(64);
+ const current = f.canvas(f.h.markup(await f.trusted(changed), ref, f.capture));
+ f.h.hydrate(f.root);
+ await f.idle();
+ assert.equal(current.draws, 1);
+ assert.equal(f.requests.length, 2);
+ assert.equal(f.h.snapshot().posterBytes, png().length, "a response for the old revision cannot populate the new entry");
+
+ f.h.retire();
+ assert.equal(f.h.snapshot().posterBytes, 0);
+});
