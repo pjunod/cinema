@@ -2125,7 +2125,7 @@ fn applied_view_metrics_render_reads_reloads_mark_and_pool_wait() {
         sum_nanos: 1_500_000,
         cumulative_buckets: [1, 2, 2, 3, 3, 3, 3, 3],
     });
-    let rendered = render_applied_view_metrics(&standalone, &wait);
+    let rendered = render_applied_view_metrics(&standalone, Some(&wait));
     for line in [
         "# TYPE plurx_applied_view_reads_total counter\n",
         "plurx_applied_view_reads_total{view=\"settings\",source=\"view\",reason=\"ok\"} 0\n",
@@ -2153,7 +2153,7 @@ fn applied_view_metrics_render_reads_reloads_mark_and_pool_wait() {
     replicated.applied_index = Some(41);
     replicated.failed_replacements = 1;
     replicated.revisions = vec![("settings", 7), ("route", 9)];
-    let rendered = render_applied_view_metrics(&replicated, &wait);
+    let rendered = render_applied_view_metrics(&replicated, Some(&wait));
     for line in [
         "plurx_applied_view_proof{mode=\"replicated\"} 0\n",
         "plurx_applied_view_image_stable 0\n",

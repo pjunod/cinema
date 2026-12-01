@@ -634,7 +634,7 @@ pub async fn select_daemon_store_observing(
     config: &Config,
     observer: Option<&dyn StartupClockObserver>,
 ) -> Result<SelectedStore, StoreError> {
-    select_daemon_store_inner(config, observer, None).await
+    select_daemon_store_inner(config, observer, None, None).await
 }
 
 /// Select through the ordinary admission path while retaining exact listener custody.
@@ -647,7 +647,24 @@ pub async fn select_daemon_store_observing_with_listeners(
     observer: Option<&dyn StartupClockObserver>,
     listeners: StartupListeners,
 ) -> Result<SelectedStore, StoreError> {
-    select_daemon_store_inner(config, observer, Some(listeners)).await
+    select_daemon_store_inner(config, observer, Some(listeners), None).await
+}
+
+/// Select after daemon startup has classified the directory under its lease.
+#[cfg(feature = "hiqlite-store")]
+pub async fn select_daemon_store_observing_locked(
+    config: &Config,
+    observer: Option<&dyn StartupClockObserver>,
+    lock: crate::storage::NativeDirectoryLock,
+) -> Result<SelectedStore, StoreError> {
+    let root = std::fs::canonicalize(&config.storage.data_dir)
+        .map_err(|error| migration_io("resolving", &config.storage.data_dir, error))?;
+    if root != lock.data_dir() {
+        return Err(StoreError::Identity(
+            "cluster startup received a different directory's lock".into(),
+        ));
+    }
+    select_daemon_store_inner(config, observer, None, Some(lock.into_locked_file()?)).await
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -655,7 +672,11 @@ async fn select_daemon_store_inner(
     config: &Config,
     observer: Option<&dyn StartupClockObserver>,
     listeners: Option<StartupListeners>,
+    daemon_lock: Option<File>,
 ) -> Result<SelectedStore, StoreError> {
+    config.validate_cluster_runtime().map_err(|error| {
+        StoreError::Migration(format!("invalid cluster configuration: {error}"))
+    })?;
     const UNSUPPORTED_SINGLETON_LISTENERS: &str =
         "fresh singleton import requires owned Raft and API listeners on loopback; its temporary voter must not serve cleartext on a wildcard or non-loopback interface";
     let owned_non_loopback = listeners.is_some()
@@ -678,7 +699,10 @@ async fn select_daemon_store_inner(
     install_default_crypto_provider();
     std::fs::create_dir_all(&config.storage.data_dir)
         .map_err(|error| migration_io("creating", &config.storage.data_dir, error))?;
-    let daemon_lock = acquire_daemon_lock(&config.storage.data_dir).await?;
+    let daemon_lock = match daemon_lock {
+        Some(lock) => lock,
+        None => acquire_daemon_lock(&config.storage.data_dir).await?,
+    };
     recover_interrupted_readdress(&config.storage.data_dir)?;
 
     if path_exists(&active)? {
@@ -5970,7 +5994,7 @@ pub mod status {
     }
 
     /// Store-free view consumed by the Prometheus handler.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct PassiveRaftMetricsView {
         pub local_source: bool,
         pub sample: Option<PassiveRaftSample>,

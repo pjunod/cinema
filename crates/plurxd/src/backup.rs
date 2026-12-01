@@ -1,4 +1,4 @@
-//! Portable cluster backup ownership and scheduling.
+//! Portable backup ownership and scheduling.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,11 @@ use axum::extract::State;
 use axum::Json;
 use plurx_core::cluster::migration::ClusterBackupManifest;
 use plurx_core::error::StoreError;
-use plurx_core::store::{keys, Store};
+use plurx_core::storage::{
+    backup::{NativeBackupManifest, NATIVE_BACKUP_PREFIX},
+    LocalIdentity,
+};
+use plurx_core::store::{keys, SqliteStore, Store};
 
 use crate::http::error::ApiError;
 use crate::http::extract::AdminUser;
@@ -56,10 +60,50 @@ impl BackupMetrics {
     }
 }
 
+pub(crate) enum BackupSource {
+    Replicated(crate::cluster::BackupSource),
+    Native {
+        sqlite: Arc<SqliteStore>,
+        identity: LocalIdentity,
+    },
+}
+
+impl BackupSource {
+    pub(crate) fn applied_changes(&self) -> Option<crate::cluster::AppliedChanges> {
+        match self {
+            Self::Replicated(source) => source.applied_changes(),
+            Self::Native { .. } => None,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum BackupManifest {
+    Replicated(ClusterBackupManifest),
+    Native(NativeBackupManifest),
+}
+
+impl BackupManifest {
+    fn image_bytes(&self) -> u64 {
+        match self {
+            Self::Replicated(manifest) => manifest.image_bytes,
+            Self::Native(manifest) => manifest.image_bytes,
+        }
+    }
+
+    fn prefix(&self) -> &'static str {
+        match self {
+            Self::Replicated(_) => "plurx-backup-",
+            Self::Native(_) => NATIVE_BACKUP_PREFIX,
+        }
+    }
+}
+
 pub(crate) struct BackupManager {
     store: Arc<dyn Store>,
     jobs: Arc<JobManager>,
-    source: Option<crate::cluster::BackupSource>,
+    source: Option<BackupSource>,
     data_dir: PathBuf,
     credential_key_path: PathBuf,
     node_id: String,
@@ -74,7 +118,7 @@ impl BackupManager {
     pub(crate) fn new(
         store: Arc<dyn Store>,
         jobs: Arc<JobManager>,
-        source: Option<crate::cluster::BackupSource>,
+        source: Option<BackupSource>,
         data_dir: PathBuf,
         credential_key_path: PathBuf,
         node_id: String,
@@ -102,7 +146,7 @@ impl BackupManager {
     pub(crate) async fn build(
         &self,
         destination_override: Option<&Path>,
-    ) -> Result<Option<(PathBuf, ClusterBackupManifest)>, StoreError> {
+    ) -> Result<Option<(PathBuf, BackupManifest)>, StoreError> {
         let destination = match destination_override {
             Some(path) => path.to_path_buf(),
             None => self
@@ -128,7 +172,22 @@ impl BackupManager {
             self.metrics.skipped.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
-        let result = self.build_under_lease(source, &destination).await;
+        let result = match source {
+            BackupSource::Replicated(source) => self
+                .build_under_lease(source, &destination)
+                .await
+                .map(|(path, manifest)| (path, BackupManifest::Replicated(manifest))),
+            BackupSource::Native { sqlite, identity } => sqlite
+                .build_native_backup(
+                    destination.clone(),
+                    identity.clone(),
+                    self.credential_key_path.clone(),
+                    self.credential_key_id.clone(),
+                    crate::version::SEMVER.to_owned(),
+                )
+                .await
+                .map(|(path, manifest)| (path, BackupManifest::Native(manifest))),
+        };
         if let Err(error) = lease.release().await {
             tracing::warn!(error = %error, "backup lease cleanup was ambiguous");
         }
@@ -137,7 +196,7 @@ impl BackupManager {
                 self.metrics.ok.fetch_add(1, Ordering::Relaxed);
                 self.metrics
                     .artifact_bytes
-                    .store(manifest.image_bytes, Ordering::Relaxed);
+                    .store(manifest.image_bytes(), Ordering::Relaxed);
                 self.metrics.last_success_seconds.store(
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -159,7 +218,7 @@ impl BackupManager {
                         14
                     }
                 };
-                if let Err(error) = prune_artifacts(&destination, keep) {
+                if let Err(error) = prune_artifacts(&destination, keep, manifest.prefix()) {
                     // Same boundary as above: pruning is maintenance after a
                     // successful publish, not part of publication itself.
                     tracing::warn!(error = %error, "backup retention prune failed");
@@ -421,17 +480,12 @@ pub(crate) fn parse_schedule_minute(value: &str) -> Option<u64> {
     (hour < 24 && minute < 60).then_some(hour * 60 + minute)
 }
 
-fn prune_artifacts(destination: &Path, keep: usize) -> Result<(), StoreError> {
+fn prune_artifacts(destination: &Path, keep: usize, prefix: &str) -> Result<(), StoreError> {
     let mut artifacts = std::fs::read_dir(destination)
         .map_err(|error| StoreError::Task(format!("listing backup destination: {error}")))?
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("plurx-backup-")
-        })
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
         .collect::<Vec<_>>();
     artifacts.sort_by_key(std::fs::DirEntry::file_name);
     let remove = artifacts.len().saturating_sub(keep);
@@ -458,7 +512,7 @@ pub(crate) struct BackupResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    manifest: Option<ClusterBackupManifest>,
+    manifest: Option<BackupManifest>,
 }
 
 pub(crate) async fn create(

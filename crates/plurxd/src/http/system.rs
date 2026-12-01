@@ -6365,7 +6365,9 @@ fn render_cluster_timing_metrics(
     observations: &crate::cluster::Observations,
     uptime: std::time::Duration,
 ) -> String {
-    let append = observations.append_timing();
+    let Some(append) = observations.append_timing() else {
+        return String::new();
+    };
     let wake = observations.monitor_wake();
     let mut out = format!("# HELP plurx_cluster_timing_epoch_info Process-local timing observation epoch.\n# TYPE plurx_cluster_timing_epoch_info gauge\nplurx_cluster_timing_epoch_info{{epoch=\"{:016x}\"}} 1\nplurx_cluster_timing_uptime_seconds {}\nplurx_cluster_append_observation_evictions_total {}\n", append.process_epoch, uptime.as_secs_f64(), append.evictions);
     for row in append.rows {
@@ -6594,7 +6596,7 @@ fn render_snapshot_metrics(out: &mut String, snapshot: DbSnapshotMetricsSnapshot
 /// Cluster facade B2: peer-directory reads by outcome. Loaded at scrape time
 /// from atomics; no Store read, no timer.
 fn render_cluster_directory_metrics(
-    reads: plurx_core::cluster::membership::directory::DirectoryReadCounts,
+    reads: plurx_core::cluster::membership_types::PeerDirectoryReadCounts,
 ) -> String {
     format!(
         "# HELP plurx_cluster_directory_reads_total Peer-directory reads by outcome: hit answered from the cached roster snapshot, reload a local read that replaced it, uncached a local read that could not be cached (no applied-mark stamp, or the roster moved during the read).\n\
@@ -6610,7 +6612,7 @@ fn render_cluster_directory_metrics(
 /// against. Loaded at scrape time from atomics; no Store read, no timer.
 fn render_applied_view_metrics(
     observation: &plurx_core::store::AppliedViewObservation,
-    wait: &crate::cluster::ReadPoolWait,
+    wait: Option<&crate::cluster::ReadPoolWait>,
 ) -> String {
     let mut out = String::from(
         "# HELP plurx_applied_view_reads_total Applied-view reads by view and by what answered: view is this node's own replica (on SQLite, the only copy), authority a quorum read, with the reason the view could not answer.\n\
@@ -6665,6 +6667,9 @@ fn render_applied_view_metrics(
             observation.failed_replacements,
         ));
     }
+    let Some(wait) = wait else {
+        return out;
+    };
     out.push_str(
         "# HELP plurx_hiqlite_read_pool_wait_seconds Time a local replicated-store query waited for a read-pool connection before it ran.\n\
          # TYPE plurx_hiqlite_read_pool_wait_seconds histogram\n",
@@ -6692,6 +6697,10 @@ fn render_applied_view_metrics(
 fn render_writer_abandoned_replies(
     rows: impl IntoIterator<Item = crate::cluster::WriterReplyObservation>,
 ) -> String {
+    let mut rows = rows.into_iter().peekable();
+    if rows.peek().is_none() {
+        return String::new();
+    }
     let mut out = String::from(
         "# HELP plurx_hiqlite_writer_abandoned_replies_total Replicated-store writer replies whose requester (a cancelled Raft apply, or a teardown) had stopped waiting, by request and by whether the abandoned result was an error. The write itself committed or rolled back as usual; an error's text is in the node log.\n\
          # TYPE plurx_hiqlite_writer_abandoned_replies_total counter\n",
@@ -6993,7 +7002,7 @@ pub(crate) async fn metrics(
     let raft_metrics = render_passive_raft_metrics(state.cluster_observations.raft())
         + &render_applied_view_metrics(
             &state.applied.observation(),
-            &state.cluster_observations.read_pool_wait(),
+            state.cluster_observations.read_pool_wait().as_ref(),
         )
         + &render_writer_abandoned_replies(state.cluster_observations.writer_replies())
         + &render_cluster_directory_metrics(state.cluster_directory.reads())

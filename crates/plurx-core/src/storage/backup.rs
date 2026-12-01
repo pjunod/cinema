@@ -37,6 +37,7 @@ use super::native::DATABASE_FILENAME;
 const BACKUP_BUDGET: Duration = Duration::from_secs(30);
 const MANIFEST_LIMIT: u64 = 1024 * 1024;
 const MANIFEST_FILENAME: &str = "manifest.json";
+pub const NATIVE_BACKUP_PREFIX: &str = "plurx-native-backup-";
 const SUMS_FILENAME: &str = "SHA256SUMS";
 /// SQLite's rollback journal for the staged image. Only an interrupted
 /// fencing transaction in this restore's own unpublished staging leaves one.
@@ -91,7 +92,7 @@ pub fn build_native_backup_artifact(
         ));
     }
     let name = format!(
-        "plurx-native-backup-{}-{}",
+        "{NATIVE_BACKUP_PREFIX}{}-{}",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
         uuid::Uuid::new_v4()
     );
@@ -211,9 +212,7 @@ fn copy_online_image(source: &Path, image: &Path) -> Result<(), StoreError> {
         .map_err(|error| io("syncing native backup image", image, error))
 }
 
-/// Verify without migrating or writing the image. Native startup separately
-/// performs the complete sealed-material census before it may serve a restore.
-pub fn verify_native_backup_artifact(archive: &Path) -> Result<NativeBackupManifest, StoreError> {
+fn read_backup_manifest(archive: &Path) -> Result<Vec<u8>, StoreError> {
     let path = archive.join(MANIFEST_FILENAME);
     require_file(&path)?;
     let mut bytes = Vec::new();
@@ -223,6 +222,25 @@ pub fn verify_native_backup_artifact(archive: &Path) -> Result<NativeBackupManif
     if bytes.len() as u64 > MANIFEST_LIMIT {
         return Err(invalid("native backup manifest exceeded its size limit"));
     }
+    Ok(bytes)
+}
+
+/// Identify the archive format from its bounded manifest. Verification and
+/// restore still validate the complete native inventory before using it.
+pub fn is_native_backup_artifact(archive: &Path) -> Result<bool, StoreError> {
+    let bytes = read_backup_manifest(archive)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| invalid(format!("decoding backup manifest: {error}")))?;
+    Ok(manifest
+        .get("storage_backend")
+        .and_then(serde_json::Value::as_str)
+        == Some("sqlite"))
+}
+
+/// Verify without migrating or writing the image. Native startup separately
+/// performs the complete sealed-material census before it may serve a restore.
+pub fn verify_native_backup_artifact(archive: &Path) -> Result<NativeBackupManifest, StoreError> {
+    let bytes = read_backup_manifest(archive)?;
     let manifest: NativeBackupManifest = serde_json::from_slice(&bytes)
         .map_err(|error| invalid(format!("decoding native backup manifest: {error}")))?;
     if manifest.schema_version != 1

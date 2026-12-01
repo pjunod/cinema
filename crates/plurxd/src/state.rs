@@ -1309,7 +1309,7 @@ impl AppState {
         // gate, the clock-enforcement follower) learns of a save elsewhere.
         let settings_changes = match backup_source
             .as_ref()
-            .and_then(crate::cluster::BackupSource::applied_changes)
+            .and_then(crate::backup::BackupSource::applied_changes)
         {
             Some(applied) => crate::settings_changes::SettingsChangeSource::Applied(applied),
             None if cluster.jobs().clustered() => {
@@ -1710,7 +1710,7 @@ pub struct AppConfig {
     pub snapshot_recovery_budgets: SnapshotRecoveryBudgets,
     pub data_dir: PathBuf,
     pub credential_key_path: PathBuf,
-    pub(crate) backup_source: Option<crate::cluster::BackupSource>,
+    pub(crate) backup_source: Option<crate::backup::BackupSource>,
 }
 
 /// Status of the most recent (or in-flight) scan for one library.

@@ -240,11 +240,10 @@ fn run_service() -> windows_service::Result<()> {
         }
     });
 
-    let mut config = CONFIG.get().cloned().ok_or_else(|| {
+    let config = CONFIG.get().cloned().ok_or_else(|| {
         windows_service::Error::Winapi(std::io::Error::other("service config unavailable"))
     })?;
     let result = (|| -> anyhow::Result<()> {
-        super::canonicalize_storage_roots(&mut config)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;

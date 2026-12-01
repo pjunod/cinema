@@ -2038,6 +2038,10 @@ fn the_backend_scan_sees_what_a_standalone_build_compiles() {
          raft(raft) => plurx_core::cluster::membership::Deployment::Replicated, unavailable) }"
     )
     .is_empty());
+    assert!(backend_reach(
+        "fn f() -> plurx_core::cluster::membership_types::PeerDirectoryReadCounts { Default::default() }"
+    )
+    .is_empty());
     assert_eq!(
         backend_reach(
             "fn f(c: &C) -> R { by_backend!(&c.backend, raft(raft) => raft.membership.x(), \
