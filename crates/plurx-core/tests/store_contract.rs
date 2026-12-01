@@ -801,6 +801,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_m7_receipt",
     "publish_dv_title_from_analysis",
     "probe_can_preempt_title",
+    "active_dv_levels_job",
+    "publish_dv_levels_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
     // and digest-addressed curve tables, the generation rebind, retention
     // and the Developer card's counts, on every backend in
@@ -22959,7 +22961,10 @@ fn contract_inventory_matches_every_store_method() {
     // one. Named in `MEDIA_METHODS`, covered on both backends by
     // `generated_hdr10plus_rows_are_fenced_to_the_file_and_version`.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 671, "review the Store method count");
+    // 671 -> 673: DV levels discovery reads the current job for a file
+    // generation and publishes under its claim. Both methods are exercised
+    // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
+    assert_eq!(declared.len(), 673, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

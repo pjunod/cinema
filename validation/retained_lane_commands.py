@@ -313,6 +313,12 @@ ANDROID_MAKEFILE_EQUIVALENTS = {
     # The merged Node inventory carries both additions.
     '8c5cf62e8045316a67659a96a270245564ca7c1df82c383f0c68724a6cf644bf':
     '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # The slow-apply diagnostics extend cluster-wal-check on main and in
+    # the merged HDR10+ tree. Neither change reaches an Android recipe.
+    'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    '39f814e56977b4a11edd2ec7ca0a8bdf3a4b24f1be5658a37ca0456a9448fa20':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
 }
 
 

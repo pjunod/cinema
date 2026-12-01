@@ -35,7 +35,8 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # and original-execution checks still bind receipt reuse.
 CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
-MAKEFILE_SHA256 = '8c5cf62e8045316a67659a96a270245564ca7c1df82c383f0c68724a6cf644bf'
+# PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
+MAKEFILE_SHA256 = '39f814e56977b4a11edd2ec7ca0a8bdf3a4b24f1be5658a37ca0456a9448fa20'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
