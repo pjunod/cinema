@@ -5811,11 +5811,16 @@ pub fn hevc_base_layer_vcl_sha256(sample: &[u8]) -> Result<[u8; 32], Fmp4Error> 
 /// FFmpeg's VCL-only HEVC filter. Compare this with the clock output from
 /// the same copy process before associating its timestamp with a muxed sample.
 pub fn hevc_cbs_base_layer_vcl_identity(sample: &[u8]) -> Result<([u8; 32], usize), Fmp4Error> {
+    let (_, hash, len) = hevc_cbs_base_layer_vcl_picture(sample)?;
+    Ok((hash, len))
+}
+
+fn hevc_cbs_base_layer_vcl_picture(sample: &[u8]) -> Result<(u8, [u8; 32], usize), Fmp4Error> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut len = 0;
     let mut invalid = false;
-    visit_base_layer_vcl_picture(sample, |_, nal| {
+    let kind = visit_base_layer_vcl_picture(sample, |_, nal| {
         let start_code: &[u8] = if len == 0 { &[0, 0, 0, 1] } else { &[0, 0, 1] };
         invalid |= nal.windows(3).any(|bytes| bytes == [0, 0, 1]);
         hash.update(start_code);
@@ -5827,13 +5832,13 @@ pub fn hevc_cbs_base_layer_vcl_identity(sample: &[u8]) -> Result<([u8; 32], usiz
     if invalid {
         return malformed("source witness contains an unescaped Annex-B delimiter");
     }
-    Ok((hash.finalize().into(), len))
+    Ok((kind, hash.finalize().into(), len))
 }
 
 fn visit_base_layer_vcl_picture(
     sample: &[u8],
     mut visit: impl FnMut(&[u8], &[u8]),
-) -> Result<(), Fmp4Error> {
+) -> Result<u8, Fmp4Error> {
     let mut picture = None;
     let mut malformed_header = false;
     visit_length_prefixed_hevc_nals(sample, 4, |framed, kind| {
@@ -5857,10 +5862,10 @@ fn visit_base_layer_vcl_picture(
             visit(framed, nal);
         }
     })?;
-    if malformed_header || picture.is_none() {
-        return malformed("source witness requires exactly one layer-zero coded picture");
+    match picture {
+        Some((kind, _)) if !malformed_header => Ok(kind),
+        _ => malformed("source witness requires exactly one layer-zero coded picture"),
     }
-    Ok(())
 }
 
 /// Hash HEVC EBSP payloads in FFmpeg CBS Annex-B framing, preserving every

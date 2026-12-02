@@ -238,19 +238,25 @@ pub trait CopyPublicationSink {
         0
     }
 
+    /// Authenticate the input init before any metadata normalization.
+    fn validate_opening_init(&self, _init: &Init) -> Result<(), &'static str> {
+        Ok(())
+    }
+
     /// Observe the original first fragment before any video conversion.
     fn observe_first_fragment(
         &mut self,
         _init: &Init,
         _fragment: &fmp4::Fragment,
-    ) -> impl std::future::Future<Output = ()> + Send {
-        async {}
+    ) -> impl std::future::Future<Output = Result<(), &'static str>> + Send {
+        async { Ok(()) }
     }
 
     fn observe_dv_enhancement_layer(
         &mut self,
         _layer: crate::transcode::dvconvert::EnhancementLayer,
-    ) {
+    ) -> Result<(), &'static str> {
+        Ok(())
     }
 
     fn torn_down(&self) -> impl std::future::Future<Output = bool> + Send;
@@ -438,6 +444,14 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             "rolling dvh1 decoder configuration changed after publication".into(),
                         );
                     }
+                    if segmenter.is_none() {
+                        if let Err(reason) = sink.validate_opening_init(&init) {
+                            return Outcome::ReaderFailed {
+                                reason: reason.to_owned(),
+                                counts: SegmentCounts::default(),
+                            };
+                        }
+                    }
                     let Some(init_video) = init.video() else {
                         return Outcome::Unsupported("the pipe's moov has no video track".into());
                     };
@@ -568,7 +582,12 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                 }
                 Unit::Fragment(mut fragment) => {
                     if let Some((init, _)) = pending_init.as_ref() {
-                        sink.observe_first_fragment(init, &fragment).await;
+                        if let Err(reason) = sink.observe_first_fragment(init, &fragment).await {
+                            return Outcome::ReaderFailed {
+                                reason: reason.to_owned(),
+                                counts: SegmentCounts::default(),
+                            };
+                        }
                     }
                     if let Some(converter) = converter.as_mut() {
                         let before = converter.report().source_profile;
@@ -589,7 +608,11 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             );
                         }
                         if before.is_none() && report.source_profile.is_some() {
-                            sink.observe_dv_enhancement_layer(report.enhancement_layer);
+                            if let Err(reason) =
+                                sink.observe_dv_enhancement_layer(report.enhancement_layer)
+                            {
+                                return Outcome::InvalidHevcConfiguration(reason.to_owned());
+                            }
                             tracing::info!(
                                 session = %session_id,
                                 source_profile = report.source_profile,
