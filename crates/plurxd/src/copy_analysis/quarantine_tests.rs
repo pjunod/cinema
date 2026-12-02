@@ -860,7 +860,7 @@ async fn a_local_demand_is_held_once_and_is_done_when_its_head_is_healthy() {
     let (key, mut source) = units.pop().expect("the unit");
     assert_eq!(key, fixture.key);
     assert!(matches!(
-        publish_source(&fixture.context, &key, &mut source).await,
+        publish_source(&fixture.context, &key, &mut source, None).await,
         Attempt::Done
     ));
     assert_eq!(
@@ -880,7 +880,7 @@ async fn a_local_demand_is_held_once_and_is_done_when_its_head_is_healthy() {
         .pop()
         .expect("the unit");
     assert!(matches!(
-        publish_source(&fixture.context, &key, &mut source).await,
+        publish_source(&fixture.context, &key, &mut source, None).await,
         Attempt::Discard(_)
     ));
 }
@@ -1345,7 +1345,7 @@ async fn a_demand_makes_its_request_before_its_source_is_idle() {
         .pop()
         .expect("the unit");
     assert!(matches!(
-        publish_source(&fixture.context, &key, &mut source).await,
+        publish_source(&fixture.context, &key, &mut source, None).await,
         Attempt::Busy
     ));
     let made = requests();
@@ -1355,10 +1355,63 @@ async fn a_demand_makes_its_request_before_its_source_is_idle() {
         "made before the busy source was looked at: {made:?}"
     );
     assert!(matches!(
-        publish_source(&fixture.context, &key, &mut source).await,
+        publish_source(&fixture.context, &key, &mut source, None).await,
         Attempt::Busy
     ));
     assert_eq!(requests(), made, "a busy source costs no further request");
+    pending.settle_for_test(key.clone(), source, &Attempt::Busy);
+
+    let demand = demand_for(NODE, 100);
+    let init = muxer_init();
+    let timescale = init.video().expect("video track").timescale;
+    pending.observe(CompletedCopyRange {
+        file: demand.file,
+        catalog_namespace: demand.catalog_namespace,
+        source: demand.source,
+        authority: demand.authority,
+        range_id: uuid::Uuid::new_v4(),
+        range_epoch: 1,
+        init,
+        checkpoint: Arc::new(CopyRangeCheckpoint {
+            manifest_path: "unrendered.json".into(),
+            manifest_sha256: hex64('a'),
+            timescale,
+            canonical_title_start: 0,
+            source_origin: SourceTimestamp {
+                dts: 0,
+                time_base_num: 1,
+                time_base_den: timescale,
+            },
+            rows: Arc::from(rows(1, 1000)),
+            boundaries: RangeBoundaries {
+                begins_title: true,
+                eof: false,
+            },
+            first_frame_rendered: false,
+            inspection: None,
+            row_inspections: Arc::from([]),
+            promotion: PromotionInputs::default(),
+        }),
+        recipe: demand.recipe,
+    });
+    assert!(
+        pending.take_dropped().is_empty(),
+        "unrendered rows cannot retire the demand"
+    );
+    let (remaining_key, mut source) = pending
+        .start_ready(std::time::Instant::now())
+        .pop()
+        .expect("the original demand remains eligible");
+    assert_eq!(remaining_key, key);
+    assert!(matches!(
+        publish_source(&fixture.context, &key, &mut source, None).await,
+        Attempt::Busy
+    ));
+    assert_eq!(
+        requests(),
+        made,
+        "retry preserves the original durable request"
+    );
 
     // Dropped unbuilt, the demand's request is named for retirement.
     pending.settle_for_test(key, source, &Attempt::Discard("dropped".into()));
@@ -1558,6 +1611,70 @@ fn an_invalid_viewer_range_keeps_a_valid_background_observation() {
     assert_eq!(held.held_rows(), (all, true));
 }
 
+/// A physical phase admitted for an older demand must join before reading
+/// if retirement already delivered a newer rendered checkpoint.
+#[cfg(unix)]
+#[tokio::test]
+async fn retiring_local_rows_supersede_an_admitted_rowless_gap_before_read() {
+    let fixture = store_fixture().await;
+    let registry = CopyAnalysisRegistry::default();
+    let pending = registry.pending();
+    let mut demand = demand_for(NODE, 100);
+    demand.source.video_identity =
+        crate::fragindex::identity_for(&demand.file, demand.recipe.video).argv_fingerprint;
+    let binding = demand.source.clone();
+    let (key, mut held) = {
+        let mut sources = pending.lock().await;
+        sources.fold(CopyAnalysisMessage::Demand(Box::new(demand)), NO_WAIT);
+        ready(&mut sources).pop().expect("the rowless unit")
+    };
+    let init = muxer_init();
+    let all = rows(4, 4_500);
+    let CopyAnalysisMessage::Range(mut terminal) = viewer_range(&init, &all, true) else {
+        panic!("terminal range fixture");
+    };
+    terminal.source = binding.clone();
+    let CopyAnalysisMessage::Range(mut prefix) = viewer_range(&init, &all[..2], false) else {
+        panic!("prefix range fixture");
+    };
+    prefix.source = binding;
+    prefix.range_id = terminal.range_id;
+    Arc::get_mut(&mut prefix.checkpoint)
+        .expect("fresh fixture")
+        .manifest_sha256 = hex64('b');
+    registry.accept_retiring_local_range(*terminal).await;
+    // Older queued input may fold after the terminal transfer.
+    pending
+        .lock()
+        .await
+        .fold(CopyAnalysisMessage::Range(prefix), NO_WAIT);
+
+    let result = publish_source(&fixture.context, &key, &mut held, Some(&pending)).await;
+    assert!(matches!(result, Attempt::Busy), "{result:?}");
+    let request_id: String = fixture
+        .sql()
+        .query_row("SELECT request_id FROM analysis_requests", [], |row| {
+            row.get(0)
+        })
+        .expect("the durable demand");
+    let observed = fixture
+        .context
+        .store
+        .analysis_coordination(&request_id)
+        .await
+        .expect("read the coordinator")
+        .expect("the coordinator");
+    assert_eq!(
+        observed.phase_sequence, 1,
+        "physical admission was exercised"
+    );
+    assert!(observed.active_custody_id.is_none(), "the phase was joined");
+    let mut sources = pending.lock().await;
+    sources.settle_for_test(key, held, &result);
+    let (_, held) = ready(&mut sources).pop().expect("the refreshed unit");
+    assert_eq!(held.held_rows(), (all, false));
+}
+
 /// A viewer's own range takes precedence over background observations.
 /// Later reconciliation judges only the rows the viewer's range supplied.
 #[test]
@@ -1610,7 +1727,7 @@ async fn ridden_rows_never_quarantine_a_healthy_head_and_a_viewers_range_still_d
     agreeing.fold(pass_observation(&init, all.clone()), NO_WAIT);
     let (key, mut held) = ready(&mut agreeing).pop().expect("the unit");
     assert!(matches!(
-        publish_source(&fixture.context, &key, &mut held).await,
+        publish_source(&fixture.context, &key, &mut held, None).await,
         Attempt::Done
     ));
 
@@ -1620,7 +1737,7 @@ async fn ridden_rows_never_quarantine_a_healthy_head_and_a_viewers_range_still_d
     differing.fold(pass_observation(&init, other.clone()), NO_WAIT);
     let (key, mut held) = ready(&mut differing).pop().expect("the unit");
     assert!(matches!(
-        publish_source(&fixture.context, &key, &mut held).await,
+        publish_source(&fixture.context, &key, &mut held, None).await,
         Attempt::Discard(_)
     ));
     assert_eq!(fixture.head().await.state, CopyIndexV3HeadState::Healthy);
@@ -1644,7 +1761,7 @@ async fn ridden_rows_never_quarantine_a_healthy_head_and_a_viewers_range_still_d
     viewer.fold(viewer_range(&init, &other, true), NO_WAIT);
     let (key, mut held) = ready(&mut viewer).pop().expect("the unit");
     assert_eq!(held.held_rows(), (other, false));
-    let _ = publish_source(&fixture.context, &key, &mut held).await;
+    let _ = publish_source(&fixture.context, &key, &mut held, None).await;
     assert_eq!(
         fixture.quarantine_code().as_deref(),
         Some(plurx_core::store::COPY_INDEX_V3_CONTRADICTION_CODE),

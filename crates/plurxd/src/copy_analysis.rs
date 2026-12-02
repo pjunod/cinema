@@ -617,6 +617,28 @@ impl CopyAnalysisRegistry {
     pub(crate) fn notify(&self, message: CompletedCopyRange) -> bool {
         self.send(CopyAnalysisMessage::Range(Box::new(message)))
     }
+    /// Take the last Local checkpoint before its writer releases source custody.
+    /// The pending lock guards in-memory rows only. Retirement does not wait
+    /// for space in the inbox or for an enabled Analysis dispatcher.
+    #[cfg(unix)]
+    pub(crate) async fn accept_retiring_local_range(&self, message: CompletedCopyRange) {
+        self.pending.lock().await.observe(message);
+        crate::state::wake_fragment_analysis();
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn holds_retired_range_for_test(&self, message: &CompletedCopyRange) -> bool {
+        let key = plurx_core::store::copy_index_v3_source_key(
+            &message.catalog_namespace,
+            &message.source,
+        )
+        .expect("the observed source key");
+        self.pending
+            .lock()
+            .await
+            .has_rows_for_test(&key, &message.checkpoint.rows)
+    }
+
     /// Hand the worker a row-less demand for one source's index, unless one
     /// was already sent and its work has not settled. A full inbox refuses,
     /// and the next start of the same title asks again.

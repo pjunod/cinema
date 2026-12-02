@@ -284,6 +284,18 @@ impl PendingSources {
         );
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) fn has_rows_for_test(
+        &self,
+        key: &str,
+        expected: &[plurx_core::segplan::IndexRow],
+    ) -> bool {
+        self.sources
+            .get(key)
+            .and_then(PendingSource::set)
+            .is_some_and(|set| set.rows.rows() == expected)
+    }
+
     /// Whether this source is held or being worked.
     pub(super) fn holds(&self, key: &str) -> bool {
         self.sources.contains_key(key) || self.working.contains_key(key)
@@ -313,7 +325,7 @@ impl PendingSources {
         source: PendingSource,
         attempt: &Attempt,
     ) {
-        self.working.insert(key.clone(), Vec::new());
+        self.working.entry(key.clone()).or_default();
         self.settle(key, Some(source), attempt, Duration::ZERO);
     }
 
@@ -342,7 +354,19 @@ impl PendingSources {
             return;
         };
         if let Some(deferred) = self.working.get_mut(&key) {
-            deferred.retain(|held| held.range_id != message.range_id);
+            // Terminal Local delivery can pass a prefix still queued in the
+            // inbox. Preserve the newest exact coverage for this range.
+            if deferred
+                .iter()
+                .any(|held| local_checkpoint_covers(held, &message))
+            {
+                return;
+            }
+            deferred.retain(|held| {
+                held.range_id != message.range_id
+                    || (same_local_range(held, &message)
+                        && !local_checkpoint_covers(&message, held))
+            });
             if deferred.len() >= MAX_DEFERRED_RANGES {
                 deferred.remove(0);
             }
@@ -350,7 +374,16 @@ impl PendingSources {
             return;
         }
         let interest = source_interest(&message.authority);
+        let viewer = match &message.authority {
+            CopyObservationAuthority::Local(local)
+                if local.is_attributed() && !local.playback_id().is_empty() =>
+            {
+                Some(local.clone())
+            }
+            _ => None,
+        };
         if let Some(pending) = self.sources.get_mut(&key) {
+            let was_demand = matches!(&pending.held, Held::Demand { .. });
             let folded = if pending.ridden {
                 let set = match CopyObservationSet::new(&message) {
                     Ok(set) => set,
@@ -380,16 +413,28 @@ impl PendingSources {
                     file_id = message.source.file_id,
                     range_id = %message.range_id,
                     ?error,
-                    "copy observations of one source disagree; discarding them"
+                    "copy observation refused"
                 );
-                if let Some(discarded) = self.sources.remove(&key) {
-                    self.dropped.extend(dropped_request(&discarded));
+                // Invalid first rows cannot retire an already queued demand.
+                // A disagreement with an existing row set still invalidates it.
+                if !was_demand {
+                    if let Some(discarded) = self.sources.remove(&key) {
+                        self.dropped.extend(dropped_request(&discarded));
+                    }
                 }
             } else {
                 pending.ridden = false;
                 pending.observed = Instant::now();
                 pending.interest = interest;
                 pending.recipe = message.recipe;
+                if let Some(viewer) = viewer {
+                    pending.asked_by = Some(viewer);
+                    if !pending.demanded {
+                        pending.demanded = true;
+                        pending.persist_tried = false;
+                    }
+                    pending.retry_after = None;
+                }
             }
             return;
         }
@@ -403,8 +448,8 @@ impl PendingSources {
                         held: Held::Rows(Box::new(set)),
                         recipe: message.recipe,
                         interest,
-                        asked_by: None,
-                        demanded: false,
+                        demanded: viewer.is_some(),
+                        asked_by: viewer,
                         persist_tried: false,
                         request_id: None,
                         recovered: false,
@@ -530,6 +575,50 @@ impl PendingSources {
     }
 }
 
+fn same_local_range(held: &CompletedCopyRange, message: &CompletedCopyRange) -> bool {
+    matches!((&held.authority, &message.authority),
+        (CopyObservationAuthority::Local(left), CopyObservationAuthority::Local(right))
+            if left == right)
+        && held.range_id == message.range_id
+        && held.range_epoch == message.range_epoch
+        && held.source == message.source
+        && Arc::ptr_eq(&held.init, &message.init)
+}
+
+fn local_checkpoint_covers(newer: &CompletedCopyRange, prefix: &CompletedCopyRange) -> bool {
+    if !same_local_range(newer, prefix) {
+        return false;
+    }
+    let (newer, prefix) = (&newer.checkpoint, &prefix.checkpoint);
+    if newer.manifest_sha256 == prefix.manifest_sha256 {
+        return true;
+    }
+    newer.timescale == prefix.timescale
+        && newer.canonical_title_start == prefix.canonical_title_start
+        && newer.source_origin == prefix.source_origin
+        && newer.promotion == prefix.promotion
+        && newer.boundaries.begins_title == prefix.boundaries.begins_title
+        && !prefix.boundaries.eof
+        && (newer.rows.len() > prefix.rows.len() || newer.boundaries.eof)
+        && newer.rows.starts_with(&prefix.rows)
+        && newer.row_inspections.starts_with(&prefix.row_inspections)
+}
+
+type WorkingObservations<'a> = (&'a str, &'a tokio::sync::Mutex<PendingSources>);
+
+impl PendingSources {
+    #[cfg(unix)]
+    /// Foreground hands off before its custody goes away. After acquiring
+    /// physical admission, a unit can detect that its current gap is stale.
+    fn has_deferred_local(&self, key: &str) -> bool {
+        self.working.get(key).is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|range| matches!(&range.authority, CopyObservationAuthority::Local(_)))
+        })
+    }
+}
+
 /// What the Analysis dispatcher hands this worker. Every field already exists
 /// on the job manager; nothing here is a new authority.
 pub(crate) struct CopyAnalysisContext {
@@ -642,8 +731,10 @@ pub(crate) async fn work_copy_observations(
         let settling = Arc::clone(&context);
         let asked = Arc::clone(&asked);
         let unit_key = key.clone();
+        let unit_pending = Arc::clone(&pending);
         let unit = tokio::spawn(async move {
-            let attempt = publish_source(&context, &unit_key, &mut source).await;
+            let attempt =
+                publish_source(&context, &unit_key, &mut source, Some(&unit_pending)).await;
             (source, attempt)
         });
         tokio::spawn(async move {
@@ -911,6 +1002,7 @@ pub(super) fn publish_source<'a>(
     context: &'a CopyAnalysisContext,
     key: &'a str,
     pending: &'a mut PendingSource,
+    active_sources: Option<&'a tokio::sync::Mutex<PendingSources>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Attempt> + Send + 'a>> {
     // The publication owns physical source phases and their observer handles.
     // Check their Send proof here, before callers add task/coordinator layers.
@@ -1040,7 +1132,17 @@ pub(super) fn publish_source<'a>(
             None => Ok(()),
         };
         let outcome = match quarantined {
-            Ok(()) => match fill_gaps(context, pending, &source, &claim, &claimed, &lost).await {
+            Ok(()) => match fill_gaps(
+                context,
+                pending,
+                &source,
+                &claim,
+                &claimed,
+                &lost,
+                active_sources.map(|sources| (key, sources)),
+            )
+            .await
+            {
                 Ok(()) => {
                     publish_claimed(context, key, pending, &source, &claim, &claimed, &lost).await
                 }
@@ -1436,6 +1538,7 @@ async fn fill_gaps(
     claim: &AnalysisCoordinationClaim,
     request: &AnalysisRequest,
     lost: &CancellationToken,
+    working: Option<WorkingObservations<'_>>,
 ) -> Result<(), Attempt> {
     use crate::copyrange::{fill_copy_gap, CopyGapFill, CopyGapFillError};
     loop {
@@ -1472,6 +1575,14 @@ async fn fill_gaps(
                 .await
                 .map_err(Attempt::Retry)?
                 .ok_or(Attempt::Busy)?;
+        if let Some((key, sources)) = working {
+            let stale_gap = sources.lock().await.has_deferred_local(key);
+            if stale_gap {
+                active.finish(&context.store).await;
+                // Settlement folds the new rows. No Input has opened.
+                return Err(Attempt::Busy);
+            }
+        }
         let filled = fill_copy_gap(
             CopyGapFill {
                 file: &pending.file,
@@ -1554,6 +1665,7 @@ async fn fill_gaps(
     _claim: &AnalysisCoordinationClaim,
     _request: &AnalysisRequest,
     _lost: &CancellationToken,
+    _working: Option<WorkingObservations<'_>>,
 ) -> Result<(), Attempt> {
     if pending.is_complete() {
         Ok(())

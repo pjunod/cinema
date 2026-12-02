@@ -919,6 +919,7 @@ impl TranscodeManager {
             rolling_source_watermarks(1.0),
             seek_bootstrap,
             crate::copyrange::ReadBankRule::Source,
+            None,
         );
         let backing = Arc::new(SourceGrowingBacking {
             session_id,
