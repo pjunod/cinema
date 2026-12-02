@@ -12,8 +12,8 @@ use plurx_core::{
         observed_range::{ObservedRangeAssembler, ObservedUnit},
         packet_clock::SourceFragmentClock,
         ranges::SourceTimestamp,
-        verified_copy::{VerifiedCopyKernel, VerifiedCopySegment},
-        TrackDurations,
+        verified_copy::{VerifiedCopyKernel, VerifiedCopyPair, VerifiedCopySegment},
+        FragmentIndex, TrackDurations,
     },
 };
 use std::{
@@ -126,6 +126,16 @@ pub(crate) enum CopyMuxEvent {
         timescale: u32,
     },
     Segment(ObservedCopySegment),
+    IndexedInit(Init),
+    IndexedAv(Vec<u8>),
+}
+
+/// The immutable row suffix a planned VOD generation must reproduce.
+struct IndexedRows {
+    index: Arc<FragmentIndex>,
+    target: usize,
+    next: Option<usize>,
+    pair: Option<VerifiedCopyPair>,
 }
 
 pub(crate) struct ObservedCopyMux {
@@ -136,6 +146,7 @@ pub(crate) struct ObservedCopyMux {
     av_init: Option<Init>,
     normalizers: Option<CopyNormalizers>,
     kernel: Option<VerifiedCopyKernel>,
+    indexed: Option<IndexedRows>,
     /// Canonical fragments waiting for their AV pair, kept without their
     /// slice data: only the AV twin is ever served.
     canonical: VecDeque<(TrimmedFragment, SourceFragmentClock)>,
@@ -201,6 +212,7 @@ impl ObservedCopyMux {
             av_init: None,
             normalizers: None,
             kernel: None,
+            indexed: None,
             canonical: VecDeque::new(),
             av: VecDeque::new(),
             pending_media: VecDeque::new(),
@@ -228,6 +240,24 @@ impl ObservedCopyMux {
             memory,
         })
     }
+    /// Use the exact suffix selected by the existing immutable VOD plan.
+    pub(crate) fn expect_index(
+        &mut self,
+        index: Arc<FragmentIndex>,
+        start: usize,
+    ) -> Result<(), String> {
+        if index.rows.get(start).is_none() {
+            return Err("copy_index_missing_landing".into());
+        }
+        self.indexed = Some(IndexedRows {
+            index,
+            target: start,
+            next: None,
+            pair: None,
+        });
+        Ok(())
+    }
+
     /// The copy's charge, which its drive loop resizes to [`Self::need_for`].
     pub(crate) fn memory(&self) -> Arc<crate::admission::CopyMemoryPermit> {
         Arc::clone(&self.memory)
@@ -281,9 +311,26 @@ impl ObservedCopyMux {
             _ => 0,
         };
         let largest = self.largest_fragment.max(framing) as u64;
+        // Clock text can be smaller than its decoded packet records. The
+        // pump can consume pending clock input on any pipe event.
+        let incoming_clock = match event {
+            CopyPipeEvent::Data(CopyPipeKind::Clock, bytes) => bytes.as_slice(),
+            _ => &[],
+        };
+        let clock_records = self
+            .pending_clock
+            .iter()
+            .map(|(bytes, at)| &bytes[*at..])
+            .chain(std::iter::once(incoming_clock))
+            .map(|bytes| bytes.iter().filter(|&&byte| byte == b'\n').count())
+            .fold(0usize, usize::saturating_add);
+        let clock_growth = clock_records.saturating_mul(std::mem::size_of::<
+            plurx_core::segplan::packet_clock::SourcePacketObservation,
+        >());
         self.held()
             .saturating_add(bytes as u64)
-            .saturating_add(largest.saturating_mul(2))
+            .saturating_add(clock_growth as u64)
+            .saturating_add(largest.saturating_mul(if self.indexed.is_some() { 3 } else { 2 }))
     }
     fn pending_media_bytes(&self) -> usize {
         self.pending_media
@@ -306,6 +353,16 @@ impl ObservedCopyMux {
         self.covers(&events);
         Ok((events, waited))
     }
+    pub(crate) async fn step_indexed(
+        &mut self,
+        event: CopyPipeEvent,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<CopyMuxEvent>, String> {
+        self.step(event, stop, &super::meter::HoldMirror::default())
+            .await
+            .map(|(events, _)| events)
+    }
+
     /// After the events of a step are applied (a cut's segment committed and
     /// dropped), return what the copy no longer holds.
     pub(crate) async fn after_apply(&self, cut: bool) {
@@ -321,6 +378,8 @@ impl ObservedCopyMux {
             .iter()
             .map(|event| match event {
                 CopyMuxEvent::Segment(segment) => segment.segment.media.bytes.len() as u64,
+                CopyMuxEvent::IndexedInit(init) => init.bytes.len() as u64,
+                CopyMuxEvent::IndexedAv(bytes) => bytes.len() as u64,
                 _ => 0,
             })
             .sum();
@@ -650,35 +709,50 @@ impl ObservedCopyMux {
         if self.canonical_init.is_none() || self.av_init.is_none() {
             return Ok(());
         }
+        let raw_av = self.av_init.take().ok_or("copy_init_missing")?;
+        let indexed_init = self.indexed.as_ref().map(|_| raw_av.clone());
         let normalizers = self
             .contract
             .begin(
                 self.canonical_init.take().ok_or("copy_init_missing")?,
-                self.av_init.take().ok_or("copy_init_missing")?,
+                raw_av,
             )
             .map_err(normalization_error)?;
         let canonical = Arc::new(normalizers.canonical_init().clone());
         let av = Arc::new(normalizers.av_init().clone());
         let scale = canonical.video().ok_or("copy_video_missing")?.timescale;
-        let policy = copy_cut_policy(scale);
-        self.kernel = Some(
-            VerifiedCopyKernel::new(
-                (*canonical).clone(),
-                (*av).clone(),
-                policy,
-                self.tracks,
-                self.retain_parameter_sets,
-                self.ceiling,
-                self.ceiling,
-            )
-            .map_err(|error| format!("copy_kernel_init:{error:?}"))?,
-        );
+        if let Some(indexed) = self.indexed.as_mut() {
+            if scale != indexed.index.timescale {
+                return Err("copy_index_timescale_changed".into());
+            }
+            indexed.pair = Some(
+                VerifiedCopyPair::new((*canonical).clone(), (*av).clone(), self.ceiling)
+                    .map_err(|error| format!("copy_index_pair_init:{error:?}"))?,
+            );
+            events.push(CopyMuxEvent::IndexedInit(
+                indexed_init.ok_or("copy_init_missing")?,
+            ));
+        } else {
+            let policy = copy_cut_policy(scale);
+            self.kernel = Some(
+                VerifiedCopyKernel::new(
+                    (*canonical).clone(),
+                    (*av).clone(),
+                    policy,
+                    self.tracks,
+                    self.retain_parameter_sets,
+                    self.ceiling,
+                    self.ceiling,
+                )
+                .map_err(|error| format!("copy_kernel_init:{error:?}"))?,
+            );
+            events.push(CopyMuxEvent::Init { canonical, av });
+        }
         self.normalizers = Some(normalizers);
-        events.push(CopyMuxEvent::Init { canonical, av });
         Ok(())
     }
     fn pair(&mut self, events: &mut Vec<CopyMuxEvent>) -> Result<(), String> {
-        if self.kernel.is_none() {
+        if self.normalizers.is_none() {
             return Ok(());
         }
         while let Some((canonical, clock)) = self.canonical.front() {
@@ -733,6 +807,22 @@ impl ObservedCopyMux {
                 self.inspected.drain(..packets);
             }
             let normalizers = self.normalizers.as_mut().ok_or("copy_init_missing")?;
+            let indexed_row = self
+                .indexed
+                .as_ref()
+                .map(|indexed| match indexed.next {
+                    Some(next) => Ok(next),
+                    None => indexed.index.rows[..=indexed.target]
+                        .binary_search_by_key(&clock.canonical_dts, |row| row.dts)
+                        .map_err(|_| "copy_index_missing_landing"),
+                })
+                .transpose()?;
+            let raw_av = self
+                .indexed
+                .as_ref()
+                .zip(indexed_row)
+                .filter(|(indexed, row)| *row >= indexed.target)
+                .map(|_| av.bytes.clone());
             normalizers
                 .normalize_pair(&mut canonical, &mut av)
                 .map_err(normalization_error)?;
@@ -742,17 +832,28 @@ impl ObservedCopyMux {
                 .ok_or("copy_video_missing")?
                 .base_decode_time;
             let timescale = av_video.timescale;
-            let segments = self
-                .kernel
-                .as_mut()
-                .ok_or("copy_kernel_missing")?
-                .push(&canonical, clock, av, None)
-                .map_err(|error| match error {
-                    plurx_core::segplan::verified_copy::VerifiedCopyError::TargetExceeded => {
-                        "copy_target_exceeded".to_owned()
-                    }
-                    other => format!("copy_fragment_verification:{other:?}"),
-                })?;
+            let segments = if let Some((indexed, row)) = self.indexed.as_mut().zip(indexed_row) {
+                let expected = indexed.index.rows.get(row).ok_or("copy_index_extra_row")?;
+                indexed
+                    .pair
+                    .as_mut()
+                    .ok_or("copy_kernel_missing")?
+                    .verify(&canonical, clock, &av, Some(expected))
+                    .map_err(|error| format!("copy_index_row:{error:?}"))?;
+                indexed.next = Some(row + 1);
+                Vec::new()
+            } else {
+                self.kernel
+                    .as_mut()
+                    .ok_or("copy_kernel_missing")?
+                    .push(&canonical, clock, av, None)
+                    .map_err(|error| match error {
+                        plurx_core::segplan::verified_copy::VerifiedCopyError::TargetExceeded => {
+                            "copy_target_exceeded".to_owned()
+                        }
+                        other => format!("copy_fragment_verification:{other:?}"),
+                    })?
+            };
             if let Some(inspection) = inspection {
                 if self
                     .row_inspections
@@ -770,6 +871,9 @@ impl ObservedCopyMux {
                     av_dts,
                     timescale,
                 });
+            }
+            if let Some(bytes) = raw_av {
+                events.push(CopyMuxEvent::IndexedAv(bytes));
             }
             self.outputs(segments, events)?;
         }
@@ -801,6 +905,12 @@ impl ObservedCopyMux {
     /// Caller must first establish successful actual child exit and all four
     /// joined pipes. This validates observations only, never whole-source proof.
     pub(crate) fn finish(mut self) -> Result<(Vec<CopyMuxEvent>, Option<RangeInspection>), String> {
+        self.finish_indexed()
+    }
+
+    pub(crate) fn finish_indexed(
+        &mut self,
+    ) -> Result<(Vec<CopyMuxEvent>, Option<RangeInspection>), String> {
         if self.failed || !self.av_eof || !self.media_eof || !self.clock_eof || !self.diagnostic_eof
         {
             return Err("copy_output_incomplete".into());
@@ -824,6 +934,18 @@ impl ObservedCopyMux {
             .video()
             .ok_or("copy_video_missing")?
             .id;
+        if let Some(indexed) = self.indexed.as_ref() {
+            if indexed.next != Some(indexed.index.rows.len()) {
+                return Err("copy_index_early_eof".into());
+            }
+            while let Some(audio) = self.av.pop_front() {
+                if audio.track(video_id).is_some() {
+                    return Err("copy_index_extra_row".into());
+                }
+                events.push(CopyMuxEvent::IndexedAv(audio.bytes));
+            }
+            return Ok((events, None));
+        }
         while let Some(audio) = self.av.pop_front() {
             if audio.track(video_id).is_some() {
                 return Err("copy_pair_incomplete".into());
@@ -849,7 +971,7 @@ impl ObservedCopyMux {
         if !self.row_inspections.is_empty() {
             return Err("copy_inspection_incomplete".into());
         }
-        Ok((events, self.inspection))
+        Ok((events, self.inspection.take()))
     }
 }
 
@@ -1082,6 +1204,74 @@ mod hold_tests {
             mux.held() > framed.len() as u64 && mux.held() <= (framed.len() + half.len()) as u64,
             "what is kept of the canonical fragment being framed is held too"
         );
+    }
+
+    #[tokio::test]
+    async fn indexed_copy_releases_only_the_raw_av_pair_with_the_exact_seeked_row() {
+        use plurx_core::segplan::{FragmentIndex, IndexRow, SourceIdentity};
+
+        let (init_bytes, fragment_bytes, init, fragment) = authored();
+        let video = init.video().expect("video");
+        let wanted = u64::from(video.timescale) * 2;
+        let make_clock = || {
+            let mut clock = format!("#tb 0: 1/{}\n#media_type 0: video\n", video.timescale);
+            let mut dts = i64::try_from(wanted).expect("fixture timestamp");
+            for sample in fragment.track(video.id).expect("video").samples() {
+                clock.push_str(&format!(
+                    "0, {dts}, {}, {}, {}, 0x00000000\n",
+                    dts + sample.cto,
+                    sample.duration,
+                    sample.size,
+                ));
+                dts += i64::from(sample.duration);
+            }
+            clock.into_bytes()
+        };
+        let mut expected = IndexRow::from_fragment(&fragment, &init).expect("canonical row");
+        expected.dts = wanted;
+        for wrong in [false, true] {
+            let mut row = expected.clone();
+            if wrong {
+                row.video_bytes += 1;
+            }
+            let mut mux = mux().await;
+            mux.expect_index(
+                Arc::new(FragmentIndex::new(
+                    video.timescale,
+                    vec![row],
+                    "fixture",
+                    SourceIdentity::new(1, 1, "fixture"),
+                )),
+                0,
+            )
+            .expect("the existing plan starts at this row");
+            for (pipe, bytes) in [
+                (CopyPipeKind::Av, init_bytes.clone()),
+                (CopyPipeKind::Canonical, init_bytes.clone()),
+                (CopyPipeKind::Av, fragment_bytes.clone()),
+                (CopyPipeKind::Canonical, fragment_bytes.clone()),
+            ] {
+                let events = mux
+                    .feed(CopyPipeEvent::Data(pipe, bytes))
+                    .expect("pair inputs");
+                assert!(events
+                    .iter()
+                    .all(|event| !matches!(event, CopyMuxEvent::IndexedAv(_))));
+            }
+            let events = mux.feed(CopyPipeEvent::Data(CopyPipeKind::Clock, make_clock()));
+            if wrong {
+                assert_eq!(
+                    events.err().as_deref(),
+                    Some("copy_index_row:ExpectedRowMismatch")
+                );
+                continue;
+            }
+            let events = events.expect("the exact row");
+            assert!(matches!(events.as_slice(), [
+                CopyMuxEvent::Origin { canonical_dts, .. },
+                CopyMuxEvent::IndexedAv(bytes),
+            ] if *canonical_dts == wanted && bytes == &fragment_bytes));
+        }
     }
 
     /// The fragment with the most bytes across the Dolby Vision fixtures: a

@@ -62,6 +62,8 @@ impl Recipe {
 pub(super) struct Reader {
     /// Keeps a replaced attachment distinct even if it uses the same reader ID.
     pub(super) attachment: Arc<()>,
+    #[cfg(unix)]
+    pub(super) indexed_copy_owner: Option<crate::copy_analysis::LocalPlaybackOwner>,
     /// Exact controlled companion attachment. The source-purpose bridge must
     /// survive quality selection, supersession and later producer generations.
     pub(super) companion_bootstrap: bool,
@@ -116,6 +118,8 @@ impl Reader {
     ) -> Self {
         Self {
             attachment: Arc::new(()),
+            #[cfg(unix)]
+            indexed_copy_owner: None,
             companion_bootstrap: false,
             control_required: false,
             quality_required: false,

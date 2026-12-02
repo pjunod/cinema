@@ -235,6 +235,18 @@ pub(crate) async fn spawn_source_generation(
     owner: CopyGenerationOwner<'_>,
     slot: Arc<ProducerSlot>,
 ) -> Result<RunningCopyGeneration, String> {
+    spawn_source_generation_at(input, source_path, args, runtime_cache, owner, slot, 0).await
+}
+
+pub(crate) async fn spawn_source_generation_at(
+    input: SourceInput,
+    source_path: &Path,
+    args: &[String],
+    runtime_cache: &Path,
+    owner: CopyGenerationOwner<'_>,
+    slot: Arc<ProducerSlot>,
+    at: u32,
+) -> Result<RunningCopyGeneration, String> {
     // Pair creation is fallible before any child exists. Retain and explicitly
     // close/join the input on every refusal rather than dropping its waiter.
     let pairs = output_pair().and_then(|canonical| output_pair().map(|clock| (canonical, clock)));
@@ -304,7 +316,7 @@ pub(crate) async fn spawn_source_generation(
         .attach_registered_source_job_owned(
             spawned.child,
             spawned.child_job,
-            0,
+            at,
             permit,
             Some(input),
         )

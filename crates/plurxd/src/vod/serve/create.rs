@@ -1825,6 +1825,10 @@ impl VodServe {
             Vec::new()
         };
 
+        #[cfg(unix)]
+        if current_split && split && fences.viewer.is_some() {
+            crate::vodserve::generation::report_indexed_split_fallback(file.id);
+        }
         let _split_cache_pins = if current_split && split {
             let pins = std::iter::once(&rendition)
                 .chain(&split_renditions)
@@ -2285,6 +2289,13 @@ impl VodServe {
         }
         replacement.children = std::mem::take(&mut private_media);
         let mut authority = replacement.attachment_reader(start_entry);
+        #[cfg(unix)]
+        if replacement.children.is_empty() && !split && !continuous {
+            authority.indexed_copy_owner = fences
+                .viewer
+                .as_ref()
+                .and_then(|viewer| crate::copy_analysis::LocalPlaybackOwner::of(viewer).ok());
+        }
         authority.admission_priority = admission_priority;
         authority.nonpreemptive_trial = nonpreemptive_trial;
         replacement_readers.insert(session_id.clone(), authority);

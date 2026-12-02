@@ -2,6 +2,11 @@ use super::shared::AttachmentPurpose;
 use super::*;
 
 impl VodServe {
+    #[cfg(unix)]
+    pub(crate) fn attach_indexed_copy_memory(&self, memory: Arc<crate::admission::CopyMemoryPool>) {
+        let _ = self.shared.indexed_copy_memory.set(memory);
+    }
+
     /// Attach the Analysis worker's inbox for v3 copy-index defects. The
     /// first attachment stands.
     pub(crate) fn attach_copy_analysis(
@@ -296,6 +301,8 @@ impl VodServe {
             wake: Notify::new(),
             hooks: Box::new(NoopRenditionHooks),
             gen_epoch: AtomicU64::new(0),
+            #[cfg(unix)]
+            indexed_fallback: AtomicBool::new(false),
             last_child_pid: AtomicU32::new(0),
             dormant_since: StdMutex::new(None),
             closed: AtomicBool::new(false),
@@ -474,6 +481,8 @@ impl VodServe {
         Arc::new(VodServe {
             shared: Arc::new(Shared {
                 source_identity: StdMutex::new(None),
+                #[cfg(unix)]
+                indexed_copy_memory: std::sync::OnceLock::new(),
                 base,
                 runtime_cache,
                 store,

@@ -713,6 +713,9 @@ impl CopyRangeProduction {
                     )?)?;
                     self.seek_bootstrap.verified_landing();
                 }
+                CopyMuxEvent::IndexedInit(_) | CopyMuxEvent::IndexedAv(_) => {
+                    return Err("unexpected_indexed_copy_output".into());
+                }
                 CopyMuxEvent::Segment(output) => {
                     let index = output.segment.output_index;
                     let seconds = output.segment.seconds;

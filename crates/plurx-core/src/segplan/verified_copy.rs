@@ -53,11 +53,93 @@ impl VerifiedCopySegment {
     }
 }
 
+/// Verify one canonical/AV pair before handing its video to a segment plan.
+pub struct VerifiedCopyPair {
+    verifier: CopyCompanionVerifier,
+    video_id: u32,
+    max_av_bytes: usize,
+    next_packet_sequence: Option<u64>,
+    failed: bool,
+}
+
+impl VerifiedCopyPair {
+    pub fn new(canonical: Init, av: Init, max_av_bytes: usize) -> Result<Self, VerifiedCopyError> {
+        if max_av_bytes == 0 {
+            return Err(VerifiedCopyError::InvalidLimit);
+        }
+        let video_id = av.video().ok_or(VerifiedCopyError::InvalidFragment)?.id;
+        let verifier =
+            CopyCompanionVerifier::new(canonical, av).map_err(VerifiedCopyError::Companion)?;
+        Ok(Self {
+            verifier,
+            video_id,
+            max_av_bytes,
+            next_packet_sequence: None,
+            failed: false,
+        })
+    }
+
+    pub fn verify<'a>(
+        &mut self,
+        canonical: impl Into<VideoOnlyFragment<'a>>,
+        clock: SourceFragmentClock,
+        av: &Fragment,
+        expected: Option<&IndexRow>,
+    ) -> Result<IndexRow, VerifiedCopyError> {
+        if self.failed {
+            return Err(VerifiedCopyError::Failed);
+        }
+        let observed = self.verify_inner(canonical.into(), clock, av, expected);
+        self.failed = observed.is_err();
+        observed
+    }
+
+    fn verify_inner(
+        &mut self,
+        canonical: VideoOnlyFragment<'_>,
+        clock: SourceFragmentClock,
+        av: &Fragment,
+        expected: Option<&IndexRow>,
+    ) -> Result<IndexRow, VerifiedCopyError> {
+        if av.is_empty() || clock.duration == 0 {
+            return Err(VerifiedCopyError::InvalidFragment);
+        }
+        if av.len() > self.max_av_bytes {
+            return Err(VerifiedCopyError::InputLimit);
+        }
+        let samples = av
+            .track(self.video_id)
+            .ok_or(VerifiedCopyError::InvalidFragment)?
+            .sample_count();
+        let samples = u64::try_from(samples).map_err(|_| VerifiedCopyError::Overflow)?;
+        if samples == 0 || clock.next_packet_sequence.checked_sub(samples).is_none() {
+            return Err(VerifiedCopyError::PacketSequence);
+        }
+        if let Some(previous) = self.next_packet_sequence {
+            let next = previous
+                .checked_add(samples)
+                .ok_or(VerifiedCopyError::Overflow)?;
+            if next != clock.next_packet_sequence {
+                return Err(VerifiedCopyError::PacketSequence);
+            }
+        }
+        let row = self
+            .verifier
+            .verify(canonical, clock, av)
+            .map_err(VerifiedCopyError::Companion)?;
+        if expected.is_some_and(|expected| *expected != row) {
+            return Err(VerifiedCopyError::ExpectedRowMismatch);
+        }
+        self.next_packet_sequence = Some(clock.next_packet_sequence);
+        Ok(row)
+    }
+}
+
 /// Retains one unfinished video segment and terminal audio flushes. Pending
 /// input AV bytes and cumulative tail-split byte clones have separate explicit
 /// bounds. Returned output allocation remains the caller's responsibility.
 pub struct VerifiedCopyKernel {
-    verifier: CopyCompanionVerifier,
+    verifier: VerifiedCopyPair,
     cursor: Option<CopyPlanCursor>,
     av_init: Init,
     policy: CutPolicy,
@@ -70,7 +152,6 @@ pub struct VerifiedCopyKernel {
     pending_rows: Vec<IndexRow>,
     pending_bytes: usize,
     pending_ticks: u64,
-    next_packet_sequence: Option<u64>,
     next_output_index: u32,
     terminal_audio: bool,
     failed: bool,
@@ -98,8 +179,8 @@ impl VerifiedCopyKernel {
         let max_video_ticks = u64::from(timescale)
             .checked_mul(16)
             .ok_or(VerifiedCopyError::Overflow)?;
-        let verifier = CopyCompanionVerifier::new(canonical_init, av_init.clone())
-            .map_err(VerifiedCopyError::Companion)?;
+        let verifier =
+            VerifiedCopyPair::new(canonical_init, av_init.clone(), max_pending_av_bytes)?;
         Ok(Self {
             verifier,
             cursor: Some(CopyPlanCursor::new(timescale, policy, tracks)),
@@ -114,7 +195,6 @@ impl VerifiedCopyKernel {
             pending_rows: Vec::new(),
             pending_bytes: 0,
             pending_ticks: 0,
-            next_packet_sequence: None,
             next_output_index: 0,
             terminal_audio: false,
             failed: false,
@@ -147,39 +227,10 @@ impl VerifiedCopyKernel {
         av: Fragment,
         expected: Option<&IndexRow>,
     ) -> Result<Vec<VerifiedCopySegment>, VerifiedCopyError> {
-        if self.terminal_audio || av.is_empty() || clock.duration == 0 {
+        if self.terminal_audio {
             return Err(VerifiedCopyError::InvalidFragment);
         }
-        if av.len() > self.max_pending_av_bytes {
-            return Err(VerifiedCopyError::InputLimit);
-        }
-        let video = self
-            .av_init
-            .video()
-            .ok_or(VerifiedCopyError::InvalidFragment)?;
-        let samples = av
-            .track(video.id)
-            .ok_or(VerifiedCopyError::InvalidFragment)?
-            .sample_count();
-        let samples = u64::try_from(samples).map_err(|_| VerifiedCopyError::Overflow)?;
-        if samples == 0 || clock.next_packet_sequence.checked_sub(samples).is_none() {
-            return Err(VerifiedCopyError::PacketSequence);
-        }
-        if let Some(previous) = self.next_packet_sequence {
-            let next = previous
-                .checked_add(samples)
-                .ok_or(VerifiedCopyError::Overflow)?;
-            if next != clock.next_packet_sequence {
-                return Err(VerifiedCopyError::PacketSequence);
-            }
-        }
-        let row = self
-            .verifier
-            .verify(canonical, clock, &av)
-            .map_err(VerifiedCopyError::Companion)?;
-        if expected.is_some_and(|expected| *expected != row) {
-            return Err(VerifiedCopyError::ExpectedRowMismatch);
-        }
+        let row = self.verifier.verify(canonical, clock, &av, expected)?;
         if row.duration > self.max_video_ticks {
             return Err(VerifiedCopyError::TargetExceeded);
         }
@@ -217,7 +268,6 @@ impl VerifiedCopyKernel {
         self.pending_rows.push(row);
         self.pending_bytes = next_bytes;
         self.pending_ticks = next_ticks;
-        self.next_packet_sequence = Some(clock.next_packet_sequence);
         Ok(output)
     }
 
@@ -317,7 +367,7 @@ impl VerifiedCopyKernel {
             .av_init
             .video()
             .ok_or(VerifiedCopyError::InvalidFragment)?;
-        if self.next_packet_sequence.is_none()
+        if self.verifier.next_packet_sequence.is_none()
             || av.is_empty()
             || av.tracks.is_empty()
             || av.track(video.id).is_some()
@@ -687,7 +737,7 @@ mod tests {
     fn packet_counter_overflow_is_typed_and_cannot_finish_as_a_partial_success() {
         let (init, fragment) = fixture();
         let mut engine = kernel(&init, fragment.len(), true);
-        engine.next_packet_sequence = Some(u64::MAX);
+        engine.verifier.next_packet_sequence = Some(u64::MAX);
         let clock = SourceFragmentClock {
             first_packet: fixture_packet(),
             canonical_dts: 0,

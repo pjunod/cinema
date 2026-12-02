@@ -1453,6 +1453,8 @@ struct Shared {
     /// defective healthy v3 head is reported there; this serving path never
     /// claims or quarantines anything itself.
     copy_analysis: std::sync::OnceLock<Arc<crate::copy_analysis::CopyAnalysisRegistry>>,
+    #[cfg(unix)]
+    indexed_copy_memory: std::sync::OnceLock<Arc<crate::admission::CopyMemoryPool>>,
     sessions: Mutex<HashMap<String, Session>>,
     /// Bounded by in-flight VOD request admission and cleaned by exact RAII.
     /// This closes lease loss against a slow resurrection before attachment.

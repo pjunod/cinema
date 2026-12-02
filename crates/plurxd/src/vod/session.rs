@@ -127,6 +127,10 @@ pub(super) struct Rendition {
     /// Bumped whenever the driver kills or replaces the producer, so a
     /// generation that ends can tell "I died on my own" from "I was told to".
     pub(super) gen_epoch: AtomicU64,
+    /// A refused indexed generation leaves the next ordinary launch to
+    /// the legacy path. Only the driver consumes this after physical reap.
+    #[cfg(unix)]
+    pub(super) indexed_fallback: AtomicBool,
     /// The most recent generation child's pid, for diagnostics and tests.
     pub(super) last_child_pid: AtomicU32,
     pub(super) dormant_since: StdMutex<Option<Instant>>,
