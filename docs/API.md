@@ -1661,6 +1661,32 @@ The new preference applies to immutable VOD/fMP4; rolling MPEG-TS and Live TV
 retain their existing codec policy. A chosen HEVC recipe keeps its promised
 codec and output grade through recovery.
 
+For a muxed fMP4 HLS copy session, `hls_audio_sample_entries` can admit the
+selected TrueHD or DTS source track. Send unique exact values from this table.
+
+| Claim value | Source audio | HLS `CODECS` value |
+|---|---|---|
+| `mlpa` | Dolby TrueHD | `mlpa` |
+| `mp4a.A9` | DTS family, including DTS core and DTS-HD Master Audio | `mp4a.A9` |
+
+The catalog records the DTS family as `dts`. This entry requires a
+DTS-family decoder claim through `dts` in `audio`. Clients whose decoder
+supports only some DTS profiles omit the `mp4a.A9` claim.
+For TrueHD, declare a `truehd` decoder in `audio` or an
+encoded receiver route through `hls_audio_sinks`. Each receiver entry uses
+the `AudioSink` shape with `passthrough: true`, `max_channels`, and nonempty
+`sample_rates_hz` in source sample rates. Receiver codec names are `truehd`,
+`dts`, and `dts-hd-ma`. The selected TrueHD track must fit the declared
+receiver channel count and sample rate.
+
+Omit these fields or send empty lists to use the existing audio conversion
+policy. Audio timing offsets and MLP use that policy as well. The fields
+apply to a muxed copy session, for example a create body with `copy: true`
+and `split_audio: false`. Split HLS, direct play, progressive remux, and
+encoded VOD use their existing audio contracts. Dolby Vision conversion
+uses its established audio policy because it can select native split output.
+Read the session's `delivered_audio` for the selected track's actual copy or encode decision.
+
 Both wire shapes translate into one `DeviceCaps` and then one `DeviceProfile`,
 so a client upgrading from the query form to the document must get the same
 verdict for the same hardware.

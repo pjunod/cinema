@@ -1344,6 +1344,36 @@ pub(super) struct PreparationCandidateInputs {
     pub(super) accepted_film_time_ms: i64,
 }
 
+/// Refresh only ordinary decoder evidence, preserving the selected muxed
+/// decoder from the accepted full caps on a same-track successor.
+pub(super) fn retain_prepared_audio_caps(
+    caps: &mut plurx_core::playback::DeviceCaps,
+    predecessor: &crate::transcode::SessionRequest,
+    claim: &plurx_core::playback::audio::AudioClaim,
+    audio_index: Option<i64>,
+    audio_offset_ms: i64,
+) {
+    let muxed_decoder = (claim.muxed_copy.is_some()
+        && !predecessor.split_audio
+        && audio_index == predecessor.audio_index
+        && audio_offset_ms == predecessor.audio_offset_ms)
+        .then(|| {
+            predecessor
+                .audio_delivery
+                .as_ref()
+                .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec)
+        })
+        .flatten()
+        .filter(|codec| {
+            caps.audio
+                .iter()
+                .any(|n| n.trim().eq_ignore_ascii_case(codec))
+        });
+    caps.audio = claim.decoders.clone();
+    caps.audio.extend(muxed_decoder.map(str::to_owned));
+    caps.audio_sinks = claim.sinks.clone();
+}
+
 /// Re-run the same capability-aware planning used by ordinary create.
 ///
 /// A prepared successor is a new playable recipe, not an edit to the current
@@ -1357,18 +1387,31 @@ pub(super) fn preserve_prepared_audio(
     candidate: &mut crate::transcode::SessionRequest,
     source: &MediaFile,
 ) -> Result<(), ApiError> {
-    use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioRoute};
+    use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioClaim, AudioRoute};
     // Preserve the negotiated transport across a finite VOD successor.
     candidate.split_audio = predecessor.split_audio;
     candidate.prepare_vod_copy_layout();
-    let same_track_and_route = candidate.audio_index == predecessor.audio_index
-        && candidate.audio_claim == predecessor.audio_claim
-        && candidate.audio_offset_ms == predecessor.audio_offset_ms;
     let full_encode = matches!(
         candidate.kind,
         crate::transcode::SessionKind::Transcode { .. }
     ) && candidate.presentation == crate::transcode::Presentation::Vod;
-    if same_track_and_route && !full_encode {
+    let keeps_muxed_copy = matches!(candidate.kind, crate::transcode::SessionKind::Copy { .. })
+        && !candidate.split_audio;
+    if !keeps_muxed_copy {
+        candidate.audio_claim = candidate
+            .audio_claim
+            .take()
+            .and_then(AudioClaim::without_muxed_copy);
+    }
+    let same_track_and_route = candidate.audio_index == predecessor.audio_index
+        && candidate.audio_claim == predecessor.audio_claim
+        && candidate.audio_offset_ms == predecessor.audio_offset_ms;
+    let predecessor_muxed_copy = predecessor
+        .audio_delivery
+        .as_ref()
+        .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec)
+        .is_some();
+    if same_track_and_route && !full_encode && (!predecessor_muxed_copy || keeps_muxed_copy) {
         candidate.audio_delivery = predecessor.audio_delivery.clone();
     } else if let Some(claim) = &candidate.audio_claim {
         let selected = candidate
@@ -1385,6 +1428,8 @@ pub(super) fn preserve_prepared_audio(
             &claim.profile(),
             if full_encode {
                 AudioRoute::EncodedVod
+            } else if keeps_muxed_copy {
+                claim.muxed_copy_route()
             } else if matches!(candidate.kind, crate::transcode::SessionKind::Copy { .. }) {
                 AudioRoute::Progressive
             } else {
@@ -1682,8 +1727,13 @@ async fn plan_preparation_with_candidate(
             .as_mut()
             .filter(|caps| caps.v == plurx_core::playback::DeviceCaps::VERSION && !caps.is_empty())
         {
-            caps.audio = claim.decoders.clone();
-            caps.audio_sinks = claim.sinks.clone();
+            retain_prepared_audio_caps(
+                caps,
+                &predecessor.request,
+                claim,
+                selection.audio_track,
+                selection.audio_offset_ms,
+            );
         }
     }
     let planning_caps = planning_caps.as_ref();

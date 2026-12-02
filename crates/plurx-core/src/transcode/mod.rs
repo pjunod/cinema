@@ -3126,6 +3126,10 @@ pub fn copy_mp4_carries_audio_codec(codec: &str) -> bool {
     !matches!(codec.to_ascii_lowercase().as_str(), "truehd" | "mlp")
 }
 
+fn truehd_copy(audio: Option<&crate::playback::audio::AudioDelivery>) -> bool {
+    audio.and_then(crate::playback::audio::AudioDelivery::muxed_fmp4_copy_codec) == Some("truehd")
+}
+
 pub fn copy_pipe_args(
     source: &MediaFile,
     start_seconds: f64,
@@ -3182,6 +3186,9 @@ pub fn copy_pipe_args_with_audio_delivery(
         video,
         audio,
     );
+    if truehd_copy(audio) {
+        args.extend(["-strict".to_owned(), "experimental".to_owned()]);
+    }
     append_copy_mp4_output(&mut args, "pipe:1");
     args
 }
@@ -3335,6 +3342,9 @@ fn copy_pipe_args_with_index_measurement_timeline(
         audio,
         CopyAudioOffsetMode::SingleInputPacketTimestamps,
     );
+    if truehd_copy(audio) {
+        args.extend(["-strict".to_owned(), "experimental".to_owned()]);
+    }
     append_copy_mp4_output_with_timeline(&mut args, "pipe:1", timeline);
     if args.iter().filter(|arg| arg.as_str() == "-i").count() != 1 {
         return Err("index measurement requires a single production input");
@@ -3574,6 +3584,13 @@ pub fn hls_copy_args_with_audio_delivery(
         dolby_vision,
         audio,
     );
+
+    if truehd_copy(audio) {
+        args.extend([
+            "-hls_segment_options".to_owned(),
+            "strict=experimental".to_owned(),
+        ]);
+    }
 
     // fMP4 HLS. Segments split at existing keyframes (copy can't force them), so
     // a normally-GOP'd source segments cleanly; the init segment is `init.mp4`.
