@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub struct SourceArtSnapshot {
     reference: SourceArtReference,
     filename: String,
+    revision: i64,
     identity: crate::sharing::SharingIdentity,
 }
 impl SourceArtSnapshot {
@@ -27,8 +28,13 @@ impl SourceArtSnapshot {
     pub fn filename(&self) -> &str {
         &self.filename
     }
+    pub fn revision(&self) -> i64 {
+        self.revision
+    }
     pub fn same_selection(&self, other: &Self) -> bool {
-        self.reference == other.reference && self.filename == other.filename
+        self.reference == other.reference
+            && self.filename == other.filename
+            && self.revision == other.revision
     }
 }
 pub enum SourceArtRead {
@@ -68,7 +74,7 @@ impl<T: Backend> SharingSourceArtworkStore for T {
             ArtKind::Poster => "i.poster_path",
             ArtKind::Backdrop => "i.backdrop_path",
         };
-        let sql = format!("SELECT CASE WHEN length(CAST({column} AS BLOB))<=256 THEN json_object('status','authorized','filename',{column},'created_at_ms',s.created_at_ms) ELSE json_object('status','capacity') END AS payload FROM sharing_exports e JOIN sharing_export_libraries scope ON scope.grant_id=e.id JOIN libraries l ON l.id=scope.library_id JOIN items i ON i.library_id=l.id JOIN sharing_identity s ON s.singleton=1 WHERE e.id=$1 AND e.token_hash=$2 AND e.state='active' AND s.server_id=$3 AND s.catalogue_epoch=$4 AND i.library_id=$5 AND i.id=$6 AND l.kind IN ('movies','shows') AND i.kind IN ('movie','show','season','episode') AND {column} IS NOT NULL AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND importing=0)");
+        let sql = format!("SELECT CASE WHEN length(CAST({column} AS BLOB))<=256 THEN json_object('status','authorized','filename',{column},'revision',i.updated_at,'created_at_ms',s.created_at_ms) ELSE json_object('status','capacity') END AS payload FROM sharing_exports e JOIN sharing_export_libraries scope ON scope.grant_id=e.id JOIN libraries l ON l.id=scope.library_id JOIN items i ON i.library_id=l.id JOIN sharing_identity s ON s.singleton=1 WHERE e.id=$1 AND e.token_hash=$2 AND e.state='active' AND s.server_id=$3 AND s.catalogue_epoch=$4 AND i.library_id=$5 AND i.id=$6 AND l.kind IN ('movies','shows') AND i.kind IN ('movie','show','season','episode') AND {column} IS NOT NULL AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND importing=0)");
         let rows = self
             .sharing_read(
                 &sql,
@@ -104,11 +110,17 @@ impl<T: Backend> SharingSourceArtworkStore for T {
             status: String,
             filename: Option<String>,
             created_at_ms: Option<i64>,
+            revision: Option<i64>,
         }
         let row: Row = serde_json::from_str(row).map_err(|_| invalid())?;
-        match (row.status.as_str(), row.filename, row.created_at_ms) {
-            ("capacity", None, None) => Ok(SourceArtRead::Capacity),
-            ("authorized", Some(filename), Some(created_at_ms)) => {
+        match (
+            row.status.as_str(),
+            row.filename,
+            row.created_at_ms,
+            row.revision,
+        ) {
+            ("capacity", None, None, None) => Ok(SourceArtRead::Capacity),
+            ("authorized", Some(filename), Some(created_at_ms), Some(revision)) => {
                 if created_at_ms <= 0
                     || filename.is_empty()
                     || filename.starts_with('.')
@@ -121,6 +133,7 @@ impl<T: Backend> SharingSourceArtworkStore for T {
                 Ok(SourceArtRead::Authorized(SourceArtSnapshot {
                     reference: reference.clone(),
                     filename,
+                    revision,
                     identity: crate::sharing::SharingIdentity {
                         server_id: reference.server_id,
                         catalogue_epoch: reference.catalogue_epoch,

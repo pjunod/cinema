@@ -1288,6 +1288,20 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The item window's Picture row for this device: the same capability
+    /// document a decision carries, sent to the picture route.
+    func pictureOutlook(fileId: Int) async throws -> PictureOutlook? {
+        var document = Caps.snapshot(displayPeak: hdrDisplayPeak).document
+        document.display.presentationTarget = displayAwareAuto ? Caps.PresentationContext.target : nil
+        document.display = document.display.withPeak(from: Caps.PresentationContext.admittedDisplay)
+        do {
+            return try await requireAPI().picture(fileId: fileId, caps: document)
+        } catch {
+            noteAuthFailure(error)
+            throw error
+        }
+    }
+
     func pgsOverlayManifest(
         fileId: Int,
         trackIndex: Int,

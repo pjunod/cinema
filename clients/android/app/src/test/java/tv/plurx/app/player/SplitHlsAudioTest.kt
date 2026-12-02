@@ -1,5 +1,6 @@
 package tv.plurx.app.player
 
+import android.app.Application
 import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -13,9 +14,11 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 @UnstableApi
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
 class SplitHlsAudioTest {
     @Test
     fun sourceOrdinalsFollowStableIdsFromTheActualMedia3Manifest() {

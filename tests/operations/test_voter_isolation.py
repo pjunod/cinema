@@ -22,6 +22,8 @@ from pathlib import Path
 import sys
 import unittest
 
+from validation import runner_fleet
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -222,8 +224,10 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # Jobs whose container the workflow bounds run on the two-carrier
     # compile pool; host-mode and publishing jobs stay on the heavy host.
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
-    COMPILE_JOBS = frozenset({"rust_compile", "cluster_daemon", "probe", "rust_units_archive",
+    COMPILE_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_archive",
                               "rust_units_baseline"})
+    PARTITION_ROUTES = [("ci-nonvoter-heavy-amd64",),
+                        ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64")]
     # Jobs that size Cargo from their verified container instead of pinning
     # CARGO_BUILD_JOBS=1 (docs/ci/RUST-GATE-IMAGE.md).
     SIZED_JOBS = frozenset({(".github/workflows/main-fast-lane.yml", "rust_compile"),
@@ -328,7 +332,10 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     continue
                 found.add((path.name, name))
                 with self.subTest(workflow=path.name, job=name):
-                    self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [self.COMPILE_ROUTE])
+                    if (path.name, name) == ("ci.yml", "check"):
+                        self.assertEqual(runner_fleet.self_hosted_label_sets(header), self.PARTITION_ROUTES)
+                    else:
+                        self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [self.COMPILE_ROUTE])
                     self.assertIn("    container:\n", header)
                     self.assert_bounded_container_options(
                         header, daemon_identity_mounts=(path.name, name) == ("ci.yml", "cluster_daemon")
@@ -344,10 +351,13 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                 if name in {"package_smoke", "image", "platform"}:
                     self.assertIn("runs_on: '[\"ci-nonvoter-heavy-amd64\"]'", header)
                 else:
-                    expected_route = ("[incus, ci-nonvoter-heavy-amd64]"
-                                      if name in {"deep-validation", "mutation"}
-                                      else self.COMPILE_ROUTE if name in self.COMPILE_JOBS else self.ROUTE)
-                    self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [expected_route])
+                    if (path, name) == (self.WORKFLOWS[0], "check"):
+                        self.assertEqual(runner_fleet.self_hosted_label_sets(header), self.PARTITION_ROUTES)
+                    else:
+                        expected_route = ("[incus, ci-nonvoter-heavy-amd64]"
+                                          if name in {"deep-validation", "mutation"}
+                                          else self.COMPILE_ROUTE if name in self.COMPILE_JOBS else self.ROUTE)
+                        self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [expected_route])
                     if "    container:\n" in header:
                         self.assert_bounded_container_options(
                             header, daemon_identity_mounts=(path, name) == (self.WORKFLOWS[0], "cluster_daemon")

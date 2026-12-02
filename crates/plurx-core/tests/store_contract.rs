@@ -748,6 +748,10 @@ const SHARED_CACHE_METHODS: &[&str] = &[
     "finalize_retired_shared_cache_generation",
 ];
 const BACKGROUND_JOB_METHODS: &[&str] = &[
+    // The split soundtrack publication test checks source and job fencing
+    // and resolves the result only on the placement that prepared it.
+    "latest_split_truehd_job",
+    "publish_split_truehd",
     "ai_subtitle_active_work",
     "ai_subtitle_intent",
     "ai_subtitle_viewer",
@@ -775,6 +779,10 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_title_demands",
     "dv_title_demands_through",
     "dv_title_demand_for_file",
+    "request_dv_title_prepare",
+    "dv_title_prepared_files",
+    "dv_title_prepare_until",
+    "active_file_job",
     "bind_dv_title_demand",
     "carry_forward_dv_title_verdicts",
     "publish_dv_title_job",
@@ -788,6 +796,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_m7_receipt",
     "publish_dv_title_from_analysis",
     "probe_can_preempt_title",
+    "active_dv_levels_job",
+    "publish_dv_levels_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
     // and digest-addressed curve tables, the generation rebind, retention
     // and the Developer card's counts, on every backend in
@@ -895,6 +905,9 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "delivery_intents",
     "enqueue_delivery",
     "background_job",
+    "prioritize_enhancement_job",
+    "enhancement_job_priority",
+    "prioritized_enhancement_jobs",
     "background_staging_jobs",
     "enqueue_job",
     "enqueue_job_fenced",
@@ -1198,6 +1211,25 @@ where
             .validation_reset_contract_state()
             .await
             .expect("reset replicated contract state");
+        contract(Arc::new(store), "hiqlite-3-voter").await;
+    }
+}
+
+/// Exercise a newly bootstrapped fixture without applying the shared reset.
+/// These cases own their seeded jobs and do not depend on the reset catalogue.
+async fn for_each_fresh_backend<F, Fut>(mut contract: F)
+where
+    F: FnMut(Arc<dyn Store>, &'static str) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    for fixture in sqlite_fixtures() {
+        contract(Arc::clone(&fixture.store), fixture.name).await;
+    }
+    #[cfg(feature = "hiqlite-contract-tests")]
+    {
+        let _case = HIQLITE_CASE.lock().await;
+        let cluster = ContractCluster::start().await;
+        let store = open_contract_hiqlite_store(&cluster).await;
         contract(Arc::new(store), "hiqlite-3-voter").await;
     }
 }
@@ -13864,16 +13896,18 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
     // The v1 store: v1 source owners, the two-slot claim effects, and a
     // live job reader recorded only by its job and its reservation.
     use queue_fixture::{
-        published_title_v2_restore_plan, title_fixture_shape, TITLE_FIXTURE_SHAPE_SQL,
+        published_title_v2_restore_plan, published_title_v3_restore_plan, title_fixture_shape,
+        TITLE_FIXTURE_SHAPE_SQL,
     };
     assert_eq!(
         extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
-        title_fixture_shape(3)
+        title_fixture_shape(4)
     );
-    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
     let mut rewind = replicated_source_lease_rewind(&client)
         .await
         .expect("current store has a lease tail");
+    rewind.extend(published_title_v3_restore_plan());
     rewind.extend(published_title_v2_restore_plan());
     client
         .txn(
@@ -13934,9 +13968,9 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
     drop((first, second));
     assert_eq!(
         extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
-        title_fixture_shape(3)
+        title_fixture_shape(4)
     );
-    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
     assert_eq!(text(&client, lease_version).await, ["2"], "expanded");
     assert!(
         text(&client, claim_effects).await[0].contains("NOT LIKE 'source_io%'"),
@@ -14298,6 +14332,43 @@ async fn replicated_scan_request_drops(client: &Client) -> Vec<String> {
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]
+async fn replicated_encoded_publication_drops(client: &Client) -> [&'static str; 4] {
+    let mut expected = include_str!("../src/store/encoded_output_publications.sql")
+        .split("-- next statement")
+        .map(|sql| {
+            let sql = sql.trim().trim_end_matches(';');
+            let name = sql.split_whitespace().nth(2).expect("static SQL object");
+            (name.to_owned(), sql.to_owned())
+        })
+        .collect::<Vec<_>>();
+    expected.sort_by(|left, right| left.0.cmp(&right.0));
+    let shape = extension_shape(
+        client,
+        "SELECT name,sql FROM sqlite_master WHERE name GLOB 'encoded_output_publications*' AND sql IS NOT NULL ORDER BY name",
+    )
+    .await;
+    assert_eq!(shape, expected, "exact published encoded-output catalogue");
+    let rows: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT count(*) AS value FROM encoded_output_publications",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("encoded-output publication data inventory");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].value, 0,
+        "fixture must preserve encoded publications"
+    );
+    [
+        "DROP TRIGGER encoded_output_publications_record",
+        "DROP TRIGGER encoded_output_publications_retire",
+        "DROP INDEX encoded_output_publications_job",
+        "DROP TABLE encoded_output_publications",
+    ]
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
 async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
     client
         .query_consistent(sql.to_owned(), hiqlite::params!())
@@ -14372,14 +14443,14 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         &tail_counts,
         &tail_markers,
     );
-    require_replicated_fixture_marker(client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(client, "dv_title_jobs_schema", 4).await;
     require_replicated_fixture_marker(client, "library_annotations_schema", 1).await;
     require_replicated_fixture_marker(client, "subtitle_translation_schema", 1).await;
     require_replicated_fixture_marker(client, "subtitle_managed_schema", 7).await;
     let title_shape = extension_shape(client, queue_fixture::TITLE_FIXTURE_SHAPE_SQL).await;
     let title_marker: Vec<I64Value> = client
         .query_consistent_map(
-            "SELECT count(*) AS value FROM dv_title_jobs_schema WHERE singleton=1 AND version=3",
+            "SELECT count(*) AS value FROM dv_title_jobs_schema WHERE singleton=1 AND version=4",
             hiqlite::params!(),
         )
         .await
@@ -14403,7 +14474,7 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     let m7_drops = validated_empty_m7_rewind(&m7_shape, m7_counts[0].value);
     let title_drops = queue_fixture::validated_empty_title_rewind(
         &title_shape,
-        3,
+        4,
         title_marker[0].value,
         title_data[0].value,
     );
@@ -14514,8 +14585,23 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         .chain(title_drops)
         .chain(annotations_drops)
         .chain(translation_drops)
+        .chain(
+            replicated_encoded_publication_drops(client)
+                .await
+                .into_iter()
+                .map(str::to_owned),
+        )
         .map(|sql| (sql, hiqlite::params!()))
         .collect();
+    statements.insert(
+        0,
+        (
+            "INSERT INTO sharing_source_dispatch_guard
+             SELECT 1,0 WHERE EXISTS(SELECT 1 FROM encoded_output_publications)"
+                .to_owned(),
+            hiqlite::params!(),
+        ),
+    );
     statements.extend(
         managed_drops
             .into_iter()
@@ -14700,6 +14786,14 @@ fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn downgrade_current_schema_after_request_identity(client: &Client) {
     drop_post_v39_extension_schema(client).await;
+    let session_objects = extension_shape(
+        client,
+        "SELECT name,sql FROM sqlite_master
+         WHERE tbl_name='media_sessions' AND type IN ('index','trigger') AND sql IS NOT NULL
+           AND name <> 'media_sessions_drain_ownership_fence_au'
+         ORDER BY type,name",
+    )
+    .await;
     let mut statements = post_v39_downgrade_statements();
     statements.extend([
         (
@@ -14731,19 +14825,7 @@ async fn downgrade_current_schema_after_request_identity(client: &Client) {
             hiqlite::params!(),
         ),
         (
-            "ALTER TABLE media_sessions DROP COLUMN recovery_epoch",
-            hiqlite::params!(),
-        ),
-        (
             "DROP TABLE media_session_producer_recovery",
-            hiqlite::params!(),
-        ),
-        (
-            "DROP TRIGGER IF EXISTS media_sessions_drain_ownership_fence_au",
-            hiqlite::params!(),
-        ),
-        (
-            "ALTER TABLE media_sessions DROP COLUMN drain_deadline_ms",
             hiqlite::params!(),
         ),
         (
@@ -14766,7 +14848,36 @@ async fn downgrade_current_schema_after_request_identity(client: &Client) {
             "DROP TABLE IF EXISTS media_playback_desired",
             hiqlite::params!(),
         ),
+        // Rebuild the empty table in the exact published pre-drain spelling.
+        // DROP COLUMN rewrites SQLite's stored DDL, which is not a historical predecessor.
+        (
+            "INSERT INTO cluster_meta(singleton,schema_version,protocol_min,protocol_max,migrated_at)
+             SELECT 0,0,0,0,0 WHERE EXISTS(SELECT 1 FROM media_sessions)",
+            hiqlite::params!(),
+        ),
+        ("DROP TABLE media_sessions", hiqlite::params!()),
+        (MEDIA_SESSIONS_V10_TO_V15_FIXTURE_SCHEMA, hiqlite::params!()),
+        (
+            "ALTER TABLE media_sessions ADD COLUMN terminal_reason TEXT
+        CHECK (terminal_reason IN
+          ('deleted', 'superseded', 'admin_stop', 'revoked', 'replaced'))",
+            hiqlite::params!(),
+        ),
+        (
+            "ALTER TABLE media_sessions ADD COLUMN publication_ready_at_ms INTEGER NOT NULL DEFAULT 0
+        CHECK (publication_ready_at_ms >= 0)",
+            hiqlite::params!(),
+        ),
     ]);
+    let mut statements = statements
+        .into_iter()
+        .map(|(sql, params)| (sql.to_owned(), params))
+        .collect::<Vec<_>>();
+    statements.extend(
+        session_objects
+            .into_iter()
+            .map(|(_, sql)| (sql, hiqlite::params!())),
+    );
     let results = client
         .txn(statements)
         .await
@@ -19101,25 +19212,44 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
     assert_eq!(ambiguous.request_id, "ambiguous-request");
     assert_eq!(ambiguous.state, "ready");
 
+    let request = NewAnalysisRequest {
+        request_id: "analysis-request".to_owned(),
+        file_id: 1,
+        source_size: 100,
+        source_mtime: 10,
+        component: "fragment_index".to_owned(),
+        pipeline_version: "pipeline-v1".to_owned(),
+        video_identity: String::new(),
+        requested_generation: "analysis-generation-v1".to_owned(),
+        priority: "normal".to_owned(),
+        trigger: "admin".to_owned(),
+        force_rebuild: false,
+        target_node_id: "node-a".to_owned(),
+        not_before_ms: 10,
+        created_at_ms: 10,
+    };
     store
-        .enqueue_analysis_request(&NewAnalysisRequest {
-            request_id: "analysis-request".to_owned(),
-            file_id: 1,
-            source_size: 100,
-            source_mtime: 10,
-            component: "fragment_index".to_owned(),
-            pipeline_version: "pipeline-v1".to_owned(),
-            video_identity: String::new(),
-            requested_generation: "analysis-generation-v1".to_owned(),
-            priority: "normal".to_owned(),
-            trigger: "admin".to_owned(),
-            force_rebuild: false,
-            target_node_id: "node-a".to_owned(),
-            not_before_ms: 10,
-            created_at_ms: 10,
-        })
+        .enqueue_analysis_request(&request)
         .await
         .expect("enqueue analysis request");
+    let duplicate = NewAnalysisRequest {
+        request_id: "rediscovered-generation".to_owned(),
+        trigger: "background".to_owned(),
+        ..request
+    };
+    let counts = plurx_core::store::HttpStoreOperationCounts::default();
+    let joined = plurx_core::store::scope_http_store_operations(
+        counts.clone(),
+        store.enqueue_analysis_request(&duplicate),
+    )
+    .await
+    .expect("join the existing generation");
+    assert_eq!(joined.request_id, "analysis-request");
+    assert_eq!(
+        counts.snapshot()[2],
+        0,
+        "joining must not replicate an enqueue"
+    );
     let stale = store
         .claim_analysis_request("node-a", 10, 20)
         .await
@@ -20335,6 +20465,7 @@ fn make_trakt_fixture_row_cleartext(path: &std::path::Path) {
 fn populated_v14_import_fixture(data_dir: &std::path::Path) -> PathBuf {
     let path = populated_current_import_fixture(data_dir);
     let connection = rusqlite::Connection::open(&path).expect("open current SQLite fixture");
+    queue_fixture::remove_empty_post_migration_extensions(&connection);
     queue_fixture::remove_jellyfin_compatibility_schema(&connection);
     queue_fixture::remove_common_queue_schema(&connection);
     connection
@@ -22903,7 +23034,21 @@ fn contract_inventory_matches_every_store_method() {
     // of whole-file work. Named in BACKGROUND_JOB_METHODS.
     // 659 -> 660: progressive subtitle finishing selects a missing core or
     // reconciles a failed core under the current operation epoch.
-    assert_eq!(declared.len(), 660, "review the Store method count");
+    // 660 -> 662: split TrueHD reads the latest job on its target node and
+    // publishes its sealed soundtrack only for the current source-owning claim.
+    // 662 -> 666: `BackgroundJobStore`'s `request_dv_title_prepare`,
+    // `dv_title_prepared_files` and `dv_title_prepare_until` keep the item
+    // window's Prepare request on the title's demand row, and
+    // `active_file_job` reads a file's in-flight job for the Picture row.
+    // Named in BACKGROUND_JOB_METHODS and exercised on both backends by
+    // dv_title_jobs::title_prepare_request_*. No new trait or supertrait of
+    // `Store`.
+    // 666 -> 669: set and read the exact enhancement queue preference and
+    // list its queued candidates. Admission and preemption use job priority.
+    // 669 -> 671: DV levels discovery reads the current job for a file
+    // generation and publishes under its claim. Both methods are exercised
+    // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
+    assert_eq!(declared.len(), 671, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -46902,19 +47047,22 @@ fn expanded_source_lease_witness_for(ai_authority: bool) -> &'static ExpandedLea
                 (name.clone(), count)
             })
             .collect();
-        let directory = tempfile::tempdir().expect("contracted background witness");
-        let path = directory.path().join("current.db");
-        drop(plurx_core::store::SqliteStore::open(&path).expect("contracted current witness"));
-        let current = rusqlite::Connection::open(path).expect("contracted catalogue");
+        let lease_shape =
+            queue_fixture::source_extensions_fixture::source_lease_rewind_objects(&conn);
+        let background = background_trigger_rows(&conn);
+        // A fresh current store also installs unrelated extensions. Compare
+        // lease generations on the same historical catalogue instead.
+        for statement in &contract {
+            conn.execute_batch(statement)
+                .expect("apply the published source-lease contract to the witness");
+        }
         ExpandedLeaseWitness {
-            lease_shape: queue_fixture::source_extensions_fixture::source_lease_rewind_objects(
-                &conn,
-            ),
+            lease_shape,
             source_shape,
             source_counts,
             contract,
-            background: background_trigger_rows(&conn),
-            contracted_background: background_trigger_rows(&current),
+            background,
+            contracted_background: background_trigger_rows(&conn),
         }
     })
 }

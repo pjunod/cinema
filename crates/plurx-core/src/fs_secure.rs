@@ -555,6 +555,35 @@ impl SecureDirectory {
         .map_err(io::Error::other)?
     }
 
+    /// Create a new regular child under this held directory. The caller
+    /// owns the private stage and must flush the writer before publication.
+    pub async fn create_write_child(&self, name: &str) -> io::Result<tokio::fs::File> {
+        let directory = Arc::clone(&self.file);
+        let name = name.to_owned();
+        let file = tokio::task::spawn_blocking(move || {
+            let name = child_name(&name)?;
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(unsafe { File::from_raw_fd(fd) })
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(tokio::fs::File::from_std(file))
+    }
+
     /// Append bytes to an existing regular child and durably flush them while
     /// enforcing a total-file ceiling from the same opened descriptor. A
     /// torn final write remains detectable by record-oriented callers, while
@@ -3650,6 +3679,38 @@ mod tests {
             .await
             .expect("bounded removal");
         assert!(!tree.exists());
+    }
+
+    #[tokio::test]
+    async fn private_child_creation_is_exclusive() {
+        let root = tempfile::tempdir().expect("private stage");
+        let path = std::fs::canonicalize(root.path()).expect("canonical stage path");
+        let stage = SecureDirectory::open(&path)
+            .await
+            .expect("stage capability");
+        let mut writer = stage.create_write_child("spool").await.expect("new spool");
+        let mode = writer
+            .metadata()
+            .await
+            .expect("spool metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o177, 0);
+        writer
+            .write_all(b"first writer")
+            .await
+            .expect("spool contents");
+        writer.flush().await.expect("flush spool");
+
+        let error = stage
+            .create_write_child("spool")
+            .await
+            .expect_err("existing spool");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(path.join("spool")).expect("read spool"),
+            b"first writer"
+        );
     }
 
     #[tokio::test]

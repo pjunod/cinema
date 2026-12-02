@@ -11,6 +11,7 @@ pub(crate) mod annotations;
 mod auth;
 pub(crate) mod background_jobs;
 pub(crate) mod curation;
+mod enhancement_work;
 pub(crate) mod playback_devices;
 mod preparation;
 pub(crate) use auth::{LoginThrottle, PasswordCapacity};
@@ -59,6 +60,7 @@ mod offline;
 pub(crate) mod peer_transport;
 mod pgs_overlay;
 mod photos;
+mod picture;
 mod plex;
 pub(crate) use plex::looks_like_plex;
 #[cfg(test)]
@@ -471,6 +473,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/rows/{id}"
         | "/api/v1/rows/{id}/items"
         | "/api/v1/files/{id}/preparation"
+        | "/api/v1/files/{id}/enhancements/prepare"
+        | "/api/v1/enhancement-work/{job_id}"
         | "/api/v1/files/{id}/analysis"
         | "/api/v1/files/{id}/dv-conversion"
         | "/api/v1/files/{id}/timeline-annotations/{kind}"
@@ -555,6 +559,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/items/{id}/unscrobble"
         | "/api/v1/files/{id}/decision"
         | "/api/v1/files/{id}/hls/startup-decision"
+        | "/api/v1/files/{id}/picture"
         | "/api/v1/subtitle-translation/operations/{id}"
         | "/api/v1/ai-subtitles/operations/{id}"
         | "/api/v1/ai-subtitles/operations/{id}/cues"
@@ -724,6 +729,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/cluster/work/storage-domains"
         | "/api/v1/cluster/jobs"
         | "/api/v1/cluster/jobs/{id}"
+        | "/api/v1/cluster/jobs/{id}/prioritize"
         | "/api/v1/cluster/jobs/{id}/cancel"
         | "/api/v1/cluster/jobs/{id}/retry"
         | "/api/v1/cluster/backups"
@@ -1831,6 +1837,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/dv-conversions", get(dv_disk::status))
         .route("/files/{id}/preparation", get(preparation::status))
+        .route(
+            "/files/{id}/enhancements/prepare",
+            post(enhancement_work::prepare),
+        )
+        .route("/enhancement-work/{job_id}", get(enhancement_work::work))
         .route("/analysis/summary", get(analysis::summary))
         .route(
             "/analysis/coverage",
@@ -2136,6 +2147,10 @@ pub fn router(state: AppState) -> Router {
             "/cluster/work/storage-domains",
             put(background_jobs::replace_storage_domains),
         )
+        .route(
+            "/cluster/jobs/{id}/prioritize",
+            post(background_jobs::prioritize_enhancement),
+        )
         .route("/cluster/jobs/{id}/cancel", post(background_jobs::cancel))
         .route("/cluster/jobs/{id}/retry", post(background_jobs::retry))
         .route("/cluster/backups", post(crate::backup::create))
@@ -2344,6 +2359,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/files/{id}/hls/startup-decision",
             post(stream::startup_decision_post).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/files/{id}/picture",
+            post(stream::picture_post).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
             "/files/{id}/hls/continuous-candidates",
@@ -3504,7 +3523,7 @@ async fn mutable_media_serving_gate(
     let path = request.uri().path().to_owned();
     hls::fence::observe_hls_session_response(state.cluster.authority(), route, &path, async {
         if route.existing_session_read {
-            hls::fence::hold_for_outage_resolution(&state).await;
+            hls::fence::hold_for_outage_resolution(&state, None).await;
         }
         serving_gate(&state, request, next).await
     })

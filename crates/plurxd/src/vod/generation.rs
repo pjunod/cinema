@@ -14,6 +14,11 @@ pub(super) async fn spawn_generation(
     permit: Option<crate::vodencode::EncodePermit>,
     initial_start: Option<&super::session::InitialHardwareEntry>,
 ) {
+    #[cfg(unix)]
+    if let Some(prepared) = rendition.recipe.prepared_truehd() {
+        materialize_prepared_truehd(shared, rendition, prepared, at).await;
+        return;
+    }
     // One epoch read for both the generation and its leftover-custody close,
     // so an epoch move in between cannot strand resume custody unjoined.
     let generation_epoch = rendition.gen_epoch.load(Relaxed);
@@ -40,6 +45,62 @@ pub(super) async fn spawn_generation(
         }
         rendition.kick();
     }
+}
+
+/// A prepared soundtrack already owns its media. Fill one requested gap
+/// through the normal rendition sink without opening the original source.
+#[cfg(unix)]
+async fn materialize_prepared_truehd(
+    shared: &Arc<Shared>,
+    rendition: &Arc<Rendition>,
+    prepared: &crate::vodencode::PreparedTrueHdPlayback,
+    entry: u32,
+) {
+    let epoch = rendition.gen_epoch.load(Relaxed);
+    let Some(plan_entry) = rendition.plan.entry(entry) else {
+        return;
+    };
+    let max_bytes = plan_entry.est_bytes.min(rendition.working_set_budget);
+    let Ok(max_bytes) = usize::try_from(max_bytes) else {
+        return;
+    };
+    let sink = RenditionSink {
+        shared: Arc::clone(shared),
+        rendition: Arc::clone(rendition),
+        epoch,
+        retirement: tokio_util::sync::CancellationToken::new(),
+    };
+    let result = async {
+        if rendition.closed.load(Relaxed) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if !rendition.dir.has_init().await {
+            establish_or_verify(shared, rendition, prepared.reader.init(), epoch)
+                .await
+                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        }
+        let segment = Arc::clone(&prepared.reader)
+            .materialize(entry, 0, max_bytes)
+            .await?;
+        sink.materialize_observed(entry, segment.bytes)
+            .await
+            .map(|_| ())
+    }
+    .await;
+    if let Err(error) = result {
+        if error.kind() != io::ErrorKind::NotFound
+            && !rendition.closed.load(Relaxed)
+            && rendition.gen_epoch.load(Relaxed) == epoch
+        {
+            record_failure(
+                shared,
+                rendition,
+                crate::playback_control::ProducerDecisionReason::ProducerWriteFailed,
+                format!("prepared TrueHD interval {entry}: {error}"),
+            );
+        }
+    }
+    rendition.kick();
 }
 
 #[allow(clippy::too_many_arguments)] // the generation's exact epoch, resume work, source custody and original start
@@ -781,20 +842,17 @@ async fn spawn_generation_with_input(
         if !generation_current().await {
             return;
         }
-        let mut args = crate::source_input::source_args(
-            &recipe_pipe_args(recipe, start_seconds, attested),
-            &recipe.file.path,
-            if attested {
-                if audio_source.is_some() {
-                    &[3, 4]
-                } else {
-                    &[3]
-                }
-            } else {
+        let mut args = recipe_pipe_args(recipe, start_seconds, attested);
+        if let Some(input) = source_custody.as_ref() {
+            let descriptors: &[i32] = if !attested {
                 &[]
-            },
-            source_custody.as_ref().map(|input| input.url()),
-        );
+            } else if audio_source.is_some() {
+                &[3, 4]
+            } else {
+                &[3]
+            };
+            args = input.vod_producer_args(&args, &recipe.file.path, descriptors);
+        }
         if rendition.key.starts_with("source-") && recipe.encoding.is_none() {
             bound_source_copy_threads(&mut args);
         }
@@ -1093,6 +1151,10 @@ async fn on_writer_panic<T>(
 }
 
 pub(super) async fn recipe_engine_is_current(recipe: &Recipe) -> bool {
+    #[cfg(unix)]
+    if recipe.prepared_truehd().is_some() {
+        return true;
+    }
     if let Some(encoding) = recipe.encoding.as_ref() {
         // One blocking batch for the whole encoding attestation. The
         // executable used to be statted inline here, ahead of the batch and
@@ -1673,8 +1735,8 @@ async fn run_generation(
 
 /// Why this generation's muxer init cannot serve a recipe planned from a v3
 /// copy index, or `None` when it can (or the recipe has no sealed contract).
-/// The served init is `promote_from(muxer, index.promotion)`; the seal
-/// published the contract of that same promotion.
+/// The seal published a video-only init. A muxed generation may add
+/// compatible file-type brands when it includes audio.
 pub(super) fn sealed_init_refusal(
     recipe: &Recipe,
     index: Option<&FragmentIndex>,
@@ -1686,15 +1748,39 @@ pub(super) fn sealed_init_refusal(
             "the recipe names a sealed init contract but carries no index".to_owned(),
         ));
     };
-    match crate::copy_normalization::served_init_contract_sha256(muxer, &index.promotion) {
-        Ok(served) if served == sealed => None,
-        Ok(served) => Some(SealedInitRefusal::Mismatch(format!(
-            "this engine's promoted init has contract {served}, and the index was sealed with {sealed}"
-        ))),
-        Err(error) => Some(SealedInitRefusal::Unverifiable(format!(
+    let mut served = muxer.clone();
+    if let Err(error) = crate::copy_normalization::normalize_init(&mut served, &index.promotion) {
+        return Some(SealedInitRefusal::Unverifiable(format!(
             "this engine's init cannot be promoted with the sealed inputs: {error}"
-        ))),
+        )));
     }
+    let exact = match plurx_core::fmp4::copy_video_init_contract_sha256(&served) {
+        Ok(digest) => digest,
+        Err(error) => {
+            return Some(SealedInitRefusal::Unverifiable(format!(
+                "this engine's promoted init does not have a valid video contract: {error}"
+            )));
+        }
+    };
+    if exact == sealed {
+        return None;
+    }
+    // Keep the persisted digest byte-exact. Only the muxed output can use
+    // the companion digest, which removes audio-added brands and still
+    // checks the same video sample descriptions, track defaults and timing.
+    if !recipe.audio_excluded
+        && served
+            .tracks
+            .iter()
+            .any(|track| track.kind == plurx_core::fmp4::TrackKind::Audio)
+        && plurx_core::fmp4::copy_video_companion_init_sha256(&served)
+            .is_ok_and(|digest| digest == sealed)
+    {
+        return None;
+    }
+    Some(SealedInitRefusal::Mismatch(format!(
+        "this engine's promoted init has contract {exact}, and the index was sealed with {sealed}"
+    )))
 }
 
 /// Why a generation does not serve its v3 recipe. Either way the generation
@@ -1774,11 +1860,26 @@ pub(super) async fn establish_or_verify(
         );
         return Err(Outcome::Failed(Failure::SealedInit(refused)));
     }
+    #[cfg(unix)]
+    let prepared_truehd = rendition.recipe.prepared_truehd();
+    #[cfg(unix)]
+    if let Some(prepared) = prepared_truehd {
+        if muxer.bytes != prepared.reader.init().bytes {
+            return Err(Outcome::Failed(Failure::Stream(
+                "prepared TrueHD init differs from its witness".into(),
+            )));
+        }
+    }
+    #[cfg(unix)]
+    let verify_shared_audio = prepared_truehd.is_none();
+    #[cfg(not(unix))]
+    let verify_shared_audio = true;
     if let Some(audio) = rendition
         .recipe
         .encoding
         .as_ref()
         .and_then(|encoding| encoding.shared_audio.as_ref())
+        .filter(|_| verify_shared_audio)
     {
         if let Err(error) = audio.verify_init(muxer) {
             return Err(Outcome::Failed(Failure::Stream(format!(

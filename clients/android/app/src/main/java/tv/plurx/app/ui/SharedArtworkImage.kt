@@ -1,6 +1,7 @@
 package tv.plurx.app.ui
 
 import android.graphics.Paint
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -22,6 +23,20 @@ import tv.plurx.app.data.SharedArtworkBitmap
 import tv.plurx.app.data.SharedArtworkSubject
 import java.util.concurrent.atomic.AtomicReference
 
+private object SharedPosterCache {
+    private const val maxBytes = 12 * 1024 * 1024
+    private const val maxEntries = 128
+    val bitmaps = object : LruCache<String, SharedArtworkBitmap>(maxBytes) {
+        override fun sizeOf(key: String, value: SharedArtworkBitmap): Int =
+            maxOf(value.byteCount, maxBytes / maxEntries)
+    }
+
+    init {
+        // Eviction drops the cache reference. Visible painters still own their pixels.
+        Session.observeAuthorizationChanges { bitmaps.evictAll() }
+    }
+}
+
 /** Each actual painter consumer retains the private bitmap owner. */
 private class SharedArtworkPainter(private val storage: SharedArtworkBitmap, private val subject: SharedArtworkSubject) : Painter() {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -39,7 +54,7 @@ private class SharedArtworkPainter(private val storage: SharedArtworkBitmap, pri
 @Composable
 internal fun SharedArtworkImage(subject: SharedArtworkSubject?, backdrop: Boolean = false, modifier: Modifier = Modifier) {
     val descriptor = remember(subject, backdrop) { runCatching { subject?.descriptor(backdrop) }.getOrNull() }
-    val identity = (subject?.key ?: "missing") + "|" + (descriptor?.url ?: "missing")
+    val identity = listOfNotNull(subject?.key, descriptor?.url, descriptor?.posterRevision).joinToString("|")
     var painter by remember(identity) { mutableStateOf<Painter?>(null) }
     val scope = rememberCoroutineScope()
     val active = remember(identity) { AtomicReference<Job?>(null) }
@@ -56,16 +71,23 @@ internal fun SharedArtworkImage(subject: SharedArtworkSubject?, backdrop: Boolea
         val job = currentCoroutineContext()[Job]; active.set(job)
         val pending = AtomicReference<SharedArtworkBitmap?>(null)
         try {
-            val bitmap = withContext(Dispatchers.IO) {
+            val cacheKey = subject.posterCacheKey(descriptor)
+            val cached = cacheKey?.let { SharedPosterCache.bitmaps.get(it) }
+            val (bitmap, verifiedKey) = if (cached != null) Pair(cached, null) else withContext(Dispatchers.IO) {
                 subject.read(descriptor).use { payload ->
                     currentCoroutineContext().ensureActive(); subject.requireCurrent()
                     payload.thumbnail(if (backdrop) 780 else 300).also {
                         pending.set(it); currentCoroutineContext().ensureActive(); subject.requireCurrent()
-                    }
+                    } to payload.cacheKey
                 }
             }
             currentCoroutineContext().ensureActive(); subject.requireCurrent()
-            painter = SharedArtworkPainter(bitmap, subject); pending.set(null)
+            painter = SharedArtworkPainter(bitmap, subject)
+            pending.set(null)
+            if (cached == null && cacheKey != null && verifiedKey == descriptor.posterRevision &&
+                subject.posterCacheKey(descriptor) == cacheKey) {
+                SharedPosterCache.bitmaps.put(cacheKey, bitmap)
+            }
         } catch (failure: Exception) {
             painter = null
             if (failure is kotlinx.coroutines.CancellationException) throw failure

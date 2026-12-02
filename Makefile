@@ -254,6 +254,9 @@ hiqlite-baseline: ## Measure the manual M0 one-voter cost gate on a quiet host
 .PHONY: cluster-wal-check
 cluster-wal-check: override CARGO := scripts/require-test-count $(CARGO_RAW)
 cluster-wal-check: ## Run exact Hiqlite and WAL recovery regressions
+	PLURX_EXPECT_TEST_COUNT=3 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::apply_diagnostics::tests:: --lib
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::frame_io::tests::raw_write_frame_stays_idle_after_transport_recovers_until_an_explicit_flush \
@@ -1627,6 +1630,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/cinema-remote-client.test.js
 	@node --test tests/web/offload.test.js
 	@node --test tests/web/dv-version-facts.test.js
+	@node --test tests/web/enhancement-status.test.js
 	@node --test tests/web/cinema-remote-controller.test.js
 	@node --test tests/web/cinema-remote-guard.test.js
 	@node --test tests/web/cinema-remote-receiver.test.js

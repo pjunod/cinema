@@ -62,6 +62,10 @@ class RouteReading(unittest.TestCase):
         route = route_from_dump([metadata("tv"), sink(6, "tv", [RAW_2, iec])])
         self.assertEqual(route.mpv_audio_spdif, "ac3")
 
+    def test_pcm_ceiling_uses_each_advertised_raw_format(self):
+        route = route_from_dump([metadata("receiver"), sink(6, "receiver", [RAW_2, IEC, RAW_8])])
+        self.assertEqual(route.pcm_channels, 8)
+
     def test_no_pipewire_means_no_passthrough(self):
         def missing(*args, **kwargs):
             raise FileNotFoundError("pw-dump")
@@ -108,7 +112,31 @@ class Claims(unittest.TestCase):
         caps = device_caps("t")
         self.assertIn("truehd", caps["audio"])
         self.assertIn("dts", caps["audio"])
+        self.assertNotIn("hls_truehd_sample_entry", caps)
+        self.assertIn("hls-split-av-v1", caps["transports"])
         self.assertFalse(any(s["passthrough"] for s in caps["audio_sinks"]))
+
+    def test_companion_claim_requires_an_explicit_iec958_rate(self):
+        unknown_rate = Route("receiver", 6, ("TrueHD",))
+        only_48k = Route("receiver", 6, ("TrueHD",), (("truehd", 48000),))
+        proved = Route("receiver", 6, ("TrueHD",), (("truehd", 192000),))
+        for route, passthrough, pcm_channels in [
+            (unknown_rate, False, 6), (only_48k, False, 6), (proved, True, 6),
+            (SPEAKERS, False, 2), (NO_ROUTE, False, 2),
+        ]:
+            with self.subTest(route=route, passthrough=passthrough):
+                caps = device_caps("t", split_truehd=True, route=route)
+                self.assertIn("truehd", caps["audio"])
+                self.assertEqual(caps["hls_truehd_sample_entry"], "mlpa")
+                self.assertIn("hls-split-av-v1", caps["transports"])
+                truehd = next(s for s in caps["audio_sinks"] if s["codec"] == "truehd")
+                aac = next(s for s in caps["audio_sinks"] if s["codec"] == "aac")
+                self.assertFalse(aac["passthrough"])
+                self.assertEqual(aac["max_channels"], pcm_channels)
+                self.assertEqual(truehd["passthrough"], passthrough)
+                self.assertEqual(truehd["max_channels"], 8 if passthrough else pcm_channels)
+                if passthrough:
+                    self.assertEqual(truehd["sample_rates_hz"], [48000])
 
 
 class Playback(LauncherCase):

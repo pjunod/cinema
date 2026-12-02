@@ -9,7 +9,9 @@ pub use library_work::ScanAdmission;
 mod subtitle_work;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,6 +60,14 @@ const FRAGMENT_INDEX_VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 static FRAGMENT_INDEX_VALIDATED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_REFUSED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_GONE: AtomicU64 = AtomicU64::new(0);
+
+// Construct each future outside its caller's poll frame. In debug builds,
+// constructing worker futures by value can use stack space even on paths
+// that return before reaching the construction.
+#[inline(never)]
+pub(crate) fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
 
 /// Playback may admit exact analysis before a media session has attached.
 /// A process-wide broadcast reaches the local queue consumer without making
@@ -1510,6 +1520,13 @@ impl AppState {
             Arc::clone(&store),
             node_id.clone(),
         );
+        #[cfg(unix)]
+        crate::copy_analysis::truehd_artifact::register_playback_cache(
+            &playback_cache,
+            &runtime_cache,
+            Arc::clone(&store),
+            node_id.clone(),
+        );
         transcode.attach_copy_analysis(Arc::clone(&jobs.copy_analysis));
         crate::http::chapter_thumbs::register_playback_cache(&playback_cache, &runtime_cache);
         crate::subtitle_source::register_playback_cache(
@@ -2045,6 +2062,8 @@ pub struct JobManager {
     /// minute scheduler ticks from stacking drain loops on the same node.
     cluster_index_working: std::sync::atomic::AtomicBool,
     cluster_analysis_working: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    split_truehd_working: std::sync::atomic::AtomicBool,
     playback_chapter_admissions: std::sync::Mutex<BTreeSet<(i64, i64, i64)>>,
     background_upkeep_running: std::sync::atomic::AtomicBool,
     /// Permanent-media conversion is a bounded queue, but one slow disc may
@@ -3279,6 +3298,16 @@ impl Drop for ClusterIndexWorkingGuard {
     }
 }
 
+#[cfg(unix)]
+struct SplitTrueHdWorkingGuard(Arc<JobManager>);
+
+#[cfg(unix)]
+impl Drop for SplitTrueHdWorkingGuard {
+    fn drop(&mut self) {
+        self.0.split_truehd_working.store(false, Ordering::Release);
+    }
+}
+
 struct ClusterAnalysisWorkingGuard(Arc<JobManager>);
 
 impl Drop for ClusterAnalysisWorkingGuard {
@@ -4446,6 +4475,8 @@ impl JobManager {
             indexing: std::sync::atomic::AtomicBool::new(false),
             cluster_index_working: std::sync::atomic::AtomicBool::new(false),
             cluster_analysis_working: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(unix)]
+            split_truehd_working: std::sync::atomic::AtomicBool::new(false),
             playback_chapter_admissions: Default::default(),
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
@@ -7438,7 +7469,7 @@ impl JobManager {
         ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         use plurx_core::store::background_jobs::JobKind;
-        let preparation = async {
+        let preparation = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             // Draining lists queued rows, a replicated read; once a minute is
             // prompt enough for a switch an operator just turned off.
@@ -7474,16 +7505,40 @@ impl JobManager {
                 let progressed = crate::background_jobs::accepted_claims(&kinds) != before;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
-        let fragments = async {
+        });
+        let fragments = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             let mut wake = fragment_analysis_wake().subscribe();
             if let Some(ready) = ready {
                 let _ = ready.send(());
             }
             loop {
-                let kinds = [JobKind::FragmentIndexBuild, JobKind::ArtifactHydrate];
+                let kinds = [
+                    JobKind::FragmentIndexBuild,
+                    JobKind::ArtifactHydrate,
+                    JobKind::SplitTrueHdPrepare,
+                ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
+                #[cfg(unix)]
+                if transcode.fragment_worker_may_start()
+                    && !self.split_truehd_working.swap(true, Ordering::AcqRel)
+                {
+                    let jobs = Arc::clone(&self);
+                    let transcode = Arc::clone(&transcode);
+                    tokio::spawn(async move {
+                        let _guard = SplitTrueHdWorkingGuard(Arc::clone(&jobs));
+                        if let Err(error) = crate::copy_analysis::truehd_work::work_one(
+                            Arc::clone(&jobs.store),
+                            Arc::clone(&jobs.job_authority),
+                            &transcode,
+                            jobs.coordinator.node_id(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "claiming split TrueHD preparation");
+                        }
+                    });
+                }
                 // Copy-range observations are metadata-owned Analysis work of
                 // their own, independent of the optional cluster cache build.
                 if self
@@ -7543,8 +7598,8 @@ impl JobManager {
                     () = tokio::time::sleep(pacing.delay(progressed)) => {},
                 }
             }
-        };
-        let libraries = async {
+        });
+        let libraries = box_background_work(|| async {
             loop {
                 let progressed = self.drive_library_queue(&transcode).await;
                 if progressed {
@@ -7555,14 +7610,14 @@ impl JobManager {
                     () = tokio::time::sleep(self.library_readiness.poll_interval()) => {},
                 }
             }
-        };
-        let subtitles = async {
+        });
+        let subtitles = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             loop {
                 let progressed = self.work_subtitle_queue(&transcode).await;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
+        });
         tokio::join!(preparation, fragments, libraries, subtitles);
     }
 
@@ -13710,7 +13765,18 @@ impl JobManager {
         drained
     }
 
-    async fn work_pretranscode_queue(
+    // Keep the large debug-build preparation future and its construction
+    // temporary out of the caller's poll frame, including idle startup polls.
+    #[inline(never)]
+    fn work_pretranscode_queue(
+        self: Arc<Self>,
+        transcode: Arc<TranscodeManager>,
+        lanes: crate::background_jobs::PreparationLanes,
+    ) -> Pin<Box<impl Future<Output = ()> + Send>> {
+        Box::pin(self.run_pretranscode_queue(transcode, lanes))
+    }
+
+    async fn run_pretranscode_queue(
         self: Arc<Self>,
         transcode: Arc<TranscodeManager>,
         lanes: crate::background_jobs::PreparationLanes,

@@ -461,9 +461,11 @@ Version needs section '.gnu.version_r' contains 1 entry:
             (root / "config_components.h").write_bytes(b"actual decoder component configuration")
             (root / "build-static-ffprobe").write_bytes(b"actual recipe")
             source = {"source_sha256": "a" * 64, "source_commit": "b" * 40,
-                      "local_patch_sha256": "c" * 64, "upstream_quilt": {"one.patch": "d" * 64}}
+                      "local_patch_sha256": "c" * 64, "upstream_quilt": {"one.patch": "d" * 64},
+                      "mat_eof_patch_sha256": "e" * 64}
             union = {"archive_sha256": source["source_sha256"], "commit": source["source_commit"],
                      "local_patch_sha256": source["local_patch_sha256"],
+                     "mat_eof_patch_sha256": source["mat_eof_patch_sha256"],
                      "quilt_digest": module.canonical_digest(source["upstream_quilt"])}
             sealed = {"schema_version": 1, "kind": "sealed-source-parser", "source": union,
                       "executable_sha256": module.sha(binary),
@@ -688,6 +690,49 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             (package / "ffmpeg").write_bytes(b"changed executable")
             with self.assertRaisesRegex(ValueError, "shipping executable changed"):
                 module.verify_shipping_runtime(package)
+
+    def test_shipping_runtime_binds_truehd_mat_source_offer(self):
+        module = recipe()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            with self.assertRaisesRegex(ValueError, "TrueHD MAT source pin is missing"):
+                module.validate_shipping_package(package, require_mat=True)
+            source = (Path(__file__).resolve().parents[2] / "scripts/linux-video-ffmpeg-patches"
+                      / "0002-preserve-pending-truehd-mat.patch")
+            facts["source"]["mat_eof_patch_sha256"] = module.sha(source)
+            capsule = package / "provenance/linux-dolby-package.json"
+            capsule.write_text(json.dumps(facts))
+            offered = package / "provenance/source-offer" / source.name
+            offered.parent.mkdir()
+            offered.write_bytes(source.read_bytes())
+            self.assertEqual(module.validate_shipping_package(package, require_mat=True), facts)
+            offered.write_bytes(b"unrelated patch")
+            with self.assertRaisesRegex(ValueError, "shipping TrueHD MAT patch changed"):
+                module.validate_shipping_package(package)
+            offered.unlink()
+            offered.symlink_to(source)
+            with self.assertRaisesRegex(ValueError, "shipping TrueHD MAT patch changed"):
+                module.validate_shipping_package(package)
+
+    def test_shipping_runtime_binds_hls_seek_source_offer(self):
+        module = recipe()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            with self.assertRaisesRegex(ValueError, "shipping HLS seek patch is missing or changed"):
+                module.validate_shipping_package(package, require_hls_seek=True)
+            source = (Path(__file__).resolve().parents[2] / "scripts/linux-video-ffmpeg-patches"
+                      / "0003-anchor-hls-seeks-to-first-output-packet.patch")
+            facts["source"]["hls_seek_patch_sha256"] = module.sha(source)
+            (package / "provenance/linux-dolby-package.json").write_text(json.dumps(facts))
+            offered = package / "provenance/source-offer" / source.name
+            offered.parent.mkdir()
+            offered.write_bytes(source.read_bytes())
+            self.assertEqual(module.validate_shipping_package(package, require_hls_seek=True), facts)
+            offered.write_bytes(b"replacement patch")
+            with self.assertRaisesRegex(ValueError, "shipping HLS seek patch is missing or changed"):
+                module.validate_shipping_package(package)
 
     def test_installed_runtime_verification_refuses_missing_changed_or_ambiguous_provider_manifests(self):
         module = recipe()

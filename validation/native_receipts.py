@@ -119,7 +119,9 @@ BUILD_SPECS = {
     # changes.
     # AI subtitles extends the Node inventory. The Raft stream ledger
     # changes the transport and WAL recipes. Native recipes stay unchanged.
-    'Makefile': 'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0',
+    # Reviewed: adds only the pending-enhancement chip test to web-unit-check.
+    # PR #2145 adds the three slow-apply diagnostics tests to cluster-wal-check.
+    'Makefile': 'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -128,8 +130,8 @@ BUILD_SPECS = {
     # spec closure through APPLE_PROJECT_SHAPE; actual Git blobs still bind
     # fingerprints and case compatibility. Resource, script, or flag changes
     # require a newly reviewed boundary, not counter normalization.
-    # release: v0.9.3 changes only MARKETING_VERSION "0.9.2" -> "0.9.3".
-    'clients/apple/project.yml': '3172ecb5cec720bd997ce764ff39a3e36a25590f22982b5d643aeade0d1f82c2',
+    # release: v0.10.1 changes only MARKETING_VERSION "0.10.0" -> "0.10.1".
+    'clients/apple/project.yml': '3b81cdfa486950170fa60f8b9a49950f7eff30703f565ff9680845628d4c2bdf',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -169,7 +171,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "ff637429449139680dc13f70d975c1e57717e4bda78c7b7725824f3138b17524"
+APPLE_PROJECT_SHAPE = "eaebf06c8ea93767ceca6b0a7012f5be49d4fed0b3077fe477f40df5f9a67a83"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
@@ -497,28 +499,36 @@ HISTORICAL_FIXTURE_INVALIDATIONS = {
     'TVMeridianNavigationTests/testPanelOwnsNativeFocusAndBackPreservesLibraryRoute',
 }
 FIXTURE_TRANSITIONS = {
-    'clients/apple/UITests/TVNavigationTestCase.swift': (
-        '5d25989409706e2e7b82c3c563f44313b2a020deddbad98f3d2def80fd3106d8',
-        '87ebaaf6158e6114cdb939ba66c00fa05303a336c4f86e71afd50a2174a3f21e',
-        HISTORICAL_FIXTURE_INVALIDATIONS),
-    'clients/apple/UITests/TVLiveNavigationTests.swift': (
-        '464293ad77eaabb18cd3e53eddfb0e99a44b8e8da20b07bfe1a83e209f373873',
-        'ee78be532ccdd614ec4acd108b4191345b817f065d332de6ffa68cd768956846',
-        HISTORICAL_FIXTURE_INVALIDATIONS),
-    'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift': (
-        '9a8e7ec7e19c1a3a83a10fdaa743f25584a981bebf6fe0121be1e2b4105dbc4f',
-        '9530e646d9b979b1b9455aca7b324be1993c402ac23e775ee9384394d0cc113e',
-        {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'}),
+    'clients/apple/UITests/TVNavigationTestCase.swift': {
+        ('5d25989409706e2e7b82c3c563f44313b2a020deddbad98f3d2def80fd3106d8',
+         '87ebaaf6158e6114cdb939ba66c00fa05303a336c4f86e71afd50a2174a3f21e'):
+            HISTORICAL_FIXTURE_INVALIDATIONS,
+    },
+    'clients/apple/UITests/TVLiveNavigationTests.swift': {
+        ('464293ad77eaabb18cd3e53eddfb0e99a44b8e8da20b07bfe1a83e209f373873',
+         'ee78be532ccdd614ec4acd108b4191345b817f065d332de6ffa68cd768956846'):
+            HISTORICAL_FIXTURE_INVALIDATIONS,
+        ('94f6780e4f74ca7d54d055e4941667310f97d4399448613522fea91eb99de064',
+         '262c0ce08352fa66582aeaa926f6cb47e8dae7311e904004677ca1c7e76e1371'):
+            {'TVLiveNavigationTests/testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive'},
+    },
+    'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift': {
+        ('9a8e7ec7e19c1a3a83a10fdaa743f25584a981bebf6fe0121be1e2b4105dbc4f',
+         '9530e646d9b979b1b9455aca7b324be1993c402ac23e775ee9384394d0cc113e'):
+            {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'},
+    },
     # The compact Settings XCTest waits for the iPad push to finish.
     # The tvOS UI test target does not compile this file.
-    'clients/apple/Tests/MeridianTests.swift': (
-        'bd404698b37be6c09e00f9cb661ebc2f0079b43b30aed363632b4a1cfb47c3cf',
-        '318345cf4c6b8a5399c7a92bf4e03e8b27fdffe44e18951fc09439ca194cba41',
-        set()),
-    'clients/apple/UITests/TVPlaybackNavigationTests.swift': (
-        '0e90a830af9e5705b7e2f1ea615ea0e9ff96686e43f03e57059cb842da68cde7',
-        '92651eb74d6cf48769e29b92d048747dbbc6e5eb80c3d3f655be071609a369d1',
-        {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'}),
+    'clients/apple/Tests/MeridianTests.swift': {
+        ('bd404698b37be6c09e00f9cb661ebc2f0079b43b30aed363632b4a1cfb47c3cf',
+         '318345cf4c6b8a5399c7a92bf4e03e8b27fdffe44e18951fc09439ca194cba41'):
+            set(),
+    },
+    'clients/apple/UITests/TVPlaybackNavigationTests.swift': {
+        ('0e90a830af9e5705b7e2f1ea615ea0e9ff96686e43f03e57059cb842da68cde7',
+         '92651eb74d6cf48769e29b92d048747dbbc6e5eb80c3d3f655be071609a369d1'):
+            {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'},
+    },
 }
 # Reviewed schema-2 runner; changes require another explicit producer review.
 # The current producer selects the standard simulator for the active SDK.
@@ -526,7 +536,8 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # The same suite, selection, and simulator; reconcile named XCTest timeout
 # records alongside ordinary events using the pinned transcript parser.
 CASE_RUNNER_SHA256 = '5777c7b1cb71ac51b2eb3db9b6f634135aa6568b180531c5f34b92c6af7005fc'
-CASE_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
+CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
+CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 
 
 def case_input_compatibility(commit, current):
@@ -548,8 +559,7 @@ def case_input_compatibility(commit, current):
     invalidated = set()
     runner_path = 'scripts/apple-tv-navigation-test'
     legacy_runner = BUILD_SPECS[runner_path]
-    allowed = {path: {(before, after)}
-               for path, (before, after, _) in FIXTURE_TRANSITIONS.items()}
+    allowed = dict(FIXTURE_TRANSITIONS)
     allowed[runner_path] = {
         (legacy_runner, CASE_PRE_TIMEOUT_RUNNER_SHA256),
         (legacy_runner, CASE_RUNNER_SHA256),
@@ -565,7 +575,7 @@ def case_input_compatibility(commit, current):
             for source in (commit, current))
         require(pair in allowed[path], 'Unreviewed native input transition: ' + path)
         if path in FIXTURE_TRANSITIONS:
-            invalidated.update(FIXTURE_TRANSITIONS[path][2])
+            invalidated.update(FIXTURE_TRANSITIONS[path][pair])
     for source, tree in zip((commit, current), (old, now)):
         require((CASE_TRANSCRIPT in tree) == case_build_specs(source),
                 'Native transcript parser and runner do not match')
@@ -581,7 +591,8 @@ def case_build_specs(commit):
             digest = hashlib.sha256(data).hexdigest()
             if digest == CASE_RUNNER_SHA256:
                 parser = subprocess.check_output(['git', 'show', commit + ':' + CASE_TRANSCRIPT], timeout=10)
-                require(hashlib.sha256(parser).hexdigest() == CASE_TRANSCRIPT_SHA256,
+                require(hashlib.sha256(parser).hexdigest() in
+                        {CASE_TIMEOUT_TRANSCRIPT_SHA256, CASE_TRANSCRIPT_SHA256},
                         'Unreviewed native transcript parser')
                 uses_transcript = True
                 continue
@@ -630,22 +641,30 @@ def verify_tv_cases(receipt, log, commit):
                 and receipt.get('finished_source') == {
                     'sha': commit, 'dirty': False, 'tree_sha256': receipt['source_tree_sha256']},
                 'Native case end-source proof unavailable')
-    outcomes, timeouts = case_outcomes(log, selected)
-    require(receipt['schema'] == 2 or not timeouts, 'Legacy native receipt cannot prove a named timeout')
+    outcomes, interruptions = case_outcomes(log, selected)
+    require(receipt['schema'] == 2 or not interruptions,
+            'Legacy native receipt cannot prove a named timeout or termination')
     summary = receipt.get('test_summary', {})
     require(all(type(summary.get(field)) is int and summary[field] == list(outcomes.values()).count(value)
                 for field, value in (('passedTests', 'passed'), ('failedTests', 'failed'), ('skippedTests', 'skipped'))),
             'Native named outcomes and summary disagree')
-    require(summary_matches_timeouts(summary, timeouts), 'Native timeout identity differs from result summary')
+    require(summary_matches_timeouts(summary, interruptions),
+            'Native interruption identity differs from result summary')
     if receipt['schema'] == 2 and receipt.get('case_results') != outcomes:
-        # The old pinned producer discarded the entire inventory on a named
-        # timeout. Recover only from its exact diagnostic and an independently
-        # reconciled log and XCTest summary. Other inventories must agree.
+        # Earlier producers discarded the entire inventory on these specific
+        # interruptions. Recover only from a pinned producer whose parser
+        # lacked that event, with independent transcript and summary agreement.
         require(receipt.get('case_results') == {} and receipt['status'] == 'failed'
                 and receipt.get('error') == 'Native named outcomes and result summary disagree'
-                and bool(timeouts), 'Native case inventory differs from original log')
+                and bool(interruptions), 'Native case inventory differs from original log')
         data = subprocess.check_output(['git', 'show', commit + ':scripts/apple-tv-navigation-test'], timeout=10)
-        require(hashlib.sha256(data).hexdigest() == CASE_PRE_TIMEOUT_RUNNER_SHA256,
+        runner = hashlib.sha256(data).hexdigest()
+        termination = None in interruptions.values()
+        compatible = runner == CASE_PRE_TIMEOUT_RUNNER_SHA256 and not termination
+        if runner == CASE_RUNNER_SHA256 and termination:
+            parser = subprocess.check_output(['git', 'show', commit + ':' + CASE_TRANSCRIPT], timeout=10)
+            compatible = hashlib.sha256(parser).hexdigest() == CASE_TIMEOUT_TRANSCRIPT_SHA256
+        require(compatible,
                 'Unsupported producer with a missing native case inventory')
     if receipt['status'] == 'passed':
         require(set(outcomes) == set(selected) and set(outcomes.values()) == {'passed'},

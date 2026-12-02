@@ -7,9 +7,11 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import tempfile
 
 # Cargo launches the runner from each member's directory.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from validation import rust_units
 from validation import workspace_rust_execute as workspace
 
 
@@ -49,28 +51,51 @@ def run_target(binary: str) -> None:
         marker.write(target)
 
 
+def require_custody_filesystem(directory: str) -> None:
+    if sys.platform != "linux":
+        return
+    magic, filesystem = subprocess.check_output(
+        ["stat", "-f", "-c", "%t %T", "--", directory], text=True
+    ).split()
+    # Match the Linux custody storage allowlist and the real-daemon CI fixture.
+    workspace.require(
+        magic in {"ef53", "58465342", "9123683e", "2fc12fc1"},
+        f"Official Rust test scratch requires a local custody filesystem: "
+        f"{directory} is {filesystem} (magic {magic})",
+    )
+
+
 def run_partition(name: str) -> None:
     workspace.require(name in PARTITIONS, "Unknown official Rust partition")
     provenance = identity()
     OUTPUT.mkdir(parents=True, exist_ok=False)
-    if name == "core":
-        subprocess.run(
-            ["make", *PREREQUISITES],
-            cwd=workspace.ROOT, check=True,
-        )
-    targets = workspace.compiled_targets()
-    PLAN.write_text(json.dumps({"partition": name, "targets": targets}))
-    runner = shlex.join([sys.executable, str(Path(__file__).resolve()), "--target"])
-    env = {**os.environ, workspace.RUNNER_VARIABLE: runner}
-    command = ["cargo", "test", *workspace.WORKSPACE, "--no-fail-fast"]
-    subprocess.run([*command, "--lib", "--bins", "--tests"], cwd=workspace.ROOT, env=env, check=True)
+    # Custody fixtures need the checkout's local disk. The container's
+    # default /tmp can be on the overlay for any partition.
+    with tempfile.TemporaryDirectory(prefix=f"{name}-tmp-", dir=OUTPUT) as directory:
+        require_custody_filesystem(directory)
+        rust_units.require_test_disk(directory)
+        env = {**os.environ, "TMPDIR": directory}
+        env.pop(workspace.RUNNER_VARIABLE, None)
+        if name == "core":
+            subprocess.run(["make", *PREREQUISITES], cwd=workspace.ROOT, env=env, check=True)
 
-    assigned = {key for key in targets.values() if partition(key) == name}
-    passed = {marker.read_text() for marker in OUTPUT.glob("passed-*")}
-    workspace.require(assigned and passed == assigned, "Cargo did not run the complete Rust partition")
-    if name == "core":
-        subprocess.run([*command, "--doc"], cwd=workspace.ROOT, check=True)
-        subprocess.run(["make", RESTART_CHECK], cwd=workspace.ROOT, check=True)
+        targets = workspace.compiled_targets()
+        PLAN.write_text(json.dumps({"partition": name, "targets": targets}))
+        runner = shlex.join([sys.executable, str(Path(__file__).resolve()), "--target"])
+        command = ["cargo", "test", *workspace.WORKSPACE, "--no-fail-fast"]
+        subprocess.run(
+            [*command, "--lib", "--bins", "--tests"],
+            cwd=workspace.ROOT,
+            env={**env, workspace.RUNNER_VARIABLE: runner},
+            check=True,
+        )
+
+        assigned = {key for key in targets.values() if partition(key) == name}
+        passed = {marker.read_text() for marker in OUTPUT.glob("passed-*")}
+        workspace.require(assigned and passed == assigned, "Cargo did not run the complete Rust partition")
+        if name == "core":
+            subprocess.run([*command, "--doc"], cwd=workspace.ROOT, env=env, check=True)
+            subprocess.run(["make", RESTART_CHECK], cwd=workspace.ROOT, env=env, check=True)
 
     receipt = {**provenance, "partition": name, "inventory": sorted(targets.values()), "passed": sorted(passed)}
     (OUTPUT / f"official-rust-{name}.json").write_text(json.dumps(receipt) + "\n")
