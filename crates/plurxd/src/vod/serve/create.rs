@@ -1,6 +1,7 @@
 use super::shared::AttachmentPurpose;
 use super::*;
 use crate::transcode::{VodCopyLayout, VodSoundtrackIdentity, VodSplitVideoIdentity};
+use plurx_core::transcode::CopyVideoProbeFacts;
 
 /// In-process preparation provenance, never a native/refund capability.
 #[cfg(target_os = "linux")]
@@ -27,6 +28,12 @@ impl StaticArtifactAdmissionError {
             self.compatibility,
         )
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum EncodedCopyVideoProbe<'a> {
+    Stored(&'a str),
+    Projected(CopyVideoProbeFacts),
 }
 
 /// One request's resolved native recipe, before any rendition is attached.
@@ -932,14 +939,19 @@ impl VodServe {
         file: &MediaFile,
         settings: &VodSettings,
         stored_probe: Option<&str>,
+        copy_video: Option<CopyVideoProbeFacts>,
     ) -> Result<PreparedAdaptiveRecipe, String> {
-        let stored_probe = stored_probe.ok_or_else(|| {
-            crate::transcode::vod_refusal_error(
-                "vod_source_rescan_required",
-                "this file has no stored probe; reanalyze it before playback",
-            )
-        })?;
-        self.resolve_adaptive_recipe_inner(prepared, file, settings, Some(stored_probe))
+        let probe = match (copy_video, stored_probe) {
+            (Some(facts), _) => EncodedCopyVideoProbe::Projected(facts),
+            (None, Some(stored)) => EncodedCopyVideoProbe::Stored(stored),
+            (None, None) => {
+                return Err(crate::transcode::vod_refusal_error(
+                    "vod_source_rescan_required",
+                    "this file has no stored probe; reanalyze it before playback",
+                ));
+            }
+        };
+        self.resolve_adaptive_recipe_inner(prepared, file, settings, Some(probe))
             .await
     }
 
@@ -949,7 +961,7 @@ impl VodServe {
         prepared: &mut VodRecipeRequest<'_>,
         file: &MediaFile,
         settings: &VodSettings,
-        stored_probe: Option<&str>,
+        stored_probe: Option<EncodedCopyVideoProbe<'_>>,
     ) -> Result<PreparedAdaptiveRecipe, String> {
         if prepared.root_admission.is_some() {
             return Err("adaptive finite attempt cannot borrow a predecessor root".into());
@@ -1584,7 +1596,7 @@ impl VodServe {
         settings: &VodSettings,
         viewer: Option<&crate::state::PlaybackViewerDemand>,
         purpose: AttachmentPurpose,
-        stored_encoded_probe: Option<&str>,
+        stored_encoded_probe: Option<EncodedCopyVideoProbe<'_>>,
     ) -> Result<PreparedVodRecipe, String> {
         let req = prepared.request;
         if stored_encoded_probe.is_some() && prepared.encoding.is_none() {
@@ -1665,13 +1677,26 @@ impl VodServe {
                 .await
                 .map_err(|error| format!("reading the file probe: {error}"))?
         };
-        let video = copy_video_pipeline(
-            file,
-            stored_encoded_probe.or(probe_json.as_deref()),
-            have_dovi,
-            preserve_dolby_vision,
-            convert_dolby_vision,
-        );
+        let video = match stored_encoded_probe {
+            Some(EncodedCopyVideoProbe::Projected(facts)) => {
+                plurx_core::transcode::CopyVideoOptions::new(have_dovi, preserve_dolby_vision)
+                    .with_probe_facts(facts)
+                    .with_dolby_vision_conversion(convert_dolby_vision)
+            }
+            probe => {
+                let stored = match probe {
+                    Some(EncodedCopyVideoProbe::Stored(stored)) => Some(stored),
+                    _ => probe_json.as_deref(),
+                };
+                copy_video_pipeline(
+                    file,
+                    stored,
+                    have_dovi,
+                    preserve_dolby_vision,
+                    convert_dolby_vision,
+                )
+            }
+        };
         let (video, dv_refit_gain) = if prepared.encoding.is_none() {
             crate::dv_refit_serving::rendition_refit(
                 self.shared.store.as_ref(),

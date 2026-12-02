@@ -91,6 +91,8 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
         deadline,
         #[cfg(target_arch = "x86_64")]
         None,
+        #[cfg(target_arch = "x86_64")]
+        false,
     )
 }
 
@@ -101,6 +103,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare_selected(
     #[cfg(target_arch = "x86_64")] native_version: Option<
         crate::process::fixed_probe::VersionNativeLaunch,
     >,
+    #[cfg(target_arch = "x86_64")] use_worker: bool,
 ) -> Result<FixedPlanningProbeOwner, OperationError> {
     let arm_hevc_configuration = request.prearm_hevc_configuration;
     prepare_with_refinement(
@@ -110,6 +113,8 @@ pub(in crate::adaptive_resources::runtime) fn prepare_selected(
         arm_hevc_configuration,
         #[cfg(target_arch = "x86_64")]
         native_version,
+        #[cfg(target_arch = "x86_64")]
+        use_worker,
     )
 }
 
@@ -121,6 +126,7 @@ fn prepare_with_refinement(
     #[cfg(target_arch = "x86_64")] native_version: Option<
         crate::process::fixed_probe::VersionNativeLaunch,
     >,
+    #[cfg(target_arch = "x86_64")] use_worker: bool,
 ) -> Result<FixedPlanningProbeOwner, OperationError> {
     if !cfg!(target_os = "linux")
         || Instant::now() >= deadline
@@ -426,6 +432,9 @@ fn prepare_with_refinement(
             planner_worker_projection, PLANNER_WORKER_LIMITS,
         };
         let select = || {
+            if !use_worker {
+                return None;
+            }
             let factory = &native_version.as_ref()?.factory;
             let (profile_bytes, handles) = planner_worker_projection()?;
             let (memory, tasks) = PLANNER_WORKER_LIMITS;

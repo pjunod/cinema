@@ -19,6 +19,7 @@ impl TranscodeManager {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))] worker: Option<(
             &super::adaptive_attempts::AttemptEntry,
             std::time::Instant,
+            &mut Option<plurx_core::transcode::CopyVideoProbeFacts>,
         )>,
     ) -> Result<Arc<crate::vodencode::Encoding>, String> {
         if request.file_id != file.id
@@ -90,22 +91,24 @@ impl TranscodeManager {
             )
         })?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let observed = if let Some((entry, deadline)) = worker {
+        let observed = if let Some((entry, deadline, copy_video)) = worker {
             entry
-                .run_adaptive_probe_worker(stored, report.document(), deadline)
+                .run_adaptive_probe_worker(stored, report.document(), file.into(), deadline)
                 .await?
+                .map(|reply| (reply, copy_video))
         } else {
             None
         };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let (source_clock, mut grid) = match observed {
-            Some(reply) => {
+            Some((reply, copy_video)) => {
                 if reply.admitted_on_reporter_drift {
                     crate::ffmpeg::note_reporter_drift_admission();
                 }
                 let facts = reply
                     .result
                     .map_err(super::planner_worker::ProbeRefusal::into_recipe_error)?;
+                *copy_video = Some(facts.copy_video);
                 (facts.source_clock, facts.grid)
             }
             None => probe_documents_in_daemon(stored, report.document())?,

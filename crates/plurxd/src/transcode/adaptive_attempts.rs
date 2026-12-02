@@ -1345,6 +1345,7 @@ impl AttemptEntry {
         &self,
         stored: &str,
         held: &str,
+        source: plurx_core::transcode::CopyVideoProbeSource,
         deadline: std::time::Instant,
     ) -> Result<Option<super::planner_worker::ProbeReply>, String> {
         use std::os::fd::AsRawFd;
@@ -1362,7 +1363,7 @@ impl AttemptEntry {
             let mut file = plurx_core::fs_secure::anonymous_memory_file()?
                 .into_std()
                 .await;
-            super::planner_worker::write_request(&mut file, stored, held)?;
+            super::planner_worker::write_request(&mut file, stored, held, source)?;
             let file = tokio::fs::File::from_std(file);
             plurx_core::fs_secure::seal_anonymous_memory_file(&file)?;
             let read_only = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
@@ -1376,7 +1377,7 @@ impl AttemptEntry {
             .run_fixed_planner_worker(input, deadline)
             .await
             .map_err(|error| format!("running original planner worker: {error}"))?;
-        let reply = super::planner_worker::decode_reply(&reply)
+        let reply = super::planner_worker::decode_reply(&reply, source)
             .map_err(|error| format!("reading original planner worker receipt: {error}"))?;
         tracing::debug!(
             attempt_id = %self.attempt_id(),
@@ -1701,6 +1702,10 @@ impl super::TranscodeManager {
         self.adaptive_attempts.drain_registered()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Original planning admission binds its worker selection to the same attempt and cutoff."
+    )]
     async fn admit_adaptive_fixed_probe(
         &self,
         entry: &AttemptRef,
@@ -1709,6 +1714,7 @@ impl super::TranscodeManager {
         application_metadata_bytes: usize,
         mut deadline: std::time::Instant,
         remote_grant: Option<RemoteGrantWait>,
+        use_worker: bool,
     ) -> Result<
         (
             plurx_core::adaptive_resources::runtime::planning_probe::FixedProbeMetadataLease,
@@ -1744,7 +1750,7 @@ impl super::TranscodeManager {
         // Admission is synchronous. Register its sole original selector in
         // the already visible attempt entry before the first P native await.
         let owner = runtime
-            .prepare_adaptive_fixed_planning_probe(request, deadline)
+            .prepare_adaptive_fixed_planning_probe_with_worker(request, deadline, use_worker)
             .await
             .map_err(|error| format!("admitting adaptive fixed planning: {error}"))?;
         *planning = PlanningState::Original(owner);
@@ -1993,6 +1999,8 @@ impl super::TranscodeManager {
         // This one call is the P boundary supplied by the core fixed-probe
         // integration. It reserves P/M before opening either original source
         // or executable, and returns the same charged M while retaining P.
+        let use_worker =
+            purpose == AdaptivePreparePurpose::Create && !envelope.request.is_exact_adaptive_fel();
         let (report, requested_bytes) = self
             .admit_adaptive_fixed_probe(
                 entry,
@@ -2001,6 +2009,7 @@ impl super::TranscodeManager {
                 application_metadata_bytes,
                 deadline,
                 remote_grant,
+                use_worker,
             )
             .await?;
         Ok((snapshot, settings, report, requested_bytes))
@@ -2035,6 +2044,10 @@ impl super::TranscodeManager {
                 remote_grant,
             )
             .await?;
+        #[cfg(target_arch = "x86_64")]
+        let mut copy_video = None;
+        #[cfg(not(target_arch = "x86_64"))]
+        let copy_video = None;
         let encoding = self
             .resolve_adaptive_encoding_from_probe(
                 &envelope.request,
@@ -2043,7 +2056,7 @@ impl super::TranscodeManager {
                 report,
                 envelope.finite_placement_observation_key(&snapshot),
                 #[cfg(target_arch = "x86_64")]
-                Some((entry, deadline)),
+                Some((entry, deadline, &mut copy_video)),
             )
             .await?;
         let mut file = snapshot.file;
@@ -2074,6 +2087,7 @@ impl super::TranscodeManager {
                 &file,
                 &settings,
                 snapshot.probe_json.as_deref(),
+                copy_video,
             )
             .await?;
         Ok(PreparedAdaptiveWorkerRecipe {
@@ -4843,6 +4857,7 @@ impl super::TranscodeManager {
                             metadata,
                             deadline,
                             None,
+                            false,
                         )
                         .await
                         .expect("actual fixed P/M admission and native report");

@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 pub const PLANNER_WORKER_MAX_STORED_BYTES: usize = 2 * 1024 * 1024;
 pub const PLANNER_WORKER_MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
-pub const PLANNER_WORKER_REQUEST_HEADER_BYTES: usize = 12;
-pub const PLANNER_WORKER_REPLY_BYTES: usize = 19;
+pub const PLANNER_WORKER_REQUEST_HEADER_BYTES: usize = 29;
+pub const PLANNER_WORKER_REPLY_BYTES: usize = 24;
 
 /// Read-only attestation of one exact executable object. It is data carried
 /// by an admitted report, never a physical receipt or launch capability.
@@ -699,6 +699,20 @@ impl NodeResourceRuntime {
         request: FixedPlanningProbeRequest,
         deadline: Instant,
     ) -> Result<FixedPlanningProbeOwner, FixedPlanningProbeError> {
+        self.prepare_adaptive_fixed_planning_probe_with_worker(request, deadline, false)
+            .await
+    }
+
+    /// Reserve the dedicated child only on the path that consumes its
+    /// observation. Other fixed planning callers retain their existing demand.
+    pub async fn prepare_adaptive_fixed_planning_probe_with_worker(
+        self: &Arc<Self>,
+        request: FixedPlanningProbeRequest,
+        deadline: Instant,
+        use_worker: bool,
+    ) -> Result<FixedPlanningProbeOwner, FixedPlanningProbeError> {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = use_worker;
         #[cfg(target_arch = "x86_64")]
         if let Some(limits) = self.adaptive_planning_version_limits() {
             let factory = self
@@ -714,7 +728,7 @@ impl NodeResourceRuntime {
                 limits,
                 document_limits: self.adaptive_planning_document_limits(),
             };
-            return plan::prepare_selected(self, request, deadline, Some(selected))
+            return plan::prepare_selected(self, request, deadline, Some(selected), use_worker)
                 .map_err(Into::into);
         }
         self.prepare_fixed_planning_probe(request, deadline)

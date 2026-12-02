@@ -7,10 +7,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-pub(crate) const FIXED_PLANNER_WORKER_ARG: &str = "--plurx-owned-planner-worker-v1";
-// PPW1: two document extents and their 12-byte header. The public worker
+pub(crate) const FIXED_PLANNER_WORKER_ARG: &str = "--plurx-owned-planner-worker-v2";
+// PPW2: two document extents and the scalar source projection. The public worker
 // contract checks this same sum at compile time.
-pub(crate) const FIXED_PLANNER_INPUT_MAX_BYTES: u64 = 2 * 1024 * 1024 + 16 * 1024 * 1024 + 12;
+pub(crate) const FIXED_PLANNER_INPUT_MAX_BYTES: u64 = 2 * 1024 * 1024 + 16 * 1024 * 1024 + 29;
 
 const MAX_MAPS_BYTES: usize = 256 * 1024;
 const LOADER: &[u8] = b"ld-linux-x86-64.so.2";

@@ -8,16 +8,19 @@ use plurx_core::adaptive_resources::runtime::planning_probe::{
     PLANNER_WORKER_MAX_STORED_BYTES as MAX_STORED_BYTES, PLANNER_WORKER_REPLY_BYTES as REPLY_BYTES,
     PLANNER_WORKER_REQUEST_HEADER_BYTES as HEADER_BYTES,
 };
-use plurx_core::transcode::{VodFrameGrid, VodSourceClock};
+use plurx_core::transcode::{
+    CopyVideoProbeFacts, CopyVideoProbeSource, VodFrameGrid, VodSourceClock,
+};
 
-const WORKER_ARG: &str = "--plurx-owned-planner-worker-v1";
+const WORKER_ARG: &str = "--plurx-owned-planner-worker-v2";
 const INPUT_FD: RawFd = 3;
-const REQUEST_MAGIC: [u8; 4] = *b"PPW1";
+const REQUEST_MAGIC: [u8; 4] = *b"PPW2";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProbeFacts {
     pub(crate) source_clock: VodSourceClock,
     pub(crate) grid: VodFrameGrid,
+    pub(crate) copy_video: CopyVideoProbeFacts,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,11 +62,19 @@ pub(crate) struct ProbeReply {
     pub(crate) result: Result<ProbeFacts, ProbeRefusal>,
 }
 
-pub(crate) fn write_request(mut output: impl Write, stored: &str, held: &str) -> io::Result<()> {
+pub(crate) fn write_request(
+    mut output: impl Write,
+    stored: &str,
+    held: &str,
+    source: CopyVideoProbeSource,
+) -> io::Result<()> {
     check_lengths(stored.len(), held.len())?;
     output.write_all(&REQUEST_MAGIC)?;
     output.write_all(&(stored.len() as u32).to_le_bytes())?;
     output.write_all(&(held.len() as u32).to_le_bytes())?;
+    output.write_all(&[u8::from(source.is_hevc)])?;
+    output.write_all(&source.size.to_le_bytes())?;
+    output.write_all(&source.mtime.to_le_bytes())?;
     output.write_all(stored.as_bytes())?;
     output.write_all(held.as_bytes())
 }
@@ -83,7 +94,7 @@ fn check_lengths(stored: usize, held: usize) -> io::Result<()> {
 fn run(mut input: impl Read, size: u64, mut output: impl Write) -> io::Result<()> {
     let mut header = [0; HEADER_BYTES];
     input.read_exact(&mut header)?;
-    if header[..4] != REQUEST_MAGIC {
+    if header[..4] != REQUEST_MAGIC || header[12] > 1 {
         return Err(invalid_frame());
     }
     let stored_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
@@ -97,11 +108,16 @@ fn run(mut input: impl Read, size: u64, mut output: impl Write) -> io::Result<()
     let (stored, held) = body.split_at(stored_len);
     let stored = std::str::from_utf8(stored).map_err(|_| invalid_frame())?;
     let held = std::str::from_utf8(held).map_err(|_| invalid_frame())?;
-    output.write_all(&encode_reply(plan_probe(stored, held)))?;
+    let source = CopyVideoProbeSource {
+        is_hevc: header[12] == 1,
+        size: i64::from_le_bytes(header[13..21].try_into().unwrap()),
+        mtime: i64::from_le_bytes(header[21..29].try_into().unwrap()),
+    };
+    output.write_all(&encode_reply(plan_probe(stored, held, source)))?;
     output.flush()
 }
 
-fn plan_probe(stored: &str, held: &str) -> ProbeReply {
+fn plan_probe(stored: &str, held: &str, source: CopyVideoProbeSource) -> ProbeReply {
     let comparison = match crate::ffmpeg::compare_probe_documents(stored, held) {
         Ok(comparison) if comparison.same => comparison,
         Ok(_) => {
@@ -121,7 +137,12 @@ fn plan_probe(stored: &str, held: &str) -> ProbeReply {
         let source_clock = crate::transcode::source_preparation::held_source_clock(held)
             .map_err(|_| ProbeRefusal::SourceClock)?;
         let grid = crate::vodencode::frame_grid(Some(stored)).ok_or(ProbeRefusal::FrameCadence)?;
-        Ok(ProbeFacts { source_clock, grid })
+        let copy_video = CopyVideoProbeFacts::from_probe(source, Some(stored));
+        Ok(ProbeFacts {
+            source_clock,
+            grid,
+            copy_video,
+        })
     })();
     ProbeReply {
         admitted_on_reporter_drift: comparison.admitted_on_reporter_drift,
@@ -141,13 +162,22 @@ fn encode_reply(reply: ProbeReply) -> [u8; REPLY_BYTES] {
             bytes[3..11].copy_from_slice(&facts.source_clock.origin_microseconds().to_le_bytes());
             bytes[11..15].copy_from_slice(&facts.grid.numerator.to_le_bytes());
             bytes[15..19].copy_from_slice(&facts.grid.denominator.to_le_bytes());
+            bytes[19] = u8::from(facts.copy_video.promotes_parameter_sets)
+                | (u8::from(facts.copy_video.retains_parameter_sets) << 1);
+            bytes[20..24].copy_from_slice(
+                &facts
+                    .copy_video
+                    .packet_clock_timescale
+                    .unwrap_or(0)
+                    .to_le_bytes(),
+            );
         }
         Err(reason) => bytes[0] = reason as u8,
     }
     bytes
 }
 
-pub(crate) fn decode_reply(bytes: &[u8]) -> io::Result<ProbeReply> {
+pub(crate) fn decode_reply(bytes: &[u8], source: CopyVideoProbeSource) -> io::Result<ProbeReply> {
     if bytes.len() != REPLY_BYTES || bytes[1] > 1 {
         return Err(invalid_frame());
     }
@@ -164,7 +194,24 @@ pub(crate) fn decode_reply(bytes: &[u8]) -> io::Result<ProbeReply> {
         let grid = VodFrameGrid::new(numerator, denominator)
             .filter(|grid| grid.numerator == numerator && grid.denominator == denominator)
             .ok_or_else(invalid_frame)?;
-        Ok(ProbeFacts { source_clock, grid })
+        let copy_flags = bytes[19];
+        let timescale = match u32::from_le_bytes(bytes[20..24].try_into().unwrap()) {
+            0 => None,
+            value if value >= 10_000 => Some(value),
+            _ => return Err(invalid_frame()),
+        };
+        if copy_flags > 3 || (!source.is_hevc && copy_flags != 0) {
+            return Err(invalid_frame());
+        }
+        Ok(ProbeFacts {
+            source_clock,
+            grid,
+            copy_video: CopyVideoProbeFacts {
+                promotes_parameter_sets: copy_flags & 1 != 0,
+                retains_parameter_sets: copy_flags & 2 != 0,
+                packet_clock_timescale: timescale,
+            },
+        })
     } else {
         if bytes[2..].iter().any(|byte| *byte != 0) {
             return Err(invalid_frame());
@@ -227,27 +274,123 @@ mod tests {
     #[test]
     fn probe_worker_frame_preserves_results_and_rejects_trailing_input() {
         let document = r#"{"format":{"start_time":"-0.021333"},"streams":[{"codec_type":"video","avg_frame_rate":"24000/1001"}]}"#;
+        let source = CopyVideoProbeSource {
+            is_hevc: false,
+            size: 7,
+            mtime: 11,
+        };
         let mut frame = Vec::new();
-        write_request(&mut frame, document, document).unwrap();
+        write_request(&mut frame, document, document, source).unwrap();
         let mut reply = Vec::new();
         run(frame.as_slice(), frame.len() as u64, &mut reply).unwrap();
         assert_eq!(
-            decode_reply(&reply).unwrap(),
+            decode_reply(&reply, source).unwrap(),
             ProbeReply {
                 admitted_on_reporter_drift: false,
                 result: Ok(ProbeFacts {
                     source_clock: VodSourceClock::ReportedOrigin(-21_333),
                     grid: VodFrameGrid::new(24_000, 1_001).unwrap(),
+                    copy_video: CopyVideoProbeFacts {
+                        promotes_parameter_sets: false,
+                        retains_parameter_sets: false,
+                        packet_clock_timescale: None,
+                    },
                 }),
             }
         );
 
         let invalid_clock_and_cadence = r#"{"format":{"start_time":false},"streams":[]}"#;
         assert_eq!(
-            plan_probe(invalid_clock_and_cadence, invalid_clock_and_cadence).result,
+            plan_probe(invalid_clock_and_cadence, invalid_clock_and_cadence, source).result,
             Err(ProbeRefusal::SourceClock),
         );
         frame.push(0);
         assert!(run(frame.as_slice(), frame.len() as u64, io::sink()).is_err());
+    }
+
+    #[test]
+    fn probe_worker_projects_copy_video_from_the_exact_scanner_revision() {
+        use plurx_core::transcode::hevc_census::{Census, Verdict, PROBE_KEY, REVISION};
+
+        let source = CopyVideoProbeSource {
+            is_hevc: true,
+            size: 42,
+            mtime: -73,
+        };
+        let census = Census {
+            revision: REVISION,
+            verdict: Verdict::Varying,
+            size: source.size,
+            mtime: source.mtime,
+            samples: 7,
+            differing: 1,
+            index_attempts: 0,
+        };
+        let document = serde_json::json!({
+            "format": {},
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "disposition": {"attached_pic": 1},
+                    "extradata_size": 24,
+                    "time_base": "1/1000"
+                },
+                {
+                    "codec_type": "video",
+                    "avg_frame_rate": "24/1",
+                    "extradata_size": 23,
+                    "time_base": "1/90000"
+                }
+            ],
+            (PROBE_KEY): census,
+        })
+        .to_string();
+
+        for (source, promotion, retention) in [
+            (source, true, true),
+            (
+                CopyVideoProbeSource {
+                    mtime: 15,
+                    ..source
+                },
+                true,
+                false,
+            ),
+            (CopyVideoProbeSource { size: 17, ..source }, true, false),
+            (
+                CopyVideoProbeSource {
+                    is_hevc: false,
+                    ..source
+                },
+                false,
+                false,
+            ),
+        ] {
+            let mut frame = Vec::new();
+            write_request(&mut frame, &document, &document, source).unwrap();
+            let mut reply = Vec::new();
+            run(frame.as_slice(), frame.len() as u64, &mut reply).unwrap();
+            let facts = decode_reply(&reply, source)
+                .unwrap()
+                .result
+                .unwrap()
+                .copy_video;
+            assert_eq!(
+                facts,
+                CopyVideoProbeFacts {
+                    promotes_parameter_sets: promotion,
+                    retains_parameter_sets: retention,
+                    packet_clock_timescale: Some(16_000),
+                }
+            );
+            assert_eq!(
+                facts,
+                CopyVideoProbeFacts::from_probe(source, Some(&document))
+            );
+            reply[19] |= 0x80;
+            assert!(decode_reply(&reply, source).is_err());
+            frame[12] = 2;
+            assert!(run(frame.as_slice(), frame.len() as u64, io::sink()).is_err());
+        }
     }
 }

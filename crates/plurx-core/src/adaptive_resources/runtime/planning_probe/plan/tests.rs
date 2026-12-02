@@ -153,6 +153,8 @@ async fn original_hevc_planning_settles_both_source_aliases_and_keeps_report_cha
         true,
         #[cfg(target_arch = "x86_64")]
         None,
+        #[cfg(target_arch = "x86_64")]
+        false,
     )
     .expect("P/M owner");
     let full_charge = runtime.accounting().expect("P/M charge").used;
