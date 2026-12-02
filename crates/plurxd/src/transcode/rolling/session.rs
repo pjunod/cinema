@@ -37,10 +37,6 @@ pub(crate) struct BackingObject {
 
 impl RollingBacking {
     #[cfg(unix)]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "local range attachment is a separate step")
-    )]
     pub(super) async fn for_local_range(range: Arc<crate::copyrange::LocalCopyRange>) -> Self {
         let directory = range.payload_directory().await;
         Self::LocalRange {
@@ -73,22 +69,27 @@ impl RollingBacking {
         };
         let startup_protected = lease.startup.protects_from_time_hold();
         let mut applied_demand = applied_demand.lock().await;
-        Some(
-            match (lease.accepted_demand_sequence, lease.demand.as_ref()) {
-                (Some(sequence), Some(demand)) if *applied_demand != Some(sequence) => {
-                    let now = Instant::now();
-                    let observed = now
-                        .checked_sub(lease.demand_observation_age.unwrap_or_default())
-                        .unwrap_or(now);
-                    let result = range
-                        .observe_control_at(demand.clone(), startup_protected, observed)
-                        .await;
-                    *applied_demand = Some(sequence);
-                    result
-                }
-                _ => range.refresh(startup_protected).await,
-            },
-        )
+        let result = match (lease.accepted_demand_sequence, lease.demand.as_ref()) {
+            (Some(sequence), Some(demand)) if *applied_demand != Some(sequence) => {
+                let now = Instant::now();
+                let observed = now
+                    .checked_sub(lease.demand_observation_age.unwrap_or_default())
+                    .unwrap_or(now);
+                let result = range
+                    .observe_control_at(demand.clone(), startup_protected, observed)
+                    .await;
+                *applied_demand = Some(sequence);
+                result
+            }
+            _ => range.refresh(startup_protected).await,
+        };
+        drop(applied_demand);
+        if result.is_ok()
+            && lease.startup.phase == crate::playback_control::RollingStartupPhase::Presented
+        {
+            return Some(range.mark_rendered().await.map(|_| ()));
+        }
+        Some(result)
     }
 
     pub(super) fn writer_directory(&self) -> Option<&Path> {
@@ -3082,6 +3083,12 @@ pub(super) async fn session_info(
     let ready_anchor_ms =
         demand.map(crate::playback_control::PlaybackDemandSnapshot::buffer_anchor_ms);
     s.hooks.get().after_activity_snapshot().await;
+    let live_bytes = s.live_bytes.load(Acquire);
+    #[cfg(unix)]
+    let live_bytes = match s.backing.local_range() {
+        Some(range) => i64::try_from(range.payload_bytes().await).unwrap_or(i64::MAX),
+        None => live_bytes,
+    };
     let (fetched_end_ms, published_end_ms) = delivery_frontier(s, lease.as_ref()).await;
     let (
         ahead,
@@ -3351,7 +3358,7 @@ pub(super) async fn session_info(
             .as_ref()
             .map(crate::scratch_ledger::ScratchPermit::admitted_bytes)
             .filter(|bytes| *bytes > 0),
-        live_bytes: s.live_bytes.load(Acquire),
+        live_bytes,
         control_demand,
         reported_position_ms: demand.map(|demand| demand.position_ms),
         client_runway_ms: demand.map(|demand| demand.runway_ms()),

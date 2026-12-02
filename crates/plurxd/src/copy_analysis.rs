@@ -466,11 +466,7 @@ impl LocalCopyAuthority {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LocalPlaybackOwner(LocalCopyAuthority);
 impl LocalPlaybackOwner {
-    // Called by tests until a local VOD session attaches a range.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no local VOD session owns a range yet")
-    )]
+    #[cfg(any(unix, test))]
     pub(crate) fn of(viewer: &crate::state::PlaybackViewerDemand) -> Result<Self, &'static str> {
         let authority = LocalCopyAuthority::of(viewer)?;
         if authority.playback_id.is_empty() {

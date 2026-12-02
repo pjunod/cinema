@@ -585,6 +585,8 @@ pattern = "\\.spawn\\(async move"
 kind = "structural_task_scan"
 replacement = "every new runtime-owned detached task requires ownership-catalog review; producer recovery moves only to the actor executor"
 [symbols.occurrences]
+# A cancelled start owns settlement until a rolling session takes over.
+"crates/plurxd/src/transcode/manager/local_range_start.rs" = 1
 "crates/plurxd/src/transcode/rolling/prepublication.rs" = 1
 "crates/plurxd/src/transcode/rolling/session.rs" = 1
 
@@ -3064,7 +3066,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/copy_analysis/work.rs" = 3
 "crates/plurxd/src/copy_ride_along.rs" = 1
 # The panic fixture joins this task before checking range settlement.
-"crates/plurxd/src/copyrange/local_tests.rs" = 1
+# The lifecycle fixture uses a test rolling actor for the presented phase.
+"crates/plurxd/src/copyrange/local_tests.rs" = 2
 "crates/plurxd/src/copyrange/observed.rs" = 2
 "crates/plurxd/src/copyrange/pipes.rs" = 2
 "crates/plurxd/src/copyrange/production.rs" = 3
@@ -4735,6 +4738,8 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd/src/subtitle_translation/runtime.rs" = 1
 "crates/plurxd/src/telemetry/tests.rs" = 2
 "crates/plurxd/src/transcode/manager/construct.rs" = 1
+# A cancelled start owns settlement until a rolling session takes over.
+"crates/plurxd/src/transcode/manager/local_range_start.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 1
 "crates/plurxd/src/transcode/rolling/prepublication.rs" = 1
 "crates/plurxd/src/transcode/rolling/session.rs" = 1
@@ -7746,6 +7751,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/telemetry/tests.rs" = 3
 "crates/plurxd/src/trakt.rs" = 7
 "crates/plurxd/src/transcode/manager/construct.rs" = 1
+# A cancelled start owns settlement until a rolling session takes over.
+"crates/plurxd/src/transcode/manager/local_range_start.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 5
 "crates/plurxd/src/transcode/manager/retained_recovery_tests.rs" = 1
 "crates/plurxd/src/transcode/media_origin.rs" = 1

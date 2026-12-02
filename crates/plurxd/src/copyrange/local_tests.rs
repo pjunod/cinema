@@ -801,6 +801,71 @@ mod engine {
     /// the session's payload directory.
     #[cfg_attr(not(target_os = "linux"), ignore = "requires the Linux FFmpeg fixture")]
     #[tokio::test]
+    async fn a_rolling_session_serves_and_retires_its_local_range() {
+        use crate::transcode::{
+            attach_test_local_rolling_range, SessionRecoveryIdentity, TranscodeManager,
+        };
+        use plurx_core::playback_principal::PlaybackPrincipal;
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+
+        plurx_core::testfixtures::require_ffmpeg();
+        let fixture = Session::on(&plurx_core::testfixtures::source("clean-cra"), 12_000).await;
+        let manager = Arc::new(
+            TranscodeManager::new(
+                Arc::clone(&fixture.store),
+                fixture.work.path().to_owned(),
+                EncoderCaps::default(),
+                Pipeline::Cpu,
+            )
+            .with_source_identity(NODE.into(), fixture.identity.boot_id)
+            .with_copy_observation_dir(Some(fixture.observation_root.clone())),
+        );
+        let mut recovery = SessionRecoveryIdentity {
+            principal: PlaybackPrincipal::LocalUser { user_id: 0 },
+            incarnation_id: uuid::Uuid::new_v4().to_string(),
+            recovery_epoch: String::new(),
+        };
+        assert!(
+            attach_test_local_rolling_range(&manager, &fixture.file, &recovery)
+                .await
+                .expect("a refusal can fall back")
+                .is_none()
+        );
+
+        recovery.principal = PlaybackPrincipal::LocalUser { user_id: 7 };
+        let started = within(attach_test_local_rolling_range(
+            &manager,
+            &fixture.file,
+            &recovery,
+        ))
+        .await
+        .expect("local attachment is bounded")
+        .expect("registration")
+        .expect("the local range serves");
+        assert!(!started.vod);
+        let playlist = manager
+            .playlist(&started.session_id)
+            .await
+            .expect("EVENT playlist");
+        assert!(playlist.starts_with(b"#EXTM3U"));
+        assert!(!advertised(&playlist).is_empty());
+        let payload = fixture
+            .work
+            .path()
+            .join("local-copy-ranges")
+            .join(&started.session_id);
+        assert!(payload.is_dir());
+        assert!(
+            manager
+                .stop_session(&started.session_id, "client_released")
+                .await
+        );
+        released(&fixture.store).await;
+        assert!(!payload.exists(), "the rolling session retires its range");
+    }
+
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires the Linux FFmpeg fixture")]
+    #[tokio::test]
     async fn a_local_range_runs_under_its_own_request_and_settles_to_nothing() {
         use crate::playback_control::RenderState;
         plurx_core::testfixtures::require_ffmpeg();
@@ -866,10 +931,34 @@ mod engine {
             })
             .sum();
         assert_eq!(snapshot.payload_bytes, on_disk);
-        let rendered = range
-            .mark_rendered()
+        assert_eq!(range.payload_bytes().await, on_disk);
+
+        use crate::playback_control::{RollingControlHandle, RollingStartupPhase};
+        let control = RollingControlHandle::spawn_for_test("local-range-presentation");
+        let mut lease = control.snapshot().await.expect("a rolling lease");
+        lease.startup.phase = RollingStartupPhase::AwaitingPresentation;
+        crate::transcode::apply_test_local_rolling_lease(Arc::clone(&range), &lease)
             .await
-            .expect("the rendered report")
+            .expect("flow before presentation");
+        let checkpoint = range
+            .production
+            .files
+            .lock()
+            .await
+            .current()
+            .expect("a committed checkpoint");
+        assert!(!checkpoint.first_frame_rendered);
+
+        lease.startup.phase = RollingStartupPhase::Presented;
+        crate::transcode::apply_test_local_rolling_lease(Arc::clone(&range), &lease)
+            .await
+            .expect("flow after presentation");
+        let rendered = range
+            .production
+            .files
+            .lock()
+            .await
+            .current()
             .expect("a rendered checkpoint");
         assert!(rendered.first_frame_rendered);
         assert!(rendered.boundaries.begins_title && rendered.boundaries.eof);

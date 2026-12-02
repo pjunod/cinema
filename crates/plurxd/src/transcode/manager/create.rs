@@ -1114,6 +1114,8 @@ impl TranscodeManager {
                     priority,
                     plan,
                     initial_native_fel,
+                    #[cfg(unix)]
+                    false,
                     Some(prepared),
                 )
                 .await
@@ -1153,6 +1155,8 @@ impl TranscodeManager {
                     priority,
                     plan,
                     initial_native_fel,
+                    #[cfg(unix)]
+                    false,
                     #[cfg(target_os = "linux")]
                     None,
                 )
@@ -1269,6 +1273,8 @@ impl TranscodeManager {
                                     }
                                 }
                             }
+                            #[cfg(unix)]
+                            let index_pending = reason == LiveRecoveryReason::IndexPending;
                             let started = self
                                 .start_live_recovery_session(
                                     req,
@@ -1280,6 +1286,8 @@ impl TranscodeManager {
                                     priority,
                                     plan,
                                     initial_native_fel,
+                                    #[cfg(unix)]
+                                    index_pending,
                                     #[cfg(target_os = "linux")]
                                     None,
                                 )
@@ -1423,6 +1431,7 @@ impl TranscodeManager {
         priority: Priority,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
         initial_native_fel: bool,
+        #[cfg(unix)] index_pending: bool,
         #[cfg(target_os = "linux")] prepared_native_fel: Option<
             super::manager_start::PreparedNativeFelStart,
         >,
@@ -1535,6 +1544,12 @@ impl TranscodeManager {
                     req.split_audio,
                     req.rolling_hls_layout.as_ref(),
                     plan,
+                    #[cfg(unix)]
+                    index_pending.then_some(
+                        super::manager_local_range_start::LocalRangeTransport {
+                            transport: req.transport.as_deref(),
+                        },
+                    ),
                     #[cfg(target_os = "linux")]
                     prepared_native_fel,
                 )

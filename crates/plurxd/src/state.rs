@@ -1334,52 +1334,55 @@ impl AppState {
             cluster.directory(),
             Arc::clone(&store),
         );
+        let transcode = TranscodeManager::new(
+            Arc::clone(&store),
+            transcode_dir,
+            encoder_caps,
+            system.tone_map.selected(),
+        );
+        #[cfg(unix)]
+        let transcode = transcode.with_copy_observation_dir(copy_observation_dir.clone());
         let transcode = Arc::new(
-            TranscodeManager::new(
-                Arc::clone(&store),
-                transcode_dir,
-                encoder_caps,
-                system.tone_map.selected(),
-            )
-            .with_source_identity(node_id.clone(), sharing.accepted_drivers.boot_id())
-            .with_encoder_override(crate::transcoder_optimization::effective_override(&system))
-            .with_decoders(system.decoders.clone())
-            // Cloned from the policy this process installed, which happens in
-            // `probe_system` before this state is built. Handing it over makes
-            // the dependency visible in one place instead of being a global
-            // this manager reaches for at an unstated moment.
-            .with_diagnostic_policy(std::sync::Arc::new(
-                crate::decoder_health::diagnostic_policy().clone(),
-            ))
-            .with_measured_decoders(system.measured_decoders.clone())
-            .with_decode_probe(system.decode_probe_identity.clone())
-            .with_dv_strippable(system.dovi_rpu)
-            .with_dv_convertible(system.dolby_vision_convert)
-            .with_dovi_reshape(system.dovi_reshape)
-            .with_dovi_reshape_hardware(system.dovi_reshape_hardware.clone())
-            .with_dovi_passthrough(system.dovi_passthrough)
-            .with_dovi_passthrough_qsv(system.dovi_passthrough_qsv)
-            .with_hdr10_passthrough(system.hdr10_passthrough)
-            .with_hdr10_passthrough_qsv(system.hdr10_passthrough_qsv)
-            .with_hdr10_passthrough_vaapi(system.hdr10_passthrough_vaapi)
-            .with_metal_tone_map_parity(
-                system
-                    .tone_map
-                    .parity(plurx_core::transcode::Pipeline::VtToneMapMetal),
-            )
-            .with_cache_layout(
-                cache_dir.clone(),
-                runtime_cache.clone(),
-                subs_dir.clone(),
-                renditions,
-                system.ffmpeg_version.clone().unwrap_or_default(),
-                node_id.clone(),
-                Some(cluster.calls()),
-                Some(cluster.directory()),
-            )
-            .with_subtitle_jobs(Arc::clone(&jobs))
-            .with_serving_authority(cluster.authority())
-            .with_shared_cache(Arc::clone(&shared_cache)),
+            transcode
+                .with_source_identity(node_id.clone(), sharing.accepted_drivers.boot_id())
+                .with_encoder_override(crate::transcoder_optimization::effective_override(&system))
+                .with_decoders(system.decoders.clone())
+                // Cloned from the policy this process installed, which happens in
+                // `probe_system` before this state is built. Handing it over makes
+                // the dependency visible in one place instead of being a global
+                // this manager reaches for at an unstated moment.
+                .with_diagnostic_policy(std::sync::Arc::new(
+                    crate::decoder_health::diagnostic_policy().clone(),
+                ))
+                .with_measured_decoders(system.measured_decoders.clone())
+                .with_decode_probe(system.decode_probe_identity.clone())
+                .with_dv_strippable(system.dovi_rpu)
+                .with_dv_convertible(system.dolby_vision_convert)
+                .with_dovi_reshape(system.dovi_reshape)
+                .with_dovi_reshape_hardware(system.dovi_reshape_hardware.clone())
+                .with_dovi_passthrough(system.dovi_passthrough)
+                .with_dovi_passthrough_qsv(system.dovi_passthrough_qsv)
+                .with_hdr10_passthrough(system.hdr10_passthrough)
+                .with_hdr10_passthrough_qsv(system.hdr10_passthrough_qsv)
+                .with_hdr10_passthrough_vaapi(system.hdr10_passthrough_vaapi)
+                .with_metal_tone_map_parity(
+                    system
+                        .tone_map
+                        .parity(plurx_core::transcode::Pipeline::VtToneMapMetal),
+                )
+                .with_cache_layout(
+                    cache_dir.clone(),
+                    runtime_cache.clone(),
+                    subs_dir.clone(),
+                    renditions,
+                    system.ffmpeg_version.clone().unwrap_or_default(),
+                    node_id.clone(),
+                    Some(cluster.calls()),
+                    Some(cluster.directory()),
+                )
+                .with_subtitle_jobs(Arc::clone(&jobs))
+                .with_serving_authority(cluster.authority())
+                .with_shared_cache(Arc::clone(&shared_cache)),
         );
         transcode.register_playback_cache(&playback_cache);
         crate::subtitle_translation::runtime::register_playback_cache(

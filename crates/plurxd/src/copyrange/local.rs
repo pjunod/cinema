@@ -216,11 +216,6 @@ struct LocalRangeSettlement {
     retirement: Result<(), String>,
 }
 
-// Constructed by tests until a local VOD session attaches a range.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no local VOD session starts a range yet")
-)]
 impl LocalCopyRange {
     /// Run the head census and start the primary generation, both under the
     /// local playback's one foreground custody. Every refusal is the
@@ -472,6 +467,7 @@ impl LocalCopyRange {
     /// session's startup is protected from a time hold (its lease's
     /// `startup.protects_from_time_hold()`). The read bank holds or refills
     /// the source against it and presses as a rolling session does.
+    #[cfg(test)]
     pub(crate) async fn observe_control(
         &self,
         demand: crate::playback_control::PlaybackDemandSnapshot,
@@ -522,6 +518,11 @@ impl LocalCopyRange {
             live: self.is_live().await,
             ..snapshot
         }
+    }
+
+    /// Bytes in the committed payload held by the playback cache.
+    pub(crate) async fn payload_bytes(&self) -> u64 {
+        self.production.files.lock().await.payload_bytes()
     }
 
     /// Open an AV init or media object admitted by the committed inventory.
@@ -602,7 +603,7 @@ impl LocalCopyRange {
     }
 
     /// Stop producing. The session calls this the moment it retires;
-    /// [`Self::settle`] joins what it stopped.
+    /// [`Self::settle_for_rolling`] joins what it stopped.
     pub(crate) fn retire(&self) {
         self.production.retire();
     }
@@ -612,6 +613,7 @@ impl LocalCopyRange {
     /// payload, the manifests and the session's payload directory once it is
     /// empty. Returns how the range itself ended or, if it ended well, how
     /// its files went; a removal that fails beside a failed range is logged.
+    #[cfg(test)]
     pub(crate) async fn settle(&self) -> Result<(), String> {
         let settlement = self.settle_payload().await?;
         match (settlement.playback, settlement.retirement) {
