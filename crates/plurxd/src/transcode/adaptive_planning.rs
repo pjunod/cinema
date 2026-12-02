@@ -72,7 +72,7 @@ impl TranscodeManager {
     /// The worker keeps the original P owner active through this method and
     /// the prepared recipe capacity check. This method performs no source
     /// open, engine capture, or native probe.
-    pub(crate) async fn resolve_adaptive_encoding_from_probe(
+    pub(super) async fn resolve_adaptive_encoding_from_probe(
         &self,
         request: &SessionRequest,
         file: &plurx_core::domain::MediaFile,
