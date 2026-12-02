@@ -2265,6 +2265,88 @@ fn split_copy_request_follows_the_token_and_the_explicit_opt_out() {
     assert!(!request(serde_json::json!({"playback_id":"p","caps":plain})));
 }
 
+#[test]
+fn native_fel_retry_honors_negotiated_muxed_choice_on_the_worker() {
+    use crate::media_sessions::{CandidateCatalogContext, RemoteStartRequest};
+    use plurx_core::playback::candidate::{CandidateId, CandidateRoute};
+
+    let mut context = crate::transcode::continuous_test_candidate_context(
+        CandidateId::for_recipe_digest([7; 32]),
+        [7; 32],
+        2160,
+    );
+    context.selected_candidate.route = CandidateRoute::Remux;
+    for start in [0.0, 965.125] {
+        for (transports, opt_out, expected_split) in [
+            (vec!["hls", "hls-split-av-v1"], true, false),
+            (vec!["hls", "hls-split-av-v1"], false, true),
+            (vec!["hls"], false, true),
+        ] {
+            let mut body = serde_json::json!({
+                "playback_id": "native-fel-retry", "transport": "native", "quality_auto": true,
+                "copy": true, "aac": true, "preserve_dolby_vision": true, "start": start,
+                "caps": {"v": 2, "transports": transports, "hls_hevc_sample_entries": ["hev1"]}
+            });
+            if opt_out {
+                body["split_audio"] = serde_json::json!(false);
+            }
+            let create: CreateSession = serde_json::from_value(body).expect("native create body");
+            let caps = create.caps.clone().expect("validated fixture caps");
+            let mut request = create.into_request(42, 2160);
+            // Candidate review owns the conversion flag, independent of the layout.
+            if let crate::transcode::SessionKind::Copy {
+                convert_dolby_vision,
+                ..
+            } = &mut request.kind
+            {
+                *convert_dolby_vision = true;
+            }
+            let envelope = RemoteStartRequest {
+                retained_output_receiver: None,
+                retained_output: None,
+                candidate_catalog: Some(CandidateCatalogContext {
+                    catalog_query: None,
+                    caps,
+                    candidate: context.selected_candidate.clone(),
+                    binding: crate::media_pool::PlanningBinding {
+                        generation: 1,
+                        source_digest: "0".repeat(64),
+                    },
+                }),
+                candidate_id: Some(context.selected_candidate.id),
+                presentation_target: None,
+                decoder_caps: None,
+                protocol_version: crate::media_pool::PROTOCOL_VERSION,
+                incarnation_id: "00000000-0000-4000-8000-0000000000f3".into(),
+                principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                    user_id: 7,
+                },
+                source_size: 1000,
+                source_mtime: 1,
+                typeless_playlist: true,
+                library_channel: None,
+                request,
+            };
+            let mut wire: RemoteStartRequest = serde_json::from_slice(
+                &serde_json::to_vec(&envelope).expect("strict worker envelope"),
+            )
+            .expect("round trip worker envelope");
+            context.canonical_caps = wire.candidate_catalog.take().map(|catalog| catalog.caps);
+            wire.request.candidate_context = Some(Box::new(context.clone()));
+            assert!(wire.request.control_sequence.is_none());
+            assert!(
+                wire.request.rolling_hls_layout.is_none(),
+                "this is a fresh layout choice"
+            );
+            assert_eq!(
+                wire.request.native_fel_split_requested(),
+                expected_split,
+                "at {start} with opt-out {opt_out}"
+            );
+        }
+    }
+}
+
 /// The owner's admission and the ingress's placement prediction share this
 /// one rule, so a split copy offer is made exactly for the requests the owner
 /// would split (P62 S2 §3).
@@ -3975,21 +4057,18 @@ async fn negotiated_relay_uses_owner_local_acquisition_and_preserves_cached_mani
         .expect("publication")
         .result
         .expect("baseline");
-    let response = relay_local(
-        &fixture.state,
-        RelayRequest {
-            session_id: session.to_owned(),
-            resource: RelayResource::Playlist {
-                native: None,
-                subtitle: None,
-                acquisition_start_ms: Some(296_065),
-            },
-            deadline_unix_ms: resource_deadline_unix_ms(Instant::now() + Duration::from_secs(5))
-                .expect("deadline"),
-            headers: RelayHeaders::default(),
+    let request = RelayRequest {
+        session_id: session.to_owned(),
+        resource: RelayResource::Playlist {
+            native: None,
+            subtitle: None,
+            acquisition_start_ms: Some(296_065),
         },
-    )
-    .await;
+        deadline_unix_ms: resource_deadline_unix_ms(Instant::now() + Duration::from_secs(5))
+            .expect("deadline"),
+        headers: RelayHeaders::default(),
+    };
+    let response = relay_from_wire_for_test(&fixture.state, request).await;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(response.into_body(), 1_048_576)
         .await

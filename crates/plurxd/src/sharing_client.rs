@@ -142,6 +142,16 @@ pub(crate) struct PageQuery<'a> {
     pub limit: usize,
     pub browse: Option<plurx_core::sharing_catalogue::CatalogueSort>,
 }
+// Older catalogue receivers expect closed JSON shapes. The request header opts in.
+pub(crate) const ARTWORK_REVISION_HEADER: &str = "cinemashare-artwork-revision";
+pub(crate) const POSTER_REVISION_HEADER: &str = "x-plurx-poster-revision";
+pub(crate) fn valid_poster_revision(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Every additive capability this Cinema advertises as a Source.
 /// A Source that advertises this answers browse v2 page reads (`browse=2`,
 /// optional `sort`) with a `total` and per-item `resolution`. A receiver
@@ -232,6 +242,7 @@ pub(crate) struct PeerArtwork {
     pub bytes: axum::body::Bytes,
     pub digest: [u8; 32],
     pub mime: &'static str,
+    pub poster_revision: Option<String>,
 }
 pub(crate) struct PeerConnection {
     sender: SendRequest<Body>,
@@ -553,6 +564,9 @@ impl PeerConnection {
             if payload.is_some() {
                 request = request.header(header::CONTENT_TYPE, "application/json");
             }
+            if matches!(budget, ResponseBudget::Catalogue) {
+                request = request.header(ARTWORK_REVISION_HEADER, "1");
+            }
             let request = request
                 .body(
                     payload
@@ -697,6 +711,12 @@ impl PeerConnection {
                 "image/webp" => "image/webp",
                 _ => return Err(PeerError::InvalidResponse),
             };
+            let poster_revision = headers
+                .get(POSTER_REVISION_HEADER)
+                .filter(|_| headers.get_all(POSTER_REVISION_HEADER).iter().count() == 1)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| valid_poster_revision(value))
+                .map(str::to_owned);
             let mut body = response.into_body();
             let mut bytes = Vec::with_capacity(len);
             while let Some(frame) = body.frame().await {
@@ -717,6 +737,7 @@ impl PeerConnection {
                 bytes: axum::body::Bytes::from(bytes),
                 digest,
                 mime,
+                poster_revision,
             })
         })
         .await

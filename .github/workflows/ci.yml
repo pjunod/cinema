@@ -574,8 +574,11 @@ jobs:
     # only runs when the diff can reach it; qualification and queue runs force
     # the complete fan-out.
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true')
-    # The 20-GiB unit container shares a capacity-one build slot on a nonvoter.
-    runs-on: [ci-nonvoter-heavy-amd64]
+    # The bounded daemon suite joins an IPv4 multicast group. Stock Docker
+    # carriers advertise both roles, while Firecracker advertises one per lease.
+    # Only official-image defines a partition. Guard that lookup before using
+    # the heavy-only route for core and Store, which skip daemon binary tests.
+    runs-on: ${{ fromJSON(needs.scope.outputs.execution_mode == 'official-image' && (matrix.partition == 'core' || matrix.partition == 'store') && '["ci-nonvoter-heavy-amd64"]' || '["ci-nonvoter-heavy-amd64","ci-nonvoter-compile-amd64"]') }}
     # Private, smoke-tested CI target; never expose the management credential.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
@@ -627,7 +630,7 @@ jobs:
           done
       - name: Capture mounted runner workspace owner
         run: |
-          # Forgejo v13.1.0 provisions paired random job volumes and deletes
+          # Forgejo provisions paired random job volumes and deletes
           # both on cleanup (BindWorkdir=false, ReuseContainers=false).
           # Persistent host binds still require their actual non-root owner.
           ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
@@ -645,8 +648,9 @@ jobs:
               work, act = direct(workspace), direct(act_path)
               if work is None or act is None or work[0] == act[0]:
                   return False
-              match = re.fullmatch(r"/var/lib/docker/volumes/([0-9a-f]{32})/_data", work[3])
-              if match is None or act[3] != "/var/lib/docker/volumes/" + match[1] + "-env/_data":
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
                   return False
               try:
                   wi, ai = work.index("-"), act.index("-")
@@ -1479,7 +1483,7 @@ jobs:
           done
       - name: Capture mounted runner workspace owner
         run: |
-          # Forgejo v13.1.0 provisions paired random job volumes and deletes
+          # Forgejo provisions paired random job volumes and deletes
           # both on cleanup (BindWorkdir=false, ReuseContainers=false).
           # Persistent host binds still require their actual non-root owner.
           ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
@@ -1497,8 +1501,9 @@ jobs:
               work, act = direct(workspace), direct(act_path)
               if work is None or act is None or work[0] == act[0]:
                   return False
-              match = re.fullmatch(r"/var/lib/docker/volumes/([0-9a-f]{32})/_data", work[3])
-              if match is None or act[3] != "/var/lib/docker/volumes/" + match[1] + "-env/_data":
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
                   return False
               try:
                   wi, ai = work.index("-"), act.index("-")
@@ -1550,16 +1555,43 @@ jobs:
           ffmpeg -version
       - name: Run real-daemon activation and activity contracts
         if: needs.scope.outputs.measure_coverage != 'true'
-        run: make cluster-daemon-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The real custody store needs a durable filesystem. The container's
+          # /tmp may be overlay or tmpfs; use a private directory on the job volume.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d -- "$workspace/.plurx-cluster-daemon.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")
+          printf 'Daemon fixture filesystem: %s (magic %s)\n' "$filesystem" "$magic"
+          # Match the Linux allowlist in resource_custody/storage.rs.
+          case "$magic" in
+            ef53|58465342|9123683e|2fc12fc1) ;;
+            *) echo "::error::The job volume cannot hold the daemon custody fixture"; exit 1 ;;
+          esac
+          TMPDIR="$scratch" make cluster-daemon-check
       - name: Run real-daemon contracts with coverage
         if: needs.scope.outputs.measure_coverage == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          coverage_work="$(mktemp -d "$RUNNER_TEMP/daemon-coverage.XXXXXX")"
-          trap 'rm -rf -- "$coverage_work"' EXIT
+          # The instrumented real-daemon fixture has the same custody requirement.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d -- "$workspace/.plurx-cluster-daemon.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")
+          printf 'Daemon fixture filesystem: %s (magic %s)\n' "$filesystem" "$magic"
+          case "$magic" in
+            ef53|58465342|9123683e|2fc12fc1) ;;
+            *) echo "::error::The job volume cannot hold the daemon custody fixture"; exit 1 ;;
+          esac
+          export TMPDIR="$scratch"
+          coverage_work="$scratch/coverage"
+          mkdir -- "$coverage_work"
           make cluster-daemon-check CARGO="python3 -m validation.coverage_profiles capture --work '$coverage_work' --"
-          python3 -m validation.coverage_profiles export --work "$coverage_work"             --output target/validation/daemon-coverage/coverage.lcov
+          python3 -m validation.coverage_profiles export --work "$coverage_work" \
+            --output target/validation/daemon-coverage/coverage.lcov
           python3 -m validation.coverage_report stamp target/validation/daemon-coverage/coverage.lcov daemon
       - name: Retain coverage from real-daemon contracts
         if: needs.scope.outputs.measure_coverage == 'true'
@@ -1634,7 +1666,7 @@ jobs:
           done
       - name: Capture mounted runner workspace owner
         run: |
-          # Forgejo v13.1.0 provisions paired random job volumes and deletes
+          # Forgejo provisions paired random job volumes and deletes
           # both on cleanup (BindWorkdir=false, ReuseContainers=false).
           # Persistent host binds still require their actual non-root owner.
           ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
@@ -1652,8 +1684,9 @@ jobs:
               work, act = direct(workspace), direct(act_path)
               if work is None or act is None or work[0] == act[0]:
                   return False
-              match = re.fullmatch(r"/var/lib/docker/volumes/([0-9a-f]{32})/_data", work[3])
-              if match is None or act[3] != "/var/lib/docker/volumes/" + match[1] + "-env/_data":
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
                   return False
               try:
                   wi, ai = work.index("-"), act.index("-")
@@ -1804,7 +1837,7 @@ jobs:
           done
       - name: Capture mounted runner workspace owner
         run: |
-          # Forgejo v13.1.0 provisions paired random job volumes and deletes
+          # Forgejo provisions paired random job volumes and deletes
           # both on cleanup (BindWorkdir=false, ReuseContainers=false).
           # Persistent host binds still require their actual non-root owner.
           ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
@@ -1822,8 +1855,9 @@ jobs:
               work, act = direct(workspace), direct(act_path)
               if work is None or act is None or work[0] == act[0]:
                   return False
-              match = re.fullmatch(r"/var/lib/docker/volumes/([0-9a-f]{32})/_data", work[3])
-              if match is None or act[3] != "/var/lib/docker/volumes/" + match[1] + "-env/_data":
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
                   return False
               try:
                   wi, ai = work.index("-"), act.index("-")

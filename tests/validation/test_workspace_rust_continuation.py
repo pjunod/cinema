@@ -214,3 +214,48 @@ test deliberately_skipped ... ignored
         with patch.object(proof.retention, 'digest', return_value='f' * 64):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(current, proof.HISTORICAL_JOBS)
+
+    def test_reviewed_docker_volume_ownership_workflow_preserves_the_pinned_recipe(self):
+        previous = proof.retention.git_bytes(
+            '7ee9ddfec4a2c882e3f843425bf5769662135f1e', '.github/workflows/ci.yml',
+        )
+        current = mirror_guard.read_file('.github/workflows/ci.yml', binary=True)
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        guard = b'/(?:var/lib/docker|docker)/volumes/'
+        self.assertEqual(current.count(guard), 4)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(
+                current.replace(guard, b'/(?:var/lib/docker|another-disk)/volumes/', 1),
+            )
+
+    def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
+        raw = mirror_guard.read_file('.github/workflows/ci.yml', binary=True)
+        projected = proof.selected_preflight_projection(raw)
+        baseline = proof.retention.git_bytes(
+            proof.DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, '.github/workflows/ci.yml',
+        )
+        fixture = proof.job_body(baseline, 'cluster_daemon', 'web_layout')
+        self.assertIn(b'TMPDIR="$scratch" make cluster-daemon-check', fixture)
+        self.assertEqual(proof.job_body(projected, 'cluster_daemon', 'web_layout'), fixture)
+
+        instrumented = proof.job_body(raw, 'cluster_daemon', 'web_layout').split(
+            b'      - name: Run real-daemon contracts with coverage\n', 1,
+        )[1]
+        self.assertIn(b'export TMPDIR="$scratch"\n', instrumented)
+        self.assertIn(b"stat -f -c '%t %T' -- \"$scratch\"", instrumented)
+
+        for old, new in (
+            (b'TMPDIR="$scratch" make cluster-daemon-check\n', b'make cluster-daemon-check\n'),
+            (b'export TMPDIR="$scratch"\n', b'export TMPDIR="$RUNNER_TEMP"\n'),
+            (b"matrix.partition == 'store'", b"matrix.partition == 'daemon'"),
+        ):
+            self.assertEqual(raw.count(old), 1)
+            with self.subTest(old=old), self.assertRaises(receipts.ReceiptError):
+                proof.selected_preflight_projection(raw.replace(old, new, 1))
+
+        for invalid_baseline in (None, b'changed coverage-off recipe'):
+            with self.subTest(baseline=invalid_baseline), patch.object(
+                proof.retention, 'git_bytes', return_value=invalid_baseline,
+            ), self.assertRaisesRegex(receipts.ReceiptError, 'Reviewed uninstrumented coverage baseline'):
+                proof.selected_preflight_projection(raw)

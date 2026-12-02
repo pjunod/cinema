@@ -131,6 +131,9 @@ pub enum BootstrapCommand {
         package: PathBuf,
         #[arg(long)]
         no_start: bool,
+        /// Start the managed daemon after upgrade even if it was stopped.
+        #[arg(long, conflicts_with = "no_start")]
+        start: bool,
         #[arg(long)]
         preflight: bool,
     },
@@ -211,13 +214,16 @@ pub fn control_entry() -> i32 {
         return emit_with_recovery(crate::source_install::run(candidate));
     }
     if let ControlCommand::Bootstrap { command } = &cli.command {
-        let (package, no_start, source, preflight) = match command {
-            BootstrapCommand::Macos { package, no_start } => (package, no_start, false, false),
+        let (package, no_start, start, source, preflight) = match command {
+            BootstrapCommand::Macos { package, no_start } => {
+                (package, no_start, false, false, false)
+            }
             BootstrapCommand::MacosSource {
                 package,
                 no_start,
+                start,
                 preflight,
-            } => (package, no_start, true, *preflight),
+            } => (package, no_start, *start, true, *preflight),
         };
         if cli.installation.is_some() {
             return emit(Err(Error::new(
@@ -236,7 +242,7 @@ pub fn control_entry() -> i32 {
             }));
         }
         let installed = if source {
-            native::bootstrap_source_package(package, *no_start)
+            native::bootstrap_source_package(package, *no_start, start)
         } else {
             native::bootstrap_package(package, *no_start)
         };

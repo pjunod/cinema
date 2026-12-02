@@ -501,6 +501,7 @@ impl TranscodeManager {
 
     /// The saved choices, display and ordinary copy that decide a processed
     /// destination, for the catalogue and for the item window's Picture row.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn processed_destination_inputs<'a>(
         snapshot: &'a plurx_core::store::PlaybackPlanningSnapshot,
         display: Option<&plurx_core::playback::caps::DisplayCaps>,

@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-30, plurx has 455 routes declared by the ordinary listener's
+As of 2026-11-30, plurx has 456 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 455 routes across the registered routers.
+plurx has 456 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -3244,7 +3244,7 @@ The preparation status read and the enhancement Prepare request require an authe
 |---|---|---|
 | GET | `/api/v1/files/{id}/preparation` | Read-only per-file preparation facts; authenticated viewers, no work enqueued |
 | POST | `/api/v1/files/{id}/enhancements/prepare` | Asks for the file's Dolby Vision title scan ahead of play (the item window's Prepare); authenticated viewers. 202 `requested` with `expires_at_ms` (12 h), 200 `joined`, `running` (with `job`) or `ready`; 409 `enhancement_not_applicable`, `title_analysis_settled`, `source_changed` or `item_offloaded`; 503 `prepare_queue_full` with a retry |
-| GET | `/api/v1/enhancement-work/{job_id}` | The job view behind View job; authenticated viewers. Dolby Vision title-scan and F+ refit jobs only, on a file the caller can open (404 otherwise): `{job_id, title, state, item{id, title}, file_id, stages[{id (requested · queued · running · recorded · failed · cancelled), label, state (done · current · todo), detail?, at_ms?}], unlocks, fallback, admin}`. `admin` is `{node_id, last_error_code, cancellable}` for an admin and `null` otherwise; cancelling uses the admin job routes |
+| GET | `/api/v1/enhancement-work/{job_id}` | The job view behind View job; authenticated viewers. Dolby Vision title-scan and F+ refit jobs only, on a file the caller can open (404 otherwise): `{job_id, title, state, item{id, title}, file_id, stages[{id (requested · queued · running · recorded · failed · cancelled), label, state (done · current · todo), detail?, at_ms?}], unlocks, fallback, admin}`. `admin` is `{node_id, last_error_code, cancellable, prioritizable}` for an admin and `null` otherwise. Actions use the admin job routes |
 | POST | `/api/v1/files/{id}/analysis` | Durably requests analysis for one or both components. 202 |
 | GET | `/api/v1/analysis/summary` | Counters plus a queue-health verdict |
 | GET | `/api/v1/analysis/coverage` | This node's index coverage measurement: the one running (progress) and the last result |
@@ -3995,6 +3995,7 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | PUT | `/api/v1/cluster/work/storage-domains` | admin | Array of `{library_id, root_path, domain_id}` saves the desired revision immediately, at most 256 roots / 64 KiB. Empty IDs are omitted for the global fallback. Returns 200 with `saved`, `revision`, `applied`, latest `pending`, `waiting_on` and `waiting_total`; 400 for invalid input or a stale library root. Eligible nodes apply atomically when affected jobs and disturbed-domain readers no longer depend on the previous mapping. [Apply status](server/STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md) |
 | GET | `/api/v1/cluster/jobs` | admin | Optional `state`, `kind`, `node_id`, `limit` (1–100; default 100), and `cursor` query parameters; owner/destination filtering precedes pagination; at most 100 durable job summaries, bounded counts, next cursor and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
 | GET | `/api/v1/cluster/jobs/{id}` | admin | Durable summary, latest 16 attempts and first 100 interests. `more_waiters` identifies truncation. Add `?explain=true` to sample the first blocking store claim predicate on the serving node. An empty block with `evaluated=true` means these predicates passed. Placement, physical capability and turn arbitration are checked separately. |
+| POST | `/api/v1/cluster/jobs/{id}/prioritize` | admin | Idempotently raises a queued Dolby Vision title-scan or F+ refit job ahead of ordinary maintenance. The original job, interests, retry timing and resource admission still apply. Returns `{id, prioritized}` on success, 404 for other work and 409 when the job cannot be prioritized |
 | POST | `/api/v1/cluster/jobs/{id}/cancel` | admin | Idempotent cooperative cancellation; running children retain reservations until joined or expired |
 | POST | `/api/v1/cluster/jobs/{id}/retry` | admin | JSON `request_id` UUID identifies one deliberate retry; failed/cancelled core work creates a fresh admin interest or fragment analysis generation. Preserve the UUID across transport retries; active work returns conflict |
 | GET | `/api/v1/cluster/nodes` | admin | Live roster, capacity, protocol range, per-node readiness |

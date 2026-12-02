@@ -95,6 +95,9 @@ use plurx_core::{
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::state::box_background_work;
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -149,6 +152,28 @@ async fn drive_playback_admission<T>(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn prioritized_enhancement_page(
+    state: &AppState,
+    after: &str,
+) -> Result<
+    Vec<plurx_core::store::background_jobs::PrioritizedEnhancementJob>,
+    plurx_core::error::StoreError,
+> {
+    let now = now_ms();
+    let jobs = state
+        .store
+        .prioritized_enhancement_jobs(&state.node_id, after, now)
+        .await?;
+    if jobs.is_empty() && !after.is_empty() {
+        return state
+            .store
+            .prioritized_enhancement_jobs(&state.node_id, "", now)
+            .await;
+    }
+    Ok(jobs)
+}
+
 pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     #[cfg(target_os = "linux")]
     title_work::initialize_native_fel_backend(&state).await;
@@ -161,6 +186,10 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut title_cursor = plurx_core::store::dv_title_jobs::TitleMaintenanceCursor::default();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut prepared = title_work::PreparedCursor::default();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut prioritized_after = String::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut prefer_prioritized = true;
     // The F+ fit shares the title lane: it starts only when no title scan
     // does, and either one yields to ordinary probes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -174,8 +203,6 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels_after = 0;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let levels_backoff = levels_work::Backoff::default();
     #[cfg(target_os = "linux")]
     let mut live_title_after = 0;
     loop {
@@ -216,13 +243,15 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         #[cfg(target_os = "linux")]
         if title.is_none() && !shutdown.is_cancelled() {
             let requested = state.transcode.playback_qualification_requested();
-            let admission = title_work::TitleTask::start(
-                &state,
-                &boot,
-                &mut title_cursor,
-                &mut live_title_after,
-                title_work::TitleDispatch::Playback,
-            );
+            let admission = box_background_work(|| {
+                title_work::TitleTask::start(
+                    &state,
+                    &boot,
+                    &mut title_cursor,
+                    &mut live_title_after,
+                    title_work::TitleDispatch::Playback,
+                )
+            });
             match drive_playback_admission(admission, requested, &mut refit, &shutdown).await {
                 Some(Ok(work)) => title = work,
                 Some(Err(error)) => {
@@ -268,13 +297,15 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         #[cfg(target_os = "linux")]
         if title.is_none() && refit.is_none() && !yielded && !shutdown.is_cancelled() {
             if let Some(file_id) = state.transcode.take_due_native_fel_prewarm() {
-                match title_work::TitleTask::start(
-                    &state,
-                    &boot,
-                    &mut title_cursor,
-                    &mut live_title_after,
-                    title_work::TitleDispatch::NativePrewarm(file_id),
-                )
+                match box_background_work(|| {
+                    title_work::TitleTask::start(
+                        &state,
+                        &boot,
+                        &mut title_cursor,
+                        &mut live_title_after,
+                        title_work::TitleDispatch::NativePrewarm(file_id),
+                    )
+                })
                 .await
                 {
                     Ok(work) => title = work,
@@ -288,14 +319,16 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if title.is_none() && refit.is_none() && !yielded && !shutdown.is_cancelled() {
             match prepared.next(state.store.as_ref(), now_ms()).await {
-                Ok(Some(file_id)) => match title_work::TitleTask::start(
-                    &state,
-                    &boot,
-                    &mut title_cursor,
-                    #[cfg(target_os = "linux")]
-                    &mut live_title_after,
-                    title_work::TitleDispatch::Prepared(file_id),
-                )
+                Ok(Some(file_id)) => match box_background_work(|| {
+                    title_work::TitleTask::start(
+                        &state,
+                        &boot,
+                        &mut title_cursor,
+                        #[cfg(target_os = "linux")]
+                        &mut live_title_after,
+                        title_work::TitleDispatch::Prepared(file_id),
+                    )
+                })
                 .await
                 {
                     Ok(Some(work)) => title = Some(work),
@@ -335,29 +368,99 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             && !published
             && !shutdown.is_cancelled()
         {
-            match title_work::TitleTask::start(
-                &state,
-                &boot,
-                &mut title_cursor,
-                #[cfg(target_os = "linux")]
-                &mut live_title_after,
-                title_work::TitleDispatch::Maintenance,
-            )
-            .await
-            {
-                Ok(work) => title = work,
-                Err(error) => tracing::warn!(%error,"title demand unavailable"),
+            // Admin priority applies at the ordinary maintenance boundary.
+            // Leave a maintenance turn after a successful prioritized dispatch.
+            if prefer_prioritized {
+                match prioritized_enhancement_page(&state, &prioritized_after).await {
+                    Ok(jobs) => {
+                        let kinds = if jobs.first().is_some_and(|job| job.kind == JobKind::DvRefit)
+                        {
+                            [JobKind::DvRefit, JobKind::DvTitleScan]
+                        } else {
+                            [JobKind::DvTitleScan, JobKind::DvRefit]
+                        };
+                        for kind in kinds {
+                            if !jobs.iter().any(|job| job.kind == kind) {
+                                continue;
+                            }
+                            match kind {
+                                JobKind::DvTitleScan => match box_background_work(|| {
+                                    title_work::TitleTask::start(
+                                        &state,
+                                        &boot,
+                                        &mut title_cursor,
+                                        #[cfg(target_os = "linux")]
+                                        &mut live_title_after,
+                                        title_work::TitleDispatch::Prioritized(&jobs),
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(work) => title = work,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "prioritized title demand unavailable")
+                                    }
+                                },
+                                JobKind::DvRefit => match box_background_work(|| {
+                                    refit_work::RefitTask::start_turn(
+                                        &state,
+                                        &boot,
+                                        &mut refit_after,
+                                        Some(&jobs),
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(work) => refit = work,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "prioritized F+ demand unavailable")
+                                    }
+                                },
+                                _ => {}
+                            }
+                            if title.is_some() || refit.is_some() {
+                                break;
+                            }
+                        }
+                        prioritized_after = title
+                            .as_ref()
+                            .map(|task| &task.job_id)
+                            .or_else(|| refit.as_ref().map(|task| &task.job_id))
+                            .or_else(|| jobs.last().map(|job| &job.id))
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "prioritized enhancement work unavailable")
+                    }
+                }
             }
-            if title.is_none() {
+            prefer_prioritized = title.is_none() && refit.is_none();
+            if title.is_none() && refit.is_none() {
+                match box_background_work(|| {
+                    title_work::TitleTask::start(
+                        &state,
+                        &boot,
+                        &mut title_cursor,
+                        #[cfg(target_os = "linux")]
+                        &mut live_title_after,
+                        title_work::TitleDispatch::Maintenance,
+                    )
+                })
+                .await
+                {
+                    Ok(work) => title = work,
+                    Err(error) => tracing::warn!(%error,"title demand unavailable"),
+                }
+            }
+            if title.is_none() && refit.is_none() {
                 match refit_work::RefitTask::start(&state, &boot, &mut refit_after).await {
                     Ok(work) => refit = work,
                     Err(error) => tracing::warn!(%error, "F+ demand unavailable"),
                 }
             }
             if title.is_none() && refit.is_none() && levels.is_none() {
-                match levels_work::LevelsTask::start(&state, &mut levels_after, &levels_backoff)
-                    .await
-                {
+                match levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await {
                     Ok(work) => levels = work,
                     Err(error) => tracing::warn!(%error, "DV levels demand unavailable"),
                 }
@@ -841,8 +944,9 @@ async fn execute(
 /// collector. Cooperative completion joins the original child and pipes.
 /// Abrupt Drop retains the original admission in their actual cleanup tasks
 /// and persistently fences readiness as Unknown; it proves no native absence.
-/// This is the runner for admitted work with no job row (and so no source
-/// fence); `run_source_admitted_probe` adds the fence for job-owned scans.
+/// Non-Linux source scans and cancellation tests use this runner. Linux
+/// source scans use the pause controller in `run_source_admitted_probe`.
+#[cfg(any(test, not(target_os = "linux")))]
 async fn run_admitted_probe<F, T, E>(
     transcode: &crate::transcode::TranscodeManager,
     admission: &Arc<crate::transcode::FragmentAdmission>,

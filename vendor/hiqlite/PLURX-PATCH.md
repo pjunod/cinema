@@ -85,10 +85,14 @@ made-up URL and prevents the fork from being declared fully tracked.
   Its quorum-read and local-apply stages share the original absolute one-second
   deadline. Slow observations (at least 100 ms) carry the phase, pending read
   index and local applied index; the final leadership checks and required apply
-  wait are preserved. Slow state-machine applications report only Raft index,
-  term, elapsed milliseconds and a static operation class, never SQL or binds.
+  wait are preserved. Slow state-machine applications report the Raft index, term, duration and
+  operation class, including analysis enqueue and background-job lease renewal.
+  For SQL writes the warning fingerprints a bounded structural sample, identifies
+  its first recognized schema word and flags partial coverage. Bind values and
+  literal contents are excluded from the fingerprint.
   Files: `src/client/mgmt.rs`, `src/client/mod.rs`, `src/network/api.rs`,
-  `src/query/rows.rs`, `src/store/state_machine/sqlite/state_machine.rs`.
+  `src/query/rows.rs`, `src/store/state_machine/sqlite/state_machine.rs`,
+  `src/store/state_machine/sqlite/state_machine/apply_diagnostics.rs`.
 
 - The SQLite snapshot builder and installer publish process-local, lock-free
   duration histograms through `Client::local_db_snapshot_metrics`. Explicit

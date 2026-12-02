@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.split-audio-prepared-attachment"
+commits = ["6f3e2c883f8c1cf0fff5b4218e50d8e59e94c37c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "confirmSplitAudio(successor.currentTracks)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedSwitchMeasurementTest.kt"
+test_anchor = "fun preparedPlayerSwapsRefreshConfirmedAudioFromTheNewAttachment()"

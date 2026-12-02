@@ -175,12 +175,15 @@ function enhancementWorkHtml(w){
     s.detail?`<span class="d">${esc(s.detail)}</span>`:""}</span><span class="r">${esc(when(s.at_ms))}</span></li>`).join("")}</ol>`;
   const admin=w.admin?`<dt>Node</dt><dd>${esc(w.admin.node_id||"Unassigned")}</dd>${
     w.admin.last_error_code?`<dt>Last error</dt><dd>${esc(w.admin.last_error_code)}</dd>`:""}`:"";
-  const cancel=w.admin&&w.admin.cancellable
-    ?`<button class="ghost sm" onclick='cancelEnhancementWork(${esc(JSON.stringify(w.job_id))},this)'>Cancel job</button>`:"";
+  const id=esc(JSON.stringify(w.job_id));
+  const prioritize=w.admin?.prioritizable
+    ?`<button class="ghost sm" onclick='changeEnhancementWork(${id},"prioritize",this)'>Prioritize</button>`:"";
+  const cancel=w.admin?.cancellable
+    ?`<button class="ghost sm" onclick='changeEnhancementWork(${id},"cancel",this)'>Cancel job</button>`:"";
   return `<section class="enh-work"><div class="prep-eyebrow">BACKGROUND JOB</div><h1>${esc(w.title)}</h1>
     <p class="muted"><a href="#/item/${encodeURIComponent(w.item.id)}">${esc(w.item.title)}</a></p>${stages}
     <dl class="specs"><dt>Unlocks</dt><dd>${esc(w.unlocks)}</dd><dt>If it fails</dt><dd>${esc(w.fallback)}</dd>${admin}</dl>
-    ${cancel}</section>`;
+    ${prioritize}${cancel}</section>`;
 }
 async function viewEnhancementWork(jobId,generation=PAGE_RENDER_GENERATION){
   const route=`#/enhancement-work/${jobId}`;
@@ -198,10 +201,21 @@ async function viewEnhancementWork(jobId,generation=PAGE_RENDER_GENERATION){
   };
   if(await paint()) setPageTimer(paint,DV_PROGRESS_POLL_MS,generation);
 }
-async function cancelEnhancementWork(jobId,btn){
-  if(btn) btn.disabled=true;
-  try{ await api(`/cluster/jobs/${encodeURIComponent(jobId)}/cancel`,{method:"POST",body:{}}); toast("Job cancelled"); render(); }
-  catch(error){ toast(error.message||"Couldn’t cancel the job"); if(btn) btn.disabled=false; }
+async function changeEnhancementWork(jobId,action,button){
+  const prioritize=action==="prioritize";
+  if(!prioritize&&action!=="cancel") return;
+  button.disabled=true;
+  try{
+    const id=encodeURIComponent(jobId);
+    const request={method:"POST",body:{}};
+    if(prioritize) await api(`/cluster/jobs/${id}/prioritize`,request);
+    else await api(`/cluster/jobs/${id}/cancel`,request);
+    toast(prioritize?"Job prioritized":"Job cancelled");
+    if(location.hash===`#/enhancement-work/${jobId}`) render();
+  } catch(error){
+    toast(error.message||(prioritize?"Couldn’t prioritize the job":"Couldn’t cancel the job"));
+    button.disabled=false;
+  }
 }
 function specBlock(f){
   const auds=f.audio_streams||[], subs=f.subtitle_streams||[];

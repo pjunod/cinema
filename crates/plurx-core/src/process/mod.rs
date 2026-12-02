@@ -29,7 +29,7 @@ pub use priority::{ChildClass, ChildWork};
 use std::io;
 
 /// Shared scanner/producer resolution: explicit nonempty operator paths win;
-/// packaged macOS/Windows tools are ordinary executable siblings; an unbundled
+/// packaged tools can come from a private runtime directory; an unbundled
 /// process retains PATH lookup. The optional directory makes this same policy
 /// usable by hosts with an already-resolved executable location.
 pub fn resolve_media_tool(
@@ -59,7 +59,12 @@ pub fn media_tool_bin(name: &str, override_value: Option<String>) -> String {
     let executable = std::env::current_exe().ok();
     #[cfg(any(windows, target_os = "macos"))]
     let directory = executable.as_deref().and_then(std::path::Path::parent);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    let directory = {
+        let cinema = std::path::Path::new("/usr/lib/plurx/cinema-jellyfin");
+        (cinema.join("ffmpeg").is_file() && cinema.join("ffprobe").is_file()).then_some(cinema)
+    };
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let directory = None;
     resolve_media_tool(override_value, name, directory)
 }
