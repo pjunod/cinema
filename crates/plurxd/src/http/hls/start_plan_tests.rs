@@ -64,12 +64,12 @@ fn reads(applied: &AppliedView, reason: &str) -> u64 {
 async fn bounded_create_ingress_keeps_missing_and_capacity_refusal_distinct() {
     let (store, file) = planned_source().await;
     let applied = AppliedView::authority(Arc::clone(&store));
-    let plan = bounded_ingress_plan(&applied, file)
+    let plan = bounded_ingress_plan(&applied, file, None)
         .await
         .expect("bounded planning")
         .expect("existing source");
     assert_eq!(plan.snapshot.file.id, file);
-    assert!(bounded_ingress_plan(&applied, file + 1)
+    assert!(bounded_ingress_plan(&applied, file + 1, None)
         .await
         .expect("bounded missing source")
         .is_none());
@@ -81,7 +81,7 @@ async fn bounded_create_ingress_keeps_missing_and_capacity_refusal_distinct() {
         .await
         .expect("persist input outside this planner projection");
     assert!(matches!(
-        bounded_ingress_plan(&applied, file).await,
+        bounded_ingress_plan(&applied, file, None).await,
         Err(IngressPlanningRefusal::Capacity)
     ));
 }

@@ -2883,7 +2883,7 @@ async fn media_offer_reports_resolved_pipeline_without_gating_unresolved_candida
         "unverified interlace declines GPU"
     );
     let offer = manager
-        .media_offer_probe(&file, 1080, 0.0, None, None, false)
+        .media_offer_probe(&file, 1080, 0.0, None, None, false, None)
         .await
         .expect("offer");
     assert_eq!(
@@ -2920,7 +2920,7 @@ async fn media_offer_reports_resolved_pipeline_without_gating_unresolved_candida
         .await
         .is_err());
     let unresolved = manager
-        .media_offer_probe(&file, 1080, 0.0, None, None, false)
+        .media_offer_probe(&file, 1080, 0.0, None, None, false, None)
         .await
         .expect("existing fallback still offers");
     assert!(unresolved.pipeline.is_empty());

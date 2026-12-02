@@ -601,11 +601,12 @@ impl PlanningBinding {
     }
 
     pub(crate) fn from_snapshot(snapshot: &plurx_core::store::PlaybackPlanningSnapshot) -> Self {
-        let encoded = serde_json::to_vec(&Self::snapshot_inputs(snapshot))
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, &Self::snapshot_inputs(snapshot))
             .expect("source snapshot serializes");
         Self {
             generation: snapshot.generation,
-            source_digest: hex::encode(Sha256::digest(encoded)),
+            source_digest: hex::encode(digest.finalize()),
         }
     }
 
@@ -3336,7 +3337,13 @@ pub(crate) async fn local_quality_catalog(
                     .await?;
                     (&*peer_plan.snapshot, Some(peer_plan.binding.clone()))
                 }
-                CatalogSource::Quorum(Some(_)) => {
+                CatalogSource::Quorum(Some(_))
+                    if cfg!(all(
+                        target_os = "linux",
+                        target_arch = "x86_64",
+                        target_env = "gnu"
+                    )) =>
+                {
                     use plurx_core::store::BoundedPlaybackPlanningSnapshot;
                     quorum_snapshot = match state
                         .quality_store()
@@ -3357,7 +3364,7 @@ pub(crate) async fn local_quality_catalog(
                     };
                     (&quorum_snapshot, None)
                 }
-                CatalogSource::Quorum(None) | CatalogSource::Stored(None) => {
+                CatalogSource::Quorum(_) | CatalogSource::Stored(None) => {
                     quorum_snapshot = state
                         .quality_store()
                         .playback_planning_snapshot(
@@ -3543,58 +3550,16 @@ pub(crate) async fn prepared_vod_owner(
 
 pub(crate) async fn local_offer(state: &AppState, request: &MediaOfferRequest) -> MediaOffer {
     #[cfg(target_os = "linux")]
-    if let Some(query) = request.finite_service.as_ref().filter(|query| {
+    let finite_query = request.finite_service.as_ref().filter(|query| {
         request.start_millis == 0
             && !request.hdr10
             && request.subtitle_index.is_none()
             && query.planning_generation >= 0
             && query.planning_source_digest != [0; 32]
-    }) {
-        let request_digest = query.observation_key(
-            request.file_id,
-            request.source_size,
-            request.source_mtime,
-            request.target_height,
-            request.audio_index,
-        );
-        if let Some(runtime) = state
-            .resource_runtime
-            .as_ref()
-            .filter(|runtime| runtime.finite_placement_hint(request_digest).is_some())
-        {
-            let base = base_local_offer(state, request);
-            let corroborate = state.store.bounded_playback_planning_snapshot(
-                request.file_id,
-                &crate::transcode::QUALITY_PLANNING_KEYS,
-            );
-            tokio::pin!(base, corroborate);
-            // The speculative lookup may finish on the existing offer's
-            // time. Once the ordinary result is ready it owns the reply.
-            return tokio::select! {
-                biased;
-                snapshot = &mut corroborate => {
-                    let binding_matches = match snapshot {
-                        Ok(plurx_core::store::BoundedPlaybackPlanningSnapshot::Found(snapshot)) => {
-                            snapshot.generation == query.planning_generation
-                                && PlanningBinding::bounded_source_digest(&snapshot)
-                                    == Some(query.planning_source_digest)
-                        }
-                        _ => false,
-                    };
-                    let mut offer = base.await;
-                    if binding_matches && offer.eligible && offer.encoder == "software" {
-                        offer.finite_service = state.cluster.clock()
-                            .capture_continuous().ok()
-                            .zip(runtime.finite_placement_hint(request_digest))
-                            .and_then(|(clock, sample)| finite_service_evidence(request_digest, sample, &clock));
-                    }
-                    offer
-                }
-                offer = &mut base => offer,
-            };
-        }
-    }
-    base_local_offer(state, request).await
+    });
+    #[cfg(not(target_os = "linux"))]
+    let finite_query = None;
+    base_local_offer(state, request, finite_query).await
 }
 
 #[cfg(target_os = "linux")]
@@ -3620,7 +3585,11 @@ fn finite_service_evidence(
     .age_at(request_digest, clock)
 }
 
-async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> MediaOffer {
+async fn base_local_offer(
+    state: &AppState,
+    request: &MediaOfferRequest,
+    finite_query: Option<&FiniteServiceRequest>,
+) -> MediaOffer {
     let io_pressure = MediaIoPressure::local();
     let egress_pressure = io_pressure.compatibility_egress_pressure();
     let base = || MediaOffer {
@@ -3662,14 +3631,48 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
             ..base()
         };
     }
-    let file = match state.store.get_file(request.file_id).await {
-        Ok(Some(file)) => file,
-        _ => {
-            return MediaOffer {
-                refusal_code: Some("file_missing".to_owned()),
-                ..base()
+    let snapshot = if finite_query.is_some() {
+        use plurx_core::store::BoundedPlaybackPlanningSnapshot;
+
+        match state
+            .store
+            .bounded_playback_planning_snapshot(
+                request.file_id,
+                &crate::transcode::QUALITY_PLANNING_KEYS,
+            )
+            .await
+        {
+            Ok(BoundedPlaybackPlanningSnapshot::Found(snapshot)) => Some(snapshot),
+            Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded) => {
+                return MediaOffer {
+                    refusal_code: Some("planning_capacity".to_owned()),
+                    ..base()
+                };
+            }
+            Ok(BoundedPlaybackPlanningSnapshot::Missing) | Err(_) => {
+                return MediaOffer {
+                    refusal_code: Some("file_missing".to_owned()),
+                    ..base()
+                };
             }
         }
+    } else {
+        None
+    };
+    let ordinary_file;
+    let file = if let Some(snapshot) = snapshot.as_deref() {
+        &snapshot.file
+    } else {
+        ordinary_file = match state.store.get_file(request.file_id).await {
+            Ok(Some(file)) => file,
+            _ => {
+                return MediaOffer {
+                    refusal_code: Some("file_missing".to_owned()),
+                    ..base()
+                };
+            }
+        };
+        &ordinary_file
     };
     if file.size != request.source_size || file.mtime != request.source_mtime {
         return MediaOffer {
@@ -3677,7 +3680,7 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
             ..base()
         };
     }
-    if scratch_estimate(&file, request.target_height) != request.scratch_bytes_required {
+    if scratch_estimate(file, request.target_height) != request.scratch_bytes_required {
         return MediaOffer {
             refusal_code: Some("scratch_contract_changed".to_owned()),
             ..base()
@@ -3692,13 +3695,13 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
             ..base()
         };
     }
-    if decoder_contract(&file) != Some(request.decoder.as_str()) {
+    if decoder_contract(file) != Some(request.decoder.as_str()) {
         return MediaOffer {
             refusal_code: Some("decoder_contract_changed".to_owned()),
             ..base()
         };
     }
-    if !requested_tracks_exist(&file, request.audio_index, request.subtitle_index) {
+    if !requested_tracks_exist(file, request.audio_index, request.subtitle_index) {
         return MediaOffer {
             refusal_code: Some("track_missing".to_owned()),
             ..base()
@@ -3709,12 +3712,15 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
     match state
         .transcode
         .media_offer_probe(
-            &file,
+            file,
             request.target_height,
             request.start_millis as f64 / 1_000.0,
             request.audio_index,
             request.subtitle_index,
             request.hdr10,
+            snapshot
+                .as_deref()
+                .map(|snapshot| snapshot.probe_json.as_deref()),
         )
         .await
     {
@@ -3723,7 +3729,7 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
             // A split copy reuses its shared video, which the live-transcode
             // plan for one soundtrack cannot describe.
             let cache_hit = if request.split_copy() {
-                state.transcode.vod_holds_split_video(&file).await
+                state.transcode.vod_holds_split_video(file).await
             } else {
                 probe.cache_hit
             };
@@ -3751,9 +3757,37 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
                 }
                 .to_owned()
             });
+            #[cfg(target_os = "linux")]
+            let finite_service = finite_query
+                .zip(snapshot.as_deref())
+                .filter(|(query, snapshot)| {
+                    eligible
+                        && probe.encoder == "software"
+                        && snapshot.generation == query.planning_generation
+                })
+                .and_then(|(query, snapshot)| {
+                    let runtime = state.resource_runtime.as_ref()?;
+                    let digest = query.observation_key(
+                        request.file_id,
+                        request.source_size,
+                        request.source_mtime,
+                        request.target_height,
+                        request.audio_index,
+                    );
+                    runtime.finite_placement_hint(digest)?;
+                    if PlanningBinding::bounded_source_digest(snapshot)
+                        != Some(query.planning_source_digest)
+                    {
+                        return None;
+                    }
+                    let clock = state.cluster.clock().capture_continuous().ok()?;
+                    finite_service_evidence(digest, runtime.finite_placement_hint(digest)?, &clock)
+                });
             MediaOffer {
                 eligible,
                 refusal_code,
+                #[cfg(target_os = "linux")]
+                finite_service,
                 cache_hit,
                 source_likely_readable,
                 scratch_bytes_free: probe.scratch_bytes_free,

@@ -51,6 +51,11 @@ pub(crate) struct StartPlan {
     pub(crate) binding: PlanningBinding,
     /// Where the snapshot came from: the replica, or Authority.
     pub(crate) source: ViewSource,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    bounded_origin: bool,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    _origin_funding:
+        Option<Arc<plurx_core::adaptive_resources::runtime::attempt_root::OriginPlanPermit>>,
 }
 
 impl StartPlan {
@@ -60,6 +65,10 @@ impl StartPlan {
             snapshot: Arc::new(snapshot),
             binding,
             source,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+            bounded_origin: false,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+            _origin_funding: None,
         }
     }
 
@@ -118,6 +127,7 @@ pub(super) enum IngressPlanningRefusal {
 pub(super) async fn bounded_ingress_plan(
     applied: &AppliedView,
     file_id: i64,
+    funding: Option<Arc<plurx_core::adaptive_resources::runtime::attempt_root::OriginPlanPermit>>,
 ) -> Result<Option<StartPlan>, IngressPlanningRefusal> {
     use plurx_core::adaptive_resources::runtime::attempt_root::SNAPSHOT_BYTES;
     use plurx_core::store::BoundedPlaybackPlanningSnapshot;
@@ -138,7 +148,10 @@ pub(super) async fn bounded_ingress_plan(
             )
             .is_some_and(|size| size <= SNAPSHOT_BYTES) =>
         {
-            Ok(Some(StartPlan::new(*snapshot, source)))
+            let mut plan = StartPlan::new(*snapshot, source);
+            plan.bounded_origin = true;
+            plan._origin_funding = funding;
+            Ok(Some(plan))
         }
         BoundedPlaybackPlanningSnapshot::Found(_)
         | BoundedPlaybackPlanningSnapshot::CapacityExceeded => {
@@ -241,34 +254,54 @@ pub(crate) async fn peer_catalog_plan(
     expected: &PlanningBinding,
 ) -> Result<StartPlan, crate::media_pool::CatalogCause> {
     use crate::media_pool::CatalogCause;
-    use plurx_core::store::BoundedPlaybackPlanningSnapshot;
-    let keys = &crate::transcode::QUALITY_PLANNING_KEYS;
-    let (snapshot, source) = match applied
-        .planning_bounded_matching(file_id, keys, |snapshot| {
-            matches!(snapshot, BoundedPlaybackPlanningSnapshot::Found(snapshot)
-            if PlanningBinding::from_snapshot(snapshot) == *expected)
-        })
-        .await
-        .map_err(|_| CatalogCause::SnapshotUnavailable)?
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
     {
-        Some(result) => result,
-        None => applied
-            .planning_from_authority_bounded(file_id, keys, ViewFallback::BindingMismatch)
-            .await
-            .map_err(|_| CatalogCause::SnapshotUnavailable)?,
-    };
-    match snapshot {
-        BoundedPlaybackPlanningSnapshot::Found(snapshot) => {
-            let plan = StartPlan::new(*snapshot, source);
-            if plan.binding != *expected {
-                PEER_CATALOG_STALE.fetch_add(1, Ordering::Relaxed);
-                return Err(CatalogCause::StaleSource);
+        match owner_plan(applied, file_id, Some(expected)).await {
+            Ok(Some(plan)) => {
+                PEER_CATALOG_PLANS.fetch_add(1, Ordering::Relaxed);
+                Ok(plan)
             }
-            PEER_CATALOG_PLANS.fetch_add(1, Ordering::Relaxed);
-            Ok(plan)
+            Ok(None) => Err(CatalogCause::StaleSource),
+            Err(OwnerPlanError::Changed) => {
+                PEER_CATALOG_STALE.fetch_add(1, Ordering::Relaxed);
+                Err(CatalogCause::StaleSource)
+            }
+            Err(OwnerPlanError::Store(_)) => Err(CatalogCause::SnapshotUnavailable),
         }
-        BoundedPlaybackPlanningSnapshot::Missing => Err(CatalogCause::StaleSource),
-        BoundedPlaybackPlanningSnapshot::CapacityExceeded => Err(CatalogCause::SnapshotUnavailable),
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    {
+        use plurx_core::store::BoundedPlaybackPlanningSnapshot;
+        let keys = &crate::transcode::QUALITY_PLANNING_KEYS;
+        let (snapshot, source) = match applied
+            .planning_bounded_matching(file_id, keys, |snapshot| {
+                matches!(snapshot, BoundedPlaybackPlanningSnapshot::Found(snapshot)
+            if PlanningBinding::from_snapshot(snapshot) == *expected)
+            })
+            .await
+            .map_err(|_| CatalogCause::SnapshotUnavailable)?
+        {
+            Some(result) => result,
+            None => applied
+                .planning_from_authority_bounded(file_id, keys, ViewFallback::BindingMismatch)
+                .await
+                .map_err(|_| CatalogCause::SnapshotUnavailable)?,
+        };
+        match snapshot {
+            BoundedPlaybackPlanningSnapshot::Found(snapshot) => {
+                let plan = StartPlan::new(*snapshot, source);
+                if plan.binding != *expected {
+                    PEER_CATALOG_STALE.fetch_add(1, Ordering::Relaxed);
+                    return Err(CatalogCause::StaleSource);
+                }
+                PEER_CATALOG_PLANS.fetch_add(1, Ordering::Relaxed);
+                Ok(plan)
+            }
+            BoundedPlaybackPlanningSnapshot::Missing => Err(CatalogCause::StaleSource),
+            BoundedPlaybackPlanningSnapshot::CapacityExceeded => {
+                Err(CatalogCause::SnapshotUnavailable)
+            }
+        }
     }
 }
 
@@ -343,19 +376,50 @@ pub(crate) async fn confirm_unbound_remote(
     if plan.source != ViewSource::View {
         return Ok(());
     }
-    let confirmed = applied
-        .planning_from_authority(
-            plan.snapshot.file.id,
-            &crate::transcode::QUALITY_PLANNING_KEYS,
-            ViewFallback::Unbound,
-        )
-        .await
-        .map_err(|error| {
-            crate::http::error::ApiError::ServiceUnavailable(format!(
-                "confirming the plan for a remote start: {error}"
-            ))
-        })?
-        .is_some_and(|(snapshot, _)| PlanningBinding::from_snapshot(&snapshot) == plan.binding);
+    let keys = &crate::transcode::QUALITY_PLANNING_KEYS;
+    let file_id = plan.snapshot.file.id;
+    let store_error = |error| {
+        crate::http::error::ApiError::ServiceUnavailable(format!(
+            "confirming the plan for a remote start: {error}"
+        ))
+    };
+    let uncapped = || async {
+        applied
+            .planning_from_authority(file_id, keys, ViewFallback::Unbound)
+            .await
+            .map_err(store_error)
+            .map(|result| {
+                result.is_some_and(|(snapshot, _)| {
+                    PlanningBinding::from_snapshot(&snapshot) == plan.binding
+                })
+            })
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let confirmed = if plan.bounded_origin {
+        use plurx_core::store::BoundedPlaybackPlanningSnapshot;
+        let (snapshot, _) = applied
+            .planning_from_authority_bounded(file_id, keys, ViewFallback::Unbound)
+            .await
+            .map_err(store_error)?;
+        match snapshot {
+            BoundedPlaybackPlanningSnapshot::Found(snapshot) => {
+                PlanningBinding::from_snapshot(&snapshot) == plan.binding
+            }
+            BoundedPlaybackPlanningSnapshot::Missing => false,
+            BoundedPlaybackPlanningSnapshot::CapacityExceeded => {
+                close_planning_view(applied);
+                return Err(crate::http::error::ApiError::typed(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "vod_planning_capacity_exceeded",
+                    "Authority planning inputs exceed the bounded Create capacity",
+                ));
+            }
+        }
+    } else {
+        uncapped().await?
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+    let confirmed = uncapped().await?;
     if confirmed {
         return Ok(());
     }

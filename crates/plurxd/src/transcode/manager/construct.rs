@@ -947,6 +947,9 @@ impl TranscodeManager {
         audio_override: Option<i64>,
         subtitle_override: Option<i64>,
         hdr10: bool,
+        // Some(None) means the held snapshot measured no probe. Only an
+        // unheld offer needs a separate Store read.
+        stored_probe: Option<Option<&str>>,
     ) -> Result<MediaOfferProbe, &'static str> {
         let needs_source_proof =
             Self::needs_dovi_reshape(file).map_err(|_| "unsupported_source")?;
@@ -1009,7 +1012,11 @@ impl TranscodeManager {
         // exactly the node that should serve, and answering `false` here would
         // refuse it. Plan resolution failing means we cannot name the artifact,
         // so we claim nothing and fail closed.
-        let (cache_hit, pipeline) = match self.resolve_movie_plan(file, &opts, encoder).await {
+        let plan = match stored_probe {
+            Some(probe) => self.resolve_movie_plan_from_probe(file, &opts, encoder, probe),
+            None => self.resolve_movie_plan(file, &opts, encoder).await,
+        };
+        let (cache_hit, pipeline) = match plan {
             Ok(plan) => (
                 self.verified_cache_hit(&plan).await,
                 plan.options().pipeline.name().to_owned(),

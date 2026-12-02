@@ -1571,23 +1571,30 @@ impl AppliedView {
     }
 
     /// Check a proven view result against the caller's binding. A rejected
-    /// result is uncounted and leaves the caller to choose its Authority
-    /// retry. If the view cannot prove a read, return its bounded Authority
-    /// fallback directly.
+    /// replica result is uncounted and leaves the caller to choose its
+    /// Authority retry. Standalone already holds the Authority result and
+    /// returns it under [`ViewFallback::BindingMismatch`]. A proof failure
+    /// returns the bounded Authority fallback directly.
     pub async fn planning_bounded_matching(
         &self,
         file_id: i64,
         keys: &[&str],
         accepts: impl FnOnce(&super::BoundedPlaybackPlanningSnapshot) -> bool,
     ) -> Result<Option<(super::BoundedPlaybackPlanningSnapshot, ViewSource)>, StoreError> {
-        let answer = self.read_planning_bounded(file_id, keys).await?;
-        if answer.1 == ViewSource::View {
-            if !accepts(&answer.0) {
-                return Ok(None);
-            }
-            self.counters.view(AppliedTable::Files);
+        let (snapshot, source) = self.read_planning_bounded(file_id, keys).await?;
+        if source == ViewSource::Authority {
+            return Ok(Some((snapshot, source)));
         }
-        Ok(Some(answer))
+        if accepts(&snapshot) {
+            self.counters.view(AppliedTable::Files);
+            return Ok(Some((snapshot, source)));
+        }
+        if matches!(&self.mode, Mode::Standalone) {
+            self.counters
+                .authority(AppliedTable::Files, ViewFallback::BindingMismatch);
+            return Ok(Some((snapshot, ViewSource::Authority)));
+        }
+        Ok(None)
     }
 
     async fn read_planning_bounded(
@@ -1935,14 +1942,16 @@ mod tests {
                 .expect("fallback refusal"),
             (CapacityExceeded, ViewSource::Authority)
         ));
-        assert!(standalone
-            .planning_bounded_matching(file, &[key], |snapshot| {
-                assert!(matches!(snapshot, CapacityExceeded));
-                false
-            })
-            .await
-            .expect("proven view was rejected")
-            .is_none());
+        assert!(matches!(
+            standalone
+                .planning_bounded_matching(file, &[key], |snapshot| {
+                    assert!(matches!(snapshot, CapacityExceeded));
+                    false
+                })
+                .await
+                .expect("standalone already holds the authoritative refusal"),
+            Some((CapacityExceeded, ViewSource::Authority))
+        ));
         let predicate_ran = std::cell::Cell::new(false);
         assert!(matches!(
             remote
@@ -1956,10 +1965,21 @@ mod tests {
         ));
         assert!(!predicate_ran.get());
         let view = standalone.observation();
-        assert_eq!(view.last_planning_fallback, Some(ViewFallback::Floor));
+        assert_eq!(
+            view.last_planning_fallback,
+            Some(ViewFallback::BindingMismatch)
+        );
         assert!(view
             .reads
             .contains(&(AppliedTable::Files.label(), "view", "ok", 2)));
+        for reason in [ViewFallback::Floor, ViewFallback::BindingMismatch] {
+            assert!(view.reads.contains(&(
+                AppliedTable::Files.label(),
+                "authority",
+                reason.label(),
+                1,
+            )));
+        }
         let authority = remote.observation();
         assert_eq!(
             authority.last_planning_fallback,

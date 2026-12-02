@@ -5382,15 +5382,17 @@ async fn create_with_purpose_attempt(
         && continuous.is_none()
         && req.start.unwrap_or(0.0) <= 0.0
         && req.subtitle_burn.is_none()
-        && !req.native_subtitles.unwrap_or(false);
+        && !req.native_subtitles.unwrap_or(false)
+        && !(req.copy == Some(true) && planning_caps.is_none() && req.intent.is_none());
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-    let _origin_plan_permit = bounded_ingress
-        .then(plurx_core::adaptive_resources::runtime::attempt_root::reserve_origin_plan)
+    let origin_plan_permit = bounded_ingress
+        .then(|| state.transcode.reserve_adaptive_origin_plan())
         .transpose()
-        .map_err(|_| ApiError::ServiceUnavailable("adaptive planning ingress is busy".into()))?;
+        .map_err(|_| ApiError::ServiceUnavailable("adaptive planning ingress is busy".into()))?
+        .map(Arc::new);
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     let start_plan = if bounded_ingress {
-        super::start_plan::bounded_ingress_plan(&state.applied, id)
+        super::start_plan::bounded_ingress_plan(&state.applied, id, origin_plan_permit.clone())
             .await
             .map_err(|error| match error {
                 super::start_plan::IngressPlanningRefusal::Store(error) => {

@@ -1609,6 +1609,20 @@ impl AttemptEntry {
 }
 
 impl super::TranscodeManager {
+    #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+    pub(crate) fn reserve_adaptive_origin_plan(
+        &self,
+    ) -> Result<attempt_root::OriginPlanPermit, String> {
+        self.adaptive_attempts
+            .client
+            .lock()
+            .map_err(|_| "adaptive origin root is uncertain")?
+            .as_ref()
+            .ok_or("adaptive origin root is unavailable")?
+            .reserve_origin_plan()
+            .map_err(|_| "adaptive origin planning admission refused".into())
+    }
+
     pub(crate) fn reserve_adaptive_origin_reply(
         &self,
     ) -> Result<attempt_root::ReplyPermit, String> {
