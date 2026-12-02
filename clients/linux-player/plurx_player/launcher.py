@@ -214,7 +214,8 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         if not binary:
             raise PlaybackError("mpv is not installed")
         # Only the fixed companion launcher has verified split TrueHD carriage
-        # with the scoped Jellyfin runtime. Ordinary mpv keeps legacy caps.
+        # with the scoped Jellyfin runtime. The ordinary split transport
+        # also supports mpv builds without that TrueHD sample entry.
         split_truehd = os.path.abspath(binary) == "/usr/lib/plurx/cinema-jellyfin/mpv"
         routes = deps.audio_routes()
         routes.start()  # Reads the output once, then follows it.

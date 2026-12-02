@@ -18,15 +18,27 @@ final class AcceptanceBootstrapTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: name) }
         let vault = Vault()
         let settings = SettingsStore(defaults: defaults, tokenVault: vault)
-        XCTAssertEqual(settings.acceptanceBootstrapToken(active: true, argumentDomain: ["plurx.token": "current-lab-session"]), "current-lab-session")
+        settings.instanceId = "saved-instance"
+        let supplied = settings.acceptanceBootstrapCredentials(
+            environment: [:], argumentDomain: ["plurx.token": "current-lab-session"])
+        XCTAssertEqual(supplied?.token, "current-lab-session")
+        XCTAssertEqual(supplied?.instanceId, "saved-instance")
         XCTAssertEqual(vault.value, "saved-session")
         XCTAssertEqual(vault.reads, 0)
         XCTAssertEqual(vault.writes, 0)
-        XCTAssertEqual(settings.acceptanceBootstrapToken(active: false, argumentDomain: ["plurx.token": "current-lab-session"]), "saved-session")
-        XCTAssertEqual(vault.writes, 0)
-        XCTAssertEqual(settings.acceptanceBootstrapToken(active: true, argumentDomain: ["plurx.token": ""]), "saved-session")
+        let saved = settings.acceptanceBootstrapCredentials(
+            environment: [:], argumentDomain: ["plurx.token": ""])
+        XCTAssertEqual(saved?.token, "saved-session")
+        XCTAssertEqual(saved?.instanceId, "saved-instance")
+        let environment = settings.acceptanceBootstrapCredentials(
+            environment: ["PLURX_LAB_BEARER": "lab-session", "PLURX_LAB_INSTANCE_ID": "lab-instance"],
+            argumentDomain: ["plurx.token": "ignored-argument"])
+        XCTAssertEqual(environment?.token, "lab-session")
+        XCTAssertEqual(environment?.instanceId, "lab-instance")
+        XCTAssertEqual(vault.reads, 1)
         vault.value = nil
-        XCTAssertEqual(settings.acceptanceBootstrapToken(active: true, argumentDomain: ["plurx.token": "second-lab-session"]), "second-lab-session")
+        XCTAssertEqual(settings.acceptanceBootstrapCredentials(
+            environment: [:], argumentDomain: ["plurx.token": "second-lab-session"])?.token, "second-lab-session")
         XCTAssertNil(vault.value)
         XCTAssertEqual(vault.writes, 0)
     }
