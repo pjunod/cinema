@@ -257,6 +257,7 @@ fn original_adopt_only_retries_an_authenticated_authority_loss() {
             PeerResponse {
                 dv_processing_header: None,
                 processing_skip_header: None,
+                enhancement_status_header: None,
                 status,
                 body: body.as_bytes().to_vec(),
                 clock_timing: None,
