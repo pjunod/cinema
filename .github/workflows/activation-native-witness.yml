@@ -1,0 +1,213 @@
+name: ci diagnostic - single daemon activation startup
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Exact reviewed diagnostic commit on the branch below
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  activation_startup:
+    name: single daemon activation startup (diagnostic)
+    if: github.server_url != 'https://github.com' && github.repository == 'noirr/plurx' && github.ref == 'refs/heads/codex/activation-native-witness'
+    runs-on: [ci-nonvoter-heavy-amd64, ci-nonvoter-compile-amd64]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:ae7cb82de5d67427897ec8a4b91d6f567e5568beba24639d03df0f3646e4ce23
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "1"
+      RUST_MIN_STACK: "8388608"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        timeout-minutes: 1
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - name: Require fresh Forgejo job volumes
+        timeout-minutes: 1
+        id: mount
+        run: |
+          set -eu
+          # Verify paired randomly named Docker volumes, owned and removed by
+          # Forgejo when BindWorkdir=false and ReuseContainers=false.
+          ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
+          import os
+          import re
+          import sys
+
+          def ephemeral_workspace(workspace, act_path, mountinfo, env):
+              if env.get("ACT") != "true" or env.get("FORGEJO_ACTIONS") != "true":
+                  return False
+              records = [line.split() for line in mountinfo.splitlines()]
+              def direct(path):
+                  rows = [r for r in records if len(r) >= 10 and r[4] == path]
+                  return rows[0] if len(rows) == 1 else None
+              work, act = direct(workspace), direct(act_path)
+              if work is None or act is None or work[0] == act[0]:
+                  return False
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
+                  return False
+              try:
+                  wi, ai = work.index("-"), act.index("-")
+                  return (wi >= 6 and ai >= 6 and wi + 3 < len(work) and ai + 3 < len(act)
+                          and work[0].isdigit() and act[0].isdigit() and work[2] == act[2]
+                          and work[wi + 1:wi + 3] == act[ai + 1:ai + 3]
+                          and "rw" in work[5].split(",") and "rw" in act[5].split(","))
+              except (ValueError, IndexError):
+                  return False
+
+          with open("/proc/self/mountinfo", encoding="utf-8") as mounted:
+              ephemeral = ephemeral_workspace(os.path.realpath(sys.argv[1]),
+                  os.path.realpath("/var/run/act"), mounted.read(), os.environ)
+          print("yes" if ephemeral else "no")
+          PYTHON
+          )"
+          if [ "$ephemeral" != yes ]; then
+            echo '::error::Diagnostic requires paired ephemeral Forgejo job volumes'
+            exit 1
+          fi
+          printf 'ephemeral=true\n' >> "$GITHUB_OUTPUT"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify workflow ancestry and select the original application tree
+        timeout-minutes: 1
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          source=fdfd1e6994538bddc80a50ee9b3a7fc8efbef842
+          snapshot=a7339c96464bd54d4d79ace175c2a80cd7edc4e7
+          tree=6d23cf4194cb49448aeec0239b5223497085cd91
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$snapshot"
+          test "$(git rev-parse "$snapshot^")" = "$source"
+          for commit in "$snapshot" "$source"; do
+            test "$(git rev-parse "$commit^{tree}")" = "$tree"
+          done
+          test "$(git diff --name-only "$snapshot" HEAD)" = ".github/workflows/activation-native-witness.yml"
+          git checkout --detach "$source"
+          test "$(git rev-parse HEAD)" = "$source"
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        timeout-minutes: 3
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/rust-native-deps
+        timeout-minutes: 3
+        with:
+          desktop: "true"
+      - uses: ./.github/actions/ffmpeg
+        timeout-minutes: 2
+        with:
+          major: "8"
+          binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
+      - id: cargo-cache
+        timeout-minutes: 2
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: rust-gate
+      - name: Observe the first daemon child in the original activation test
+        id: witness
+        timeout-minutes: 65
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN ACTIONS_RUNTIME_TOKEN
+          test "$(uname -m)" = x86_64
+          rustc -V | grep -F "rustc 1.97.1 "
+          scratch="$(mktemp -d "$GITHUB_WORKSPACE/.plurx-activation.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          case "$(stat -f -c %t "$scratch")" in
+            ef53|58465342|9123683e|2fc12fc1) ;;
+            *) echo "Unsupported fixture filesystem" >&2; exit 1 ;;
+          esac
+          export TMPDIR="$scratch" DEBUGINFOD_URLS=""
+          cargo test --locked -p plurxd --features cluster-integration-tests \
+            --test cluster_activation --no-run --message-format=json > "$scratch/build.jsonl"
+          test_bin="$(jq -r 'select(.target.name=="cluster_activation" and .executable).executable' "$scratch/build.jsonl")"
+          test -x "$test_bin"
+          unset RUST_MIN_STACK
+          ulimit -c 0
+          debugger_status=0
+          timeout --kill-after=10s 3m gdb -nx -batch -iex "set auto-load off" \
+            -ex "set disable-randomization off" -ex "set print frame-arguments none" \
+            -ex "handle SIGSEGV stop print nopass" -ex "handle SIGABRT stop print nopass" \
+            -ex "set follow-fork-mode child" -ex "catch exec" -ex run \
+            -ex "set follow-fork-mode parent" -ex "disable 1" -ex continue -ex "bt 50" \
+            --args "$test_bin" --exact activated_one_voter_rebuilds_current_state_after_sigkill \
+            --nocapture > "$scratch/session.log" 2>&1 || debugger_status=$?
+          # Retain only the child identity, signal and native frame lines.
+          mkdir "$GITHUB_WORKSPACE/activation-evidence"
+          evidence="$GITHUB_WORKSPACE/activation-evidence/trace.txt"
+          LC_ALL=C awk '/executing new program:|received signal SIG(SEGV|ABRT)|^#[0-9]+ / { print substr($0,1,2048); if (++n >= 54) exit }' \
+            "$scratch/session.log" > "$evidence"
+          verdict="partial: inspect child identity, signal and frames"
+          if grep -Eq 'executing new program: .*/plurxd$' "$evidence" &&
+             grep -Eq '"tokio-rt-worker" received signal SIGSEGV' "$evidence" &&
+             grep -Eq '^#[0-9]+ .*::[[:alnum:]_<{]' "$evidence"; then
+            verdict="symbolic worker fault observed: application attribution requires review"
+          fi
+          printf 'gdb_status=%s\nobservation=%s\n' "$debugger_status" "$verdict" >> "$evidence"
+          echo "captured=true" >> "$GITHUB_OUTPUT"
+          echo "$verdict"
+          if [ "$debugger_status" -ne 0 ]; then exit "$debugger_status"; fi
+          [[ "$verdict" == "symbolic worker fault observed:"* ]]
+      - name: Keep the bounded activation observation
+        timeout-minutes: 3
+        if: always() && steps.mount.outputs.ephemeral == 'true' && steps.witness.outputs.captured == 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
+        with:
+          name: activation-startup-observation
+          path: activation-evidence/trace.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Enforce persistent Cargo bounds
+        timeout-minutes: 3
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
