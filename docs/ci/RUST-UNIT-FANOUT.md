@@ -177,7 +177,7 @@ The stage is six jobs (names are part of receipt authentication):
    checks the selector's manifest graph against `cargo metadata` and fails if
    they disagree. It then lists the archive and writes the plan: remaining
    tests per crate and the shard count, `ceil(tests / 700)` capped at 20 (one
-   shard for a small change, 15 for the whole suite; §8 says why shards are
+   shard for a small change, about 15 for the whole suite; §8 says why shards are
    this small).
 3. **`Rust units shard i`** (matrix from the plan, any idle x64 `general`
    runner, the same `plurx-ci` image with the general-job cap of 7 GiB +
@@ -421,15 +421,20 @@ the slow tests (`transcode::source_actor`, `http::shared_source_playback`,
 `vodserve::tests`) do not spread evenly by name. That spread does not justify
 replacing `hash:` partitions with duration-balanced ones, which would turn
 the plan's few filter expressions into an explicit list per shard and need a
-duration table kept current. The shard limit is 75 minutes: the heaviest
-shard on the slowest runner with a third to spare.
+duration table kept current. The shard limit stays 90 minutes: the heaviest
+shard on the slowest runner (about 57 minutes with the archive download; shard
+1 also runs the two serial FFmpeg restart tests) plus the 20 minutes nextest
+gives one hung test before it ends it, so a hang is reported as a TIMEOUT case
+in the verdict and not as a lost shard.
 
 Each shard pays about one to two minutes before its first test (checkout,
 the archive download and extraction, nextest), so fifteen shards spend about
 fifteen more runner-minutes than six on a full run, and read the archive from
-the forge fifteen times. A change to this file's harness inputs re-keys every
-crate, so the pull request that changed the count ran the whole suite once at
-the new size; its measured durations are in the execution log.
+the forge fifteen times. Reading a candidate run's evidence costs one request
+per shard log, so the selector's request budget grew with the cap
+(`FORGE_BUDGET`). `rust_units.py` and the workflow are harness inputs of every
+crate's key, so the pull request that changed the count runs the whole suite
+once at the new size; the execution log records what that run measured.
 
 These are execution and reuse proofs, not a measured speedup claim. Concurrent
 main changes require fresh keys for affected crates; receipts remain reusable
@@ -455,4 +460,4 @@ a session asks for it with the `lane` label
 | Date | Model | Session | Milestone | Commit / PR | Outcome / evidence |
 |---|---|---|---|---|---|
 | 2026-11-12 | claude-opus (subagent) | https://claude.ai/code/session_01BCWLA2XZeAA1hHD47D9JB2 | Rust selection, receipts, nextest fan-out, docs | branch `claude/ci-unit-fanout` | Built; measurements in §8. |
-| 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Shards of about 700 tests: cap 6 → 20, shard limit 90 → 75 minutes | branch `claude/rust-unit-smaller-shards` | Prediction in §8 "Shard size"; measured run pending. |
+| 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Shards of about 700 tests: cap 6 → 20 | branch `claude/rust-unit-smaller-shards` | Prediction in §8 "Shard size"; measured run pending. |

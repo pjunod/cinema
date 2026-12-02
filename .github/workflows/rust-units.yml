@@ -244,8 +244,9 @@ jobs:
         shell: bash
     # About 700 tests: 10 to 16 minutes of tests on a 3-CPU runner and up to
     # about 55 on the slowest general runner (2-CPU quota, slower cores), plus
-    # two minutes to fetch the archive (docs/ci/RUST-UNIT-FANOUT.md §8).
-    timeout-minutes: 75
+    # two minutes to fetch the archive. The rest is room for one hung test,
+    # which nextest ends after 20 minutes (docs/ci/RUST-UNIT-FANOUT.md §8).
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
