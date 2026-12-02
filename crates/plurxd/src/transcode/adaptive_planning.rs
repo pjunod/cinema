@@ -3,6 +3,24 @@
 //! all resulting Encoding aliases through dormant prepare and serving.
 use super::*;
 use plurx_core::adaptive_resources::runtime::planning_probe::FixedProbeMetadataLease;
+use plurx_core::transcode::dv_processing::DvPreferences;
+use plurx_core::transcode::{VodFrameGrid, VodSourceClock};
+
+struct AdaptiveRecipePolicy {
+    reorder_frames: bool,
+    dv_preferences: DvPreferences,
+}
+
+/// Resolved recipe values before attaching them to the original M lease and
+/// the manager's live serving state.
+struct ResolvedAdaptiveEncodingRecipe {
+    source_clock: VodSourceClock,
+    plan: ResolvedTranscode,
+    resources: TranscodeResourceEstimate,
+    options: TranscodeOptions,
+    grid: VodFrameGrid,
+    policy: AdaptiveRecipePolicy,
+}
 
 impl TranscodeManager {
     /// Resolve the supported finite software route using fresh admitted facts.
@@ -100,7 +118,7 @@ impl TranscodeManager {
             None
         };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let (source_clock, mut grid) = match observed {
+        let timing = match observed {
             Some((reply, copy_video)) => {
                 if reply.admitted_on_reporter_drift {
                     crate::ffmpeg::note_reporter_drift_admission();
@@ -114,7 +132,7 @@ impl TranscodeManager {
             None => probe_documents_in_daemon(stored, report.document())?,
         };
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let (source_clock, mut grid) = probe_documents_in_daemon(stored, report.document())?;
+        let timing = probe_documents_in_daemon(stored, report.document())?;
         let encoder = Encoder::Software;
         let software_threads = crate::vodencode::frozen_software_threads(
             &Workload::of(file, target_height),
@@ -135,6 +153,37 @@ impl TranscodeManager {
             Some(software_threads),
             OutputGrade::Sdr,
         );
+        let recipe = self.resolve_adaptive_encoding_recipe(
+            request,
+            file,
+            report.facts(),
+            timing,
+            options,
+            AdaptiveRecipePolicy {
+                reorder_frames: Self::vod_reorder_from_snapshot(planning),
+                dv_preferences: Self::vod_dv_preferences_from_snapshot(planning),
+            },
+        )?;
+        recipe.attach(
+            self,
+            request,
+            &planning.file.dolby_vision,
+            report,
+            placement_request_digest,
+        )
+    }
+
+    fn resolve_adaptive_encoding_recipe(
+        &self,
+        request: &SessionRequest,
+        file: &plurx_core::domain::MediaFile,
+        facts: &DecodeFacts,
+        (source_clock, mut grid): (VodSourceClock, VodFrameGrid),
+        options: TranscodeOptions,
+        policy: AdaptiveRecipePolicy,
+    ) -> Result<ResolvedAdaptiveEncodingRecipe, String> {
+        let encoder = Encoder::Software;
+        let target_height = options.target_height;
         let mut options = self.encoded_start_audio_options(request, file, options)?;
         if let Some(context) = request.candidate_context.as_ref() {
             options.normalized_geometry = context.normalized_geometry;
@@ -151,7 +200,7 @@ impl TranscodeManager {
             file,
             &options,
             encoder,
-            report.facts(),
+            facts,
             &AttemptRestrictions::none(),
             None,
         ))?;
@@ -193,43 +242,67 @@ impl TranscodeManager {
         let plan = plan
             .with_sdr_avc_qualification(&self.caps, cadence, options.force_idr)
             .with_vaapi_hdr_policy(&self.caps);
-        let reorder_frames = Self::vod_reorder_from_snapshot(planning);
         if let Some(context) = request.candidate_context.as_ref() {
             self.validate_prepared_candidate_recipe(
                 &plan,
                 request.presentation,
-                reorder_frames,
+                policy.reorder_frames,
                 context,
             )?;
         }
-        let (executable, engine, ffmpeg_build) =
-            crate::ffmpeg::EncodedEngine::from_fixed_planning_attestation(report.engine())?;
-        let source_object_version = report.source_object_version().to_owned();
         let resources = TranscodeResourceEstimate::of(&plan, &Workload::of(file, target_height));
-        let encoding = Arc::new(crate::vodencode::Encoding {
-            source_object_version,
+        Ok(ResolvedAdaptiveEncodingRecipe {
             source_clock,
             plan,
             resources,
             options,
             grid,
-            dv_processing: Self::vod_dv_processing_from_snapshot(planning, request)?,
+            policy,
+        })
+    }
+}
+
+impl ResolvedAdaptiveEncodingRecipe {
+    fn attach(
+        self,
+        manager: &TranscodeManager,
+        request: &SessionRequest,
+        dolby_vision: &plurx_core::domain::DolbyVisionFacts,
+        report: FixedProbeMetadataLease,
+        placement_request_digest: Option<[u8; 32]>,
+    ) -> Result<Arc<crate::vodencode::Encoding>, String> {
+        let (executable, engine, ffmpeg_build) =
+            crate::ffmpeg::EncodedEngine::from_fixed_planning_attestation(report.engine())?;
+        let source_object_version = report.source_object_version().to_owned();
+        let dv_processing = TranscodeManager::vod_dv_processing_with_preferences(
+            request,
+            self.policy.dv_preferences,
+            dolby_vision,
+        )?;
+        Ok(Arc::new(crate::vodencode::Encoding {
+            source_object_version,
+            source_clock: self.source_clock,
+            plan: self.plan,
+            resources: self.resources,
+            options: self.options,
+            grid: self.grid,
+            dv_processing,
             dv_runtime: None,
             shared_audio: None,
-            reorder_frames,
+            reorder_frames: self.policy.reorder_frames,
             subtitle: None,
             subtitle_digest: None,
             ffmpeg_build,
             executable,
             engine,
-            admissions: self.admissions.clone(),
-            store: Arc::clone(&self.store),
+            admissions: manager.admissions.clone(),
+            store: Arc::clone(&manager.store),
             nonpreemptive_trial: request.automatic && request.candidate_context.is_some(),
             candidate_recipe: request
                 .candidate_context
                 .as_ref()
                 .map(|context| context.recipe_digest),
-            production_proofs: Arc::clone(&self.candidate_production_proofs),
+            production_proofs: Arc::clone(&manager.candidate_production_proofs),
             active_production: std::sync::Mutex::new(
                 crate::vodencode::ActiveProductionWindow::default(),
             ),
@@ -242,8 +315,7 @@ impl TranscodeManager {
             hooks: Box::new(crate::vodencode::NoopEncodingHooks),
             planning_metadata: Some(report),
             placement_request_digest,
-        });
-        Ok(encoding)
+        }))
     }
 }
 

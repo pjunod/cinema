@@ -1738,6 +1738,18 @@ impl TranscodeManager {
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         request: &SessionRequest,
     ) -> Result<plurx_core::transcode::dv_processing::DvSelection, String> {
+        Self::vod_dv_processing_with_preferences(
+            request,
+            Self::vod_dv_preferences_from_snapshot(snapshot),
+            &snapshot.file.dolby_vision,
+        )
+    }
+
+    pub(in crate::transcode) fn vod_dv_processing_with_preferences(
+        request: &SessionRequest,
+        preferences: plurx_core::transcode::dv_processing::DvPreferences,
+        dolby_vision: &plurx_core::domain::DolbyVisionFacts,
+    ) -> Result<plurx_core::transcode::dv_processing::DvSelection, String> {
         use plurx_core::transcode::dv_processing::{
             dv_processing_preflight, DvFallbackReason, DvSelection,
         };
@@ -1746,8 +1758,8 @@ impl TranscodeManager {
             existing,
             allowed && request.subtitle_burn.is_none() && request.continuous_media.is_none(),
             destination,
-            Self::vod_dv_preferences_from_snapshot(snapshot),
-            &snapshot.file.dolby_vision,
+            preferences,
+            dolby_vision,
         )
         .map_err(|error| vod_refusal_error("vod_dv_planning_invalid", error.to_string()))?
         // Preflight passed and the settings allow processing: preparation
