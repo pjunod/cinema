@@ -660,6 +660,14 @@ impl OfflineManager {
         }
     }
 
+    /// The upgrade fence blocks new claims. Signal registered producers
+    /// through their normal yield path so they retain their queued downloads.
+    pub(crate) async fn yield_preparations_for_upgrade(&self) {
+        for preparation in self.active.lock().await.values() {
+            preparation.cancelled.cancel();
+        }
+    }
+
     async fn fence_and_cancel_all(&self) -> Result<(), StoreError> {
         #[cfg(test)]
         if self
@@ -1836,13 +1844,21 @@ mod tests {
         let fixture = seeded_fixture().await;
         let package = claimed_package(&fixture, "yielded", "native", Some(4)).await;
         let cancelled = tokio_util::sync::CancellationToken::new();
-        cancelled.cancel();
+        fixture.manager.active.lock().await.insert(
+            package.id.clone(),
+            ActivePreparation {
+                cancelled: cancelled.clone(),
+            },
+        );
+        fixture.manager.yield_preparations_for_upgrade().await;
+        assert!(cancelled.is_cancelled());
 
         fixture.manager.prepare(package, &cancelled).await;
 
         let queued = stored_package(&fixture, "yielded").await;
         assert_eq!(queued.state, "queued");
         assert_eq!(queued.phase, "waiting_for_encoder");
+        assert!(fixture.manager.enabled().await);
     }
 
     #[tokio::test]

@@ -73,6 +73,8 @@ pub mod classification;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_sharing;
 pub use classification::ClassificationStore;
+mod tmdb_match;
+pub use tmdb_match::TmdbMatchChange;
 mod downloaded_subtitles;
 mod dv_conversion;
 mod field_order_backfill;
@@ -4675,13 +4677,14 @@ pub trait AnnotationStore: Send + Sync + 'static {
         &self,
         item_id: i64,
     ) -> Result<Option<crate::annotations::ItemRatings>, StoreError>;
-    /// Replace an item's scores with one fetch's answer: a source missing from
-    /// `ratings` is gone. Writes nothing for an item deleted meanwhile.
+    /// Replace the scores and fetch status together if the item's rating
+    /// provider identity still matches the one used for this fetch.
+    /// Returns false if the item was deleted or its identity changed.
     async fn put_item_ratings(
         &self,
-        item_id: i64,
+        item: &Item,
         ratings: &crate::annotations::ItemRatings,
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
     /// Put an item on, or take it off, one of a person's lists. Idempotent;
     /// putting it on again moves it to the front. Writes nothing for an item
     /// that does not exist.
@@ -5793,6 +5796,12 @@ pub trait FencedPublicationStore: Send + Sync + 'static {
         lease: &Lease,
         replacement: &Lease,
     ) -> Result<(), StoreError>;
+    async fn replace_tmdb_match_fenced(
+        &self,
+        change: &TmdbMatchChange,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError>;
     async fn apply_series_tmdb_hint_fenced(
         &self,
         library_id: i64,

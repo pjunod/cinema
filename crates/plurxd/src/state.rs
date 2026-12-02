@@ -6836,7 +6836,7 @@ impl JobManager {
         outcome
     }
 
-    fn tmdb_client(&self, key: String) -> TmdbClient {
+    pub(crate) fn tmdb_client(&self, key: String) -> TmdbClient {
         #[cfg(test)]
         if let Some((base, image_base)) = &self.tmdb_base {
             return TmdbClient::new(key.as_str()).with_base(base, image_base);

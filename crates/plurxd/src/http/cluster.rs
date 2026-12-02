@@ -798,7 +798,7 @@ mod tests {
         }
 
         let inventory = include_str!("cluster_operations.rs")
-            .split_once("pub(crate) async fn local_owned_media_sessions")
+            .split_once("async fn local_media_sessions")
             .expect("local work inventory")
             .1
             .split_once("fn media_drain_status")
