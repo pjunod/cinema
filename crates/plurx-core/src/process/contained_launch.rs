@@ -26,7 +26,7 @@ pub(super) use finite_profile::interpreter_path;
 pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile, FixedEngineCommand};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use finite_profile::{
-    FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES, FIXED_PLANNER_WORKER_ARG,
+    FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES,
 };
 pub(crate) use pipes::{install_native_stderr, install_native_stdout};
 

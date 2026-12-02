@@ -72,11 +72,12 @@ pub(super) async fn collect(
         .transpose()
         .map_err(|error| DecodeFactError::InvalidFacts(error.to_string()))?
         .unwrap_or_default();
+    let source_bytes = source.as_str().as_bytes();
     let reply = worker
         .run(mode, deadline, move |output| {
             output.write_all(&magic)?;
             output.write_all(&authority)?;
-            output.write_all(source.as_str().as_bytes())?;
+            output.write_all(source_bytes)?;
             output.write_all(&[tag])?;
             output.write_all(&index.to_le_bytes())?;
             output.write_all(&(reporter.len() as u16).to_le_bytes())?;

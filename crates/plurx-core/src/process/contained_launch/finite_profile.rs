@@ -10,9 +10,7 @@ use std::os::unix::fs::FileExt;
 #[cfg(target_arch = "x86_64")]
 mod planner;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use planner::{
-    FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES, FIXED_PLANNER_WORKER_ARG,
-};
+pub(crate) use planner::{FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES};
 
 const MAX_OBJECTS: usize = 250;
 const INTERPRETER_PATH_LIMIT: usize = 4096;

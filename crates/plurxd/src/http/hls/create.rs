@@ -5376,6 +5376,39 @@ async fn create_with_purpose_attempt(
     // (D3b): the file row, its probe and every planning setting in one
     // statement, from this node's applied view behind its floors, else from
     // Authority. Every chain below takes it instead of reading again.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let bounded_ingress = state.resource_runtime.is_some()
+        && library_channel.is_none()
+        && continuous.is_none()
+        && req.start.unwrap_or(0.0) <= 0.0
+        && req.subtitle_burn.is_none()
+        && !req.native_subtitles.unwrap_or(false);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let _origin_plan_permit = bounded_ingress
+        .then(plurx_core::adaptive_resources::runtime::attempt_root::reserve_origin_plan)
+        .transpose()
+        .map_err(|_| ApiError::ServiceUnavailable("adaptive planning ingress is busy".into()))?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let start_plan = if bounded_ingress {
+        super::start_plan::bounded_ingress_plan(&state.applied, id)
+            .await
+            .map_err(|error| match error {
+                super::start_plan::IngressPlanningRefusal::Store(error) => {
+                    session_store_error("reading playback planning inputs", error)
+                }
+                super::start_plan::IngressPlanningRefusal::Capacity => ApiError::typed(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "vod_planning_capacity_exceeded",
+                    "playback planning inputs exceed the bounded Create capacity",
+                ),
+            })?
+    } else {
+        super::start_plan::ingress_plan(&state.applied, id)
+            .await
+            .map_err(|error| session_store_error("reading playback planning inputs", error))?
+    }
+    .map(Arc::new);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
     let start_plan = super::start_plan::ingress_plan(&state.applied, id)
         .await
         .map_err(|error| session_store_error("reading playback planning inputs", error))?
@@ -6269,6 +6302,10 @@ async fn create_with_purpose_attempt(
 
     #[cfg(target_os = "linux")]
     let adaptive_software_source = source.as_ref().filter(|file| {
+        #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+        if !bounded_ingress {
+            return false;
+        }
         planning_snapshot.is_some()
             && matches!(
                 request.kind,

@@ -3336,7 +3336,28 @@ pub(crate) async fn local_quality_catalog(
                     .await?;
                     (&*peer_plan.snapshot, Some(peer_plan.binding.clone()))
                 }
-                CatalogSource::Quorum(_) | CatalogSource::Stored(None) => {
+                CatalogSource::Quorum(Some(_)) => {
+                    use plurx_core::store::BoundedPlaybackPlanningSnapshot;
+                    quorum_snapshot = match state
+                        .quality_store()
+                        .bounded_playback_planning_snapshot(
+                            request.file_id,
+                            &crate::transcode::QUALITY_PLANNING_KEYS,
+                        )
+                        .await
+                        .map_err(|_| CatalogCause::SnapshotUnavailable)?
+                    {
+                        BoundedPlaybackPlanningSnapshot::Found(snapshot) => *snapshot,
+                        BoundedPlaybackPlanningSnapshot::Missing => {
+                            return Err(CatalogCause::StaleSource)
+                        }
+                        BoundedPlaybackPlanningSnapshot::CapacityExceeded => {
+                            return Err(CatalogCause::SnapshotUnavailable);
+                        }
+                    };
+                    (&quorum_snapshot, None)
+                }
+                CatalogSource::Quorum(None) | CatalogSource::Stored(None) => {
                     quorum_snapshot = state
                         .quality_store()
                         .playback_planning_snapshot(
@@ -3542,7 +3563,7 @@ pub(crate) async fn local_offer(state: &AppState, request: &MediaOfferRequest) -
             .filter(|runtime| runtime.finite_placement_hint(request_digest).is_some())
         {
             let base = base_local_offer(state, request);
-            let corroborate = state.store.playback_planning_snapshot(
+            let corroborate = state.store.bounded_playback_planning_snapshot(
                 request.file_id,
                 &crate::transcode::QUALITY_PLANNING_KEYS,
             );
@@ -3552,11 +3573,14 @@ pub(crate) async fn local_offer(state: &AppState, request: &MediaOfferRequest) -
             return tokio::select! {
                 biased;
                 snapshot = &mut corroborate => {
-                    let binding_matches = snapshot.ok().flatten().is_some_and(|snapshot| {
-                        snapshot.generation == query.planning_generation
-                            && PlanningBinding::bounded_source_digest(&snapshot)
-                                == Some(query.planning_source_digest)
-                    });
+                    let binding_matches = match snapshot {
+                        Ok(plurx_core::store::BoundedPlaybackPlanningSnapshot::Found(snapshot)) => {
+                            snapshot.generation == query.planning_generation
+                                && PlanningBinding::bounded_source_digest(&snapshot)
+                                    == Some(query.planning_source_digest)
+                        }
+                        _ => false,
+                    };
                     let mut offer = base.await;
                     if binding_matches && offer.eligible && offer.encoder == "software" {
                         offer.finite_service = state.cluster.clock()

@@ -406,7 +406,7 @@ pub(super) fn retained_planning_snapshot_bytes(
 /// child pointers per node; entries+1 maximally sized nodes conservatively
 /// covers its private node layout. Allocator rounding remains outside this
 /// requested-capacity claim.
-pub(super) fn planning_snapshot_requested_heap_bytes(
+pub(crate) fn planning_snapshot_requested_heap_bytes(
     snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
 ) -> Option<usize> {
     let mut bytes = snapshot

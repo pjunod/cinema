@@ -1565,25 +1565,56 @@ impl HiqliteAuthStore {
     }
 
     /// [`super::MediaStore::playback_planning_snapshot`] from this node's
-    /// replica: the same one statement, for the applied view's planning read
-    /// (D3b) under its proof and floors only.
+    /// replica, under the applied view's proof and floors.
     pub(super) async fn local_playback_planning_snapshot(
         &self,
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
+        self.read_local_playback_planning_snapshot(file_id, keys, false)
+            .await?
+            .into_unbounded()
+    }
+
+    /// The same replica read with the adaptive planning projection limits.
+    pub(super) async fn local_bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        self.read_local_playback_planning_snapshot(file_id, keys, true)
+            .await
+    }
+
+    async fn read_local_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        bounded: bool,
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
         use super::planning_capacity as capacity;
+        if bounded && !capacity::bounded_key_sizes_fit(keys) {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+        }
         let keys = capacity::selected_keys(keys)?;
+        let (method, statement): (&str, fn(&str, bool) -> String) = if bounded {
+            (
+                "local_bounded_playback_planning_snapshot",
+                capacity::bounded_statement,
+            )
+        } else {
+            ("local_playback_planning_snapshot", capacity::statement)
+        };
         let rows = self
             .client()
             .query_local_planning_map::<PlanningSnapshotRow>(
-                "local_playback_planning_snapshot",
-                capacity::statement(FILE_COLS, false),
-                capacity::statement(FILE_COLS, true),
+                method,
+                statement(FILE_COLS, false),
+                statement(FILE_COLS, true),
                 params!(file_id, keys),
             )
             .await?;
-        planning_snapshot_from_rows(rows)?.into_unbounded()
+        planning_snapshot_from_rows(rows)
     }
 
     pub(super) async fn local_get_file_probe_json(

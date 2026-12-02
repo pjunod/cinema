@@ -11,6 +11,21 @@ pub const CONTROL_BYTES: usize = 256 * 1024;
 pub const ENVELOPE_BYTES: usize = 256 * 1024;
 pub const CLAIM_BYTES: usize = 32 * 1024;
 pub const SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+// The public Create owns a snapshot, its file/plan projection and the
+// bounded input frames until the selected worker or fallback owns the request.
+const ORIGIN_PLAN_BYTES: usize = if cfg!(all(target_arch = "x86_64", target_env = "gnu")) {
+    2 * SNAPSHOT_BYTES + 2 * ENVELOPE_BYTES + COORDINATOR_BYTES
+} else {
+    0
+};
+static ORIGIN_PLANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(ATTEMPT_SLOTS);
+
+pub fn reserve_origin_plan() -> Result<tokio::sync::SemaphorePermit<'static>, AdmissionRefusal> {
+    ORIGIN_PLANS
+        .try_acquire()
+        .map_err(|_| AdmissionRefusal::Unavailable)
+}
+
 pub const REPLY_BYTES: usize = 96 * 1024;
 pub const REPLY_PREVIEW_BYTES: usize = 32 * 1024;
 pub const REPLY_WIRE_BYTES: usize = 256 * 1024;
@@ -102,7 +117,8 @@ impl StoredPayload for Storage {
 
 pub(in crate::adaptive_resources) fn requested_storage_bytes() -> Result<usize, AdmissionRefusal> {
     std::mem::size_of::<SupportState>()
-        .checked_add(std::mem::size_of::<SupportPayload<Payload>>())
+        .checked_add(ATTEMPT_SLOTS * ORIGIN_PLAN_BYTES)
+        .and_then(|n| n.checked_add(std::mem::size_of::<SupportPayload<Payload>>()))
         .and_then(|n| n.checked_add(std::mem::size_of::<Storage>()))
         .and_then(|n| n.checked_add(SERVICE_BYTES))
         .and_then(|n| n.checked_add(8 * std::mem::size_of::<usize>()))

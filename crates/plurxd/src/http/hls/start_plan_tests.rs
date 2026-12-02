@@ -59,6 +59,33 @@ fn reads(applied: &AppliedView, reason: &str) -> u64 {
         .sum()
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[tokio::test]
+async fn bounded_create_ingress_keeps_missing_and_capacity_refusal_distinct() {
+    let (store, file) = planned_source().await;
+    let applied = AppliedView::authority(Arc::clone(&store));
+    let plan = bounded_ingress_plan(&applied, file)
+        .await
+        .expect("bounded planning")
+        .expect("existing source");
+    assert_eq!(plan.snapshot.file.id, file);
+    assert!(bounded_ingress_plan(&applied, file + 1)
+        .await
+        .expect("bounded missing source")
+        .is_none());
+    store
+        .put_setting(
+            plurx_core::store::keys::VOD_BLOCK_BUDGET_SECS,
+            &"x".repeat(128 * 1024),
+        )
+        .await
+        .expect("persist input outside this planner projection");
+    assert!(matches!(
+        bounded_ingress_plan(&applied, file).await,
+        Err(IngressPlanningRefusal::Capacity)
+    ));
+}
+
 /// The ingress plans once from its view; an owner at the same revision
 /// plans at the same binding from its own view, with no authority read.
 #[tokio::test]
