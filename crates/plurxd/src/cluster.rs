@@ -527,6 +527,16 @@ mod operations {
                 .await
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
+        pub(crate) fn native_desktop_outage(&self) -> Option<super::NativeDesktopOutage> {
+            by_backend!(&self.cluster.backend,
+            raft(_) => None,
+            local(local) => local.native.as_ref().map(|native| super::NativeDesktopOutage {
+                boot_id: native.source.boot_id(),
+                sqlite: native.sqlite.clone(),
+            }))
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         pub(crate) async fn prepare_desktop_fence(
             &self,
             expires_at_unix_ms: u64,
@@ -744,8 +754,54 @@ enum Backend {
 /// peer clock bound, because there is no peer.
 #[derive(Clone)]
 struct Local {
-    source: Option<plurx_core::sharing_source_sessions::LocalSourceAuthority>,
+    native: Option<NativeStorage>,
     clock: std::sync::Arc<plurx_core::cluster::clock::ClusterClockGuard>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NativeStorage {
+    source: plurx_core::sharing_source_sessions::LocalSourceAuthority,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    sqlite: std::sync::Weak<plurx_core::store::SqliteStore>,
+}
+
+/// Storage proof carried only by the actual native startup, excluding a
+/// configured cluster that has fallen back to SQLite recovery.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct NativeDesktopOutage {
+    boot_id: uuid::Uuid,
+    sqlite: std::sync::Weak<plurx_core::store::SqliteStore>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl NativeDesktopOutage {
+    pub(crate) fn boot_id(&self) -> uuid::Uuid {
+        self.boot_id
+    }
+
+    pub(crate) async fn adaptive_inventory_is_empty(
+        &self,
+        node_id: &str,
+    ) -> Result<bool, plurx_core::error::StoreError> {
+        use plurx_core::store::adaptive_resource_attempts::{
+            AdaptiveResourceAttemptStore, AttemptInventoryQuery,
+        };
+
+        let sqlite = self.sqlite.upgrade().ok_or_else(|| {
+            plurx_core::error::StoreError::Task("native SQLite owner has retired".into())
+        })?;
+        // An admitted claim can time out at its caller while the blocking
+        // SQLite worker still owns the write.
+        sqlite.wait_for_pending_operations().await;
+        let page = sqlite
+            .unclosed_adaptive_attempts(&AttemptInventoryQuery {
+                worker_node_id: node_id.to_owned(),
+                after_attempt_id: None,
+                limit: 1,
+            })
+            .await?;
+        Ok(page.entries.is_empty() && page.next_cursor.is_none())
+    }
 }
 
 /// The Raft backend's mechanisms. Nothing outside the facade names them.
@@ -798,8 +854,9 @@ impl SharingBoot {
 /// The selected backend's cluster handles, carried from store selection to
 /// composition without being named outside the facade.
 pub(crate) enum ClusterParts {
-    /// No replicated membership: the facade answers as a standalone node.
-    Local(Option<plurx_core::sharing_source_sessions::LocalSourceAuthority>),
+    Native(NativeStorage),
+    #[cfg(feature = "cluster")]
+    SqliteRecovery,
     #[cfg(feature = "cluster")]
     Raft {
         replication: Box<plurx_core::cluster::migration::status::ReplicationMonitor>,
@@ -808,6 +865,14 @@ pub(crate) enum ClusterParts {
 }
 
 impl ClusterParts {
+    pub(crate) fn native(handle: &plurx_core::storage::NativeStoreHandle) -> Self {
+        Self::Native(NativeStorage {
+            source: handle.source_authority.clone(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            sqlite: std::sync::Arc::downgrade(&handle.sqlite),
+        })
+    }
+
     /// The parts of `selected`. A SQLite recovery boot has no replicated
     /// membership, so it composes the standalone backend.
     #[cfg(feature = "cluster")]
@@ -816,7 +881,7 @@ impl ClusterParts {
             selected.backend,
             plurx_core::cluster::migration::SelectedBackend::SqliteRecovery
         ) {
-            return Self::Local(None);
+            return Self::SqliteRecovery;
         }
         Self::Raft {
             replication: Box::new(selected.replication_monitor()),
@@ -961,9 +1026,10 @@ impl Cluster {
     /// mark.
     pub(crate) fn compose(parts: ClusterParts, applied: &plurx_core::store::AppliedView) -> Self {
         match parts {
-            ClusterParts::Local(None) => Self::local(),
-            ClusterParts::Local(Some(source)) => {
-                Self::local_over_with_source(ServingFence::local(), Some(source))
+            #[cfg(feature = "cluster")]
+            ClusterParts::SqliteRecovery => Self::local(),
+            ClusterParts::Native(native) => {
+                Self::local_over_with_storage(ServingFence::local(), Some(native))
             }
             #[cfg(feature = "cluster")]
             ClusterParts::Raft {
@@ -976,7 +1042,8 @@ impl Cluster {
         }
     }
 
-    /// The standalone facade: local serving authority, no peers.
+    /// Local serving authority without a native storage proof.
+    #[cfg(feature = "cluster")]
     pub(crate) fn local() -> Self {
         Self::local_over(ServingFence::local())
     }
@@ -984,20 +1051,18 @@ impl Cluster {
     /// The standalone facade over `fence`. The fence's restart, maintenance
     /// and desktop drains stay live: a standalone node still drains its
     /// sessions for a planned restart. Its authority never lapses.
+    #[cfg(feature = "cluster")]
     pub(crate) fn local_over(fence: ServingFence) -> Self {
-        Self::local_over_with_source(fence, None)
+        Self::local_over_with_storage(fence, None)
     }
 
-    fn local_over_with_source(
-        fence: ServingFence,
-        source: Option<plurx_core::sharing_source_sessions::LocalSourceAuthority>,
-    ) -> Self {
+    fn local_over_with_storage(fence: ServingFence, native: Option<NativeStorage>) -> Self {
         Self {
             fence,
             directory: Directory::local(),
             jobs: Jobs::local(),
             backend: Backend::Local(Local {
-                source,
+                native,
                 clock: std::sync::Arc::new(plurx_core::cluster::clock::ClusterClockGuard::new(
                     false,
                 )),
@@ -1301,14 +1366,14 @@ impl Cluster {
     pub(crate) async fn source_layout_available(&self) -> Result<bool, MembershipError> {
         by_backend!(&self.backend,
             raft(raft) => raft.membership.source_layout_ready().await,
-            local(local) => Ok(local.source.is_some()))
+            local(local) => Ok(local.native.is_some()))
     }
 
     /// The native Source boot also owns the in-process driver registry.
     pub(crate) fn native_source_boot(&self) -> Option<uuid::Uuid> {
         by_backend!(&self.backend,
             raft(_) => None,
-            local(local) => local.source.as_ref().map(|authority| authority.boot_id()))
+            local(local) => local.native.as_ref().map(|native| native.source.boot_id()))
     }
 
     /// Preserve the existing roster result types at protocol boundaries while
@@ -1750,7 +1815,7 @@ impl SourceMembers {
     ) -> Result<Option<plurx_core::sharing_source_sessions::SourceAuthority>, MembershipError> {
         by_backend!(&self.cluster.backend,
             raft(raft) => raft.membership.observe_source_authority().await,
-            local(local) => local.source.clone().map(plurx_core::sharing_source_sessions::SourceAuthority::Local).map(Some).ok_or(MembershipError::Unavailable))
+            local(local) => local.native.as_ref().map(|native| plurx_core::sharing_source_sessions::SourceAuthority::Local(native.source.clone())).map(Some).ok_or(MembershipError::Unavailable))
     }
 }
 
@@ -4549,10 +4614,7 @@ mod local_backend_tests {
         .await
         .expect("native store");
         let applied = plurx_core::store::AppliedView::authority(handle.store.clone());
-        let cluster = Cluster::compose(
-            ClusterParts::Local(Some(handle.source_authority.clone())),
-            &applied,
-        );
+        let cluster = Cluster::compose(ClusterParts::native(&handle), &applied);
         assert_eq!(
             cluster.native_source_boot(),
             Some(handle.source_authority.boot_id())

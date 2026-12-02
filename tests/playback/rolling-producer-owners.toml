@@ -5071,7 +5071,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/decode_facts/tests.rs" = 6
 "crates/plurxd/src/decoder_health.rs" = 3
 "crates/plurxd/src/decoder_health/owned_drain_tests.rs" = 2
-"crates/plurxd/src/desktop_control.rs" = 15
+# Native SQLite adds one bounded inventory wait and three fixture timers.
+"crates/plurxd/src/desktop_control.rs" = 19
 "crates/plurxd/src/diagnostics.rs" = 2
 "crates/plurxd/src/diagnostics_snapshot_tests.rs" = 2
 "crates/plurxd/src/discovery.rs" = 14

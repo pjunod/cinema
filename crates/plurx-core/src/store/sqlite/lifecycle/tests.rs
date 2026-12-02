@@ -67,6 +67,13 @@ async fn close_drains_cancelled_writer_and_reader_and_disables_retained_handles(
     reader.abort();
     let _ = writer.await;
     let _ = reader.await;
+    let mut pending_operations = Box::pin(sqlite.wait_for_pending_operations());
+    let still_waiting = tokio::select! {
+        biased;
+        () = &mut pending_operations => false,
+        () = std::future::ready(()) => true,
+    };
+    let kept_sql_open = !sqlite.lifecycle.is_closing();
     let closer = Arc::clone(&sqlite);
     let close = tokio::spawn(async move { closer.close().await });
     closing(&sqlite).await;
@@ -82,11 +89,18 @@ async fn close_drains_cancelled_writer_and_reader_and_disables_retained_handles(
     writer_done.await.expect("accepted write reached SQLite");
     let pending_with_reader = !close.is_finished();
     reader_release.send(()).expect("release accepted reader");
+    if still_waiting {
+        tokio::time::timeout(Duration::from_secs(5), &mut pending_operations)
+            .await
+            .expect("blocking operations finished");
+    }
+    drop(pending_operations);
     tokio::time::timeout(Duration::from_secs(5), close)
         .await
         .expect("drained close deadline")
         .expect("close owner joined")
         .expect("all actual SQLite closes succeeded");
+    assert!(still_waiting && kept_sql_open);
     assert!(pending_with_both && pending_with_reader && held_owner);
     assert!(refused_new_read && refused_new_write);
     assert!(sqlite

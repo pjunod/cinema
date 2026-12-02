@@ -2317,6 +2317,13 @@ impl SqliteStore {
         .map_err(|e| StoreError::Task(e.to_string()))?
     }
 
+    /// Wait for already admitted blocking readers and writers without closing
+    /// SQLite. Callers must first fence and drain any work that can issue the
+    /// operations they need to account for.
+    pub async fn wait_for_pending_operations(&self) {
+        self.lifecycle.wait_idle().await;
+    }
+
     /// Stop new SQL, drain already admitted blocking readers/writers, and
     /// explicitly close every SQLite connection. Retained Store handles refuse
     /// further work. Cancellation of this waiter does not cancel its close

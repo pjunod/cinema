@@ -119,7 +119,7 @@ impl StartupStore {
             Self::Native(handle) => Ok(PreparedStore {
                 source_layout_ready: true,
                 store: Arc::clone(&handle.store),
-                cluster_parts: ClusterParts::Local(Some(handle.source_authority.clone())),
+                cluster_parts: ClusterParts::native(handle),
                 catalogue: CatalogueReader::authority(Arc::clone(&handle.store)),
                 applied: AppliedView::authority(Arc::clone(&handle.store)),
                 identity: handle.identity.clone(),
@@ -205,7 +205,7 @@ mod tests {
         assert!(observation.observer().await.is_none());
         assert!(NativeDirectoryLock::try_acquire(root.path()).is_err());
         let cluster_parts =
-            std::mem::replace(&mut prepared.cluster_parts, ClusterParts::Local(None));
+            std::mem::replace(&mut prepared.cluster_parts, ClusterParts::SqliteRecovery);
         let cluster = crate::cluster::Cluster::compose(cluster_parts, &prepared.applied);
         assert!(cluster.native_source_boot().is_some());
         assert!(cluster.try_restart_admission().await.is_some());
