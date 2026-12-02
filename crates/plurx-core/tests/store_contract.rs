@@ -21085,6 +21085,7 @@ async fn populated_current_sqlite_import_preserves_new_durable_rows_only() {
         assert_eq!(count, 0, "populated later table {table} cannot be rewound");
     }
     drop_composed_v92_v93_columns(&connection);
+    queue_fixture::remove_empty_post_migration_extensions(&connection);
     queue_fixture::remove_common_queue_schema(&connection);
     connection
         .execute_batch("PRAGMA user_version = 70;")
