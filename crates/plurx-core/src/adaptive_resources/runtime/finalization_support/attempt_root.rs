@@ -3,6 +3,7 @@
 use super::super::finite_vod::FiniteApplicationLease;
 use super::*;
 use bytes::Bytes;
+use std::sync::atomic::AtomicUsize;
 
 pub const ATTEMPT_SLOTS: usize = 64;
 pub const ENTRY_BYTES: usize = 16 * 1024;
