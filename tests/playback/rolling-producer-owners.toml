@@ -5179,7 +5179,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/shared_receiver_playback.rs" = 19
 "crates/plurxd/src/http/shared_receiver_retirement.rs" = 7
 "crates/plurxd/src/http/shared_source_direct_tests.rs" = 11
-"crates/plurxd/src/http/shared_source_forwarding.rs" = 17
+# The optional refusal-stage probe protects the original Start dispatch reserve.
+"crates/plurxd/src/http/shared_source_forwarding.rs" = 18
 "crates/plurxd/src/http/shared_source_forwarding_tests.rs" = 23
 "crates/plurxd/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd/src/http/shared_source_playback.rs" = 7

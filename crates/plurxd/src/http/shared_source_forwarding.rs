@@ -2,6 +2,7 @@
 //! The parent validates its actual invocation and owns every durable custody CAS.
 use super::*;
 use crate::{
+    media_sessions::{SOURCE_LOCATE_FILESYSTEM_HEADER, SOURCE_LOCATE_FILESYSTEM_V1},
     sharing_connection_custody::{
         AcceptedDriverId, CapturedIngressObligation, DriverClosureReceipt,
     },
@@ -478,9 +479,8 @@ fn forward_start_refusal(receiver_affirmed: bool, owner_capable: bool) -> Option
 }
 /// The field for a forwarded Start to `owner`, read at most once per Start
 /// (`known` keeps the answer for the next hop to the same owner). The owner's
-/// capability is an advisory read of the local replica, bounded by the
-/// Start's deadline; a slow or failed read sends no field, so this optional
-/// diagnostic can neither fail nor delay the Start beyond its own budget.
+/// capability is an advisory read of the local replica. A slow or failed
+/// read sends no field and leaves time for the Start itself.
 async fn start_refusal_field(
     state: &AppState,
     headers: &HeaderMap,
@@ -497,8 +497,9 @@ async fn start_refusal_field(
     if let Some((_, field)) = known.as_ref().filter(|(node, _)| node == owner) {
         return field.clone();
     }
+    let probe_deadline = start_refusal_probe_deadline(tokio::time::Instant::from_std(deadline))?;
     let capable = match tokio::time::timeout_at(
-        tokio::time::Instant::from_std(deadline),
+        probe_deadline,
         state.store.source_start_refusal_stage_capable(owner),
     )
     .await
@@ -509,7 +510,7 @@ async fn start_refusal_field(
             false
         }
         Err(_) => {
-            tracing::debug!(target: "plurx::sharing", owner, "Start refusal stage capability read reached the Start deadline; forwarding without it");
+            tracing::debug!(target: "plurx::sharing", owner, "Start refusal stage capability read reached its advisory deadline; forwarding without it");
             false
         }
     };
@@ -517,6 +518,13 @@ async fn start_refusal_field(
     *known = Some((owner.to_owned(), field.clone()));
     field
 }
+fn start_refusal_probe_deadline(deadline: tokio::time::Instant) -> Option<tokio::time::Instant> {
+    // The forwarding envelope needs more than 100 ms for the owner's reply.
+    let available = deadline.checked_sub(Duration::from_millis(101))?;
+    (available > tokio::time::Instant::now())
+        .then(|| crate::media_pool::advisory_share(available, Duration::from_millis(50)))
+}
+
 /// What a forwarded owner takes from that field: only the exact affirmation.
 fn forwarded_start_refusal(field: Option<&str>) -> bool {
     field == Some(super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE)
@@ -2850,14 +2858,19 @@ struct LocationReply {
     available: bool,
     size: Option<i64>,
     mtime: Option<i64>,
-    /// Present exactly when `available`. Absent from an older peer, which is
-    /// then ranked as reading over the network; an older ingress refuses the
-    /// field and so asks this node nothing, the safe direction while a
-    /// cluster rolls.
+    /// Available replies carry a filesystem only to an ingress that asked for
+    /// it. A legacy reply is still eligible and ranks as network storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filesystem: Option<super::SourceFilesystem>,
 }
 impl LocationReply {
+    fn for_request(mut self, filesystem_requested: bool) -> Self {
+        if !filesystem_requested {
+            self.filesystem = None;
+        }
+        self
+    }
+
     fn exact(&self, node: &str, reference: &SourcePlaybackTarget) -> bool {
         self.node_id == node
             && &self.reference == reference
@@ -2869,6 +2882,16 @@ impl LocationReply {
                 _ => false,
             }
     }
+}
+
+// This opt-in changes only the shape of the signed observation. The exact
+// request still has to authorize the same file and member with or without it.
+fn locate_filesystem_requested(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(SOURCE_LOCATE_FILESYSTEM_HEADER).iter();
+    values
+        .next()
+        .is_some_and(|value| value.as_bytes() == SOURCE_LOCATE_FILESYSTEM_V1.as_bytes())
+        && values.next().is_none()
 }
 
 /// Peers worth asking to locate after the membership directory applies the
@@ -3017,6 +3040,7 @@ async fn locate_received(
     )
     .await
     .map_err(|_| unavailable())??;
+    let filesystem_requested = locate_filesystem_requested(headers);
     let permit = credit(Operation::Start)?;
     let observation = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
@@ -3025,6 +3049,7 @@ async fn locate_received(
             &wire.authority,
             connection.ok_or_else(unavailable)?,
             deadline,
+            filesystem_requested,
         ),
     )
     .await
@@ -3046,7 +3071,8 @@ async fn locate_received(
         size,
         mtime,
         filesystem,
-    };
+    }
+    .for_request(filesystem_requested);
     let body = serde_json::to_vec(&reply).map_err(|_| unavailable())?;
     if body.len() > 8192 {
         return Err(unavailable());
@@ -3059,6 +3085,94 @@ async fn locate_received(
 #[cfg(test)]
 mod locality_tests {
     use super::*;
+    use axum::http::HeaderValue;
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_start_refusal_probe_preserves_the_forwarding_budget() {
+        let start = tokio::time::Instant::now();
+        let tight = start + Duration::from_millis(141);
+        let probe = start_refusal_probe_deadline(tight).expect("advisory budget");
+        assert_eq!(probe, start + Duration::from_millis(20));
+        assert!(tokio::time::timeout_at(probe, std::future::pending::<()>())
+            .await
+            .is_err());
+        assert!(tight.duration_since(tokio::time::Instant::now()) >= Duration::from_millis(120));
+        let now = tokio::time::Instant::now();
+        assert!(start_refusal_probe_deadline(now + Duration::from_millis(101)).is_none());
+        assert_eq!(
+            start_refusal_probe_deadline(now + Duration::from_secs(5)),
+            Some(now + Duration::from_millis(50))
+        );
+    }
+
+    #[test]
+    fn locate_replies_preserve_the_legacy_wire_without_an_exact_filesystem_opt_in() {
+        #[derive(Deserialize, PartialEq)]
+        #[serde(deny_unknown_fields)]
+        struct Legacy {
+            node_id: String,
+            registry_boot_id: Uuid,
+            reference: SourcePlaybackTarget,
+            available: bool,
+            size: Option<i64>,
+            mtime: Option<i64>,
+        }
+
+        let authority = super::tests::fresh();
+        let legacy = Legacy {
+            node_id: authority.candidate_node_id,
+            registry_boot_id: Uuid::new_v4(),
+            reference: authority.reference,
+            available: true,
+            size: Some(123),
+            mtime: Some(456),
+        };
+        let reply = |headers: &HeaderMap| {
+            serde_json::to_vec(
+                &LocationReply {
+                    node_id: legacy.node_id.clone(),
+                    registry_boot_id: legacy.registry_boot_id,
+                    reference: legacy.reference.clone(),
+                    available: legacy.available,
+                    size: legacy.size,
+                    mtime: legacy.mtime,
+                    filesystem: Some(super::super::SourceFilesystem::Local),
+                }
+                .for_request(locate_filesystem_requested(headers)),
+            )
+            .expect("locate reply serializes")
+        };
+        let check_legacy = |headers: &HeaderMap| {
+            let wire = reply(headers);
+            let decoded = serde_json::from_slice::<Legacy>(&wire).expect("legacy wire");
+            assert!(decoded == legacy);
+            let upgraded = serde_json::from_slice::<LocationReply>(&wire)
+                .expect("new ingress reads legacy reply");
+            assert!(upgraded.exact(&legacy.node_id, &legacy.reference));
+            assert_eq!(upgraded.filesystem, None);
+        };
+
+        let mut headers = HeaderMap::new();
+        check_legacy(&headers);
+        headers.insert(
+            SOURCE_LOCATE_FILESYSTEM_HEADER,
+            HeaderValue::from_static("unknown"),
+        );
+        check_legacy(&headers);
+        let version = HeaderValue::from_static(SOURCE_LOCATE_FILESYSTEM_V1);
+        headers.insert(SOURCE_LOCATE_FILESYSTEM_HEADER, version.clone());
+        let negotiated = reply(&headers);
+        assert!(serde_json::from_slice::<Legacy>(&negotiated).is_err());
+        let negotiated = serde_json::from_slice::<LocationReply>(&negotiated)
+            .expect("new ingress reads opted-in reply");
+        assert!(negotiated.exact(&legacy.node_id, &legacy.reference));
+        assert_eq!(
+            negotiated.filesystem,
+            Some(super::super::SourceFilesystem::Local)
+        );
+        headers.append(SOURCE_LOCATE_FILESYSTEM_HEADER, version);
+        check_legacy(&headers);
+    }
+
     #[test]
     fn source_location_reply_requires_signed_target_full_reference_and_complete_file_evidence() {
         let authority = super::tests::fresh();

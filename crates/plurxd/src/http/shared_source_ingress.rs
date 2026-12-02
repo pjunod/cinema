@@ -498,7 +498,7 @@ pub(super) async fn resolve_forward_route(
         request_id: input.request_id,
     };
     let (local, remote) = tokio::join!(
-        source_forward_locality(state, &local, connection, deadline),
+        source_forward_locality(state, &local, connection, deadline, true),
         forwarding::collect_fresh_location(
             state,
             &principal,
@@ -1291,6 +1291,7 @@ pub(super) async fn source_forward_locality(
     wire: &FreshAuthority,
     connection: &crate::SharingConnectionCancellation,
     deadline: Instant,
+    observe_filesystem: bool,
 ) -> Result<Option<LocatedSource>, ApiError> {
     if wire.candidate_node_id != state.node_id
         || wire
@@ -1375,7 +1376,8 @@ pub(super) async fn source_forward_locality(
     connection
         .monitor(async move {
             let filesystem = match crate::fragment_index_cluster::inspect_source(&file).await {
-                Ok(_) => Some(SourceFilesystem::of(file.path.clone()).await),
+                Ok(_) if observe_filesystem => Some(SourceFilesystem::of(file.path.clone()).await),
+                Ok(_) => Some(SourceFilesystem::Network),
                 Err(_) => None,
             };
             let _ = result.send(filesystem);
