@@ -631,6 +631,10 @@ def logged_outcomes(log):
             merge_outcomes(outcomes, invocation)
             invocation, checkpoints = {}, set()
     # Whatever follows the last summary is an invocation that did not finish.
+    # Its case records are not a frame, but one that denies a checkpoint
+    # still means the report and the stream disagreed.
+    denied = sorted(test for test in checkpoints if invocation.get(test, "PASS") != "PASS")
+    require(not denied, f"Rust unit checkpoints the report does not confirm: {denied[:5]}")
     merge_outcomes(outcomes, dict.fromkeys(checkpoints, "PASS"))
     return outcomes
 
@@ -906,7 +910,12 @@ def crate_tests(suites, crate, serial):
 
 
 def filter_expressions(test_ids, suites):
-    """nextest filtersets selecting exactly `test_ids`, each argument bounded."""
+    """nextest filtersets selecting exactly `test_ids`, each argument bounded.
+
+    Exactness is load-bearing twice: the verdict's exactly-once check, and
+    `stream_pass`, which maps an event to a planned test on the grounds that
+    nextest was asked to run nothing else.
+    """
     by_binary = {}
     for test in test_ids:
         binary_id, name = test.split(" ", 1)
@@ -1077,8 +1086,11 @@ def run_nextest(command, planned=()):
             with output:
                 print("nextest: " + json.dumps(line.rstrip("\n")), flush=True)
 
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
-                          bufsize=1, env={**os.environ, **STREAM_ENVIRONMENT}) as process:
+    # The stream's arguments and the variable that enables it belong together:
+    # nextest refuses the format without the variable.
+    with subprocess.Popen([*command, *STREAM_ARGUMENTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, errors="replace", bufsize=1,
+                          env={**os.environ, **STREAM_ENVIRONMENT}) as process:
         reader = threading.Thread(target=console, args=(process.stderr,), daemon=True)
         reader.start()
         for line in process.stdout:
@@ -1093,11 +1105,18 @@ def run_nextest(command, planned=()):
                     print(EVIDENCE_PASS + json.dumps([test], separators=(",", ":")), flush=True)
         returncode = process.wait()
         reader.join()
-    require(returncode in (0, 4, 100), f"nextest could not run (exit {returncode})")
-    # Nextest can exit before its reporter starts for an empty partition.
-    require(JUNIT_REPORT.is_file() or returncode == 4, "nextest did not publish its JUnit report")
-    outcomes = junit_outcomes(JUNIT_REPORT) if JUNIT_REPORT.is_file() else {}
-    verify_exit(returncode, outcomes)
+    try:
+        require(returncode in (0, 4, 100), f"nextest could not run (exit {returncode})")
+        # Nextest can exit before its reporter starts for an empty partition.
+        require(JUNIT_REPORT.is_file() or returncode == 4, "nextest did not publish its JUnit report")
+        outcomes = junit_outcomes(JUNIT_REPORT) if JUNIT_REPORT.is_file() else {}
+        verify_exit(returncode, outcomes)
+    except UnitsError:
+        # This invocation ended and its report cannot be trusted. Close it with
+        # a summary no reader accepts, so its checkpoints are not taken for
+        # those of an invocation that was killed.
+        print(EVIDENCE_END + json.dumps([returncode, -1, ""], separators=(",", ":")), flush=True)
+        raise
     for test, status in sorted(outcomes.items()):
         print(EVIDENCE_CASE + json.dumps([test, status], separators=(",", ":")))
     print(EVIDENCE_END + json.dumps([returncode, len(outcomes), evidence_digest(outcomes)], separators=(",", ":")),
@@ -1119,8 +1138,7 @@ def nextest_command(archive, filters, extra):
     command = ["cargo-nextest", "nextest", "run", "--archive-file", str(archive),
                "--workspace-remap", str(Path.cwd()), "--extract-to", str(EXTRACT.resolve()),
                "--extract-overwrite",
-               "--profile", "ci", "--no-fail-fast", "--no-tests=fail", "--retries", "0", "--color", "never",
-               *STREAM_ARGUMENTS, *extra]
+               "--profile", "ci", "--no-fail-fast", "--no-tests=fail", "--retries", "0", "--color", "never", *extra]
     for expression in filters:
         command += ["-E", expression]
     return command
@@ -1298,15 +1316,20 @@ def collect(plan, receipts):
     return outcome, problems
 
 
-def checkpointed_passes(forge, plan, indexes, known, config):
-    """{shard index: passes its job log proves} for shards that left no receipt.
+LOG_CLAIM_SECONDS = 300
+
+
+def checkpointed_passes(forge, plan, indexes, known, config, clock=time.monotonic):
+    """{shard index: {test: "passed" | "failed"}} from the logs of shards that left no receipt.
 
     A killed shard cannot hand over a receipt, but its log holds a checkpoint
-    for every test that had passed. The verdict claims those in the crate
-    receipts; a later run adopts them only after reading the same log itself.
-    They never count toward this run's completeness. Any failure to read a
-    log leaves that shard out: it must not cost the passes that did report.
+    for every test that had passed (and a complete frame, if only its upload
+    was lost). The verdict claims those in the crate receipts; a later run
+    adopts them only after reading the same log itself. They never count
+    toward this run's completeness. Any failure to read a log leaves that
+    shard out: it must not cost the outcomes that did report.
     """
+    deadline = clock() + LOG_CLAIM_SECONDS
     planned = {t for entry in plan["crates"].values() for t in entry["remaining"] + entry["serial"]}
     found = {}
     try:
@@ -1318,16 +1341,20 @@ def checkpointed_passes(forge, plan, indexes, known, config):
         return found
     for index in indexes:
         name = JOB_SHARD.format(index=index)
+        if clock() > deadline:
+            print(f"{name}: no checkpoint claimed — out of time reading shard logs")
+            continue
         try:
             job = authenticator.job(run, name, {"success", "failure"}, "shard")
             logged = logged_outcomes(authenticator.log(job["id"]))
-        except (NotAdopted, UnitsError, KeyError, TypeError, ValueError) as error:
+        except (NotAdopted, UnitsError, KeyError, TypeError, ValueError, AttributeError) as error:
             print(f"{name}: no checkpoint claimed — {type(error).__name__}: {error}")
             continue
-        passes = {test for test, status in logged.items() if status == "PASS"} & planned - known
-        known = known | passes
-        found[index] = passes
-        print(f"{name}: left no receipt; its log checkpoints {len(passes)} passed tests")
+        claims = {test: {"PASS": "passed", "FAIL": "failed"}[status] for test, status in logged.items()
+                  if status in ("PASS", "FAIL") and test in planned and test not in known}
+        known = known | set(claims)
+        found[index] = claims
+        print(f"{name}: left no receipt; its log holds {len(claims)} outcomes")
     return found
 
 
@@ -1447,10 +1474,14 @@ def command_verdict(args):
     claimed = dict(outcome)
     checkpoints = {}
     if missing and os.environ.get("GITHUB_TOKEN"):
-        config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
-        checkpoints = checkpointed_passes(forge_from_environment(), plan, missing, set(outcome), config)
-        for passes in checkpoints.values():
-            claimed.update(dict.fromkeys(passes, "passed"))
+        try:
+            config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
+            checkpoints = checkpointed_passes(forge_from_environment(), plan, missing, set(outcome), config)
+        except Exception as error:  # noqa: BLE001 - reading logs is optional; the receipts below are not
+            print(f"shard logs not read ({type(error).__name__}: {error}); only shard receipts are published")
+            checkpoints = {}
+        for claims in checkpoints.values():
+            claimed.update(claims)
     # Only the jobs whose logs hold this evidence: a shard that never ran has
     # no log to authenticate, and naming it would void every other pass.
     shards = [JOB_SHARD.format(index=i) for i in sorted(reported | set(checkpoints))]
@@ -1470,9 +1501,9 @@ def command_verdict(args):
         lines.append(f"- `{crate}` failed: " + ", ".join(f"`{t}`" for t in tests[:20])
                      + (f" … {len(tests) - 20} more" if len(tests) > 20 else ""))
     lines += [f"- incomplete: {problem}" for problem in problems]
-    kept = sum(map(len, checkpoints.values()))
+    kept = sum(status == "passed" for claims in checkpoints.values() for status in claims.values())
     if kept:
-        lines.append(f"- {kept} tests passed in shards that left no receipt (shards "
+        lines.append(f"- {kept} of the passed tests ran in shards that left no receipt (shards "
                      f"{sorted(checkpoints)}); their checkpoints are published for the next run")
     summarize(lines)
     write_json(STATE / "failures.json", {"head": plan["head"], "base": plan["base"], "failures": failures})

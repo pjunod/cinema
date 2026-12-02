@@ -10,7 +10,8 @@ name: Rust units
 # select   -> which crates' inputs differ from the merge-base, minus tests that
 #             already passed under the same content key (receipts).
 # archive  -> one cargo-nextest archive of those crates' test binaries.
-# shard    -> `nextest run --partition hash:i/N` on idle x64 runners.
+# shard    -> `nextest run --partition slice:i/N` on idle x64 runners; each pass
+#             is checkpointed in the job log as it happens.
 # verdict  -> proves every planned test ran exactly once, publishes receipts.
 # baseline -> only when something failed: runs the failures at the merge-base;
 #             classifies failure provenance for diagnostics only.

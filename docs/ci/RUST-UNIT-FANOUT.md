@@ -373,8 +373,13 @@ test that was running when the shard died has no outcome and runs again.
   test, or two, gets no checkpoint. It is never guessed.
 - **Agreement.** When nextest exits, the shard prints the report frame as
   before and then requires every checkpoint to be a PASS of that report, or
-  it fails. A report PASS without a checkpoint is a warning in the log, not a
-  failure: the frame still proves it, and only a kill would repeat it.
+  it fails. If the report itself is unusable it prints a summary no reader
+  accepts and fails, so its checkpoints are not mistaken for a killed
+  invocation's. A report PASS without a checkpoint is a warning in the log,
+  not a failure: the frame still proves it, and only a kill would repeat it.
+- **One owner.** `run_nextest` adds the stream's arguments together with the
+  variable that enables them. `nextest_command` stays plain nextest for the
+  reviewed continuation, which runs the command itself.
 - **Output.** Each pipe has one reader and they share one lock, so lines never
   interleave. Any line that is not a checkpoint is printed in the escaped
   `nextest: ` field or not at all.
@@ -388,7 +393,8 @@ only once an invocation ends, so `logged_outcomes` keeps frames authoritative:
   or the log is rejected (this is how a shard's own failed agreement check
   reads to everyone else);
 - only checkpoints after the last complete frame stand alone, as passes of an
-  invocation that never finished;
+  invocation that never finished, and not if a case record printed after
+  them denies one;
 - a repeated checkpoint, or one for a test an earlier frame already names,
   rejects the log;
 - a checkpoint line cut off mid-write, and case records that no summary
@@ -400,10 +406,11 @@ upload, recomputed key, evidence job identity and terminal status.
 
 **Claim.** A receipt stays the producer's claim. For each shard index without
 a receipt artifact the verdict reads that job's log (`checkpointed_passes`,
-same parser, the job token) and adds its passes to the crate receipts,
+same parser, the job token) and adds its outcomes to the crate receipts,
 limited to planned tests no shard receipt reported. They never enter
 `collect`, so the run stays incomplete and red. A log that cannot be read or
-trusted is skipped and costs nothing else. `evidence_jobs` names only the
+trusted is skipped, reading is bounded in time, and no error in it can keep
+the shard receipts from being published. `evidence_jobs` names only the
 shards whose receipt or log contributed: a shard that never ran has no log,
 and naming it voided the whole receipt at adoption.
 
