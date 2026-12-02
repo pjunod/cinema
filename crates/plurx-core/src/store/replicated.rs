@@ -327,6 +327,13 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         shape: TransactionShape::BatchWrite,
     },
     SqliteTransactionSite {
+        module: "native_source.rs",
+        method: "publish_native_source_authority",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::ReadBranchWrite,
+    },
+    SqliteTransactionSite {
         module: "background_jobs.rs",
         method: "install_enhancement_admin_priority_schema",
         is_async: false,
@@ -1409,8 +1416,11 @@ mod tests {
             "live_tv_resource.rs",
             include_str!("sqlite/live_tv_resource.rs"),
         ),
+        ("lifecycle.rs", include_str!("sqlite/lifecycle.rs")),
         ("media.rs", include_str!("sqlite/media.rs")),
         ("mod.rs", include_str!("sqlite/mod.rs")),
+        ("native_backup.rs", include_str!("sqlite/native_backup.rs")),
+        ("native_source.rs", include_str!("sqlite/native_source.rs")),
         ("offline.rs", include_str!("sqlite/offline.rs")),
         ("outbox.rs", include_str!("sqlite/outbox.rs")),
         (
@@ -1701,7 +1711,8 @@ mod tests {
         // Adaptive resources add three: the attempt authority's read snapshot
         // and statement batch, and the guarded resource-capacity update.
         // Enhancement admin priority adds one atomic catalogue check and install.
-        assert_eq!(methods.len(), 124);
+        // Native Source startup checks the layout before publishing authority.
+        assert_eq!(methods.len(), 125);
     }
 
     mod source_inventory {

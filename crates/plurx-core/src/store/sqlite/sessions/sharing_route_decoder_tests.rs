@@ -1,29 +1,46 @@
 use super::*;
 
-#[test]
-fn principal_rebuild_refuses_a_substituted_interest_trigger_before_detaching_it() {
-    let connection = rusqlite::Connection::open_in_memory().expect("owned fixture");
-    connection
-        .execute_batch("CREATE TABLE background_job_commands(id TEXT); CREATE TRIGGER playback_analysis_restore_effects AFTER INSERT ON background_job_commands BEGIN SELECT 1; END; BEGIN IMMEDIATE;")
-        .expect("substituted trigger");
-    let error = connection
-        .execute_batch(&crate::store::media_session_principal_rebuild_schema())
-        .expect_err("refuse substituted dependency");
-    assert!(
-        error
-            .to_string()
-            .contains("CHECK constraint failed: exact=1"),
-        "{error}"
-    );
-    let declaration: String = connection
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE name='playback_analysis_restore_effects'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("substituted trigger retained before rollback");
-    assert!(declaration.ends_with("BEGIN SELECT 1; END"));
-    connection.execute_batch("ROLLBACK").expect("undo guard");
+#[tokio::test]
+async fn principal_rebuild_refuses_a_substituted_interest_trigger_before_detaching_it() {
+    let store = SqliteStore::open_in_memory().expect("legacy native fixture");
+    store
+        .with_conn(|connection| {
+            let tx = connection.unchecked_transaction()?;
+            let valid: bool = tx.query_row(
+                &format!("SELECT ({})", crate::store::session_dependency_guard()),
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(
+                valid,
+                "the original dependency definitions must be accepted"
+            );
+            tx.execute_batch(
+                "DROP TRIGGER playback_analysis_restore_effects;
+                 CREATE TRIGGER playback_analysis_restore_effects
+                 AFTER INSERT ON background_job_commands BEGIN SELECT 1; END;",
+            )?;
+            let error = crate::store::sharing_source_layout::rebuild_native_source_layout(&tx)
+                .expect_err("refuse the substituted dependency");
+            assert!(
+                matches!(
+                    error,
+                    StoreError::Migration(ref reason)
+                        if reason == "native Source session dependency triggers are unrecognized"
+                ),
+                "{error}"
+            );
+            let declaration: String = tx.query_row(
+                "SELECT sql FROM sqlite_master WHERE name='playback_analysis_restore_effects'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(declaration.ends_with("BEGIN SELECT 1; END"));
+            tx.rollback()?;
+            Ok(())
+        })
+        .await
+        .expect("native Source rebuild fixture");
 }
 
 #[tokio::test]

@@ -749,7 +749,6 @@ fn session_dependency_triggers() -> impl Iterator<Item = (&'static str, &'static
         )))
 }
 
-#[cfg(feature = "hiqlite-store")]
 fn session_dependency_guard() -> String {
     session_dependency_triggers().map(|(name, table, sql)| {
         let declaration = sql.trim_end_matches(';').replacen("CREATE TRIGGER IF NOT EXISTS", "CREATE TRIGGER", 1).replace('\'', "''");

@@ -89,6 +89,17 @@ pub(crate) fn rebuild_native_source_layout(tx: &Transaction<'_>) -> Result<(), S
     use super::adaptive_resource_attempts::schema as adaptive;
     use sharing_source_sessions::{NATIVE_AUTHORITY_SCHEMA, NATIVE_DISPATCH_GUARD_SCHEMA};
 
+    let dependencies_recognized: bool = tx.query_row(
+        &format!("SELECT ({})", super::session_dependency_guard()),
+        [],
+        |row| row.get(0),
+    )?;
+    if !dependencies_recognized {
+        return Err(StoreError::Migration(
+            "native Source session dependency triggers are unrecognized".into(),
+        ));
+    }
+
     let absent: bool = tx.query_row(
         &format!("SELECT ({})", adaptive::absent_guard()),
         [],

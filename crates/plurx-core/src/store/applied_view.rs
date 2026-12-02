@@ -2608,6 +2608,8 @@ mod tests {
                     || *path == "plurx-core/cluster/membership.rs"
                     // rusqlite on a restore image, before any node serves it.
                     || *path == "plurx-core/cluster/migration.rs"
+                    // Test and fixture builds write an isolated legacy image.
+                    || *path == "plurx-core/testfixtures.rs"
                     // `UPDATE settings … WHERE 0`: a backup anchor, no row.
                     || *path == "plurxd/backup.rs")
             })
