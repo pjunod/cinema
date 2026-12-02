@@ -3304,7 +3304,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/prodrun/owned/tests.rs" = 1
 "crates/plurxd/src/prodrun/physical/tests.rs" = 1
 "crates/plurxd/src/progress.rs" = 1
-"crates/plurxd/src/renditiondir/owned_publication.rs" = 1
+# One registered ordinary operation awaits its two blocking phases and
+# holds the publication permit wait off the blocking pool.
+"crates/plurxd/src/renditiondir/owned_publication.rs" = 4
 "crates/plurxd/src/renditiondir/owned_writes_tests.rs" = 3
 "crates/plurxd/src/resource_runtime.rs" = 1
 "crates/plurxd/src/scratch_ledger.rs" = 1
@@ -3404,7 +3406,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/transcode/tests/source_actor.rs" = 14
 "crates/plurxd/src/transcoder_optimization.rs" = 1
 "crates/plurxd/src/vod/driver.rs" = 6
-"crates/plurxd/src/vod/generation.rs" = 7
+# The staged ordinary writer regression joins its spawned continuation.
+"crates/plurxd/src/vod/generation.rs" = 8
 "crates/plurxd/src/vod/init.rs" = 1
 "crates/plurxd/src/vod/preparation_storage.rs" = 1
 "crates/plurxd/src/vod/processed_terminal.rs" = 1
@@ -5353,7 +5356,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/vod/driver.rs" = 6
 "crates/plurxd/src/vod/finite_finalizer.rs" = 4
 "crates/plurxd/src/vod/finite_software.rs" = 12
-"crates/plurxd/src/vod/generation.rs" = 3
+# The single-worker regression bounds its manifest-held cached read.
+"crates/plurxd/src/vod/generation.rs" = 4
 "crates/plurxd/src/vod/generation/owner.rs" = 1
 "crates/plurxd/src/vod/init.rs" = 1
 "crates/plurxd/src/vod/preparation_storage.rs" = 3
