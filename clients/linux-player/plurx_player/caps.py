@@ -45,10 +45,9 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
     carrier_rates = route.encoded_rates if route else ()
     encoded_48k = {codec for codec, rate in carrier_rates if rate == 48000}
     pcm_channels = 8
-    transports = ["progressive", "hls"]
+    transports = ["progressive", "hls", "hls-split-av-v1"]
     muxed_audio = {}
     if split_truehd:
-        transports.append("hls-split-av-v1")
         pcm_channels = min(16, route.pcm_channels or 2) if route else 2
         # mpv sends 48 kHz TrueHD in an eight-channel IEC carrier at 192 kHz.
         encoded_48k.discard("truehd")

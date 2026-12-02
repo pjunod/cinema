@@ -78,7 +78,7 @@ test_anchor = "fun aiSubtitleStartEncodesTheRequiredEnglishTarget()"
 id = "apple.hdr-display-peak"
 commits = ["65253f480cab077da7fbcb100a82b49852d02f03"]
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "let snapshot = Caps.snapshot(displayPeak: hdrDisplayPeak)"
+source_anchor = "let snapshot = initialCapabilities ?? Caps.snapshot(displayPeak: hdrDisplayPeak)"
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "func testPlaybackDecisionSendsThePeakOfTheInjectedSettings()"
 
@@ -7111,7 +7111,7 @@ test_anchor = "testMissingMalformedAndOutOfIntervalCadenceCannotAuthorizeHandoff
 id = "apple.acceptance-launch-bearer"
 commits = ["6490e456ed692845c3ea68d33ddff70247466c3b"]
 source = "clients/apple/Sources/SettingsStore.swift"
-source_anchor = "func acceptanceBootstrapToken(active: Bool, argumentDomain: [String: Any]? = nil) -> String? {"
+source_anchor = "func acceptanceBootstrapCredentials("
 test = "clients/apple/Tests/AcceptanceBootstrapTests.swift"
 test_anchor = "testAcceptanceBootstrapUsesArgumentBearerWithoutChangingVault"
 

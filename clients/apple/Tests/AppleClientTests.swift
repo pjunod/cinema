@@ -83,10 +83,13 @@ private final class DecisionCaptureHTTP: URLProtocol {
             stream.close()
         }
         Self.bodies.append(body)
-        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+        let reject = request.url?.host == "retry.peak.test" && Self.bodies.count == 1
+        let response = HTTPURLResponse(url: request.url!, statusCode: reject ? 422 : 200, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(#"{"file_id":1,"method":"direct_play","play_url":"/stream"}"#.utf8))
+        let answer = reject ? #"{"error":"decision refused for test"}"#
+            : #"{"file_id":1,"method":"direct_play","play_url":"/stream"}"#
+        client?.urlProtocol(self, didLoad: Data(answer.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -4207,7 +4210,7 @@ final class AppleClientTests: XCTestCase {
             "the owner's stop must record that the picture stopped presenting"
         )
         let start = try XCTUnwrap(
-            source.range(of: "private func sampleSurfacePresentation(at observedPosition: Int, evidence: LocalVideoEvidence) {")
+            source.range(of: "private func sampleSurfacePresentation(")
         )
         let end = try XCTUnwrap(
             source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex)
@@ -4322,6 +4325,45 @@ final class AppleClientTests: XCTestCase {
             XCTAssertEqual(model.kind, .blocking, name)
             XCTAssertEqual(model.currentFault?.cls, .stopped, name)
         }
+    }
+
+    func testSavedStartupFrameRetiresBlockingAtStationaryClock() {
+        let destination = 1_424_363
+        let atDestination = PlayerController.startupVideoFrameMatches(
+            positionMs: destination - 29, clockMs: destination, destinationMs: destination
+        )
+        XCTAssertTrue(atDestination)
+        XCTAssertFalse(PlayerController.startupVideoFrameMatches(
+            positionMs: destination - 500, clockMs: destination, destinationMs: destination
+        ))
+        XCTAssertFalse(PlayerController.startupVideoFrameMatches(
+            positionMs: destination + 700, clockMs: destination + 700, destinationMs: destination
+        ))
+
+        var surface = PlaybackSurfaceModel()
+        let now = ContinuousClock.now
+        surface.apply(.attach(1), now: now)
+        surface.apply(
+            PlaybackSurfaceModel.raise(source: "client_preparing", context: .start, attached: 1),
+            now: now
+        )
+        XCTAssertEqual(surface.kind, .blocking)
+        let presenting = PlayerController.surfaceIsPresenting(
+            observedPosition: destination, lastSampleMs: destination,
+            isChangingStream: false, rate: 1, picture: true, firstVideoFrame: atDestination
+        )
+        surface.apply(.presenting(presenting, attached: 1), now: now.advanced(by: .milliseconds(1)))
+        XCTAssertTrue(surface.presenting)
+        XCTAssertEqual(surface.kind, .none)
+
+        XCTAssertFalse(PlayerController.surfaceIsPresenting(
+            observedPosition: destination, lastSampleMs: destination,
+            isChangingStream: false, rate: 1, picture: true
+        ))
+        XCTAssertFalse(PlayerController.surfaceIsPresenting(
+            observedPosition: destination, lastSampleMs: destination,
+            isChangingStream: false, rate: 0, picture: true, firstVideoFrame: atDestination
+        ))
     }
 
     func testAPresentingSampleAfterAStopDemotesToABannerAndLogsTheDisagreement() {
@@ -8381,7 +8423,10 @@ final class AppleClientTests: XCTestCase {
                     XCTAssertTrue(document.video.allSatisfy { $0.present == expectedPresent })
                     XCTAssertEqual(document.display.hdr, displayHDR)
                     XCTAssertEqual(document.dvTransport, "hls")
-                    XCTAssertEqual(document.transports, ["progressive", "hls", SharedPlaybackTimeline.capability])
+                    XCTAssertEqual(
+                        document.transports,
+                        ["progressive", "hls", SharedPlaybackTimeline.capability, SplitHLSAudio.capability]
+                    )
                     XCTAssertFalse(document.transports.contains { $0.hasPrefix("plurx-internal-relay-") })
                     XCTAssertEqual(document.progressiveHevcSampleEntries, hevc ? ["hvc1"] : nil)
                     XCTAssertEqual(document.learnedLimits, [])
@@ -8545,11 +8590,79 @@ final class AppleClientTests: XCTestCase {
         XCTAssertNil(unknown.sent["peak_source"])
     }
 
+    @MainActor
+    func testPlaybackDecisionUsesThePeakCapturedAtPlay() async throws {
+        let captured = Caps.snapshot(displayPeak: .nits600)
+        let result = try await peakDecision(setting: .nits1000, initialCapabilities: captured)
+        XCTAssertEqual(result.caps.display.maxNits, 600)
+        XCTAssertEqual(result.sent["max_nits"] as? Int, 600)
+    }
+
+    #if os(tvOS)
+    func testDisplaySwitchFailureRecognizesTheExternalDisplayErrorInTheChain() {
+        let code = AVError.Code.noCompatibleAlternatesForExternalDisplay.rawValue
+        let underlying = NSError(domain: AVFoundationErrorDomain, code: code)
+        let wrapped = NSError(domain: NSURLErrorDomain, code: -1008, userInfo: [NSUnderlyingErrorKey: underlying])
+        XCTAssertTrue(PlayerController.isExternalDisplayFailure(wrapped))
+        XCTAssertFalse(PlayerController.isExternalDisplayFailure(NSError(domain: NSURLErrorDomain, code: code)))
+        XCTAssertFalse(PlayerController.isExternalDisplayFailure(
+            NSError(domain: AVFoundationErrorDomain, code: AVError.Code.decodeFailed.rawValue)
+        ))
+    }
+    #endif
+
+    @MainActor
+    func testRetryBeforeFirstDecisionKeepsTheCapabilitiesCapturedAtPlay() async throws {
+        let suite = "tv.plurx.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DecisionCaptureHTTP.self]
+        let transport = URLSession(configuration: configuration)
+        let settings = SettingsStore(defaults: defaults, tokenVault: PeakTestTokenStore(), persistentDomainName: suite)
+        settings.hdrDisplayPeak = .nits1000
+        let model = AppModel(startServices: false, settings: settings, makeAPI: { _ in
+            var api = PlurxAPI(origin: "https://retry.peak.test"); api.testTransport = transport; return api
+        })
+        let controller = PlayerController()
+        DecisionCaptureHTTP.bodies = []
+        defer {
+            controller.stop()
+            model.discovery.stop()
+            defaults.removePersistentDomain(forName: suite)
+            transport.invalidateAndCancel()
+            DecisionCaptureHTTP.bodies = []
+        }
+        controller.start(
+            model: model, itemId: 1, fileId: 1, startMs: 60_000, durationMs: 600_000, title: "Title",
+            initialCapabilities: Caps.snapshot(displayPeak: .nits600)
+        )
+        let firstDeadline = ContinuousClock.now + .seconds(3)
+        while !controller.isPlaybackBlocked, ContinuousClock.now < firstDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(controller.isPlaybackBlocked)
+        XCTAssertNil(controller.decision)
+        controller.retryAfterPlaybackFailure()
+        let retryDeadline = ContinuousClock.now + .seconds(3)
+        while controller.decision == nil, ContinuousClock.now < retryDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(controller.decision)
+        let peaks = try DecisionCaptureHTTP.bodies.map { body in
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let caps = try XCTUnwrap(json["caps"] as? [String: Any])
+            let display = try XCTUnwrap(caps["display"] as? [String: Any])
+            return try XCTUnwrap(display["max_nits"] as? Int)
+        }
+        XCTAssertEqual(peaks, [600, 600])
+    }
+
     /// One `playbackDecision` through a stubbed transport; returns the caps it
     /// reports and the `display` object it actually POSTed.
     @MainActor
     private func peakDecision(
-        setting: HDRDisplayPeak, admitted: DisplayCaps? = nil
+        setting: HDRDisplayPeak, admitted: DisplayCaps? = nil,
+        initialCapabilities: CapabilitySnapshot? = nil
     ) async throws -> (caps: DeviceCaps, sent: [String: Any]) {
         let suite = "tv.plurx.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -8569,7 +8682,7 @@ final class AppleClientTests: XCTestCase {
         })
         defer { model.discovery.stop() }
         let result = try await Caps.PresentationContext.$admittedDisplay.withValue(admitted) {
-            try await model.playbackDecision(fileId: 1)
+            try await model.playbackDecision(fileId: 1, initialCapabilities: initialCapabilities)
         }
         let body = try XCTUnwrap(DecisionCaptureHTTP.bodies.first, "the decision request was not sent")
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
