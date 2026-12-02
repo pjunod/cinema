@@ -574,6 +574,7 @@ const MEDIA_METHODS: &[&str] = &[
     "identity_repair_snapshot",
     "apply_identity_repair_fenced",
     "apply_series_tmdb_hint_fenced",
+    "replace_tmdb_match_fenced",
     "apply_metadata_if_artwork_repair_current",
     "apply_book_metadata",
     "apply_book_metadata_if_current",
@@ -23067,7 +23068,9 @@ fn contract_inventory_matches_every_store_method() {
     // 674 -> 676: DV levels discovery reads the current job for a file
     // generation and publishes under its claim. Both methods are exercised
     // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
-    assert_eq!(declared.len(), 676, "review the Store method count");
+    // 676 -> 677: Fix Match replaces the provider identity and clears stale
+    // metadata under the scan fence. The SQLite regression covers a stale ID.
+    assert_eq!(declared.len(), 677, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -37665,6 +37668,12 @@ async fn annotation_contract_runs_through_dyn_store() {
         }
         let (harbor, tide, salt) = (ids[0], ids[1], ids[2]);
 
+        let harbor_item = store
+            .get_item(harbor)
+            .await
+            .expect("read movie")
+            .expect("movie exists");
+
         // Ratings: absent until fetched, then replaced whole by each fetch.
         assert_eq!(
             store.item_ratings(harbor).await.expect("none"),
@@ -37695,10 +37704,13 @@ async fn annotation_contract_runs_through_dyn_store() {
                 },
             ],
         };
-        store
-            .put_item_ratings(harbor, &first)
-            .await
-            .expect("put ratings");
+        assert!(
+            store
+                .put_item_ratings(&harbor_item, &first)
+                .await
+                .expect("put ratings"),
+            "{backend}"
+        );
         let read = store
             .item_ratings(harbor)
             .await
@@ -37726,20 +37738,53 @@ async fn annotation_contract_runs_through_dyn_store() {
                 votes: None,
             }],
         };
+        assert!(
+            store
+                .put_item_ratings(&harbor_item, &second)
+                .await
+                .expect("replace ratings"),
+            "{backend}"
+        );
+        assert_eq!(
+            store.item_ratings(harbor).await.expect("read"),
+            Some(second.clone()),
+            "{backend}"
+        );
+        // An in-flight fetch cannot change the scores or fetch marker after
+        // Fix Match replaces the title's provider identity.
         store
-            .put_item_ratings(harbor, &second)
+            .apply_metadata(
+                harbor,
+                &MetadataPatch {
+                    tmdb_id: Some(42),
+                    ..Default::default()
+                },
+            )
             .await
-            .expect("replace ratings");
+            .expect("change provider id");
+        assert!(
+            !store
+                .put_item_ratings(&harbor_item, &first)
+                .await
+                .expect("stale provider fetch is a no-op"),
+            "{backend}"
+        );
         assert_eq!(
             store.item_ratings(harbor).await.expect("read"),
             Some(second),
+            "stale fetch preserved the cache on {backend}"
+        );
+
+        // An item that does not exist gets nothing written, and no error.
+        let mut missing = harbor_item;
+        missing.id = 9_999_999;
+        assert!(
+            !store
+                .put_item_ratings(&missing, &first)
+                .await
+                .expect("missing item is a no-op"),
             "{backend}"
         );
-        // An item that does not exist gets nothing written, and no error.
-        store
-            .put_item_ratings(9_999_999, &first)
-            .await
-            .expect("missing item is a no-op");
         assert_eq!(
             store.item_ratings(9_999_999).await.expect("read"),
             None,

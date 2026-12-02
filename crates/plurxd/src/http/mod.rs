@@ -33,6 +33,7 @@ pub(crate) mod file_grants;
 pub(crate) mod playback_handoffs;
 pub(crate) use extract::CacheOnlyAdminProofCache;
 pub(crate) mod activity_starts;
+mod fix_match;
 pub(crate) mod hls;
 mod hls_request_metrics;
 mod https_admin;
@@ -421,6 +422,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/libraries/{id}/items"
         | "/api/v1/libraries/{id}/schedule"
         | "/api/v1/libraries/{id}/scan"
+        | "/api/v1/libraries/{id}/files"
+        | "/api/v1/libraries/{id}/files/requests/{request_id}"
         | "/api/v1/libraries/{id}/refresh"
         | "/api/v1/libraries/{id}/dv-conversion"
         | "/api/v1/libraries/{id}/dv-conversions"
@@ -444,6 +447,7 @@ fn http_route_group(path: &str) -> usize {
 
         // Item metadata, artwork, reading, analysis and DVR catalogue rows.
         "/api/v1/items/{id}"
+        | "/api/v1/items/{id}/fix-match"
         | "/api/v1/files/{id}/subtitles/search"
         | "/api/v1/files/{id}/subtitles/download"
         | "/api/v1/files/{id}/ai-subtitles"
@@ -2197,6 +2201,10 @@ pub fn router(state: AppState) -> Router {
             post(system::rebuild_search_index),
         )
         .route("/scan", post(scan::scan))
+        .route(
+            "/items/{id}/fix-match",
+            get(fix_match::preview).post(fix_match::fix_match),
+        )
         .route("/libraries", post(libraries::create))
         .route(
             "/libraries/{id}",
@@ -2204,6 +2212,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/libraries/{id}/schedule", put(libraries::set_schedule))
         .route("/libraries/{id}/scan", post(libraries::scan))
+        .route("/libraries/{id}/files", post(scan::add_file))
+        .route(
+            "/libraries/{id}/files/requests/{request_id}",
+            get(scan::add_file_status),
+        )
         .route(
             "/libraries/{id}/identity-repairs/preview",
             post(scan_identity::preview),
