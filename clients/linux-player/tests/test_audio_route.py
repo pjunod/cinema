@@ -162,7 +162,7 @@ class MuxedSession(unittest.TestCase):
             device_caps("t", split_truehd=True, route=Route("pcm", 8)), Mock(), Mock(),
         )
         controller.decision = {"convert_dolby_vision": convert,
-                               "audio": [{"index": 0, "codec": "aac"}, {"index": 3, "codec": codec}]}
+                               "audio": [{"index": 3, "codec": codec}]}
         controller.mode = "remux"
         controller.delivery = {"sessions_url": "/sessions"}
         controller._call = Mock(side_effect=replies)
@@ -197,10 +197,18 @@ class MuxedSession(unittest.TestCase):
         controller = self.playback("truehd", [(201, reply)])
         controller.requested_audio = None
         controller.audio = None
-        controller.decision["audio"][1]["default"] = True
+        controller.decision["audio"][0]["default"] = True
         controller.apply_policy_defaults()
         self.assertEqual(controller.create_session(0), reply)
         self.assertEqual(controller._call.call_args.args[2]["audio"], 3)
+
+    def test_multi_soundtrack_titles_keep_split_switching(self):
+        reply = {"session_id": "split", "playlist_url": "/master.m3u8"}
+        controller = self.playback("truehd", [(201, reply)])
+        controller.decision["audio"].append({"index": 4, "codec": "aac"})
+        self.assertEqual(controller.create_session(0), reply)
+        self.assertIn("hls-split-av-v1", controller.caps["transports"])
+        self.assertNotIn("split_audio", controller._call.call_args.args[2])
 
     def test_native_conversion_keeps_its_transport_selection(self):
         reply = {"session_id": "split", "playlist_url": "/master.m3u8"}

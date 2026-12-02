@@ -293,17 +293,22 @@ class Playback:
             self.notice = "Image subtitles are not available in plurx Player yet"
 
     def muxed_source_audio_codec(self):
-        # Native FEL conversion owns its transport selection.
+        # Split playback preserves the in-player soundtrack picker. Native FEL
+        # conversion also owns its transport selection.
         if (self.mode != "remux" or self.burn is not None
                 or self.audio is None or self.audio < 0
                 or self.decision.get("convert_dolby_vision") is not False):
             return None
-        for track in self.decision.get("audio") or []:
-            if isinstance(track, dict) and track.get("index") == self.audio:
-                codec = track.get("codec")
-                entry = MUXED_AUDIO_ENTRIES.get(codec) if isinstance(codec, str) else None
-                if entry and entry in self.caps.get("hls_audio_sample_entries", ()):
-                    return codec
+        tracks = self.decision.get("audio")
+        if not isinstance(tracks, list) or len(tracks) != 1:
+            return None
+        track = tracks[0]
+        if not isinstance(track, dict) or track.get("index") != self.audio:
+            return None
+        codec = track.get("codec")
+        entry = MUXED_AUDIO_ENTRIES.get(codec) if isinstance(codec, str) else None
+        if entry and entry in self.caps.get("hls_audio_sample_entries", ()):
+            return codec
         return None
 
     def create_session(self, start_ms):
