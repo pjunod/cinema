@@ -692,6 +692,7 @@ impl VodServe {
                 settings,
                 viewer,
                 AttachmentPurpose::Playback,
+                None,
             )
             .await?;
         #[cfg(target_os = "linux")]
@@ -736,7 +737,7 @@ impl VodServe {
             duration_ms,
             incoming_logical,
         } = self
-            .prepare_recipe(prepared, file, settings, viewer, purpose)
+            .prepare_recipe(prepared, file, settings, viewer, purpose, None)
             .await?;
         #[cfg(target_os = "linux")]
         let identity = if finite_software::selected_recipe(
@@ -919,6 +920,37 @@ impl VodServe {
         file: &MediaFile,
         settings: &VodSettings,
     ) -> Result<PreparedAdaptiveRecipe, String> {
+        self.resolve_adaptive_recipe_inner(prepared, file, settings, None)
+            .await
+    }
+
+    /// Reuse the same catalog document already compared to the fresh probe.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn resolve_adaptive_recipe_with_probe(
+        &self,
+        prepared: &mut VodRecipeRequest<'_>,
+        file: &MediaFile,
+        settings: &VodSettings,
+        stored_probe: Option<&str>,
+    ) -> Result<PreparedAdaptiveRecipe, String> {
+        let stored_probe = stored_probe.ok_or_else(|| {
+            crate::transcode::vod_refusal_error(
+                "vod_source_rescan_required",
+                "this file has no stored probe; reanalyze it before playback",
+            )
+        })?;
+        self.resolve_adaptive_recipe_inner(prepared, file, settings, Some(stored_probe))
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn resolve_adaptive_recipe_inner(
+        &self,
+        prepared: &mut VodRecipeRequest<'_>,
+        file: &MediaFile,
+        settings: &VodSettings,
+        stored_probe: Option<&str>,
+    ) -> Result<PreparedAdaptiveRecipe, String> {
         if prepared.root_admission.is_some() {
             return Err("adaptive finite attempt cannot borrow a predecessor root".into());
         }
@@ -929,7 +961,14 @@ impl VodServe {
             duration_ms,
             incoming_logical: _,
         } = self
-            .prepare_recipe(prepared, file, settings, None, AttachmentPurpose::Playback)
+            .prepare_recipe(
+                prepared,
+                file,
+                settings,
+                None,
+                AttachmentPurpose::Playback,
+                stored_probe,
+            )
             .await?;
         if !finite_software::selected_recipe(&recipe, false, false) {
             return Err("adaptive attempt requires selected finite software AVC".into());
@@ -1532,6 +1571,7 @@ impl VodServe {
             settings,
             viewer,
             AttachmentPurpose::Playback,
+            None,
         )
         .await
         .map(|prepared| prepared.recipe.encoding)
@@ -1544,8 +1584,12 @@ impl VodServe {
         settings: &VodSettings,
         viewer: Option<&crate::state::PlaybackViewerDemand>,
         purpose: AttachmentPurpose,
+        stored_encoded_probe: Option<&str>,
     ) -> Result<PreparedVodRecipe, String> {
         let req = prepared.request;
+        if stored_encoded_probe.is_some() && prepared.encoding.is_none() {
+            return Err("a held probe requires a resolved encoded recipe".into());
+        }
         let (aac, preserve_dolby_vision, convert_dolby_vision) = match req.kind {
             SessionKind::Copy {
                 aac,
@@ -1597,7 +1641,9 @@ impl VodServe {
             "rendition preparation phase completed");
         // An encoded rendition never carries the source's parameter sets, so
         // only a copy waits on the census.
-        let probe_json = if purpose == AttachmentPurpose::SelectedDetail {
+        let probe_json = if stored_encoded_probe.is_some() {
+            None
+        } else if purpose == AttachmentPurpose::SelectedDetail {
             let probe = self
                 .shared
                 .store
@@ -1607,16 +1653,21 @@ impl VodServe {
             if plurx_core::transcode::hevc_census::needs_census(file, probe.as_deref()) {
                 return Err("selected copy needs an HEVC census".into());
             }
-            Ok(probe)
+            probe
         } else if prepared.encoding.is_none() {
-            crate::hevc_census::probe_json_for_copy(self.shared.store.as_ref(), file).await
+            crate::hevc_census::probe_json_for_copy(self.shared.store.as_ref(), file)
+                .await
+                .map_err(|error| format!("reading the file probe: {error}"))?
         } else {
-            self.shared.store.get_file_probe_json(file.id).await
-        }
-        .map_err(|error| format!("reading the file probe: {error}"))?;
+            self.shared
+                .store
+                .get_file_probe_json(file.id)
+                .await
+                .map_err(|error| format!("reading the file probe: {error}"))?
+        };
         let video = copy_video_pipeline(
             file,
-            probe_json.as_deref(),
+            stored_encoded_probe.or(probe_json.as_deref()),
             have_dovi,
             preserve_dolby_vision,
             convert_dolby_vision,

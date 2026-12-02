@@ -1867,17 +1867,45 @@ impl super::TranscodeManager {
             .local_user_id()
             .filter(|id| *id > 0)
             .ok_or("adaptive worker requires an authorized local principal")?;
-        self.store
-            .get_user(user_id)
+        if !self
+            .store
+            .user_exists(user_id)
             .await
             .map_err(|error| format!("reading adaptive local principal: {error}"))?
-            .ok_or("adaptive local principal is no longer present")?;
-        let snapshot = self
+        {
+            return Err("adaptive local principal is no longer present".into());
+        }
+        use plurx_core::store::BoundedPlaybackPlanningSnapshot;
+        let snapshot = match self
             .store
-            .playback_planning_snapshot(envelope.request.file_id, &super::QUALITY_PLANNING_KEYS)
+            .bounded_playback_planning_snapshot(
+                envelope.request.file_id,
+                &super::QUALITY_PLANNING_KEYS,
+            )
             .await
             .map_err(|error| format!("reading adaptive source planning row: {error}"))?
-            .ok_or("adaptive source file is absent")?;
+        {
+            BoundedPlaybackPlanningSnapshot::Found(snapshot) => *snapshot,
+            BoundedPlaybackPlanningSnapshot::Missing => {
+                return Err("adaptive source file is absent".into());
+            }
+            BoundedPlaybackPlanningSnapshot::CapacityExceeded => {
+                if envelope.request.is_exact_adaptive_fel()
+                    || purpose == AdaptivePreparePurpose::DeferredFel
+                {
+                    return Err(super::vod_refusal_error(
+                        crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
+                        "adaptive source planning row exceeds the bounded projection",
+                    ));
+                }
+                *entry
+                    .trial_refusal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(plurx_core::resource_policy::TrialRefusal::UnknownBounds);
+                return Err("adaptive source planning row exceeds the bounded projection".into());
+            }
+        };
         if snapshot.file.id != envelope.request.file_id
             || snapshot.file.size != envelope.source_size
             || snapshot.file.mtime != envelope.source_mtime
@@ -1915,8 +1943,7 @@ impl super::TranscodeManager {
         })
         .ok_or("adaptive planning application capacity is unsupported or overflowed")?;
         let settings = self
-            .vod_settings(&envelope.request)
-            .await?
+            .vod_settings_from(&envelope.request, &snapshot.settings)
             .ok_or("adaptive VOD presentation is disabled")?;
         // This one call is the P boundary supplied by the core fixed-probe
         // integration. It reserves P/M before opening either original source
@@ -1995,7 +2022,12 @@ impl super::TranscodeManager {
         };
         let prepared = self
             .vod
-            .resolve_adaptive_recipe(&mut recipe, &file, &settings)
+            .resolve_adaptive_recipe_with_probe(
+                &mut recipe,
+                &file,
+                &settings,
+                snapshot.probe_json.as_deref(),
+            )
             .await?;
         Ok(PreparedAdaptiveWorkerRecipe {
             prepared,

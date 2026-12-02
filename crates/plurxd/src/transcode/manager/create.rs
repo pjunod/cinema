@@ -5670,7 +5670,7 @@ impl TranscodeManager {
     }
 
     /// The VOD admission policy from settings already read: a pure parse.
-    fn vod_settings_from(
+    pub(in crate::transcode) fn vod_settings_from(
         &self,
         req: &SessionRequest,
         settings: &std::collections::BTreeMap<String, String>,

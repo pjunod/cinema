@@ -7785,18 +7785,21 @@ impl HiqliteAuthStore {
         self.client().execute_idempotent(method, sql, params).await
     }
 
-    async fn user_optional(
+    async fn user_optional<T>(
         &self,
         method: &'static str,
         sql: &'static str,
         params: hiqlite::Params,
-    ) -> Result<Option<User>, StoreError> {
+    ) -> Result<Option<T>, StoreError>
+    where
+        T: for<'a, 'r> From<&'a mut Row<'r>> + Send + 'static,
+    {
         validate_sql(sql)?;
         let mut rows = self
             .client()
-            .query_consistent_map::<UserRow, _>(method, sql, params)
+            .query_consistent_map::<T, _>(method, sql, params)
             .await?;
-        Ok(rows.pop().map(Into::into))
+        Ok(rows.pop())
     }
 
     async fn key_optional(
@@ -8657,23 +8660,35 @@ impl UserStore for HiqliteAuthStore {
     }
 
     async fn get_user(&self, id: i64) -> Result<Option<User>, StoreError> {
-        self.user_optional(
+        self.user_optional::<UserRow>(
             "get_user",
-            "SELECT id, username, password_hash, is_admin, created_at \
+            "SELECT id, username, password_hash, is_admin, created_at
              FROM users WHERE id = $1",
             params!(id),
         )
         .await
+        .map(|row| row.map(Into::into))
+    }
+
+    async fn user_exists(&self, id: i64) -> Result<bool, StoreError> {
+        self.user_optional::<IdRow>(
+            "user_exists",
+            "SELECT id FROM users WHERE id = $1",
+            params!(id),
+        )
+        .await
+        .map(|row| row.is_some())
     }
 
     async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError> {
-        self.user_optional(
+        self.user_optional::<UserRow>(
             "get_user_by_username",
-            "SELECT id, username, password_hash, is_admin, created_at \
+            "SELECT id, username, password_hash, is_admin, created_at
              FROM users WHERE username = $1",
             params!(username),
         )
         .await
+        .map(|row| row.map(Into::into))
     }
 
     async fn list_users(&self) -> Result<Vec<User>, StoreError> {

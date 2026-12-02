@@ -328,10 +328,17 @@ pub(crate) async fn adaptive_attempt_prepare(
     if let Err(status) = authorize(&state, &headers, ADAPTIVE_ATTEMPT_PREPARE_PATH, &body).await {
         return status.into_response();
     }
+    // One paid origin slot follows the decoded request through dispatch and
+    // any serialized reply. Hold it before constructing either JSON graph.
+    let funding = match AdaptiveRpcReply::reserve(&state) {
+        Ok(funding) => funding,
+        Err(status) => return status.into_response(),
+    };
     if let Ok(control) =
         serde_json::from_slice::<crate::media_sessions::AdaptiveAttemptPrepareControlV2>(&body)
     {
-        return adaptive_attempt_causal_prepare(&state, control).await;
+        drop(body);
+        return adaptive_attempt_causal_prepare(&state, control, funding).await;
     }
     let Some(request) = serde_json::from_slice::<AdaptiveAttemptPrepareV1>(&body)
         .ok()
@@ -339,6 +346,7 @@ pub(crate) async fn adaptive_attempt_prepare(
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    drop(body);
     if request.claim.key.worker_node_id != state.node_id
         || request.claim.binding.principal.local_user_id().is_none()
         || state
@@ -348,10 +356,6 @@ pub(crate) async fn adaptive_attempt_prepare(
     {
         return StatusCode::CONFLICT.into_response();
     }
-    let funding = match AdaptiveRpcReply::reserve(&state) {
-        Ok(funding) => funding,
-        Err(status) => return status.into_response(),
-    };
     // A foreign wall-clock expiry and even a received relative allowance
     // cannot prove the origin's remaining monotonic B under unknown delivery
     // or skew. Never mint a fresh native window here. Existing registered
@@ -388,6 +392,7 @@ pub(crate) async fn adaptive_attempt_prepare(
 async fn adaptive_attempt_causal_prepare(
     state: &AppState,
     control: crate::media_sessions::AdaptiveAttemptPrepareControlV2,
+    funding: AdaptiveRpcReply,
 ) -> Response {
     use crate::media_sessions::{AdaptiveAttemptPrepareControlV2, ADAPTIVE_CAUSAL_PREPARE_VERSION};
     use crate::transcode::adaptive_attempts::{
@@ -406,10 +411,6 @@ async fn adaptive_attempt_causal_prepare(
             {
                 return StatusCode::CONFLICT.into_response();
             }
-            let funding = match AdaptiveRpcReply::reserve(state) {
-                Ok(funding) => funding,
-                Err(status) => return status.into_response(),
-            };
             // Original registered replay does not acquire fresh restart or
             // serving authority, including while a drain waits for its owner.
             let started = match state
@@ -467,10 +468,6 @@ async fn adaptive_attempt_causal_prepare(
             {
                 return StatusCode::CONFLICT.into_response();
             }
-            let funding = match AdaptiveRpcReply::reserve(state) {
-                Ok(funding) => funding,
-                Err(status) => return status.into_response(),
-            };
             match state
                 .transcode
                 .grant_remote_adaptive_registration(&claim, nonce, allowance_ms)
@@ -528,7 +525,11 @@ pub(crate) async fn adaptive_attempt_causal_prepare_for_test(
     state: &AppState,
     control: crate::media_sessions::AdaptiveAttemptPrepareControlV2,
 ) -> Response {
-    adaptive_attempt_causal_prepare(state, control).await
+    let funding = match AdaptiveRpcReply::reserve(state) {
+        Ok(funding) => funding,
+        Err(status) => return status.into_response(),
+    };
+    adaptive_attempt_causal_prepare(state, control, funding).await
 }
 
 #[cfg(target_os = "linux")]

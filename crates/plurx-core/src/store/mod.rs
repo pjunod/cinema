@@ -2158,6 +2158,26 @@ pub struct PlaybackPlanningSnapshot {
     pub item_title: Option<String>,
 }
 
+/// Result of the adaptive worker's bounded planning projection.
+#[derive(Debug)]
+pub enum BoundedPlaybackPlanningSnapshot {
+    Found(Box<PlaybackPlanningSnapshot>),
+    Missing,
+    CapacityExceeded,
+}
+
+impl BoundedPlaybackPlanningSnapshot {
+    fn into_unbounded(self) -> Result<Option<PlaybackPlanningSnapshot>, StoreError> {
+        match self {
+            Self::Found(snapshot) => Ok(Some(*snapshot)),
+            Self::Missing => Ok(None),
+            Self::CapacityExceeded => Err(StoreError::Task(
+                "capacity refusal from an unbounded planning read".into(),
+            )),
+        }
+    }
+}
+
 /// All playback/transcode keys invalidate planning. Triggers cover every write
 /// path (including import SQL), deletions and same-timestamp changes. Job keys
 /// deliberately do not invalidate playback. Overflow aborts the mutation.
@@ -2890,6 +2910,8 @@ pub trait UserStore: Send + Sync + 'static {
         is_admin: bool,
     ) -> Result<User, StoreError>;
     async fn get_user(&self, id: i64) -> Result<Option<User>, StoreError>;
+    /// Authority existence check without materializing the principal record.
+    async fn user_exists(&self, id: i64) -> Result<bool, StoreError>;
     async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError>;
     async fn list_users(&self) -> Result<Vec<User>, StoreError>;
     /// Deterministic bounded page for background fan-out. Interactive admin
@@ -4021,6 +4043,14 @@ pub trait MediaStore: Send + Sync + 'static {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<PlaybackPlanningSnapshot>, StoreError>;
+    /// Read the same snapshot after checking the raw row and selected options
+    /// before collection and decode. CapacityExceeded is distinct from Missing.
+    /// These limits cover the snapshot projection, including its JSON aggregates.
+    async fn bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError>;
     async fn get_file(&self, id: i64) -> Result<Option<MediaFile>, StoreError>;
     /// False means duplicate, full, or a source revision replaced during download.
     async fn add_downloaded_subtitle(

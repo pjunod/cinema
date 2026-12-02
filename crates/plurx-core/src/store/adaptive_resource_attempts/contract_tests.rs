@@ -1323,6 +1323,104 @@ async fn legacy_writer_cannot_reacquire_or_activate_a_live_attempt() {
 }
 
 #[tokio::test]
+async fn adaptive_bounded_planning_snapshot_distinguishes_capacity_from_missing() {
+    use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary};
+    use plurx_core::store::BoundedPlaybackPlanningSnapshot::{CapacityExceeded, Found, Missing};
+
+    for_each_adaptive_backend(|store, backend| async move {
+        let root = format!("/media/bounded-{}", Uuid::new_v4());
+        let library = store
+            .create_library(&NewLibrary {
+                name: root.clone(),
+                paths: vec![root.clone().into()],
+                kind: LibraryKind::Movies,
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item_id = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Bounded snapshot".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let file_id = store
+            .upsert_file(
+                item_id,
+                &format!("{root}/source.mkv"),
+                101,
+                102,
+                &Default::default(),
+            )
+            .await
+            .expect("scanner row");
+        let option = "playback.bounded_projection_contract";
+        store
+            .put_settings(&[(option, "model")])
+            .await
+            .expect("accepted setting");
+        let ordinary = store
+            .playback_planning_snapshot(file_id, &[option])
+            .await
+            .expect("ordinary read")
+            .expect("source");
+        let Found(bounded) = store
+            .bounded_playback_planning_snapshot(file_id, &[option])
+            .await
+            .expect("bounded read")
+        else {
+            panic!("{backend} refused the ordinary source")
+        };
+        assert_eq!(bounded.file.id, ordinary.file.id, "{backend}");
+        assert_eq!(bounded.file.path, ordinary.file.path, "{backend}");
+        assert_eq!(bounded.item_title, ordinary.item_title, "{backend}");
+        assert_eq!(bounded.probe_json, ordinary.probe_json, "{backend}");
+        assert_eq!(bounded.settings, ordinary.settings, "{backend}");
+        assert_eq!(bounded.capacity, ordinary.capacity, "{backend}");
+        assert_eq!(bounded.generation, ordinary.generation, "{backend}");
+        assert!(
+            matches!(
+                store
+                    .bounded_playback_planning_snapshot(i64::MAX, &[option])
+                    .await
+                    .expect("missing read"),
+                Missing
+            ),
+            "{backend}"
+        );
+
+        let oversize = "é".repeat(24 * 1024);
+        store
+            .put_settings(&[(option, &oversize)])
+            .await
+            .expect("store oversize setting");
+        assert!(
+            matches!(
+                store
+                    .bounded_playback_planning_snapshot(file_id, &[option])
+                    .await
+                    .expect("bounded refusal"),
+                CapacityExceeded
+            ),
+            "{backend}"
+        );
+        let ordinary = store
+            .playback_planning_snapshot(file_id, &[option])
+            .await
+            .expect("ordinary read")
+            .expect("ordinary source remains readable");
+        assert_eq!(ordinary.settings[option], oversize, "{backend}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn adaptive_shared_source_mapping_waits_for_exact_close_and_preserves_legacy_acquire() {
     use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary};
     use plurx_core::store::background_jobs_resources::{StorageDomainApply, StorageDomainMapping};
