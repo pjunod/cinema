@@ -2884,6 +2884,27 @@ test("VOD readiness waits for the exact file built by an indexing pass", () => {
   }, 42), false);
 });
 
+test("the continuous quality campaign can qualify twenty alternating manual switches", () => {
+  const {manualSwitchPlan} = require("../../scripts/continuous-quality-qualification");
+  const plan = manualSwitchPlan("20");
+  const pair = [
+    {quality: "720", expected_method: "transcode", expected_height: 720},
+    {quality: "1080", expected_method: "transcode", expected_height: 1080},
+  ];
+  assert.deepEqual(plan, Array.from({length: 10}, () => pair).flat());
+  assert.equal(manualSwitchPlan().length, 15);
+  assert.throws(() => manualSwitchPlan("21"), /--manual-count/);
+});
+
+test("the continuous quality campaign can hand an owned display to the browser", () => {
+  const {qualificationOptions} = require("../../scripts/continuous-quality-qualification");
+  assert.deepEqual(qualificationOptions(["--browser", "firefox", "--headed", "--manual-count", "20"]),
+    {browser: "firefox", headed: true, manual_count: "20"});
+  assert.equal(qualificationOptions(["--browser", "chrome"]).headed, undefined);
+  assert.throws(() => qualificationOptions(["--browser", "--headed"]), /invalid option --browser/);
+  assert.throws(() => qualificationOptions(["--headed", "true"]), /invalid option true/);
+});
+
 test("actual Auto pressure uses the profile's own links, never rates derived from the costs", () => {
   const qualification = require("../../scripts/continuous-quality-qualification");
   const catalog = [{route: "encode", height: 720, peak_bps: 6128000},
