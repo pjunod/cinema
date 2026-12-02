@@ -153,12 +153,13 @@ impl TranscodeManager {
             Some(software_threads),
             OutputGrade::Sdr,
         );
-        let recipe = self.resolve_adaptive_encoding_recipe(
+        let recipe = Self::resolve_adaptive_encoding_recipe(
             request,
             file,
             report.facts(),
             timing,
             options,
+            &self.movie_plan_policy(None),
             AdaptiveRecipePolicy {
                 reorder_frames: Self::vod_reorder_from_snapshot(planning),
                 dv_preferences: Self::vod_dv_preferences_from_snapshot(planning),
@@ -174,17 +175,23 @@ impl TranscodeManager {
     }
 
     fn resolve_adaptive_encoding_recipe(
-        &self,
         request: &SessionRequest,
         file: &plurx_core::domain::MediaFile,
         facts: &DecodeFacts,
         (source_clock, mut grid): (VodSourceClock, VodFrameGrid),
         options: TranscodeOptions,
+        movie: &manager_plan::MoviePlanPolicy<'_>,
         policy: AdaptiveRecipePolicy,
     ) -> Result<ResolvedAdaptiveEncodingRecipe, String> {
         let encoder = Encoder::Software;
         let target_height = options.target_height;
-        let mut options = self.encoded_start_audio_options(request, file, options)?;
+        let mut options = Self::encoded_audio_options(
+            file,
+            request.audio_index,
+            request.audio_claim.as_ref(),
+            request.audio_delivery.as_ref(),
+            options,
+        )?;
         if let Some(context) = request.candidate_context.as_ref() {
             options.normalized_geometry = context.normalized_geometry;
             if let Some(profile) = context.profile {
@@ -196,13 +203,12 @@ impl TranscodeManager {
         options.output_codec =
             Self::selected_output_codec(request.candidate_context.as_deref(), encoder);
         manager_create::constrain_finite_vod_rate(request, file, &mut options)?;
-        let plan = BoundPlanCaller::Vod.finish(self.resolve_movie_plan_with_processing_context(
+        let plan = BoundPlanCaller::Vod.finish(movie.resolve(
             file,
             &options,
             encoder,
             facts,
             &AttemptRestrictions::none(),
-            None,
         ))?;
         options.pipeline = plan.options().pipeline;
         options.strict_dolby = plan.options().strict_dolby.clone();
@@ -239,11 +245,10 @@ impl TranscodeManager {
         let cadence = same_raster
             .then(|| transcode::Rational::new(grid.numerator, grid.denominator))
             .flatten();
-        let plan = plan
-            .with_sdr_avc_qualification(&self.caps, cadence, options.force_idr)
-            .with_vaapi_hdr_policy(&self.caps);
+        let plan = movie.qualify_output(plan, cadence, options.force_idr);
         if let Some(context) = request.candidate_context.as_ref() {
-            self.validate_prepared_candidate_recipe(
+            Self::validate_prepared_candidate_recipe_for_build(
+                movie.cache_build(),
                 &plan,
                 request.presentation,
                 policy.reorder_frames,

@@ -6428,19 +6428,32 @@ impl ProbeProjection {
         stdout: &[u8],
         reporter: &str,
     ) -> Result<CollectedProbe, DecodeFactError> {
-        let document = if self != Self::Decoder {
-            let mut document: serde_json::Value = serde_json::from_slice(stdout)
+        if self != Self::Decoder {
+            let document = serde_json::from_slice(stdout)
                 .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))?;
-            if self == Self::SourceDocument {
-                crate::scan::probe::stamp_reporter(&mut document, reporter);
-            }
-            Some(
-                serde_json::to_string(&document)
-                    .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))?,
-            )
-        } else {
-            None
-        };
+            return self.finish_document(facts, document, reporter);
+        }
+        Ok(CollectedProbe {
+            facts,
+            document: None,
+            key: None,
+            original_root: None,
+        })
+    }
+
+    fn finish_document(
+        self,
+        facts: Result<DecodeFacts, DecodeFactError>,
+        mut document: serde_json::Value,
+        reporter: &str,
+    ) -> Result<CollectedProbe, DecodeFactError> {
+        if self == Self::SourceDocument {
+            crate::scan::probe::stamp_reporter(&mut document, reporter);
+        }
+        let document = Some(
+            serde_json::to_string(&document)
+                .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))?,
+        );
         Ok(CollectedProbe {
             facts,
             document,
@@ -8194,15 +8207,21 @@ async fn collect_platform(
             close_operation_id,
         )
         .await?;
-        let facts = parse_collected_facts(&stdout, observation.identity, catalog, selected_stream);
-        let mut collected = projection
-            .finish(facts, &stdout, &probe.reporter)
-            .unwrap_or_else(|error| CollectedProbe {
-                facts: Err(error),
-                document: None,
-                key: None,
-                original_root: None,
+        // The original child, pipes and input offset have joined. Derive
+        // facts and the stamped report from the same original document.
+        let collected = serde_json::from_slice(&stdout)
+            .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))
+            .and_then(|document| {
+                let facts =
+                    parse_document_facts(&document, observation.identity, catalog, selected_stream);
+                projection.finish_document(facts, document, &probe.reporter)
             });
+        let mut collected = collected.unwrap_or_else(|error| CollectedProbe {
+            facts: Err(error),
+            document: None,
+            key: None,
+            original_root: None,
+        });
         collected.original_root = Some(root);
         return Ok(collected);
     }
@@ -8575,30 +8594,39 @@ fn parse_collected_facts(
     catalog: Option<&DecodeCatalogMetadata>,
     selected_stream: ProbeStreamSelection,
 ) -> Result<DecodeFacts, DecodeFactError> {
-    let json: serde_json::Value = serde_json::from_slice(stdout)
+    let json = serde_json::from_slice(stdout)
         .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))?;
+    parse_document_facts(&json, source_identity, catalog, selected_stream)
+}
+
+fn parse_document_facts(
+    json: &serde_json::Value,
+    source_identity: DecodeSourceIdentity,
+    catalog: Option<&DecodeCatalogMetadata>,
+    selected_stream: ProbeStreamSelection,
+) -> Result<DecodeFacts, DecodeFactError> {
     match selected_stream {
         ProbeStreamSelection::FirstPlayable => match catalog {
             Some(catalog) => {
-                DecodeFacts::from_ffprobe_json_with_catalog(&json, source_identity, catalog)
+                DecodeFacts::from_ffprobe_json_with_catalog(json, source_identity, catalog)
             }
-            None => DecodeFacts::from_ffprobe_json(&json, source_identity),
+            None => DecodeFacts::from_ffprobe_json(json, source_identity),
         },
         ProbeStreamSelection::LegacyVideoOrdinal(ordinal) => {
-            let index = absolute_video_ordinal(&json, ordinal).ok_or_else(|| {
+            let index = absolute_video_ordinal(json, ordinal).ok_or_else(|| {
                 DecodeFactError::InvalidFacts("legacy video stream is missing".to_owned())
             })?;
-            legacy_ordinal_facts(&json, source_identity, index, catalog)
+            legacy_ordinal_facts(json, source_identity, index, catalog)
         }
         ProbeStreamSelection::Absolute(index) => {
-            match catalog.filter(|_| first_playable_video_index(&json) == Some(index)) {
+            match catalog.filter(|_| first_playable_video_index(json) == Some(index)) {
                 Some(catalog) => DecodeFacts::from_ffprobe_json_at_with_catalog(
-                    &json,
+                    json,
                     source_identity,
                     index,
                     catalog,
                 ),
-                None => DecodeFacts::from_ffprobe_json_at(&json, source_identity, index),
+                None => DecodeFacts::from_ffprobe_json_at(json, source_identity, index),
             }
         }
     }

@@ -1665,15 +1665,35 @@ impl TranscodeManager {
         reorder_frames: bool,
         context: &CandidateExecutionContext,
     ) -> Result<[u8; 32], String> {
+        Self::validate_prepared_candidate_recipe_for_build(
+            self.recipe_cache_build(),
+            plan,
+            presentation,
+            reorder_frames,
+            context,
+        )
+    }
+
+    pub(super) fn validate_prepared_candidate_recipe_for_build(
+        cache_build: Option<&str>,
+        plan: &ResolvedTranscode,
+        presentation: super::Presentation,
+        reorder_frames: bool,
+        context: &CandidateExecutionContext,
+    ) -> Result<[u8; 32], String> {
         if context.selected_candidate.processed_dv {
             return Err(vod_refusal_error(
                 "candidate_recipe_changed",
                 "processed HDR10 requires its admitted executable, not ordinary plan equality",
             ));
         }
-        let actual = self
-            .candidate_recipe_digest(plan, presentation, reorder_frames)
-            .map_err(|error| vod_refusal_error("candidate_recipe_unavailable", error))?;
+        let actual = Self::candidate_recipe_digest_for_build(
+            cache_build,
+            plan,
+            presentation,
+            reorder_frames,
+        )
+        .map_err(|error| vod_refusal_error("candidate_recipe_unavailable", error))?;
         if actual != context.recipe_digest
             || plurx_core::playback::candidate::CandidateId::for_recipe_digest(actual)
                 != context.candidate_id
