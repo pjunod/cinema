@@ -5119,9 +5119,12 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/hls/link_receipts.rs" = 11
 "crates/plurxd/src/http/hls/playlist.rs" = 2
 # The existing preparation budget bounds the local accepted-platform read.
-"crates/plurxd/src/http/hls/preparation.rs" = 11
+# The private Android runway poll and timeout share the existing prime deadline
+# and are dropped on the current preparation owner's cancellation.
+"crates/plurxd/src/http/hls/preparation.rs" = 13
 "crates/plurxd/src/http/hls/prepared_link.rs" = 2
-"crates/plurxd/src/http/hls/processed_upgrade.rs" = 2
+# Bound the accepted-platform scheduling hint by the preparation store budget.
+"crates/plurxd/src/http/hls/processed_upgrade.rs" = 3
 "crates/plurxd/src/http/hls/processed_upgrade_qualification.rs" = 2
 "crates/plurxd/src/http/hls/quality_cancellation_tests.rs" = 10
 "crates/plurxd/src/http/hls/quality_control.rs" = 1
