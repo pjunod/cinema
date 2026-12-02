@@ -302,9 +302,22 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
 ANDROID_MAKEFILE_EQUIVALENTS = {
     'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0':
     '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # E-3EDECE2CA6 adds the HDR10+ metadata row's Node test to web-unit-check
+    # only; Android recipes, variables and includes are identical.
+    'f95b11e94a85a647feabb26cbb6a95fa4d7f185290c59b27e70225c01834ee9f':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
     # The pending-enhancement chip test joins web-unit-check; Android recipes,
     # variables and includes are identical.
     'cd5e2ecdd8aef4385143a76adf3dabfcbb9e056053c0d6e9078538c8868cb978':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # The merged Node inventory carries both additions.
+    '8c5cf62e8045316a67659a96a270245564ca7c1df82c383f0c68724a6cf644bf':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # The slow-apply diagnostics extend cluster-wal-check on main and in
+    # the merged HDR10+ tree. Neither change reaches an Android recipe.
+    'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    '39f814e56977b4a11edd2ec7ca0a8bdf3a4b24f1be5658a37ca0456a9448fa20':
     '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
 }
 

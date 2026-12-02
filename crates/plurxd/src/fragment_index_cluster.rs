@@ -1903,7 +1903,7 @@ fn pipeline_digest_for_transform(
     transform: Option<&str>,
 ) -> String {
     let mut args = plurx_core::transcode::copy_index_pipe_args(file, video);
-    if video.dolby_vision_refit().is_none() {
+    if video.dolby_vision_refit().is_none() && video.hdr10plus_generated().is_none() {
         args.push(format!(
             "{{plurx-copy-landing-clock:{}}}",
             plurx_core::segplan::COPY_LANDING_CLOCK_REVISION
@@ -1936,6 +1936,16 @@ fn pipeline_digest_for_transform(
             args.push(format!("{{plurx-dv-refit-digest:{}}}", hex::encode(digest)));
             args.push("{plurx-dv-refit-cadence:1}".into());
         }
+    }
+    if let Some(digest) = video.hdr10plus_generated() {
+        args.push(format!(
+            "{{plurx-output-transform:{}}}",
+            crate::fragindex::HDR10PLUS_GENERATED_TRANSFORM_REVISION
+        ));
+        args.push(format!(
+            "{{plurx-hdr10plus-generated:{}}}",
+            hex::encode(digest)
+        ));
     }
     cluster_fragment_index_pipeline_digest(engine_sha256, &args)
         .expect("the engine probe always returns a SHA-256 digest")

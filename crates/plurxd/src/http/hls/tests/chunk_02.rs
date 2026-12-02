@@ -2570,6 +2570,7 @@ async fn staging_route_with_recovery_on(
         request: predecessor_request.clone(),
     };
     let predecessor_start = StartResponse {
+        hdr10plus: None,
         processed_upgrade: None,
         enhancement: None,
         effective_processing: None,

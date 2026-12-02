@@ -96,6 +96,10 @@ impl TranscodeManager {
             let facts = self.vod.hls_facts(&recovered.start.session_id).await?;
             let encoding = facts.encoding.as_ref();
             return Some(StartInfo {
+                hdr10plus_carried: facts.hdr10plus_generated_copy
+                    || encoding.is_some_and(|encoding| encoding.hdr10plus.is_some()),
+                hdr10plus_generated: facts.hdr10plus_generated_copy
+                    || encoding.is_some_and(|encoding| encoding.hdr10plus_generated.is_some()),
                 vod_copy_layout: recovered.start.vod_copy_layout,
                 rolling_hls_layout: None,
                 processed_dv_profile: encoding
@@ -145,7 +149,12 @@ impl TranscodeManager {
             .native_split
             .as_ref()
             .and_then(|split| split.sealed_layout());
+        // What the session's HDR10+ writer reports now, not at its start.
+        let (hdr10plus_carried, hdr10plus_generated) =
+            crate::hdr10plus_rolling::current(session_id);
         Some(StartInfo {
+            hdr10plus_carried,
+            hdr10plus_generated,
             vod_copy_layout: None,
             rolling_hls_layout: rolling_hls_layout.clone(),
             processed_dv_profile: None,

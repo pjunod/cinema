@@ -159,6 +159,12 @@ pub struct DisplayCaps {
     pub dolby_vision: bool,
     #[serde(default)]
     pub max_nits: Option<i64>,
+    /// The display applies HDR10+ (ST 2094-40) dynamic metadata. Absent when
+    /// the client cannot ask its display, which is most platforms: browsers
+    /// and Apple expose no such signal. Diagnostic only; it never changes
+    /// route selection, because every HDR10+ stream is also valid HDR10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr10plus: Option<bool>,
     /// Provenance is diagnostic only; it never changes bucket selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_source: Option<DisplayPeakSource>,
@@ -450,6 +456,7 @@ impl DeviceCaps {
                 hdr: legacy.hdr,
                 dolby_vision: legacy.dv || !legacy.dv_profiles.is_empty(),
                 max_nits: None,
+                hdr10plus: None,
                 peak_source: None,
                 presentation_target: None,
             }),

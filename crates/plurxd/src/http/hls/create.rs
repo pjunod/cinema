@@ -2980,6 +2980,45 @@ pub(crate) async fn session_title_scan_in(
     Some(plurx_core::playback::enhancement::TitleScanFacts::from_probe(probe.as_deref()))
 }
 
+/// The Playback info `HDR10+ metadata` row for a session, from the facts the
+/// session itself holds: what kind of delivery it is, its grade, and whether
+/// its encoding carries the metadata (`None` when this node cannot know).
+/// `display` is the client's
+/// `display.hdr10plus` capability.
+pub(crate) fn session_hdr10plus_rows(
+    source: Option<&MediaFile>,
+    kind: &crate::transcode::SessionKind,
+    grade: plurx_core::transcode::OutputGrade,
+    carried: Option<bool>,
+    generated: Option<bool>,
+    display: Option<bool>,
+) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows> {
+    use plurx_core::playback::hdr10plus_rows::{hdr10plus_rows, Hdr10PlusDelivery};
+    use plurx_core::transcode::OutputGrade;
+    let file = source?;
+    let delivery = match kind {
+        crate::transcode::SessionKind::Copy { .. } if generated == Some(true) => {
+            Hdr10PlusDelivery::CopiedGenerated
+        }
+        crate::transcode::SessionKind::Copy { .. } => Hdr10PlusDelivery::Copied,
+        crate::transcode::SessionKind::Transcode { .. } => match grade {
+            OutputGrade::Sdr => Hdr10PlusDelivery::ToneMappedSdr,
+            // A remote owner's answer does not say; no row is better than a
+            // guessed one.
+            _ => match (carried?, generated.unwrap_or(false)) {
+                (true, true) => Hdr10PlusDelivery::ReEncodedGenerated,
+                (true, false) => Hdr10PlusDelivery::ReEncodedCarried,
+                (false, _) => Hdr10PlusDelivery::ReEncodedNotCarried,
+            },
+        },
+    };
+    hdr10plus_rows(
+        file.hdr_format.as_deref() == Some("HDR10+"),
+        delivery,
+        display,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each is an independent fact of the session being described"
@@ -5245,6 +5284,13 @@ async fn create_with_purpose_attempt(
             })
             .ok()
         });
+    // The client's own word on whether its display applies HDR10+, for the
+    // Playback info row only.
+    let hdr10plus_display = req
+        .caps
+        .as_ref()
+        .and_then(|caps| caps.display.as_ref())
+        .and_then(|display| display.hdr10plus);
     let candidate_target = req.caps.as_ref().and_then(|caps| {
         caps.display
             .as_ref()
@@ -7062,9 +7108,18 @@ async fn create_with_purpose_attempt(
         processing_decline.as_deref(),
         title_scan.as_ref(),
     );
+    let hdr10plus = session_hdr10plus_rows(
+        source.as_ref(),
+        &info.kind,
+        info.grade,
+        info.hdr10plus_carried,
+        info.hdr10plus_generated,
+        hdr10plus_display,
+    );
     let response = StartResponse {
         processed_upgrade: None,
         enhancement,
+        hdr10plus,
         effective_processing,
         delivered_audio: info.audio_delivery.clone(),
         display_aware_auto_protocol: quality_negotiated.then(|| "route-v1".to_owned()),
@@ -8882,6 +8937,14 @@ impl PreparedSourcePlayback {
     pub(crate) fn request(&self) -> &crate::transcode::SessionRequest {
         &self.resolved.request
     }
+    /// The Source copy should carry the title's generated HDR10+: it strips
+    /// Dolby Vision for a viewer whose caps report no peak to target.
+    pub(crate) fn wants_generated_hdr10plus(&self) -> bool {
+        crate::hdr10plus_copy_serving::wants_generated_for(
+            &self.resolved.request.kind,
+            Some(&self.copy_head_caps),
+        )
+    }
     pub(crate) fn file(&self) -> &MediaFile {
         &self.file
     }
@@ -9068,6 +9131,25 @@ impl PreparedSourcePlayback {
                         None,
                         None,
                         title_scan.as_ref(),
+                    )
+                })
+                .flatten(),
+            hdr10plus: self
+                .relays_enhancement
+                .then(|| {
+                    session_hdr10plus_rows(
+                        Some(&self.file),
+                        &info.kind,
+                        info.grade,
+                        Some(info.hdr10plus_carried),
+                        Some(info.hdr10plus_generated),
+                        self.resolved
+                            .request
+                            .candidate_context
+                            .as_ref()
+                            .and_then(|context| context.canonical_caps.as_ref())
+                            .and_then(|caps| caps.display.as_ref())
+                            .and_then(|display| display.hdr10plus),
                     )
                 })
                 .flatten(),
