@@ -355,6 +355,9 @@ jobs:
           done <<'PATCHES'
           mat_eof_patch_sha256 0002-preserve-pending-truehd-mat.patch
           hls_seek_patch_sha256 0003-anchor-hls-seeks-to-first-output-packet.patch
+          dovi_split_patch_sha256 0004-backport-dovi-split-bitstream-filter.patch
+          dovi_split_patch_sha256 0005-check-length-of-split-NAL-units.patch
+          dovi_split_patch_sha256 0006-use-upstream-HEVC-configuration-packet-side-data.patch
           PATCHES
           python3 trusted-packaging/scripts/build-linux-dolby-ffmpeg --step verify-shipping \
             --root "$audit_dir" --output "$audit_dir"

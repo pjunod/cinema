@@ -734,6 +734,36 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             with self.assertRaisesRegex(ValueError, "shipping HLS seek patch is missing or changed"):
                 module.validate_shipping_package(package)
 
+    def test_shipping_runtime_binds_all_profile7_splitter_patches(self):
+        module = recipe()
+        preparer = module.load("prepare-linux-dolby-ffmpeg")
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            facts["source"]["dovi_split_patch_sha256"] = preparer.DOVI_SPLIT_PATCHES.copy()
+            capsule = package / "provenance/linux-dolby-package.json"
+            capsule.write_text(json.dumps(facts))
+            offers = package / "provenance/source-offer"
+            offers.mkdir()
+            patch_directory = Path(preparer.__file__).with_name("linux-video-ffmpeg-patches")
+            for name in preparer.DOVI_SPLIT_PATCHES:
+                (offers / name).write_bytes((patch_directory / name).read_bytes())
+            self.assertEqual(module.validate_shipping_package(package), facts)
+            for name in preparer.DOVI_SPLIT_PATCHES:
+                with self.subTest(patch=name):
+                    patch = offers / name
+                    patch.unlink()
+                    with self.assertRaisesRegex(ValueError, "splitter patch is missing or changed"):
+                        module.validate_shipping_package(package)
+                    patch.write_bytes(b"replacement patch")
+                    with self.assertRaisesRegex(ValueError, "splitter patch is missing or changed"):
+                        module.validate_shipping_package(package)
+                    patch.write_bytes((patch_directory / name).read_bytes())
+            facts["source"]["dovi_split_patch_sha256"].pop(next(iter(preparer.DOVI_SPLIT_PATCHES)))
+            capsule.write_text(json.dumps(facts))
+            with self.assertRaisesRegex(ValueError, "source union differs"):
+                module.validate_shipping_package(package)
+
     def test_installed_runtime_verification_refuses_missing_changed_or_ambiguous_provider_manifests(self):
         module = recipe()
         with tempfile.TemporaryDirectory() as directory:
