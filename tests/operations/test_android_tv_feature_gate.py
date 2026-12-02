@@ -34,6 +34,7 @@ SCANNER = "com.google.mlkit.vision.codescanner.internal.GmsBarcodeScanningDelega
 
 
 def with_feature_lines(*lines: str) -> str:
+    assert "feature-group: label=''\n" in CURRENT, "fixture lost its feature-group anchor"
     return CURRENT.replace("feature-group: label=''\n", "feature-group: label=''\n" + "".join(f"  {l}\n" for l in lines))
 
 

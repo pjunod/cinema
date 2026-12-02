@@ -29,7 +29,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Features every Google TV advertises. Anything else required fails.
+# Features every Google TV advertises. Anything else required fails, on
+# purpose: Play's TV guidance lists what TVs lack (touchscreen, faketouch,
+# telephony, camera, nfc, gps, microphone, sensors, portrait), but a feature
+# only some TVs have would still hide the app from the rest. Add one here only
+# with evidence that every Google TV declares it.
 ALLOWED = frozenset({
     "android.hardware.screen.landscape",
     "android.software.leanback",
@@ -104,7 +108,7 @@ def violations(badging: str, manifest_tree: str | None = None) -> list[str]:
             permission = _PERMISSION_REASON.search(reason)
             if "orientation" in reason and manifest_tree is not None:
                 activities = portrait_activities(manifest_tree)
-                where = ", ".join(activities) if activities else "no portrait activity found in the manifest tree"
+                where = ", ".join(activities) if activities else "no activity with a literal portrait screenOrientation"
                 sources.append(f"{reason}: {where}")
             elif permission:
                 sources.append(f"permission {permission.group(1)} ({reason})")
@@ -114,7 +118,8 @@ def violations(badging: str, manifest_tree: str | None = None) -> list[str]:
             sources.append(
                 "an explicit required <uses-feature> in the merged manifest "
                 "(app/build/outputs/logs/manifest-merger-*-report.txt names the library)")
-        messages.append(f"{name} is required, which Google TVs lack; implied by " + "; ".join(sources))
+        messages.append(f"{name} is required and is not a feature every Google TV advertises (ALLOWED); "
+                        "implied by " + "; ".join(sources))
     return messages
 
 
@@ -131,7 +136,10 @@ def find_aapt2() -> str:
 
 
 def dump(aapt2: str, *args: str) -> str:
-    return subprocess.run([aapt2, "dump", *args], check=True, capture_output=True, text=True).stdout
+    result = subprocess.run([aapt2, "dump", *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise SystemExit(f"android-tv-feature-gate: {aapt2} dump {' '.join(args)} failed:\n{result.stderr}")
+    return result.stdout
 
 
 def main(argv: list[str] | None = None) -> int:
