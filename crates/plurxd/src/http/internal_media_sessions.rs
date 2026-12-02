@@ -26,9 +26,7 @@ pub(super) fn adaptive_attempt_router() -> axum::Router<AppState> {
     axum::Router::new()
         .route(
             crate::media_sessions::ADAPTIVE_ATTEMPT_PREPARE_PATH,
-            post(adaptive_attempt_prepare).layer(DefaultBodyLimit::max(
-                crate::media_sessions::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES,
-            )),
+            post(adaptive_attempt_prepare),
         )
         .route(
             crate::media_sessions::ADAPTIVE_ATTEMPT_STATUS_PATH,
@@ -319,15 +317,80 @@ pub(crate) async fn adaptive_attempt_status(
 }
 
 #[cfg(target_os = "linux")]
+static ADAPTIVE_PREPARE_BODY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
+    plurx_core::adaptive_resources::runtime::attempt_root::ATTEMPT_SLOTS,
+);
+
+#[cfg(target_os = "linux")]
+async fn read_adaptive_prepare_body(body: axum::body::Body) -> Result<Bytes, StatusCode> {
+    use crate::media_sessions::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES;
+    use futures_util::TryStreamExt;
+
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::with_capacity(MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES);
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+    {
+        if chunk.len() > MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES - bytes.len() {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(bytes))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn adaptive_prepare_body_bounds_fragmented_payload_before_decoding() {
+    use crate::media_sessions::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES;
+    let prefix = Bytes::from(vec![1; MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES - 1]);
+    let tail = Bytes::from_static(&[2]);
+    let body = axum::body::Body::from_stream(futures_util::stream::iter([
+        Ok::<_, std::io::Error>(prefix.clone()),
+        Ok(tail.clone()),
+    ]));
+    let accepted = read_adaptive_prepare_body(body)
+        .await
+        .expect("exact ingress bound");
+    assert_eq!(accepted.len(), MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES);
+    assert_eq!(accepted.last(), Some(&2));
+
+    let body = axum::body::Body::from_stream(futures_util::stream::iter([
+        Ok::<_, std::io::Error>(prefix),
+        Ok(tail.clone()),
+        Ok(tail),
+    ]));
+    assert_eq!(
+        read_adaptive_prepare_body(body).await,
+        Err(StatusCode::PAYLOAD_TOO_LARGE)
+    );
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) async fn adaptive_attempt_prepare(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> Response {
     use crate::media_sessions::{AdaptiveAttemptPrepareV1, ADAPTIVE_ATTEMPT_PREPARE_PATH};
-    if let Err(status) = authorize(&state, &headers, ADAPTIVE_ATTEMPT_PREPARE_PATH, &body).await {
+
+    // Limit buffering independently of the authenticated reply and attempt
+    // pools. A slow peer cannot occupy reply or worker custody before auth.
+    let Ok(body_slot) = ADAPTIVE_PREPARE_BODY_SLOTS.try_acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (parts, incoming) = request.into_parts();
+    let body = match read_adaptive_prepare_body(incoming).await {
+        Ok(body) => body,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) =
+        authorize(&state, &parts.headers, ADAPTIVE_ATTEMPT_PREPARE_PATH, &body).await
+    {
         return status.into_response();
     }
+    drop(parts);
     // One paid origin slot follows the decoded request through dispatch and
     // any serialized reply. Hold it before constructing either JSON graph.
     let funding = match AdaptiveRpcReply::reserve(&state) {
@@ -338,6 +401,7 @@ pub(crate) async fn adaptive_attempt_prepare(
         serde_json::from_slice::<crate::media_sessions::AdaptiveAttemptPrepareControlV2>(&body)
     {
         drop(body);
+        drop(body_slot);
         return adaptive_attempt_causal_prepare(&state, control, funding).await;
     }
     let Some(request) = serde_json::from_slice::<AdaptiveAttemptPrepareV1>(&body)
@@ -347,6 +411,7 @@ pub(crate) async fn adaptive_attempt_prepare(
         return StatusCode::BAD_REQUEST.into_response();
     };
     drop(body);
+    drop(body_slot);
     if request.claim.key.worker_node_id != state.node_id
         || request.claim.binding.principal.local_user_id().is_none()
         || state
