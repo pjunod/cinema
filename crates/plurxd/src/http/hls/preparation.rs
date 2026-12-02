@@ -456,6 +456,7 @@ pub(super) fn register_test_preparation(
         preparation,
         purpose,
         deferred_fel: false,
+        verified_fel_upgrade: false,
         owner_epoch: 1,
         cached_recovery_owner: None,
         cached_accepted_wait: None,

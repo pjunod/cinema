@@ -1508,15 +1508,6 @@ where
             "native FEL splice settled");
         return outcome;
     }
-    // A parked incumbent keeps only its published runway. When that no
-    // longer covers a failed hand-back (or the viewer seeks past it), the
-    // claim closes and this upgrade gives back what it took, now.
-    let claim_closed = async {
-        match incumbent_claim.as_ref() {
-            Some(claim) => claim.claim().closed().await,
-            None => std::future::pending().await,
-        }
-    };
     // A suspended incumbent has only the runway its permit claim preserves.
     // Its bounded hand-back path cannot wait for the larger private prime.
     // The first accepted control exchange can arrive during the trial.
@@ -1530,6 +1521,15 @@ where
     let (film_time_ms, waited) = if let Some(window) = early_android_window {
         (window.start, false)
     } else {
+        // A parked incumbent keeps only its published runway. When that no
+        // longer covers a failed hand-back (or the viewer seeks past it), the
+        // claim closes and this upgrade gives back what it took, now.
+        let claim_closed = async {
+            match incumbent_claim.as_ref() {
+                Some(claim) => claim.claim().closed().await,
+                None => std::future::pending().await,
+            }
+        };
         match tokio::select! {
             waited = await_successor_start(
                 state,
