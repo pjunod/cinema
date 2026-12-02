@@ -574,6 +574,7 @@ const MEDIA_METHODS: &[&str] = &[
     "identity_repair_snapshot",
     "apply_identity_repair_fenced",
     "apply_series_tmdb_hint_fenced",
+    "replace_tmdb_match_fenced",
     "apply_metadata_if_artwork_repair_current",
     "apply_book_metadata",
     "apply_book_metadata_if_current",
@@ -23048,7 +23049,9 @@ fn contract_inventory_matches_every_store_method() {
     // 669 -> 671: DV levels discovery reads the current job for a file
     // generation and publishes under its claim. Both methods are exercised
     // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
-    assert_eq!(declared.len(), 671, "review the Store method count");
+    // 671 -> 672: Fix Match replaces the provider identity and clears stale
+    // metadata under the scan fence. The SQLite regression covers a stale ID.
+    assert_eq!(declared.len(), 672, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

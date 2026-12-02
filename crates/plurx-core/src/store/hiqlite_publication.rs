@@ -1337,7 +1337,7 @@ impl FencedPublicationStore for HiqliteAuthStore {
             ],
         ));
         let updated = self
-            .atomic_publication("replace_tmdb_match", lease, replacement, statements)
+            .atomic_publication("replace_tmdb_match_fenced", lease, replacement, statements)
             .await?;
         Ok(updated.last().copied().unwrap_or_default() > 0)
     }
