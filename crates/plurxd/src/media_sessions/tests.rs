@@ -636,6 +636,8 @@ fn remote_prepare_names_only_an_exact_reserved_identity() {
 fn valid_start_response() -> RemoteStartResponse {
     let session_id = "00000000-0000-4000-8000-0000000000b1".to_owned();
     RemoteStartResponse {
+        hdr10plus_carried: None,
+        hdr10plus_generated: None,
         vod_copy_layout: None,
         rolling_hls_layout: None,
         processed_fel: None,

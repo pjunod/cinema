@@ -269,6 +269,7 @@ fn start_response(v: &StartResponse) -> Option<usize> {
         delivered_dolby_vision_profile: _,
         control: _,
         plan_notes: _,
+        hdr10plus: _,
     } = v;
     // These are process-only sidecars skipped by durable response decoding.
     // The selected finite control handler parsed its StartResponse from the
@@ -282,6 +283,10 @@ fn start_response(v: &StartResponse) -> Option<usize> {
     let mut n = 0usize;
     if let Some(audio) = &v.delivered_audio {
         n = add(n, audio.requested_heap_bytes()?)?;
+    }
+    if let Some(rows) = &v.hdr10plus {
+        n = add(n, rows.delivered.text.capacity())?;
+        n = add(n, rows.for_display.text.capacity())?;
     }
     if let Some(value) = &v.quality_catalog_status {
         n = add(n, json_value(value)?)?;

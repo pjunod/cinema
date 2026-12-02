@@ -1,5 +1,7 @@
 package tv.plurx.app.player
 
+import tv.plurx.app.data.EnhancementBadge
+import tv.plurx.app.data.PlaybackEnhancement
 import tv.plurx.app.data.PlaybackQuality
 
 /**
@@ -242,6 +244,22 @@ internal class DirectedChange(
  */
 internal const val RENDEZVOUS_LEAD_MS = 1_500L
 
+/**
+ * Identifies an optional processed offer that can wait for the next retry's
+ * runway without delaying an outstanding quality change. Reconstructed
+ * Profile 8.1 names FEL directly. Processed HDR10 and SDR can also mark
+ * their enhancement as requiring an execution report.
+ */
+internal fun shouldWaitForPreparedRetryRunway(
+    action: ControlAction,
+    autoPreparing: Boolean,
+    directedChange: DirectedChange?,
+): Boolean {
+    if (autoPreparing || directedChangeOutstanding(directedChange)) return false
+    val enhancement = PlaybackEnhancement.fromJson(action.enhancement) ?: return false
+    return EnhancementBadge.FEL in enhancement.active || enhancement.requiresEffectiveProcessing
+}
+
 /** How often the hold looks again while the incumbent is not advancing. */
 internal const val RENDEZVOUS_PAUSED_POLL_MS = 500L
 
@@ -326,7 +344,7 @@ internal class RendezvousHold(
 
     /** Pick the first rendezvous and send the successor to it, parked. */
     fun park(nowMs: Long, incumbentFilmMs: Long, speed: Double = 1.0): Park =
-        repark(nowMs, incumbentFilmMs, speed)
+        repark(nowMs, parkTarget(incumbentFilmMs, speed))
 
     /** First owner-fenced native READY at this park; later buffer waits do not overwrite it. */
     fun seekReady(nowMs: Long) {
@@ -375,8 +393,9 @@ internal class RendezvousHold(
         successorReady: Boolean,
         speed: Double,
         alignmentWindowMs: Double = slackMs.toDouble(),
+        bufferedThroughForRetryMs: Long? = null,
     ): Step {
-        val target = rendezvousFilmMs ?: return Step.Repark(repark(nowMs, incumbentFilmMs, speed))
+        val target = rendezvousFilmMs ?: return Step.Repark(park(nowMs, incumbentFilmMs, speed))
         // Short of the rendezvous: the incumbent is still on its way, or it is
         // paused and will resume. Neither is a miss; recompute and wait.
         val window = alignmentWindowMs.takeIf { it.isFinite() && it > 0 }
@@ -389,11 +408,19 @@ internal class RendezvousHold(
         // At or past the rendezvous without a successor waiting there: a seek
         // that took longer than the lead, a forward seek, or a rate change.
         if (reparks >= maxReparks) return Step.Abandon("rendezvous_missed")
-        return Step.Repark(repark(nowMs, incumbentFilmMs, speed))
+        val retryTarget = parkTarget(incumbentFilmMs, speed)
+        // Repeated seeks discard the warmed frame. When this is an optional
+        // enhancement, wait for the current successor to cover the next
+        // target and its runway before spending another seek within the
+        // controller's existing overlap bound.
+        if (bufferedThroughForRetryMs != null &&
+            !successorIsBuffered(bufferedThroughForRetryMs, retryTarget)) {
+            return Step.Wait(RENDEZVOUS_READY_POLL_MS)
+        }
+        return Step.Repark(repark(nowMs, retryTarget))
     }
 
-    private fun repark(nowMs: Long, incumbentFilmMs: Long, speed: Double): Park {
-        if (rendezvousFilmMs != null) reparks += 1
+    private fun parkTarget(incumbentFilmMs: Long, speed: Double): Long {
         // Seek latency is wall time. Convert the larger of the estimate and
         // observed latency plus margin to film time at the incumbent's rate.
         // Retain the physical overlap deadline in the controller.
@@ -401,7 +428,11 @@ internal class RendezvousHold(
         val wallLead = maxOf(leadMs, measuredWallLead)
         val rate = speed.takeIf { it.isFinite() && it > 0 }?.coerceAtMost(16.0) ?: 1.0
         val filmLead = kotlin.math.ceil(wallLead.toDouble() * rate).toLong().coerceAtLeast(1)
-        val target = maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)
+        return maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)
+    }
+
+    private fun repark(nowMs: Long, target: Long): Park {
+        if (rendezvousFilmMs != null) reparks += 1
         rendezvousFilmMs = target
         parkIssuedAtMs = nowMs
         readyAtMs = null

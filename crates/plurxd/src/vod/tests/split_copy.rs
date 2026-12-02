@@ -107,6 +107,44 @@ async fn split_copy_video_key_binds_the_exact_source_object() {
 }
 
 #[test]
+fn issued_split_copy_keeps_its_plain_video_when_generated_hdr10plus_becomes_available() {
+    use super::vod_serve_create::issued_split_allows_generated_video;
+    use crate::transcode::VodSplitVideoIdentity;
+
+    let mut file = media_file_at(PathBuf::from("/media/film.mkv"), 0);
+    file.video_codec = Some("hevc".into());
+    let plain = CopyVideoOptions::new(true, false);
+    let generated = plain.with_hdr10plus_generated(Some([1; 32]));
+    assert!(generated.hdr10plus_generated().is_some());
+    let source = Some("object:1:10:4096:100:0:100:0");
+    let issued = |video, index_key: Option<&str>| VodSplitVideoIdentity {
+        rendition_id: split_copy_rendition_key(
+            &file,
+            video,
+            &crate::fragindex::identity_for(&file, video),
+            source,
+            index_key,
+        ),
+        index_key: index_key.map(str::to_owned),
+    };
+    for index_key in [None, Some("cluster-index"), Some("copy-index-v3:sealed")] {
+        assert!(!issued_split_allows_generated_video(
+            Some(&issued(plain, index_key)),
+            &file,
+            plain,
+            source,
+        ));
+    }
+    assert!(issued_split_allows_generated_video(
+        Some(&issued(generated, None)),
+        &file,
+        plain,
+        source,
+    ));
+    assert!(issued_split_allows_generated_video(None, &file, plain, None));
+}
+
+#[test]
 fn split_family_requires_one_source_object() {
     use super::vod_serve_split::split_family_shares_source;
     assert!(split_family_shares_source(Some("v"), ["v", "v"]));

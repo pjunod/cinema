@@ -465,6 +465,61 @@ fn source_audio_copy_requires_contiguous_full_packets_on_the_held_clock() {
     }
 }
 
+/// Whether an encoding writes its source's HDR10+ metadata into its pictures.
+///
+/// No FFmpeg encoder wrapper forwards ST 2094-40 frame side data, so without
+/// this every re-encode of an HDR10+ title delivered plain HDR10. It applies
+/// where the encoded pictures are the source's PQ pictures, re-encoded: the
+/// HDR10 passthrough grade of a source the scan found HDR10+. A tone
+/// map, a Dolby Vision graph or an SDR grade changes the picture the metadata
+/// describes, so those carry none; a soundtrack-only producer has no video.
+/// HEVC sources carry it in SEI and AV1 sources in metadata OBUs; both are
+/// read (`plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec`).
+pub(crate) fn carries_hdr10plus(
+    file: &MediaFile,
+    options: &TranscodeOptions,
+    dv_processing: &plurx_core::transcode::dv_processing::DvSelection,
+    soundtrack_only: bool,
+) -> bool {
+    !soundtrack_only
+        && !matches!(
+            dv_processing,
+            plurx_core::transcode::dv_processing::DvSelection::Selected(_)
+        )
+        && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
+        && file.hdr_format.as_deref() == Some("HDR10+")
+        && plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::from_scan(
+            file.video_codec.as_deref(),
+        )
+        .is_some()
+}
+
+/// Whether an encoding may write HDR10+ generated from its Dolby Vision
+/// title's scan (E-3EDECE2CA6 AC-4..AC-6): the HDR10 passthrough grade of
+/// the base layer (Profile 7, or 8 with compatibility 1 or 6), for a display
+/// whose peak is unknown, of a title that carries no HDR10+ of its own (that
+/// one is carried instead, [`carries_hdr10plus`]). A known peak keeps the
+/// delivery it has (AC-6). Whether a scan exists is the caller's read.
+pub(crate) fn generates_hdr10plus(
+    file: &MediaFile,
+    options: &TranscodeOptions,
+    dv_processing: &plurx_core::transcode::dv_processing::DvSelection,
+    soundtrack_only: bool,
+    display_peak_known: bool,
+) -> bool {
+    !soundtrack_only
+        && !display_peak_known
+        && !matches!(
+            dv_processing,
+            plurx_core::transcode::dv_processing::DvSelection::Selected(_)
+        )
+        && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
+        && matches!(file.dolby_vision.profile, Some(7 | 8))
+        && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
+        && file.hdr_format.as_deref() != Some("HDR10+")
+        && file.video_codec.as_deref() == Some("hevc")
+}
+
 #[cfg(unix)]
 pub(crate) struct PreparedTrueHdPlayback {
     pub(crate) reader: Arc<crate::copy_analysis::truehd_artifact::ReadyTrueHdReader>,
@@ -501,6 +556,16 @@ pub(crate) struct Encoding {
     pub grid: VodFrameGrid,
     /// Saved operator choice, frozen for this rendition and hashed into identity.
     pub reorder_frames: bool,
+    /// Write the source's HDR10+ (ST 2094-40) messages into the encoded
+    /// pictures ([`carries_hdr10plus`]), counting them here for Playback
+    /// info. Hashed into identity when set.
+    pub hdr10plus: Option<Arc<crate::vodgen::Hdr10PlusReport>>,
+    /// The title scan whose per-shot HDR10+ this encoding writes, when the
+    /// metadata is generated rather than carried ([`generates_hdr10plus`]).
+    /// Its version and digest are hashed into identity, so a re-scan is a
+    /// new rendition and a session keeps the scan it started with.
+    pub hdr10plus_generated:
+        Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
     pub subtitle: Option<Arc<std::fs::File>>,
     pub subtitle_digest: Option<String>,
     pub ffmpeg_build: String,
@@ -1494,6 +1559,8 @@ impl Encoding {
             options: self.options.clone(),
             grid: self.grid,
             reorder_frames: self.reorder_frames,
+            hdr10plus: self.hdr10plus.as_ref().map(|_| Arc::default()),
+            hdr10plus_generated: self.hdr10plus_generated.clone(),
             subtitle: self.subtitle.clone(),
             subtitle_digest: self.subtitle_digest.clone(),
             ffmpeg_build: self.ffmpeg_build.clone(),
@@ -2570,6 +2637,16 @@ impl Encoding {
         if self.shared_audio.is_none() {
             hash.update(b"vod-reorder-choice-v1\0");
             hash.update([u8::from(self.reorder_frames)]);
+        }
+        if self.hdr10plus.is_some() {
+            // Only a carrying encoding changes its key; every other keeps
+            // the identity it had.
+            hash.update(plurx_core::transcode::vod_hdr10plus::HDR10PLUS_CARRIAGE_IDENTITY);
+        }
+        if let Some(generated) = &self.hdr10plus_generated {
+            hash.update(b"plurx.vod.hdr10plus-generated.v1\0");
+            hash.update(generated.version.as_bytes());
+            hash.update(generated.digest.as_bytes());
         }
         for argument in self.args(file, 0.0, duration_seconds) {
             hash.update((argument.len() as u64).to_le_bytes());
