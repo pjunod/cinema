@@ -45,6 +45,7 @@ pub(super) struct ActivePreparedSuccessor {
     pub(super) preparation: plurx_core::domain::MediaSessionPreparation,
     pub(super) purpose: PreparationPurpose,
     pub(super) deferred_fel: bool,
+    pub(super) verified_fel_upgrade: bool,
     pub(super) owner_epoch: i64,
     // Issued only after local retained-output seal and successful prime.
     cached_recovery_owner: Option<CachedRecoveryOwner>,
@@ -565,9 +566,16 @@ impl ActivePreparedSuccessor {
     /// The actor must independently complete Prime and activate this slot
     /// before it can announce the peer or accept a viewer commit.
     pub(super) fn matches_deferred_fel_stage(&self, route: &MediaSessionRoute) -> bool {
+        self.deferred_fel && self.matches_staged_route(route)
+    }
+
+    pub(super) fn matches_verified_fel_upgrade(&self, route: &MediaSessionRoute) -> bool {
+        self.verified_fel_upgrade && self.matches_staged_route(route)
+    }
+
+    fn matches_staged_route(&self, route: &MediaSessionRoute) -> bool {
         let preparation = &self.preparation;
-        self.deferred_fel
-            && !self.cancelled.is_cancelled()
+        !self.cancelled.is_cancelled()
             && preparation.deadline_ms > unix_ms()
             && preparation.incarnation_id == route.incarnation_id
             && preparation.session_id == route.session_id
@@ -2866,6 +2874,7 @@ pub(super) enum PreparationStageRefusal {
     ReservationSettlementDeadline,
     PrimeFailed,
     PrimeNotReady,
+    AndroidFelRunwayUnavailable,
     ActivationRefused,
     ActivationError,
     ActivationTaskClosed,
@@ -2910,6 +2919,7 @@ impl PreparationStageOutcome {
 pub(super) struct StagedProcessingDelivery {
     pub(super) dolby_vision_profile: Option<u8>,
     pub(super) fel: Option<bool>,
+    pub(super) android_private_runway: bool,
 }
 
 /// [`stage_prepared_successor_with_prime`] under identities the caller minted.
@@ -3598,6 +3608,9 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             preparation: preparation.clone(),
             purpose,
             deferred_fel: deferred_fel.is_some(),
+            verified_fel_upgrade: processing.is_some_and(|delivery| {
+                delivery.fel == Some(true) && delivery.dolby_vision_profile == Some(8)
+            }),
             owner_epoch: successor_owner_epoch,
             cached_recovery_owner: None,
             cached_accepted_wait: None,
@@ -3761,6 +3774,51 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 session_id,
                 PreparationStageRefusal::PrimeNotReady,
             );
+        }
+        if successor_owner == state.node_id
+            && single_variant
+            && processing.is_some_and(|delivery| delivery.android_private_runway)
+        {
+            let runway = async {
+                loop {
+                    if let Some(viewer_ms) = state
+                        .transcode
+                        .session_playhead_estimate_ms(session_id)
+                        .await
+                    {
+                        if viewer_ms
+                            > resume_ms.saturating_add(
+                                super::processed_upgrade::SUCCESSOR_MAX_HEAD_START_MS,
+                            )
+                        {
+                            return false;
+                        }
+                        if let Some(interval) = super::processed_upgrade::android_fel_offer_interval(
+                            viewer_ms, resume_ms,
+                        ) {
+                            if state
+                                .transcode
+                                .prepared_vod_interval_is_ready(&preparation, interval)
+                                .await
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            let ready = tokio::select! {
+                biased;
+                () = active.cancelled.cancelled() => return PreparationStageOutcome::cancelled(session_id, PreparationStageCancellation::PrimeReadiness),
+                ready = tokio::time::timeout_at(prime_deadline.into(), runway) => ready.unwrap_or(false),
+            };
+            if !ready {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::AndroidFelRunwayUnavailable,
+                );
+            }
         }
         if let PreparationPurpose::PlannedRelocation(fence) = purpose {
             if !state.cluster.operations().outage_is_current(fence).await {

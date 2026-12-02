@@ -120,6 +120,13 @@ fn enhancement_bytes(
     Some(bytes)
 }
 
+fn processed_transition_bytes(value: &ProcessedCandidateTransition) -> Option<usize> {
+    add(
+        std::mem::size_of::<ProcessedCandidateTransition>(),
+        string(&value.successor_candidate.planned_codec),
+    )
+}
+
 impl PreparedSuccessorAction {
     fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = add(
@@ -139,6 +146,9 @@ impl PreparedSuccessorAction {
             )?;
             bytes = add(bytes, enhancement_bytes(enhancement)?)?;
         }
+        if let Some(transition) = &self.processed_transition {
+            bytes = add(bytes, processed_transition_bytes(transition)?)?;
+        }
         Some(bytes)
     }
 }
@@ -155,6 +165,7 @@ impl ControlAction {
                 control,
                 effective_selection,
                 enhancement,
+                processed_transition,
                 ..
             } => {
                 let mut bytes = add(action_id.capacity(), session_id.capacity())?;
@@ -171,6 +182,9 @@ impl ControlAction {
                         ),
                     )?;
                     bytes = add(bytes, enhancement_bytes(enhancement)?)?;
+                }
+                if let Some(transition) = processed_transition {
+                    bytes = add(bytes, processed_transition_bytes(transition)?)?;
                 }
                 Some(bytes)
             }

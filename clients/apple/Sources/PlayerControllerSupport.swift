@@ -666,9 +666,18 @@ func autoControlQualitySelection(desired: QualityCandidate?, installedId: String
 
 /// Reject a superseded named Auto recipe before it allocates another player.
 /// An unnamed bootstrap and manual/compound transitions keep their own rules.
-func autoPreparedCandidateMatches(selection: QualitySelection, effective: EffectiveSelection) -> Bool {
+func autoPreparedCandidateMatches(selection: QualitySelection, effective: EffectiveSelection,
+                                  processedTransition: ProcessedCandidateTransition? = nil,
+                                  installedCandidateId: String? = nil) -> Bool {
     guard case .autoCandidate(_, let expected) = selection else { return true }
-    return effective.qualityAuto && effective.candidateId == expected
+    guard effective.qualityAuto else { return false }
+    guard let transition = processedTransition else { return effective.candidateId == expected }
+    let successor = transition.successorCandidate
+    return transition.predecessorCandidateId == expected && installedCandidateId == expected
+        && successor.id != expected && successor.id == effective.candidateId
+        && successor.hasValidIdentity && successor.decoderCompatible && successor.processedHdr10 == true
+        && effective.isServerSelected && effective.dynamicRange == "dolby_vision"
+        && (effective.height == successor.height || effective.height == successor.targetHeight)
 }
 
 /// The pressure half of an Auto evaluation, decided from evidence alone so a
