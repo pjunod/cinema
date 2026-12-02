@@ -313,6 +313,25 @@ impl TranscodeManager {
         &self,
         macos_context: Option<&plurx_core::transcode::MacosProcessingContext>,
     ) -> MoviePlanPolicy<'_> {
+        let compatibility = std::env::var("PLURX_HWDECODE").ok();
+        let mut decode =
+            DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, compatibility.as_deref());
+        #[cfg(target_os = "linux")]
+        if let Some(context) = self.macos_video_probe.linux_snapshot().context() {
+            decode = decode.with_linux_dolby(context);
+        }
+        if let Some(context) = macos_context {
+            decode = decode.with_macos_processing(context.clone());
+        }
+        self.movie_plan_policy_with_decode(decode)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn finite_movie_plan_policy(&self) -> MoviePlanPolicy<'_> {
+        self.movie_plan_policy_with_decode(self.finite_planner_decode_policy.clone())
+    }
+
+    fn movie_plan_policy_with_decode(&self, decode: DecodePolicySnapshot) -> MoviePlanPolicy<'_> {
         let force_artifacts = self.hooks.get().forces_artifact_qualification();
         let artifact = self
             .artifact_qualification
@@ -326,16 +345,6 @@ impl TranscodeManager {
             }
         };
         drop(artifact);
-        let compatibility = std::env::var("PLURX_HWDECODE").ok();
-        let mut decode =
-            DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, compatibility.as_deref());
-        #[cfg(target_os = "linux")]
-        if let Some(context) = self.macos_video_probe.linux_snapshot().context() {
-            decode = decode.with_linux_dolby(context);
-        }
-        if let Some(context) = macos_context {
-            decode = decode.with_macos_processing(context.clone());
-        }
         MoviePlanPolicy {
             cache_build: self.recipe_cache_build(),
             decoders: &self.decoders,

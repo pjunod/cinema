@@ -36,7 +36,7 @@ pub(super) async fn collect(
     source: DecodeSourceIdentity,
     catalog: Option<&DecodeCatalogMetadata>,
     reporter: &str,
-    stdout: &[u8],
+    stdout: Vec<u8>,
     close: uuid::Uuid,
     deadline: Instant,
 ) -> Result<CollectedProbe, DecodeFactError> {
@@ -73,7 +73,7 @@ pub(super) async fn collect(
         .map_err(|error| DecodeFactError::InvalidFacts(error.to_string()))?
         .unwrap_or_default();
     let reply = worker
-        .run(mode, deadline, |output| {
+        .run(mode, deadline, move |output| {
             output.write_all(&magic)?;
             output.write_all(&authority)?;
             output.write_all(source.as_str().as_bytes())?;
@@ -84,14 +84,14 @@ pub(super) async fn collect(
             output.write_all(&(stdout.len() as u32).to_le_bytes())?;
             output.write_all(reporter.as_bytes())?;
             output.write_all(&catalog)?;
-            output.write_all(stdout)
+            output.write_all(&stdout)
         })
         .await
         .map_err(|error| match error.kind() {
             io::ErrorKind::TimedOut => DecodeFactError::Deadline,
             _ => DecodeFactError::Read(error.to_string()),
         })?;
-    let result = read_reply(&reply, &source, selected, &authority, mode);
+    let result = read_reply(reply, &source, selected, &authority, mode);
     if result.is_ok() {
         tracing::debug!(
             ?mode,
@@ -102,7 +102,7 @@ pub(super) async fn collect(
 }
 
 fn read_reply(
-    reply: &[u8],
+    mut reply: Vec<u8>,
     source: &DecodeSourceIdentity,
     selected: ProbeStreamSelection,
     authority: &[u8; 32],
@@ -141,7 +141,9 @@ fn read_reply(
             let (len, body) = body
                 .split_at_checked(2)
                 .ok_or(DecodeFactError::CacheInvariant)?;
-            let len = u16::from_le_bytes(len.try_into().unwrap()) as usize;
+            let len =
+                u16::from_le_bytes(len.try_into().expect("checked planner frame field length"))
+                    as usize;
             let (facts, document) = body
                 .split_at_checked(len)
                 .ok_or(DecodeFactError::CacheInvariant)?;
@@ -163,9 +165,11 @@ fn read_reply(
             let facts =
                 DecodeFacts::decode_worker_wire(facts, source, absolute, provenance, authority)
                     .map_err(|error| DecodeFactError::InvalidFacts(error.to_string()))?;
-            let document = std::str::from_utf8(document)
-                .map_err(|_| DecodeFactError::CacheInvariant)?
-                .to_owned();
+            let document_len = document.len();
+            let offset = reply.len() - document_len;
+            reply.copy_within(offset.., 0);
+            reply.truncate(document_len);
+            let document = String::from_utf8(reply).map_err(|_| DecodeFactError::CacheInvariant)?;
             (Ok(facts), Some(document), None)
         }
         RawPlannerMode::HevcConfiguration => {
@@ -198,17 +202,37 @@ pub fn run_raw_planner_document_worker(
 ) -> io::Result<()> {
     let mut header = [0; HEADER];
     input.read_exact(&mut header)?;
-    let magic: [u8; 4] = header[..4].try_into().unwrap();
-    let authority: &[u8; 32] = header[4..36].try_into().unwrap();
+    let magic: [u8; 4] = header[..4]
+        .try_into()
+        .expect("checked planner frame field length");
+    let authority: &[u8; 32] = header[4..36]
+        .try_into()
+        .expect("checked planner frame field length");
     let source = std::str::from_utf8(&header[36..100]).map_err(|_| invalid())?;
     let source = DecodeSourceIdentity::from_sha256(source).map_err(|_| invalid())?;
     let selected = selection(
         header[100],
-        u32::from_le_bytes(header[101..105].try_into().unwrap()),
+        u32::from_le_bytes(
+            header[101..105]
+                .try_into()
+                .expect("checked planner frame field length"),
+        ),
     )?;
-    let reporter_len = u16::from_le_bytes(header[105..107].try_into().unwrap()) as usize;
-    let catalog_len = u16::from_le_bytes(header[107..109].try_into().unwrap()) as usize;
-    let raw_len = u32::from_le_bytes(header[109..113].try_into().unwrap()) as usize;
+    let reporter_len = u16::from_le_bytes(
+        header[105..107]
+            .try_into()
+            .expect("checked planner frame field length"),
+    ) as usize;
+    let catalog_len = u16::from_le_bytes(
+        header[107..109]
+            .try_into()
+            .expect("checked planner frame field length"),
+    ) as usize;
+    let raw_len = u32::from_le_bytes(
+        header[109..113]
+            .try_into()
+            .expect("checked planner frame field length"),
+    ) as usize;
     if reporter_len > REPORTER_MAX || catalog_len > DecodeCatalogMetadata::WORKER_WIRE_MAX_BYTES {
         return Err(invalid());
     }
@@ -305,22 +329,27 @@ mod tests {
         let packet = request(DOCUMENT, 2, 5, "FFprobe qualification", raw);
         let mut output = Vec::new();
         run_raw_planner_document_worker(packet.as_slice(), packet.len() as u64, &mut output)
-            .unwrap();
+            .expect("valid planner regression fixture");
         assert_eq!(&output[..4], b"RPR1");
         assert_eq!(
-            u32::from_le_bytes(output[4..8].try_into().unwrap()) as usize,
+            u32::from_le_bytes(
+                output[4..8]
+                    .try_into()
+                    .expect("checked planner frame field length")
+            ) as usize,
             output.len() - 8
         );
-        let source = DecodeSourceIdentity::from_sha256("a".repeat(64)).unwrap();
+        let source = DecodeSourceIdentity::from_sha256("a".repeat(64))
+            .expect("valid planner regression fixture");
         let actual = read_reply(
-            &output[8..],
+            output[8..].to_vec(),
             &source,
             ProbeStreamSelection::Absolute(5),
             &[7; 32],
             RawPlannerMode::SourceDocument,
         )
-        .unwrap();
-        let document = serde_json::from_slice(raw).unwrap();
+        .expect("valid planner regression fixture");
+        let document = serde_json::from_slice(raw).expect("valid planner regression fixture");
         let selected = ProbeStreamSelection::Absolute(5);
         let expected = ProbeProjection::SourceDocument
             .finish_document(
@@ -328,14 +357,20 @@ mod tests {
                 document,
                 "FFprobe qualification",
             )
-            .unwrap();
+            .expect("valid planner regression fixture");
         assert_eq!(actual.document, expected.document);
         assert_eq!(
-            actual.facts.unwrap().facts_digest(),
-            expected.facts.unwrap().facts_digest()
+            actual
+                .facts
+                .expect("valid planner regression fixture")
+                .facts_digest(),
+            expected
+                .facts
+                .expect("valid planner regression fixture")
+                .facts_digest()
         );
         assert!(read_reply(
-            &output[8..],
+            output[8..].to_vec(),
             &source,
             selected,
             &[8; 32],
@@ -343,7 +378,7 @@ mod tests {
         )
         .is_err());
         assert!(read_reply(
-            &output[8..],
+            output[8..].to_vec(),
             &source,
             ProbeStreamSelection::Absolute(1),
             &[7; 32],

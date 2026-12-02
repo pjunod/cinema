@@ -64,6 +64,13 @@ impl TranscodeManager {
         TranscodeManager {
             #[cfg(target_os = "linux")]
             adaptive_attempts: adaptive_attempts::AdaptiveAttemptRegistry::default(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            finite_planner_decode_policy: DecodePolicySnapshot::new(
+                DecodePlanPolicy::Legacy,
+                std::env::var("PLURX_HWDECODE").ok().as_deref(),
+            ),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            finite_planner_software_threads: crate::admission::software_budget(),
             #[cfg(target_os = "linux")]
             static_artifact_runs: background_static::StaticArtifactRuns::default(),
             source_identity: None,

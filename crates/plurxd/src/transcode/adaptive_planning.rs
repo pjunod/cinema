@@ -153,14 +153,20 @@ impl TranscodeManager {
                 "this file has no stored probe; reanalyze it before playback",
             )
         })?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let bounded_worker = worker.is_some() && !request.is_exact_adaptive_fel();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let default_threads = if bounded_worker {
+            self.finite_planner_software_threads
+        } else {
+            crate::admission::software_budget()
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let default_threads = crate::admission::software_budget();
         let encoder = Encoder::Software;
         let software_threads = crate::vodencode::frozen_software_threads(
             &Workload::of(file, target_height),
-            Self::num_from(
-                &planning.settings,
-                keys::SW_POOL_THREADS,
-                crate::admission::software_budget(),
-            ),
+            Self::num_from(&planning.settings, keys::SW_POOL_THREADS, default_threads),
         );
         let options = self.live_lookup_options(
             self.rate_control_snapshot(),
@@ -177,6 +183,13 @@ impl TranscodeManager {
             reorder_frames: Self::vod_reorder_from_snapshot(planning),
             dv_preferences: Self::vod_dv_preferences_from_snapshot(planning),
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let movie = if bounded_worker {
+            self.finite_movie_plan_policy()
+        } else {
+            self.movie_plan_policy(None)
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let movie = self.movie_plan_policy(None);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let recipe = if let Some((entry, deadline, copy_video)) = worker {

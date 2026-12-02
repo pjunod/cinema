@@ -731,7 +731,9 @@ fn prepare_with_refinement(
         deadline,
         None,
         false,
-        contained_planning,
+        // Collector-only modes still parse or refine outside the complete
+        // worker boundary. Keep their whole peak on the unknown claim.
+        contained_planning.filter(|_| planner_recipe_selected),
         None,
         |preparation| {
             let (release, cleanup_requested, known_closed) = runtime.initialize_private_planning(

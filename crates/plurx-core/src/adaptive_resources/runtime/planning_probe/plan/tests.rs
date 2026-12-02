@@ -119,6 +119,33 @@ async fn expired_invalid_and_overflow_planning_requests_are_before_reservation()
     assert_eq!(counts.metadata_owners, 0);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn required_recipe_without_native_parent_refuses_before_p_or_source_entry() {
+    let root = tempfile::tempdir().expect("isolated runtime");
+    let runtime = fixture_runtime(root.path());
+    let before = runtime.accounting().expect("before request").used;
+    let request = request(root.path());
+    let source = request.source.path.clone();
+    assert!(runtime
+        .prepare_adaptive_fixed_planning_probe_with_recipe_worker(
+            request,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        runtime.accounting().expect("no P or M reserved").used,
+        before
+    );
+    let counts = runtime
+        .planning_ownership_diagnostics()
+        .expect("owner inventory");
+    assert_eq!(counts.native_roles_held, 0);
+    assert_eq!(counts.metadata_owners, 0);
+    assert!(!source.exists());
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn expired_continuous_original_p_closes_without_source_and_waits_for_actual_m_alias() {

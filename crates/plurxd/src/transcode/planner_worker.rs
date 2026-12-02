@@ -104,8 +104,16 @@ fn run(mut input: impl Read, size: u64, mut output: impl Write) -> io::Result<()
     if header[..4] != REQUEST_MAGIC || header[12] > 1 {
         return Err(invalid_frame());
     }
-    let stored_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-    let held_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+    let stored_len = u32::from_le_bytes(
+        header[4..8]
+            .try_into()
+            .expect("checked planner frame field length"),
+    ) as usize;
+    let held_len = u32::from_le_bytes(
+        header[8..12]
+            .try_into()
+            .expect("checked planner frame field length"),
+    ) as usize;
     check_lengths(stored_len, held_len)?;
     if size != (HEADER_BYTES + stored_len + held_len) as u64 {
         return Err(invalid_frame());
@@ -117,8 +125,16 @@ fn run(mut input: impl Read, size: u64, mut output: impl Write) -> io::Result<()
     let held = std::str::from_utf8(held).map_err(|_| invalid_frame())?;
     let source = CopyVideoProbeSource {
         is_hevc: header[12] == 1,
-        size: i64::from_le_bytes(header[13..21].try_into().unwrap()),
-        mtime: i64::from_le_bytes(header[21..29].try_into().unwrap()),
+        size: i64::from_le_bytes(
+            header[13..21]
+                .try_into()
+                .expect("checked planner frame field length"),
+        ),
+        mtime: i64::from_le_bytes(
+            header[21..29]
+                .try_into()
+                .expect("checked planner frame field length"),
+        ),
     };
     output.write_all(&encode_reply(plan_probe(stored, held, source)))?;
     output.flush()
@@ -190,19 +206,35 @@ pub(crate) fn decode_reply(bytes: &[u8], source: CopyVideoProbeSource) -> io::Re
     }
     let admitted_on_reporter_drift = bytes[1] == 1;
     let result = if bytes[0] == 0 {
-        let origin = i64::from_le_bytes(bytes[3..11].try_into().unwrap());
+        let origin = i64::from_le_bytes(
+            bytes[3..11]
+                .try_into()
+                .expect("checked planner frame field length"),
+        );
         let source_clock = match bytes[2] {
             0 if origin == 0 => VodSourceClock::ProducerDefaultZero,
             1 if origin != i64::MIN => VodSourceClock::ReportedOrigin(origin),
             _ => return Err(invalid_frame()),
         };
-        let numerator = u32::from_le_bytes(bytes[11..15].try_into().unwrap());
-        let denominator = u32::from_le_bytes(bytes[15..19].try_into().unwrap());
+        let numerator = u32::from_le_bytes(
+            bytes[11..15]
+                .try_into()
+                .expect("checked planner frame field length"),
+        );
+        let denominator = u32::from_le_bytes(
+            bytes[15..19]
+                .try_into()
+                .expect("checked planner frame field length"),
+        );
         let grid = VodFrameGrid::new(numerator, denominator)
             .filter(|grid| grid.numerator == numerator && grid.denominator == denominator)
             .ok_or_else(invalid_frame)?;
         let copy_flags = bytes[19];
-        let timescale = match u32::from_le_bytes(bytes[20..24].try_into().unwrap()) {
+        let timescale = match u32::from_le_bytes(
+            bytes[20..24]
+                .try_into()
+                .expect("checked planner frame field length"),
+        ) {
             0 => None,
             value if value >= 10_000 => Some(value),
             _ => return Err(invalid_frame()),
@@ -302,16 +334,19 @@ mod tests {
             mtime: 11,
         };
         let mut frame = Vec::new();
-        write_request(&mut frame, document, document, source).unwrap();
+        write_request(&mut frame, document, document, source)
+            .expect("valid planner regression fixture");
         let mut reply = Vec::new();
-        run(frame.as_slice(), frame.len() as u64, &mut reply).unwrap();
+        run(frame.as_slice(), frame.len() as u64, &mut reply)
+            .expect("valid planner regression fixture");
         assert_eq!(
-            decode_reply(&reply, source).unwrap(),
+            decode_reply(&reply, source).expect("valid planner regression fixture"),
             ProbeReply {
                 admitted_on_reporter_drift: false,
                 result: Ok(ProbeFacts {
                     source_clock: VodSourceClock::ReportedOrigin(-21_333),
-                    grid: VodFrameGrid::new(24_000, 1_001).unwrap(),
+                    grid: VodFrameGrid::new(24_000, 1_001)
+                        .expect("valid planner regression fixture"),
                     copy_video: CopyVideoProbeFacts {
                         promotes_parameter_sets: false,
                         retains_parameter_sets: false,
@@ -389,13 +424,15 @@ mod tests {
             ),
         ] {
             let mut frame = Vec::new();
-            write_request(&mut frame, &document, &document, source).unwrap();
+            write_request(&mut frame, &document, &document, source)
+                .expect("valid planner regression fixture");
             let mut reply = Vec::new();
-            run(frame.as_slice(), frame.len() as u64, &mut reply).unwrap();
+            run(frame.as_slice(), frame.len() as u64, &mut reply)
+                .expect("valid planner regression fixture");
             let facts = decode_reply(&reply, source)
-                .unwrap()
+                .expect("valid planner regression fixture")
                 .result
-                .unwrap()
+                .expect("valid planner regression fixture")
                 .copy_video;
             assert_eq!(
                 facts,

@@ -1,4 +1,4 @@
-//! Fixed result from the worker's ordinary Software / CPU / AVC selection.
+//! Fixed result from the worker's ordinary software-decoded SDR AVC selection.
 //! The receiver materializes that graph from the original typed context and
 //! verifies its artifact identity. There is no general plan decoder or second
 //! call to the resolver.
@@ -26,6 +26,29 @@ fn tag<T: Eq>(choices: &[T], value: T) -> Result<u8, PlanError> {
         .ok_or_else(invalid)
 }
 
+fn finite_pipeline(pipeline: Pipeline) -> bool {
+    matches!(pipeline, Pipeline::Cpu | Pipeline::LibplaceboSoftware)
+}
+
+fn finite_codec_contract(contract: &super::super::OutputCodecContract, pipeline: Pipeline) -> bool {
+    contract.encoder == Encoder::Software
+        && contract.pipeline == pipeline
+        && contract.codec == super::super::VideoCodec::H264
+        && contract.bit_depth == 8
+        && contract.grade == OutputGrade::Sdr
+}
+
+fn finite_surface(surface: &DecodeSurfaceContract) -> bool {
+    surface.decode_domain == FrameDomain::SystemMemory
+        && surface.renderer_domain == FrameDomain::SystemMemory
+        && surface.decoder_download_format.is_none()
+        && surface.renderer_upload_format.is_none()
+        && surface.renderer_download_format.is_none()
+        && surface.encoder_upload_domain.is_none()
+        && surface.encoder_upload_format.is_none()
+        && !surface.required_side_data
+}
+
 impl ResolvedTranscode {
     #[doc(hidden)]
     pub const WORKER_WIRE_MAX_BYTES: usize = 4 + 32 + 64 + 64 + 4 + 64 + 3;
@@ -35,9 +58,14 @@ impl ResolvedTranscode {
         if self.source_binding != PlanSourceBinding::DescriptorBound
             || self.encoder != Encoder::Software
             || self.decode.backend != DecodeBackend::Software
-            || self.codec_contract.codec != super::super::VideoCodec::H264
-            || self.output_contract.output_grade != OutputGrade::Sdr
-            || self.options.pipeline != Pipeline::Cpu
+            || !finite_pipeline(self.options.pipeline)
+            || !finite_codec_contract(&self.codec_contract, self.options.pipeline)
+            || !finite_surface(&self.decode.surface)
+            || self.output_contract.output_grade != self.codec_contract.grade
+            || self.output_contract.output_codec != self.codec_contract.codec.name()
+            || Some(self.output_contract.output_encoder.as_str())
+                != self.codec_contract.encoder_name()
+            || self.output_contract.output_pixel_format != self.codec_contract.grade.pixel_format()
             || self.options.strict_dolby.is_some()
             || self.options.subtitle_burn.is_some()
             || self.enhancement_rate.is_some()
@@ -97,7 +125,7 @@ impl ResolvedTranscode {
         };
         let options = &request.options;
         if request.encoder != Encoder::Software
-            || options.pipeline != Pipeline::Cpu
+            || !finite_pipeline(options.pipeline)
             || options.output_codec == Some(super::super::VideoCodec::Hevc)
             || options.strict_dolby.is_some()
             || options.subtitle_burn.is_some()
@@ -110,10 +138,21 @@ impl ResolvedTranscode {
             return Err(invalid());
         }
         validate_media_options(options)?;
+        let deinterlace = Deinterlace::for_scan_type(facts.scan_type());
+        let pipeline = if options.pipeline == Pipeline::LibplaceboSoftware
+            && deinterlace == Deinterlace::BwdifSendFrame
+        {
+            grade_preserving_software_renderer(options.pipeline)?
+        } else {
+            options.pipeline
+        };
+        if !pipeline.handles(facts.routing_dynamic_range()) {
+            return Err(PlanError::IncompatibleRenderer);
+        }
         let codec = facts.codec().ok_or(PlanError::MissingCodec)?;
         let codec_contract = super::super::OutputCodecContract::resolve_with_codec(
             Encoder::Software,
-            options.pipeline,
+            pipeline,
             options.effective_rate_control,
             options.output_codec,
         )
@@ -123,18 +162,20 @@ impl ResolvedTranscode {
             .ok_or(PlanError::IncompatibleRenderer)?;
         let surface = surface_contract(
             DecodeBackend::Software,
-            options.pipeline,
+            pipeline,
             facts,
             Encoder::Software,
             SubtitleRendering::None,
         );
-        if software_evidence(capabilities, facts, &surface, policy)? != evidence {
+        if !finite_codec_contract(&codec_contract, pipeline)
+            || !finite_surface(&surface)
+            || software_evidence(capabilities, facts, &surface, policy)? != evidence
+        {
             return Err(invalid());
         }
         let height_limit = u32::try_from(options.target_height)
             .map_err(|_| PlanError::InvalidMediaOption("target_height"))?;
-        let (normalization, dimensions) = geometry(request, facts, height_limit)?;
-        let deinterlace = Deinterlace::for_scan_type(facts.scan_type());
+        let (normalization, dimensions) = geometry(request, facts, pipeline, height_limit)?;
         validate_cadence(request, facts, dimensions, deinterlace)?;
         let output_grade = OutputGrade::Sdr;
         let output_contract = PresentationContract {
@@ -181,7 +222,10 @@ impl ResolvedTranscode {
                 policy_revision: policy.policy_revision(),
             },
             encoder: Encoder::Software,
-            options: options.clone(),
+            options: TranscodeMediaOptions {
+                pipeline,
+                ..options.clone()
+            },
             source_facts_digest: facts.facts_digest.clone(),
             source_identity: facts.source_identity.clone(),
             source_binding: PlanSourceBinding::DescriptorBound,
@@ -193,7 +237,7 @@ impl ResolvedTranscode {
             macos_processing_identity: None,
             macos_processing_selection: None,
             output_metadata_policy: super::super::output_metadata_policy_for(
-                options.pipeline,
+                pipeline,
                 options.tone_map,
                 facts.is_hdr(),
             ),
@@ -234,6 +278,7 @@ type OutputGeometry = (Option<NormalizedGeometry>, Option<(u32, u32)>);
 fn geometry(
     request: &TranscodeRequest,
     facts: &DecodeFacts,
+    pipeline: Pipeline,
     height_limit: u32,
 ) -> Result<OutputGeometry, PlanError> {
     if !request.normalized_geometry {
@@ -242,6 +287,9 @@ fn geometry(
     let rotation_degrees = facts
         .rotation_degrees
         .ok_or(PlanError::InvalidFact("rotation"))?;
+    if rotation_degrees != 0 && pipeline != Pipeline::Cpu {
+        return Err(PlanError::IncompatibleRenderer);
+    }
     let sample_aspect_ratio = facts
         .sample_aspect_ratio
         .ok_or(PlanError::InvalidFact("sample_aspect_ratio"))?;
@@ -334,7 +382,7 @@ mod tests {
         let facts = DecodeFacts::from_ffprobe_json_at(
             &json!({"streams":[{
                 "index":2, "codec_type":"video", "codec_name":"hevc",
-                "width":3840, "height":2160, "sample_aspect_ratio":"1:1",
+                "profile":"Main 10", "pix_fmt":"yuv420p10le", "width":3840, "height":2160, "sample_aspect_ratio":"1:1",
                 "field_order":"progressive", "avg_frame_rate":"24000/1001",
                 "color_transfer":"smpte2084"
             }]}),
@@ -412,6 +460,41 @@ mod tests {
             .expect("checked plan");
             assert_eq!(decoded, expected);
         }
+    }
+
+    #[test]
+    fn resolved_worker_wire_preserves_progressive_hdr10_libplacebo_software() {
+        let (mut request, facts, caps) = fixture(Encoder::Software);
+        request.options.pipeline = Pipeline::LibplaceboSoftware;
+        let policy = DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, None);
+        let restrictions = AttemptRestrictions::none();
+        assert!(super::super::super::heavy_hevc_source(
+            facts.codec(),
+            facts.is_hdr(),
+            facts.width(),
+            facts.height(),
+        ));
+        assert_eq!(facts.dynamic_range_class(), Some(DynamicRangeClass::Hdr10));
+        assert_eq!(facts.scan_type(), ScanType::Progressive);
+        let expected = resolve_transcode(&request, &facts, &caps, &policy, &restrictions)
+            .expect("canonical progressive HDR10 plan");
+        assert_eq!(expected.options().pipeline, Pipeline::LibplaceboSoftware);
+        assert!(finite_surface(expected.decode().surface()));
+        let frame = expected
+            .encode_worker_wire(&AUTHORITY)
+            .expect("software libplacebo frame");
+        let decoded = ResolvedTranscode::decode_worker_wire(
+            &frame,
+            &request,
+            &facts,
+            &caps,
+            &policy,
+            &restrictions,
+            None,
+            &AUTHORITY,
+        )
+        .expect("same software libplacebo plan");
+        assert_eq!(decoded, expected);
     }
 
     #[test]

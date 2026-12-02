@@ -8258,7 +8258,7 @@ async fn collect_platform(
                     observation.identity,
                     catalog,
                     &probe.reporter,
-                    &stdout,
+                    stdout,
                     close_operation_id,
                     launch_deadline,
                 )

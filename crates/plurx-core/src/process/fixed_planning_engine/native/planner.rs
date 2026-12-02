@@ -17,6 +17,12 @@ pub(crate) use raw_probe::{RawPlannerMode, RawProbePlanner};
 
 pub(crate) const PLANNER_WORKER_LIMITS: (u64, u32) = (256 * 1024 * 1024, 1);
 const PLANNER_WORK: ChildWork = ChildWork::background("fixed planner worker");
+
+// This is separate from the request pages and reply transport. The daemon
+// stages the recipe frame and typed inputs while the sealed request exists,
+// then reconstructs bounded options, facts bindings and the returned plan.
+const RECIPE_PARENT_SCRATCH_BYTES: u64 = 64 * 1024 + 64 * 1024 + 64 * 1024 + 64 * 1024;
+
 const _: () = assert!(
     PLANNER_WORKER_REQUEST_HEADER_BYTES
         + PLANNER_WORKER_MAX_STORED_BYTES
@@ -33,6 +39,9 @@ pub(crate) fn planner_worker_projection(recipe: bool) -> Option<(u64, u64)> {
             (PLANNER_RECIPE_REPLY_MAX_BYTES + 8) as u64,
             2,
         )
+        .and_then(|(bytes, handles)| {
+            Some((bytes.checked_add(RECIPE_PARENT_SCRATCH_BYTES)?, handles))
+        })
     } else {
         worker_projection(FIXED_PLANNER_INPUT_MAX_BYTES, 0, 1)
     }

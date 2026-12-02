@@ -106,10 +106,12 @@ impl RecipeRequestFrame {
         {
             return Err(invalid());
         }
-        if frame[32] == 1 && frame.len() <= PREFIX + MAX_ERROR {
-            return Err(std::str::from_utf8(&frame[PREFIX..])
-                .map_err(|_| invalid())?
-                .to_owned());
+        if matches!(frame[32], 1 | 2) && frame.len() <= PREFIX + MAX_ERROR {
+            let error = std::str::from_utf8(&frame[PREFIX..]).map_err(|_| invalid())?;
+            if frame[32] == 2 {
+                crate::ffmpeg::note_reporter_drift_admission();
+            }
+            return Err(error.to_owned());
         }
         if frame[32] != 0 {
             return Err(invalid());
@@ -181,8 +183,13 @@ pub(super) fn run(mut input: impl Read, len: u64, mut output: impl Write) -> io:
     if &header[..4] != MAGIC || header[12] > 1 {
         return Err(invalid_frame());
     }
-    let number =
-        |offset| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap()) as usize;
+    let number = |offset| {
+        u32::from_le_bytes(
+            header[offset..offset + 4]
+                .try_into()
+                .expect("checked planner frame field length"),
+        ) as usize
+    };
     let stored_len = number(4);
     let held_len = number(8);
     let facts_len = number(29);
@@ -197,15 +204,29 @@ pub(super) fn run(mut input: impl Read, len: u64, mut output: impl Write) -> io:
     }
     let source = CopyVideoProbeSource {
         is_hevc: header[12] == 1,
-        size: i64::from_le_bytes(header[13..21].try_into().unwrap()),
-        mtime: i64::from_le_bytes(header[21..29].try_into().unwrap()),
+        size: i64::from_le_bytes(
+            header[13..21]
+                .try_into()
+                .expect("checked planner frame field length"),
+        ),
+        mtime: i64::from_le_bytes(
+            header[21..29]
+                .try_into()
+                .expect("checked planner frame field length"),
+        ),
     };
-    let authority: &[u8; 32] = header[37..69].try_into().unwrap();
+    let authority: &[u8; 32] = header[37..69]
+        .try_into()
+        .expect("checked planner frame field length");
     let source_identity = DecodeSourceIdentity::from_sha256(
         std::str::from_utf8(&header[69..133]).map_err(|_| invalid_frame())?,
     )
     .map_err(|_| invalid_frame())?;
-    let stream = u32::from_le_bytes(header[133..137].try_into().unwrap());
+    let stream = u32::from_le_bytes(
+        header[133..137]
+            .try_into()
+            .expect("checked planner frame field length"),
+    );
     let provenance = match header[137] {
         0 => StreamSelectionProvenance::FirstPlayableVideo,
         1 => StreamSelectionProvenance::ExplicitAbsoluteIndex,
@@ -236,12 +257,26 @@ pub(super) fn run(mut input: impl Read, len: u64, mut output: impl Write) -> io:
     let probe = plan_probe(stored, held, source);
     let timing = match probe.result {
         Ok(timing) => timing,
-        Err(error) => return rejected(&mut output, authority, error.into_recipe_error()),
+        Err(error) => {
+            return rejected(
+                &mut output,
+                authority,
+                probe.admitted_on_reporter_drift,
+                error.into_recipe_error(),
+            )
+        }
     };
     let source_raster = transcode::output_size(&recipe.file, recipe.options.target_height);
     let recipe = match resolve_worker_recipe(recipe, &facts, (timing.source_clock, timing.grid)) {
         Ok(recipe) => recipe,
-        Err(error) => return rejected(&mut output, authority, error),
+        Err(error) => {
+            return rejected(
+                &mut output,
+                authority,
+                probe.admitted_on_reporter_drift,
+                error,
+            )
+        }
     };
     let presentation = recipe.plan.output_contract();
     let same_raster = u8::from(
@@ -271,9 +306,19 @@ pub(super) fn run(mut input: impl Read, len: u64, mut output: impl Write) -> io:
     )
 }
 
-fn rejected(output: &mut impl Write, authority: &[u8; 32], mut error: String) -> io::Result<()> {
+fn rejected(
+    output: &mut impl Write,
+    authority: &[u8; 32],
+    admitted_on_reporter_drift: bool,
+    mut error: String,
+) -> io::Result<()> {
     error.truncate(error.floor_char_boundary(MAX_ERROR));
-    write_reply(output, authority, 1, &[error.as_bytes()])
+    write_reply(
+        output,
+        authority,
+        1 + u8::from(admitted_on_reporter_drift),
+        &[error.as_bytes()],
+    )
 }
 
 fn write_reply(

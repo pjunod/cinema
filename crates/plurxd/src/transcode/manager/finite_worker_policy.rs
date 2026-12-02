@@ -1,5 +1,6 @@
 //! Bounded projection of the movie policy used by the Linux software planner.
 use super::*;
+use plurx_core::transcode::decoder_inventory::OperationalRequestClasses;
 use std::io;
 
 const MAX_BYTES: usize = 24 * 1024;
@@ -12,6 +13,7 @@ struct FiniteMovieWire {
     named_decoder: Option<String>,
     inventoried: bool,
     qualified: bool,
+    request_classes: OperationalRequestClasses,
     avc_proofs: Vec<u8>,
 }
 
@@ -38,7 +40,6 @@ impl MoviePlanPolicy<'_> {
             || !facts.dolby_vision().is_empty()
             || self.decoders.len() > 128
             || self.cache_build.is_some_and(|build| build.len() > 128)
-            || (codec == "hevc" && self.measured_decoders.has_operational_request_capability())
         {
             return Err(invalid());
         }
@@ -66,6 +67,10 @@ impl MoviePlanPolicy<'_> {
             named_decoder: measured.filter(|_| qualified).map(str::to_owned),
             inventoried: self.decoders.iter().any(|name| name == codec),
             qualified,
+            request_classes: self
+                .measured_decoders
+                .operational_request_classes()
+                .ok_or_else(invalid)?,
             avc_proofs: self
                 .caps
                 .encode_finite_worker_avc()
@@ -131,8 +136,9 @@ impl FiniteMoviePolicy {
             })
             .into_iter()
             .collect();
-        let capabilities = DecodeCapabilities::new(identity, Vec::new(), software)
-            .map_err(|error| error.to_string())?;
+        let capabilities =
+            DecodeCapabilities::new(identity, self.wire.request_classes.capabilities(), software)
+                .map_err(|error| error.to_string())?;
         let qualification = if self.wire.qualified {
             ArtifactQualification::HealthQualified
         } else {

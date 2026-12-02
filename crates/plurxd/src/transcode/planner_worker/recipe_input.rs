@@ -398,8 +398,16 @@ pub(in crate::transcode) fn decode(frame: &[u8]) -> io::Result<RecipeInput<'_>> 
     if frame.len() < HEADER_BYTES || frame.len() > MAX_BYTES || &frame[..4] != MAGIC {
         return Err(invalid());
     }
-    let payload_len = u32::from_le_bytes(frame[4..8].try_into().unwrap()) as usize;
-    let movie_len = u32::from_le_bytes(frame[8..12].try_into().unwrap()) as usize;
+    let payload_len = u32::from_le_bytes(
+        frame[4..8]
+            .try_into()
+            .expect("checked planner frame field length"),
+    ) as usize;
+    let movie_len = u32::from_le_bytes(
+        frame[8..12]
+            .try_into()
+            .expect("checked planner frame field length"),
+    ) as usize;
     if payload_len > PAYLOAD_MAX_BYTES
         || movie_len == 0
         || movie_len > MOVIE_MAX_BYTES
@@ -528,11 +536,11 @@ mod tests {
                 audio_offset_ms: 69,
                 audio_tracks: Vec::new(),
             },
-            options: WireOptions::project(&options).unwrap(),
+            options: WireOptions::project(&options).expect("valid planner regression fixture"),
             reorder_frames: true,
         };
-        let mut bytes = encode_frame(&wire, b"movie").unwrap();
-        let decoded = decode(&bytes).unwrap();
+        let mut bytes = encode_frame(&wire, b"movie").expect("valid planner regression fixture");
+        let decoded = decode(&bytes).expect("valid planner regression fixture");
         assert_eq!(decoded.file.mtime, -9);
         assert_eq!(decoded.file.audio_offset_ms, 69);
         assert!(decoded.file.path.as_os_str().is_empty());
@@ -541,7 +549,8 @@ mod tests {
         assert!(decoded.reorder_frames);
         assert_eq!(decoded.options, options);
         assert_eq!(
-            decode_options(&encode_options(&options).unwrap()).unwrap(),
+            decode_options(&encode_options(&options).expect("valid planner regression fixture"))
+                .expect("valid planner regression fixture"),
             options
         );
         bytes.push(0);

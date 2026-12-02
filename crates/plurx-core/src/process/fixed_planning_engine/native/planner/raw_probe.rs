@@ -93,6 +93,9 @@ impl RawProbePlanner {
     pub(crate) fn projection(refinement: bool) -> Option<(u64, u64, u64)> {
         let scope =
             (std::mem::size_of::<RawProbeScope>() + 2 * std::mem::size_of::<usize>()) as u64;
+        // Separate parent scratch for the bounded catalog and fact codecs.
+        // The returned document takes ownership of the same reply allocation.
+        const TYPED_CONTROL_BYTES: u64 = 16 * 1024;
         planned_modes(refinement).try_fold((0u64, scope, 0u64), |(native, bytes, handles), mode| {
             let input = u64::try_from(mode.max_request_bytes()).ok()?;
             if input > FIXED_PLANNER_INPUT_MAX_BYTES {
@@ -102,7 +105,9 @@ impl RawProbePlanner {
                 worker_projection(input, mode.max_reply_bytes() as u64, 2)?;
             Some((
                 native.checked_add(mode.limits().0)?,
-                bytes.checked_add(setup_bytes)?,
+                bytes
+                    .checked_add(setup_bytes)?
+                    .checked_add(TYPED_CONTROL_BYTES)?,
                 handles.checked_add(setup_handles)?,
             ))
         })
