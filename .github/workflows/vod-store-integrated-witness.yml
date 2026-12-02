@@ -1,0 +1,188 @@
+name: diagnostic - exact populated Store import
+
+on:
+  workflow_dispatch:
+
+jobs:
+  store_import:
+    name: verify one exact populated Store import
+    if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/codex/vod-store-integrated-337b-20261202'
+    runs-on: [ci-nonvoter-heavy-amd64, ci-nonvoter-compile-amd64]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: >-
+        --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - name: Capture mounted runner workspace owner
+        run: |
+          # Forgejo provisions paired random job volumes and deletes
+          # both on cleanup (BindWorkdir=false, ReuseContainers=false).
+          # Persistent host binds still require their actual non-root owner.
+          ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
+          import os
+          import re
+          import sys
+
+          def ephemeral_workspace(workspace, act_path, mountinfo, env):
+              if env.get("ACT") != "true" or env.get("FORGEJO_ACTIONS") != "true":
+                  return False
+              records = [line.split() for line in mountinfo.splitlines()]
+              def direct(path):
+                  rows = [r for r in records if len(r) >= 10 and r[4] == path]
+                  return rows[0] if len(rows) == 1 else None
+              work, act = direct(workspace), direct(act_path)
+              if work is None or act is None or work[0] == act[0]:
+                  return False
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
+                  return False
+              try:
+                  wi, ai = work.index("-"), act.index("-")
+                  return (wi >= 6 and ai >= 6 and wi + 3 < len(work) and ai + 3 < len(act)
+                          and work[0].isdigit() and act[0].isdigit() and work[2] == act[2]
+                          and work[wi + 1:wi + 3] == act[ai + 1:ai + 3]
+                          and "rw" in work[5].split(",") and "rw" in act[5].split(","))
+              except (ValueError, IndexError):
+                  return False
+
+          with open("/proc/self/mountinfo", encoding="utf-8") as mounted:
+              ephemeral = ephemeral_workspace(os.path.realpath(sys.argv[1]),
+                  os.path.realpath("/var/run/act"), mounted.read(), os.environ)
+          print("yes" if ephemeral else "no")
+          PYTHON
+          )"
+          if [ "$ephemeral" = yes ]; then
+            echo 'PLURX_WORKSPACE_MODE=forgejo-ephemeral' >> "$GITHUB_ENV"
+            echo 'HOST_WORKSPACE_OWNER=' >> "$GITHUB_ENV"
+            echo 'Paired Forgejo job volumes are removed by the provisioner; no host bind to restore'
+            exit 0
+          fi
+          owner="$(stat -c '%u:%g' "$(dirname -- "$GITHUB_WORKSPACE")")"
+          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
+            owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          fi
+          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
+            echo '::error::No non-root mounted workspace owner; refusing to leave root-owned runner files' >&2
+            exit 1
+          fi
+          echo "HOST_WORKSPACE_OWNER=$owner" >> "$GITHUB_ENV"
+          echo 'PLURX_WORKSPACE_MODE=persistent-bind' >> "$GITHUB_ENV"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: 4f013cffda8f4fd9f0b1d819b4b2170f5803c36c
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: store-contract
+      - uses: ./.github/actions/rust-native-deps
+      - name: Run the exact populated SQLite import test
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Some Store fixtures require a durable filesystem, unlike container /tmp.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d -- "$workspace/.plurx-store-contract.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          test "$(stat -c '%a' -- "$scratch")" = 700
+          read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")
+          printf 'Store fixture filesystem: %s (magic %s)\n' "$filesystem" "$magic"
+          case "$magic" in
+            ef53|58465342|9123683e|2fc12fc1) ;;
+            *) echo "::error::The job volume cannot hold the durable Store fixture"; exit 1 ;;
+          esac
+          export RUST_MIN_STACK=8388608
+          ulimit -c 0
+          test "$(git rev-parse HEAD)" = 4f013cffda8f4fd9f0b1d819b4b2170f5803c36c
+          mkdir -p target/store-import-diagnostic
+          {
+            git rev-parse HEAD 'HEAD^{tree}'
+            rustc --version
+            printf 'limits: stack=%s nofile-soft=%s nofile-hard=%s\n' "$(ulimit -s)" "$(ulimit -Sn)" "$(ulimit -Hn)"
+          } > target/store-import-diagnostic/input.txt
+          grep -q '^rustc 1\.97\.1 ' target/store-import-diagnostic/input.txt
+          case_name=populated_current_sqlite_import_preserves_new_durable_rows_only
+          export CARGO_TERM_COLOR=never
+          TMPDIR="$scratch" cargo test --locked -p plurx-core \
+            --features cluster-read-cost-validation,hiqlite-contract-tests \
+            --test store_contract "$case_name" -- --exact --nocapture 2>&1 |
+            LC_ALL=C awk -v "case_name=$case_name" -v log_path=target/store-import-diagnostic/store-contract.log '
+              BEGIN { capacity = 400 }
+              {
+                # Keep the last 400 lines of the combined compiler and test output.
+                lines[(NR - 1) % capacity] = substr($0, 1, 4096)
+              }
+              /^running [0-9]+ tests?$/ { runs++; if ($2 == 1) one_case++ }
+              $0 == "test " case_name " ... ok" { passed++ }
+              /^test result:/ {
+                summaries++
+                if ($0 ~ /^test result: ok[.] 1 passed; 0 failed; 0 ignored; 0 measured;/) green++
+              }
+              END {
+                first = NR > capacity ? NR - capacity + 1 : 1
+                for (line = first; line <= NR; line++) {
+                  print lines[(line - 1) % capacity] > log_path
+                  print lines[(line - 1) % capacity]
+                }
+                if (runs != 1 || one_case != 1 || passed != 1 || summaries != 1 || green != 1) {
+                  print "Expected exactly one passing result for " case_name > "/dev/stderr"
+                  exit 1
+                }
+              }'
+      - name: Preserve bounded exact Store import output
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: exact-store-import-diagnostic
+          path: target/store-import-diagnostic/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          if [ "${PLURX_WORKSPACE_MODE:-}" = persistent-bind ] && [ -n "${HOST_WORKSPACE_OWNER:-}" ]; then
+            chown -R "$HOST_WORKSPACE_OWNER" "$GITHUB_WORKSPACE"
+          fi
