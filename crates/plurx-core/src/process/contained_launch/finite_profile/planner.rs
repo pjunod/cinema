@@ -30,7 +30,7 @@ impl FiniteNativeProfile {
     /// Requested launch storage and descriptors. This covers the bounded
     /// parent mapping scan but does not measure loader or worker process peaks.
     pub(crate) fn fixed_planner_allowance() -> Option<FiniteNativeAllowance> {
-        if unsafe { libc::geteuid() } == 0 {
+        if !cfg!(target_env = "gnu") || unsafe { libc::geteuid() } == 0 {
             return None;
         }
         let (domain_bytes, _) = super::super::fixed_version_domain_projection();

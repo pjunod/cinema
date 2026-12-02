@@ -430,19 +430,19 @@ fn prepare_with_refinement(
             let (profile_bytes, handles) = planner_worker_projection()?;
             let (memory, tasks) = PLANNER_WORKER_LIMITS;
             runtime.fixed_planning_native_bound(NativeDomainLimits::new(memory, tasks).ok()?)?;
-            // Worker entry requires the original probe/engine leaves to have
-            // closed. Their enforced cgroup ceilings therefore cannot overlap.
-            // Parent-side profile and IPC storage are charged separately.
+            // Worker entry follows exact collector exit. Task peaks are
+            // disjoint, but deleted cgroups can retain their memory charges.
+            // Keep both native ceilings and charge parent-side IPC separately.
             let (aggregate, newly_charged_memory) = match contained_planning {
                 Some(known) => {
                     let aggregate = runtime.fixed_planning_native_bound(
                         NativeDomainLimits::new(
-                            known.memory_bytes().max(memory),
+                            known.memory_bytes().checked_add(memory)?,
                             u32::try_from(known.tasks()).ok()?.max(tasks),
                         )
                         .ok()?,
                     )?;
-                    (Some(aggregate), memory.saturating_sub(known.memory_bytes()))
+                    (Some(aggregate), memory)
                 }
                 // Preserve the unknown whole claim where the original
                 // source or FFmpeg did not meet the contained aggregate.
