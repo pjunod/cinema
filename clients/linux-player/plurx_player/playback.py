@@ -295,12 +295,14 @@ class Playback:
     def muxed_source_audio_codec(self):
         # Native FEL conversion owns its transport selection.
         if (self.mode != "remux" or self.burn is not None
+                or self.audio is None or self.audio < 0
                 or self.decision.get("convert_dolby_vision") is not False):
             return None
         for track in self.decision.get("audio") or []:
             if isinstance(track, dict) and track.get("index") == self.audio:
                 codec = track.get("codec")
-                if isinstance(codec, str) and MUXED_AUDIO_ENTRIES.get(codec) in self.caps.get("hls_audio_sample_entries", ()):
+                entry = MUXED_AUDIO_ENTRIES.get(codec) if isinstance(codec, str) else None
+                if entry and entry in self.caps.get("hls_audio_sample_entries", ()):
                     return codec
         return None
 
@@ -324,7 +326,7 @@ class Playback:
             url = self.delivery.get("sessions_url")
             muxed_codec = self.muxed_source_audio_codec()
             if muxed_codec:
-                status, created = self._call("POST", url, {**body, "split_audio": False})
+                status, created = self._call("POST", url, {**body, "audio": self.audio, "split_audio": False})
                 if status in (200, 201) and isinstance(created, dict) and created.get("session_id"):
                     delivery = created.get("delivered_audio")
                     action = delivery.get("action") if isinstance(delivery, dict) else None

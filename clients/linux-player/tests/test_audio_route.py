@@ -191,6 +191,17 @@ class MuxedSession(unittest.TestCase):
         self.assertNotEqual(first["request_id"], second["request_id"])
         self.assertEqual(first["playback_id"], second["playback_id"])
 
+    def test_muxed_hls_pins_the_policy_selected_default_soundtrack(self):
+        reply = {"session_id": "muxed", "playlist_url": "/index.m3u8",
+                 "delivered_audio": {"action": {"kind": "copy", "codec": "truehd"}}}
+        controller = self.playback("truehd", [(201, reply)])
+        controller.requested_audio = None
+        controller.audio = None
+        controller.decision["audio"][1]["default"] = True
+        controller.apply_policy_defaults()
+        self.assertEqual(controller.create_session(0), reply)
+        self.assertEqual(controller._call.call_args.args[2]["audio"], 3)
+
     def test_native_conversion_keeps_its_transport_selection(self):
         reply = {"session_id": "split", "playlist_url": "/master.m3u8"}
         controller = self.playback("truehd", [(201, reply)], convert=True)
