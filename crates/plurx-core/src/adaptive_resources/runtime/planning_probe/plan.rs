@@ -525,7 +525,9 @@ fn prepare_with_refinement(
     #[cfg(target_arch = "x86_64")]
     let planner_recipe_selected = worker_selection.required();
     #[cfg(target_arch = "x86_64")]
-    if planner_recipe_selected && (!planner_worker_selected || raw_probe_planner.is_none()) {
+    if planner_recipe_selected
+        && (!planner_worker_selected || raw_probe_planner.is_none() || contained_planning.is_none())
+    {
         return Err(required_planner_unavailable());
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -536,8 +538,8 @@ fn prepare_with_refinement(
     #[cfg(not(target_arch = "x86_64"))]
     let planner_recipe_selected = false;
     // File handles are charged for all prearmed slots, including dependency
-    // slots that will later prove never entered. Kernel task peaks and native
-    // producer memory remain explicitly unknown under P's serialized claim.
+    // slots that will later prove never entered. Only the projected aggregate
+    // permits admission outside the unknown-peak serialized claim.
     let p_handles = add([
         profile.retained_parent_file_slots,
         profile.sealed_image_file_slots,
