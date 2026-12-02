@@ -2,6 +2,8 @@
 //! these fixtures never construct a physical close receipt or substitute FD.
 
 use super::*;
+use crate::adaptive_resources::{ResourceDimension, UNCAPPED_DIRECT_MEMORY_BYTES};
+use crate::process::observation::UnknownReason;
 use crate::resource_custody::InstallationContext;
 use std::time::Duration;
 
@@ -221,6 +223,78 @@ async fn actual_direct_owners_share_one_cpu_domain_until_last_known_close_and_ap
             .count(),
         0,
         "only actual final rich-bundle closure retires the census owners"
+    );
+}
+
+#[tokio::test]
+async fn uncapped_direct_reads_charge_one_aggregate_budget_through_retirement() {
+    let root = tempfile::tempdir().expect("isolated direct source and journal");
+    let path = root.path().join("source.bin");
+    std::fs::write(&path, b"original source").expect("fixture source");
+    let runtime = actual_runtime(root.path());
+    let mut capacity = runtime
+        .ledger
+        .snapshot()
+        .expect("fixture capacity")
+        .capacity;
+    let mut set_memory = |memory_bytes| {
+        capacity.memory_bytes = memory_bytes;
+        runtime
+            .ledger
+            .observe_capacity(capacity, Instant::now())
+            .expect("updated fixture memory observation");
+    };
+    let refused = |error| {
+        let failure = runtime
+            .prepare_direct_source(local_request(path.clone(), 2, 1), deadline())
+            .err()
+            .expect("direct source must be refused");
+        assert!(matches!(
+            failure,
+            DirectSourceError(OperationError::BeforeReservation(
+                super::super::operations::PreReservationRefusal::Admission(actual)
+            )) if actual == error
+        ));
+    };
+    set_memory(Metric::Unknown(UnknownReason::Inaccessible));
+    refused(AdmissionRefusal::InsufficientEvidence);
+    set_memory(Metric::Known(1));
+    refused(AdmissionRefusal::HardLimit(ResourceDimension::Memory));
+
+    set_memory(Metric::Unknown(UnknownReason::Unbounded));
+    let mut request = local_request(path.clone(), 1, 1);
+    let Metric::Known(ref mut resources) = request.demand.resources else {
+        panic!("direct source fixture requires a known component");
+    };
+    resources.peak_memory_bytes =
+        UNCAPPED_DIRECT_MEMORY_BYTES - DirectReadDomain::minimum_memory_bytes().unwrap();
+    let (owner, application) = runtime
+        .prepare_direct_source(request, deadline())
+        .expect("direct source and read domain share the aggregate budget");
+    owner.open(deadline()).await.expect("original direct file");
+    let body = owner.begin_body().expect("original range body");
+    let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+    let chunk = owner
+        .read_at(&body, 0, 8, permit, deadline())
+        .await
+        .unwrap();
+    assert_eq!(chunk.as_ref(), b"original");
+    assert_eq!(
+        runtime.accounting().unwrap().used.peak_memory_bytes,
+        UNCAPPED_DIRECT_MEMORY_BYTES
+    );
+    set_memory(Metric::Unknown(UnknownReason::Unbounded));
+    refused(AdmissionRefusal::HardLimit(ResourceDimension::Memory));
+
+    drop(chunk);
+    drop(body);
+    let mut ticket = owner.prepare_retirement(deadline()).await.unwrap();
+    drop(owner);
+    drop(application);
+    ticket.finish_retirement(deadline()).await.unwrap();
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        ResourceVector::default()
     );
 }
 

@@ -586,6 +586,14 @@ pub enum ProbeStreamSelection {
     Absolute(u32),
 }
 
+/// Determines whether an admitted source needs decoder facts beyond its
+/// verified probe document. Stream copy does not decode the selected video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmittedProbePurpose {
+    Decoder,
+    StreamCopy,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeLaunchMode {
     Production,
@@ -1707,8 +1715,8 @@ impl AdmittedProbeCompletion {
 
 #[cfg(target_os = "linux")]
 impl AdmittedProbeImage {
-    /// The original P task retains the image through both fresh document and
-    /// decoder refinement. No identity or native File is exported afterward.
+    /// The original P task retains the image through the fresh document and
+    /// any decoder refinement. No identity or native File is exported afterward.
     #[expect(
         clippy::too_many_arguments,
         reason = "The admitted source, expected identity and prearmed close ID must reach the same original collector without a separately allocated request."
@@ -1719,6 +1727,7 @@ impl AdmittedProbeImage {
         source: DecodeFactSource,
         catalog: &DecodeCatalogMetadata,
         selected_stream: ProbeStreamSelection,
+        purpose: AdmittedProbePurpose,
         budget: Duration,
         expected_source_object_version: &str,
         document_close_operation_id: uuid::Uuid,
@@ -1753,6 +1762,7 @@ impl AdmittedProbeImage {
                 source,
                 catalog,
                 selected_stream,
+                purpose,
                 budget,
                 document_close_operation_id,
             )
@@ -6016,12 +6026,17 @@ impl DecodeFactCache {
             reason = "The original admitted planning collector is selected only on Linux; retain this shared native-owner contract without pretending other platforms have close authority."
         )
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The admitted document collector receives its purpose beside the exact source and prearmed close operation."
+    )]
     pub(crate) async fn admitted_source_document_and_refine(
         &self,
         probe: &DecodeProbeIdentity,
         source: DecodeFactSource,
         catalog: &DecodeCatalogMetadata,
         selected_stream: ProbeStreamSelection,
+        purpose: AdmittedProbePurpose,
         budget: Duration,
         document_close_operation_id: uuid::Uuid,
     ) -> Result<
@@ -6059,6 +6074,9 @@ impl DecodeFactCache {
             let Some(document) = collected.document else {
                 return Ok((Err(DecodeFactError::CacheInvariant), document_root));
             };
+            if purpose == AdmittedProbePurpose::StreamCopy {
+                return Ok((Ok((document, facts)), document_root));
+            }
             let Some(key) = collected.key else {
                 return Ok((Err(DecodeFactError::CacheInvariant), document_root));
             };

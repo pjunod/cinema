@@ -690,6 +690,11 @@ inaccessible, hidden, unsupported or unbounded containment stays Unknown rather
 than falling back to host RAM/core counts. The read-only snapshot is cached for
 one second and does not change admission or configure the host.
 
+On an explicitly unbounded Linux container, the direct-play reader can use a
+320 MiB aggregate budget for charged in-process read owners and buffers.
+Reservations continue to hold their bytes through release. A visible memory
+ceiling takes precedence when the container has one.
+
 `resource_graphs` contains at most 64 current managed graphs plus `truncated`.
 Each row reports its daemon-local `graph`, `managed_children`, sum of member CPU
 ns per second and RSS bytes, and explicitly Unknown complete-graph CPU coverage.

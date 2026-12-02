@@ -750,14 +750,30 @@ impl NodeResourceRuntime {
                             PreReservationRefusal::Admission(AdmissionRefusal::InvalidBundle),
                         ));
                     }
+                    let is_source = |plan: &PreparationPlan| {
+                        matches!(
+                            plan.typed.as_deref(),
+                            Some([TypedMemberPlan::DirectSource { .. }])
+                        )
+                    };
+                    let direct_read = match plans.as_slice() {
+                        [source] => is_source(source),
+                        [domain, source] => {
+                            matches!(
+                                domain.typed.as_deref(),
+                                Some([TypedMemberPlan::DirectReadDomain { .. }])
+                            ) && is_source(source)
+                        }
+                        _ => false,
+                    };
+                    let path = if direct_read && claims.is_none() && contained.is_none() && !contained_trial {
+                        crate::adaptive_resources::AdmissionPath::DirectRead
+                    } else {
+                        crate::adaptive_resources::AdmissionPath::producer(contained_trial)
+                    };
                     let reserve_new = || {
                         self.ledger
-                            .reserve_families_claiming_contained(
-                                families,
-                                claims,
-                                contained_trial,
-                                contained,
-                            )
+                            .reserve_families_on_path(families, claims, path, contained)
                             .map_err(|error| {
                                 OperationError::BeforeReservation(
                                     PreReservationRefusal::Admission(error),
