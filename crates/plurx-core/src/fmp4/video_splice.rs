@@ -42,6 +42,7 @@ pub struct VerifiedCopyPictureClock {
 /// A copy reader has proved the first retained pictures and their exact
 /// source-to-copy translation. The renderer supplies its own held-source
 /// origin and cadence when it needs to turn these timestamps into frames.
+#[derive(Debug, Clone)]
 pub struct CopiedPictureClock {
     source_pts: Vec<i64>,
     ticks: (u32, u32),
@@ -97,7 +98,7 @@ pub fn observe_copy_picture_clock(
     init: &super::Init,
     observations: &[crate::segplan::packet_clock::SourcePictureObservation],
 ) -> Result<CopiedPictureClock, Fmp4Error> {
-    observe_copy_picture_clock_with_opening(fragment, init, observations, false)
+    observe_copy_pictures(fragment, init, observations, ClockAnchor::Decode)
 }
 
 /// Observe an initial native Resume fragment. This additionally identifies a
@@ -108,7 +109,7 @@ pub fn observe_native_resume_copy_picture_clock(
     init: &super::Init,
     observations: &[crate::segplan::packet_clock::SourcePictureObservation],
 ) -> Result<CopiedPictureClock, Fmp4Error> {
-    observe_copy_picture_clock_with_opening(fragment, init, observations, true)
+    observe_copy_pictures(fragment, init, observations, ClockAnchor::NativeResume)
 }
 
 /// Tie the source clock and both output tracks to the same first fragment
@@ -134,11 +135,36 @@ pub fn qualify_native_cra_resume(
     Ok((clock, resume))
 }
 
-fn observe_copy_picture_clock_with_opening(
+/// [`observe_copy_picture_clock`] for a caller that only times samples and
+/// splices nothing, so the copy may open on leading pictures (an open-GOP
+/// seek): each sample is still proved by its own hash and decode position.
+/// The translation is measured on presentation times, because a source
+/// whose container stores none may report leading pictures at one decode
+/// time (Matroska), while their presentation times stay exact.
+pub fn observe_copy_picture_timing(
     fragment: &Fragment,
     init: &super::Init,
     observations: &[crate::segplan::packet_clock::SourcePictureObservation],
-    allow_cra_preroll: bool,
+) -> Result<CopiedPictureClock, Fmp4Error> {
+    observe_copy_pictures(fragment, init, observations, ClockAnchor::Presentation)
+}
+
+/// Which source time a clock's translation is measured on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockAnchor {
+    /// Decode times, strictly increasing: a splice continues the decode clock.
+    Decode,
+    /// Decode clock with a proved initial CRA and its associated RASL run.
+    NativeResume,
+    /// Presentation times: a sample's message follows the picture it shows.
+    Presentation,
+}
+
+fn observe_copy_pictures(
+    fragment: &Fragment,
+    init: &super::Init,
+    observations: &[crate::segplan::packet_clock::SourcePictureObservation],
+    anchor: ClockAnchor,
 ) -> Result<CopiedPictureClock, Fmp4Error> {
     let input = init
         .video()
@@ -148,11 +174,16 @@ fn observe_copy_picture_clock_with_opening(
                 && video.timescale != 0
         })
         .ok_or_else(|| unsupported("copy picture clock requires four-byte HEVC framing"))?;
-    let cut = super::classify(fragment, init);
-    let require_cra = allow_cra_preroll && cut == super::CutClass::Dirty;
-    if !cut.is_clean() && !require_cra {
-        return Err(unsupported("copy picture clock requires a clean opening"));
-    }
+    let require_cra = if anchor == ClockAnchor::Presentation {
+        false
+    } else {
+        let cut = super::classify(fragment, init);
+        let require_cra = anchor == ClockAnchor::NativeResume && cut == super::CutClass::Dirty;
+        if !cut.is_clean() && !require_cra {
+            return Err(unsupported("copy picture clock requires a clean opening"));
+        }
+        require_cra
+    };
     let moof = check_fragment_track_boxes(fragment, init.tracks.len())?;
     if parse_moof(&fragment.bytes[..moof.size], moof.header_len, &init.tracks)? != fragment.tracks {
         return malformed("copy picture clock differs from serialized samples");
@@ -180,7 +211,8 @@ fn observe_copy_picture_clock_with_opening(
             && observations.len() == video.sample_count()
             && observations.windows(2).enumerate().all(|(index, pair)| {
                 pair[0].dts < pair[1].dts
-                    || (require_cra && index == 0 && pair[0].dts == pair[1].dts)
+                    || (pair[0].dts == pair[1].dts
+                        && (anchor == ClockAnchor::Presentation || (require_cra && index == 0)))
             })
     }) else {
         return Err(unsupported("copy picture clock has an incomplete fragment"));
@@ -244,9 +276,15 @@ fn observe_copy_picture_clock_with_opening(
         let present_offset = (i128::from(observed.pts) * source_scale)
             .checked_sub(pts * local_scale)
             .ok_or_else(|| unsupported("copy presentation clock overflows"))?;
-        if decode_offset.abs_diff(present_offset) > u128::from(ticks.1) {
+        if anchor != ClockAnchor::Presentation
+            && decode_offset.abs_diff(present_offset) > u128::from(ticks.1)
+        {
             return Err(unsupported("copy picture composition offset changed"));
         }
+        let decode_offset = match anchor {
+            ClockAnchor::Decode | ClockAnchor::NativeResume => decode_offset,
+            ClockAnchor::Presentation => present_offset,
+        };
 
         // The ordinary MP4 mux can extend the first video sample to align
         // with audio. Keep its actual source PTS. All subsequent samples
@@ -408,6 +446,35 @@ impl CopiedPictureClock {
             binding,
             media_position_us,
         })
+    }
+
+    /// The source presentation time, in source ticks, of a sample of the
+    /// same copy process that presents at `media_pts` (video track ticks).
+    ///
+    /// `first_sample` names the observed fragment's first sample, which
+    /// keeps its own observed translation because the mux may stretch it.
+    /// Every other sample uses the steady translation: a copy process shifts
+    /// its timestamps once, so it holds for the whole process as long as the
+    /// caller has checked that its fragments follow one another. Rounded to
+    /// the nearest source tick, at most half a tick from the exact time.
+    pub fn source_pts(&self, media_pts: u64, first_sample: bool) -> Option<i64> {
+        let offset = if first_sample {
+            self.first_decode_offset
+        } else {
+            self.steady_offset
+        };
+        let numerator = i128::from(media_pts)
+            .checked_mul(i128::from(self.ticks.1))?
+            .checked_add(offset)?;
+        // `scale` is the source tick denominator times the track timescale.
+        let denominator =
+            (self.scale / i128::from(self.ticks.1)).checked_mul(i128::from(self.ticks.0))?;
+        if denominator <= 0 {
+            return None;
+        }
+        let rounded = (numerator.checked_mul(2)?.checked_add(denominator)?)
+            .div_euclid(denominator.checked_mul(2)?);
+        i64::try_from(rounded).ok()
     }
 
     pub fn bind(
@@ -1064,6 +1131,49 @@ mod tests {
         let mut wrong_pts = clock;
         wrong_pts[1].pts = wrong_pts[0].pts;
         assert!(observe(&wrong_pts).is_err());
+    }
+
+    /// Every copied sample maps back to the source picture FFmpeg reported
+    /// for it, the first (stretched) sample included.
+    #[test]
+    fn a_copied_sample_maps_back_to_its_source_presentation_time() {
+        use crate::fmp4::{FragmentReader, Unit};
+        use crate::segplan::packet_clock::PictureClockParser;
+
+        let mut reader = FragmentReader::new();
+        reader.push(include_bytes!(
+            "../../tests/fixtures/dv-runtime/authored-with-aac.mp4"
+        ));
+        let Some(Unit::Init(init)) = reader.next_unit().expect("fixture init") else {
+            panic!("missing fixture init");
+        };
+        let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("fixture fragment") else {
+            panic!("missing fixture fragment");
+        };
+        let mut parser = PictureClockParser::default();
+        let observed: Vec<_> =
+            include_str!("../../tests/fixtures/dv-runtime/authored-with-aac.framehash")
+                .lines()
+                .filter_map(|line| parser.push_line(line).expect("framehash row"))
+                .collect();
+        let clock = observe_copy_picture_clock(&fragment, &init, &observed).expect("clock");
+        let video = init.video().expect("video");
+        let track = fragment.track(video.id).expect("video fragment");
+        let mut dts = track.base_decode_time;
+        for (index, ((sample, _), source)) in fragment
+            .samples_with_bytes(video.id)
+            .into_iter()
+            .zip(&observed)
+            .enumerate()
+        {
+            let media_pts = u64::try_from(i128::from(dts) + i128::from(sample.cto)).unwrap();
+            assert_eq!(
+                clock.source_pts(media_pts, index == 0),
+                Some(source.pts),
+                "sample {index}"
+            );
+            dts += u64::from(sample.duration);
+        }
     }
 
     fn video(id: u32, timescale: u32) -> Track {

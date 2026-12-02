@@ -2162,11 +2162,21 @@ fn bounded_admission_failure_is_a_retryable_503() {
 fn create_allowance_is_the_clients_remaining_time() {
     let mut headers = HeaderMap::new();
     assert_eq!(startup_allowance_ms(&headers), 10_000);
-    headers.insert("x-plurx-startup-remaining-ms", "4200".parse().expect("value"));
+    headers.insert(
+        "x-plurx-startup-remaining-ms",
+        "4200".parse().expect("value"),
+    );
     assert_eq!(startup_allowance_ms(&headers), 4_200);
     headers.insert("x-plurx-startup-remaining-ms", "0".parse().expect("value"));
-    assert_eq!(startup_allowance_ms(&headers), 0, "an exhausted client is not given 10 s");
-    headers.insert("x-plurx-startup-remaining-ms", "soon".parse().expect("value"));
+    assert_eq!(
+        startup_allowance_ms(&headers),
+        0,
+        "an exhausted client is not given 10 s"
+    );
+    headers.insert(
+        "x-plurx-startup-remaining-ms",
+        "soon".parse().expect("value"),
+    );
     assert_eq!(startup_allowance_ms(&headers), 10_000);
 }
 
@@ -2186,7 +2196,11 @@ async fn every_capacity_refusal_class_carries_its_code() {
         let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
             .expect("body");
-        (status, retry_after, serde_json::from_slice(&body).expect("json"))
+        (
+            status,
+            retry_after,
+            serde_json::from_slice(&body).expect("json"),
+        )
     }
     // Waitable: the admission loop's slot/CPU refusals and the replacement
     // gate registry, each with the class's own wait.
@@ -2233,14 +2247,23 @@ async fn every_capacity_refusal_class_carries_its_code() {
         let (status, retry_after, body) = answer(error.clone()).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
         assert_eq!(body["code"], code, "{error}");
-        assert_eq!(retry_after, None, "a terminal refusal asks for no wait: {error}");
+        assert_eq!(
+            retry_after, None,
+            "a terminal refusal asks for no wait: {error}"
+        );
         assert!(
             !crate::playstart::START_NOT_YET_CODES.contains(&code),
             "a terminal code is never one a client re-posts unchanged"
         );
         let message = body["message"].as_str().expect("message");
-        assert!(!message.contains('['), "the class tag is not the viewer's sentence: {message}");
-        assert!(crate::transcode::is_retryable_capacity_error(&error), "still the capacity class server-side");
+        assert!(
+            !message.contains('['),
+            "the class tag is not the viewer's sentence: {message}"
+        );
+        assert!(
+            crate::transcode::is_retryable_capacity_error(&error),
+            "still the capacity class server-side"
+        );
     }
 }
 
@@ -2254,15 +2277,29 @@ fn split_copy_request_follows_the_token_and_the_explicit_opt_out() {
     };
     let token = serde_json::json!({"v":2,"transports":["hls","hls-split-av-v1"]});
     let plain = serde_json::json!({"v":2,"transports":["hls"]});
-    assert!(request(serde_json::json!({"playback_id":"p","copy":true,"caps":token})));
-    assert!(request(serde_json::json!({"playback_id":"p","copy":true,"split_audio":true,"caps":plain})));
-    assert!(request(serde_json::json!({"playback_id":"p","copy":true,"split_audio":true})));
-    assert!(!request(serde_json::json!({"playback_id":"p","copy":true,"split_audio":false,"caps":token})));
-    assert!(!request(serde_json::json!({"playback_id":"p","copy":true,"caps":plain})));
+    assert!(request(
+        serde_json::json!({"playback_id":"p","copy":true,"caps":token})
+    ));
+    assert!(request(
+        serde_json::json!({"playback_id":"p","copy":true,"split_audio":true,"caps":plain})
+    ));
+    assert!(request(
+        serde_json::json!({"playback_id":"p","copy":true,"split_audio":true})
+    ));
+    assert!(!request(
+        serde_json::json!({"playback_id":"p","copy":true,"split_audio":false,"caps":token})
+    ));
+    assert!(!request(
+        serde_json::json!({"playback_id":"p","copy":true,"caps":plain})
+    ));
     assert!(!request(serde_json::json!({"playback_id":"p","copy":true})));
     assert!(request(serde_json::json!({"playback_id":"p","caps":token})));
-    assert!(!request(serde_json::json!({"playback_id":"p","split_audio":false,"caps":token})));
-    assert!(!request(serde_json::json!({"playback_id":"p","caps":plain})));
+    assert!(!request(
+        serde_json::json!({"playback_id":"p","split_audio":false,"caps":token})
+    ));
+    assert!(!request(
+        serde_json::json!({"playback_id":"p","caps":plain})
+    ));
 }
 
 #[test]
@@ -3698,7 +3735,10 @@ fn retain_output_override_reaches_the_request_and_never_its_durable_bytes() {
         ..bare_create()
     }
     .into_request(1, 720);
-    assert_eq!(default.retain_output, None, "absent follows the server setting");
+    assert_eq!(
+        default.retain_output, None,
+        "absent follows the server setting"
+    );
 }
 
 /// `POST /api/v1/hls/{session}/retain-output` is off only and closed.
@@ -4373,7 +4413,10 @@ fn source_telemetry_is_explicit_retained_and_independent_of_transport() {
     }))
     .expect("deserialize legacy request without source telemetry");
     let legacy = legacy.into_request(17, 720);
-    assert_eq!(legacy.source_telemetry, None, "transport is not a film-observation claim");
+    assert_eq!(
+        legacy.source_telemetry, None,
+        "transport is not a film-observation claim"
+    );
     let modern: CreateSession = serde_json::from_value(serde_json::json!({
         "playback_id": "legacy",
         "source_telemetry": "film-v1",
@@ -4384,15 +4427,81 @@ fn source_telemetry_is_explicit_retained_and_independent_of_transport() {
     assert_eq!(modern.transport, None);
     let encoded = serde_json::to_value(&modern).expect("serialize source telemetry request");
     assert_eq!(encoded["source_telemetry"], "film-v1");
-    let replay: SessionRequest = serde_json::from_value(encoded)
-        .expect("deserialize encoded source telemetry request");
+    let replay: SessionRequest =
+        serde_json::from_value(encoded).expect("deserialize encoded source telemetry request");
     assert_eq!(replay.source_telemetry, modern.source_telemetry);
     let principal = plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 1 };
-    assert_eq!(legacy.durable_intent_fingerprint(&principal), modern.durable_intent_fingerprint(&principal), "source service metadata is not media identity");
+    assert_eq!(
+        legacy.durable_intent_fingerprint(&principal),
+        modern.durable_intent_fingerprint(&principal),
+        "source service metadata is not media identity"
+    );
     let unknown: CreateSession = serde_json::from_value(serde_json::json!({
         "playback_id": "future",
         "source_telemetry": "future-v2",
     }))
     .expect("deserialize unknown optional source telemetry request");
-    assert_eq!(unknown.into_request(17, 720).source_telemetry, None, "an unknown optional service declaration retains legacy playback");
+    assert_eq!(
+        unknown.into_request(17, 720).source_telemetry,
+        None,
+        "an unknown optional service declaration retains legacy playback"
+    );
+}
+
+/// The Playback info `HDR10+ metadata` row follows what the session itself
+/// knows: a copy keeps the file's metadata, a re-encode carries it only when
+/// its encoding does, SDR has none, and a re-encode whose owner is another
+/// node (carriage unknown) shows no row rather than a guessed one.
+#[test]
+fn an_hdr10plus_titles_row_follows_its_delivery_and_display() {
+    use plurx_core::transcode::OutputGrade;
+    let mut file = dolby_vision_p7_file();
+    file.dolby_vision.profile = None;
+    file.hdr_format = Some("HDR10+".into());
+    let copy = crate::transcode::SessionKind::Copy {
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+        aac: false,
+        preserve_dolby_vision: false,
+    };
+    let encode = crate::transcode::SessionKind::Transcode { height: 1080 };
+    let row = |kind, grade, carried, display| {
+        session_hdr10plus_rows(Some(&file), kind, grade, carried, None, display)
+    };
+
+    let copied = row(&copy, OutputGrade::Hdr10, None, Some(true)).expect("copy row");
+    assert!(copied.delivered.carried && copied.for_display.carried);
+    let carried = row(&encode, OutputGrade::Hdr10, Some(true), None).expect("encode row");
+    assert!(carried.delivered.carried && !carried.for_display.carried);
+    let lost = row(&encode, OutputGrade::Hdr10, Some(false), Some(true)).expect("lost row");
+    assert!(!lost.delivered.carried && !lost.for_display.carried);
+    let sdr = row(&encode, OutputGrade::Sdr, None, Some(true)).expect("sdr row");
+    assert!(sdr.delivered.text.contains("SDR"));
+    assert!(row(&encode, OutputGrade::Hdr10, None, Some(true)).is_none());
+
+    // A Dolby Vision title has the row only when its HDR10+ was generated.
+    file.hdr_format = Some("Dolby Vision".into());
+    let generated = session_hdr10plus_rows(
+        Some(&file),
+        &encode,
+        OutputGrade::Hdr10,
+        Some(true),
+        Some(true),
+        None,
+    )
+    .expect("generated row");
+    assert!(generated.delivered.text.starts_with("Generated"));
+    assert!(session_hdr10plus_rows(
+        Some(&file),
+        &encode,
+        OutputGrade::Hdr10,
+        Some(false),
+        None,
+        None
+    )
+    .is_none());
+    file.hdr_format = Some("HDR10".into());
+    assert!(
+        session_hdr10plus_rows(Some(&file), &copy, OutputGrade::Hdr10, None, None, None).is_none()
+    );
 }

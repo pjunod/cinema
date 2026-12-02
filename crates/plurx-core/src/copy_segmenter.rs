@@ -259,6 +259,22 @@ pub trait CopyPublicationSink {
         Ok(())
     }
 
+    /// Whether this sink rewrites fragments before they are segmented.
+    fn rewrites_fragments(&self) -> bool {
+        false
+    }
+
+    /// Rewrite a fragment's samples after any video conversion and before
+    /// the segmenter (the rolling writers of HDR10+, E-3EDECE2CA6). `init` is
+    /// the session's video init as the muxer wrote it.
+    fn rewrite_fragment(
+        &mut self,
+        _init: &Init,
+        _fragment: &mut fmp4::Fragment,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
+
     fn torn_down(&self) -> impl std::future::Future<Output = bool> + Send;
     fn write_init(
         &mut self,
@@ -362,6 +378,8 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     // ffmpeg may put HDR10's static SEIs only in that sample; Apple needs the
     // same records in hvcC before it will accept a PQ HLS variant.
     let mut pending_init: Option<(Init, fmp4::CutPolicy)> = None;
+    // The init a rewriting sink is given once the segmenter owns the muxer's.
+    let mut rewrite_init: Option<Init> = None;
     let mut segmenter: Option<Segmenter> = None;
     let mut guarded_dvh1_init: Option<Init> = None;
     let mut converter: Option<crate::vod_generation::conversion::Converter> = None;
@@ -620,6 +638,14 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                                 "converting Dolby Vision to Profile 8.1: {}",
                                 report.enhancement_layer.reason()
                             );
+                        }
+                    }
+                    if sink.rewrites_fragments() {
+                        if rewrite_init.is_none() {
+                            rewrite_init = pending_init.as_ref().map(|(init, _)| init.clone());
+                        }
+                        if let Some(init) = rewrite_init.as_ref() {
+                            sink.rewrite_fragment(init, &mut fragment).await;
                         }
                     }
                     if segmenter.is_none() {

@@ -607,7 +607,11 @@ final class PlayerController: ObservableObject {
         processingSkip = nil
         if enhancementStatus != nil { enhancementStatus = nil }
         basePlaybackEnhancement = enhancement
+        // The HDR10+ row is the session's too; a start response sets it after.
+        hdr10PlusRows = nil
     }
+    /// This session's HDR10+ metadata row; nil for any other title.
+    @Published private(set) var hdr10PlusRows: Hdr10PlusRows?
     @Published private(set) var deliveredRange: String?
     /// Take a delivery answer, both halves at once.
     ///
@@ -9710,6 +9714,7 @@ extension PlayerController {
         // The enhancement answer belongs to this response, controllable or
         // not; a report-gated one stays hidden without a matching report.
         adoptPlaybackEnhancement(hls.enhancement)
+        hdr10PlusRows = hls.hdr10plus
         guard let bootstrap = hls.control, bootstrap.isValid else { return }
         effectiveProcessingGeneration = bootstrap.generation
         if let report = hls.effectiveProcessing,
@@ -11292,7 +11297,8 @@ extension PlayerController: PreparedSuccessorHost {
             baseMs: baseMs, path: activeMediaPath,
             authenticated: activeMediaAuthenticated, height: sessionHeight, direct: isDirectPlayback,
             vod: isVOD, directTimeline: usesDirectTimeline,
-            status: sessionStatus, diagnostic: diagnosticSessionStatus, observedAt: diagnosticSessionStatusObservedAt)
+            status: sessionStatus, diagnostic: diagnosticSessionStatus, observedAt: diagnosticSessionStatusObservedAt,
+            hdr10PlusRows: hdr10PlusRows)
         let exposureAttempt = snapshotAttempt()
         sampleThePreparedSwitch()
         guard playbackSurface?.promote(successor) == true else { return .failedWithoutReopen }
@@ -11388,6 +11394,7 @@ extension PlayerController: PreparedSuccessorHost {
                 sessionStatus = incumbentState.status
                 diagnosticSessionStatus = incumbentState.diagnostic
                 diagnosticSessionStatusObservedAt = incumbentState.observedAt
+                hdr10PlusRows = incumbentState.hdr10PlusRows
                 installSeekVideoOutput(on: incumbent)
                 installItemObserver(for: incumbent)
                 applyDisplayCriteria(for: incumbent, generation: openGeneration)

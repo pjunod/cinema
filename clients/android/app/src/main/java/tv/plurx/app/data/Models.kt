@@ -926,6 +926,19 @@ data class DisplayTargetTexts(val reportedPeak: String?, val mappedFor: String?,
     }
 }
 
+/**
+ * The `text` of each `hdr10plus` sub-row: what the delivered stream carries and
+ * what the display does with it. The server wrote them; the client only shows them.
+ */
+data class Hdr10PlusTexts(val delivered: String?, val forDisplay: String?) {
+    companion object {
+        fun fromJson(value: kotlinx.serialization.json.JsonElement?): Hdr10PlusTexts? {
+            val obj = value as? kotlinx.serialization.json.JsonObject ?: return null
+            return Hdr10PlusTexts(jsonTextAt(obj["delivered"], "text"), jsonTextAt(obj["for_display"], "text"))
+        }
+    }
+}
+
 /** A Dolby Vision enhancement the server can name; its wire spelling is [name]. */
 enum class EnhancementBadge { FEL, RPU, DYN }
 
@@ -1102,6 +1115,8 @@ data class HlsStart(
      * so a malformed or newer shape can never fail the whole create response.
      */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /** Raw `hdr10plus` Playback info row, read through [Hdr10PlusTexts.fromJson]. */
+    val hdr10plus: kotlinx.serialization.json.JsonElement? = null,
     val effective_processing: kotlinx.serialization.json.JsonElement? = null,
     val session_id: String,
     val playlist_url: String,

@@ -2547,6 +2547,7 @@ private fun PlayerInfo(
                 controller.effectiveProcessingGeneration,
                 controller.deliveredRange,
             ),
+            hdr10plusRow = tv.plurx.app.ui.components.hdr10plusInfoRow(controller.hdr10plus),
             subtitles = selectedSubtitle,
             decoder = videoFormat?.codecs ?: videoFormat?.sampleMimeType,
             stalls = "${controller.playbackStallCount} (${controller.playbackStallCount} supply · 0 decode)",
@@ -2646,6 +2647,8 @@ internal data class PlaybackInfoDetails(
     val enhancement: List<String>? = null,
     /** Server-written Dolby Vision metadata and display target rows; null value hides each. */
     val dvRows: tv.plurx.app.ui.components.DvInfoRows = tv.plurx.app.ui.components.DvInfoRows(),
+    /** Server-written HDR10+ metadata row; null hides it. */
+    val hdr10plusRow: tv.plurx.app.ui.components.DvInfoRow? = null,
     val subtitles: String = "Off",
     val decoder: String? = null,
     val stalls: String? = null,
@@ -2839,6 +2842,8 @@ internal fun playbackInfoRows(
             details.dvRows.metadata?.value, note = details.dvRows.metadata?.note, placement = "notes"),
         InfoRow("display_target", "Display target", "NOW DECODING", DetailsAndDebug,
             details.dvRows.target?.value, note = details.dvRows.target?.note, placement = "notes"),
+        InfoRow("hdr10plus_metadata", "HDR10+ metadata", "NOW DECODING", DetailsAndDebug,
+            details.hdr10plusRow?.value, note = details.hdr10plusRow?.note, placement = "notes"),
         InfoRow("decode_audio", "Stream audio track", "NOW DECODING", StandardAndDebug, details.playingAudio, placement = "notes"),
         InfoRow("frames", "Frames", "NOW DECODING", StandardAndDebug, details.frames, tone = videoHealthTone(details.videoHealth)),
         InfoRow(

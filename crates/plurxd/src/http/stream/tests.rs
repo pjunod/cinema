@@ -675,6 +675,7 @@ fn android_dv_caps(transports: &[&str]) -> playback::DeviceCaps {
         containers: vec!["mp4".into()],
         transports: transports.iter().map(|value| (*value).to_owned()).collect(),
         display: Some(playback::caps::DisplayCaps {
+            hdr10plus: None,
             hdr: true,
             dolby_vision: true,
             max_nits: None,

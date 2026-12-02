@@ -482,6 +482,85 @@ pub fn replace_avc_sample_entry(init: &mut crate::fmp4::Init, sample_entry: [u8;
 }
 
 /// Where [`pipe`] caches its output, for tests that hand the path to ffprobe.
+/// An SMPTE ST 2094-40 (HDR10+) T.35 message with one processing window,
+/// written field by field from the standard's syntax. `tag` is stored in the
+/// first maxscl component and in average_maxrgb, so a decoder that parses
+/// the message reports which picture it came from (`tag/100000`).
+pub fn st2094_40(tag: u32) -> Vec<u8> {
+    let fields: [(u32, u32); 21] = [
+        (0xB5, 8),    // itu_t_t35_country_code
+        (0x003C, 16), // itu_t_t35_terminal_provider_code
+        (0x0001, 16), // itu_t_t35_terminal_provider_oriented_code
+        (4, 8),       // application_identifier
+        (1, 8),       // application_version
+        (1, 2),       // num_windows
+        (1000, 27),   // targeted_system_display_maximum_luminance
+        (0, 1),       // targeted_system_display_actual_peak_luminance_flag
+        (tag, 17),    // maxscl[0]
+        (50_000, 17), // maxscl[1]
+        (40_000, 17), // maxscl[2]
+        (tag, 17),    // average_maxrgb
+        (2, 4),       // num_distribution_maxrgb_percentiles
+        (1, 7),       // distribution_maxrgb_percentages[0]
+        (100, 17),    // distribution_maxrgb_percentiles[0]
+        (99, 7),      // distribution_maxrgb_percentages[1]
+        (90_000, 17), // distribution_maxrgb_percentiles[1]
+        (0, 10),      // fraction_bright_pixels
+        (0, 1),       // mastering_display_actual_peak_luminance_flag
+        (0, 1),       // tone_mapping_flag
+        (0, 1),       // color_saturation_mapping_flag
+    ];
+    let mut out = Vec::new();
+    let mut used = 0u32;
+    for (value, width) in fields {
+        for bit in (0..width).rev() {
+            if used.is_multiple_of(8) {
+                out.push(0);
+            }
+            let last = out.last_mut().expect("a byte was pushed");
+            *last |= (((value >> bit) & 1) as u8) << (7 - used % 8);
+            used += 1;
+        }
+    }
+    out
+}
+
+/// The `open-gop` pipe (B-frame HEVC with AAC) with an HDR10+ message on
+/// every picture: [`st2094_40`] tagged with the picture's presentation time
+/// in track ticks, modulo 100 000. A fragmented MP4 file, cached.
+pub fn hdr10plus_source() -> PathBuf {
+    use crate::fmp4::{FragmentReader, Unit};
+    let out = fixture_dir().join("hdr10plus-open-gop.pipe.mp4");
+    let stream = pipe("open-gop");
+    publish_fixture_if_absent(&out, "hdr10plus-open-gop", |temporary| {
+        let mut reader = FragmentReader::new();
+        reader.push(&stream);
+        let mut init = None;
+        let mut bytes = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("the pipe fixture parses") {
+            match unit {
+                Unit::Init(parsed) => {
+                    bytes.extend_from_slice(&parsed.bytes);
+                    init = Some(parsed);
+                }
+                Unit::Fragment(mut fragment) => {
+                    let init = init.as_ref().expect("init precedes fragments");
+                    crate::fmp4::write_st2094_40_fragment(&mut fragment, init, |time| {
+                        let tag =
+                            u32::try_from(time.presentation()).expect("a short fixture") % 100_000;
+                        Ok(Some(std::sync::Arc::from(st2094_40(tag))))
+                    })
+                    .expect("HDR10+ fits every fixture picture");
+                    bytes.extend_from_slice(&fragment.bytes);
+                }
+                Unit::Trailer => {}
+            }
+        }
+        std::fs::write(temporary, bytes).expect("writing the HDR10+ fixture");
+    });
+    out
+}
+
 pub fn pipe_path(kind: &str) -> PathBuf {
     // Keep the cache key tied to the authored timeline. Older fixture files
     // contain movie edit lists and therefore expose different first-frame
@@ -704,6 +783,137 @@ fn trailer_at(stream: &[u8]) -> Option<usize> {
         at = at.checked_add(size)?;
     }
     None
+}
+
+/// A stripped rolling copy of `source(kind)` from `start_seconds`, made by the
+/// production picture-clock recipe (`copy_pipe_args_with_picture_clock`) with
+/// its audio muxed beside it, and FFmpeg's record of every picture it copied.
+pub fn rolling_copy_with_picture_clock(
+    kind: &str,
+    start_seconds: f64,
+) -> (
+    Vec<u8>,
+    Vec<crate::segplan::packet_clock::SourcePictureObservation>,
+) {
+    use crate::segplan::packet_clock::PictureClockParser;
+    use crate::transcode::{copy_pipe_args_with_picture_clock, CopyVideoOptions, Pacing};
+
+    require_ffmpeg();
+    let file = hevc_media_file(source(kind));
+    let clock_path = fixture_dir().join(format!(
+        "rolling-picture-clock-{kind}-{}-{:?}.framehash",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let mut args = copy_pipe_args_with_picture_clock(
+        &file,
+        start_seconds,
+        Some(1),
+        false,
+        Pacing::unpaced(),
+        CopyVideoOptions::new(false, false),
+        None,
+        "pipe:7",
+        std::num::NonZeroUsize::new(100_000).expect("nonzero"),
+    )
+    .expect("picture clock args");
+    *args.last_mut().expect("clock output") = clock_path.to_string_lossy().into_owned();
+    let stream = run(Command::new(ffmpeg()).args(&args));
+    let framehash = std::fs::read_to_string(&clock_path).expect("framehash");
+    std::fs::remove_file(&clock_path).ok();
+    let mut parser = PictureClockParser::default();
+    let observed = framehash
+        .lines()
+        .filter_map(|line| parser.push_line(line).expect("framehash row"))
+        .collect();
+    (stream, observed)
+}
+
+/// An 8-bit 640x360 HEVC Matroska title with one AAC track, as the source
+/// fixtures are, at `path`.
+pub fn hevc_media_file(path: PathBuf) -> crate::domain::MediaFile {
+    crate::domain::MediaFile {
+        downloaded_subtitles: Vec::new(),
+        id: 1,
+        item_id: 1,
+        path,
+        size: 1,
+        mtime: 1,
+        duration_ms: Some(12_000),
+        container: Some("mkv".into()),
+        video_codec: Some("hevc".into()),
+        video_codec_tag: None,
+        field_order: None,
+        video_profile: Some("Main".into()),
+        width: Some(640),
+        height: Some(360),
+        bit_depth: Some(8),
+        hdr: None,
+        hdr_format: None,
+        max_cll: None,
+        max_fall: None,
+        mastering_max_luminance: None,
+        luminance_source: None,
+        bitrate: None,
+        audio_streams: vec![crate::domain::AudioStream {
+            index: 1,
+            codec: "aac".into(),
+            channels: Some(1),
+            ..Default::default()
+        }],
+        subtitle_streams: vec![],
+        scanned_at: 1,
+        audio_offset_ms: 0,
+        probed: true,
+        dolby_vision: crate::domain::DolbyVisionFacts::default(),
+    }
+}
+
+/// The HDR10+ fixture re-encoded to HEVC on the HDR10 passthrough grade by
+/// the production rolling fMP4 recipe from `start_seconds`, with an `fps`
+/// filter put in front of its video graph when `fps` is given.
+pub fn rolling_hdr10plus_reencode(start_seconds: f64, fps: Option<(u32, u32)>) -> Vec<u8> {
+    use crate::transcode::{Encoder, Pipeline, TranscodeOptions, VideoCodec};
+    let mut file = hevc_media_file(hdr10plus_source());
+    file.audio_streams.clear();
+    file.container = Some("mp4".into());
+    file.hdr = Some("hdr10".into());
+    file.hdr_format = Some("HDR10+".into());
+    let options = TranscodeOptions {
+        output_codec: Some(VideoCodec::Hevc),
+        target_height: 360,
+        start_seconds,
+        pipeline: Pipeline::Hdr10Passthrough,
+        ..Default::default()
+    };
+    let mut args = crate::transcode::fixture_rolling_fmp4_args(&file, Encoder::Software, &options);
+    if let Some((num, den)) = fps {
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-vf")
+            .map(|at| at + 1)
+            .expect("a video graph");
+        args[graph] = format!("fps={num}/{den},{}", args[graph]);
+    }
+    run(Command::new(ffmpeg()).args(&args))
+}
+
+/// The format start time FFprobe reports for `path`, in seconds.
+pub fn format_start_seconds(path: &Path) -> f64 {
+    let probe = run(Command::new(ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=start_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path));
+    String::from_utf8_lossy(&probe)
+        .trim()
+        .parse()
+        .unwrap_or(0.0)
 }
 
 #[cfg(test)]
