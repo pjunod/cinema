@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Fail a built APK that Google Play would hide from Google TVs.
+
+Play filters by the features an APK requires, including the ones it implies
+from the merged manifest: a portrait-locked activity implies
+android.hardware.screen.portrait, a CAMERA permission implies a camera, and
+so on. Google TVs advertise android.hardware.screen.landscape and
+android.software.leanback(_only) and lack the rest, so any other required or
+implied feature makes Play report the app incompatible with every Google TV.
+Libraries add activities and permissions to the merged manifest, so the
+source manifest alone cannot answer this; the built APK can.
+
+This reads `aapt2 dump badging` (what Play reads) and names, for each feature
+outside ALLOWED, what implied it: the permission aapt2 cites, the activities
+that lock a portrait orientation, or an explicit <uses-feature> in the merged
+manifest. The fix is a `<uses-feature android:required="false">` in
+clients/android/app/src/main/AndroidManifest.xml for a feature the TV build
+can live without, or removing what pulls it in.
+
+    scripts/android-tv-feature-gate APK [APK ...]
+    scripts/android-tv-feature-gate --badging FILE [--manifest-tree FILE]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+# Features every Google TV advertises. Anything else required fails.
+ALLOWED = frozenset({
+    "android.hardware.screen.landscape",
+    "android.software.leanback",
+    "android.software.leanback_only",
+})
+
+# android:screenOrientation values that lock portrait: portrait,
+# sensorPortrait, reversePortrait, userPortrait.
+PORTRAIT_ORIENTATIONS = frozenset({1, 7, 9, 12})
+
+_FEATURE = re.compile(r"^\s*(uses-feature(?:-sdk-\d+)?|uses-implied-feature):\s*name='([^']+)'(?:.*?reason='([^']*)')?")
+_PERMISSION_REASON = re.compile(r"\b(android\.permission\.[A-Z_]+|[\w.]+\.permission\.[\w.]+)\b")
+_ELEMENT = re.compile(r"^(\s*)E: ([\w-]+)")
+_ATTRIBUTE = re.compile(r"^(\s*)A: http://schemas\.android\.com/apk/res/android:(\w+)\(0x[0-9a-f]+\)=(.*)$")
+
+
+def required_features(badging: str) -> dict[str, list[str]]:
+    """Required feature name -> aapt2's implication reasons (empty if declared)."""
+    features: dict[str, list[str]] = {}
+    for line in badging.splitlines():
+        match = _FEATURE.match(line)
+        if not match:
+            continue
+        kind, name, reason = match.groups()
+        reasons = features.setdefault(name, [])
+        if kind == "uses-implied-feature" and reason and reason not in reasons:
+            reasons.append(reason)
+    return features
+
+
+def portrait_activities(manifest_tree: str) -> list[str]:
+    """Activities in `aapt2 dump xmltree` output that lock a portrait orientation."""
+    found: list[str] = []
+    current: dict[str, str] | None = None
+    depth = -1
+
+    def close() -> None:
+        if current is None:
+            return
+        try:
+            orientation = int(current.get("screenOrientation", ""), 0)
+        except ValueError:
+            return
+        if orientation in PORTRAIT_ORIENTATIONS:
+            found.append(current.get("name", "<unnamed activity>"))
+
+    for line in manifest_tree.splitlines():
+        element = _ELEMENT.match(line)
+        if element:
+            close()
+            indent, tag = element.groups()
+            current = {} if tag in ("activity", "activity-alias") else None
+            depth = len(indent)
+            continue
+        attribute = _ATTRIBUTE.match(line)
+        if current is not None and attribute and len(attribute.group(1)) == depth + 2:
+            _, key, value = attribute.groups()
+            quoted = re.match(r'"([^"]*)"', value)
+            current[key] = quoted.group(1) if quoted else value.strip()
+    close()
+    return found
+
+
+def violations(badging: str, manifest_tree: str | None = None) -> list[str]:
+    """One message per required feature a Google TV lacks, naming its source."""
+    messages = []
+    for name, reasons in sorted(required_features(badging).items()):
+        if name in ALLOWED:
+            continue
+        sources = []
+        for reason in reasons:
+            permission = _PERMISSION_REASON.search(reason)
+            if "orientation" in reason and manifest_tree is not None:
+                activities = portrait_activities(manifest_tree)
+                where = ", ".join(activities) if activities else "no portrait activity found in the manifest tree"
+                sources.append(f"{reason}: {where}")
+            elif permission:
+                sources.append(f"permission {permission.group(1)} ({reason})")
+            else:
+                sources.append(reason)
+        if not sources:
+            sources.append(
+                "an explicit required <uses-feature> in the merged manifest "
+                "(app/build/outputs/logs/manifest-merger-*-report.txt names the library)")
+        messages.append(f"{name} is required, which Google TVs lack; implied by " + "; ".join(sources))
+    return messages
+
+
+def find_aapt2() -> str:
+    for variable in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        root = os.environ.get(variable)
+        if not root:
+            continue
+        candidates = sorted(Path(root, "build-tools").glob("*/aapt2"),
+                            key=lambda p: [int(x) if x.isdigit() else -1 for x in re.split(r"[.-]", p.parent.name)])
+        if candidates:
+            return str(candidates[-1])
+    raise SystemExit("android-tv-feature-gate: no aapt2; set ANDROID_HOME or pass --aapt2")
+
+
+def dump(aapt2: str, *args: str) -> str:
+    return subprocess.run([aapt2, "dump", *args], check=True, capture_output=True, text=True).stdout
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("apks", nargs="*", type=Path)
+    parser.add_argument("--aapt2")
+    parser.add_argument("--badging", type=Path, help="saved `aapt2 dump badging` output instead of an APK")
+    parser.add_argument("--manifest-tree", type=Path,
+                        help="saved `aapt2 dump xmltree --file AndroidManifest.xml` output for --badging")
+    args = parser.parse_args(argv)
+    if bool(args.apks) == bool(args.badging):
+        parser.error("give APKs or --badging, not both or neither")
+
+    inputs: list[tuple[str, str, str | None]] = []
+    if args.badging:
+        tree = args.manifest_tree.read_text(encoding="utf-8") if args.manifest_tree else None
+        inputs.append((str(args.badging), args.badging.read_text(encoding="utf-8"), tree))
+    else:
+        aapt2 = args.aapt2 or find_aapt2()
+        for apk in args.apks:
+            inputs.append((str(apk), dump(aapt2, "badging", str(apk)),
+                           dump(aapt2, "xmltree", "--file", "AndroidManifest.xml", str(apk))))
+
+    failed = False
+    for label, badging, tree in inputs:
+        if not badging.startswith("package: name="):
+            print(f"android-tv-feature-gate: {label}: not aapt2 badging output", file=sys.stderr)
+            failed = True
+            continue
+        found = violations(badging, tree)
+        for message in found:
+            print(f"android-tv-feature-gate: {label}: {message}", file=sys.stderr)
+        if found:
+            failed = True
+            print("  Google Play would not offer this build to Google TVs. Declare a feature the TV build "
+                  "can do without as <uses-feature android:required=\"false\"> in "
+                  "clients/android/app/src/main/AndroidManifest.xml, or drop what pulls it in.", file=sys.stderr)
+        else:
+            print(f"android-tv-feature-gate: {label}: every required feature is one Google TVs advertise")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
