@@ -3200,6 +3200,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/http/developer.rs" = 6
 "crates/plurxd/src/http/dvr.rs" = 1
 "crates/plurxd/src/http/extract.rs" = 3
+# Fix Match owns the scan and artwork leases through publication and release.
+"crates/plurxd/src/http/fix_match.rs" = 1
 "crates/plurxd/src/http/hls/control.rs" = 5
 "crates/plurxd/src/http/hls/create.rs" = 10
 "crates/plurxd/src/http/hls/link_receipts.rs" = 2
@@ -3232,7 +3234,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/http/remote/invitations/flow_tests.rs" = 1
 "crates/plurxd/src/http/remote/owner.rs" = 1
 "crates/plurxd/src/http/remote/tests.rs" = 3
-"crates/plurxd/src/http/scan.rs" = 2
+# The Add File handler joins its blocking path validation before admitting its request.
+"crates/plurxd/src/http/scan.rs" = 3
 "crates/plurxd/src/http/shared_artwork.rs" = 4
 "crates/plurxd/src/http/shared_library/tests.rs" = 9
 "crates/plurxd/src/http/shared_receiver_assets.rs" = 2
@@ -5095,6 +5098,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/direct_start_failure_tests.rs" = 6
 "crates/plurxd/src/http/extract.rs" = 2
 "crates/plurxd/src/http/file_grants.rs" = 1
+# Fix Match bounds its initial provider enrichment while holding the two leases.
+"crates/plurxd/src/http/fix_match.rs" = 1
 "crates/plurxd/src/http/hls/candidate_recovery.rs" = 5
 "crates/plurxd/src/http/hls/context.rs" = 1
 "crates/plurxd/src/http/hls/control.rs" = 16
