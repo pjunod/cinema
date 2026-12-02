@@ -2518,6 +2518,7 @@ assert.equal(context.ACT_TIMER, null);
         dispatch = dispatch.replace(coverage_input, "")
         starts = list(re.finditer(r"(?m)^      ([a-z_][a-z0-9_]*):\n", dispatch))
         descriptions = {
+            "coverage_main_sha": "Exact landed commit for post-merge coverage on main",
             "retained_units_sha256": "Authenticated digest-addressed retained unit proof; no suite replay",
             "retained_units_attachment_id": "Private promotion PR evidence attachment ID",
             "retained_units_attachment_uuid": "Private promotion PR evidence attachment UUID",
@@ -4972,6 +4973,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("  schedule:", triggers)
         for dependency in (
             "check",
+            "rust_coverage_report",
             "cluster_store",
             "cluster_topology",
             "cluster_wal",
@@ -4982,6 +4984,14 @@ assert.equal(context.ACT_TIMER, null);
         ):
             self.assertIn(f"      - {dependency}\n", publish)
         self.assertIn("Require the post-merge validation fan-out", publish)
+        self.assertIn("COVERAGE_TEST_RESULT: ${{ needs.rust_coverage_report.result }}", publish)
+        scope_steps = workflow_step_blocks(jobs["scope"])
+        self.assertIn(
+            'if [ "$mode" = official-image ] && [ "$MEASURE_COVERAGE" != true ]; then',
+            scope_steps["Resolve the fail-safe execution rollout mode"],
+        )
+        publish_steps = workflow_step_blocks(publish)
+        self.assertIn("if: inputs.measure_coverage != true", publish_steps["Require all official workspace Rust partitions"])
         self.assertIn("secrets.LOCAL_REGISTRY_TOKEN", publish)
         self.assertIn("run: scripts/registry-push", publish)
         self.assertIn("PLURX_BUILD_SHA: ${{ github.sha }}", publish)

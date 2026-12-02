@@ -13,6 +13,11 @@ on:
         description: Measure Rust coverage during a fresh full promotion qualification
         required: false
         default: false
+      coverage_main_sha:
+        type: string
+        description: "Exact landed commit for post-merge coverage on main"
+        required: false
+        default: ""
       retained_units_sha256:
         type: string
         description: "Authenticated digest-addressed retained unit proof; no suite replay"
@@ -202,6 +207,8 @@ jobs:
         id: coverage
         env:
           REQUESTED: ${{ inputs.measure_coverage }}
+          COVERAGE_MAIN_SHA: ${{ inputs.coverage_main_sha }}
+          MAIN_RETAINED_EVIDENCE: ${{ inputs.python_unit_evidence }}${{ inputs.retained_units_attachment_id }}${{ inputs.retained_units_attachment_uuid }}
           BINDING: ${{ steps.promotion.outputs.promotion_binding }}
           RETAINED_RUST: ${{ steps.retention.outputs.retain_rust }}
           RETAINED_UNITS: ${{ inputs.retained_units_sha256 }}
@@ -217,9 +224,18 @@ jobs:
           fi
           if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [ "$RUST_REQUIRED" != true ] ||
              [ "$CLUSTER_REQUIRED" != true ] ||
-             [ "$RETAINED_RUST" = true ] || [ -n "$RETAINED_UNITS$WORKSPACE_EVIDENCE$PREDECESSOR" ] ||
-             [ "$(jq -r '.schema' <<< "$BINDING")" != 1 ]; then
-            echo 'Coverage needs a fresh full promotion with an authenticated PR, head and base.' >&2
+             [ "$RETAINED_RUST" = true ] || [ -n "$RETAINED_UNITS$WORKSPACE_EVIDENCE$PREDECESSOR" ]; then
+            echo 'Coverage needs a fresh full Rust qualification.' >&2
+            exit 1
+          fi
+          if [ -n "$COVERAGE_MAIN_SHA" ]; then
+            if [ "$GITHUB_REF" != refs/heads/main ] || [ "$COVERAGE_MAIN_SHA" != "$GITHUB_SHA" ] ||
+               [ -n "$BINDING$MAIN_RETAINED_EVIDENCE" ]; then
+              echo 'Post-merge coverage needs the exact dispatched main commit without retained evidence or a PR binding.' >&2
+              exit 1
+            fi
+          elif [ "$(jq -r '.schema' <<< "$BINDING")" != 1 ]; then
+            echo 'PR coverage needs an authenticated promotion PR, head and base.' >&2
             exit 1
           fi
           echo 'measure=true' >> "$GITHUB_OUTPUT"
@@ -230,6 +246,7 @@ jobs:
           RETAIN_STORE_UNITS: ${{ steps.retention.outputs.retain_store_contract_units }}
           PROMOTION_BINDING: ${{ steps.promotion.outputs.promotion_binding }}
           PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
+          MEASURE_COVERAGE: ${{ steps.coverage.outputs.measure }}
           OFFICIAL_IMAGE: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.promotion_pr == '' && inputs.promotion_head_sha == '' && inputs.promotion_base_sha == '' && steps.scope.outputs.qualification != 'true' }}
         run: |
           set -euo pipefail
@@ -254,7 +271,7 @@ jobs:
             *) echo "store_shard_timeout=40" >> "$GITHUB_OUTPUT" ;;
           esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          if [ "$mode" = official-image ]; then
+          if [ "$mode" = official-image ] && [ "$MEASURE_COVERAGE" != true ]; then
             echo 'rust_matrix={"partition":["core","store","daemon"]}' >> "$GITHUB_OUTPUT"
           else
             # An empty include creates one job without a generated name suffix.
@@ -576,9 +593,9 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true')
     # The bounded daemon suite joins an IPv4 multicast group. Stock Docker
     # carriers advertise both roles, while Firecracker advertises one per lease.
-    # Only official-image defines a partition. Guard that lookup before using
-    # the heavy-only route for core and Store, which skip daemon binary tests.
-    runs-on: ${{ fromJSON(needs.scope.outputs.execution_mode == 'official-image' && (matrix.partition == 'core' || matrix.partition == 'store') && '["ci-nonvoter-heavy-amd64"]' || '["ci-nonvoter-heavy-amd64","ci-nonvoter-compile-amd64"]') }}
+    # Only uninstrumented official-image defines a partition. Guard that
+    # lookup before routing core and Store to the heavy-only runner.
+    runs-on: ${{ fromJSON(needs.scope.outputs.execution_mode == 'official-image' && needs.scope.outputs.measure_coverage != 'true' && (matrix.partition == 'core' || matrix.partition == 'store') && '["ci-nonvoter-heavy-amd64"]' || '["ci-nonvoter-heavy-amd64","ci-nonvoter-compile-amd64"]') }}
     # Private, smoke-tested CI target; never expose the management credential.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
@@ -2570,6 +2587,7 @@ jobs:
       - mobile_version
       - preflight
       - check
+      - rust_coverage_report
       - cluster_store
       - cluster_topology
       - cluster_transport_recovery
@@ -2626,6 +2644,8 @@ jobs:
           MOBILE_VERSION_RESULT: ${{ needs.mobile_version.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          MEASURE_COVERAGE: ${{ inputs.measure_coverage }}
+          COVERAGE_TEST_RESULT: ${{ needs.rust_coverage_report.result }}
           CLUSTER_STORE_RESULT: ${{ needs.cluster_store.result }}
           CLUSTER_TOPOLOGY_RESULT: ${{ needs.cluster_topology.result }}
           CLUSTER_TRANSPORT_RECOVERY_RESULT: ${{ needs.cluster_transport_recovery.result }}
@@ -2638,6 +2658,10 @@ jobs:
           ANDROID_DEVICE_RESULT: ${{ needs.android_device.result }}
           PACKAGE_SMOKE_RESULT: ${{ needs.package_smoke.result }}
         run: |
+          if [ "$MEASURE_COVERAGE" = true ] && [ "$COVERAGE_TEST_RESULT" != success ]; then
+            echo 'The complete instrumented Rust qualification did not pass.' >&2
+            exit 1
+          fi
           if [ "$CLUSTER_STORE_RESULT" != success ] || [ "$CHECK_RESULT" != success ]; then
             echo "The official image requires successful Store and Rust verdicts" >&2
             exit 1
@@ -2661,12 +2685,14 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Download exact workspace Rust partition receipts
+        if: inputs.measure_coverage != true
         uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           pattern: official-rust-*
           path: target/validation/publish-rust
           merge-multiple: true
       - name: Require all official workspace Rust partitions
+        if: inputs.measure_coverage != true
         run: python3 -m validation.workspace_rust_partitions --verify target/validation/publish-rust
       - id: main-builder
         uses: https://github.com/docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
