@@ -36,7 +36,8 @@ FORGEJO_ROLE_LABELS = frozenset({
 })
 RUST_PARTITION_RUNS_ON = re.compile(
     r"(?m)^ +runs-on: \$\{\{ fromJSON\(needs\.scope\.outputs\.execution_mode"
-    r" == 'official-image' && \(matrix\.partition == 'core' \|\| matrix\.partition == 'store'\)"
+    r" == 'official-image' && (?:needs\.scope\.outputs\.measure_coverage != 'true' && )?"
+    r"\(matrix\.partition == 'core' \|\| matrix\.partition == 'store'\)"
     r" && '(\[[^'\n]*\])'"
     r" \|\| '(\[[^'\n]*\])'\) \}\}$"
 )
