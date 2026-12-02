@@ -12,6 +12,52 @@ bump may break compatibility and a **patch** bump never does.
 `Changelog:` field (validation/changelog_field.py); scripts/release-cut collects them
 from the landing commits into the dated section below. -->
 
+## [0.11.0] — 2026-12-02
+<!-- changelog-through: a85084a9bf467b068c572eddce4169d551fb5b48 -->
+
+### Added
+- Prepared native TrueHD audio for compatible scoped Cinema split-HLS sessions.
+- The item window's Picture row says what plays on this device and what a Dolby Vision or HDR enhancement would add, with Prepare to queue the title scan ahead of play
+- During playback one chip shows a pending enhancement's stage, and View job opens the job behind it
+- The Linux Cinema Jellyfin runtime includes its private ffmpeg and ffprobe tools.
+- Install the Cinema Jellyfin runtime on headless Ubuntu amd64 without desktop packages.
+- Administrators can prioritize a queued Dolby Vision title scan or F+ refit from its enhancement job view.
+- Playback info shows whether HDR10+ metadata reached the stream and whether the display reports HDR10+.
+- Dolby Vision titles delivered as HDR10 to a display with no known peak carry HDR10+ metadata generated from the title's own pictures, one set per shot, whether they are re-encoded, stream-copied or relayed from a shared library.
+- Cinema admins can correct a movie or TV series match and index individual files in the web app without Curator.
+
+### Changed
+- Library storage is measured only when an admin asks (Settings → System), not at every start.
+- Video, Dolby Vision and File facts show as labelled values instead of dot-separated lines
+- Slow replicated database applies identify known renewal and indexing writes and report a bounded, value-free SQL shape for follow-up.
+- Web, Apple, Android and Linux can play split HLS and select identified soundtracks on the existing stream.
+
+### Removed
+- The item window's per-device "Plays on" list
+
+### Fixed
+- Shared Dolby Vision Profile 5 titles whose files declare an 8-bit video header over 10-bit pictures now play instead of being refused.
+  Refused shared playback now names its exact cause and offers Convert where a conversion would play.
+- Cold hardware playback starts give background indexing time to yield when it holds the playback CPU budget.
+- Original-quality playback can use a valid video index when Dolby audio adds an MP4 compatibility brand.
+- Joining an existing fragment index request avoids a replicated enqueue that could delay serving authority.
+- Linux Cinema uses its Jellyfin FFmpeg runtime by default when the compatible companion is installed.
+- Transcoding can start sooner when the video and audio demuxers seek independently in the same source file.
+- Original-quality playback can start a serialized planning probe on Linux workers deployed without a cgroup memory ceiling.
+- Dolby Vision metadata scans share one owner per file generation and yield source reads to playback.
+- Cluster status distinguishes normal background drain from serving faults and explains which followers block a restart.
+- Linux daemon startup crash during recovery from interrupted store activation.
+- Shared library posters load faster on repeat visits in web, Apple and Android clients.
+- The Ubuntu amd64 source installer uses the Cinema runtime and preserves a standalone descriptor-bound FFprobe.
+- Existing HLS playback stays connected to its assigned worker during brief cluster recovery.
+- Normal macOS source installs automatically bring a managed server to readiness after a prior shutdown.
+- Honor Safari's explicit muxed retry on eligible native Dolby Vision media owners.
+- HDR10+ titles are recognised as HDR10+ instead of plain HDR10, including titles already in the library.
+- HDR10+ titles that are re-encoded, on demand or for live HLS playback, keep their per-scene HDR10+ metadata instead of falling back to plain HDR10.
+- Retry an interrupted native FEL upgrade and wait for a buffered Android FEL handoff before spending another retry.
+- Cinema's macOS installer pauses background work, continues when the server can restart, and reports the remaining blocker if it cannot proceed.
+- Retain qualified TrueHD and DTS-family tracks in muxed HLS for compatible clients.
+
 ## [0.10.1] — 2026-11-30
 <!-- changelog-through: 71119ab35c512942ab3a82577b1126a769cdc6a1 -->
 
@@ -4689,7 +4735,8 @@ a hundred commits of history.
   binary is stamped with the git commit it was built from, and `/api/v1/server`
   reports both. See [docs/RELEASING.md](docs/RELEASING.md).
 
-[Unreleased]: https://github.com/pjunod/plurx/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/pjunod/plurx/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/pjunod/plurx/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/pjunod/plurx/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/pjunod/plurx/compare/v0.9.3...v0.10.0
 [0.9.3]: https://github.com/pjunod/plurx/compare/v0.9.2...v0.9.3
