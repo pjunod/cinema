@@ -19,6 +19,10 @@ PRESENT = ["sdr", "pq", "hlg"]
 AUDIO_CODECS = ["aac", "ac3", "eac3", "alac", "mp3", "opus", "flac", "vorbis", "truehd", "dts"]
 # Rates mpv's decoder and resampler reproduce on any PipeWire sink.
 SAMPLE_RATES_HZ = [32000, 44100, 48000, 88200, 96000, 176400, 192000]
+MUXED_AUDIO_ENTRIES = {"truehd": "mlpa", "dts": "mp4a.A9"}
+# These are source rates, qualified by the matching PipeWire IEC carrier.
+MUXED_AUDIO_CARRIERS = (("truehd", "truehd", 192000), ("dts", "dts", 48000),
+                        ("dts-hd-ma", "dts-hd", 192000))
 CONTAINERS = ["mkv", "mp4", "webm", "mov", "m4v", "ts", "m4a", "m4b", "mp3", "aac",
               "flac", "ogg", "opus", "wav"]
 
@@ -42,6 +46,7 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
     encoded_48k = {codec for codec, rate in carrier_rates if rate == 48000}
     pcm_channels = 8
     transports = ["progressive", "hls"]
+    muxed_audio = {}
     if split_truehd:
         transports.append("hls-split-av-v1")
         pcm_channels = min(16, route.pcm_channels or 2) if route else 2
@@ -49,6 +54,15 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
         encoded_48k.discard("truehd")
         if ("truehd", 192000) in carrier_rates:
             encoded_48k.add("truehd")
+        muxed_audio = {
+            "hls_audio_sample_entries": list(MUXED_AUDIO_ENTRIES.values()),
+            "hls_audio_sinks": [
+                {"codec": source, "max_channels": min(8, route.pcm_channels),
+                 "passthrough": True, "sample_rates_hz": [48000]}
+                for source, carrier, rate in MUXED_AUDIO_CARRIERS
+                if route and route.pcm_channels and (carrier, rate) in carrier_rates
+            ],
+        }
     return {
         "v": 2,
         "client": {"kind": "linux-player", "build": build[:48],
@@ -71,6 +85,7 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
         "progressive_hevc_sample_entries": ["hvc1"],
         "hls_hevc_sample_entries": ["hvc1", "hev1"],
         **({"hls_truehd_sample_entry": "mlpa"} if split_truehd else {}),
+        **muxed_audio,
         "subtitle_overlays": [],
         "dv_transport": "hls",
         "display": {"hdr": True, "dolby_vision": native_dovi},
