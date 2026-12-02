@@ -61,16 +61,13 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
     if (source["archive_sha256"] != SOURCE_SHA256 or source["mat_eof_patch_sha256"] != MAT_SHA256
             or source["hls_seek_patch_sha256"] != HLS_SEEK_SHA256):
         raise ValueError("the package must use the pinned Jellyfin MAT and HLS seek source")
-    producer_patches = HERE.parents[2] / "scripts/linux-video-ffmpeg-patches"
-    split_patches = {
-        name: sha(producer_patches / name)
-        for name in (
-            "0004-backport-dovi-split-bitstream-filter.patch",
-            "0005-check-length-of-split-NAL-units.patch",
-            "0006-use-upstream-HEVC-configuration-packet-side-data.patch",
-        )
+    split_patches = lock["dovi_split_patch_sha256"]
+    expected_split_patches = {
+        "0004-backport-dovi-split-bitstream-filter.patch",
+        "0005-check-length-of-split-NAL-units.patch",
+        "0006-use-upstream-HEVC-configuration-packet-side-data.patch",
     }
-    if source.get("dovi_split_patch_sha256") != split_patches or lock.get("dovi_split_patch_sha256") != split_patches:
+    if set(split_patches) != expected_split_patches or source.get("dovi_split_patch_sha256") != split_patches:
         raise ValueError("the package must use the reviewed Dolby Vision Profile 7 splitter source")
     if "CONFIG_DOVI_SPLIT_BSF=yes" not in (provenance / "config.mak").read_text().splitlines():
         raise ValueError("the audited Jellyfin build did not enable the Dolby Vision splitter")

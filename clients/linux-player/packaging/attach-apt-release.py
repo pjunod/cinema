@@ -222,11 +222,14 @@ def validate_companion(directory, version, base, revision, approval):
         raise ValueError("companion qualification is missing the headless install and standalone probe")
     if "dovi_split_patch_sha256" in lock:
         profile7 = qualification.get("profile7_fel", {})
+        baseline = profile7.get("baseline", {})
         if (profile7.get("normal_launcher") is not True or profile7.get("private_jellyfin") is not True
                 or profile7.get("mapper_active") is not True or profile7.get("composed") is not True
                 or profile7.get("nlq_active") is not True
                 or not isinstance(profile7.get("rendered_frames"), int) or profile7["rendered_frames"] < 100
-                or not re.fullmatch(r"[a-f0-9]{64}", profile7.get("fixture_sha256", ""))):
+                or not re.fullmatch(r"[a-f0-9]{64}", profile7.get("fixture_sha256", ""))
+                or baseline.get("fixture_sha256") != profile7["fixture_sha256"]
+                or baseline.get("composed") is not False or baseline.get("nlq_active") is not False):
             raise ValueError("the companion needs a normal-launch Profile 7 FEL reconstruction receipt")
     mat = qualification["mat"]
     dts = qualification["dts_fallback"]

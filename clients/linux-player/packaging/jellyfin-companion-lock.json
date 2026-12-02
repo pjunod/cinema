@@ -39,7 +39,7 @@
   "source_offer": {
     "license_notices_sha256": "ab8a88f03cf730fac0dec29828d5aa1ce873513b6c71812612eea2c78de04236",
     "source_archive": "plurx-cinema-jellyfin-runtime_8.1.3-1+plurx4_sources.tar.gz",
-    "source_archive_sha256": "2974f5c7789ea0cdaead0cd649a70d61267b056658342c10851a55171d62bae9"
+    "source_archive_sha256": "dccb50667b27d67353cb12228fd00443b05633d7a4bfb9953e206b4d401836ce"
   },
   "tools_sha256": {
     "usr/lib/plurx/cinema-jellyfin/bin/ffmpeg": "bec0a0e6cbad9e4ac4076c467ba90cb3de8eabd194750dbc17dbd85c23e943f6",
