@@ -61,6 +61,8 @@ impl TranscodeManager {
         ));
         TranscodeManager {
             source_identity: None,
+            #[cfg(unix)]
+            copy_observation_dir: None,
             source_workers: source_actor::SourceWorkerRegistry::default(),
             source_http_starts: crate::http::shared_source_playback::SourceStartRegistry::default(),
             vod: crate::vodserve::VodServe::new(work_dir.join("renditions"), Arc::clone(&store)),
@@ -416,6 +418,12 @@ impl TranscodeManager {
             ffmpeg_build,
             node_id,
         });
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_copy_observation_dir(mut self, directory: Option<PathBuf>) -> Self {
+        self.copy_observation_dir = directory;
         self
     }
 

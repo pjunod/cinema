@@ -38,10 +38,6 @@ pub(crate) enum CopyGenerationOwner<'a> {
     /// under the playback's foreground source request, and the viewer
     /// proves who owns that playback.
     // Constructed by tests until a local VOD session attaches a range.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no local VOD session runs a range yet")
-    )]
     Local {
         owners: &'a SourceRenditionOwners,
         dispatch: SourceGenerationDispatch,

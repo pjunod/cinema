@@ -476,6 +476,17 @@ pub(crate) async fn open_test_local_rolling_object(
         .open_object(std::path::Path::new("unused-writer-path"), name, None)
         .await
 }
+#[cfg(all(test, unix))]
+pub(crate) async fn apply_test_local_rolling_lease(
+    range: Arc<crate::copyrange::LocalCopyRange>,
+    lease: &crate::playback_control::RollingLeaseSnapshot,
+) -> Result<(), String> {
+    RollingBacking::for_local_range(range)
+        .await
+        .apply_local_range_flow(lease)
+        .await
+        .expect("a local range owns this backing")
+}
 use session::*;
 // split: end session
 
@@ -761,6 +772,8 @@ impl Drop for ProcessedUpgradeRootLease {
 
 pub struct TranscodeManager {
     source_identity: Option<crate::source_custody::SourceIdentity>,
+    #[cfg(unix)]
+    copy_observation_dir: Option<PathBuf>,
     #[allow(dead_code)] // The private Source HTTP actor consumer is being integrated.
     source_workers: source_actor::SourceWorkerRegistry,
     pub(crate) source_http_starts: crate::http::shared_source_playback::SourceStartRegistry,
@@ -1304,6 +1317,11 @@ mod manager_create;
 pub(crate) use manager_create::split_copy_eligible;
 #[path = "transcode/manager/describe.rs"]
 mod manager_describe;
+#[cfg(unix)]
+#[path = "transcode/manager/local_range_start.rs"]
+mod manager_local_range_start;
+#[cfg(all(test, unix))]
+pub(crate) use manager_local_range_start::attach_test_local_rolling_range;
 #[path = "transcode/manager/maintenance.rs"]
 mod manager_maintenance;
 #[cfg(target_os = "linux")]

@@ -1963,6 +1963,8 @@ impl TranscodeManager {
             false,
             None,
             None,
+            #[cfg(unix)]
+            None,
             #[cfg(target_os = "linux")]
             None,
         )
@@ -2014,6 +2016,7 @@ impl TranscodeManager {
         allow_basic_split: bool,
         expected_layout: Option<&crate::transcode::RollingHlsLayout>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        #[cfg(unix)] local_range: Option<super::manager_local_range_start::LocalRangeTransport<'_>>,
         #[cfg(target_os = "linux")] prepared_native_fel: Option<PreparedNativeFelStart>,
     ) -> Result<StartInfo, String> {
         // One Store read for the file, its probe and its settings (D4), or
@@ -2431,6 +2434,43 @@ impl TranscodeManager {
             }
         }
         drop(retained_provenance);
+        #[cfg(unix)]
+        if segmenting
+            && !native_split
+            && !preferred_native
+            && expected_layout.is_none()
+            && audio_offset_ms == 0
+            && retain_output != Some(true)
+            && replacement_deadline.is_none()
+            && takeover.is_none()
+        {
+            if let (Some(local_range), Some(recovery)) = (local_range, recovery) {
+                let recipe = crate::copy_analysis::CopyRecipe {
+                    video: video_options,
+                    audio_index,
+                    transcode_audio: served.transcode_audio,
+                    audio_delivery: audio_delivery.cloned(),
+                };
+                let start = super::manager_local_range_start::LocalRollingStart {
+                    file: &file,
+                    context: context.clone(),
+                    recipe,
+                    kind: copy_kind,
+                    owner: SessionOwner {
+                        user_name,
+                        supersession_user,
+                        playback_id,
+                        automatic,
+                    },
+                    recovery,
+                    transport: local_range.transport,
+                    item_title: &item_title,
+                };
+                if let Some(attached) = self.try_attach_local_rolling_range(start).await? {
+                    return Ok(attached);
+                }
+            }
+        }
         // Freeze the achieved media origin before actor admission. The actor,
         // retry recipe, and response contract must describe one immutable
         // presentation even if the start future is later cancelled.

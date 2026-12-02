@@ -131,11 +131,6 @@ struct OldManifest {
 /// viewer makes) and holds no assignment, gate or grant.
 pub(crate) enum CopyRangeOwner {
     Source(Box<SourceDispatchAssignment>),
-    // Constructed by tests until a local VOD session attaches a range.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no local VOD session creates a range yet")
-    )]
     Local {
         /// The local VOD session the range is the rendition of.
         session: String,
@@ -506,13 +501,6 @@ impl CopyRangeFiles {
     /// What this range has written to the playback cache: its AV init and
     /// every segment written, committed or not, as its reservations charged
     /// them.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "read by a local range's snapshot, which no session takes yet"
-        )
-    )]
     pub(crate) fn payload_bytes(&self) -> u64 {
         let init = self
             .av_init

@@ -1,6 +1,25 @@
 //! Local attachment of independently qualified process-private rolling output.
 use super::*;
 
+pub(super) struct AttachedRollingSession<'a> {
+    pub(super) backing: RollingBacking,
+    pub(super) frozen: FrozenHlsPresentation,
+    pub(super) artifact: Option<Arc<crate::vodserve::retained::RollingArtifact>>,
+    pub(super) recovery: Option<&'a SessionRecoveryIdentity>,
+    pub(super) kind: SessionKind,
+    pub(super) audio: Option<plurx_core::playback::audio::AudioDelivery>,
+    pub(super) grade: OutputGrade,
+    pub(super) height: i64,
+    pub(super) user_name: &'a str,
+    pub(super) supersession_user: &'a str,
+    pub(super) playback_id: &'a str,
+    pub(super) item_title: &'a str,
+    pub(super) automatic: bool,
+    pub(super) encoder: &'static str,
+    pub(super) control_kind: &'static str,
+    pub(super) already_published: bool,
+}
+
 impl TranscodeManager {
     #[allow(clippy::too_many_arguments)] // one session's complete retention admission
     pub(super) async fn begin_rolling_retention(
@@ -86,115 +105,33 @@ impl TranscodeManager {
             &artifact,
         );
         let file = frozen.file.clone();
-        let control =
-            crate::playback_control::RollingControlHandle::spawn("retained-rolling-attach");
-        let failed = Arc::new(AtomicBool::new(false));
-        control
-            .bind_response_publication_contract(
-                frozen.contract_fingerprint.clone(),
-                Arc::clone(&failed),
-            )
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let session = self
+            .build_attached_rolling_session(AttachedRollingSession {
+                backing: RollingBacking::Cached {
+                    directory: artifact.directory.clone(),
+                    manifest: Some(manifest),
+                    location: None,
+                    _reader: None,
+                },
+                frozen,
+                artifact: Some(Arc::clone(&artifact)),
+                recovery: None,
+                kind,
+                audio: audio.clone(),
+                grade,
+                height,
+                user_name,
+                supersession_user,
+                playback_id,
+                item_title,
+                automatic,
+                encoder: "retained",
+                control_kind: "retained-rolling-attach",
+                already_published: true,
+            })
             .await
             .ok()?;
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let method = if matches!(kind, SessionKind::Copy { .. }) {
-            crate::delivery::Method::HlsCopy
-        } else {
-            crate::delivery::Method::Transcode
-        };
-        let session = Arc::new(Session {
-            backing: RollingBacking::Cached {
-                directory: artifact.directory.clone(),
-                manifest: Some(manifest),
-                location: None,
-                _reader: None,
-            },
-            response_incarnation: uuid::Uuid::new_v4(),
-            frozen_presentation: Some(frozen),
-            fallback_analysis_interest: std::sync::Mutex::new(None),
-            source_request: None,
-            rolling_provenance: None,
-            rolling_collection: None,
-            rolling_artifact: Some(Arc::clone(&artifact)),
-            copy_output_measurement: std::sync::Mutex::new(None),
-            actor_managed_response_publication: true,
-            actor_managed_prepublication_process: false,
-            actor_prepublication_producer: Arc::new(AtomicBool::new(false)),
-            response_publication_transition: Mutex::new(()),
-            first_media_handoff_applied: AtomicBool::new(false),
-            first_media_handoff_notify: tokio::sync::Notify::new(),
-            prepublication_cleanup_active: AtomicBool::new(false),
-            retirement_cleanup_started: AtomicBool::new(false),
-            retirement_cleanup_finished: AtomicBool::new(false),
-            retirement_settlement: std::sync::Mutex::new(None),
-            scratch_cleanup_started: AtomicBool::new(false),
-            retirement_context: Some(self.rolling_retirement_context()),
-            cache_integrity_cleanup_started: AtomicBool::new(false),
-            child: Mutex::new(None),
-            child_transition: Mutex::new(()),
-            replacing_child: AtomicBool::new(false),
-            terminal_response_pending: Arc::new(AtomicBool::new(false)),
-            terminal_control: std::sync::Mutex::new(None),
-            hooks: crate::seam_hooks::HookSlot::new(&NoopSessionHooks),
-            subtitle_handle: None,
-            #[cfg(windows)]
-            source_handle: None,
-            #[cfg(windows)]
-            output_handle: None,
-            control,
-            publication: Mutex::new(RollingPublicationClock::default()),
-            native_split: None,
-            publication_worker_started: AtomicBool::new(false),
-            flow_worker_started: AtomicBool::new(false),
-            file_id: file.id,
-            item_id: file.item_id,
-            item_title: item_title.to_owned(),
-            user_name: user_name.to_owned(),
-            supersession_user: supersession_user.to_owned(),
-            playback_id: playback_id.to_owned(),
-            recovery: None,
-            automatic,
-            kind,
-            audio_delivery: audio.clone(),
-            method,
-            start_seconds,
-            media_origin_seconds: 0.0,
-            grade,
-            target_height: height,
-            tone_map_peak_nits: None,
-            tone_map_peak_source: None,
-            encoder_label: Mutex::new("retained"),
-            started_unix: unix_ms() / 1000,
-            failed,
-            failure: std::sync::Mutex::new(None),
-            playlist_published: AtomicBool::new(true),
-            high_segment: Arc::new(AtomicI64::new(-1)),
-            compatibility_attempt: Arc::new(std::sync::Mutex::new(0)),
-            fetched_end_ms: Arc::new(AtomicI64::new(0)),
-            segments: Mutex::new(SegmentIndex::default()),
-            ahead_bytes: AtomicI64::new(0),
-            live_bytes: Arc::new(AtomicI64::new(0)),
-            scratch: None,
-            retired_release: Arc::new(RetiredRelease::new()),
-            scratch_envelope: 0,
-            upload: None,
-            retention_garbage_bytes: Arc::new(AtomicI64::new(0)),
-            retention_cleanup_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
-            retention_cleanup_active: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(Progress::new()),
-            class: std::sync::Mutex::new(String::new()),
-            hw_slot: std::sync::Mutex::new(None),
-            sw_permit: std::sync::Mutex::new(None),
-            sw_delta_permit: std::sync::Mutex::new(None),
-            delivery: Meter::for_method(method.metric_label()),
-            http_waits: HttpWaitLedger::default(),
-            readrate: 0.0,
-            suspended: AtomicBool::new(false),
-            suspended_at: Mutex::new(None),
-            suspend_count: AtomicU64::new(0),
-            takeover: None,
-            first_slide_logged: AtomicBool::new(false),
-        });
         // Source/engine equality is checked after actor await and immediately
         // before the real attachment. Received rates/locator never enter here.
         if !artifact.current_for_attachment(production).await {
@@ -225,5 +162,137 @@ impl TranscodeManager {
             vod: true,
             control_lease_timeout_ms: crate::playback_control::ROLLING_LEASE_TIMEOUT_MS,
         })
+    }
+
+    pub(super) async fn build_attached_rolling_session(
+        &self,
+        start: AttachedRollingSession<'_>,
+    ) -> Result<Arc<Session>, String> {
+        let AttachedRollingSession {
+            backing,
+            frozen,
+            artifact,
+            recovery,
+            kind,
+            audio,
+            grade,
+            height,
+            user_name,
+            supersession_user,
+            playback_id,
+            item_title,
+            automatic,
+            encoder,
+            control_kind,
+            already_published,
+        } = start;
+        let start_seconds = frozen.context.start_seconds;
+        let media_origin_seconds = frozen.context.media_origin_seconds;
+        let file_id = frozen.file.id;
+        let item_id = frozen.file.item_id;
+        let control = crate::playback_control::RollingControlHandle::spawn(control_kind);
+        let failed = Arc::new(AtomicBool::new(false));
+        control
+            .bind_response_publication_contract(
+                frozen.contract_fingerprint.clone(),
+                Arc::clone(&failed),
+            )
+            .await
+            .map_err(|reason| {
+                format!("rolling backing publication contract refused: {reason:?}")
+            })?;
+        let method = if matches!(kind, SessionKind::Copy { .. }) {
+            crate::delivery::Method::HlsCopy
+        } else {
+            crate::delivery::Method::Transcode
+        };
+        Ok(Arc::new(Session {
+            backing,
+            response_incarnation: uuid::Uuid::new_v4(),
+            frozen_presentation: Some(frozen),
+            fallback_analysis_interest: std::sync::Mutex::new(None),
+            source_request: None,
+            rolling_provenance: None,
+            rolling_collection: None,
+            rolling_artifact: artifact,
+            copy_output_measurement: std::sync::Mutex::new(None),
+            actor_managed_response_publication: true,
+            actor_managed_prepublication_process: false,
+            actor_prepublication_producer: Arc::new(AtomicBool::new(false)),
+            response_publication_transition: Mutex::new(()),
+            first_media_handoff_applied: AtomicBool::new(false),
+            first_media_handoff_notify: tokio::sync::Notify::new(),
+            prepublication_cleanup_active: AtomicBool::new(false),
+            retirement_cleanup_started: AtomicBool::new(false),
+            retirement_cleanup_finished: AtomicBool::new(false),
+            retirement_settlement: std::sync::Mutex::new(None),
+            scratch_cleanup_started: AtomicBool::new(false),
+            retirement_context: Some(self.rolling_retirement_context()),
+            cache_integrity_cleanup_started: AtomicBool::new(false),
+            child: Mutex::new(None),
+            child_transition: Mutex::new(()),
+            replacing_child: AtomicBool::new(false),
+            terminal_response_pending: Arc::new(AtomicBool::new(false)),
+            terminal_control: std::sync::Mutex::new(None),
+            hooks: crate::seam_hooks::HookSlot::new(&NoopSessionHooks),
+            subtitle_handle: None,
+            #[cfg(windows)]
+            source_handle: None,
+            #[cfg(windows)]
+            output_handle: None,
+            control,
+            publication: Mutex::new(RollingPublicationClock::default()),
+            native_split: None,
+            publication_worker_started: AtomicBool::new(false),
+            flow_worker_started: AtomicBool::new(false),
+            file_id,
+            item_id,
+            item_title: item_title.to_owned(),
+            user_name: user_name.to_owned(),
+            supersession_user: supersession_user.to_owned(),
+            playback_id: playback_id.to_owned(),
+            recovery: recovery.cloned(),
+            automatic,
+            kind,
+            audio_delivery: audio.clone(),
+            method,
+            start_seconds,
+            media_origin_seconds,
+            grade,
+            target_height: height,
+            tone_map_peak_nits: None,
+            tone_map_peak_source: None,
+            encoder_label: Mutex::new(encoder),
+            started_unix: unix_ms() / 1000,
+            failed,
+            failure: std::sync::Mutex::new(None),
+            playlist_published: AtomicBool::new(already_published),
+            high_segment: Arc::new(AtomicI64::new(-1)),
+            compatibility_attempt: Arc::new(std::sync::Mutex::new(0)),
+            fetched_end_ms: Arc::new(AtomicI64::new(0)),
+            segments: Mutex::new(SegmentIndex::default()),
+            ahead_bytes: AtomicI64::new(0),
+            live_bytes: Arc::new(AtomicI64::new(0)),
+            scratch: None,
+            retired_release: Arc::new(RetiredRelease::new()),
+            scratch_envelope: 0,
+            upload: None,
+            retention_garbage_bytes: Arc::new(AtomicI64::new(0)),
+            retention_cleanup_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            retention_cleanup_active: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::new()),
+            class: std::sync::Mutex::new(String::new()),
+            hw_slot: std::sync::Mutex::new(None),
+            sw_permit: std::sync::Mutex::new(None),
+            sw_delta_permit: std::sync::Mutex::new(None),
+            delivery: Meter::for_method(method.metric_label()),
+            http_waits: HttpWaitLedger::default(),
+            readrate: 0.0,
+            suspended: AtomicBool::new(false),
+            suspended_at: Mutex::new(None),
+            suspend_count: AtomicU64::new(0),
+            takeover: None,
+            first_slide_logged: AtomicBool::new(false),
+        }))
     }
 }
