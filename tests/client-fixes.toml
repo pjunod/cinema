@@ -8906,7 +8906,7 @@ test_anchor = "fun onlyTheFinitePlayerTunnelsSoASuccessorNeverTakesTheIncumbents
 id = "android.rendezvous-floor-at-successor-origin"
 commits = ["e4cc25697a13d35b9d3d161262c75859b78155a0"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
-source_anchor = "val target = maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)"
+source_anchor = "return maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/RendezvousModelTest.kt"
 test_anchor = "fun aSuccessorStagedAheadIsMetAtItsOwnStart()"
 

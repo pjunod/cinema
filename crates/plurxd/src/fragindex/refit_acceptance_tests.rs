@@ -349,6 +349,7 @@ async fn publish(
         Box::new(move || Box::pin(async move { Ok(time) }))
     });
     let generation = crate::vodgen::Generation {
+        hdr10plus: None,
         plan: plan.clone(),
         index: Some(index.clone()),
         landing_clock,
@@ -359,6 +360,7 @@ async fn publish(
         identity,
         convert_dolby_vision: true,
         dv_refit: Some(table),
+        hdr10plus_copy: None,
         retain_hevc_parameter_sets: false,
         start_entry: start.0,
         policy,
@@ -505,8 +507,11 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
     )
     .expect("rational base");
     let first_pts = packet["pts"].as_i64().expect("first PTS");
-    let packet_hash_output =
-        output(&ffmpeg, &filtered_packet_hash_args(&source, stream, false)).await;
+    let packet_hash_output = output(
+        &ffmpeg,
+        &filtered_packet_hash_args(&source, stream, false, None),
+    )
+    .await;
     std::fs::write(
         dir.join("source-first-filtered.framehash"),
         &packet_hash_output,
@@ -557,6 +562,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
         None,
         Some(Arc::clone(&table)),
         Some(origin),
+        None,
     )
     .await
     {
@@ -579,7 +585,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
     .expect("index clock");
     // Independent source census: prove every indexed coded picture and its
     // source PTS, rather than checking the fitted clock against itself.
-    let mut census_args = filtered_packet_hash_args(&source, stream, false);
+    let mut census_args = filtered_packet_hash_args(&source, stream, false, None);
     let limit = census_args
         .iter()
         .position(|arg| arg == "-frames:v")
@@ -1057,7 +1063,7 @@ async fn missing_dts_probe_refuses_retention_lost_by_the_mp4_muxer() {
             .with_parameter_set_retention(retain);
         let hash_output = output(
             &ffmpeg,
-            &filtered_packet_hash_args(source, 0, video.retains_hevc_parameter_sets()),
+            &filtered_packet_hash_args(source, 0, video.retains_hevc_parameter_sets(), None),
         )
         .await;
         let hash =

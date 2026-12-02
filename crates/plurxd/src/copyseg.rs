@@ -677,6 +677,40 @@ impl CopyPicturePipe {
         init: &Init,
         fragment: &fmp4::Fragment,
     ) -> Result<RollingCopySourceClock, &'static str> {
+        self.observe_with(
+            init,
+            fragment,
+            fmp4::video_splice::observe_copy_picture_clock,
+        )
+        .await
+    }
+
+    /// The same binding for a writer that only times samples
+    /// ([`fmp4::video_splice::observe_copy_picture_timing`]).
+    async fn observe_timing(
+        &mut self,
+        init: &Init,
+        fragment: &fmp4::Fragment,
+    ) -> Result<fmp4::video_splice::CopiedPictureClock, &'static str> {
+        self.observe_with(
+            init,
+            fragment,
+            fmp4::video_splice::observe_copy_picture_timing,
+        )
+        .await
+        .map(|bound| bound.clock)
+    }
+
+    async fn observe_with(
+        &mut self,
+        init: &Init,
+        fragment: &fmp4::Fragment,
+        bind: fn(
+            &fmp4::Fragment,
+            &Init,
+            &[plurx_core::segplan::packet_clock::SourcePictureObservation],
+        ) -> Result<fmp4::video_splice::CopiedPictureClock, fmp4::Fmp4Error>,
+    ) -> Result<RollingCopySourceClock, &'static str> {
         let count = init
             .video()
             .and_then(|video| fragment.track(video.id))
@@ -702,8 +736,7 @@ impl CopyPicturePipe {
         })
         .await
         .map_err(|_| "resume_clock_records_late")??;
-        let clock = fmp4::video_splice::observe_copy_picture_clock(fragment, init, &observations)
-            .map_err(|error| {
+        let clock = bind(fragment, init, &observations).map_err(|error| {
             tracing::info!(target: "plurxd::copyseg", %error, samples = count,
                     "native splice copy clock did not match the copied pictures");
             "resume_clock_mismatch"
@@ -1833,6 +1866,9 @@ struct SessionDir {
     split_author: Option<RollingSplitAuthor>,
     #[cfg(target_os = "linux")]
     picture_clock: Option<CopyPicturePipe>,
+    /// The HDR10+ this copy or re-encode writes into each fragment before it
+    /// is segmented (E-3EDECE2CA6).
+    hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
     split_first_index: Option<u64>,
     pending_native_split: Option<PendingNativeSplit>,
     exclusive_native_split: bool,
@@ -1921,6 +1957,7 @@ impl SessionDir {
             split_author: None,
             #[cfg(target_os = "linux")]
             picture_clock: None,
+            hdr10plus: None,
             split_first_index: None,
             pending_native_split: None,
             exclusive_native_split: false,
@@ -2820,30 +2857,69 @@ impl CopyPublicationSink for SessionDir {
         self.first_media_sequence
     }
 
-    #[cfg(target_os = "linux")]
     async fn observe_first_fragment(&mut self, init: &Init, fragment: &fmp4::Fragment) {
-        let Some(split) = self
+        #[cfg(target_os = "linux")]
+        if let Some(split) = self
             .split_inventory
             .as_ref()
             .filter(|split| split.resume_clock_required)
-        else {
-            return;
-        };
-        let clock = match self.picture_clock.take() {
-            Some(mut pipe) => pipe.observe(init, fragment).await,
-            None => Err("resume_clock_pipe_missing"),
-        };
-        match clock {
-            Ok(clock) => {
-                let _ = split.source_clock.set(clock);
-            }
-            Err(reason) => {
-                split.decline_unselected(reason, self.diagnostic_session.as_deref());
-                if split.writer_owns_layout() {
-                    split.settle(reason);
+        {
+            let clock = match self.picture_clock.take() {
+                Some(mut pipe) => pipe.observe(init, fragment).await,
+                None => Err("resume_clock_pipe_missing"),
+            };
+            match clock {
+                Ok(clock) => {
+                    let _ = split.source_clock.set(clock);
                 }
-                self.split_inventory = None;
+                Err(reason) => {
+                    split.decline_unselected(reason, self.diagnostic_session.as_deref());
+                    if split.writer_owns_layout() {
+                        split.settle(reason);
+                    }
+                    self.split_inventory = None;
+                }
             }
+        }
+        // A generated-HDR10+ copy's clock: the resume clock, when one bound,
+        // proved these same pictures; otherwise the pipe was started for it.
+        if self
+            .hdr10plus
+            .as_ref()
+            .is_some_and(|writer| writer.needs_clock())
+        {
+            #[cfg(target_os = "linux")]
+            let bound = match self
+                .split_inventory
+                .as_ref()
+                .and_then(|split| split.source_clock.get())
+            {
+                Some(resume) => Ok(resume.clock.clone()),
+                None => match self.picture_clock.as_mut() {
+                    Some(pipe) => pipe.observe_timing(init, fragment).await,
+                    None => Err("hdr10plus_clock_pipe_missing"),
+                },
+            };
+            #[cfg(not(target_os = "linux"))]
+            let bound: Result<fmp4::video_splice::CopiedPictureClock, &'static str> = {
+                let _ = (init, fragment);
+                Err("hdr10plus_clock_unavailable_here")
+            };
+            let writer = self.hdr10plus.as_mut().expect("checked above");
+            match bound {
+                Ok(clock) => writer.bind(clock),
+                Err(reason) => writer.stop(reason),
+            }
+        }
+    }
+
+    fn rewrites_fragments(&self) -> bool {
+        self.hdr10plus.is_some()
+    }
+
+    async fn rewrite_fragment(&mut self, init: &Init, fragment: &mut fmp4::Fragment) {
+        if let Some(writer) = self.hdr10plus.as_mut() {
+            writer.write(fragment, init).await;
         }
     }
 
@@ -2875,7 +2951,14 @@ impl CopyPublicationSink for SessionDir {
     }
 
     async fn write_segment(&mut self, published: &Published) -> Result<(), PublishError> {
-        SessionDir::write_segment(self, published).await
+        let written = SessionDir::write_segment(self, published).await;
+        // Carriage is claimed only once a segment carrying it has landed.
+        if written.is_ok() {
+            if let Some(writer) = self.hdr10plus.as_mut() {
+                writer.published();
+            }
+        }
+        written
     }
 
     async fn write_endlist(&mut self) -> std::io::Result<()> {
@@ -2951,6 +3034,7 @@ pub(crate) async fn run_observed<R: AsyncRead + Unpin>(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -2970,6 +3054,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     retained: Option<std::sync::Arc<crate::vodserve::retained::RollingCollection>>,
     split_inventory: Option<std::sync::Arc<NativeSplitInventory>>,
     #[cfg(target_os = "linux")] picture_clock: Option<CopyPicturePipe>,
+    hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
     epoch: Option<&crate::transcode::SessionTakeoverStart>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
@@ -3006,6 +3091,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     {
         out.picture_clock = picture_clock;
     }
+    out.hdr10plus = hdr10plus;
     plurx_core::copy_segmenter::run_copy_pipe(
         src,
         &mut out,

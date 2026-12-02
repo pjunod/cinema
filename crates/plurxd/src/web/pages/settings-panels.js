@@ -432,9 +432,99 @@ function libRow(l,status,dv){
       <td class="muted" data-label="Status"><div id="st-${l.id}">${statusText(status[l.id],l.last_scan_at)}</div></td>
       <td class="rowactions"><div class="row" style="flex-wrap:wrap;justify-content:flex-end;gap:5px">
         <button class="ghost sm" onclick="scanLib(${l.id})">Scan</button>
+        ${l.kind==="recordings"?"":`<button type="button" class="ghost sm" onclick="openAddLibraryFile(this)"
+          data-library-id="${esc(l.id_text??l.id)}">Add File</button>`}
         <button class="ghost sm" onclick="refreshLib(${l.id})"${provider?"":' disabled title="This kind of library has no metadata provider"'} title="Re-fetch all metadata & artwork (incl. season posters)">Refresh art</button>
         <button class="ghost sm" aria-expanded="${open?"true":"false"}"${open?` aria-controls="libdrawer-${l.id}"`:""} onclick="openLibDrawer(${l.id})">Configure ${open?"⌃":"⌄"}</button></div></td></tr>${open?libDrawerHtml(l,dv):""}`;
 }
+
+function openAddLibraryFile(button){
+  const id=button.dataset.libraryId;
+  const library=SETTINGS_DATA?.libs?.find(l=>String(l.id_text??l.id)===id);
+  if(!library) return;
+  const url=`/libraries/${encodeURIComponent(id)}/files`;
+  const roots=(library.paths||[]).map(path=>`<code>${esc(path)}</code>`).join(", ");
+  const dialog=curationDialog("add-library-file","Add File",`
+    <form>
+      <p class="hint">Add one file to ${esc(library.name)} using its absolute path on the Cinema server.</p>
+      <label>File path <input name="path" type="text" autocomplete="off" spellcheck="false"
+        autocapitalize="off" required autofocus></label>
+      ${roots?`<p class="hint">Library folders: ${roots}</p>`:""}
+      <p data-file-status role="status"></p>
+      <p data-file-error class="err" role="alert"></p>
+      <div class="row" style="justify-content:flex-end">
+        <a data-open-item hidden>Open item</a>
+        <button type="submit" class="primary sm">Add File</button>
+      </div>
+    </form>`);
+  const form=dialog.querySelector("form");
+  const input=/** @type {HTMLInputElement} */(form.elements.namedItem("path"));
+  const submit=/** @type {HTMLButtonElement} */(form.querySelector('button[type="submit"]'));
+  const status=form.querySelector("[data-file-status]");
+  const error=form.querySelector("[data-file-error]");
+  const link=/** @type {HTMLAnchorElement} */(form.querySelector("[data-open-item]"));
+  const controller=new AbortController();
+  const signal=controller.signal;
+  dialog.addEventListener("close",()=>controller.abort(),{once:true});
+  let requestId="";
+  form.addEventListener("submit",async event=>{
+    event.preventDefault();
+    if(submit.disabled) return;
+    const path=input.value;
+    if(!requestId&&!path.trim()){
+      error.textContent="Enter the absolute path as the Cinema server sees it.";
+      return;
+    }
+    submit.disabled=true;
+    input.readOnly=true;
+    status.textContent=requestId?"Checking scan…":"Adding file…";
+    error.textContent="";
+    const check=()=>api(`${url}/requests/${encodeURIComponent(requestId)}?wait_ms=5000`,{signal});
+    try{
+      let result=requestId?await check():await api(url,{method:"POST",body:{path},signal});
+      for(let attempt=0;dialog.open&&result.status==="queued"&&attempt<12;attempt++){
+        requestId=result.request_id;
+        status.textContent="Waiting for Cinema to index the file…";
+        await new Promise(resolve=>setTimeout(resolve,1000));
+        if(!dialog.open) return;
+        result=await check();
+      }
+      if(!dialog.open) return;
+      if(result.status==="queued"){
+        status.textContent="Cinema is still working. You can check again or follow the scan in Activity.";
+        return;
+      }
+      requestId="";
+      const file=result.files?.[0];
+      if(file?.state!=="placed"){
+        status.textContent="";
+        error.textContent=file?.reason||(file?.state==="missing"
+          ?"The file disappeared before Cinema could scan it.":"Cinema could not index this file.");
+        return;
+      }
+      status.textContent="File added to the library.";
+      if(result.item_id_text){
+        link.href=`#/item/${encodeURIComponent(result.item_id_text)}`;
+        link.hidden=false;
+      }
+      submit.hidden=true;
+      settingsTick();
+    }catch(e){
+      if(!dialog.open) return;
+      if(e.status===404||["scan_failed","cancelled","path_unreadable"].includes(e.code)){
+        requestId="";
+      }
+      status.textContent="";
+      error.textContent=e.message;
+    }finally{
+      const added=submit.hidden===true;
+      input.readOnly=!!requestId||added;
+      submit.disabled=added;
+      submit.textContent=requestId?"Check status":"Add File";
+    }
+  });
+}
+
 function librariesPanel(libs,status,settings,dv){
   const rows=libs.map(l=>libRow(l,status,dv)).join("")||(LIB_DRAWER==="new"?"":`<tr><td colspan="5" class="muted">No libraries yet.</td></tr>`);
   const tools=`${libs.length?`<button class="ghost sm" onclick="scanAll()" title="Scan every library for new & changed files">Scan all</button>

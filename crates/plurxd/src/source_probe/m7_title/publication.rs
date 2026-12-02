@@ -404,6 +404,9 @@ impl FittedPublication {
             retain_hevc_parameter_sets: self.video.retains_hevc_parameter_sets(),
             start_entry: start,
             policy: self.policy,
+            // A fitted Dolby Vision copy: no HDR10+ is carried or generated.
+            hdr10plus: None,
+            hdr10plus_copy: None,
         };
         let output = vodgen::run(
             std::io::Cursor::new(consumed).chain(source),

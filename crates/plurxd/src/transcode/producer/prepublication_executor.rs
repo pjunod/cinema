@@ -696,6 +696,7 @@ pub(super) async fn spawn_copy_reader_owner(
     video: plurx_core::transcode::CopyVideoOptions,
     grants: Option<crate::copyseg::WriteGrants>,
     #[cfg(target_os = "linux")] picture_clock: Option<crate::copyseg::CopyPicturePipe>,
+    hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
 ) -> Result<(), String> {
     let registry_owner = Arc::clone(&session);
     let mut registered = registry_owner.copy_reader_task.lock().await;
@@ -790,6 +791,7 @@ pub(super) async fn spawn_copy_reader_owner(
                 native_split,
                 #[cfg(target_os = "linux")]
                 picture_clock,
+                hdr10plus,
                 epoch.as_ref(),
                 cancellation,
             )

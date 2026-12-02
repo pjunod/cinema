@@ -6,7 +6,7 @@
 
 - **What this is:** Every endpoint plurxd serves and which credential authorizes it; the specification is this file (no OpenAPI document exists), written from the routers and handlers on 2026-10-26.
 - **Where it stands:**
-  - Live reference; maintained with behavior changes. The intro states the merged route inventory as of 2026-11-20.
+  - Live reference; maintained with behavior changes. The intro states the merged route inventory as of 2026-12-01.
 - **Read further only for:**
   - the five surfaces and credentials: `## 1. Surfaces — five things on one port`; `## 2. Authentication — two bearer kinds and five capabilities`
   - error envelopes: `## 3. Errors — three envelopes, and the gates that answer first`
@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-30, plurx has 454 routes declared by the ordinary listener's
+As of 2026-12-01, plurx has 457 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 454 routes across the registered routers.
+plurx has 457 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -396,7 +396,7 @@ families. No `/api/v1/cluster/*` path matches either.
 | GET | `/api/v1/features` | bearer | Which optional sections to list in navigation: `live_tv`, `recordings` (the DVR switch), `shared_libraries`, `library_channels`. Presentation only — the routes stay reachable |
 | GET | `/api/v1/me/devices` | bearer | This account's bounded token inventory; eight-hex digest prefixes only, plus `expires_at` (null while sign-ins do not expire) and `expired` |
 | DELETE | `/api/v1/me/devices/{prefix}` | bearer | Revokes one other device through the cluster revocation fence; the current device must use logout |
-| GET | `/api/v1/playback/devices` | bearer, or scoped key `playback:read` | Signed-in devices with the capabilities each last sent on a `POST /files/{id}/decision` that succeeded: `devices[{id (token prefix), user, device, client, last_seen_at, recorded_at (when the abilities last changed), hdr{dolby_vision, dv_profiles, fel, profile5, hdr10, hlg, hdr10plus}}]`, most recently used first. A user sees their own (at most 256); the key sees every account's (at most 1024), for Curator's HDR ranking (Curator ADR 0031). The record is a row owned by the native login token (`playback_device_caps_r1`, foreign keys cascading from `tokens` and `users`): logout, `DELETE /me/devices/{prefix}`, a password reset and deleting the user remove it with the token; an idle-expired sign-in is not listed. A handoff token and a Jellyfin login record nothing; volatile fields (client build and user agent, window size, peak provenance, learned-limit wording) are not kept, and a document over 16 KiB is not kept |
+| GET | `/api/v1/playback/devices` | bearer, or scoped key `playback:read` | Signed-in devices with the capabilities each last sent on a `POST /files/{id}/decision` that succeeded: `devices[{id (token prefix), user, device, client, last_seen_at, recorded_at (when the abilities last changed), hdr{dolby_vision, dv_profiles, fel, profile5, hdr10, hlg, peak_nits_bucket, hdr10plus}}]`, most recently used first. `peak_nits_bucket` is the HDR10 target bucket of the display's reported peak (null when none was reported); `hdr10plus` is the display's own HDR10+ claim (null when the client cannot ask). A user sees their own (at most 256); the key sees every account's (at most 1024), for Curator's HDR ranking (Curator ADR 0031). The record is a row owned by the native login token (`playback_device_caps_r1`, foreign keys cascading from `tokens` and `users`): logout, `DELETE /me/devices/{prefix}`, a password reset and deleting the user remove it with the token; an idle-expired sign-in is not listed. A handoff token and a Jellyfin login record nothing; volatile fields (client build and user agent, window size, peak provenance, learned-limit wording) are not kept, and a document over 16 KiB is not kept |
 | GET | `/api/v1/users` | admin | Every user; never any password hash |
 | POST | `/api/v1/users` | admin | Creates a user |
 | PUT | `/api/v1/users/{id}` | admin | Sets password and/or admin flag |
@@ -604,7 +604,10 @@ false and saves regardless of readiness. Its Developer item reports helper and
 HDR10-E preference, active processed-root peak reports, title-scan eligibility
 counts and per-bucket live media versus retained-cache bytes. Display caps accept
 optional integer `display.max_nits` and optional `display.peak_source` (`platform`
-or `viewer`); no display minimum is collected. Unknown/out-of-range peaks keep
+or `viewer`); no display minimum is collected. Optional boolean
+`display.hdr10plus` says whether the display applies HDR10+ dynamic metadata
+(Android reads it from the display's HDR types; browsers and Apple cannot ask
+and omit it). It is diagnostic only and never changes the route. Unknown/out-of-range peaks keep
 the master grade. See [the targeting contract](streaming/DISPLAY-TARGETED-DV-BUILD.md#server-phase-1).
 
 The Developer readiness item `macos_hevc_output` reports
@@ -1052,6 +1055,8 @@ node does not hold, `409` while a session is reading the published artifact.
 | DELETE | `/api/v1/libraries/{id}` | admin | Deletes the library |
 | PUT | `/api/v1/libraries/{id}/schedule` | admin | Sets automatic intervals without scanning |
 | POST | `/api/v1/libraries/{id}/scan` | admin | Starts a background scan |
+| POST | `/api/v1/libraries/{id}/files` | admin | Index one existing server-side file under this library |
+| GET | `/api/v1/libraries/{id}/files/requests/{request_id}` | admin | Read the result of an Add File request |
 | POST | `/api/v1/libraries/{id}/identity-repairs/preview` | admin | Builds one bounded, catalogue-only duplicate-show repair preview |
 | GET | `/api/v1/libraries/{id}/identity-repairs/{plan_id}` | admin who created the preview | Reads the node-local preview/apply status |
 | POST | `/api/v1/libraries/{id}/identity-repairs/{plan_id}/apply` | admin who created the preview | Applies the exact fingerprinted plan under the library scan lease |
@@ -1062,6 +1067,8 @@ node does not hold, `409` while a session is reading the published artifact.
 | GET | `/api/v1/scan/requests/{id}` | scoped key: `status:read`, or the creating `scan:trigger` key | Polls one targeted-scan request |
 | GET | `/api/v1/items/{id}` | bearer | Item detail: item, ancestors, children, files, editions, reading. Each video file carries its Dolby Vision record (`dv_profile`, `dv_level`, `dv_bl_compat_id`, `dv_el_present`, and `dv_el_kind` `fel`/`mel` once the complete-title scan found it), `dv_facts` (those facts as the one line every client shows as sent, e.g. "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base"). How a version plays on the caller's own device is `POST /files/{id}/picture`; the item route no longer lists every signed-in device |
 | PATCH | `/api/v1/items/{id}` | admin | Hand-edits metadata — **home libraries only** |
+| GET | `/api/v1/items/{id}/fix-match` | admin | Look up TMDB candidates for a movie or series |
+| POST | `/api/v1/items/{id}/fix-match` | admin | Apply a verified TMDB match to a movie or series |
 | POST | `/api/v1/items/{id}/reanalyze` | admin | Re-runs ffprobe over every file on the item |
 | POST | `/api/v1/items/{id}/m7/reevaluate` | admin | Clears eligible settled M7 outcomes for the idle sweep. Returns 409 without M7 configuration. |
 | POST | `/api/v1/items/{id}/refresh-artwork` | admin | Forces an artwork re-fetch for the item and its ancestors |
@@ -1190,6 +1197,17 @@ serializer drops it and includes a `future_server_field` in `server`, so
 clients must tolerate both absent-optional and unknown-extra keys.
 
 ### 6.3 The targeted-scan seam
+
+Cinema's **Settings → Libraries → Add File** uses the admin route
+`POST /api/v1/libraries/{id}/files` with `{"path":"/media/movies/Film.mkv"}`.
+Supply an absolute path to an existing regular file in the selected library.
+Cinema indexes that file in place and uses the library's normal naming rules.
+The response is `202` with `status: "queued"` and `request_id`, or `200` with
+`status: "scanned"` and a one-file report in `files`. A `placed` result
+includes a top-level `item_id_text` for opening the resulting item. A
+`skipped` or `missing` result means Cinema did not index the file. Poll
+`GET /api/v1/libraries/{id}/files/requests/{request_id}` for the same result.
+The optional `wait_ms` query parameter limits how long to wait for completion.
 
 `POST /api/v1/scan` is how Curator says "index exactly this path". It is
 deliberately **not** under `/libraries/{id}`: the caller knows a filesystem
@@ -1447,6 +1465,16 @@ production catalogue repair by itself.
 and show items are owned by their metadata agent, and a hand edit would be
 overwritten by the next refresh. Its fields are doubly optional — absent means
 "leave alone", `null` means "clear".
+
+**Fix Match** is an admin action for TMDB-backed movie and series entries.
+`GET /api/v1/items/{id}/fix-match?query=Film&year=2021` returns up to eight
+candidates with `tmdb_id`, `title`, and `year`. The year is optional.
+`?tmdb_id=1234` looks up one candidate by ID. Apply the selection with
+`POST /api/v1/items/{id}/fix-match` and a body such as
+`{"tmdb_id":1234,"expected_tmdb_id":null}`. Set `expected_tmdb_id` to the ID
+the item currently displays, or `null` for an unmatched item. A stale ID
+returns 409. The item retains its file associations and watch history, and
+the response includes the selected match and `metadata_needs_refresh`.
 
 `POST /items/{id}/reanalyze` re-runs ffprobe over **every** file on the item,
 not only the failed ones, synchronously, and returns
@@ -2144,6 +2172,18 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   carries its own, in its create response and in the `prepare` control action
   that announces it. The route comes from the selected processing plan, so a
   processed-HDR10 play is described as one before its first window report.
+- `hdr10plus` (omitted for a title the scan did not find HDR10+, unless its
+  re-encode carries generated HDR10+) is the Playback info `HDR10+ metadata`
+  row: `{delivered: {carried, text}, for_display: {carried, text}}`.
+  `delivered` says whether the stream carries ST 2094-40 metadata: copied from
+  the file, carried into a re-encode (VOD encodings of the HDR10 grade),
+  generated by plurx from a Dolby Vision title's base-layer pictures (one set
+  per shot, for a display that reported no peak), or not carried with the
+  reason.
+  `for_display` follows the client's `display.hdr10plus`, and never claims the
+  metadata reaches a display that was not sent it. Omitted for a re-encode
+  whose owner is another node, which cannot say whether it carries it.
+  Clients render each sub-row's `text` in that order.
 
 | Status | Code | When |
 |---|---|---|

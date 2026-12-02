@@ -87,6 +87,8 @@ data class DisplayCaps(
     val presentation_target: PresentationTarget? = null,
     val max_nits: Int? = null,
     val peak_source: DisplayPeakSource? = null,
+    /** The display lists HDR10+ among its HDR types. Diagnostic only on the server. */
+    val hdr10plus: Boolean? = null,
 )
 
 /** A live playback retains even Unknown while other display facts refresh. */
@@ -304,6 +306,7 @@ internal fun capsDocument(
             dolby_vision = HdrType.DOLBY_VISION in hdrTypes,
             max_nits = peak?.nits,
             peak_source = peak?.source,
+            hdr10plus = HdrType.HDR10_PLUS in hdrTypes,
         ),
         audio_sinks = audioSinks,
     )

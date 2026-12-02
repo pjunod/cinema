@@ -26,6 +26,7 @@ pub mod dv_refit_title;
 pub mod dvconvert;
 mod encoder;
 mod enhancement_rate;
+pub mod hdr10plus_scan;
 pub mod health;
 pub mod hevc_census;
 mod hevc_scan;
@@ -34,10 +35,12 @@ pub mod manifest;
 mod pipeline;
 pub mod progress;
 mod recipe;
+pub mod rolling_hdr10plus;
 pub mod split_master;
 pub mod truehd;
 mod vod;
 mod vod_copy_layout;
+pub mod vod_hdr10plus;
 
 pub use avc_qualification::QualifiedSdrAvc;
 pub use decode::{
@@ -501,6 +504,7 @@ pub struct CopyVideoOptions {
     promote_hevc_parameter_sets: bool,
     dv_convert: bool,
     dv_refit_digest: Option<[u8; 32]>,
+    hdr10plus_generated_digest: Option<[u8; 32]>,
     retain_hevc_parameter_sets: bool,
     packet_clock_timescale: Option<u32>,
 }
@@ -513,6 +517,7 @@ impl CopyVideoOptions {
             promote_hevc_parameter_sets: false,
             dv_convert: false,
             dv_refit_digest: None,
+            hdr10plus_generated_digest: None,
             retain_hevc_parameter_sets: false,
             packet_clock_timescale: None,
         }
@@ -590,6 +595,7 @@ impl CopyVideoOptions {
         }
         if convert {
             self.preserve_dolby_vision = true;
+            self.hdr10plus_generated_digest = None;
         }
         self
     }
@@ -607,6 +613,25 @@ impl CopyVideoOptions {
 
     pub const fn dolby_vision_refit(self) -> Option<[u8; 32]> {
         self.dv_refit_digest
+    }
+
+    /// Write the per-shot HDR10+ a Dolby Vision title's scan generated
+    /// (`store::hdr10plus_generated`) into a stripped copy's samples, for a
+    /// display with no known peak. Only a stripping copy takes it: one that
+    /// keeps or converts the RPUs is Dolby Vision, not HDR10. Like the refit
+    /// digest it is an output-affecting fact, so it reaches the index
+    /// identity and gives the carrying copy its own index.
+    pub const fn with_hdr10plus_generated(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.hdr10plus_generated_digest = if self.preserve_dolby_vision || self.dv_convert {
+            None
+        } else {
+            digest
+        };
+        self
+    }
+
+    pub const fn hdr10plus_generated(self) -> Option<[u8; 32]> {
+        self.hdr10plus_generated_digest
     }
 
     pub fn from_probe(
@@ -1768,6 +1793,28 @@ pub fn hls_args(plan: &ResolvedTranscode, execution: &TranscodeExecution) -> Vec
 /// while their baseline-only helper keeps freezing the pre-M2 token vectors.
 pub fn hls_args_for_plan(plan: &ResolvedTranscode, execution: &TranscodeExecution) -> Vec<String> {
     rolling_args_for_plan(plan, execution, RollingMuxer::Hls)
+}
+
+/// The rolling fMP4 re-encode recipe for a fixture title, without a resolved
+/// plan: the same builder, the same timestamps and muxer flags.
+#[cfg(any(test, feature = "fixtures"))]
+pub fn fixture_rolling_fmp4_args(
+    source: &MediaFile,
+    encoder: Encoder,
+    options: &TranscodeOptions,
+) -> Vec<String> {
+    hls_args_inner(
+        Some(source),
+        &source.path.to_string_lossy(),
+        encoder,
+        options,
+        Pacing::unpaced(),
+        "unused",
+        Some(false),
+        None,
+        DiagnosticLogging::Legacy,
+        RollingMuxer::FragmentedMp4,
+    )
 }
 
 /// Preserve the admitted movie graph and keyframe cadence while sending whole

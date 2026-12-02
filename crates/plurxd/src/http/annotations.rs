@@ -179,8 +179,11 @@ async fn stored_or_fetched_ratings(state: &AppState, item: &Item) -> Result<Vec<
         };
         match fetch_item_ratings((&title).into(), providers, previous.as_ref(), now).await {
             Ok(fresh) => {
-                task_state.store.put_item_ratings(title.id, &fresh).await?;
-                Ok(fresh.ratings)
+                if task_state.store.put_item_ratings(&title, &fresh).await? {
+                    Ok(fresh.ratings)
+                } else {
+                    Ok(Vec::new())
+                }
             }
             Err(error) => {
                 tracing::info!(item_id = title.id, %error, "ratings fetch failed; serving stored scores");
@@ -194,10 +197,9 @@ async fn stored_or_fetched_ratings(state: &AppState, item: &Item) -> Result<Vec<
                         omdb_consulted: false,
                         ratings: kept.clone(),
                     };
-                    task_state
-                        .store
-                        .put_item_ratings(title.id, &attempt)
-                        .await?;
+                    if !task_state.store.put_item_ratings(&title, &attempt).await? {
+                        return Ok(Vec::new());
+                    }
                 }
                 Ok::<_, plurx_core::error::StoreError>(kept)
             }

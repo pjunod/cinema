@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.optional-fel-retry-runway"
+commits = ["f5eb17be9a1e47a970da0513b1635f9d45d87681"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
+source_anchor = "!successorIsBuffered(bufferedThroughForRetryMs, retryTarget)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RendezvousModelTest.kt"
+test_anchor = "fun optionalEnhancementKeepsItsParkUntilTheRetryHasLoadedRunway()"
