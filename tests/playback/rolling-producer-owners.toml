@@ -3174,7 +3174,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/decode_facts/tests.rs" = 1
 "crates/plurxd/src/decoder_health.rs" = 12
 "crates/plurxd/src/decoder_health/owned_drain_tests.rs" = 11
-"crates/plurxd/src/desktop_control.rs" = 6
+"crates/plurxd/src/desktop_control.rs" = 7
 "crates/plurxd/src/diagnostics.rs" = 2
 "crates/plurxd/src/discovery.rs" = 3
 "crates/plurxd/src/dv_disk.rs" = 17
@@ -3207,6 +3207,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/http/developer.rs" = 6
 "crates/plurxd/src/http/dvr.rs" = 1
 "crates/plurxd/src/http/extract.rs" = 3
+# Fix Match owns the scan and artwork leases through publication and release.
+"crates/plurxd/src/http/fix_match.rs" = 1
 "crates/plurxd/src/http/hls/control.rs" = 5
 "crates/plurxd/src/http/hls/create.rs" = 10
 "crates/plurxd/src/http/hls/link_receipts.rs" = 2
@@ -3239,7 +3241,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/http/remote/invitations/flow_tests.rs" = 1
 "crates/plurxd/src/http/remote/owner.rs" = 1
 "crates/plurxd/src/http/remote/tests.rs" = 3
-"crates/plurxd/src/http/scan.rs" = 2
+# The Add File handler joins its blocking path validation before admitting its request.
+"crates/plurxd/src/http/scan.rs" = 3
 "crates/plurxd/src/http/shared_artwork.rs" = 4
 "crates/plurxd/src/http/shared_library/tests.rs" = 9
 "crates/plurxd/src/http/shared_receiver_assets.rs" = 2
@@ -3306,7 +3309,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/prodrun/owned/tests.rs" = 1
 "crates/plurxd/src/prodrun/physical/tests.rs" = 1
 "crates/plurxd/src/progress.rs" = 1
-"crates/plurxd/src/renditiondir/owned_publication.rs" = 1
+# One registered ordinary operation awaits its two blocking phases and
+# holds the publication permit wait off the blocking pool.
+"crates/plurxd/src/renditiondir/owned_publication.rs" = 4
 "crates/plurxd/src/renditiondir/owned_writes_tests.rs" = 3
 "crates/plurxd/src/resource_runtime.rs" = 1
 "crates/plurxd/src/scratch_ledger.rs" = 1
@@ -3407,7 +3412,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/transcode/tests/source_actor.rs" = 14
 "crates/plurxd/src/transcoder_optimization.rs" = 1
 "crates/plurxd/src/vod/driver.rs" = 6
-"crates/plurxd/src/vod/generation.rs" = 7
+# The staged ordinary writer regression joins its spawned continuation.
+"crates/plurxd/src/vod/generation.rs" = 8
 "crates/plurxd/src/vod/init.rs" = 1
 "crates/plurxd/src/vod/preparation_storage.rs" = 1
 "crates/plurxd/src/vod/processed_terminal.rs" = 1
@@ -5075,7 +5081,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/decode_facts/tests.rs" = 6
 "crates/plurxd/src/decoder_health.rs" = 3
 "crates/plurxd/src/decoder_health/owned_drain_tests.rs" = 2
-"crates/plurxd/src/desktop_control.rs" = 5
+"crates/plurxd/src/desktop_control.rs" = 15
 "crates/plurxd/src/diagnostics.rs" = 2
 "crates/plurxd/src/diagnostics_snapshot_tests.rs" = 2
 "crates/plurxd/src/discovery.rs" = 14
@@ -5112,6 +5118,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/direct_start_failure_tests.rs" = 6
 "crates/plurxd/src/http/extract.rs" = 2
 "crates/plurxd/src/http/file_grants.rs" = 1
+# Fix Match bounds its initial provider enrichment while holding the two leases.
+"crates/plurxd/src/http/fix_match.rs" = 1
 "crates/plurxd/src/http/hls/candidate_recovery.rs" = 5
 "crates/plurxd/src/http/hls/context.rs" = 1
 "crates/plurxd/src/http/hls/control.rs" = 16
@@ -5358,7 +5366,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/vod/driver.rs" = 6
 "crates/plurxd/src/vod/finite_finalizer.rs" = 4
 "crates/plurxd/src/vod/finite_software.rs" = 12
-"crates/plurxd/src/vod/generation.rs" = 3
+# The single-worker regression bounds its manifest-held cached read.
+"crates/plurxd/src/vod/generation.rs" = 4
 "crates/plurxd/src/vod/generation/owner.rs" = 1
 "crates/plurxd/src/vod/init.rs" = 1
 "crates/plurxd/src/vod/preparation_storage.rs" = 3

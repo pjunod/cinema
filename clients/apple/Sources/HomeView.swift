@@ -388,13 +388,17 @@ private struct HomeDashboard: View {
         }
         .background(Palette.bg.ignoresSafeArea())
         .task(id: featurePresentation.requestedItemID) {
-            guard let id = featurePresentation.requestedItemID else { return }
-            defer { featurePresentation.requestedItemID = nil }
+            guard let request = featurePresentation.request else { return }
+            defer { featurePresentation.finishRequest() }
             do {
-                let detail = try await model.itemDetail(id)
+                let detail = try await model.itemDetail(request.itemID)
                 guard !Task.isCancelled else { return }
-                if let context = TvHomeLayoutPolicy.playbackContext(detail) { featurePresentation.play = context }
-                else { featurePresentation.error = "This title has no playable video file." }
+                if var context = TvHomeLayoutPolicy.playbackContext(detail) {
+                    context.initialCapabilities = request.capabilities
+                    featurePresentation.play = context
+                } else {
+                    featurePresentation.error = "This title has no playable video file."
+                }
             } catch {
                 if !Task.isCancelled { featurePresentation.error = error.localizedDescription }
             }
@@ -410,6 +414,7 @@ private struct HomeDashboard: View {
                 itemId: context.itemId, fileId: context.fileId, startMs: context.startMs,
                 durationMs: context.durationMs, title: context.title, subtitle: context.subtitle,
                 year: context.year, airDate: context.airDate, overview: context.overview,
+                initialCapabilities: context.initialCapabilities,
                 onPlayNext: { featurePresentation.play = $0 }
             ).id(context.id).environmentObject(model)
         }

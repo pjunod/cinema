@@ -29,6 +29,10 @@
          lists it for TV too. -->
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
+    <!-- The merged Play Services code-scanner activity is portrait-locked, which
+         makes Play imply a required android.hardware.screen.portrait. Google TVs
+         advertise only landscape, so without this Play reports them incompatible. -->
+    <uses-feature android:name="android.hardware.screen.portrait" android:required="false" />
 
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />

@@ -5002,6 +5002,7 @@ impl TranscodeManager {
                         Some(&executable.digest),
                         Some(&engine.digest),
                         raster,
+                        req.audio_delivery.as_ref(),
                     );
                     if !source.unchanged().await {
                         return Err(vod_refusal_error(
@@ -7484,6 +7485,12 @@ impl TranscodeManager {
             // copy stays a copy, at the rung the viewer was already watching.
             kind
         };
+
+        // HTTP reconciliation ran while this was still a copy. A rolling
+        // encode must resolve its own audio from the ordinary client claim.
+        if matches!(normalized.kind, SessionKind::Transcode { .. }) {
+            normalized.discard_muxed_audio();
+        }
 
         if normalized
             .vod_copy_layout

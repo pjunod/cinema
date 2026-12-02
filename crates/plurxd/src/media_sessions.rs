@@ -1993,6 +1993,8 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         video,
         audio,
         audio_sinks,
+        hls_audio_sample_entries,
+        hls_audio_sinks,
         containers,
         transports,
         progressive_hevc_sample_entries,
@@ -2046,17 +2048,20 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
     }
     bytes = bytes
         .checked_add(requested_string_vec_bytes(audio)?)?
-        .checked_add(requested_vec_bytes(audio_sinks)?)?;
-    for sink in audio_sinks {
-        let plurx_core::playback::AudioSink {
-            codec,
-            max_channels: _,
-            passthrough: _,
-            sample_rates_hz,
-        } = sink;
-        bytes = bytes
-            .checked_add(codec.capacity())?
-            .checked_add(requested_vec_bytes(sample_rates_hz)?)?;
+        .checked_add(requested_string_vec_bytes(hls_audio_sample_entries)?)?;
+    for sinks in [audio_sinks, hls_audio_sinks] {
+        bytes = bytes.checked_add(requested_vec_bytes(sinks)?)?;
+        for sink in sinks {
+            let plurx_core::playback::AudioSink {
+                codec,
+                max_channels: _,
+                passthrough: _,
+                sample_rates_hz,
+            } = sink;
+            bytes = bytes
+                .checked_add(codec.capacity())?
+                .checked_add(requested_vec_bytes(sample_rates_hz)?)?;
+        }
     }
     for values in [containers, transports, subtitle_overlays] {
         bytes = bytes.checked_add(requested_string_vec_bytes(values)?)?;

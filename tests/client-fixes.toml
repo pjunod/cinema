@@ -78,7 +78,7 @@ test_anchor = "fun aiSubtitleStartEncodesTheRequiredEnglishTarget()"
 id = "apple.hdr-display-peak"
 commits = ["65253f480cab077da7fbcb100a82b49852d02f03"]
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "let snapshot = Caps.snapshot(displayPeak: hdrDisplayPeak)"
+source_anchor = "let snapshot = initialCapabilities ?? Caps.snapshot(displayPeak: hdrDisplayPeak)"
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "func testPlaybackDecisionSendsThePeakOfTheInjectedSettings()"
 
@@ -8906,7 +8906,7 @@ test_anchor = "fun onlyTheFinitePlayerTunnelsSoASuccessorNeverTakesTheIncumbents
 id = "android.rendezvous-floor-at-successor-origin"
 commits = ["e4cc25697a13d35b9d3d161262c75859b78155a0"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
-source_anchor = "val target = maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)"
+source_anchor = "return maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/RendezvousModelTest.kt"
 test_anchor = "fun aSuccessorStagedAheadIsMetAtItsOwnStart()"
 

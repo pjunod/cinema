@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      main_run_id:
+        type: string
+        description: Completed Forgejo ci.yml run ID for exact post-merge coverage
+        required: false
+        default: ""
 
 concurrency:
   group: coverage-main
@@ -33,6 +39,7 @@ jobs:
       - name: Publish the coverage for this exact landing
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          COVERAGE_MAIN_RUN_ID: ${{ inputs.main_run_id }}
         run: python3 -m validation.coverage_publication
       - name: Restore persistent runner workspace ownership
         if: always()

@@ -3,6 +3,38 @@
 //! This local I/O fact is not durable acquisition or asset-close authority.
 use super::*;
 
+/// Permission to publish one completed ordinary write. Losing this token
+/// releases the worker to discard its exact temporary and original grant.
+#[cfg(unix)]
+pub(crate) struct StagedOrdinarySegment<'a> {
+    permit: tokio::sync::oneshot::Sender<()>,
+    pending: tokio::sync::MutexGuard<'a, Option<PendingWrite>>,
+    index: u32,
+    len: u64,
+}
+
+#[cfg(unix)]
+impl StagedOrdinarySegment<'_> {
+    pub(crate) async fn publish(self, manifest: &mut Manifest, at_ms: i64) -> io::Result<()> {
+        let Self {
+            permit,
+            mut pending,
+            index,
+            len,
+        } = self;
+        if manifest.state(index).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "segment is outside the plan",
+            ));
+        }
+        let _ = permit.send(());
+        join_pending_write(&mut pending).await?;
+        manifest.materialize(index, len, at_ms);
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 impl PendingWrites {
     #[cfg(test)]
@@ -81,6 +113,25 @@ fn start_publication(
     start_reserved_publication(owner, directory, name, bytes, None)
 }
 
+#[cfg(unix)]
+fn register_native(
+    owner: &PendingWrites,
+    directory: PathBuf,
+    name: &str,
+    bytes: Vec<u8>,
+) -> io::Result<std::sync::Arc<std::sync::Mutex<native_publication::PublicationIo>>> {
+    owner.check_native_result()?;
+    let mut retained = owner
+        .native
+        .lock()
+        .map_err(|_| io::Error::other("native publication owner poisoned"))?;
+    let next = std::sync::Arc::new(std::sync::Mutex::new(
+        native_publication::PublicationIo::new(directory, name, bytes)?,
+    ));
+    *retained = Some(std::sync::Arc::clone(&next));
+    Ok(next)
+}
+
 fn start_reserved_publication(
     owner: std::sync::Arc<PendingWrites>,
     directory: PathBuf,
@@ -90,19 +141,7 @@ fn start_reserved_publication(
 ) -> io::Result<(PendingWrite, std::sync::mpsc::Sender<()>)> {
     let publication_bytes = bytes.len() as u64;
     #[cfg(unix)]
-    let native = {
-        owner.check_native_result()?;
-        let mut retained = owner
-            .native
-            .lock()
-            .map_err(|_| io::Error::other("native publication owner poisoned"))?;
-
-        let next = std::sync::Arc::new(std::sync::Mutex::new(
-            native_publication::PublicationIo::new(directory, name, bytes)?,
-        ));
-        *retained = Some(std::sync::Arc::clone(&next));
-        next
-    };
+    let native = register_native(&owner, directory, name, bytes)?;
     #[cfg(not(unix))]
     let (tmp, destination) = (
         directory.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4())),
@@ -153,6 +192,81 @@ fn start_reserved_publication(
 }
 
 impl RenditionDir {
+    /// Register the real ordinary writer before it starts and keep it owned
+    /// while the generation rechecks permission to publish the result.
+    #[cfg(unix)]
+    pub(crate) async fn stage_ordinary_segment(
+        &self,
+        index: u32,
+        bytes: Vec<u8>,
+        reservation: Option<crate::playback_cache::CacheReservation>,
+    ) -> io::Result<StagedOrdinarySegment<'_>> {
+        if self.is_finite() {
+            return Err(io::Error::other(
+                "finite output cannot use ordinary staging",
+            ));
+        }
+        let len = bytes.len() as u64;
+        let mut pending = self.writes.pending.lock().await;
+        join_pending_write(&mut pending).await?;
+        let owner = std::sync::Arc::clone(&self.writes);
+        let native = register_native(
+            &owner,
+            self.dir.clone(),
+            &segment_name(u64::from(index)),
+            bytes,
+        )?;
+        let (release, entry) = tokio::sync::oneshot::channel();
+        let (ready, staged) = tokio::sync::oneshot::channel();
+        let (permit, publication) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _owner = owner;
+            entry.await.map_err(io::Error::other)?;
+            let (native, reservation) = tokio::task::spawn_blocking(move || {
+                {
+                    let mut writer = native
+                        .lock()
+                        .map_err(|_| io::Error::other("native publication inventory unknown"))?;
+                    writer.acquire()?;
+                    writer.stage_ordinary()?;
+                }
+                Ok::<_, io::Error>((native, reservation))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            // Holding a blocking worker here can stop a manifest reader's
+            // filesystem open, which in turn stops this publication permit.
+            let publish = ready.send(()).is_ok() && publication.await.is_ok();
+            tokio::task::spawn_blocking(move || {
+                let mut writer = native
+                    .lock()
+                    .map_err(|_| io::Error::other("native publication inventory unknown"))?;
+                if !publish {
+                    return writer.discard_ordinary_stage();
+                }
+                writer.publish_acquired()?;
+                if let Some(reservation) = reservation {
+                    reservation.commit(len);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(io::Error::other)?
+        });
+        *pending = Some(PendingWrite { task });
+        let _ = release.send(());
+        if staged.await.is_err() {
+            join_pending_write(&mut pending).await?;
+            return Err(io::Error::other("ordinary publication did not stage"));
+        }
+        Ok(StagedOrdinarySegment {
+            permit,
+            pending,
+            index,
+            len,
+        })
+    }
+
     #[cfg(test)]
     pub(super) async fn publish_owned(&self, name: &str, bytes: Vec<u8>) -> io::Result<()> {
         self.publish_owned_with(name, bytes, true).await

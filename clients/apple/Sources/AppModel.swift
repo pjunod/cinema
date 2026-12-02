@@ -1262,9 +1262,10 @@ final class AppModel: ObservableObject {
         quality: PlaybackQuality = .auto,
         audioOffsetMs: Int = 0,
         fileContext: PlaybackFileContext? = nil,
-        speculative: Bool = false
+        speculative: Bool = false,
+        initialCapabilities: CapabilitySnapshot? = nil
     ) async throws -> (decision: Decision, caps: DeviceCaps) {
-        let snapshot = Caps.snapshot(displayPeak: hdrDisplayPeak)
+        let snapshot = initialCapabilities ?? Caps.snapshot(displayPeak: hdrDisplayPeak)
         var document = snapshot.document
         document.display.presentationTarget = displayAwareAuto ? Caps.PresentationContext.target : nil
         // A re-decision of a playing title keeps the peak it was admitted with.

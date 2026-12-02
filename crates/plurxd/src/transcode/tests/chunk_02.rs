@@ -654,7 +654,7 @@ fn d1_sink(codec: &str, channels: u8) -> plurx_core::playback::audio::AudioSink 
 /// What Chrome on a stereo route sends (`browserAudioSinks` in
 /// `web/player/decode-tiers.js`).
 fn d1_web_stereo_claim() -> plurx_core::playback::audio::AudioClaim {
-    plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
+    plurx_core::playback::audio::AudioClaim { muxed_copy: None, hls_truehd_sample_entry: None,
         decoders: vec!["aac".into(), "flac".into(), "mp3".into()],
         sinks: vec![d1_sink("aac", 2), d1_sink("flac", 2), d1_sink("mp3", 2)],
     }
@@ -754,7 +754,7 @@ async fn speculative_producer_key_equals_live_canonical_stereo_client_key() {
 #[tokio::test]
 async fn dolby_copying_client_never_equals_the_speculative_key() {
     let (mgr, file, _work, _cache) = d1_fixture().await;
-    let dolby = plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
+    let dolby = plurx_core::playback::audio::AudioClaim { muxed_copy: None, hls_truehd_sample_entry: None,
         decoders: vec!["aac".into(), "ac3".into(), "eac3".into()],
         sinks: vec![d1_sink("aac", 2), d1_sink("ac3", 2), d1_sink("eac3", 2)],
     };
@@ -769,7 +769,7 @@ async fn dolby_copying_client_never_equals_the_speculative_key() {
 #[tokio::test]
 async fn six_channel_route_never_equals_the_speculative_key() {
     let (mgr, file, _work, _cache) = d1_fixture().await;
-    let surround = plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
+    let surround = plurx_core::playback::audio::AudioClaim { muxed_copy: None, hls_truehd_sample_entry: None,
         decoders: vec!["aac".into(), "eac3".into()],
         sinks: vec![d1_sink("aac", 2), d1_sink("eac3", 6)],
     };
