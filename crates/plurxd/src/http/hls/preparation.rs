@@ -2919,7 +2919,7 @@ impl PreparationStageOutcome {
 pub(super) struct StagedProcessingDelivery {
     pub(super) dolby_vision_profile: Option<u8>,
     pub(super) fel: Option<bool>,
-    pub(super) android_private_runway: bool,
+    pub(super) may_wait_for_private_runway: bool,
 }
 
 /// [`stage_prepared_successor_with_prime`] under identities the caller minted.
@@ -3777,7 +3777,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         }
         if successor_owner == state.node_id
             && single_variant
-            && processing.is_some_and(|delivery| delivery.android_private_runway)
+            && processing.is_some_and(|delivery| delivery.may_wait_for_private_runway)
         {
             let runway = async {
                 loop {

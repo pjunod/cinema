@@ -680,6 +680,16 @@ func autoPreparedCandidateMatches(selection: QualitySelection, effective: Effect
         && (effective.height == successor.height || effective.height == successor.targetHeight)
 }
 
+/// Keep a newer Auto request. After this exact transition is proved, the
+/// predecessor's formerly selected recipe must no longer drive the next ask.
+func committedProcessedAutoSelection(_ transition: ProcessedCandidateTransition,
+                                     catalog: [QualityCandidate], desired: QualityCandidate?)
+    -> (catalog: [QualityCandidate], desired: QualityCandidate?) {
+    let successor = transition.successorCandidate
+    return (catalog.filter { $0.id != successor.id } + [successor],
+            desired?.id == transition.predecessorCandidateId ? nil : desired)
+}
+
 /// The pressure half of an Auto evaluation, decided from evidence alone so a
 /// test can feed it a completed body and a runway and read the rung it moves
 /// to. `nil` is a pressure-only evaluation that found no pressure: nothing to

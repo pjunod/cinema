@@ -1519,9 +1519,14 @@ where
     };
     // A suspended incumbent has only the runway its permit claim preserves.
     // Its bounded hand-back path cannot wait for the larger private prime.
-    let android_private_runway =
-        android_vod && incumbent_claim.is_none() && root.encoding.processed_fel() == Some(true);
-    let early_android_window = prepared_window.as_ref().filter(|_| android_private_runway);
+    // The first accepted control exchange can arrive during the trial.
+    // Staging binds the actual platform to the owner; the earlier read is
+    // only used to schedule an earlier private start when Android is known.
+    let may_wait_for_private_runway =
+        incumbent_claim.is_none() && root.encoding.processed_fel() == Some(true);
+    let early_android_window = prepared_window
+        .as_ref()
+        .filter(|_| android_vod && may_wait_for_private_runway);
     let (film_time_ms, waited) = if let Some(window) = early_android_window {
         (window.start, false)
     } else {
@@ -1618,7 +1623,7 @@ where
     let delivery = super::preparation::StagedProcessingDelivery {
         dolby_vision_profile: root.encoding.preserves_processed_dv().then_some(8),
         fel: root.encoding.processed_fel(),
-        android_private_runway,
+        may_wait_for_private_runway,
     };
     // Held until staging returns: the successor's first preparation takes it
     // by its incarnation, and whatever it did not take is freed on drop.
@@ -2078,7 +2083,7 @@ async fn stage_verified_remote_fel(
         Some(super::preparation::StagedProcessingDelivery {
             dolby_vision_profile: Some(8),
             fel: Some(true),
-            android_private_runway: false,
+            may_wait_for_private_runway: false,
         }),
         Some(&deferred),
     )

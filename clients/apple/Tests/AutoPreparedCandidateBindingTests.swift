@@ -88,6 +88,23 @@ final class AutoPreparedCandidateBindingTests: XCTestCase {
                                transition: verified.processedTransition))
     }
 
+    func testCommittedProcessingAsksForTheInstalledSuccessorAndPreservesNewerIntent() {
+        let incumbent = candidate(2160, recipe: 54, route: "remux", grade: "hdr10")
+        let processed = candidate(2160, recipe: 55, grade: "hdr10", processed: true, codec: "hevc")
+        let newer = candidate(720, recipe: 56)
+        let transition = ProcessedCandidateTransition(predecessorCandidateId: incumbent.id,
+            successorCandidate: processed)
+        let catalog = [incumbent, newer]
+        let settled = committedProcessedAutoSelection(transition, catalog: catalog, desired: incumbent)
+        XCTAssertEqual(autoControlQualitySelection(desired: settled.desired,
+            installedId: processed.id, candidates: settled.catalog),
+            .autoCandidate(height: 2160, candidateId: processed.id))
+        let newerAsk = committedProcessedAutoSelection(transition, catalog: catalog, desired: newer)
+        XCTAssertEqual(autoControlQualitySelection(desired: newerAsk.desired,
+            installedId: processed.id, candidates: newerAsk.catalog),
+            .autoCandidate(height: 720, candidateId: newer.id))
+    }
+
     func testAbandonedProposalReportsInstalled720InsteadOfUnnamedAuto() {
         let installed = candidate(720, recipe: 1), proposed = candidate(360, recipe: 2)
         let catalog = [installed, proposed]

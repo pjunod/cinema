@@ -11409,15 +11409,15 @@ extension PlayerController: PreparedSuccessorHost {
             autoExposed = false
             return .failedWithoutReopen
         }
-        if let successorCandidate = action.processedTransition?.successorCandidate,
-           successorCandidate.id == action.effectiveSelection.candidateId,
-           successorCandidate.hasValidIdentity, successorCandidate.decoderCompatible,
-           successorCandidate.processedHdr10 == true {
-            var candidates = decision?.qualityCandidates ?? []
-            candidates.removeAll { $0.id == successorCandidate.id }
-            candidates.append(successorCandidate)
-            decision?.qualityCandidates = candidates
-            autoActiveCandidateId = successorCandidate.id
+        if let transition = action.processedTransition,
+           transition.successorCandidate.id == action.effectiveSelection.candidateId,
+           transition.successorCandidate.hasValidIdentity, transition.successorCandidate.decoderCompatible,
+           transition.successorCandidate.processedHdr10 == true {
+            let settled = committedProcessedAutoSelection(transition,
+                catalog: decision?.qualityCandidates ?? [], desired: autoDesiredCandidate)
+            decision?.qualityCandidates = settled.catalog
+            autoDesiredCandidate = settled.desired
+            autoActiveCandidateId = transition.successorCandidate.id
             installAutoTransferMetrics(for: item)
         }
         if let requested = autoDesiredCandidate, action.effectiveSelection.candidateId == requested.id {

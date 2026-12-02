@@ -1389,7 +1389,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         verified.then_some(StagedProcessingDelivery {
             dolby_vision_profile: profile81.then_some(8),
             fel: Some(true),
-            android_private_runway: false,
+            may_wait_for_private_runway: false,
         }),
         None,
     )
