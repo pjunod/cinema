@@ -2890,6 +2890,47 @@ async fn decision_for_file(
             vod_video.promotes_parameter_sets(),
         )?;
 
+    let hls_copy_scope = (decision.method != playback::PlaybackMethod::Transcode).then_some((
+        decision.preserve_dolby_vision,
+        decision.convert_dolby_vision,
+    ));
+    let hls_audio_claim = q
+        .caps_v2
+        .as_ref()
+        .map(|caps| {
+            super::hls::muxed_catalog_audio_claim(
+                &file,
+                caps,
+                selected_audio,
+                file.audio_offset_ms,
+                caps.plays_split_av(),
+                hls_copy_scope,
+            )
+        })
+        .transpose()
+        .map_err(|error| ApiError::BadRequest(error.to_owned()))?
+        .flatten();
+    if requires_hls {
+        if let Some(claim) = hls_audio_claim
+            .as_ref()
+            .filter(|claim| claim.muxed_copy.is_some())
+        {
+            decision.delivered_audio = playback::audio::resolve_audio(
+                selected_audio
+                    .and_then(|index| {
+                        file.audio_streams
+                            .iter()
+                            .find(|stream| stream.index == index)
+                    })
+                    .or_else(|| file.audio_streams.first()),
+                &claim.profile(),
+                claim.muxed_copy_route(),
+                file.audio_offset_ms,
+            );
+            decision.transcode_audio = decision.delivered_audio.transcodes();
+        }
+    }
+
     let caps_v2_version = q.caps_v2.as_ref().map(|caps| caps.v);
     let caps_v2_transports = q.caps_v2.as_ref().map(|caps| caps.transports.as_slice());
     let caps_v2_dv_transport = q
@@ -2993,9 +3034,7 @@ async fn decision_for_file(
     let stored_local_evidence = matches!(marker_policy, PlanningReadPolicy::StoredLocalEvidence);
     let quality_candidates = if let Some(caps) = q.caps_v2.as_ref() {
         let request = crate::media_pool::QualityCatalogRequest {
-            audio_claim: plurx_core::playback::audio::AudioClaim::from_caps(caps)
-                .ok()
-                .flatten(),
+            audio_claim: hls_audio_claim,
             audio_delivery: None,
             copy_contract: None,
             file_id: file.id,

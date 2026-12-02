@@ -537,7 +537,7 @@ impl TranscodeManager {
             || query
                 .audio_claim
                 .as_ref()
-                .is_some_and(|saved| saved != &claim)
+                .is_some_and(|saved| saved.clone().without_muxed_copy().as_ref() != Some(&claim))
         {
             return None;
         }
@@ -685,7 +685,8 @@ pub(super) fn copy_candidate_grade(file: &plurx_core::domain::MediaFile) -> Outp
     }
 }
 
-/// Catalog and dispatch share the exact pre-existing canonical copy identity.
+/// Catalog and dispatch share the copy identity. Only a qualified muxed
+/// source-audio copy adds typed audio bytes to the established hash.
 /// This is a recipe equality check, not measured-output authority.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_candidate_recipe_digest(
@@ -698,6 +699,7 @@ pub(crate) fn copy_candidate_recipe_digest(
     executable: Option<&str>,
     runtime_engine: Option<&str>,
     raster: (u32, u32),
+    audio_delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"plurx:auto-quality-copy-fmp4:v1\0");
@@ -724,6 +726,10 @@ pub(crate) fn copy_candidate_recipe_digest(
         ]))
         .expect("bounded candidate source identity is serializable"),
     );
+    if let Some(audio) = audio_delivery.filter(|audio| audio.muxed_fmp4_copy_codec().is_some()) {
+        hash.update(b"\0muxed-hls-audio\0");
+        hash.update(audio.byte_identity());
+    }
     hash.finalize().into()
 }
 
@@ -829,12 +835,15 @@ impl TranscodeManager {
         held_source: Option<&crate::fragment_index_cluster::SourceFence>,
     ) -> Option<crate::vodserve::retained::MeasuredCandidateCostProof> {
         let mut resolved = request.clone();
+        if candidate.route == CandidateRoute::Encode {
+            resolved.discard_muxed_audio();
+        }
         // A proof needs the actual audio delivery. Without a resolved one it
         // is derived from the client's audio claim, and with neither no proof
         // can exist, so answer before reading the source row: a caps-v2
         // client that sends no audio sinks would otherwise pay one Authority
         // `get_file` per catalog rung for an answer that is always `None`.
-        if resolved.audio_delivery.is_none() && request.audio_claim.is_none() {
+        if resolved.audio_delivery.is_none() && resolved.audio_claim.is_none() {
             return None;
         }
         let file = if held_source.is_none() || resolved.audio_delivery.is_none() {
@@ -844,7 +853,7 @@ impl TranscodeManager {
         };
         if resolved.audio_delivery.is_none() {
             let file = file.as_ref()?;
-            let claim = request.audio_claim.as_ref()?;
+            let claim = resolved.audio_claim.as_ref()?;
             let selected = request.audio_index.map_or_else(
                 || file.audio_streams.first(),
                 |index| {
@@ -854,7 +863,7 @@ impl TranscodeManager {
                 },
             );
             let route = match candidate.route {
-                CandidateRoute::Remux => plurx_core::playback::audio::AudioRoute::Progressive,
+                CandidateRoute::Remux => claim.muxed_copy_route(),
                 CandidateRoute::Encode => plurx_core::playback::audio::AudioRoute::EncodedVod,
                 CandidateRoute::Original => return None,
             };
@@ -1073,7 +1082,10 @@ impl TranscodeManager {
                 create_receipts: None,
             };
         };
-        let audio_claim = retained_claim.cloned().or(audio_claim);
+        let copy_audio_claim = retained_claim.cloned().or(audio_claim);
+        let audio_claim = copy_audio_claim
+            .clone()
+            .and_then(plurx_core::playback::audio::AudioClaim::without_muxed_copy);
         let preference = snapshot
             .settings
             .get(keys::HWACCEL)
@@ -1100,10 +1112,11 @@ impl TranscodeManager {
         // Discovery has no retained Copy tuple. Resolve its canonical selected
         // track with the same sink/route/offset contract as session creation;
         // decide() alone still inspects the source's default audio track.
-        let resolved_copy_audio =
-            audio_claim
-                .as_ref()
-                .map_or(copy_decision.transcode_audio, |claim| {
+        let resolved_copy_delivery = retained_audio
+            .filter(|_| retained_copy.is_some())
+            .cloned()
+            .or_else(|| {
+                copy_audio_claim.as_ref().map(|claim| {
                     let selected = audio.map_or_else(
                         || file.audio_streams.first(),
                         |index| {
@@ -1115,11 +1128,22 @@ impl TranscodeManager {
                     plurx_core::playback::audio::resolve_audio(
                         selected,
                         &claim.profile(),
-                        plurx_core::playback::audio::AudioRoute::Progressive,
+                        claim.muxed_copy_route(),
                         audio_offset_ms,
                     )
-                    .transcodes()
-                });
+                })
+            });
+        let resolved_copy_audio = resolved_copy_delivery.as_ref().map_or_else(
+            || {
+                crate::http::hls::claimless_copy_converts_audio(
+                    file,
+                    &plurx_core::playback::DeviceProfile::from_caps_v2(caps),
+                    audio,
+                    copy_decision.transcode_audio,
+                )
+            },
+            plurx_core::playback::audio::AudioDelivery::transcodes,
+        );
         let (copy_audio, copy_dv, copy_conversion) = retained_copy.unwrap_or((
             resolved_copy_audio,
             copy_decision.preserve_dolby_vision,
@@ -1198,7 +1222,7 @@ impl TranscodeManager {
                         && copy_decoder_compatible(file, caps, coded_rate)
                     {
                         let fallback = (
-                            audio_claim
+                            copy_audio_claim
                                 .as_ref()
                                 .map_or(decision.transcode_audio, |_| resolved_copy_audio),
                             decision.preserve_dolby_vision,
@@ -1221,6 +1245,7 @@ impl TranscodeManager {
                         .as_ref()
                         .map(|engine| engine.digest.as_str()),
                     (width, height),
+                    resolved_copy_delivery.as_ref().filter(|_| !copy_audio),
                 );
                 let candidate = QualityCandidate {
                     processed_dv: false,
@@ -1552,6 +1577,14 @@ impl TranscodeManager {
                 },
                 CandidateRoute::Original => continue,
             };
+            let claim = if candidate.route == CandidateRoute::Remux {
+                &copy_audio_claim
+            } else {
+                &audio_claim
+            };
+            let retained_audio = retained_audio.filter(|audio| {
+                candidate.route == CandidateRoute::Remux || audio.muxed_fmp4_copy_codec().is_none()
+            });
             let request = SessionRequest {
                 split_audio: false,
                 vod_copy_layout: None,
@@ -1580,7 +1613,7 @@ impl TranscodeManager {
                 start_seconds: 0.0,
                 audio_index: audio,
                 audio_delivery: retained_audio.cloned().or_else(|| {
-                    audio_claim.as_ref().map(|claim| {
+                    claim.as_ref().map(|claim| {
                         let selected = audio.map_or_else(
                             || file.audio_streams.first(),
                             |index| {
@@ -1590,9 +1623,7 @@ impl TranscodeManager {
                             },
                         );
                         let route = match candidate.route {
-                            CandidateRoute::Remux => {
-                                plurx_core::playback::audio::AudioRoute::Progressive
-                            }
+                            CandidateRoute::Remux => claim.muxed_copy_route(),
                             _ => plurx_core::playback::audio::AudioRoute::EncodedVod,
                         };
                         plurx_core::playback::audio::resolve_audio(
@@ -1603,7 +1634,7 @@ impl TranscodeManager {
                         )
                     })
                 }),
-                audio_claim: audio_claim.clone(),
+                audio_claim: claim.clone(),
                 subtitle_burn: subtitle,
                 audio_offset_ms,
                 hdr10: candidate.grade == OutputGrade::Hdr10,
@@ -2181,6 +2212,7 @@ impl TranscodeManager {
         presentation: Presentation,
         options: TranscodeOptions,
     ) -> Result<TranscodeOptions, String> {
+        let retained = retained.filter(|audio| audio.muxed_fmp4_copy_codec().is_none());
         if presentation == Presentation::Vod {
             Self::encoded_audio_options(file, options.audio_index, claim, retained, options)
         } else {
@@ -3830,6 +3862,60 @@ mod snapshot_catalog_regression {
             Some(baseline),
             "changed retained bytes cannot alias"
         );
+        let mut muxed_snapshot = snapshot.clone();
+        muxed_snapshot.file.audio_streams[0].codec = "truehd".into();
+        let selected = muxed_snapshot.file.audio_streams.first();
+        let mut muxed_query = query.clone();
+        muxed_query.caps.audio.push("truehd".into());
+        muxed_query
+            .caps
+            .hls_audio_sample_entries
+            .push("mlpa".into());
+        let muxed_claim =
+            plurx_core::playback::audio::AudioClaim::for_muxed_copy(&muxed_query.caps, selected, 0)
+                .expect("valid caps")
+                .expect("qualified muxed claim");
+        let copied_audio = plurx_core::playback::audio::resolve_audio(
+            selected,
+            &muxed_claim.profile(),
+            muxed_claim.muxed_copy_route(),
+            0,
+        );
+        assert_eq!(copied_audio.muxed_fmp4_copy_codec(), Some("truehd"));
+        let ordinary_claim = plurx_core::playback::audio::AudioClaim::from_caps(&muxed_query.caps)
+            .expect("valid caps");
+        let alternative = manager
+            .candidate_audio_options(
+                &muxed_snapshot.file,
+                ordinary_claim.as_ref(),
+                Some(&copied_audio),
+                Presentation::Vod,
+                TranscodeOptions {
+                    audio_index: Some(0),
+                    ..Default::default()
+                },
+            )
+            .expect("retained muxed audio must not exclude the ordinary encoded alternative");
+        let alternative_audio = alternative.audio.expect("encoded alternative audio");
+        assert!(alternative_audio.transcodes());
+        assert_eq!(alternative_audio.codec(), Some("aac"));
+        muxed_query.audio_claim = Some(muxed_claim);
+        muxed_query.audio_delivery = Some(copied_audio);
+        muxed_query.copy_contract = Some((false, false, false));
+        let canonical = TranscodeManager::processed_catalog_query(&muxed_snapshot, &muxed_query)
+            .expect("an encoded candidate can project the muxed copy's audio claim");
+        assert_eq!(canonical.audio_claim, ordinary_claim);
+        assert_eq!(canonical.copy_contract, muxed_query.copy_contract);
+        let audio = canonical.audio_delivery.expect("encoded audio");
+        assert!(audio.transcodes());
+        assert_eq!(audio.codec(), Some("aac"));
+        assert!(muxed_query
+            .audio_claim
+            .as_ref()
+            .expect("original claim")
+            .muxed_copy
+            .is_some());
+
         query.audio_delivery = None;
         query
             .audio_claim
@@ -5347,6 +5433,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                     audio_index: None,
                     audio_offset_ms: 0,
                     audio_claim: Some(plurx_core::playback::audio::AudioClaim {
+                        muxed_copy: None,
                         hls_truehd_sample_entry: None,
                         decoders: vec!["aac".into()],
                         sinks: vec![],
@@ -5822,6 +5909,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
         wrong_offset.audio_offset_ms = 15_001;
         let mut wrong_claim = queued.clone();
         wrong_claim.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+            muxed_copy: None,
             hls_truehd_sample_entry: None,
             decoders: vec!["unknown".into()],
             sinks: vec![],
