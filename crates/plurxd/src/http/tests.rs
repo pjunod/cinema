@@ -23563,6 +23563,98 @@ async fn the_creating_scan_key_reads_its_own_request_and_another_scan_key_gets_4
     );
 }
 
+#[tokio::test]
+async fn an_admin_can_add_one_library_file_and_read_its_durable_result() {
+    use plurx_core::domain::{LibraryKind, NewLibrary};
+
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let scan_token = scan_key(&app, &admin, json!(["scan:trigger", "status:read"])).await;
+    let dir = crate::test_tempdir().expect("library fixture");
+    let base = dir.path().canonicalize().expect("canonical");
+    let root = base.join("movies");
+    let other_root = base.join("other");
+    let movie = media(&root, "Heat (1995)", "Heat (1995).mkv");
+    let sibling = media(&root, "Dune (2021)", "Dune (2021).mkv");
+    let other = media(&other_root, "Brazil (1985)", "Brazil (1985).mkv");
+    let mut library_ids = Vec::new();
+    // No full scan is admitted. Only the manual file request can add media.
+    for (name, root) in [("Movies", &root), ("Other", &other_root)] {
+        let library = state
+            .store
+            .create_library(&NewLibrary {
+                name: name.into(),
+                kind: LibraryKind::Movies,
+                paths: vec![root.clone()],
+                anime: false,
+            })
+            .await
+            .expect("create library");
+        library_ids.push(library.id);
+    }
+    let library_id = library_ids[0];
+    let other_library = library_ids[1];
+    let url = format!("/api/v1/libraries/{library_id}/files");
+    let request = |token, path: &Path| post(&url, token, json!({ "path": path }));
+
+    let (status, _) = call(&app, request(Some(&scan_token), &movie)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&app, request(Some(&admin), &root)).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a folder must not start a scan"
+    );
+    let (status, body) = call(&app, request(Some(&admin), &other)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "path_outside_library");
+
+    #[cfg(unix)]
+    {
+        let symlink = root.join("shortcut.mkv");
+        std::os::unix::fs::symlink(&movie, &symlink).expect("symlink");
+        let (status, _) = call(&app, request(Some(&admin), &symlink)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let (status, queued) = call(&app, request(Some(&admin), &movie)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(queued["status"], "queued");
+    let request_id = queued["request_id"].as_str().expect("request id");
+    let receipt = format!("{url}/requests/{request_id}");
+    let wrong_receipt = format!("/api/v1/libraries/{other_library}/files/requests/{request_id}");
+    let (status, _) = call(&app, get(&wrong_receipt, Some(&admin))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, get(&receipt, Some(&scan_token))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &app,
+        get(
+            &format!("/api/v1/scan/requests/{request_id}"),
+            Some(&scan_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let _worker = scan_worker(&state);
+    let (status, result) = call(&app, get(&format!("{receipt}?wait_ms=15000"), Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["status"], "scanned");
+    let files = result["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1, "{result}");
+    assert_eq!(files[0]["state"], "placed", "{result}");
+    assert_eq!(files[0]["path"], movie.display().to_string());
+    let item_id = files[0]["item_id"].as_i64().expect("item id");
+    assert_eq!(result["item_id_text"], item_id.to_string());
+    assert!(state
+        .store
+        .get_file_by_path(&sibling.to_string_lossy())
+        .await
+        .expect("look up sibling file")
+        .is_none());
+}
+
 /// A replacement credential never inherits a deleted key's scan ownership or
 /// idempotency namespace, even when SQLite reuses its numeric API-key id.
 #[tokio::test]
