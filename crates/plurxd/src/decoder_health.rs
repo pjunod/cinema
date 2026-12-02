@@ -1430,6 +1430,21 @@ impl DiagnosticPolicy {
         Self { build, contracts }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn bounded_contract_for(
+        &self,
+        input_codec: &str,
+        decoder: &str,
+        decode_backend: &str,
+        stderr_mode: &str,
+    ) -> Option<bool> {
+        const MAX_CONTRACTS: usize = 128;
+        (self.contracts.len() <= MAX_CONTRACTS).then(|| {
+            self.contract_for(input_codec, decoder, decode_backend, stderr_mode)
+                .is_some()
+        })
+    }
+
     pub fn measured_build(&self) -> Option<&MeasuredBuild> {
         self.build.as_ref()
     }

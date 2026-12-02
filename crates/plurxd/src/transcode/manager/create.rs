@@ -1681,7 +1681,27 @@ impl TranscodeManager {
         reorder_frames: bool,
         context: &CandidateExecutionContext,
     ) -> Result<[u8; 32], String> {
-        if context.selected_candidate.processed_dv {
+        Self::validate_candidate_recipe_identity(
+            cache_build,
+            plan,
+            presentation,
+            reorder_frames,
+            context.selected_candidate.processed_dv,
+            context.recipe_digest,
+            context.candidate_id,
+        )
+    }
+
+    pub(super) fn validate_candidate_recipe_identity(
+        cache_build: Option<&str>,
+        plan: &ResolvedTranscode,
+        presentation: super::Presentation,
+        reorder_frames: bool,
+        processed_dv: bool,
+        recipe_digest: [u8; 32],
+        candidate_id: plurx_core::playback::candidate::CandidateId,
+    ) -> Result<[u8; 32], String> {
+        if processed_dv {
             return Err(vod_refusal_error(
                 "candidate_recipe_changed",
                 "processed HDR10 requires its admitted executable, not ordinary plan equality",
@@ -1694,9 +1714,9 @@ impl TranscodeManager {
             reorder_frames,
         )
         .map_err(|error| vod_refusal_error("candidate_recipe_unavailable", error))?;
-        if actual != context.recipe_digest
+        if actual != recipe_digest
             || plurx_core::playback::candidate::CandidateId::for_recipe_digest(actual)
-                != context.candidate_id
+                != candidate_id
         {
             return Err(vod_refusal_error(
                 "candidate_recipe_changed",
@@ -7492,14 +7512,28 @@ pub(super) fn constrain_finite_vod_rate(
     file: &plurx_core::domain::MediaFile,
     options: &mut plurx_core::transcode::TranscodeOptions,
 ) -> Result<(), String> {
-    let Some(limit) = request.finite_bitrate_limit_bps else {
+    constrain_finite_vod_rate_policy(
+        request.finite_bitrate_limit_bps,
+        request.vod_only,
+        request.passive_vod,
+        request.candidate_context.is_some(),
+        file,
+        options,
+    )
+}
+
+pub(super) fn constrain_finite_vod_rate_policy(
+    limit: Option<u32>,
+    vod_only: bool,
+    passive_vod: bool,
+    has_candidate: bool,
+    file: &plurx_core::domain::MediaFile,
+    options: &mut plurx_core::transcode::TranscodeOptions,
+) -> Result<(), String> {
+    let Some(limit) = limit else {
         return Ok(());
     };
-    if !request.vod_only
-        || !request.passive_vod
-        || !(64_000..=1_000_000_000).contains(&limit)
-        || request.candidate_context.is_some()
-    {
+    if !vod_only || !passive_vod || !(64_000..=1_000_000_000).contains(&limit) || has_candidate {
         return Err(vod_refusal_error(
             "vod_output_budget_refused",
             "invalid finite bitrate policy",

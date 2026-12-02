@@ -16,7 +16,7 @@ use crate::process::fixed_probe::{
 #[cfg(target_arch = "x86_64")]
 use crate::{
     adaptive_resources::runtime::finite_native::NativeFactoryRef,
-    process::fixed_planning_engine::native::SealedPlannerWorker,
+    process::fixed_planning_engine::native::{RawProbePlanner, SealedPlannerWorker},
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -24,6 +24,7 @@ pub(in crate::adaptive_resources::runtime) struct PlannedPlannerWorker {
     factory: NativeFactoryRef,
     deadline: Instant,
     pipe_ids: [(Uuid, Uuid); 2],
+    requires_recipe: bool,
     attempted: bool,
     original: Option<Box<SealedPlannerWorker>>,
 }
@@ -33,15 +34,23 @@ impl PlannedPlannerWorker {
     pub(in crate::adaptive_resources::runtime) fn new(
         factory: NativeFactoryRef,
         deadline: Instant,
+        requires_recipe: bool,
     ) -> Self {
         Self {
             factory,
             deadline,
             pipe_ids: std::array::from_fn(|_| (Uuid::new_v4(), Uuid::new_v4())),
+            requires_recipe,
             attempted: false,
             original: None,
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+enum PostProbeReply {
+    Comparison([u8; super::super::planning_probe::PLANNER_WORKER_REPLY_BYTES]),
+    Recipe(Vec<u8>),
 }
 
 pub(super) struct PlanningTasks {
@@ -50,6 +59,8 @@ pub(super) struct PlanningTasks {
     native_version: Option<crate::process::fixed_probe::VersionNativeLaunch>,
     #[cfg(target_arch = "x86_64")]
     planner_worker: Option<PlannedPlannerWorker>,
+    #[cfg(target_arch = "x86_64")]
+    raw_probe_planner: Option<RawProbePlanner>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     pub(super) probe_plan: v2::FixedProbeDiscoverTaskV1,
     pub(super) refinement_arm: Option<v2::FixedProbeRefinementArmV2>,
@@ -121,6 +132,10 @@ impl PlanningTasks {
         self.planner_worker
             .as_ref()
             .is_some_and(|worker| worker.original.is_some())
+            || self
+                .raw_probe_planner
+                .as_ref()
+                .is_some_and(RawProbePlanner::native_pending)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -128,6 +143,16 @@ impl PlanningTasks {
         &mut self,
         deadline: Instant,
     ) -> Result<(), OperationError> {
+        // The shell can become ready only after its input is transferred to
+        // the original probe task. A join error must leave these same slots
+        // in the book even when there is no AdmittedProbeNativeFailure.
+        if let Some(raw) = self
+            .raw_probe_planner
+            .as_ref()
+            .filter(|_| self.probe.is_none())
+        {
+            raw.retry_cleanup(deadline).await?;
+        }
         let Some(worker) = self.planner_worker.as_mut() else {
             return Ok(());
         };
@@ -345,6 +370,8 @@ struct EngineTaskInput {
 struct ProbeTaskInput {
     #[cfg(target_arch = "x86_64")]
     native_version: Option<crate::process::fixed_probe::VersionNativeLaunch>,
+    #[cfg(target_arch = "x86_64")]
+    raw_probe_planner: Option<RawProbePlanner>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     binding: ReservationBinding,
     member: Uuid,
@@ -421,6 +448,8 @@ async fn original_probe_task(
             input.continuous_entry_deadline,
             #[cfg(target_arch = "x86_64")]
             input.native_version,
+            #[cfg(target_arch = "x86_64")]
+            input.raw_probe_planner,
         )
         .await
     }
@@ -672,6 +701,8 @@ impl PreparedPlanningTasks {
             native_version: planned.native_version,
             #[cfg(target_arch = "x86_64")]
             planner_worker: planned.planner_worker,
+            #[cfg(target_arch = "x86_64")]
+            raw_probe_planner: planned.raw_probe_planner,
             continuous_entry_deadline: None,
             probe_observed: None,
             engine_observed: None,
@@ -898,6 +929,10 @@ impl NodeResourceRuntime {
             if let Some(worker) = task.planner_worker.as_mut() {
                 worker.deadline = worker.deadline.min(deadline);
             }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(raw) = task.raw_probe_planner.as_ref() {
+                raw.retain_cutoff(deadline, task.continuous_entry_deadline.clone())?;
+            }
             let source = role
                 .sources
                 .get_mut(&task.source_member)
@@ -927,6 +962,8 @@ impl NodeResourceRuntime {
             let input = ProbeTaskInput {
                 #[cfg(target_arch = "x86_64")]
                 native_version: task.native_version.take(),
+                #[cfg(target_arch = "x86_64")]
+                raw_probe_planner: task.raw_probe_planner.clone(),
                 continuous_entry_deadline: task.continuous_entry_deadline.clone(),
                 binding,
                 member: task.probe_plan.member_id.uuid(),
@@ -1180,6 +1217,43 @@ impl NodeResourceRuntime {
         deadline: Instant,
     ) -> Result<[u8; super::super::planning_probe::PLANNER_WORKER_REPLY_BYTES], OperationError>
     {
+        type NoRecipeWriter = fn(&mut dyn std::io::Write) -> std::io::Result<()>;
+        match self
+            .run_post_probe_planner(owner, deadline, Some(input), None::<NoRecipeWriter>)
+            .await?
+        {
+            PostProbeReply::Comparison(reply) => Ok(reply),
+            PostProbeReply::Recipe(_) => Err(OperationError::State),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::adaptive_resources::runtime) async fn run_planning_recipe(
+        &self,
+        owner: &OwnedPreparation,
+        deadline: Instant,
+        write_recipe: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + Send,
+    ) -> Result<Vec<u8>, OperationError> {
+        match self
+            .run_post_probe_planner(owner, deadline, None, Some(write_recipe))
+            .await?
+        {
+            PostProbeReply::Recipe(reply) => Ok(reply),
+            PostProbeReply::Comparison(_) => Err(OperationError::State),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    async fn run_post_probe_planner<W>(
+        &self,
+        owner: &OwnedPreparation,
+        deadline: Instant,
+        input: Option<std::fs::File>,
+        write_recipe: Option<W>,
+    ) -> Result<PostProbeReply, OperationError>
+    where
+        W: FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + Send,
+    {
         self.validate_preparation(owner)?;
         let mut bundle = tokio::time::timeout_at(deadline.into(), owner.state.lock())
             .await
@@ -1220,8 +1294,16 @@ impl NodeResourceRuntime {
         {
             return Err(OperationError::State);
         }
+        if write_recipe.is_some()
+            && !tasks
+                .raw_probe_planner
+                .as_ref()
+                .is_some_and(RawProbePlanner::document_replied)
+        {
+            return Err(OperationError::State);
+        }
         let worker = tasks.planner_worker.as_mut().ok_or(OperationError::State)?;
-        if worker.attempted {
+        if worker.attempted || worker.requires_recipe != write_recipe.is_some() {
             return Err(OperationError::State);
         }
         let continuous = tasks.continuous_entry_deadline.as_ref();
@@ -1245,12 +1327,18 @@ impl NodeResourceRuntime {
         let (enter, mut entry) = tokio::sync::oneshot::channel();
         self.release_native_entry(role.binding, continuous, enter)?;
         entry.try_recv().map_err(|_| OperationError::State)?;
-        let result = worker
-            .original
-            .as_mut()
-            .ok_or(OperationError::State)?
-            .run(&worker.factory, deadline, continuous)
-            .await;
+        let original = worker.original.as_mut().ok_or(OperationError::State)?;
+        let result = if let Some(write_request) = write_recipe {
+            original
+                .run_recipe(&worker.factory, deadline, continuous, write_request)
+                .await
+                .map(PostProbeReply::Recipe)
+        } else {
+            original
+                .run(&worker.factory, deadline, continuous)
+                .await
+                .map(PostProbeReply::Comparison)
+        };
         match result {
             Ok(reply) => {
                 worker.original = None;

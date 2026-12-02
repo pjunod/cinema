@@ -84,6 +84,9 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_probe(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))] native_version: Option<
         crate::process::fixed_probe::VersionNativeLaunch,
     >,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))] raw_probe_planner: Option<
+        crate::process::fixed_planning_engine::native::RawProbePlanner,
+    >,
 ) -> Result<AdmittedProbeCompletion, crate::process::fixed_probe::AdmittedProbeNativeFailure> {
     if !cfg!(target_os = "linux")
         || Instant::now() >= deadline
@@ -108,6 +111,8 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_probe(
         continuous,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         native_version,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        raw_probe_planner,
     )
     .await?;
     let source = DecodeFactSource::new(

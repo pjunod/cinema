@@ -12,6 +12,12 @@ use plurx_core::transcode::{
     CopyVideoProbeFacts, CopyVideoProbeSource, VodFrameGrid, VodSourceClock,
 };
 
+#[path = "planner_worker/recipe.rs"]
+mod recipe;
+#[path = "planner_worker/recipe_input.rs"]
+pub(super) mod recipe_input;
+pub(super) use recipe::RecipeRequestFrame;
+
 const WORKER_ARG: &str = "--plurx-owned-planner-worker-v2";
 const INPUT_FD: RawFd = 3;
 const REQUEST_MAGIC: [u8; 4] = *b"PPW2";
@@ -62,6 +68,7 @@ pub(crate) struct ProbeReply {
     pub(crate) result: Result<ProbeFacts, ProbeRefusal>,
 }
 
+#[cfg(test)]
 pub(crate) fn write_request(
     mut output: impl Write,
     stored: &str,
@@ -258,13 +265,28 @@ fn run_inherited() -> io::Result<()> {
     // This bootstrap owns fd 3 and never hands out a second owning handle.
     let mut input = unsafe { File::from_raw_fd(INPUT_FD) };
     let metadata = input.metadata()?;
-    if !metadata.is_file()
-        || metadata.len() > (HEADER_BYTES + MAX_STORED_BYTES + MAX_HELD_BYTES) as u64
-    {
+    if !metadata.is_file() {
         return Err(invalid_frame());
     }
     input.rewind()?;
-    run(input, metadata.len(), io::stdout().lock())
+    let mut magic = [0; 4];
+    input.read_exact(&mut magic)?;
+    input.rewind()?;
+    let output = io::stdout().lock();
+    if matches!(&magic, b"RPD1" | b"RPH1") {
+        return plurx_core::process::fixed_probe::run_raw_planner_document_worker(
+            input,
+            metadata.len(),
+            output,
+        );
+    }
+    if &magic == b"PPW3" {
+        return recipe::run(input, metadata.len(), output);
+    }
+    if metadata.len() > (HEADER_BYTES + MAX_STORED_BYTES + MAX_HELD_BYTES) as u64 {
+        return Err(invalid_frame());
+    }
+    run(input, metadata.len(), output)
 }
 
 #[cfg(test)]

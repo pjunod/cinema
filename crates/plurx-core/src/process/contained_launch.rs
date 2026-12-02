@@ -25,7 +25,9 @@ mod sandbox;
 pub(super) use finite_profile::interpreter_path;
 pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile, FixedEngineCommand};
 #[cfg(target_arch = "x86_64")]
-pub(crate) use finite_profile::{FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_WORKER_ARG};
+pub(crate) use finite_profile::{
+    FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES, FIXED_PLANNER_WORKER_ARG,
+};
 pub(crate) use pipes::{install_native_stderr, install_native_stdout};
 
 const MAX_ROOTS: usize = 16;
@@ -378,22 +380,24 @@ fn reaper() -> io::Result<&'static Arc<Reaper>> {
             std::thread::Builder::new()
                 .name("contained-native-reaper".into())
                 .stack_size(REAPER_STACK_BYTES)
-                .spawn(move || loop {
-                    let mut pending = worker
-                        .pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if pending.is_empty() {
-                        (pending, _) = worker
-                            .changed
-                            .wait_timeout(pending, Duration::from_millis(20))
+                .spawn(move || {
+                    loop {
+                        let mut pending = worker
+                            .pending
+                            .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if pending.is_empty() {
+                            (pending, _) = worker
+                                .changed
+                                .wait_timeout(pending, Duration::from_millis(20))
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        // Every queued or retained custodian still owns one of
+                        // MAX_ROOTS slots. Appending cannot grow this allocation.
+                        retained.append(&mut pending);
+                        drop(pending);
+                        retained.retain_mut(|custody| !matches!(custody.try_close(), Ok(true)));
                     }
-                    // Every queued or retained custodian still owns one of
-                    // MAX_ROOTS slots. Appending cannot grow this allocation.
-                    retained.append(&mut pending);
-                    drop(pending);
-                    retained.retain_mut(|custody| !matches!(custody.try_close(), Ok(true)));
                 })
                 .ok()
                 .map(|_| original)

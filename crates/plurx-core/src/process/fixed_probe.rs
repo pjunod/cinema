@@ -30,9 +30,16 @@ mod macos_wasm;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod native_version;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod planner_document;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use super::fixed_planning_engine::native::RawProbePlanner;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use native_version::{
     document_containment_projection, version_containment_projection, VersionNativeLaunch,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[doc(hidden)]
+pub use planner_document::run_raw_planner_document_worker;
 #[cfg(target_os = "linux")]
 mod pi_namespace;
 mod source_service;
@@ -1077,6 +1084,8 @@ struct ProbeAdmittedCustody {
     cutoff: ProbeEntryCutoff,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     native_version: Option<VersionNativeLaunch>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    raw_probe_planner: Option<RawProbePlanner>,
     refinement_close_operation_id: Option<uuid::Uuid>,
     configured_image: Option<Arc<std::fs::File>>,
     sealed_snapshot: Option<Arc<ExecutableSnapshot>>,
@@ -2224,6 +2233,9 @@ impl DecodeProbeIdentity {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))] native_version: Option<
             VersionNativeLaunch,
         >,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] raw_probe_planner: Option<
+            RawProbePlanner,
+        >,
     ) -> Result<AdmittedProbeImage, AdmittedProbeNativeFailure> {
         if version_close_operation_id.is_nil()
             || refinement_close_operation_id
@@ -2248,6 +2260,8 @@ impl DecodeProbeIdentity {
             refinement_close_operation_id,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             native_version,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            raw_probe_planner,
             ..ProbeAdmittedCustody::default()
         }));
         let result = Self::discover_with_mode_recording(
@@ -6333,6 +6347,8 @@ struct FreshFactSeed {
 struct CollectedProbe {
     facts: Result<DecodeFacts, DecodeFactError>,
     document: Option<String>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    verified_hevc_configuration: Option<u32>,
     key: Option<CacheKey>,
     #[cfg_attr(
         not(target_os = "linux"),
@@ -6436,6 +6452,8 @@ impl ProbeProjection {
         Ok(CollectedProbe {
             facts,
             document: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            verified_hevc_configuration: None,
             key: None,
             original_root: None,
         })
@@ -6457,6 +6475,8 @@ impl ProbeProjection {
         Ok(CollectedProbe {
             facts,
             document,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            verified_hevc_configuration: None,
             key: None,
             original_root: None,
         })
@@ -6812,6 +6832,12 @@ impl DecodeFactCache {
                         refinement,
                     ));
                 }
+                #[cfg(target_arch = "x86_64")]
+                let facts = if let Some(absolute) = collected.verified_hevc_configuration {
+                    facts.with_verified_hevc_configuration(absolute)
+                } else {
+                    facts
+                };
                 let facts = match collected
                     .document
                     .and_then(|document| serde_json::from_str(&document).ok())
@@ -7046,6 +7072,8 @@ impl DecodeFactCache {
                 CollectedProbe {
                     facts: Ok(facts),
                     document: None,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    verified_hevc_configuration: None,
                     key: Some(key.clone()),
                     original_root: None,
                 },
@@ -8209,16 +8237,50 @@ async fn collect_platform(
         .await?;
         // The original child, pipes and input offset have joined. Derive
         // facts and the stamped report from the same original document.
-        let collected = serde_json::from_slice(&stdout)
-            .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))
-            .and_then(|document| {
-                let facts =
-                    parse_document_facts(&document, observation.identity, catalog, selected_stream);
-                projection.finish_document(facts, document, &probe.reporter)
-            });
+        let raw_worker = probe
+            .admitted_custody
+            .as_ref()
+            .map(|custody| {
+                custody
+                    .lock()
+                    .map(|custody| custody.raw_probe_planner.clone())
+                    .map_err(|_| DecodeFactError::CacheInvariant)
+            })
+            .transpose()
+            .map(Option::flatten);
+        let collected = match raw_worker {
+            Err(error) => Err(error),
+            Ok(Some(worker)) => {
+                planner_document::collect(
+                    worker,
+                    projection,
+                    selected_stream,
+                    observation.identity,
+                    catalog,
+                    &probe.reporter,
+                    &stdout,
+                    close_operation_id,
+                    launch_deadline,
+                )
+                .await
+            }
+            Ok(None) => serde_json::from_slice(&stdout)
+                .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))
+                .and_then(|document| {
+                    let facts = parse_document_facts(
+                        &document,
+                        observation.identity,
+                        catalog,
+                        selected_stream,
+                    );
+                    projection.finish_document(facts, document, &probe.reporter)
+                }),
+        };
         let mut collected = collected.unwrap_or_else(|error| CollectedProbe {
             facts: Err(error),
             document: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            verified_hevc_configuration: None,
             key: None,
             original_root: None,
         });
@@ -8525,6 +8587,8 @@ async fn collect_platform(
             Err(error) if admitted_document_close_operation_id.is_some() => CollectedProbe {
                 facts: Err(error),
                 document: None,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                verified_hevc_configuration: None,
                 key: None,
                 original_root: None,
             },

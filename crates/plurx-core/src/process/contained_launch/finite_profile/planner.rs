@@ -11,6 +11,8 @@ pub(crate) const FIXED_PLANNER_WORKER_ARG: &str = "--plurx-owned-planner-worker-
 // PPW2: two document extents and the scalar source projection. The public worker
 // contract checks this same sum at compile time.
 pub(crate) const FIXED_PLANNER_INPUT_MAX_BYTES: u64 = 2 * 1024 * 1024 + 16 * 1024 * 1024 + 29;
+pub(crate) const FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES: u64 =
+    FIXED_PLANNER_INPUT_MAX_BYTES + 64 * 1024;
 
 const MAX_MAPS_BYTES: usize = 256 * 1024;
 const LOADER: &[u8] = b"ld-linux-x86-64.so.2";
@@ -55,6 +57,20 @@ impl FiniteNativeProfile {
     /// No caller-distilled executable, command, environment or library path
     /// crosses this profile. The original request file must already be sealed.
     pub(crate) fn prepare_fixed_planner(&mut self, input: &File) -> io::Result<()> {
+        self.prepare_planner(input, check_input)
+    }
+
+    pub(crate) fn prepare_fixed_planner_recipe(&mut self, input: &File) -> io::Result<()> {
+        self.prepare_planner(input, |file| {
+            check_input_with_limit(file, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES)
+        })
+    }
+
+    fn prepare_planner(
+        &mut self,
+        input: &File,
+        check: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
         if Self::fixed_planner_allowance().is_none() {
             return Err(unsupported(
                 "fixed planner requires an unprivileged launcher",
@@ -73,7 +89,7 @@ impl FiniteNativeProfile {
                 "original fixed planner profile is already prepared",
             ));
         }
-        check_input(input)?;
+        check(input)?;
         self.finite_inputs.push(input.try_clone()?);
         self.executable = Some(File::open("/proc/self/exe")?);
         let (executable, interpreter_path) = {
@@ -176,6 +192,10 @@ fn filesystem_type(file: &File) -> io::Result<libc::c_long> {
 }
 
 fn check_input(file: &File) -> io::Result<()> {
+    check_input_with_limit(file, FIXED_PLANNER_INPUT_MAX_BYTES)
+}
+
+fn check_input_with_limit(file: &File, max_bytes: u64) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid fixed planner memfd");
     let descriptor = file.as_raw_fd();
     let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
@@ -188,7 +208,7 @@ fn check_input(file: &File) -> io::Result<()> {
         || seals < 0
         || seals & REQUIRED_SEALS != REQUIRED_SEALS
         || !metadata.is_file()
-        || !(1..=FIXED_PLANNER_INPUT_MAX_BYTES).contains(&metadata.len())
+        || !(1..=max_bytes).contains(&metadata.len())
         || filesystem_type(file)? != libc::TMPFS_MAGIC
         || !std::fs::read_link(format!("/proc/self/fd/{descriptor}"))?
             .as_os_str()

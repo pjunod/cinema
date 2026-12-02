@@ -117,6 +117,13 @@ pub enum RequestProbeStatus {
 }
 
 impl MeasuredDecoders {
+    /// Whether the inventory can choose a measured DRM request decoder.
+    pub fn has_operational_request_capability(&self) -> bool {
+        self.v4l2_request
+            .iter()
+            .any(|probe| probe.status == RequestProbeStatus::Operational)
+    }
+
     /// Operational media-class rows only. Missing dimensions and cadence
     /// deliberately do not pretend that a tiny clip qualified throughput.
     pub fn operational_request_capabilities(&self) -> Vec<super::DecodeCapability> {

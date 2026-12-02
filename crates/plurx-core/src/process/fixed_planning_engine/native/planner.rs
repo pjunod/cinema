@@ -1,11 +1,19 @@
 //! Live original custody for one current-image planner command.
 use super::*;
 use crate::adaptive_resources::runtime::planning_probe::{
+    PLANNER_RECIPE_REPLY_MAX_BYTES, PLANNER_RECIPE_REQUEST_MAX_BYTES,
     PLANNER_WORKER_MAX_HELD_BYTES, PLANNER_WORKER_MAX_STORED_BYTES, PLANNER_WORKER_REPLY_BYTES,
     PLANNER_WORKER_REQUEST_HEADER_BYTES,
 };
-use crate::process::contained_launch::FIXED_PLANNER_INPUT_MAX_BYTES;
+use crate::process::contained_launch::{
+    FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES,
+};
 use std::fs::File;
+use std::io::Write;
+
+mod ipc;
+mod raw_probe;
+pub(crate) use raw_probe::{RawPlannerMode, RawProbePlanner};
 
 pub(crate) const PLANNER_WORKER_LIMITS: (u64, u32) = (256 * 1024 * 1024, 1);
 const PLANNER_WORK: ChildWork = ChildWork::background("fixed planner worker");
@@ -15,31 +23,57 @@ const _: () = assert!(
         + PLANNER_WORKER_MAX_HELD_BYTES
         == FIXED_PLANNER_INPUT_MAX_BYTES as usize
 );
+const _: () =
+    assert!(PLANNER_RECIPE_REQUEST_MAX_BYTES == FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES as usize);
 
-pub(crate) fn planner_worker_projection() -> Option<(u64, u64)> {
+pub(crate) fn planner_worker_projection(recipe: bool) -> Option<(u64, u64)> {
+    if recipe {
+        worker_projection(
+            FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES,
+            (PLANNER_RECIPE_REPLY_MAX_BYTES + 8) as u64,
+            2,
+        )
+    } else {
+        worker_projection(FIXED_PLANNER_INPUT_MAX_BYTES, 0, 1)
+    }
+}
+
+fn worker_projection(
+    input_bytes: u64,
+    output_bytes: u64,
+    input_handles: u64,
+) -> Option<(u64, u64)> {
     let profile = FiniteNativeProfile::fixed_planner_allowance()?;
-    let frame = std::mem::size_of_val(&run_original(None, Instant::now(), None));
+    let frame = std::mem::size_of_val(&run_original(
+        None,
+        PlannerMode::Comparison,
+        Instant::now(),
+        None,
+    ));
     Some((
         profile
             .requested_bytes
             // The sealed input is written in the parent before child entry.
-            .checked_add(FIXED_PLANNER_INPUT_MAX_BYTES + 4095)?
+            .checked_add(input_bytes.checked_add(4095)?)?
+            .checked_add(output_bytes)?
             .checked_add((std::mem::size_of::<SealedPlannerWorker>() + frame) as u64)?,
-        profile.handles.checked_add(1)?,
+        profile.handles.checked_add(input_handles)?,
     ))
 }
 
 pub(crate) struct SealedPlannerWorker {
     native: SealedEngineCustody,
+    writable_input: Option<File>,
     input: Option<File>,
     pipe_ids: [(Uuid, Uuid); 2],
 }
 
 impl SealedPlannerWorker {
-    pub(crate) fn new(input: File, pipe_ids: [(Uuid, Uuid); 2]) -> Self {
+    pub(crate) fn new(input: Option<File>, pipe_ids: [(Uuid, Uuid); 2]) -> Self {
         Self {
             native: SealedEngineCustody::new(),
-            input: Some(input),
+            writable_input: None,
+            input,
             pipe_ids,
         }
     }
@@ -50,17 +84,54 @@ impl SealedPlannerWorker {
         deadline: Instant,
         continuous: Option<&crate::cluster::clock::ContinuousDeadline>,
     ) -> io::Result<[u8; PLANNER_WORKER_REPLY_BYTES]> {
-        run_original(Some((self, factory)), deadline, continuous).await
+        match run_original(
+            Some((self, factory)),
+            PlannerMode::Comparison,
+            deadline,
+            continuous,
+        )
+        .await?
+        {
+            PlannerReply::Comparison(reply) => Ok(reply),
+            PlannerReply::Variable(_) => Err(io::Error::other("unexpected original planner reply")),
+        }
+    }
+
+    pub(crate) async fn run_recipe(
+        &mut self,
+        factory: &NativeFactoryRef,
+        deadline: Instant,
+        continuous: Option<&crate::cluster::clock::ContinuousDeadline>,
+        write_request: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send,
+    ) -> io::Result<Vec<u8>> {
+        ipc::prepare_request(
+            self,
+            *b"PPW3",
+            PLANNER_RECIPE_REQUEST_MAX_BYTES,
+            deadline,
+            continuous,
+            write_request,
+        )?;
+        match run_original(
+            Some((self, factory)),
+            PlannerMode::Recipe,
+            deadline,
+            continuous,
+        )
+        .await?
+        {
+            PlannerReply::Variable(reply) => Ok(reply),
+            PlannerReply::Comparison(_) => {
+                Err(io::Error::other("unexpected original recipe reply"))
+            }
+        }
     }
 
     fn close_input(&mut self) -> io::Result<()> {
-        if let Some(input) = self.input.take() {
-            checked_close_owned_fd(input.into()).map_err(|(error, _)| {
-                self.native.close_uncertain = true;
-                error
-            })?;
-        }
-        Ok(())
+        let writable =
+            close_request_file(&mut self.writable_input, &mut self.native.close_uncertain);
+        let input = close_request_file(&mut self.input, &mut self.native.close_uncertain);
+        writable.and(input)
     }
 
     pub(crate) async fn retry_cleanup(&mut self, deadline: Instant) -> io::Result<()> {
@@ -70,23 +141,57 @@ impl SealedPlannerWorker {
     }
 }
 
+fn close_request_file(slot: &mut Option<File>, close_uncertain: &mut bool) -> io::Result<()> {
+    if let Some(input) = slot.take() {
+        checked_close_owned_fd(input.into()).map_err(|(error, _)| {
+            *close_uncertain = true;
+            error
+        })?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum PlannerMode {
+    Comparison,
+    Recipe,
+    Raw(RawPlannerMode),
+}
+
+enum PlannerReply {
+    Comparison([u8; PLANNER_WORKER_REPLY_BYTES]),
+    Variable(Vec<u8>),
+}
+
 async fn run_original(
     original: Option<(&mut SealedPlannerWorker, &NativeFactoryRef)>,
+    mode: PlannerMode,
     deadline: Instant,
     continuous: Option<&crate::cluster::clock::ContinuousDeadline>,
-) -> io::Result<[u8; PLANNER_WORKER_REPLY_BYTES]> {
+) -> io::Result<PlannerReply> {
     let (original, factory) =
         original.ok_or_else(|| io::Error::other("original planner worker custody missing"))?;
     check_original_engine_entry(deadline, continuous)?;
-    original.native.profile.prepare_fixed_planner(
-        original
-            .input
-            .as_ref()
-            .ok_or_else(|| io::Error::other("original sealed planner input missing"))?,
-    )?;
+    let input = original
+        .input
+        .as_ref()
+        .ok_or_else(|| io::Error::other("original sealed planner input missing"))?;
+    match mode {
+        PlannerMode::Recipe => original
+            .native
+            .profile
+            .prepare_fixed_planner_recipe(input)?,
+        PlannerMode::Comparison | PlannerMode::Raw(_) => {
+            original.native.profile.prepare_fixed_planner(input)?
+        }
+    }
     check_original_engine_entry(deadline, continuous)?;
     factory.verify_finite_limits()?;
-    let limits = NativeDomainLimits::new(PLANNER_WORKER_LIMITS.0, PLANNER_WORKER_LIMITS.1)?;
+    let (memory, tasks) = match mode {
+        PlannerMode::Comparison | PlannerMode::Recipe => PLANNER_WORKER_LIMITS,
+        PlannerMode::Raw(raw) => raw.limits(),
+    };
+    let limits = NativeDomainLimits::new(memory, tasks)?;
     let root = factory.root()?;
     check_original_engine_entry(deadline, continuous)?;
     let native = &mut original.native;
@@ -148,7 +253,7 @@ async fn run_original(
             .as_mut()
             .ok_or_else(|| io::Error::other("original planner stderr missing"))?
             .reader;
-        tokio::try_join!(read_reply(stdout), expect_eof(stderr), async {
+        tokio::try_join!(read_reply(stdout, mode), expect_eof(stderr), async {
             loop {
                 if let Some(status) = child.try_wait()? {
                     child.request_kill()?;
@@ -183,9 +288,21 @@ async fn run_original(
 
 async fn read_reply(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> io::Result<[u8; PLANNER_WORKER_REPLY_BYTES]> {
-    let mut reply = [0; PLANNER_WORKER_REPLY_BYTES];
-    reader.read_exact(&mut reply).await?;
+    mode: PlannerMode,
+) -> io::Result<PlannerReply> {
+    let reply = match mode {
+        PlannerMode::Comparison => {
+            let mut reply = [0; PLANNER_WORKER_REPLY_BYTES];
+            reader.read_exact(&mut reply).await?;
+            PlannerReply::Comparison(reply)
+        }
+        PlannerMode::Recipe => PlannerReply::Variable(
+            ipc::read_bounded_reply(reader, *b"RCP1", PLANNER_RECIPE_REPLY_MAX_BYTES).await?,
+        ),
+        PlannerMode::Raw(mode) => PlannerReply::Variable(
+            ipc::read_bounded_reply(reader, *b"RPR1", mode.max_reply_bytes()).await?,
+        ),
+    };
     expect_eof(reader).await?;
     Ok(reply)
 }

@@ -2,6 +2,12 @@ use super::*;
 use crate::decode_facts::WithSourceScope as _;
 use plurx_core::transcode::ArtifactQualification;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "finite_worker_policy.rs"]
+mod finite_worker_policy;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::transcode) use finite_worker_policy::FiniteMoviePolicy;
+
 #[derive(Clone, Copy)]
 enum MovieArtifactPolicy {
     Forced(ArtifactQualification),

@@ -14,7 +14,10 @@ use tokio::process::{ChildStderr, ChildStdout};
 #[cfg(target_arch = "x86_64")]
 mod planner;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use planner::{planner_worker_projection, SealedPlannerWorker, PLANNER_WORKER_LIMITS};
+pub(crate) use planner::{
+    planner_worker_projection, RawPlannerMode, RawProbePlanner, SealedPlannerWorker,
+    PLANNER_WORKER_LIMITS,
+};
 
 pub(crate) const ENGINE_LEAF_MEMORY: u64 = 128 * 1024 * 1024;
 pub(crate) const ENGINE_LEAF_TASKS: u32 = 16;

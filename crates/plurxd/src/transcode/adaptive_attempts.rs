@@ -1341,49 +1341,31 @@ impl AttemptEntry {
         Ok(())
     }
     #[cfg(target_arch = "x86_64")]
-    pub(super) async fn run_adaptive_probe_worker(
+    pub(super) async fn run_adaptive_recipe_worker(
         &self,
         stored: &str,
         held: &str,
         source: plurx_core::transcode::CopyVideoProbeSource,
+        request: &super::planner_worker::RecipeRequestFrame,
         deadline: std::time::Instant,
-    ) -> Result<Option<super::planner_worker::ProbeReply>, String> {
-        use std::os::fd::AsRawFd;
-
+    ) -> Result<Vec<u8>, String> {
         let mut planning = tokio::time::timeout_at(deadline.into(), self.planning.lock())
             .await
             .map_err(|_| "original planner worker deadline elapsed")?;
         let PlanningState::Original(owner) = &mut *planning else {
             return Err("original planner worker owner is unavailable".into());
         };
-        if !owner.fixed_planner_worker_selected() {
-            return Ok(None);
-        }
-        let make_request = async {
-            let mut file = plurx_core::fs_secure::anonymous_memory_file()?
-                .into_std()
-                .await;
-            super::planner_worker::write_request(&mut file, stored, held, source)?;
-            let file = tokio::fs::File::from_std(file);
-            plurx_core::fs_secure::seal_anonymous_memory_file(&file)?;
-            let read_only = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-            Ok::<_, std::io::Error>(read_only)
-        };
-        let input = tokio::time::timeout_at(deadline.into(), make_request)
-            .await
-            .map_err(|_| "original planner input deadline elapsed")?
-            .map_err(|error| format!("sealing original planner input: {error}"))?;
         let reply = owner
-            .run_fixed_planner_worker(input, deadline)
+            .run_fixed_planner_recipe(deadline, |output| {
+                request.write(output, stored, held, source)
+            })
             .await
-            .map_err(|error| format!("running original planner worker: {error}"))?;
-        let reply = super::planner_worker::decode_reply(&reply, source)
-            .map_err(|error| format!("reading original planner worker receipt: {error}"))?;
+            .map_err(|error| format!("running original recipe worker: {error}"))?;
         tracing::debug!(
             attempt_id = %self.attempt_id(),
-            "adaptive planning closed the original probe worker"
+            "adaptive planning closed the original recipe worker"
         );
-        Ok(Some(reply))
+        Ok(reply)
     }
 
     async fn finish_adaptive_fixed_planning(
@@ -1749,10 +1731,24 @@ impl super::TranscodeManager {
         }
         // Admission is synchronous. Register its sole original selector in
         // the already visible attempt entry before the first P native await.
-        let owner = runtime
-            .prepare_adaptive_fixed_planning_probe_with_worker(request, deadline, use_worker)
-            .await
-            .map_err(|error| format!("admitting adaptive fixed planning: {error}"))?;
+        #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+        let owner = if use_worker {
+            runtime
+                .prepare_adaptive_fixed_planning_probe_with_recipe_worker(request, deadline)
+                .await
+        } else {
+            runtime
+                .prepare_adaptive_fixed_planning_probe(request, deadline)
+                .await
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_env = "gnu")))]
+        let owner = {
+            let _ = use_worker;
+            runtime
+                .prepare_adaptive_fixed_planning_probe(request, deadline)
+                .await
+        };
+        let owner = owner.map_err(|error| format!("admitting adaptive fixed planning: {error}"))?;
         *planning = PlanningState::Original(owner);
         let PlanningState::Original(owner) = &mut *planning else {
             unreachable!()
@@ -2056,7 +2052,11 @@ impl super::TranscodeManager {
                 report,
                 envelope.finite_placement_observation_key(&snapshot),
                 #[cfg(target_arch = "x86_64")]
-                Some((entry, deadline, &mut copy_video)),
+                if cfg!(target_env = "gnu") {
+                    Some((entry, deadline, &mut copy_video))
+                } else {
+                    None
+                },
             )
             .await?;
         let mut file = snapshot.file;

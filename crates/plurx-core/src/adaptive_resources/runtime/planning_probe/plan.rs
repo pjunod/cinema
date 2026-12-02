@@ -38,6 +38,9 @@ pub(in crate::adaptive_resources::runtime) struct PlanningTaskPlan {
     #[cfg(target_arch = "x86_64")]
     pub(in crate::adaptive_resources::runtime) planner_worker:
         Option<super::super::operations::planning_tasks::PlannedPlannerWorker>,
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::adaptive_resources::runtime) raw_probe_planner:
+        Option<crate::process::fixed_planning_engine::native::RawProbePlanner>,
 }
 
 // All callers in this module precede the single initialized preparation
@@ -92,7 +95,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
         #[cfg(target_arch = "x86_64")]
         None,
         #[cfg(target_arch = "x86_64")]
-        false,
+        PlannerWorkerSelection::Disabled,
     )
 }
 
@@ -103,7 +106,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare_selected(
     #[cfg(target_arch = "x86_64")] native_version: Option<
         crate::process::fixed_probe::VersionNativeLaunch,
     >,
-    #[cfg(target_arch = "x86_64")] use_worker: bool,
+    #[cfg(target_arch = "x86_64")] worker_selection: PlannerWorkerSelection,
 ) -> Result<FixedPlanningProbeOwner, OperationError> {
     let arm_hevc_configuration = request.prearm_hevc_configuration;
     prepare_with_refinement(
@@ -114,7 +117,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare_selected(
         #[cfg(target_arch = "x86_64")]
         native_version,
         #[cfg(target_arch = "x86_64")]
-        use_worker,
+        worker_selection,
     )
 }
 
@@ -126,7 +129,7 @@ fn prepare_with_refinement(
     #[cfg(target_arch = "x86_64")] native_version: Option<
         crate::process::fixed_probe::VersionNativeLaunch,
     >,
-    #[cfg(target_arch = "x86_64")] use_worker: bool,
+    #[cfg(target_arch = "x86_64")] worker_selection: PlannerWorkerSelection,
 ) -> Result<FixedPlanningProbeOwner, OperationError> {
     if !cfg!(target_os = "linux")
         || Instant::now() >= deadline
@@ -432,11 +435,11 @@ fn prepare_with_refinement(
             planner_worker_projection, PLANNER_WORKER_LIMITS,
         };
         let select = || {
-            if !use_worker {
+            if matches!(worker_selection, PlannerWorkerSelection::Disabled) {
                 return None;
             }
             let factory = &native_version.as_ref()?.factory;
-            let (profile_bytes, handles) = planner_worker_projection()?;
+            let (profile_bytes, handles) = planner_worker_projection(worker_selection.required())?;
             let (memory, tasks) = PLANNER_WORKER_LIMITS;
             runtime.fixed_planning_native_bound(NativeDomainLimits::new(memory, tasks).ok()?)?;
             // Worker entry follows exact collector exit. Task peaks are
@@ -460,6 +463,7 @@ fn prepare_with_refinement(
             let worker = super::super::operations::planning_tasks::PlannedPlannerWorker::new(
                 factory.clone(),
                 deadline,
+                worker_selection.required(),
             );
             Some((
                 Some(worker),
@@ -474,10 +478,63 @@ fn prepare_with_refinement(
         select().unwrap_or((None, contained_planning, (0, 0, 0)))
     };
     #[cfg(target_arch = "x86_64")]
+    let (raw_probe_planner, contained_planning, raw_worker_bytes, raw_worker_handles) = {
+        use crate::process::containment::NativeDomainLimits;
+        use crate::process::fixed_planning_engine::native::RawProbePlanner;
+        let select = || {
+            if matches!(worker_selection, PlannerWorkerSelection::Disabled) {
+                return None;
+            }
+            let selected = native_version.as_ref()?;
+            // Only the exact contained FFprobe output route can feed these
+            // parsers. Its original source-reading root has checked closure
+            // and offset restoration before the parser can enter.
+            selected.document_limits?;
+            let (memory, profile_bytes, handles) =
+                RawProbePlanner::projection(arm_hevc_configuration)?;
+            runtime.fixed_planning_native_bound(NativeDomainLimits::new(memory, 1).ok()?)?;
+            let aggregate = if let Some(known) = contained_planning {
+                // Raw workers can overlap the engine sibling. Their one
+                // task replaces a closed document/configuration task in the
+                // probe lineage, while memory stays additive across removal.
+                let limits = NativeDomainLimits::new(
+                    known.memory_bytes().checked_add(memory)?,
+                    u32::try_from(known.tasks()).ok()?,
+                )
+                .ok()?;
+                Some(runtime.fixed_planning_native_bound(limits)?)
+            } else {
+                // The parser cap cannot make unknown whole-P work bounded.
+                None
+            };
+            Some((
+                Some(RawProbePlanner::new(
+                    selected.factory.clone(),
+                    arm_hevc_configuration,
+                    deadline,
+                )),
+                aggregate,
+                memory.checked_add(profile_bytes)?,
+                handles,
+            ))
+        };
+        select().unwrap_or((None, contained_planning, 0, 0))
+    };
+    #[cfg(target_arch = "x86_64")]
     let planner_worker_selected = planner_worker.is_some();
+    #[cfg(target_arch = "x86_64")]
+    let planner_recipe_selected = worker_selection.required();
+    #[cfg(target_arch = "x86_64")]
+    if planner_recipe_selected && (!planner_worker_selected || raw_probe_planner.is_none()) {
+        return Err(required_planner_unavailable());
+    }
     #[cfg(not(target_arch = "x86_64"))]
     let (planner_worker_selected, (worker_bytes, worker_handles, worker_tasks)) =
         (false, (0, 0, 0));
+    #[cfg(not(target_arch = "x86_64"))]
+    let (raw_worker_bytes, raw_worker_handles) = (0, 0);
+    #[cfg(not(target_arch = "x86_64"))]
+    let planner_recipe_selected = false;
     // File handles are charged for all prearmed slots, including dependency
     // slots that will later prove never entered. Kernel task peaks and native
     // producer memory remain explicitly unknown under P's serialized claim.
@@ -492,6 +549,7 @@ fn prepare_with_refinement(
         native_version_handles,
         sealed_engine_handles,
         worker_handles,
+        raw_worker_handles,
     ])?;
     let p_memory = add([
         profile.max_probe_image_bytes,
@@ -505,6 +563,7 @@ fn prepare_with_refinement(
         native_version_bytes,
         sealed_engine_bytes,
         worker_bytes,
+        raw_worker_bytes,
         super::super::operations::planning_settlement::registered_planning_preflight_bytes()
             .ok_or_else(invalid)?,
         u64::try_from(request.requested_heap_bytes().ok_or_else(invalid)?)
@@ -649,6 +708,8 @@ fn prepare_with_refinement(
             native_version,
             #[cfg(target_arch = "x86_64")]
             planner_worker,
+            #[cfg(target_arch = "x86_64")]
+            raw_probe_planner,
         },
         request,
     );
@@ -687,6 +748,7 @@ fn prepare_with_refinement(
                 cleanup_requested,
                 known_closed,
                 planner_worker_selected,
+                planner_recipe_selected,
             }
         },
     ) {

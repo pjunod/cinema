@@ -10,6 +10,30 @@ pub const PLANNER_WORKER_MAX_STORED_BYTES: usize = 2 * 1024 * 1024;
 pub const PLANNER_WORKER_MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
 pub const PLANNER_WORKER_REQUEST_HEADER_BYTES: usize = 29;
 pub const PLANNER_WORKER_REPLY_BYTES: usize = 24;
+pub const PLANNER_RECIPE_REQUEST_MAX_BYTES: usize = PLANNER_WORKER_MAX_STORED_BYTES
+    + PLANNER_WORKER_MAX_HELD_BYTES
+    + PLANNER_WORKER_REQUEST_HEADER_BYTES
+    + 64 * 1024;
+pub const PLANNER_RECIPE_REPLY_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub(super) enum PlannerWorkerSelection {
+    Disabled,
+    OptionalComparison,
+    RequiredRecipe,
+}
+
+impl PlannerWorkerSelection {
+    fn required(self) -> bool {
+        matches!(self, Self::RequiredRecipe)
+    }
+}
+
+fn required_planner_unavailable() -> OperationError {
+    OperationError::BeforeReservation(super::operations::PreReservationRefusal::Admission(
+        crate::adaptive_resources::AdmissionRefusal::InsufficientEvidence,
+    ))
+}
 
 /// Read-only attestation of one exact executable object. It is data carried
 /// by an admitted report, never a physical receipt or launch capability.
@@ -497,6 +521,7 @@ pub struct FixedPlanningProbeOwner {
     cleanup_requested: Arc<AtomicBool>,
     known_closed: Arc<AtomicBool>,
     planner_worker_selected: bool,
+    planner_recipe_selected: bool,
 }
 
 /// Compact selector for the SAME retained operations. Its status becomes true
@@ -628,6 +653,10 @@ impl FixedPlanningProbeOwner {
         self.planner_worker_selected
     }
 
+    pub fn fixed_planner_recipe_selected(&self) -> bool {
+        self.planner_recipe_selected
+    }
+
     /// Run the one fixed child after this original P joined its facts. The
     /// read-only sealed request is transferred to the same supervisor.
     /// A successful reply follows checked closure of the exact native owner.
@@ -646,6 +675,27 @@ impl FixedPlanningProbeOwner {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (input, deadline);
+            Err(OperationError::State.into())
+        }
+    }
+
+    /// Execute the required final-recipe variant of the prearmed original
+    /// post-probe worker. Only that variant's closed reply is returned.
+    pub async fn run_fixed_planner_recipe(
+        &mut self,
+        deadline: Instant,
+        write_request: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + Send,
+    ) -> Result<Vec<u8>, FixedPlanningProbeError> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.runtime
+                .run_planning_recipe(self.selection()?, deadline, write_request)
+                .await
+                .map_err(Into::into)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (write_request, deadline);
             Err(OperationError::State.into())
         }
     }
@@ -711,8 +761,37 @@ impl NodeResourceRuntime {
         deadline: Instant,
         use_worker: bool,
     ) -> Result<FixedPlanningProbeOwner, FixedPlanningProbeError> {
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = use_worker;
+        let selection = if use_worker {
+            PlannerWorkerSelection::OptionalComparison
+        } else {
+            PlannerWorkerSelection::Disabled
+        };
+        self.prepare_adaptive_fixed_planning_probe_selecting(request, deadline, selection)
+            .await
+    }
+
+    /// Require the original raw-probe worker and final-recipe worker in P.
+    /// Unsupported or unprojectable original custody refuses before source
+    /// entry and before creating a request P/M reservation.
+    pub async fn prepare_adaptive_fixed_planning_probe_with_recipe_worker(
+        self: &Arc<Self>,
+        request: FixedPlanningProbeRequest,
+        deadline: Instant,
+    ) -> Result<FixedPlanningProbeOwner, FixedPlanningProbeError> {
+        self.prepare_adaptive_fixed_planning_probe_selecting(
+            request,
+            deadline,
+            PlannerWorkerSelection::RequiredRecipe,
+        )
+        .await
+    }
+
+    async fn prepare_adaptive_fixed_planning_probe_selecting(
+        self: &Arc<Self>,
+        request: FixedPlanningProbeRequest,
+        deadline: Instant,
+        selection: PlannerWorkerSelection,
+    ) -> Result<FixedPlanningProbeOwner, FixedPlanningProbeError> {
         #[cfg(target_arch = "x86_64")]
         if let Some(limits) = self.adaptive_planning_version_limits() {
             let factory = self
@@ -728,8 +807,11 @@ impl NodeResourceRuntime {
                 limits,
                 document_limits: self.adaptive_planning_document_limits(),
             };
-            return plan::prepare_selected(self, request, deadline, Some(selected), use_worker)
+            return plan::prepare_selected(self, request, deadline, Some(selected), selection)
                 .map_err(Into::into);
+        }
+        if selection.required() {
+            return Err(required_planner_unavailable().into());
         }
         self.prepare_fixed_planning_probe(request, deadline)
     }
